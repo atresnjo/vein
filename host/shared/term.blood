@@ -1,0 +1,760 @@
+/// The terminal's part that both hosts share: its rows as they are drawn, where cells are, and what its keys are called.
+/// What it says and hears is described in base/term_view.blood and base/term.blood.
+namespace host.shared.term
+
+pub fn load() needs { host.side.All, std.Unsafe } {
+    ROW.done(ROW.begin(c"VeinTermRow", objc.NSObject()))
+    let i = INK.begin(c"VeinTermInk", host.side.term.view_class())
+    objc.Add.or(i, c"initWithFrame:", { me, _, move r => ink_made(me, r) })
+    objc.Add.vr(i, c"drawRect:", { me, _, move _r => draw(INK.state(me).sheet.get(), me, host.side.term.context()) })
+    host.side.term.ink_methods(i)
+    INK.done(i)
+    let c = SHEET.begin(c"VeinTermSheet", host.side.term.view_class())
+    objc.Add.or(c, c"initWithFrame:", { me, _, move r => made(me, r) })
+    host.side.term.sheet_methods(c)
+    SHEET.done(c)
+    host.C.VeinOnFacet(570, objc.many(host.Make.vkod({ _slot, view_, move r => looked(view_, r) })))
+}
+fn looked(view_: Option<objc.Id>, r: host.Reader) needs { host.side.All, std.Unsafe } {
+    if r.at == 0 || !host.side.term.is_terminal(view_) { return }
+    look(host.side.term.sheet(view_), r)
+    let kept = objc.strong(view_)
+    host.C.VeinAfterCommit(objc.once(objc.Once.v({ => host.side.term.settle(kept.get()) })))
+}
+
+/// The keys that are down with another.
+pub const SHIFT: u32 = 1
+pub const CONTROL: u32 = 2
+pub const OPTION: u32 = 4
+pub const COMMAND: u32 = 8
+
+/// What to send for a key, by the names of `View.keys`; nil for one that types text or belongs to the app.
+pub fn chord(keys: u32, named: Option<objc.Id>) -> Option<objc.Id> needs { host.side.All } {
+    let key = objc.words(apple.Foundation.lowercase_string(named))
+    let moves = key == "left" || key == "right" || key == "delete"
+    if keys & COMMAND != 0 { return if keys == COMMAND && moves { objc.ns("cmd+${key}") } else { .None } }
+    if is_named(key) {
+        if keys & OPTION != 0 && moves { return objc.ns("alt+${key}") }
+        return objc.ns(if keys & SHIFT != 0 && key == "tab" { "shift+tab" } else { key })
+    }
+    if keys & CONTROL == 0 { return .None }
+    if key == " " || key == "space" { return objc.ns("ctrl+space") }
+    if key.len() != 1 { return .None }
+    let c = key.byte(0)
+    let letter = c >= 97 && c <= 122
+    if letter || "@[\\]^_26-/".contains(key) { objc.ns("ctrl+${key}") } else { .None }
+}
+fn is_named(key: str) -> bool {
+    match key {
+        "return" | "delete" | "tab" | "esc" | "forward" | "pageup" | "pagedown" | "up" | "down" | "left" | "right" | "home" | "end" => true,
+        "f1" | "f2" | "f3" | "f4" | "f5" | "f6" | "f7" | "f8" | "f9" | "f10" | "f11" | "f12" => true,
+        _ => false,
+    }
+}
+
+// A row
+
+const BOLD: u32 = 1
+const DIM: u32 = 2
+const ITALIC: u32 = 4
+const UNDER: u32 = 8
+const INVERSE: u32 = 16
+const HIDDEN: u32 = 32
+const STRIKE: u32 = 64
+/// Cells that look the same.
+@derive(Copy) @repr(C) struct Run { at: u32, count: u32, fg: u32, bg: u32, style: u32 }
+/// `body` is all that makes it look as it does, and has `runs` and `units`: for each cell with text how many UTF-16
+/// units it has, doubled, and 1 more for a wide one. `units` is 0 when each cell is one ASCII character. `width` is in
+/// cells, as far as it has text or color.
+@derive(Copy) struct Row { body: objc.Strong, run_count: u32, runs: u64, unit_count: u32, units: u64, text: objc.Strong, length: u64 }
+const ROW: objc.Kind<Row> = objc.kind("VeinTermRow")
+
+fn row_of(body: Option<objc.Id>) -> Option<objc.Id> needs { host.side.All, std.Unsafe } {
+    let (me, from, n) = (ROW.make(), apple.Foundation.bytes(body), apple.Foundation.length(body))
+    let r = host.Reader { at: from, end: from + n }
+    let count = host.C.VrU32(mut r)
+    if n < 4 || count.to_u64() > (n - 4) / 20 { count = 0 }
+    let runs = r.at
+    r.at += count.to_u64() * 20
+    let text = host.C.VrStr(mut r)
+    if text is .None { text = objc.lit(c"") }
+    let (units, unit_count) = (0u64, 0u32)
+    if !host.C.VrBool(mut r) {
+        unit_count = host.C.VrU32(mut r)
+        if r.at > r.end || unit_count.to_u64() > r.end - r.at { unit_count = 0 }
+        units = r.at
+    }
+    let (kept, words, length) = (objc.strong(body), objc.strong(text), apple.Foundation.length(text))
+    ROW.edit(me, { mut s => s.body = kept; s.run_count = count; s.runs = runs; s.text = words; s.length = length; s.units = units; s.unit_count = unit_count })
+    me
+}
+fn Row.run(r: Row, i: u32) -> Run needs { std.Unsafe } { std.ffi.Ptr.from_raw<Run>(r.runs + i.to_u64() * 20).read() }
+fn Row.unit(r: Row, i: u32) -> u32 needs { std.Unsafe } { std.ffi.Ptr.from_raw<u8>(r.units + i.to_u64()).read().to_u32() }
+/// How many units are before a column, and the column that a unit is in.
+fn Row.units_at(r: Row, col: u32) -> u64 needs { std.Unsafe } {
+    if r.units == 0 { return std.num.min(col.to_u64(), r.length) }
+    let (n, x, i): (u64, u32, u32) = (0, 0, 0)
+    while i < r.unit_count && x < col { let u = r.unit(i); n += (u >> 1).to_u64(); x += 1 + (u & 1); i += 1 }
+    std.num.min(n, r.length)
+}
+fn Row.col_at(r: Row, unit: u64) -> u32 needs { std.Unsafe } {
+    if r.units == 0 { return std.num.min(unit, r.length).to_u32() }
+    let (n, x): (u64, u32) = (0, 0)
+    for i in 0..r.unit_count { let u = r.unit(i); n += (u >> 1).to_u64(); if n > unit { break }; x += 1 + (u & 1) }
+    x
+}
+
+// What a row, the cursor or a composition is drawn in
+
+/// `from` and `to` are the cells that are selected.
+@derive(Copy) struct Ink { sheet: objc.Weak, what: u32, line: objc.Strong, from: u32, to: u32 }
+const INK: objc.Kind<Ink> = objc.kind("VeinTermInk")
+const LINE: u32 = 0
+const CURSOR: u32 = 1
+const COMPOSED: u32 = 2
+
+fn ink_made(it: Option<objc.Id>, r: objc.Rect) -> Option<objc.Id> needs { host.side.All, std.Unsafe } {
+    let me = apple.Kit.super_init_with_frame(it, INK.cls(), r)
+    host.side.term.ink_made(me)
+    me
+}
+fn again(ink: Option<objc.Id>) needs { host.side.All, std.Unsafe } { host.side.term.again(ink) }
+fn put(ink: Option<objc.Id>, r: objc.Rect) needs { host.side.All, std.Unsafe } {
+    let f = apple.Kit.frame(ink)
+    if r != f { apple.Kit.set_frame(ink, r) }
+    if r.w != f.w || r.h != f.h { again(ink) }
+}
+
+// The sheet
+
+/// What `Term.draw` writes before the rows, in the same order. Lines count from the first that is kept.
+@derive(Copy) @repr(C) pub struct Frame {
+    pub gone: u32, pub lines: u32, pub cols: u32, pub rows: u32, pub flags: u32, pub shape: u32, pub line: u32, pub col: u32,
+    pub from_line: u32, pub from_col: u32, pub to_line: u32, pub to_col: u32, pub turn: u32, pub top: u32, pub first: u32, pub count: u32,
+}
+const FRAME: u64 = 64
+/// Its flags.
+const HAS_CURSOR: u32 = 1
+const FOLLOWS: u32 = 2
+
+const TEXT: u32 = 0
+const BACK: u32 = 1
+const AT_CURSOR: u32 = 2
+const SELECTION: u32 = 3
+const ANSI: u32 = 4
+
+/// All rows of a terminal, which scroll in a view of the platform. It takes no presses; the view it is for does. The
+/// text it speaks of is that of the rows it knows, about a screen more than shows each way, with a line break between
+/// them; places in it are UTF-16 units.
+@derive(Copy) pub struct Sheet {
+    owner: objc.Weak, // has the node's slot
+    pub now: Frame,
+    pub row: f64, // how high one is
+    pub top: f64, pub bottom: f64, // room above and below the rows
+    /// What shows of it, in its own points, and whether that is the end, which it then stays at.
+    pub seen: objc.Rect,
+    pub follows: bool,
+    active: bool, // the terminal has the focus
+    plain_selection: bool, // the system draws it
+    /// What an input method composes, and the part of it that is selected.
+    pub composed: objc.Strong,
+    pub composed_at: objc.Range,
+
+    args: objc.Strong,
+    pending: bool, picked: bool,
+    rows: objc.Strong,  // those that are known, from `now.first` on
+    inks: objc.Strong,  // by position in `rows`; only what shows has one
+    spare: objc.Strong,
+    cursor_ink: objc.Strong, composed_ink: objc.Strong,
+    faces: [objc.Strong; 4], // plain, bold, italic, both
+    glyphs: objc.Strong,     // of ASCII from the blank on, 95 for each face
+    font: objc.Strong,
+    size: f64, cell: f64, base: f64, under: f64, left: f64, right: f64,
+    shape: u32,
+    colors: [host.Color; 20],
+    cols: u32, high: u32,    // what fits, as Blood was told
+    told: bool, told_follows: bool, told_rows: u32,
+    turned: u32, gone: u32,
+    text: objc.Strong,
+    starts: objc.Strong,     // for each row where it is in the text
+}
+const SHEET: objc.Kind<Sheet> = objc.kind("VeinTermSheet")
+pub fn sheet_class() -> objc.Id needs { host.side.All, std.Unsafe } { SHEET.cls() }
+/// A copy of what it knows.
+pub fn at(me: Option<objc.Id>) -> Sheet needs { host.side.All, std.Unsafe } { SHEET.state(me) }
+
+pub fn make(owner: Option<objc.Id>, plain_selection: bool) -> Option<objc.Id> needs { host.side.All, std.Unsafe } {
+    let me = objc.own(apple.Kit.init_with_frame(objc.alloc(SHEET.find()), objc.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }))
+    let whose = objc.weak(owner)
+    SHEET.edit(me, { mut s => s.owner = whose; s.plain_selection = plain_selection })
+    me
+}
+fn made(it: Option<objc.Id>, r: objc.Rect) -> Option<objc.Id> needs { host.side.All, std.Unsafe } {
+    let me = apple.Kit.super_init_with_frame(it, SHEET.cls(), r)
+    let (rows, inks, spare, none) = (objc.strong(apple.Foundation.array(apple.NSArray())), objc.strong(objc.make(apple.NSMutableDictionary())), objc.strong(objc.make(apple.NSMutableArray())), objc.strong(objc.lit(c"")))
+    SHEET.edit(me, { mut s => s.rows = rows; s.inks = inks; s.spare = spare; s.composed = none; s.follows = true; s.row = 18.0 })
+    let cursor = objc.strong(new_ink(me, CURSOR))
+    let composed = objc.strong(new_ink(me, COMPOSED))
+    SHEET.edit(me, { mut s => s.cursor_ink = cursor; s.composed_ink = composed })
+    apple.Kit.set_hidden(cursor.get(), true)
+    apple.Kit.set_hidden(composed.get(), true)
+    host.side.term.sheet_made(me)
+    me
+}
+fn new_ink(me: Option<objc.Id>, what: u32) -> Option<objc.Id> needs { host.side.All, std.Unsafe } {
+    let i = objc.own(apple.Kit.init_with_frame(objc.alloc(INK.find()), objc.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }))
+    let whose = objc.weak(me)
+    INK.edit(i, { mut s => s.sheet = whose; s.what = what })
+    if what == LINE { host.side.term.insert_under(me, i, SHEET.state(me).cursor_ink.get()) } else { apple.Kit.add_subview(me, i) }
+    i
+}
+/// Draws all of it again, after what it looks like or the screen changed.
+pub fn redraw(me: Option<objc.Id>) needs { host.side.All, std.Unsafe } {
+    let s = SHEET.state(me)
+    let all = apple.Foundation.all_values(s.inks.get())
+    for i in 0..count(all) { again(item(all, i)) }
+    again(s.cursor_ink.get())
+    again(s.composed_ink.get())
+}
+pub fn set_active(me: Option<objc.Id>, on: bool) needs { host.side.All, std.Unsafe } {
+    if SHEET.state(me).active == on { return }
+    SHEET.edit(me, { mut s => s.active = on })
+    again(SHEET.state(me).cursor_ink.get())
+}
+
+fn count(all: Option<objc.Id>) -> u64 needs { host.side.All } { apple.Foundation.count(all) }
+fn item(all: Option<objc.Id>, i: u64) -> Option<objc.Id> needs { host.side.All } { apple.Foundation.object_at_index(all, i) }
+fn number(i: u64) -> Option<objc.Id> needs { host.side.All } { apple.Foundation.number_with_unsigned_integer(apple.NSNumber(), i) }
+fn known_row(rows: Option<objc.Id>, i: u64) -> Row needs { host.side.All, std.Unsafe } { ROW.state(item(rows, i)) }
+
+// What comes
+
+/// The node's arguments.
+pub fn set(me: Option<objc.Id>, r: host.Reader) needs { host.side.All, std.Unsafe } {
+    let args = objc.strong(apple.Foundation.data_with_bytes_length(apple.NSData(), r.at, r.end - r.at))
+    SHEET.edit(me, { mut s => s.args = args; s.pending = true })
+}
+/// Facet 570.
+fn look(me: Option<objc.Id>, from: host.Reader) needs { host.side.All, std.Unsafe } {
+    let (r, was) = (from, SHEET.state(me))
+    let (name, size) = (host.C.VrStr(mut r), host.C.VrF32(mut r))
+    if !(size >= 1.0) { size = 13.0 }
+    let (big, row) = (std.num.min(size, 200.0).to_f64(), std.num.min(std.num.max(host.C.VrF32(mut r), 4.0), 400.0).to_f64())
+    let (left, top, right, bottom) = (host.C.VrF32(mut r).to_f64(), host.C.VrF32(mut r).to_f64(), host.C.VrF32(mut r).to_f64(), host.C.VrF32(mut r).to_f64())
+    let shape = host.C.VrU32(mut r)
+    let colors = was.colors
+    for i in 0..20 { colors[i] = host.C.VrColor(mut r) }
+    SHEET.edit(me, { mut s => s.row = row; s.left = left; s.top = top; s.right = right; s.bottom = bottom; s.shape = shape; s.colors = colors })
+    if was.faces[0].get() is .None || big != was.size || !apple.Foundation.is_equal(name, was.font.get()) { faces(me, name, big) }
+    let plain = SHEET.state(me).faces[0].get()
+    let (ascent, descent) = (apple.CoreText.CTFontGetAscent(plain), apple.CoreText.CTFontGetDescent(plain))
+    SHEET.edit(me, { mut s => s.base = ((row - ascent - descent) / 2.0 + ascent).round(); s.under = std.num.max(1.0, (big / 13.0).round()) })
+    redraw(me)
+}
+fn faces(me: Option<objc.Id>, name: Option<objc.Id>, size: f64) needs { host.side.All, std.Unsafe } {
+    let font: Option<objc.Id> = if apple.Foundation.length(name) > 0 { host.side.term.font(name, size) } else { .None }
+    if font is .None { font = host.C.VeinFace(name, size, 400, host.T_MONO) }
+    let plain = objc.hold(font)
+    let made = SHEET.state(me).faces
+    let (letters, all): (Vec<u16>, Vec<u16>) = ([], [])
+    for k in 0..95 { letters.push((32 + k).to_u16()) }
+    for i in 0..4 {
+        let want = (if i & 1 != 0 { apple.kCTFontTraitBold } else { 0 }) | (if i & 2 != 0 { apple.kCTFontTraitItalic } else { 0 })
+        let face: Option<objc.Id> = if want == 0 { .None } else { objc.own(apple.CoreText.CTFontCreateCopyWithSymbolicTraits(plain, 0.0, .None, want, apple.kCTFontTraitBold | apple.kCTFontTraitItalic)) }
+        if face is .None { face = plain }
+        made[i] = objc.strong(face)
+        let glyphs = Vec.filled(95, 0u16)
+        let _ = apple.CoreText.CTFontGetGlyphsForCharacters(face, .Some(letters), mut glyphs, 95)
+        for g in glyphs { all.push(g) }
+    }
+    let em: [u16] = [all[77 - 32]]
+    let wide = Vec.filled(1, objc.Size { w: 0.0, h: 0.0 })
+    let cell = std.num.max(apple.CoreText.CTFontGetAdvancesForGlyphs(plain, apple.kCTFontOrientationHorizontal, .Some(em), mut wide, 1), 1.0)
+    let bytes: Vec<u8> = []
+    for g in all { bytes.push((g & 255).to_u8()); bytes.push((g >> 8).to_u8()) }
+    let (glyphs, named) = (objc.strong(objc.data(bytes)), objc.strong(name))
+    SHEET.edit(me, { mut s => s.faces = made; s.glyphs = glyphs; s.font = named; s.size = size; s.cell = cell })
+}
+
+/// How high the rows are that fit in a view of `size`. Tells Blood how many cells that is.
+pub fn fit(me: Option<objc.Id>, size: objc.Size) -> f64 needs { host.side.All, std.Unsafe } {
+    let s = SHEET.state(me)
+    if s.faces[0].get() is .None || size.w <= 0.0 || size.h <= 0.0 { return 0.0 }
+    let cols = std.num.min(std.num.max((size.w - s.left - s.right) / s.cell + 0.001, 1.0), 2000.0).to_u32()
+    let high = std.num.min(std.num.max((size.h - s.top - s.bottom) / s.row + 0.001, 1.0), 1000.0).to_u32()
+    if cols != s.cols || high != s.high {
+        // Where it is scrolled to has to be known before the lines wrap anew.
+        if s.cols != 0 { tell_seen(me, true) }
+        SHEET.edit(me, { mut n => n.cols = cols; n.high = high })
+        let d = host.C.VeinBytes()
+        host.C.VwU32(d, cols)
+        host.C.VwU32(d, high)
+        tell(me, 6700, d)
+    }
+    high.to_f64() * SHEET.state(me).row
+}
+/// Of all rows.
+pub fn Sheet.height(s: Sheet) -> f64 { s.now.lines.to_f64() * s.row }
+
+/// Shows what came with the last batch. Answers whether the selection is another one.
+pub fn settle(me: Option<objc.Id>) -> bool needs { host.side.All, std.Unsafe } {
+    if SHEET.state(me).pending { build(me) }
+    let picked = SHEET.state(me).picked
+    SHEET.edit(me, { mut s => s.picked = false })
+    picked
+}
+@overflow(wrap) fn less(a: u32, b: u32) -> u32 { a - b }
+fn build(me: Option<objc.Id>) needs { host.side.All, std.Unsafe } {
+    SHEET.edit(me, { mut s => s.pending = false })
+    let s = SHEET.state(me)
+    let (from, n, was) = (apple.Foundation.bytes(s.args.get()), apple.Foundation.length(s.args.get()), s.now)
+    if n < FRAME { return }
+    let now = std.ffi.Ptr.from_raw<Frame>(from).read()
+    let picked = less(was.from_line, was.gone) != less(now.from_line, now.gone) || less(was.to_line, was.gone) != less(now.to_line, now.gone) || was.from_col != now.from_col || was.to_col != now.to_col
+    SHEET.edit(me, { mut n => n.now = now; n.picked = picked })
+    if was.shape != now.shape { again(s.cursor_ink.get()) }
+    let r = host.Reader { at: from + FRAME, end: from + n }
+    // Rows that look the same keep what they are drawn in, wherever they went.
+    let (old, known, rows, inks) = (objc.make(apple.NSMutableDictionary()), objc.make(apple.NSMutableDictionary()), objc.make(apple.NSMutableArray()), objc.make(apple.NSMutableDictionary()))
+    let keys = apple.Foundation.all_keys(s.inks.get())
+    for i in 0..count(keys) {
+        let k = item(keys, i)
+        let body = ROW.state(INK.state(apple.Foundation.object_for_key(s.inks.get(), k)).line.get()).body.get()
+        let same = apple.Foundation.object_for_key(old, body)
+        if same is .None { same = objc.make(apple.NSMutableArray()); apple.Foundation.set_object_for_key(old, same, body) }
+        apple.Foundation.add_object(same, k)
+    }
+    for i in 0..count(s.rows.get()) { let k = item(s.rows.get(), i); apple.Foundation.set_object_for_key(known, k, ROW.state(k).body.get()) }
+    let i: u32 = 0
+    while i < now.count && r.at < r.end {
+        let body = host.C.VrData(mut r)
+        let row = apple.Foundation.object_for_key(known, body)
+        if row is .None { row = row_of(body) }
+        apple.Foundation.set_object_for_key(known, row, body)
+        apple.Foundation.add_object(rows, row)
+        let same = apple.Foundation.object_for_key(old, body)
+        if count(same) > 0 {
+            let k = objc.hold(item(same, 0))
+            apple.Foundation.remove_object_at_index(same, 0)
+            apple.Foundation.set_object_for_key(inks, apple.Foundation.object_for_key(s.inks.get(), k), number(i.to_u64()))
+            apple.Foundation.remove_object_for_key(s.inks.get(), k)
+        }
+        i += 1
+    }
+    let left = apple.Foundation.all_values(s.inks.get())
+    for i in 0..count(left) { drop_ink(s, item(left, i)) }
+    let (kept_inks, kept_rows) = (objc.strong(inks), objc.strong(rows))
+    SHEET.edit(me, { mut n => n.inks = kept_inks; n.rows = kept_rows; n.text = objc.strong(.None) })
+}
+fn drop_ink(s: Sheet, i: Option<objc.Id>) needs { host.side.All, std.Unsafe } {
+    apple.Kit.set_hidden(i, true)
+    INK.edit(i, { mut n => n.line = objc.strong(.None) })
+    apple.Foundation.add_object(s.spare.get(), i)
+}
+
+/// Where to scroll to, after `settle` and `fit`, for what is seen to stay in sight; `high` points show.
+pub fn wants(me: Option<objc.Id>, high: f64) -> f64 needs { host.side.All, std.Unsafe } {
+    let s = SHEET.state(me)
+    let (end, y, turned) = (std.num.max(s.height() - high, 0.0), s.seen.y, s.now.turn != s.turned)
+    let follows = if turned { s.now.flags & FOLLOWS != 0 } else { s.follows }
+    if follows { y = end }
+    else if turned { y = s.now.top.to_f64() * s.row }
+    // Lines that went leave the others where they are.
+    else if s.now.gone != s.gone { y -= less(s.now.gone, s.gone).to_f64() * s.row }
+    SHEET.edit(me, { mut n => n.turned = s.now.turn; n.follows = follows; n.gone = s.now.gone })
+    std.num.min(std.num.max(y, 0.0), end)
+}
+/// It was scrolled, by the user when `moved`.
+pub fn see(me: Option<objc.Id>, r: objc.Rect, moved: bool) needs { host.side.All, std.Unsafe } {
+    let s = SHEET.state(me)
+    let follows = if moved { r.y + r.h >= s.height() - 1.0 } else { s.follows }
+    SHEET.edit(me, { mut n => n.seen = r; n.follows = follows })
+    place(me)
+    tell_seen(me, false)
+}
+fn place(me: Option<objc.Id>) needs { host.side.All, std.Unsafe } {
+    let s = SHEET.state(me)
+    if s.faces[0].get() is .None { return }
+    let (w, first, all) = (apple.Kit.bounds(me).w, s.now.first.to_i64(), s.inks.get())
+    let from = std.num.max((s.seen.y / s.row).floor().to_i64() - first, 0)
+    let to = std.num.min(((s.seen.y + s.seen.h) / s.row).ceil().to_i64() - first, count(s.rows.get()).to_i64())
+    let keys = apple.Foundation.all_keys(all)
+    for i in 0..count(keys) {
+        let k = item(keys, i)
+        let n = apple.Foundation.integer_value(k)
+        if n < from || n >= to { drop_ink(s, apple.Foundation.object_for_key(all, k)); apple.Foundation.remove_object_for_key(all, k) }
+    }
+    let i = from
+    while i < to {
+        let (line, key) = ((first + i).to_u32(), number(i.to_u64()))
+        let ink = apple.Foundation.object_for_key(all, key)
+        if ink is .None {
+            ink = objc.hold(apple.Foundation.last_object(s.spare.get()))
+            if ink is .None { ink = new_ink(me, LINE) } else { apple.Foundation.remove_last_object(s.spare.get()) }
+            let row = objc.strong(item(s.rows.get(), i.to_u64()))
+            INK.edit(ink, { mut n => n.line = row })
+            apple.Kit.set_hidden(ink, false)
+            apple.Foundation.set_object_for_key(all, ink, key)
+            again(ink)
+        }
+        let (a, b): (u32, u32) = (0, 0)
+        if !s.plain_selection && s.selects() && line >= s.now.from_line && line <= s.now.to_line {
+            a = if line == s.now.from_line { s.now.from_col } else { 0 }
+            b = if line == s.now.to_line { s.now.to_col } else { s.now.cols }
+        }
+        let was = INK.state(ink)
+        if a != was.from || b != was.to { INK.edit(ink, { mut n => n.from = a; n.to = b }); again(ink) }
+        put(ink, objc.Rect { x: 0.0, y: line.to_f64() * s.row, w, h: s.row })
+        i += 1
+    }
+    let composes = s.composes()
+    apple.Kit.set_hidden(s.cursor_ink.get(), composes || s.now.flags & HAS_CURSOR == 0)
+    apple.Kit.set_hidden(s.composed_ink.get(), !composes)
+    put(s.cursor_ink.get(), s.box(me, s.now.line, s.now.col, s.now.col + s.wide()))
+    if composes { put(s.composed_ink.get(), composed_box(me, s)) }
+}
+pub fn Sheet.composes(s: Sheet) -> bool needs { host.side.All } { apple.Foundation.length(s.composed.get()) > 0 }
+/// How many cells the character at the cursor has.
+fn Sheet.wide(s: Sheet) -> u32 needs { host.side.All, std.Unsafe } {
+    if s.now.line < s.now.first || (s.now.line - s.now.first).to_u64() >= count(s.rows.get()) { return 1 }
+    let r = known_row(s.rows.get(), (s.now.line - s.now.first).to_u64())
+    if r.units == 0 { return 1 }
+    let (i, x): (u32, u32) = (0, 0)
+    while i < r.unit_count && x <= s.now.col {
+        let wide = 1 + (r.unit(i) & 1)
+        if x == s.now.col { return wide }
+        x += wide
+        i += 1
+    }
+    1
+}
+
+// Drawing
+
+fn Sheet.x(s: Sheet, me: Option<objc.Id>, col: u32) -> f64 needs { host.side.All, std.Unsafe } { let n = host.side.term.scale(me); ((s.left + col.to_f64() * s.cell) * n).round() / n }
+fn Sheet.box(s: Sheet, me: Option<objc.Id>, line: u32, from: u32, to: u32) -> objc.Rect needs { host.side.All, std.Unsafe } { let x = s.x(me, from); objc.Rect { x, y: line.to_f64() * s.row, w: s.x(me, to) - x, h: s.row } }
+
+/// `packed` is 0 for the terminal's own color, or has a number or red, green and blue as `TermCell` has them. What
+/// programs make up is not kept as a color of the app's is.
+fn Sheet.fill(s: Sheet, packed: u32, or: u32, c: Option<objc.Id>) -> bool needs { host.side.All, std.Unsafe } {
+    let (n, kind, own) = (packed & 0xFF, packed >> 24, or)
+    if kind == 1 && n < 16 { own = ANSI + n }
+    else if kind != 0 {
+        let rgb = packed & 0xFFFFFF
+        if kind == 1 {
+            let v = n - 16
+            rgb = if n >= 232 { (8 + 10 * (n - 232)) * 0x010101 } else { (level(v / 36) << 16) | (level(v / 6 % 6) << 8) | level(v % 6) }
+        }
+        apple.CoreGraphics.CGContextSetRGBFillColor(c, (rgb >> 16).to_f64() / 255.0, ((rgb >> 8) & 0xFF).to_f64() / 255.0, (rgb & 0xFF).to_f64() / 255.0, 1.0)
+        return true
+    }
+    let color = host.C.VeinResolve(s.colors[own.to_u64()])
+    apple.Kit.set_fill(if color is .None { host.side.term.clear() } else { color })
+    !(color is .None)
+}
+fn level(x: u32) -> u32 { if x == 0 { 0 } else { 55 + 40 * x } }
+fn upright() -> objc.Affine { objc.Affine { a: 1.0, b: 0.0, c: 0.0, d: 1.0, tx: 0.0, ty: 0.0 } }
+fn block(c: Option<objc.Id>, x: f64, y: f64, w: f64, h: f64) needs { host.side.All } { apple.CoreGraphics.CGContextFillRect(c, objc.Rect { x, y, w, h }) }
+
+fn draw(me: Option<objc.Id>, view_: Option<objc.Id>, c: Option<objc.Id>) needs { host.side.All, std.Unsafe } {
+    if me is .None { return }
+    let (s, ink, all) = (SHEET.state(me), INK.state(view_), apple.Kit.bounds(view_))
+    if s.faces[0].get() is .None { return }
+    if ink.what == CURSOR { draw_cursor(s, all, c); return }
+    if ink.what == COMPOSED { draw_composed(s, all, c); return }
+    if ink.line.get() is .None { return }
+    let r = ROW.state(ink.line.get())
+    for i in 0..r.run_count {
+        let run = r.run(i)
+        let inverse = run.style & INVERSE != 0
+        if !inverse && run.bg == 0 { continue }
+        let x = s.x(me, run.at)
+        if s.fill(if inverse { run.fg } else { run.bg }, TEXT, c) { block(c, x, 0.0, s.x(me, run.at + run.count) - x, s.row) }
+    }
+    if ink.to > ink.from && s.fill(0, SELECTION, c) { let x = s.x(me, ink.from); block(c, x, 0.0, s.x(me, ink.to) - x, s.row) }
+    apple.CoreGraphics.CGContextSaveGState(c)
+    apple.CoreGraphics.CGContextTranslateCTM(c, s.left, s.base)
+    apple.CoreGraphics.CGContextScaleCTM(c, 1.0, -1.0)
+    apple.CoreGraphics.CGContextSetTextMatrix(c, upright())
+    for i in 0..r.run_count {
+        let run = r.run(i)
+        if run.style & HIDDEN != 0 { continue }
+        let inverse = run.style & INVERSE != 0
+        apple.CoreGraphics.CGContextSetAlpha(c, if run.style & DIM != 0 { 0.6 } else { 1.0 })
+        if !s.fill(if inverse { run.bg } else { run.fg }, if inverse { BACK } else { TEXT }, c) { continue }
+        if r.units == 0 { ascii(s, r, run, c) } else { letters(s, r, run, c) }
+        let (x, w) = (run.at.to_f64() * s.cell, run.count.to_f64() * s.cell)
+        if run.style & UNDER != 0 { block(c, x, -2.0 - s.under, w, s.under) }
+        if run.style & STRIKE != 0 { block(c, x, (apple.CoreText.CTFontGetXHeight(s.faces[0].get()) / 2.0).round(), w, s.under) }
+    }
+    apple.CoreGraphics.CGContextRestoreGState(c)
+}
+fn draw_cursor(s: Sheet, all: objc.Rect, c: Option<objc.Id>) needs { host.side.All, std.Unsafe } {
+    let color = host.C.VeinResolve(s.colors[AT_CURSOR.to_u64()])
+    if color is .None { return }
+    apple.Kit.set(color)
+    let (shape, thick) = (if s.now.shape != 0 { (s.now.shape - 1) / 2 } else { s.shape }, std.num.max(2.0f64, s.under * 2.0))
+    if !s.active { apple.CoreGraphics.CGContextStrokeRectWithWidth(c, objc.Rect { x: all.x + 0.5, y: all.y + 0.5, w: all.w - 1.0, h: all.h - 1.0 }, 1.0) }
+    else if shape == 0 { apple.CoreGraphics.CGContextFillRect(c, all) }
+    else if shape == 1 { block(c, 0.0, all.h - thick, all.w, thick) }
+    else { block(c, 0.0, 0.0, thick, all.h) }
+}
+fn draw_composed(s: Sheet, all: objc.Rect, c: Option<objc.Id>) needs { host.side.All, std.Unsafe } {
+    if s.fill(0, BACK, c) { apple.CoreGraphics.CGContextFillRect(c, all) }
+    let line = composed_line(s)
+    let _ = s.fill(0, TEXT, c)
+    apple.CoreGraphics.CGContextSaveGState(c)
+    apple.CoreGraphics.CGContextTranslateCTM(c, 0.0, s.base)
+    apple.CoreGraphics.CGContextScaleCTM(c, 1.0, -1.0)
+    apple.CoreGraphics.CGContextSetTextMatrix(c, upright())
+    apple.CoreGraphics.CGContextSetTextPosition(c, 0.0, 0.0)
+    apple.CoreText.CTLineDraw(line, c)
+    apple.CoreGraphics.CGContextRestoreGState(c)
+    block(c, 0.0, s.base + 2.0, all.w, s.under)
+    let (from, to) = (offset(line, s.composed_at.at), offset(line, s.composed_at.at + s.composed_at.len))
+    if to > from { block(c, from, s.base + 2.0, to - from, s.under * 2.0) }
+}
+fn offset(line: Option<objc.Id>, i: u64) -> f64 needs { host.side.All } { let second = 0.0; apple.CoreText.CTLineGetOffsetForStringIndex(line, i.to_i64(), mut second) }
+
+fn face_of(style: u32) -> u64 { (if style & BOLD != 0 { 1u64 } else { 0 }) | (if style & ITALIC != 0 { 2 } else { 0 }) }
+/// Every character starts at its own cell.
+fn ascii(s: Sheet, r: Row, run: Run, c: Option<objc.Id>) needs { host.side.All, std.Unsafe } {
+    let (face, end) = (face_of(run.style), std.num.min((run.at + run.count).to_u64(), r.length))
+    if end <= run.at.to_u64() { return }
+    let n = end - run.at.to_u64()
+    let letters = Vec.filled(n, 0u16)
+    apple.Foundation.get_characters_range(r.text.get(), mut letters, objc.Range { at: run.at.to_u64(), len: n })
+    let table = apple.Foundation.bytes(s.glyphs.get()) + face * 190
+    let glyphs: Vec<u16> = []
+    let at: Vec<objc.Point> = []
+    for k in 0..n {
+        let ch = letters[k]
+        if ch <= 32 || ch > 126 { continue }
+        glyphs.push(std.ffi.Ptr.from_raw<u16>(table + (ch.to_u64() - 32) * 2).read())
+        at.push(objc.Point { x: (run.at.to_u64() + k).to_f64() * s.cell, y: 0.0 })
+    }
+    if glyphs.len() > 0 { apple.CoreText.CTFontDrawGlyphs(s.faces[face].get(), .Some(glyphs), .Some(at), glyphs.len(), c) }
+}
+/// Every character starts at its own cell; what the font has another width for is put in the middle of its cells.
+fn letters(s: Sheet, r: Row, run: Run, c: Option<objc.Id>) needs { host.side.All, std.Unsafe } {
+    let (from, to) = (r.units_at(run.at), r.units_at(run.at + run.count))
+    if to <= from { return }
+    let n = to - from
+    // For each unit its column and how many cells.
+    let (cols, wides, k) = (Vec.filled(n, 0u32), Vec.filled(n, 0u32), 0u64)
+    let (i, x): (u32, u32) = (0, 0)
+    while i < r.unit_count && x < run.at + run.count {
+        let u = r.unit(i)
+        let wide = 1 + (u & 1)
+        if x >= run.at { for _ in 0..(u >> 1) { if k < n { cols[k] = x; wides[k] = wide; k += 1 } } }
+        x += wide
+        i += 1
+    }
+    let look = objc.make(apple.NSMutableDictionary())
+    apple.Foundation.set_object_for_key(look, s.faces[face_of(run.style)].get(), apple.kCTFontAttributeName())
+    apple.Foundation.set_object_for_key(look, number(0), apple.kCTLigatureAttributeName())
+    apple.Foundation.set_object_for_key(look, apple.Foundation.number_with_bool(apple.NSNumber(), true), apple.kCTForegroundColorFromContextAttributeName())
+    let line = line_of(apple.Foundation.substring_with_range(r.text.get(), objc.Range { at: from, len: n }), look)
+    let parts = apple.CoreText.CTLineGetGlyphRuns(line)
+    for i in 0..count(parts) { part(s, item(parts, i), cols, wides, c) }
+}
+fn part(s: Sheet, part: Option<objc.Id>, cols: [u32], wides: [u32], c: Option<objc.Id>) needs { host.side.All, std.Unsafe } {
+    let (n, all) = (apple.CoreText.CTRunGetGlyphCount(part).to_u64(), objc.Range { at: 0, len: 0 })
+    if n == 0 { return }
+    let (at, step, index, glyphs) = (Vec.filled(n, objc.Point { x: 0.0, y: 0.0 }), Vec.filled(n, objc.Size { w: 0.0, h: 0.0 }), Vec.filled(n, 0i64), Vec.filled(n, 0u16))
+    apple.CoreText.CTRunGetPositions(part, all, mut at)
+    apple.CoreText.CTRunGetAdvances(part, all, mut step)
+    apple.CoreText.CTRunGetStringIndices(part, all, mut index)
+    apple.CoreText.CTRunGetGlyphs(part, all, mut glyphs)
+    let (a, last) = (0u64, cols.len().to_i64() - 1)
+    while a < n {
+        let own = std.num.min(std.num.max(index[a], 0), last).to_u64()
+        let (b, width, left) = (a, 0.0f64, at[a].x)
+        while b < n && cols[std.num.min(std.num.max(index[b], 0), last).to_u64()] == cols[own] { width += step[b].w; b += 1 }
+        let spare = wides[own].to_f64() * s.cell - width
+        let shift = cols[own].to_f64() * s.cell - left + (if spare.abs() > 0.01 { spare / 2.0 } else { 0.0 })
+        while a < b { at[a].x += shift; a += 1 }
+    }
+    apple.CoreText.CTFontDrawGlyphs(apple.Foundation.object_for_key(apple.CoreText.CTRunGetAttributes(part), apple.kCTFontAttributeName()), .Some(glyphs), .Some(at), n, c)
+}
+fn line_of(text: Option<objc.Id>, look: Option<objc.Id>) -> Option<objc.Id> needs { host.side.All } {
+    objc.own(apple.CoreText.CTLineCreateWithAttributedString(objc.own(apple.Foundation.init_with_string_attributes(objc.alloc(apple.NSAttributedString()), text, look))))
+}
+
+fn composed_line(s: Sheet) -> Option<objc.Id> needs { host.side.All, std.Unsafe } {
+    let look = objc.make(apple.NSMutableDictionary())
+    apple.Foundation.set_object_for_key(look, s.faces[0].get(), apple.kCTFontAttributeName())
+    apple.Foundation.set_object_for_key(look, apple.Foundation.number_with_bool(apple.NSNumber(), true), apple.kCTForegroundColorFromContextAttributeName())
+    line_of(s.composed.get(), look)
+}
+/// At the cursor, or as far before it as it takes to fit.
+fn composed_box(me: Option<objc.Id>, s: Sheet) -> objc.Rect needs { host.side.All, std.Unsafe } {
+    let (a, b, c) = (0.0f64, 0.0f64, 0.0f64)
+    let w = apple.CoreText.CTLineGetTypographicBounds(composed_line(s), mut a, mut b, mut c).ceil()
+    objc.Rect { x: std.num.max(std.num.min(s.x(me, s.now.col), apple.Kit.bounds(me).w - s.right - w), s.left), y: s.now.line.to_f64() * s.row, w, h: s.row }
+}
+
+// Where things are
+
+pub fn text(me: Option<objc.Id>) -> Option<objc.Id> needs { host.side.All, std.Unsafe } {
+    let s = SHEET.state(me)
+    if !(s.text.get() is .None) { return s.text.get() }
+    let (all, starts) = (objc.make(apple.NSMutableString()), objc.make(apple.NSMutableData()))
+    for i in 0..count(s.rows.get()) {
+        if i > 0 { apple.Foundation.append_string(all, objc.lit(c"\n")) }
+        host.C.VwU32(starts, apple.Foundation.length(all).to_u32())
+        apple.Foundation.append_string(all, known_row(s.rows.get(), i).text.get())
+    }
+    let (kept, places) = (objc.strong(all), objc.strong(starts))
+    SHEET.edit(me, { mut n => n.text = kept; n.starts = places })
+    all
+}
+pub fn length(me: Option<objc.Id>) -> u64 needs { host.side.All, std.Unsafe } { apple.Foundation.length(text(me)) }
+fn known(me: Option<objc.Id>) -> u64 needs { host.side.All, std.Unsafe } { count(SHEET.state(me).rows.get()) }
+fn start(me: Option<objc.Id>, row: u64) -> u64 needs { host.side.All, std.Unsafe } {
+    let _ = text(me)
+    std.ffi.Ptr.from_raw<u32>(apple.Foundation.bytes(SHEET.state(me).starts.get()) + row * 4).read().to_u64()
+}
+fn place_of(me: Option<objc.Id>, line: u32, col: u32) -> u64 needs { host.side.All, std.Unsafe } {
+    let s = SHEET.state(me)
+    if known(me) == 0 || line < s.now.first { return 0 }
+    let i = (line - s.now.first).to_u64()
+    if i >= known(me) { length(me) } else { start(me, i) + known_row(s.rows.get(), i).units_at(col) }
+}
+/// The line of the text, from 0.
+pub fn line_at(me: Option<objc.Id>, place: u64) -> u64 needs { host.side.All, std.Unsafe } {
+    let (lo, hi) = (0u64, known(me))
+    while lo + 1 < hi { let mid = (lo + hi) / 2; if start(me, mid) <= place { lo = mid } else { hi = mid } }
+    lo
+}
+pub fn range_of_line(me: Option<objc.Id>, line: u64) -> objc.Range needs { host.side.All, std.Unsafe } {
+    let n = known(me)
+    if line >= n { return objc.Range { at: length(me), len: 0 } }
+    let from = start(me, line)
+    objc.Range { at: from, len: (if line + 1 < n { start(me, line + 1) } else { length(me) }) - from }
+}
+fn col_of(me: Option<objc.Id>, place: u64, line: u64) -> u32 needs { host.side.All, std.Unsafe } {
+    if line < known(me) { known_row(SHEET.state(me).rows.get(), line).col_at(place - std.num.min(start(me, line), place)) } else { 0 }
+}
+/// Where the cursor is in the text.
+pub fn cursor(me: Option<objc.Id>) -> u64 needs { host.side.All, std.Unsafe } { let now = SHEET.state(me).now; place_of(me, now.line, now.col) }
+pub fn Sheet.selects(s: Sheet) -> bool { s.now.from_line != s.now.to_line || s.now.from_col != s.now.to_col }
+/// Empty at the cursor when nothing is selected.
+pub fn selection(me: Option<objc.Id>) -> objc.Range needs { host.side.All, std.Unsafe } {
+    let s = SHEET.state(me)
+    if !s.selects() { return objc.Range { at: cursor(me), len: 0 } }
+    let from = place_of(me, s.now.from_line, s.now.from_col)
+    objc.Range { at: from, len: std.num.max(place_of(me, s.now.to_line, s.now.to_col), from) - from }
+}
+pub fn place_at(me: Option<objc.Id>, p: objc.Point) -> u64 needs { host.side.All, std.Unsafe } {
+    let s = SHEET.state(me)
+    let line = (p.y / s.row).floor()
+    place_of(me, if line > 0.0 { std.num.min(line, 1e9).to_u32() } else { 0 }, std.num.min(std.num.max(((p.x - s.left) / s.cell).round(), 0.0), 1e6).to_u32())
+}
+pub fn boxes(me: Option<objc.Id>, r: objc.Range) -> Vec<objc.Rect> needs { host.side.All, std.Unsafe } {
+    let all: Vec<objc.Rect> = []
+    if known(me) == 0 { return all }
+    let (s, end) = (SHEET.state(me), r.at + r.len)
+    let (first, last) = (line_at(me, r.at), line_at(me, end))
+    let i = first
+    while i <= last {
+        let from = if i == first { col_of(me, r.at, i) } else { 0 }
+        let to = if i == last { col_of(me, end, i) } else { s.now.cols }
+        let b = s.box(me, s.now.first + i.to_u32(), from, std.num.max(to, from))
+        if b.w > 0.0 { all.push(b) }
+        i += 1
+    }
+    all
+}
+/// What holds all of them.
+pub fn around(all: [objc.Rect]) -> objc.Rect {
+    let (x, y, right, end) = (all[0].x, all[0].y, all[0].x + all[0].w, all[0].y + all[0].h)
+    for b in all { x = std.num.min(x, b.x); y = std.num.min(y, b.y); right = std.num.max(right, b.x + b.w); end = std.num.max(end, b.y + b.h) }
+    objc.Rect { x, y, w: right - x, h: end - y }
+}
+pub fn box_at(me: Option<objc.Id>, place: u64) -> objc.Rect needs { host.side.All, std.Unsafe } {
+    let (s, line) = (SHEET.state(me), line_at(me, place))
+    let col = col_of(me, place, line)
+    let r = s.box(me, s.now.first + line.to_u32(), col, col + 1)
+    objc.Rect { x: r.x, y: r.y, w: 1.0, h: r.h }
+}
+/// Where the cursor is, or what is composed there from its character `at` on.
+pub fn cursor_box(me: Option<objc.Id>, at: u64) -> objc.Rect needs { host.side.All, std.Unsafe } {
+    let s = SHEET.state(me)
+    if !s.composes() { return s.box(me, s.now.line, s.now.col, s.now.col + 1) }
+    let (b, x) = (composed_box(me, s), offset(composed_line(s), std.num.min(at, apple.Foundation.length(s.composed.get()))))
+    objc.Rect { x: b.x + x, y: b.y, w: std.num.max(b.w - x, 1.0), h: b.h }
+}
+
+// What is told to Blood
+
+/// The app may take the terminal away while it hears of something; what told of it still goes on with the view.
+fn tell(me: Option<objc.Id>, code: u32, d: Option<objc.Id>) needs { host.side.All, std.Unsafe } {
+    let v = SHEET.state(me).owner.get()
+    let slot = host.C.VeinSlotOf(v)
+    if slot == 0 || host.C.VeinAt(slot) != v { return }
+    let _ = objc.hold(v)
+    let _ = objc.hold(me)
+    host.C.VeinEmit(slot, code, 0.0, d)
+}
+/// Tells what shows when Blood has to know: whether that is the end, and before rows come in sight that are not there.
+fn tell_seen(me: Option<objc.Id>, now: bool) needs { host.side.All, std.Unsafe } {
+    let s = SHEET.state(me)
+    if s.pending || s.high == 0 || s.seen.h <= 0.0 { return }
+    let (top, near, end) = (std.num.max(s.seen.y / s.row + 0.001, 0.0).to_u32(), s.high / 2, s.now.first + count(s.rows.get()).to_u32())
+    let out = !s.follows && ((s.now.first != 0 && top < s.now.first + near) || (end < s.now.lines && top + s.high + near > end))
+    if !out && !(now && !s.follows) && s.told && s.told_follows == s.follows && s.told_rows == s.high { return }
+    SHEET.edit(me, { mut n => n.told = true; n.told_follows = s.follows; n.told_rows = s.high })
+    let d = host.C.VeinBytes()
+    host.C.VwU32(d, if s.follows { 1 } else { 0 })
+    host.C.VwU32(d, top)
+    host.C.VwU32(d, s.now.gone)
+    host.C.VwU32(d, s.high)
+    tell(me, 6701, d)
+}
+fn say(me: Option<objc.Id>, code: u32, s: Option<objc.Id>) needs { host.side.All, std.Unsafe } { if apple.Foundation.length(s) > 0 { tell(me, code, apple.Foundation.data_using_encoding_allow_lossy_conversion(s, 4, true)) } }
+pub fn typed(me: Option<objc.Id>, s: Option<objc.Id>) needs { host.side.All, std.Unsafe } {
+    let words = objc.hold(s) // may be what is composed
+    compose(me, objc.lit(c""), objc.Range { at: 0, len: 0 })
+    say(me, 6702, words)
+}
+pub fn key(me: Option<objc.Id>, chord: Option<objc.Id>) needs { host.side.All, std.Unsafe } { say(me, 6703, chord) }
+pub fn paste(me: Option<objc.Id>, s: Option<objc.Id>) needs { host.side.All, std.Unsafe } { say(me, 6704, s) }
+pub fn compose(me: Option<objc.Id>, s: Option<objc.Id>, r: objc.Range) needs { host.side.All, std.Unsafe } {
+    let n = apple.Foundation.length(s)
+    if n == 0 && !SHEET.state(me).composes() { return }
+    let kept = objc.strong(objc.own(apple.Foundation.copy(s)))
+    let part = if r.at == objc.NOWHERE || r.at > n || r.len > n - r.at { objc.Range { at: n, len: 0 } } else { r }
+    SHEET.edit(me, { mut e => e.composed = kept; e.composed_at = part })
+    place(me)
+    again(SHEET.state(me).composed_ink.get())
+}
+pub fn select(me: Option<objc.Id>, r: objc.Range) needs { host.side.All, std.Unsafe } {
+    let (now, end) = (SHEET.state(me).now, r.at + r.len)
+    let (a, b) = (line_at(me, r.at), line_at(me, end))
+    let d = host.C.VeinBytes()
+    host.C.VwU32(d, now.gone)
+    host.C.VwU32(d, now.first + a.to_u32())
+    host.C.VwU32(d, col_of(me, r.at, a))
+    host.C.VwU32(d, now.first + b.to_u32())
+    host.C.VwU32(d, col_of(me, end, b))
+    tell(me, 6706, d)
+}
+pub fn select_all(me: Option<objc.Id>) needs { host.side.All, std.Unsafe } { tell(me, 6707, .None) }
+pub fn copy_selection(me: Option<objc.Id>) needs { host.side.All, std.Unsafe } { tell(me, 6708, .None) }
+/// The phases of a press.
+pub const DOWN: u32 = 0
+pub const MOVED: u32 = 1
+pub const UP: u32 = 2
+pub fn press(me: Option<objc.Id>, phase: u32, p: objc.Point, clicks: u32, extends: bool) needs { host.side.All, std.Unsafe } {
+    let s = SHEET.state(me)
+    let line = std.num.min(std.num.max((p.y / s.row).floor(), 0.0), (std.num.max(s.now.lines, 1) - 1).to_f64())
+    let d = host.C.VeinBytes()
+    host.C.VwU32(d, phase)
+    host.C.VwU32(d, line.to_u32())
+    host.C.VwU32(d, s.now.gone)
+    host.C.VwF32(d, std.num.min(std.num.max((p.x - s.left) / s.cell, 0.0), 1e6).to_f32())
+    host.C.VwU32(d, std.num.max(clicks, 1))
+    host.C.VwU32(d, if extends { 1 } else { 0 })
+    tell(me, 6705, d)
+}

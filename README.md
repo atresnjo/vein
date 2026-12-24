@@ -1,0 +1,144 @@
+# Vein
+
+Vein is to [Blood](https://blood-lang.org) what React Native is to TypeScript: you write your app in Blood, and it shows real
+UIKit and AppKit views on iPhone and Mac. You describe the window from the app's state, and Vein changes the views on the
+screen to match.
+
+Vein and Blood are both young: expect things to change and to break.
+
+## How it compares to React Native
+
+What is alike:
+
+- You describe the interface in code. When the state changes, Vein compares the new description with the last one and changes
+  only the views that differ.
+- Switches, sliders, date pickers, text fields, menus, scrolling and an iPhone's navigation are the system's own.
+- You lay out boxes with flexbox and style them yourself.
+- `bin/vein dev` shows every save in the running app, on the Mac and in the iPhone simulator.
+
+What differs:
+
+- An app is pure Blood, compiled to machine code. No JavaScript engine runs it, and there is no bridge to one.
+- The host, the part that talks to UIKit and AppKit, is Blood too. There is no Objective-C or Swift in it.
+- It runs on iPhone and Mac only, not on Android.
+- Vein draws some things itself: charts, drawings, formulas, the code editor's text, and on the Mac also plain text.
+- It is young, and there are far fewer libraries.
+
+Vein is a project of its own, not connected with React Native.
+
+## What you need
+
+- A Mac with Apple silicon
+- [Blood](https://blood-lang.org) 0.0.19
+- Xcode, for its compiler tools, its simulator and signing
+
+Apps run on macOS 15 and iOS 17 or later. `bin/vein doctor` checks the tools.
+
+## Make an app and run it
+
+```sh
+git clone https://github.com/atresnjo/vein.git && cd vein
+bin/vein new hello              # makes apps/hello
+bin/vein dev hello              # runs it on the Mac and shows every save
+bin/vein run hello              # builds and opens it on the Mac
+bin/vein run hello --ios        # the same on the simulator that is open
+bin/vein run hello --device     # the same on a connected iPhone
+bin/vein build hello            # only builds, and prints where the app is
+```
+
+For an iPhone, put your Apple team in `apps/hello/vein.conf`, as `TEAM=<your team id>`. The certificate and the provisioning
+profile have to be on this Mac.
+
+`bin/vein help` lists the other commands, such as `package` for a disk image and `library` for a framework.
+
+## An example
+
+This is all of `apps/counter/counter.blood`:
+
+```blood
+namespace counter
+
+pub enum Msg { Add, Reset }
+pub struct State { count: u64 = 0 }
+
+pub fn init(mut _s: State, mut _c: vein.Cmds<Msg>) {}
+
+pub fn view(s: State, mut v: vein.View<Msg>) {
+    v.col("root", vein.Style { h: .Fill, gap: 16.0, align: .Center, justify: .Center, bg: vein.WINDOW }) { mut v =>
+        v.text("${s.count}", vein.Style { font: vein.font(64.0, 700) })
+        v.row("buttons", vein.Style { gap: 8.0 }) { mut v =>
+            v.primary("add", "Add one", vein.Style {}, .Add)
+            v.button("reset", "Reset", vein.Style { disabled: s.count == 0 }, .Reset)
+        }
+    }
+}
+
+pub fn on(mut s: State, move msg: Msg, mut _c: vein.Cmds<Msg>) {
+    match msg {
+        .Add => s.count += 1
+        .Reset => s.count = 0
+    }
+}
+
+// What the native host calls.
+@export("vein_open") pub fn vein_open() -> u64 { vein.open<State, Msg>(State {}) }
+@export("vein_take") pub fn vein_take(app: u64, mut out: [u8]) -> u64 { vein.take<State, Msg>(app, mut out) }
+@export("vein_send") pub fn vein_send(app: u64, events: [u8]) -> u64 {
+    provide { vein.HostText, vein.Measure.Native } { vein.send<State, Msg>(app, events, init, view, on) }
+}
+```
+
+`State` is what the app knows. `Msg` is what can happen. `view` describes the window, and `on` changes the state.
+
+## Settings of an app
+
+`vein.conf` in the app's folder has its name, ID, version and window size. Two more are for what the system guards:
+
+- `USES` names the parts the app needs: `video`, `web`, `map`, `camera`, `microphone`, `photos`, `location`, `speech`,
+  `push`, `motion`.
+- `PLIST` is XML for `Info.plist`, such as the text the system shows when it asks for the camera.
+
+`apps/gallery/vein.conf` uses both.
+
+## Tests and checks
+
+`bin/vein test` runs the tests without a window, in a few seconds. `bin/vein check` (about a minute) builds the Gallery for
+development and drives it off the screen: it opens every page of `apps/gallery/checks`, looks for the texts that line
+names in the accessibility tree, and does the steps below it, such as Shift and the arrows by emoji in the code editor, a
+drag with a tick, jumps to a list's ends, sheets, menus and links. It also has the running app check every method the host
+adds against the types Apple declares, and every message with fixed types against the methods of that name. It fails on a
+crash, a hang, a missing text or a check that does not fit, and names the page and step. `bin/vein check --ios` does the
+same in the booted simulator (or `VEIN_SIM`), also right to left and with Reduce Motion, before a release; while it runs,
+the simulator's apps tell assistive technology of their native controls, as they do once something asks. A new page needs
+one line in `apps/gallery/checks`: its name, `:`, and texts it shows, between `|`.
+
+## What is where
+
+| Folder | What |
+|---|---|
+| `vein/` | boxes, text, lists, layout, events, motion |
+| `native/` | the system's own controls |
+| `base/` | controls you can style yourself, tables, editors, Markdown |
+| `plot/` | charts |
+| `system/`, `desktop/`, `mobile/` | files, network, menus, camera and other things of the system |
+| `i18n/` | texts in several languages |
+| `host/` | the part that makes the views |
+| `objc/`, `apple/` | Apple's frameworks, for Blood |
+| `apps/` | example apps; `gallery` shows the components |
+
+## More
+
+- [An app in another app](docs/embedding.md)
+- [Texts in several languages](docs/translations.md)
+- [Views from right to left](docs/direction.md)
+- [How the host works](docs/blood-host.md)
+- [Changing Vein](docs/contributing.md)
+
+## Credits
+
+Vein is highly inspired by [nsh](https://github.com/longbridge/nsh) and its approach, and takes many ideas from it. Some parts
+are translated from its code; see [THIRD_PARTY.md](THIRD_PARTY.md).
+
+## License
+
+Vein is under the [MIT License](LICENSE). The parts listed in [THIRD_PARTY.md](THIRD_PARTY.md) keep their own licenses.

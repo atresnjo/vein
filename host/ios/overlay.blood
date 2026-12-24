@@ -1,0 +1,1053 @@
+/// Overlays on iOS and iPadOS: content in a window of its own above the scene's, so above presented sheets too,
+/// placed against its anchor inside the safe area and above the keyboard. Touches outside go on to what is under
+/// them unless the overlay is modal. Also where the keyboard is, for sheets and windows, and Escape.
+namespace host.ios.overlay
+
+const HERE: u32 = 0
+const TOUCHED: u32 = 1
+const CENTER: u32 = 2
+const EDGE: u32 = 3
+
+const BOTTOM: u32 = 0
+const TOP: u32 = 1
+const RIGHT: u32 = 2
+const LEFT: u32 = 3
+const OVER: u32 = 4
+
+const FLIP: u32 = 1
+const MODAL: u32 = 4
+const DISMISS: u32 = 8
+const PASSIVE: u32 = 16
+const SWIPE: u32 = 32
+const MATERIAL: u32 = 64
+
+const OUTSIDE: u32 = 1
+const ESCAPE: u32 = 2
+const SWIPED: u32 = 3
+
+const ON_DISMISS: u32 = 4
+const ON_PLACED: u32 = 13
+
+const NONE: u32 = 0xFFFF_FFFF
+
+/// Sees where every touch in its window goes down, and takes none.
+@derive(Copy) struct Watch { priv unused: u32 }
+const WATCH: objc.Kind<Watch> = objc.kind("VeinTouchWatch")
+/// Where an overlay is described: it closes with its anchor, which `forget:` tells it.
+@derive(Copy) struct Mark { priv overlay: objc.Weak }
+const MARK: objc.Kind<Mark> = objc.kind("VeinMark")
+/// An overlay's content. Its empty parts take touches, unless it is passive.
+@derive(Copy) struct Box { priv overlay: objc.Weak }
+const BOX: objc.Kind<Box> = objc.kind("VeinOverlayBox")
+@derive(Copy) struct Window { priv unused: u32 }
+const WINDOW: objc.Kind<Window> = objc.kind("VeinOverlayWindow")
+/// Takes the keyboard's Escape while its window is key, and leaves the status bar and rotation to the scene.
+@derive(Copy) struct Root { priv unused: u32 }
+const ROOT: objc.Kind<Root> = objc.kind("VeinOverlayRoot")
+@derive(Copy) struct Tick { priv unused: u32 }
+const TICK: objc.Kind<Tick> = objc.kind("VeinFollowTick")
+
+/// Every overlay of a scene, in a window above the scene's own. Touches that miss them go to the windows below.
+@derive(Copy) struct Layer {
+    /// Bottom to top.
+    priv overlays: objc.Strong
+    /// The window it belongs to: UIKit puts it in there only when that first shows.
+    priv home: objc.Weak
+    /// The key window before the overlays took the keyboard.
+    priv gave: objc.Weak
+    /// How much is drawn over it that is not a view (passage.h).
+    priv held: u64
+    priv seen: f64
+    priv swallow: bool
+    /// Takes the touches that only close an overlay.
+    priv sink: objc.Strong
+}
+const LAYER: objc.Kind<Layer> = objc.kind("VeinLayer")
+
+@derive(Copy) struct Overlay {
+    priv slot: u32
+    priv flags: u32
+    priv anchor: u32
+    priv side: u32
+    priv align: u32
+    priv placed: u32
+    /// The side reported last, NONE for the one asked.
+    priv told: u32
+    priv gap: f64
+    priv margin: f64
+    priv size: objc.Size
+    priv point: objc.Point
+    priv drag: objc.Point
+    priv at: objc.Rect
+    priv fling: f64
+    priv shown: bool
+    priv hidden: bool
+    priv gone: bool
+    priv box: objc.Strong
+    priv mark: objc.Strong
+    priv backdrop: objc.Strong
+    priv material: objc.Strong
+    priv pan: objc.Strong
+    priv layer_: objc.Weak
+    /// A node inside that takes the material along as it moves.
+    priv carrier: objc.Weak
+    /// Had the focus before Tab went into it.
+    priv back: objc.Weak
+    /// Had VoiceOver's before it opened.
+    priv before: objc.Weak
+}
+const OVERLAY: objc.Kind<Overlay> = objc.kind("VeinOverlay")
+
+/// The docked keyboard in screen coordinates; null while hidden or floating.
+const KEYBOARD: objc.Fixed<objc.Rect> = objc.fixed("ios.overlay.keyboard")
+const FIRST: objc.Fixed<objc.Weak> = objc.fixed("ios.overlay.first")
+/// Where the last touch went down, in screen coordinates.
+const TOUCH: objc.Fixed<objc.Point> = objc.fixed("ios.overlay.touch")
+/// The overlays' window of each scene.
+const WINDOWS: objc.Fixed<objc.Strong> = objc.fixed("ios.overlay.windows")
+@derive(Copy) struct Followers { priv all: objc.Strong, priv ticker: objc.Strong }
+const FOLLOWERS: objc.Fixed<Followers> = objc.fixed("ios.overlay.followers")
+
+pub fn load() needs { host.ios.All, std.Unsafe } {
+    objc.Add.vo(ios.UIResponder(), c"veinFirst:", { me, _, _ => FIRST.set(objc.weak(me)) })
+
+    let t = WATCH.begin(c"VeinTouchWatch", ios.UIGestureRecognizer())
+    objc.adopt(t, c"UIGestureRecognizerDelegate")
+    objc.Add.o(t, c"init", { me, _ => watch_made(me) })
+    objc.Add.voo(t, c"touchesBegan:withEvent:", { me, _, touches, _e => went_down(me, touches) })
+    objc.Add.boo(t, c"gestureRecognizer:shouldRecognizeSimultaneouslyWithGestureRecognizer:", { _, _, _g, _o => true })
+    WATCH.done(t)
+
+    let w = WINDOW.begin(c"VeinOverlayWindow", ios.UIWindow())
+    objc.Add.opo(w, c"hitTest:withEvent:", { me, _, move p, e => window_hit(me, p, e) })
+    WINDOW.done(w)
+
+    let c = ROOT.begin(c"VeinOverlayRoot", ios.UIViewController())
+    objc.Add.v(c, c"loadView", { me, _ => ios.UIKit.set_view(me, LAYER.make()) })
+    objc.Add.o(c, c"keyCommands", { _, _ => escape_and_tab(c"veinOverlayEscape:") })
+    objc.Add.vo(c, c"veinOverlayEscape:", { me, _, _c => escaped(me) })
+    objc.Add.voo(c, c"pressesBegan:withEvent:", { me, _, presses, e => pressed(me, presses, e) })
+    objc.Add.i(c, c"preferredStatusBarStyle", { me, _ => ios.UIKit.preferred_status_bar_style(front(me)) })
+    objc.Add.b(c, c"prefersStatusBarHidden", { me, _ => ios.UIKit.prefers_status_bar_hidden(front(me)) })
+    objc.Add.u(c, c"supportedInterfaceOrientations", { me, _ => turns(me) })
+    ROOT.done(c)
+
+    let l = LAYER.begin(c"VeinLayer", ios.UIView())
+    objc.Add.or(l, c"initWithFrame:", { me, _, move r => layer_made(me, r) })
+    objc.Add.opo(l, c"hitTest:withEvent:", { me, _, move p, e => layer_hit(me, p, e) })
+    objc.Add.v(l, c"layoutSubviews", { me, _ => laid_out(me) })
+    objc.Add.v(l, c"safeAreaInsetsDidChange", { me, _ => insets_changed(me) })
+    LAYER.done(l)
+
+    let m = MARK.begin(c"VeinMark", ios.UIView())
+    objc.Add.or(m, c"initWithFrame:", { me, _, move r => mark_made(me, r) })
+    objc.Add.v(m, c"veinGone v@:", { me, _ => anchor_gone(MARK.state(me).overlay.get()) })
+    MARK.done(m)
+
+    let b = BOX.begin(c"VeinOverlayBox", host.C.VeinClass(c"VeinBox"))
+    objc.Add.opo(b, c"hitTest:withEvent:", { me, _, move p, e => box_hit(me, p, e) })
+    objc.Add.b(b, c"accessibilityPerformEscape", { me, _ => escape_from(of(me)) })
+    BOX.done(b)
+
+    let k = TICK.begin(c"VeinFollowTick", objc.NSObject())
+    objc.Add.vo(objc.meta(k), c"tick:", { _, _, _l => tick() })
+    TICK.done(k)
+
+    let o = OVERLAY.begin(c"VeinOverlay", objc.NSObject())
+    objc.adopt(o, c"VeinHolder")
+    objc.adopt(o, c"UIGestureRecognizerDelegate")
+    objc.Add.okk(o, c"initWithSlot:parent:", { me, _, slot, parent => made(me, slot, parent) })
+    objc.Add.o(o, c"veinInside", { me, _ => OVERLAY.state(me).box.get() })
+    objc.Add.vc(o, c"veinPaint:", { me, _, paint => painted(me, paint) })
+    objc.Add.vr(o, c"veinFrame:", { me, _, move r => framed(me, r) })
+    objc.Add.v(o, c"veinGone", { me, _ => gone(me) })
+    objc.Add.bo(o, c"gestureRecognizerShouldBegin:", { me, _, g => swipes(me, g) })
+    objc.Add.vo(o, c"panned:", { me, _, g => panned(me, g) })
+    OVERLAY.done(o)
+
+    KEYBOARD.set(apple.CGRectNull())
+    host.C.VeinOnKind(host.K_OVERLAY, OVERLAY.find())
+    host.C.VeinOnFacet(9, objc.many(host.Make.vkod({ _, o, move r => if OVERLAY.has(o) { set(o, r) } })))
+    // `base.carries_material`: the node takes its overlay's material along.
+    host.C.VeinOnFacet(411, objc.many(host.Make.vkod({ slot, _, move r => carries(slot, r.at != 0) })))
+    hears(ios.UIKeyboardWillChangeFrameNotification(), objc.many(objc.Many.vo({ n => keyboard_moved(n) })))
+    hears(ios.UITextFieldTextDidBeginEditingNotification(), objc.many(objc.Many.vo({ _ => editing() })))
+    hears(ios.UITextViewTextDidBeginEditingNotification(), objc.many(objc.Many.vo({ _ => editing() })))
+    hears(ios.UIWindowDidBecomeKeyNotification(), objc.many(objc.Many.vo({ n => watch_touches(apple.Foundation.object(n)) })))
+}
+fn hears(name: Option<objc.Id>, block: Option<objc.Block<fn(Option<objc.Id>) -> ()>>) needs { host.ios.All, std.Unsafe } {
+    let _ = apple.Foundation.add_observer_for_name_object_queue_using_block(apple.Foundation.default_center(apple.NSNotificationCenter()), name, .None, apple.Foundation.main_queue(apple.NSOperationQueue()), block)
+}
+
+fn count(l: Option<objc.Id>) -> u64 needs { host.ios.All } { apple.Foundation.count(l) }
+fn at(l: Option<objc.Id>, i: u64) -> Option<objc.Id> needs { host.ios.All } { apple.Foundation.object_at_index(l, i) }
+fn copied(l: Option<objc.Id>) -> Option<objc.Id> needs { host.ios.All } { objc.own(apple.Foundation.copy(l)) }
+fn right(r: objc.Rect) -> f64 { r.x + r.w }
+fn bottom(r: objc.Rect) -> f64 { r.y + r.h }
+fn point(x: f64, y: f64) -> objc.Point { objc.Point { x, y } }
+fn rect(x: f64, y: f64, w: f64, h: f64) -> objc.Rect { objc.Rect { x, y, w, h } }
+fn conforms(o: Option<objc.Id>, protocol_: std.ffi.CStr) -> bool needs { host.ios.All } { apple.Foundation.conforms_to_protocol(o, objc.Rt.objc_getProtocol(protocol_)) }
+
+// --- The keyboard
+
+/// The keyboard in `v`'s coordinates.
+fn keyboard_in(v: Option<objc.Id>, scene: Option<objc.Id>) -> objc.Rect needs { host.ios.All, std.Unsafe } {
+    ios.UIKit.convert_rect_from_coordinate_space(v, KEYBOARD.get(), ios.UIKit.coordinate_space(ios.UIKit.screen(scene)))
+}
+fn no_keyboard() -> bool needs { host.ios.All, std.Unsafe } { apple.CoreGraphics.CGRectIsNull(KEYBOARD.get()) }
+
+/// How much of `v`'s bottom the keyboard covers.
+pub fn keyboard_over(v: Option<objc.Id>) -> f64 needs { host.ios.All, std.Unsafe } {
+    let scene = ios.UIKit.window_scene(ios.UIKit.window(v))
+    if no_keyboard() || scene is .None { return 0.0 }
+    let (k, b) = (keyboard_in(v, scene), ios.UIKit.bounds(v))
+    if apple.CoreGraphics.CGRectIntersectsRect(b, k) { (bottom(b) - apple.CoreGraphics.CGRectGetMinY(k)).max(0.0) } else { 0.0 }
+}
+@export("VeinKeyboardOver") pub fn keyboard_over_c(v: Option<objc.Id>) -> f64 { provide { std.Unsafe } { provide { host.ios.All } { keyboard_over(v) } } }
+
+/// How far the keyboard reaches over `v`'s bottom edge, also while `v` slides in from the side.
+pub fn keyboard_above(v: Option<objc.Id>) -> f64 needs { host.ios.All, std.Unsafe } {
+    let scene = ios.UIKit.window_scene(ios.UIKit.window(v))
+    if no_keyboard() || scene is .None { return 0.0 }
+    let b = ios.UIKit.bounds(v)
+    (bottom(b) - apple.CoreGraphics.CGRectGetMinY(keyboard_in(v, scene))).max(0.0).min(b.h)
+}
+
+/// Runs `block` once every observer has seen the keyboard's change, along the keyboard's own animation.
+pub fn along_keyboard(n: Option<objc.Id>, block: Option<objc.Id>) needs { host.ios.All, std.Unsafe } {
+    let info = apple.Foundation.user_info(n)
+    let secs = apple.Foundation.double_value(apple.Foundation.object_for_key(info, ios.UIKeyboardAnimationDurationUserInfoKey()))
+    let curve = apple.Foundation.unsigned_integer_value(apple.Foundation.object_for_key(info, ios.UIKeyboardAnimationCurveUserInfoKey()))
+    let kept = objc.strong(block)
+    objc.on_main(objc.Once.v({ => run_along(kept, secs, curve) }))
+}
+@export("VeinAlongKeyboard") pub fn along_keyboard_c(n: Option<objc.Id>, block: Option<objc.Id>) { provide { std.Unsafe } { provide { host.ios.All } { along_keyboard(n, block) } } }
+fn run_along(block: objc.Strong, secs: f64, curve: u64) needs { host.ios.All, std.Unsafe } {
+    if secs <= 0.0 { objc.call_v(block.get()); return }
+    ios.UIKit.animate_with_duration_delay_options_animations_completion(ios.UIView(), secs, 0.0, (curve << 16) | ios.UIViewAnimationOptionBeginFromCurrentState, objc.many(objc.Many.v({ => objc.call_v(block.get()) })), .None)
+}
+
+fn keyboard_moved(n: Option<objc.Id>) needs { host.ios.All, std.Unsafe } {
+    let end = ios.UIKit.cg_rect_value(apple.Foundation.object_for_key(apple.Foundation.user_info(n), ios.UIKeyboardFrameEndUserInfoKey()))
+    let screen = ios.UIKit.bounds(ios.UIKit.main_screen(ios.UIScreen()))
+    let docked = end.h > 0.0 && bottom(end) >= bottom(screen) - 1.0 && end.y < bottom(screen) - 1.0
+    KEYBOARD.set(if docked { end } else { apple.CGRectNull() })
+    along_keyboard(n, objc.object(objc.many(objc.Many.v({ => kept_clear() }))))
+}
+fn kept_clear() needs { host.ios.All, std.Unsafe } {
+    host.ios.C.VeinPagesKeyboard()
+    let all = every()
+    for i in 0..count(all) { place(at(all, i)) }
+    reveal_typing()
+}
+fn editing() needs { host.ios.All, std.Unsafe } { objc.on_main(objc.Once.v({ => reveal_moving() })) }
+fn reveal_moving() needs { host.ios.All, std.Unsafe } { ios.UIKit.animate_with_duration_animations(ios.UIView(), 0.25, objc.many(objc.Many.v({ => reveal_typing() }))) }
+
+pub fn first_responder() -> Option<objc.Id> needs { host.ios.All, std.Unsafe } {
+    FIRST.set(objc.weak(.None))
+    let _ = ios.UIKit.send_action_to_from_for_event(ios.UIKit.shared_application(ios.UIApplication()), objc.sel(c"veinFirst:"), .None, .None, .None)
+    FIRST.get().get()
+}
+@export("VeinFirstResponder") pub fn first_responder_c() -> Option<objc.Id> { provide { std.Unsafe } { provide { host.ios.All } { first_responder() } } }
+
+/// Scrolls the nearest scroll view around the field being typed in so that the keyboard leaves it visible, also when
+/// it went out above. What is taller than the room left, such as an editor in landscape, shows its caret instead.
+pub fn reveal_typing() needs { host.ios.All, std.Unsafe } {
+    let f = first_responder()
+    if !objc.is_kind(f, ios.UIView()) || !conforms(f, c"UIKeyInput") || no_keyboard() { return }
+    let w = ios.UIKit.window(f)
+    if w is .None { return }
+    let k = keyboard_in(w, ios.UIKit.window_scene(w))
+    let sv = ios.UIKit.superview(f)
+    while !(sv is .None) && (!objc.is_kind(sv, ios.UIScrollView()) || objc.is_kind(sv, ios.UITextView()) || !ios.UIKit.is_scroll_enabled(sv)) { sv = ios.UIKit.superview(sv) }
+    if sv is .None { return }
+    let inset = ios.UIKit.adjusted_content_inset(sv)
+    let bounds = ios.UIKit.bounds(sv)
+    let (seen, want) = (ios.UIKit.convert_rect_to_view(sv, bounds, .None), ios.UIKit.convert_rect_to_view(f, ios.UIKit.bounds(f), .None))
+    let (upper, lower) = (seen.y + inset.top, bottom(seen).min(apple.CoreGraphics.CGRectGetMinY(k)))
+    if want.h + 32.0 > lower - upper && conforms(f, c"UITextInput") {
+        let r = ios.UIKit.selected_text_range(f)
+        let c = if r is .None { apple.CGRectNull() } else { ios.UIKit.caret_rect_for_position(f, ios.UIKit.end(r)) }
+        if !apple.CoreGraphics.CGRectIsNull(c) && !apple.CoreGraphics.CGRectIsInfinite(c) && c.h > 0.0 { want = ios.UIKit.convert_rect_to_view(f, c, .None) }
+    }
+    let over = bottom(want) + 16.0 - lower
+    if over <= 0.0 { over = (want.y - 16.0 - upper).min(0.0) }
+    if over == 0.0 { return }
+    let offset = ios.UIKit.content_offset(sv)
+    let y = (offset.y + over).min((ios.UIKit.content_size(sv).h + inset.bottom - bounds.h).max(-inset.top)).max(-inset.top)
+    // Without an animation, which also stops UIKit's own, started for the field with the keyboard's change.
+    if y != offset.y { ios.UIKit.set_content_offset_animated(sv, point(offset.x, y), false) }
+}
+@export("VeinRevealTyping") pub fn reveal_typing_c() { provide { std.Unsafe } { provide { host.ios.All } { reveal_typing() } } }
+
+// --- The last touch
+
+fn watch_made(it: Option<objc.Id>) -> Option<objc.Id> needs { host.ios.All, std.Unsafe } {
+    let me = ios.UIKit.super_init_with_target_action(it, WATCH.cls(), .None, .None)
+    ios.UIKit.set_cancels_touches_in_view(me, false)
+    ios.UIKit.set_delays_touches_ended(me, false)
+    ios.UIKit.set_delegate(me, me)
+    me
+}
+fn went_down(me: Option<objc.Id>, touches: Option<objc.Id>) needs { host.ios.All, std.Unsafe } {
+    let w = ios.UIKit.window(ios.UIKit.view_(me))
+    let scene = ios.UIKit.window_scene(w)
+    if !(scene is .None) { TOUCH.set(ios.UIKit.convert_point_to_coordinate_space(w, ios.UIKit.location_in_view(apple.Foundation.any_object(touches), w), ios.UIKit.coordinate_space(ios.UIKit.screen(scene)))) }
+    ios.UIKit.set_state(me, ios.UIGestureRecognizerStateFailed)
+}
+fn watch_touches(w: Option<objc.Id>) needs { host.ios.All, std.Unsafe } {
+    let all = ios.UIKit.gesture_recognizers(w)
+    for i in 0..count(all) { if WATCH.has(at(all, i)) { return } }
+    ios.UIKit.add_gesture_recognizer(w, WATCH.make())
+}
+
+// --- The window above a scene's
+
+fn window_hit(me: Option<objc.Id>, p: objc.Point, e: Option<objc.Id>) -> Option<objc.Id> needs { host.ios.All, std.Unsafe } {
+    let v = ios.UIKit.super_hit_test_with_event(me, WINDOW.cls(), p, e)
+    if v == me { .None } else { v }
+}
+
+fn scene_window(scene: Option<objc.Id>) -> Option<objc.Id> needs { host.ios.All, std.Unsafe } {
+    if host.shared.loop.guest() {
+        let w = ios.UIKit.window(ios.UIKit.view_if_loaded(host.ios.C.VeinTheRoot()))
+        if !(w is .None) && ios.UIKit.window_scene(w) == scene { return w }
+    }
+    let all = ios.UIKit.windows(scene)
+    for i in 0..count(all) {
+        let w = at(all, i)
+        if !WINDOW.has(w) && !(ios.UIKit.root_view_controller(w) is .None) { return w }
+    }
+    .None
+}
+/// What is presented over `c` in the end.
+pub fn top_of(c: Option<objc.Id>) -> Option<objc.Id> needs { host.ios.All, std.Unsafe } {
+    let top = c
+    loop {
+        let next = ios.UIKit.presented_view_controller(top)
+        if next is .None || ios.UIKit.is_being_dismissed(next) { return top }
+        top = next
+    }
+}
+fn front_of(scene: Option<objc.Id>) -> Option<objc.Id> needs { host.ios.All, std.Unsafe } { top_of(ios.UIKit.root_view_controller(scene_window(scene))) }
+
+/// The keys of a controller that Escape closes: Escape, before the system's use of it, and Tab.
+pub fn escape_and_tab(action: std.ffi.CStr) -> Option<objc.Id> needs { host.ios.All, std.Unsafe } {
+    apple.Foundation.array_by_adding_objects_from_array(apple.Foundation.array_with_object(apple.NSArray(), escape_key(action)), host.ios.C.VeinTabKeys())
+}
+pub fn escape_key(action: std.ffi.CStr) -> Option<objc.Id> needs { host.ios.All, std.Unsafe } {
+    let c = ios.UIKit.key_command_with_input_modifier_flags_action(ios.UIKeyCommand(), ios.UIKeyInputEscape(), 0, objc.sel(action))
+    ios.UIKit.set_wants_priority_over_system_behavior(c, true)
+    c
+}
+fn escaped(me: Option<objc.Id>) needs { host.ios.All, std.Unsafe } { let _ = escape(ios.UIKit.window(ios.UIKit.view_(me))) }
+fn pressed(me: Option<objc.Id>, presses: Option<objc.Id>, e: Option<objc.Id>) needs { host.ios.All, std.Unsafe } {
+    let rest = host.ios.C.VeinIdleKeys(me, presses)
+    if count(rest) > 0 { ios.UIKit.super_presses_began_with_event(me, ROOT.cls(), rest, e) }
+}
+fn front(me: Option<objc.Id>) -> Option<objc.Id> needs { host.ios.All, std.Unsafe } { front_of(ios.UIKit.window_scene(ios.UIKit.window(ios.UIKit.view_(me)))) }
+fn turns(me: Option<objc.Id>) -> u64 needs { host.ios.All, std.Unsafe } {
+    let f = front(me)
+    if f is .None { ios.UIInterfaceOrientationMaskAll } else { ios.UIKit.supported_interface_orientations(f) }
+}
+
+fn layer_in(w: Option<objc.Id>) -> Option<objc.Id> needs { host.ios.All, std.Unsafe } { ios.UIKit.view_(ios.UIKit.root_view_controller(w)) }
+/// The overlays of `scene`, nil before its first.
+fn layer_at(scene: Option<objc.Id>) -> Option<objc.Id> needs { host.ios.All, std.Unsafe } { layer_in(apple.Foundation.object_for_key(WINDOWS.get().get(), scene)) }
+fn overlays_in(l: Option<objc.Id>) -> Option<objc.Id> needs { host.ios.All, std.Unsafe } { if l is .None { .None } else { LAYER.state(l).overlays.get() } }
+
+pub fn layer_for(scene: Option<objc.Id>) -> Option<objc.Id> needs { host.ios.All, std.Unsafe } {
+    if scene is .None { return .None }
+    if WINDOWS.get().get() is .None { WINDOWS.set(objc.strong(apple.Foundation.weak_to_strong_objects_map_table(apple.NSMapTable()))) }
+    let had = layer_at(scene)
+    if !(had is .None) { return had }
+    let w = objc.own(ios.UIKit.init_with_window_scene(objc.alloc(WINDOW.find()), scene))
+    host.ios.C.VeinUpright(w)
+    ios.UIKit.set_window_level(w, ios.UIWindowLevelNormal() + 1.0)
+    ios.UIKit.set_root_view_controller(w, ROOT.make())
+    ios.UIKit.set_hidden(w, true)
+    let l = layer_in(w)
+    let home = objc.weak(w)
+    LAYER.edit(l, { mut s => s.home = home })
+    ios.UIKit.set_frame(l, ios.UIKit.bounds(w))
+    watch_touches(w)
+    apple.Foundation.set_object_for_key(WINDOWS.get().get(), w, scene)
+    l
+}
+@export("VeinOverlays") pub fn overlays_c(scene: Option<objc.Id>) -> Option<objc.Id> { provide { std.Unsafe } { provide { host.ios.All } { layer_for(scene) } } }
+
+pub fn hold_front(l: Option<objc.Id>, on: bool) needs { host.ios.All, std.Unsafe } {
+    if l is .None { return }
+    if !on && LAYER.state(l).held == 0 { return }
+    LAYER.edit(l, { mut s => if on { s.held += 1 } else { s.held -= 1 } })
+    let home = LAYER.state(l).home.get()
+    if on && ios.UIKit.is_hidden(home) { ios.UIKit.set_hidden(home, false); ios.UIKit.layout_if_needed(home) }
+    if !on { settle(l) }
+}
+@export("VeinHoldFront") pub fn hold_front_c(front: Option<objc.Id>, on: bool) { provide { std.Unsafe } { provide { host.ios.All } { hold_front(front, on) } } }
+
+/// Every open overlay as they are now, for what may close some of them.
+fn every() -> Option<objc.Id> needs { host.ios.All, std.Unsafe } {
+    let found = objc.make(apple.NSMutableArray())
+    let all = apple.Foundation.all_objects(apple.Foundation.object_enumerator(WINDOWS.get().get()))
+    for i in 0..count(all) { apple.Foundation.add_objects_from_array(found, overlays_in(layer_in(at(all, i)))) }
+    found
+}
+
+// --- Which is in which
+
+/// The overlay whose content `v` is.
+fn of(v: Option<objc.Id>) -> Option<objc.Id> needs { host.ios.All, std.Unsafe } { if BOX.has(v) { BOX.state(v).overlay.get() } else { .None } }
+/// The node an overlay is described in.
+fn anchor_of(o: Option<objc.Id>) -> Option<objc.Id> needs { host.ios.All, std.Unsafe } { if o is .None { .None } else { ios.UIKit.superview(OVERLAY.state(o).mark.get()) } }
+
+/// What `v` is in: for an overlay's content the node it is described in.
+pub fn outward(v: Option<objc.Id>) -> Option<objc.Id> needs { host.ios.All, std.Unsafe } { if BOX.has(v) { anchor_of(of(v)) } else { ios.UIKit.superview(v) } }
+@export("VeinOutward") pub fn outward_c(v: Option<objc.Id>) -> Option<objc.Id> { provide { std.Unsafe } { provide { host.ios.All } { outward(v) } } }
+
+/// The overlay `v` is in.
+fn around(v: Option<objc.Id>) -> Option<objc.Id> needs { host.ios.All, std.Unsafe } {
+    let up = v
+    while !(up is .None) && !BOX.has(up) { up = ios.UIKit.superview(up) }
+    of(up)
+}
+/// The backdrop of the overlay `v` is in.
+pub fn backdrop(v: Option<objc.Id>) -> Option<objc.Id> needs { host.ios.All, std.Unsafe } {
+    let o = around(v)
+    if o is .None { .None } else { OVERLAY.state(o).backdrop.get() }
+}
+@export("VeinBackdrop") pub fn backdrop_c(v: Option<objc.Id>) -> Option<objc.Id> { provide { std.Unsafe } { provide { host.ios.All } { backdrop(v) } } }
+
+fn modal(s: Overlay) -> bool { !s.gone && s.flags & MODAL != 0 && s.flags & PASSIVE == 0 }
+fn takes_escape(s: Overlay) -> bool { !s.gone && (s.flags & DISMISS != 0 || s.flags & (MODAL | PASSIVE) == MODAL) }
+
+pub fn is_modal(v: Option<objc.Id>) -> bool needs { host.ios.All, std.Unsafe } {
+    let o = of(v)
+    !(o is .None) && modal(OVERLAY.state(o))
+}
+@export("VeinIsModal") pub fn is_modal_c(v: Option<objc.Id>) -> bool { provide { std.Unsafe } { provide { host.ios.All } { is_modal(v) } } }
+
+/// The content of the modal overlay on top.
+pub fn top_modal(scene: Option<objc.Id>) -> Option<objc.Id> needs { host.ios.All, std.Unsafe } {
+    let all = overlays_in(layer_at(scene))
+    let n = count(all)
+    for i in 0..n {
+        let s = OVERLAY.state(at(all, n - 1 - i))
+        if modal(s) { return s.box.get() }
+    }
+    .None
+}
+@export("VeinTopModal") pub fn top_modal_c(scene: Option<objc.Id>) -> Option<objc.Id> { provide { std.Unsafe } { provide { host.ios.All } { top_modal(scene) } } }
+
+/// The overlays open on `anchor` that Tab goes into, in the order they opened.
+pub fn plates_on(anchor: Option<objc.Id>) -> Option<objc.Id> needs { host.ios.All, std.Unsafe } {
+    let found = objc.make(apple.NSMutableArray())
+    let all = every()
+    for i in 0..count(all) {
+        let o = at(all, i)
+        let s = OVERLAY.state(o)
+        if anchor_of(o) == anchor && !s.gone && s.flags & (MODAL | PASSIVE) == 0 { apple.Foundation.add_object(found, s.box.get()) }
+    }
+    found
+}
+@export("VeinPlatesOn") pub fn plates_on_c(anchor: Option<objc.Id>) -> Option<objc.Id> { provide { std.Unsafe } { provide { host.ios.All } { plates_on(anchor) } } }
+
+/// Tab went from `from_` to `v`: an overlay it went into gives the focus back when it closes.
+pub fn went_into(v: Option<objc.Id>, from_: Option<objc.Id>) needs { host.ios.All, std.Unsafe } {
+    let all = every()
+    for i in 0..count(all) {
+        let o = at(all, i)
+        let box = OVERLAY.state(o).box.get()
+        if !ios.UIKit.is_descendant_of_view(v, box) || ios.UIKit.is_descendant_of_view(from_, box) { continue }
+        let back = objc.weak(from_)
+        OVERLAY.edit(o, { mut s => s.back = back })
+    }
+}
+@export("VeinWentInto") pub fn went_into_c(v: Option<objc.Id>, from_: Option<objc.Id>) { provide { std.Unsafe } { provide { host.ios.All } { went_into(v, from_) } } }
+
+/// The keyboard goes to the window of what took the focus.
+pub fn take_keyboard(w: Option<objc.Id>) needs { host.ios.All, std.Unsafe } {
+    if w is .None || ios.UIKit.is_key_window(w) { return }
+    if WINDOW.has(w) {
+        let all = ios.UIKit.windows(ios.UIKit.window_scene(w))
+        for i in 0..count(all) { if ios.UIKit.is_key_window(at(all, i)) { gives(layer_in(w), at(all, i)) } }
+    }
+    ios.UIKit.make_key_window(w)
+}
+@export("VeinTakeKeyboard") pub fn take_keyboard_c(w: Option<objc.Id>) { provide { std.Unsafe } { provide { host.ios.All } { take_keyboard(w) } } }
+fn gives(l: Option<objc.Id>, w: Option<objc.Id>) needs { host.ios.All, std.Unsafe } {
+    let gave = objc.weak(w)
+    LAYER.edit(l, { mut s => s.gave = gave })
+}
+
+/// Escape in a window: the top overlay that listens to it, else the sheet or page in front. In each, what has the
+/// focus and takes the key comes first.
+pub fn escape(w: Option<objc.Id>) -> bool needs { host.ios.All, std.Unsafe } {
+    let scene = ios.UIKit.window_scene(w)
+    let focused = first_responder()
+    if !objc.is_kind(focused, ios.UIView()) { focused = .None }
+    let all = copied(overlays_in(layer_at(scene)))
+    let n = count(all)
+    for i in 0..n {
+        let o = at(all, n - 1 - i)
+        let s = OVERLAY.state(o)
+        if !takes_escape(s) { continue }
+        if ios.UIKit.is_descendant_of_view(focused, s.box.get()) && host.ios.C.VeinBubble(focused, objc.lit(c"esc")) { return true }
+        if escape_from(o) || s.flags & MODAL != 0 { return true }
+    }
+    if !(focused is .None) && host.ios.C.VeinBubble(focused, objc.lit(c"esc")) { return true }
+    let top = front_of(scene)
+    objc.responds(top, c"veinCancel") && host.ios.Own.vein_cancel(top)
+}
+@export("VeinEscape") pub fn escape_c(w: Option<objc.Id>) -> bool { provide { std.Unsafe } { provide { host.ios.All } { escape(w) } } }
+
+// --- The layer
+
+fn layer_made(it: Option<objc.Id>, r: objc.Rect) -> Option<objc.Id> needs { host.ios.All, std.Unsafe } {
+    let me = ios.UIKit.super_init_with_frame(it, LAYER.cls(), r)
+    if me is .None { return me }
+    let (all, sink) = (objc.make(apple.NSMutableArray()), objc.make(ios.UIView()))
+    LAYER.edit(me, { mut s => s.overlays = objc.strong(all); s.sink = objc.strong(sink) })
+    ios.UIKit.add_subview(me, sink)
+    me
+}
+fn layer_hit(me: Option<objc.Id>, p: objc.Point, e: Option<objc.Id>) -> Option<objc.Id> needs { host.ios.All, std.Unsafe } {
+    let hit = ios.UIKit.super_hit_test_with_event(me, LAYER.cls(), p, e)
+    // Assistive technology asks without an event, which is no touch.
+    let touch = !(e is .None) && ios.UIKit.type_(e) == ios.UIEventTypeTouches
+    if touch && ios.UIKit.timestamp(e) != LAYER.state(me).seen {
+        let when_ = ios.UIKit.timestamp(e)
+        LAYER.edit(me, { mut s => s.seen = when_ })
+        let swallow = touched(me, p)
+        LAYER.edit(me, { mut s => s.swallow = swallow })
+    }
+    if hit != me && !(hit is .None) { return hit }
+    let s = LAYER.state(me)
+    if touch && s.swallow { s.sink.get() } else { .None }
+}
+/// A touch went down: overlays it is outside of hear so, from the top, down to the first modal one. Touches
+/// elsewhere go on to what is under them; one on the anchor of an overlay that heard it only closes it, so a
+/// trigger does not open it again.
+fn touched(me: Option<objc.Id>, p: objc.Point) -> bool needs { host.ios.All, std.Unsafe } {
+    let swallow = false
+    let all = overlays_in(me)
+    let n = count(all)
+    for i in 0..n {
+        let o = at(all, n - 1 - i)
+        let s = OVERLAY.state(o)
+        if s.gone || s.flags & PASSIVE != 0 { continue }
+        if holds(o, p) { return swallow }
+        if s.flags & DISMISS != 0 {
+            let kept = objc.strong(o)
+            objc.on_main(objc.Once.v({ => outside(kept.get()) }))
+            swallow = swallow || (s.anchor == HERE && apple.CoreGraphics.CGRectContainsPoint(s.at, p))
+        }
+        if s.flags & MODAL != 0 { return swallow }
+    }
+    swallow
+}
+fn laid_out(me: Option<objc.Id>) needs { host.ios.All, std.Unsafe } {
+    ios.UIKit.super_layout_subviews(me, LAYER.cls())
+    let all = copied(overlays_in(me))
+    for i in 0..count(all) { place(at(all, i)) }
+}
+fn insets_changed(me: Option<objc.Id>) needs { host.ios.All, std.Unsafe } {
+    ios.UIKit.super_safe_area_insets_did_change(me, LAYER.cls())
+    ios.UIKit.set_needs_layout(me)
+}
+
+/// Shows the window while it has overlays, takes the keyboard while one is modal and nothing is being typed in,
+/// gives it back when none is and none has the focus in it, and keeps what is under a modal overlay from assistive technology.
+fn update(me: Option<objc.Id>) needs { host.ios.All, std.Unsafe } {
+    if me is .None { return }
+    let l = LAYER.state(me)
+    let (w, all) = (l.home.get(), l.overlays.get())
+    let focused = host.ios.C.VeinFocusedView()
+    let (covers, inside) = (false, false)
+    for i in 0..count(all) {
+        let s = OVERLAY.state(at(all, i))
+        covers = covers || modal(s)
+        inside = inside || (!s.gone && ios.UIKit.is_descendant_of_view(focused, s.box.get()))
+    }
+    if count(all) > 0 || l.held > 0 { ios.UIKit.set_hidden(w, false) }
+    ios.UIKit.set_accessibility_view_is_modal(w, covers)
+    if covers && !ios.UIKit.is_key_window(w) && !conforms(first_responder(), c"UIKeyInput") { take_keyboard(w) }
+    else if !covers && !inside && ios.UIKit.is_key_window(w) {
+        let gave = LAYER.state(me).gave.get()
+        ios.UIKit.make_key_window(if gave is .None { scene_window(ios.UIKit.window_scene(w)) } else { gave })
+    }
+}
+/// Hides the window once the last overlay and its exit are gone.
+fn settle(me: Option<objc.Id>) needs { host.ios.All, std.Unsafe } {
+    if me is .None { return }
+    let s = LAYER.state(me)
+    if count(s.overlays.get()) == 0 && s.held == 0 && count(ios.UIKit.subviews(me)) <= 1 { ios.UIKit.set_hidden(s.home.get(), true) }
+}
+
+// --- Its views
+
+fn mark_made(it: Option<objc.Id>, r: objc.Rect) -> Option<objc.Id> needs { host.ios.All, std.Unsafe } {
+    let me = ios.UIKit.super_init_with_frame(it, MARK.cls(), r)
+    ios.UIKit.set_hidden(me, true)
+    ios.UIKit.set_user_interaction_enabled(me, false)
+    ios.UIKit.set_accessibility_elements_hidden(me, true)
+    me
+}
+/// Whether its content is there: a sheet at its smaller detent is pushed over its edge, and leaves the rest of the box free.
+fn reaches(me: Option<objc.Id>, p: objc.Point) -> bool needs { host.ios.All, std.Unsafe } {
+    let whole = ios.UIKit.bounds(me)
+    if ios.UIKit.is_hidden(me) || !apple.CoreGraphics.CGRectContainsPoint(whole, p) { return false }
+    let kids = ios.UIKit.subviews(me)
+    for i in 0..count(kids) {
+        let f = ios.UIKit.frame(at(kids, i))
+        if apple.CoreGraphics.CGRectContainsRect(apple.CoreGraphics.CGRectInset(whole, -1.0, -1.0), f) || apple.CoreGraphics.CGRectContainsPoint(f, p) { return true }
+    }
+    count(kids) == 0
+}
+fn box_hit(me: Option<objc.Id>, p: objc.Point, e: Option<objc.Id>) -> Option<objc.Id> needs { host.ios.All, std.Unsafe } {
+    let v = ios.UIKit.super_hit_test_with_event(me, BOX.cls(), p, e)
+    if v == me { return if reaches(me, p) { v } else { .None } }
+    if !(v is .None) { return v }
+    if ios.UIKit.is_user_interaction_enabled(me) && reaches(me, p) { me } else { .None }
+}
+
+// --- Following anchors
+
+fn tick() needs { host.ios.All, std.Unsafe } {
+    let all = apple.Foundation.all_objects(FOLLOWERS.get().all.get())
+    for i in 0..count(all) { catch_up(at(all, i)) }
+}
+fn follow(o: Option<objc.Id>, on: bool) needs { host.ios.All, std.Unsafe } {
+    if FOLLOWERS.get().all.get() is .None {
+        let made_ = apple.Foundation.weak_objects_hash_table(apple.NSHashTable())
+        FOLLOWERS.edit({ mut f => f.all = objc.strong(made_) })
+    }
+    let f = FOLLOWERS.get()
+    let all = f.all.get()
+    if on { apple.Foundation.add_object(all, o) } else { apple.Foundation.remove_object(all, o) }
+    let ticker = f.ticker.get()
+    if count(all) > 0 && ticker is .None {
+        ticker = apple.QuartzCore.display_link_with_target_selector(apple.CADisplayLink(), TICK.find(), objc.sel(c"tick:"))
+        apple.QuartzCore.add_to_run_loop_for_mode(ticker, apple.Foundation.main_run_loop(apple.NSRunLoop()), apple.NSRunLoopCommonModes())
+        FOLLOWERS.edit({ mut f => f.ticker = objc.strong(ticker) })
+    } else if count(all) == 0 && !(ticker is .None) {
+        apple.QuartzCore.invalidate(ticker)
+        FOLLOWERS.edit({ mut f => f.ticker = objc.strong(.None) })
+    }
+}
+fn catch_up(me: Option<objc.Id>) needs { host.ios.All, std.Unsafe } {
+    let s = OVERLAY.state(me)
+    let (a, away) = anchor_rect(s)
+    if !apple.CoreGraphics.CGRectEqualToRect(a, s.at) || away != s.hidden { place(me) }
+}
+
+// --- One overlay
+
+fn cross(align: u32, lo: f64, hi: f64, len: f64) -> f64 { if align == 1 { (lo + hi - len) / 2.0 } else if align == 2 { hi - len } else { lo } }
+fn within(v: f64, lo: f64, hi: f64, len: f64) -> f64 { v.min(hi - len).max(lo) }
+fn rubber(x: f64, dim: f64) -> f64 { let d = dim.max(1.0); (1.0 - 1.0 / (x * 0.55 / d + 1.0)) * d }
+fn toward(side: u32) -> objc.Point { if side == TOP { point(0.0, -1.0) } else if side == RIGHT { point(1.0, 0.0) } else if side == LEFT { point(-1.0, 0.0) } else { point(0.0, 1.0) } }
+
+/// Whether an ancestor scroll view has scrolled `v` out of sight.
+fn scrolled_away(v: Option<objc.Id>) -> bool needs { host.ios.All, std.Unsafe } {
+    let s = ios.UIKit.superview(v)
+    while !(s is .None) {
+        if objc.is_kind(s, ios.UIScrollView()) && !apple.CoreGraphics.CGRectIntersectsRect(ios.UIKit.bounds(s), ios.UIKit.convert_rect_from_view(s, ios.UIKit.bounds(v), v)) { return true }
+        s = ios.UIKit.superview(s)
+    }
+    false
+}
+
+fn made(it: Option<objc.Id>, slot: u32, parent: u32) -> Option<objc.Id> needs { host.ios.All, std.Unsafe } {
+    let me = apple.Foundation.super_init(it, OVERLAY.cls())
+    if me is .None { return me }
+    let (box, mark) = (BOX.make(), MARK.make())
+    let (own, also) = (objc.weak(me), objc.weak(me))
+    host.Own.set_slot(box, slot)
+    ios.UIKit.set_tag(box, slot.to_i64())
+    BOX.edit(box, { mut s => s.overlay = own })
+    ios.UIKit.set_hidden(box, true)
+    MARK.edit(mark, { mut s => s.overlay = also })
+    let touch = TOUCH.get()
+    OVERLAY.edit(me, { mut s =>
+        s.slot = slot
+        s.gap = 4.0
+        s.margin = 8.0
+        s.flags = PASSIVE
+        s.point = touch
+        s.told = NONE
+        s.box = objc.strong(box)
+        s.mark = objc.strong(mark)
+    })
+    let root = host.ios.C.VeinTheRoot()
+    ios.UIKit.add_subview(host.Own.inside(root, parent), mark)
+    let scene = ios.UIKit.window_scene(ios.UIKit.window(mark))
+    if scene is .None { scene = ios.UIKit.window_scene(ios.UIKit.window(ios.UIKit.view_(root))) }
+    move_to(me, layer_for(scene))
+    me
+}
+
+fn painted(me: Option<objc.Id>, at: u64) needs { host.ios.All, std.Unsafe } {
+    host.Own.set_paint(OVERLAY.state(me).box.get(), std.ffi.Ptr.from_raw<host.Paint>(at).read())
+    seat(me)
+}
+
+fn carries(slot: u32, on: bool) needs { host.ios.All, std.Unsafe } { host.C.VeinAfterCommit(objc.once(objc.Once.v({ => carried(slot, on) }))) }
+fn carried(slot: u32, on: bool) needs { host.ios.All, std.Unsafe } {
+    let v = host.C.VeinViewAt(slot)
+    let o = around(ios.UIKit.superview(v))
+    if o is .None { return }
+    let by = objc.weak(if on { v } else { .None })
+    OVERLAY.edit(o, { mut s => s.carrier = by })
+    seat(o)
+}
+/// The material is behind the node that carries it, or behind everything in the overlay, with its corners.
+fn seat(me: Option<objc.Id>) needs { host.ios.All, std.Unsafe } {
+    let s = OVERLAY.state(me)
+    let (material, behind) = (s.material.get(), s.carrier.get())
+    if material is .None { return }
+    if behind is .None { behind = s.box.get() }
+    if ios.UIKit.superview(material) != behind {
+        ios.UIKit.set_frame(material, ios.UIKit.bounds(behind))
+        ios.UIKit.insert_subview_at_index(behind, material, 0)
+    }
+    let shape = ios.UIKit.layer_(material)
+    apple.QuartzCore.set_corner_radius(shape, if objc.is_kind(behind, host.C.VeinClass(c"VeinBox")) { host.Own.paint(behind).radius.to_f64() } else { 0.0 })
+    apple.QuartzCore.set_corner_curve(shape, apple.kCACornerCurveContinuous())
+}
+
+fn framed(me: Option<objc.Id>, r: objc.Rect) needs { host.ios.All, std.Unsafe } {
+    OVERLAY.edit(me, { mut s => s.size = objc.Size { w: r.w, h: r.h } })
+    place(me)
+}
+
+fn move_to(me: Option<objc.Id>, layer_: Option<objc.Id>) needs { host.ios.All, std.Unsafe } {
+    let s = OVERLAY.state(me)
+    let had = s.layer_.get()
+    if layer_ is .None || layer_ == had { return }
+    apple.Foundation.remove_object(overlays_in(had), me)
+    update(had)
+    let to = objc.weak(layer_)
+    OVERLAY.edit(me, { mut s => s.layer_ = to })
+    apple.Foundation.add_object(overlays_in(layer_), me)
+    let behind = s.backdrop.get()
+    if !(behind is .None) { ios.UIKit.add_subview(layer_, behind) }
+    ios.UIKit.add_subview(layer_, s.box.get())
+    update(layer_)
+}
+
+/// Bytes: anchor, side, align, gap, margin, flags, backdrop (vein/facet.blood).
+fn set(me: Option<objc.Id>, args: host.Reader) needs { host.ios.All, std.Unsafe } {
+    if args.at == 0 { return }
+    let r = args
+    let (anchor, side, align) = (host.C.VrU32(mut r), host.C.VrU32(mut r), host.C.VrU32(mut r))
+    let (gap, margin, flags) = (host.C.VrF32(mut r), host.C.VrF32(mut r), host.C.VrU32(mut r))
+    let shade = host.C.VrColor(mut r)
+    OVERLAY.edit(me, { mut s =>
+        s.anchor = anchor
+        s.side = side
+        s.align = align
+        s.gap = gap.to_f64()
+        s.margin = margin.to_f64()
+        s.flags = flags
+    })
+    let s = OVERLAY.state(me)
+    let (box, layer_, backdrop, material, pan) = (s.box.get(), s.layer_.get(), s.backdrop.get(), s.material.get(), s.pan.get())
+    let passive = flags & PASSIVE != 0
+    let modal = flags & MODAL != 0 && !passive
+    ios.UIKit.set_user_interaction_enabled(box, !passive)
+    ios.UIKit.set_accessibility_view_is_modal(box, modal)
+    if modal && backdrop is .None {
+        backdrop = objc.make(ios.UIView())
+        OVERLAY.edit(me, { mut s => s.backdrop = objc.strong(backdrop) })
+        ios.UIKit.set_accessibility_elements_hidden(backdrop, true)
+        ios.UIKit.set_frame(backdrop, ios.UIKit.bounds(layer_))
+        ios.UIKit.insert_subview_below_subview(layer_, backdrop, box)
+        ios.UIKit.set_alpha(backdrop, 0.0)
+        let kept = objc.strong(backdrop)
+        ios.UIKit.animate_with_duration_animations(ios.UIView(), 0.2, objc.many(objc.Many.v({ => ios.UIKit.set_alpha(kept.get(), 1.0) })))
+    } else if !modal && !(backdrop is .None) {
+        ios.UIKit.remove_from_superview(backdrop)
+        OVERLAY.edit(me, { mut s => s.backdrop = objc.strong(.None) })
+        backdrop = .None
+    }
+    ios.UIKit.set_background_color(backdrop, host.C.VeinResolve(shade))
+    if flags & MATERIAL != 0 && material is .None {
+        material = objc.own(ios.UIKit.init_with_effect(objc.alloc(ios.UIVisualEffectView()), ios.UIKit.effect_with_style(ios.UIBlurEffect(), ios.UIBlurEffectStyleSystemMaterial)))
+        ios.UIKit.set_frame(material, ios.UIKit.bounds(box))
+        ios.UIKit.set_autoresizing_mask(material, ios.UIViewAutoresizingFlexibleWidth | ios.UIViewAutoresizingFlexibleHeight)
+        ios.UIKit.set_user_interaction_enabled(material, false)
+        ios.UIKit.set_clips_to_bounds(material, true)
+        OVERLAY.edit(me, { mut s => s.material = objc.strong(material) })
+        seat(me)
+    } else if flags & MATERIAL == 0 && !(material is .None) {
+        ios.UIKit.remove_from_superview(material)
+        OVERLAY.edit(me, { mut s => s.material = objc.strong(.None) })
+    }
+    if flags & SWIPE != 0 && pan is .None {
+        pan = objc.own(ios.UIKit.init_with_target_action(objc.alloc(ios.UIPanGestureRecognizer()), me, objc.sel(c"panned:")))
+        ios.UIKit.set_delegate(pan, me)
+        ios.UIKit.add_gesture_recognizer(box, pan)
+        OVERLAY.edit(me, { mut s => s.pan = objc.strong(pan) })
+    } else if flags & SWIPE == 0 && !(pan is .None) {
+        ios.UIKit.remove_gesture_recognizer(box, pan)
+        OVERLAY.edit(me, { mut s => s.pan = objc.strong(.None) })
+    }
+    follow(me, anchor == HERE)
+    update(layer_)
+    place(me)
+}
+
+/// The anchor's frame in the layer, and whether it is out of sight.
+fn anchor_rect(s: Overlay) -> (objc.Rect, bool) needs { host.ios.All, std.Unsafe } {
+    let l = s.layer_.get()
+    if s.anchor == TOUCHED {
+        let scene: Option<objc.Id> = if l is .None { .None } else { ios.UIKit.window_scene(LAYER.state(l).home.get()) }
+        if scene is .None { return (rect(0.0, 0.0, 0.0, 0.0), false) }
+        let p = ios.UIKit.convert_point_from_coordinate_space(l, s.point, ios.UIKit.coordinate_space(ios.UIKit.screen(scene)))
+        return (rect(p.x, p.y, 0.0, 0.0), false)
+    }
+    let a = ios.UIKit.superview(s.mark.get())
+    (ios.UIKit.convert_rect_from_view(l, ios.UIKit.bounds(a), a), ios.UIKit.window(a) is .None || scrolled_away(a))
+}
+
+fn place(me: Option<objc.Id>) needs { host.ios.All, std.Unsafe } {
+    if OVERLAY.state(me).gone || OVERLAY.state(me).layer_.get() is .None { return }
+    let scene = ios.UIKit.window_scene(ios.UIKit.window(anchor_of(me)))
+    if !(scene is .None) && scene != ios.UIKit.window_scene(LAYER.state(OVERLAY.state(me).layer_.get()).home.get()) { move_to(me, layer_for(scene)) }
+    let s = OVERLAY.state(me)
+    let (l, box, backdrop) = (s.layer_.get(), s.box.get(), s.backdrop.get())
+    let safe = ios.UIKit.safe_area_insets(l)
+    // A sheet at an edge of the window goes under the bars there and the keyboard, and pads its content itself.
+    let hugs = s.anchor == EDGE && s.margin <= 0.0 && s.side != OVER
+    if hugs {
+        safe.left = 0.0
+        safe.right = 0.0
+        if s.side != BOTTOM { safe.top = 0.0 }
+        if s.side != TOP { safe.bottom = 0.0 }
+    }
+    let b = ios.UIKit.bounds(l)
+    let area = rect(b.x + safe.left, b.y + safe.top, b.w - safe.left - safe.right, b.h - safe.top - safe.bottom)
+    let kb = if hugs { 0.0 } else { keyboard_over(l) }
+    if kb > 0.0 { area.h = (bottom(area).min(b.h - kb) - area.y).max(0.0) }
+    area = apple.CoreGraphics.CGRectInset(area, s.margin.min(area.w / 2.0), s.margin.min(area.h / 2.0))
+    let (w, h, g) = (s.size.w, s.size.h, s.gap)
+    let (a, away) = if s.anchor < CENTER { anchor_rect(s) } else { (area, false) }
+    OVERLAY.edit(me, { mut s => s.at = a; s.hidden = away })
+    let side = s.side
+    let to = point(0.0, 0.0)
+    if s.anchor == CENTER || (s.anchor == EDGE && side == OVER) {
+        to = point(area.x + area.w / 2.0 - w / 2.0, if s.anchor == CENTER && side == TOP { area.y + (area.h / 5.0).min((area.h - 420.0).max(0.0)) } else { area.y + area.h / 2.0 - h / 2.0 })
+    } else if s.anchor == EDGE {
+        if side == BOTTOM || side == TOP { to = point(cross(s.align, area.x, right(area), w), if side == TOP { area.y } else { bottom(area) - h }) }
+        else { to = point(if side == LEFT { area.x } else { right(area) - w }, cross(s.align, area.y, bottom(area), h)) }
+    } else if side == OVER { to = point(cross(s.align, a.x, right(a), w), a.y + g) }
+    else {
+        let space = [bottom(area) - bottom(a) - g, a.y - g - area.y, right(area) - right(a) - g, a.x - g - area.x]
+        let other = side ^ 1 // bottom and top, right and left
+        let need = if side >= RIGHT { w } else { h }
+        let (has, there) = (space[side.to_u64()], space[other.to_u64()])
+        if s.flags & FLIP != 0 && has < need && (there >= need || there > has) { side = other }
+        if side == TOP { to = point(cross(s.align, a.x, right(a), w), a.y - g - h) }
+        else if side == BOTTOM { to = point(cross(s.align, a.x, right(a), w), bottom(a) + g) }
+        else if side == LEFT { to = point(a.x - g - w, cross(s.align, a.y, bottom(a), h)) }
+        else { to = point(right(a) + g, cross(s.align, a.y, bottom(a), h)) }
+    }
+    OVERLAY.edit(me, { mut s => s.placed = if side == OVER { BOTTOM } else { side } })
+    if side != (if s.told == NONE { s.side } else { s.told }) {
+        OVERLAY.edit(me, { mut s => s.told = side })
+        let (weak, slot) = (objc.weak(me), s.slot)
+        objc.on_main(objc.Once.v({ => tell_side(weak.get(), slot, side) }))
+    }
+    to = point(within(to.x, area.x, right(area), w), within(to.y, area.y, bottom(area), h))
+    ios.UIKit.set_frame(backdrop, b)
+    ios.UIKit.set_bounds(box, rect(0.0, 0.0, w, h))
+    ios.UIKit.set_center(box, point(to.x + w / 2.0 + s.drag.x, to.y + h / 2.0 + s.drag.y))
+    let show = !away && (w > 0.0 || h > 0.0)
+    ios.UIKit.set_hidden(box, !show)
+    if show && !s.shown { opened(me) }
+}
+fn tell_side(me: Option<objc.Id>, slot: u32, side: u32) needs { host.ios.All, std.Unsafe } {
+    if !(me is .None) && !OVERLAY.state(me).gone { host.C.VeinEmit(slot, ON_PLACED, side.to_f32(), .None) }
+}
+
+fn passage(v: Option<objc.Id>) -> Option<objc.Id> needs { host.ios.All, std.Unsafe } { host.Own.of(host.C.VeinClass(c"VeinPassage"), v) }
+fn announce(flags: u32, v: Option<objc.Id>) needs { host.ios.All, std.Unsafe } {
+    ios.UIKit.UIAccessibilityPostNotification(if flags & MODAL != 0 { ios.UIAccessibilityScreenChangedNotification() } else { ios.UIAccessibilityLayoutChangedNotification() }, v)
+}
+
+/// It is on screen for the first time.
+fn opened(me: Option<objc.Id>) needs { host.ios.All, std.Unsafe } {
+    OVERLAY.edit(me, { mut s => s.shown = true })
+    let s = OVERLAY.state(me)
+    let (box, backdrop) = (s.box.get(), s.backdrop.get())
+    let through = passage(box)
+    if !(through is .None) {
+        apple.QuartzCore.remove_all_animations(ios.UIKit.layer_(backdrop))
+        ios.UIKit.set_alpha(backdrop, 1.0)
+        let upper = apple.Foundation.array_with_object(apple.NSMutableArray(), box)
+        if !(backdrop is .None) { apple.Foundation.add_object(upper, backdrop) }
+        host.Own.cover_without_back(through, s.layer_.get(), upper, false)
+        host.Own.go_with(through, .None)
+    }
+    if s.flags & PASSIVE == 0 && ios.UIKit.UIAccessibilityIsVoiceOverRunning() {
+        let before = objc.weak(ios.UIKit.UIAccessibilityFocusedElement(ios.UIAccessibilityNotificationVoiceOverIdentifier()))
+        OVERLAY.edit(me, { mut s => s.before = before })
+        announce(s.flags, box)
+    }
+}
+
+fn holds(me: Option<objc.Id>, p: objc.Point) -> bool needs { host.ios.All, std.Unsafe } {
+    let s = OVERLAY.state(me)
+    let (box, l) = (s.box.get(), s.layer_.get())
+    if reaches(box, ios.UIKit.convert_point_from_view(box, p, l)) { return true }
+    let all = overlays_in(l)
+    for i in 0..count(all) {
+        let o = at(all, i)
+        let other = OVERLAY.state(o)
+        if o != me && !other.gone && ios.UIKit.is_descendant_of_view(other.mark.get(), box) && holds(o, p) { return true }
+    }
+    false
+}
+fn outside(me: Option<objc.Id>) needs { host.ios.All, std.Unsafe } {
+    let s = OVERLAY.state(me)
+    if !s.gone { host.C.VeinEmit(s.slot, ON_DISMISS, OUTSIDE.to_f32(), .None) }
+}
+fn escape_from(me: Option<objc.Id>) -> bool needs { host.ios.All, std.Unsafe } {
+    if me is .None { return false }
+    let s = OVERLAY.state(me)
+    if s.gone || s.flags & DISMISS == 0 { return false }
+    host.C.VeinEmit(s.slot, ON_DISMISS, ESCAPE.to_f32(), .None)
+    true
+}
+
+// --- Swiping to its edge
+
+fn swipes(me: Option<objc.Id>, g: Option<objc.Id>) -> bool needs { host.ios.All, std.Unsafe } {
+    let s = OVERLAY.state(me)
+    let box = s.box.get()
+    let (d, v) = (toward(s.placed), ios.UIKit.velocity_in_view(g, s.layer_.get()))
+    let wide = d.x != 0.0
+    if apple.C.fabs(if wide { v.x } else { v.y }) <= apple.C.fabs(if wide { v.y } else { v.x }) { return false }
+    // Content that can still scroll back toward its start scrolls first.
+    let sv = ios.UIKit.hit_test_with_event(box, ios.UIKit.location_in_view(g, box), .None)
+    while !(sv is .None) && sv != box {
+        if objc.is_kind(sv, ios.UIScrollView()) {
+            let inset = ios.UIKit.adjusted_content_inset(sv)
+            let (offset, size, bounds) = (ios.UIKit.content_offset(sv), ios.UIKit.content_size(sv), ios.UIKit.bounds(sv))
+            let where_ = if wide { offset.x + inset.left } else { offset.y + inset.top }
+            let most = if wide { size.w + inset.left + inset.right - bounds.w } else { size.h + inset.top + inset.bottom - bounds.h }
+            if (d.x + d.y > 0.0 && where_ > 0.5) || (d.x + d.y < 0.0 && where_ < most - 0.5) { return false }
+        }
+        sv = ios.UIKit.superview(sv)
+    }
+    true
+}
+fn panned(me: Option<objc.Id>, g: Option<objc.Id>) needs { host.ios.All, std.Unsafe } {
+    let s = OVERLAY.state(me)
+    let l = s.layer_.get()
+    let (d, t, v) = (toward(s.placed), ios.UIKit.translation_in_view(g, l), ios.UIKit.velocity_in_view(g, l))
+    let (along, speed) = (t.x * d.x + t.y * d.y, v.x * d.x + v.y * d.y)
+    let len = if d.x != 0.0 { s.size.w } else { s.size.h }
+    let shown = if along >= 0.0 { along } else { -rubber(-along, len) }
+    let state = ios.UIKit.state(g)
+    if state == ios.UIGestureRecognizerStateBegan || state == ios.UIGestureRecognizerStateChanged {
+        OVERLAY.edit(me, { mut s => s.drag = point(d.x * shown, d.y * shown) })
+        place(me)
+        return
+    }
+    if state == ios.UIGestureRecognizerStateEnded && along > 0.0 && (along > len * 0.4 || speed > 700.0) {
+        OVERLAY.edit(me, { mut s => s.fling = speed.max(1.0) })
+        let _ = objc.hold(me)
+        host.C.VeinEmit(s.slot, ON_DISMISS, SWIPED.to_f32(), .None)
+        if OVERLAY.state(me).gone { return }
+        OVERLAY.edit(me, { mut s => s.fling = 0.0 })
+    }
+    let spring = if apple.C.fabs(shown) > 1.0 { -speed / apple.C.fabs(shown) } else { 0.0 }
+    let kept = objc.strong(me)
+    ios.UIKit.animate_with_duration_delay_using_spring_with_damping_initial_spring_velocity(ios.UIView(), 0.45, 0.0, if ios.UIKit.UIAccessibilityIsReduceMotionEnabled() { 1.0 } else { 0.82 }, spring,
+        ios.UIViewAnimationOptionAllowUserInteraction | ios.UIViewAnimationOptionBeginFromCurrentState, objc.many(objc.Many.v({ => drop_back(kept.get()) })), .None)
+}
+fn drop_back(me: Option<objc.Id>) needs { host.ios.All, std.Unsafe } {
+    OVERLAY.edit(me, { mut s => s.drag = point(0.0, 0.0) })
+    place(me)
+}
+
+// --- Closing
+
+fn anchor_gone(me: Option<objc.Id>) needs { host.ios.All, std.Unsafe } {
+    if me is .None { return }
+    let _ = objc.hold(me)
+    let views = host.Own.views(host.C.VeinLoop())
+    let slot = OVERLAY.state(me).slot.to_u64()
+    if slot < count(views) && at(views, slot) == me { apple.Foundation.replace_object_at_index_with_object(views, slot, apple.Foundation.null(apple.NSNull())) }
+    gone(me)
+}
+
+fn gone(me: Option<objc.Id>) needs { host.ios.All, std.Unsafe } {
+    if OVERLAY.state(me).gone { return }
+    let _ = objc.hold(me)
+    OVERLAY.edit(me, { mut s => s.gone = true })
+    follow(me, false)
+    let s = OVERLAY.state(me)
+    let (box, mark, layer_, shade, back) = (s.box.get(), s.mark.get(), s.layer_.get(), s.backdrop.get(), s.back.get())
+    let anchor = objc.hold(ios.UIKit.superview(mark))
+    if !(back is .None) {
+        let v = host.ios.C.VeinFocusedView()
+        while !(v is .None) && v != box { v = outward(v) }
+        if !(v is .None) {
+            let (inside, before) = (objc.strong(box), objc.strong(back))
+            host.C.VeinAfterCommit(objc.once(objc.Once.v({ => give_back(inside.get(), before.get()) })))
+        }
+    }
+    // One that was swiped goes on from where it is.
+    let through: Option<objc.Id> = if s.shown && s.fling <= 0.0 { passage(box) } else { .None }
+    host.Own.cover_without_back(through, layer_, .None, true)
+    ios.UIKit.remove_from_superview(mark)
+    let (kids, material) = (copied(ios.UIKit.subviews(box)), s.material.get())
+    for i in 0..count(kids) { if at(kids, i) != material { host.Own.forget_with(host.ios.C.VeinTheRoot(), at(kids, i)) } }
+    apple.Foundation.remove_object(overlays_in(layer_), me)
+    update(layer_)
+    if s.shown && s.flags & PASSIVE == 0 && ios.UIKit.UIAccessibilityIsVoiceOverRunning() {
+        let to = s.before.get()
+        if !objc.is_kind(to, ios.UIView()) || ios.UIKit.window(to) is .None { to = if ios.UIKit.window(anchor) is .None { .None } else { anchor } }
+        announce(s.flags, to)
+    }
+    let seen = apple.QuartzCore.presentation_layer(ios.UIKit.layer_(shade))
+    if !(seen is .None) {
+        ios.UIKit.set_alpha(shade, apple.QuartzCore.opacity(seen).to_f64())
+        apple.QuartzCore.remove_all_animations(ios.UIKit.layer_(shade))
+    }
+    let (a, b, l) = (objc.strong(shade), objc.strong(box), objc.strong(layer_))
+    if through is .None {
+        ios.UIKit.animate_with_duration_animations_completion(ios.UIView(), 0.2, objc.many(objc.Many.v({ => ios.UIKit.set_alpha(a.get(), 0.0) })), objc.many(objc.Many.vb({ _ => left(a.get(), l.get()) })))
+    } else { ios.UIKit.remove_from_superview(shade) }
+    ios.UIKit.set_user_interaction_enabled(box, false)
+    ios.UIKit.set_accessibility_elements_hidden(box, true)
+    let _ = ios.UIKit.end_editing_with(box, true)
+    let gestures = ios.UIKit.gesture_recognizers(box)
+    for i in 0..count(gestures) { ios.UIKit.set_enabled(at(gestures, i), false) }
+    if s.fling <= 0.0 || ios.UIKit.window(box) is .None {
+        let _ = host.C.VeinLeaveLive(box, objc.many(objc.Many.v({ => left(b.get(), l.get()) })))
+        host.Own.go_with(through, .None)
+        return
+    }
+    // Swiped away: it goes on to the edge at the speed it was let go.
+    let (d, f, room) = (toward(s.placed), ios.UIKit.frame(box), ios.UIKit.bounds(layer_))
+    let rest = if d.y > 0.0 { bottom(room) - f.y } else if d.y < 0.0 { bottom(f) } else if d.x > 0.0 { right(room) - f.x } else { right(f) }
+    let reduced = ios.UIKit.UIAccessibilityIsReduceMotionEnabled()
+    let by = point(d.x * rest, d.y * rest)
+    ios.UIKit.animate_with_duration_delay_options_animations_completion(ios.UIView(), if reduced { 0.2 } else { (rest / s.fling.max(600.0)).max(0.12).min(0.35) }, 0.0, ios.UIViewAnimationOptionCurveEaseOut,
+        objc.many(objc.Many.v({ => fly(b.get(), reduced, by) })), objc.many(objc.Many.vb({ _ => left(b.get(), l.get()) })))
+}
+fn left(v: Option<objc.Id>, l: Option<objc.Id>) needs { host.ios.All, std.Unsafe } { ios.UIKit.remove_from_superview(v); settle(l) }
+fn fly(box: Option<objc.Id>, reduced: bool, by: objc.Point) needs { host.ios.All, std.Unsafe } {
+    if reduced { ios.UIKit.set_alpha(box, 0.0); return }
+    let c = ios.UIKit.center(box)
+    ios.UIKit.set_center(box, point(c.x + by.x, c.y + by.y))
+}
+/// The focus goes back to what had it, unless it went somewhere else.
+fn give_back(box: Option<objc.Id>, back: Option<objc.Id>) needs { host.ios.All, std.Unsafe } {
+    let now = host.ios.C.VeinFocusedView()
+    if !(ios.UIKit.window(back) is .None) && (now is .None || ios.UIKit.is_descendant_of_view(now, box)) { host.ios.C.VeinRefocus(back) }
+}

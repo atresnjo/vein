@@ -1,0 +1,278 @@
+/// Pictures: `View.image` shows one from the web, a file, the app's bundle or bytes in hand, decoded off the main
+/// thread at the size it is shown and cached; SF Symbols take weights, rendering modes and effects through `symbol`.
+namespace vein
+
+/// Where a picture comes from. A file is a whole path or one as in system/files.blood (`"cache:thumbs/1.png"`). A file or bundle name ending in `@2x` or `@3x` has that many pixels a point; a bundle
+/// name without one loads the `@2x` or `@3x` file beside it that suits the screen. PDF and SVG files draw sharp at any size.
+/// On the iPhone Vein draws SVG files itself, without text along a path, scripts, animation or pictures the file links to.
+@derive(Copy)
+pub enum Src { None, Web(view str), File(view str), Bundle(view str), Bytes(view [u8]) }
+
+/// How a picture fills its box.
+@derive(Copy, Eq)
+pub enum Fit {
+    /// Covers the box, cropped around `Image.focus_x`, `focus_y`.
+    Fill
+    /// Inside the box, whole, with bands where the shapes differ.
+    Fit
+    /// Exactly the box, out of shape.
+    Stretch
+    /// Its own size, at the focal point.
+    Center
+    /// Its own size, shrunk to fit where it is larger.
+    Shrink
+}
+
+/// A radius for each corner.
+@derive(Copy, Eq)
+pub struct Corners { tl: f32 = 0.0, tr: f32 = 0.0, br: f32 = 0.0, bl: f32 = 0.0 }
+pub fn corners(r: f32) -> Corners { Corners { tl: r, tr: r, br: r, bl: r } }
+
+pub fn no_hash() -> view str { "" }
+
+@derive(Copy)
+pub struct Image {
+    fit: Fit = .Fill
+    /// The point of the picture kept in view, 0..1 across and down.
+    focus_x: f32 = 0.5
+    focus_y: f32 = 0.5
+    /// Unset ones take `style.radius`.
+    corners: Corners = Corners {}
+    /// Paints the picture's opaque pixels in one color: an icon that follows the theme.
+    tint: Color = Color {}
+    /// Points of blur, applied once while decoding.
+    blur: f32 = 0.0
+    /// Seconds a picture that had to load fades in over.
+    fade: f32 = 0.25
+    /// Shown until the picture is: a color, and a ThumbHash (base64) or BlurHash drawn over it.
+    placeholder: Color = Color {}
+    thumbhash: view str = no_hash()
+    blurhash: view str = no_hash()
+    /// Shown instead when the picture cannot be loaded.
+    fallback: Src = .None
+    /// Times a picture from the web is asked for again after it failed, waiting longer each time.
+    retries: u32 = 2
+    /// Changing it loads a picture that failed once more.
+    attempt: u32 = 0
+    /// Width divided by height, for the layout before the picture has loaded; 0 waits for the picture.
+    aspect: f32 = 0.0
+    /// Animated GIF, APNG, WebP and HEIC play while this is on and they are on screen.
+    play: bool = true
+    /// The page of a PDF, from 0.
+    page: u32 = 0
+    /// Enlarged pixels stay sharp squares: pixel art.
+    pixelated: bool = false
+    /// Reports `image_loaded` and `image_failed`, which `image_state` and `image_state_of` need.
+    tell: bool = false
+    /// What assistive technology hears; empty leaves the picture out.
+    label: view str = no_hash()
+}
+
+/// `ON_IMAGE`: b is 1 loaded, 2 failed. Bytes: the source's key (low, high), width and height in pixels, pixels
+/// a point, and the error's words.
+pub const ON_IMAGE: u32 = 2900
+pub const FACET_SYMBOL: u32 = 190
+
+@derive(Copy, Eq)
+pub enum Loaded { Waiting, Shown, Failed }
+
+/// A picture's own size: pixels, and pixels a point (2 for a `@2x` file, 1 for most).
+@derive(Copy)
+pub struct Picture { w: f32, h: f32, scale: f32 }
+
+/// What tells two sources apart.
+pub fn src_key(src: Src) -> u64 {
+    match src {
+        .None => 0
+        .Web(u) => std.hash.wyhash(u, 1) | 1
+        .File(p) => std.hash.wyhash(p, 2) | 1
+        .Bundle(n) => std.hash.wyhash(n, 3) | 1
+        .Bytes(b) => std.hash.wyhash(b, 4) | 1
+    }
+}
+
+/// Bytes: kind (0 none, 1 web, 2 file, 3 bundle, 4 bytes), its text or bytes, its key (low, high).
+pub fn put_src(mut o: std.bytes.Bytes, src: Src) {
+    match src {
+        .None => { put_u32(mut o, 0); put_str(mut o, "") }
+        .Web(u) => { put_u32(mut o, 1); put_str(mut o, u) }
+        .File(p) => { put_u32(mut o, 2); put_str(mut o, p) }
+        .Bundle(n) => { put_u32(mut o, 3); put_str(mut o, n) }
+        .Bytes(b) => { put_u32(mut o, 4); blob(mut o, b) }
+    }
+    let k = src_key(src)
+    put_u32(mut o, (k & 0xFFFF_FFFF).to_u32()); put_u32(mut o, (k >> 32).to_u32())
+}
+
+priv fn loose_size(s: Size) -> bool { match s { .Fixed(_) => false, .Fill => false, _ => true } }
+
+/// A picture, drawn by a plain layer. Its own size lays it out where `style` leaves the width and height open, once
+/// it has loaded; with one of them open, the other follows `aspect` and then the picture's shape.
+/// Bytes: the source, the fallback, fit, focus x and y, corners (tl, tr, br, bl), tint, blur, fade, placeholder,
+/// thumbhash, blurhash, retries, attempt, play, page, pixelated, tell, label, and the size known in points: 0 while
+/// it is not, which asks a view that shows the picture already to report it again, and -1 after it failed.
+pub fn View.image<Msg>(mut v: View<Msg>, key: str, src: Src, o: Image, s: Style) {
+    let k = src_key(src)
+    let wide = loose_size(s.w)
+    let tall = loose_size(s.h)
+    let unset = Corners {}
+    let c = if o.corners == unset { corners(s.radius) } else { o.corners }
+    let tell = o.tell || ((wide || tall) && o.aspect <= 0.0)
+    v.native(key, "image", s) { mut b =>
+        put_src(mut b, src); put_src(mut b, o.fallback)
+        let fit: u32 = match o.fit { .Fill => 0, .Fit => 1, .Stretch => 2, .Center => 3, .Shrink => 4 }
+        put_u32(mut b, fit); put_f32(mut b, o.focus_x); put_f32(mut b, o.focus_y)
+        put_f32(mut b, c.tl); put_f32(mut b, c.tr); put_f32(mut b, c.br); put_f32(mut b, c.bl)
+        put_color(mut b, o.tint); put_f32(mut b, o.blur); put_f32(mut b, o.fade); put_color(mut b, o.placeholder)
+        put_str(mut b, o.thumbhash); put_str(mut b, o.blurhash)
+        put_u32(mut b, o.retries); put_u32(mut b, o.attempt); put_bool(mut b, o.play); put_u32(mut b, o.page)
+        put_bool(mut b, o.pixelated); put_bool(mut b, tell); put_str(mut b, o.label)
+        put_f32(mut b, 0.0); put_f32(mut b, 0.0)
+    }
+    v.on_last { mut v =>
+        let l = v.local()
+        if v.hears(ON_IMAGE) {
+            let body = v.ev_body.view_of()
+            let heard = get_u32(body, 0).to_u64() | (get_u32(body, 4).to_u64() << 32)
+            if heard == k {
+                let scale = std.f32.max(get_f32(body, 16), 1.0)
+                l.m = k; l.n = if v.ev_b > 1.5 { 2 } else { 1 }
+                l.a = get_f32(body, 8) / scale; l.b = get_f32(body, 12) / scale
+                v.remember(l)
+            }
+        }
+        let known = l.m == k && l.n == 1
+        let nw: f32 = if known { l.a } else { 0.0 }
+        let nh: f32 = if known { l.b } else { 0.0 }
+        // The size known in points ends the bytes: for the host's measure, and because a list hands the view of a row
+        // that leaves to another, which may show the same picture and has not heard of its size.
+        let i = here(v)
+        let end = (v.frame.nodes[i].data_at + v.frame.nodes[i].data_len).to_u64()
+        if tell && l.m == k && l.n > 0 {
+            v.frame.data.put_u32_le(end - 8, (if known { nw } else { -1.0 }).to_bits())
+            v.frame.data.put_u32_le(end - 4, (if known { nh } else { -1.0 }).to_bits())
+        }
+        let shape = if nw > 0.0 && nh > 0.0 { nw / nh } else { o.aspect }
+        if shape > 0.0 && (wide != tall || (wide && nw <= 0.0)) { v.flex(Flex { aspect: shape }) }
+    }
+}
+
+/// The id `image(key, ..)` has inside the container being described.
+priv fn image_id<Msg>(v: View<Msg>, key: str) -> u64 {
+    let seed = v.frame.nodes[here(v)].id
+    (std.hash.wymix(seed ^ 0x9E37_79B9_7F4A_7C15, key_hash(key) ^ (K_NATIVE.to_u64() << 56)) | 1) ^ (key_hash("image") << 1)
+}
+
+/// Whether the picture of the image described last has loaded, from `on_last`. Needs `Image.tell`.
+pub fn View.image_state<Msg>(mut v: View<Msg>, src: Src) -> Loaded { state_of(v.local(), src) }
+
+/// The same for the image keyed `key`, which must not be empty, inside the container being described, before it is
+/// described: what goes under it can know whether it shows. Needs `Image.tell`.
+pub fn View.image_state_of<Msg>(mut v: View<Msg>, key: str, src: Src) -> Loaded { let id = image_id(v, key); state_of(v.local_of(id), src) }
+
+priv fn state_of(l: Local, src: Src) -> Loaded {
+    if l.m != src_key(src) || l.m == 0 { return .Waiting }
+    if l.n == 1 { .Shown } else if l.n == 2 { .Failed } else { .Waiting }
+}
+
+/// The picture of the image described last has loaded, from `on_last`: its size. Needs `Image.tell`.
+pub fn View.image_loaded<Msg>(v: View<Msg>) -> Option<Picture> {
+    if !v.hears(ON_IMAGE) || v.ev_b > 1.5 { return .None }
+    let b = v.ev_body.view_of()
+    .Some(Picture { w: get_f32(b, 8), h: get_f32(b, 12), scale: get_f32(b, 16) })
+}
+
+/// The picture of the image described last could not be loaded, from `on_last`: why. Needs `Image.tell`.
+pub fn View.image_failed<Msg>(v: View<Msg>) -> Option<str> {
+    if !v.hears(ON_IMAGE) || v.ev_b < 1.5 { return .None }
+    let b = v.ev_body.view_of()
+    let n = get_u32(b, 20).to_u64()
+    if 24 + n > b.len() { return .Some("") }
+    .Some(std.text.from_utf8_lossy(b[24..24 + n]))
+}
+
+// Services
+
+/// Headers for every picture `site` serves, such as a token: `"https://api.example.com"`, `"http://127.0.0.1:8080"`.
+/// Say it once, also before the first picture; it holds until it is said again, and no headers take them away. They go
+/// where scheme, host and port are the same and nowhere else, also not when the server sends a picture on, and into
+/// texts' pictures too. Other headers than before load the site's pictures again, those that failed too. What was loaded
+/// with headers stays in memory, apart from what other headers loaded, and is never written to disk.
+/// Bytes: the site, the number of headers, each one's name and value.
+pub fn Cmds.image_headers<Msg>(mut c: Cmds<Msg>, site: str, headers: [(str, str)]) {
+    c.tell("image.headers") { mut o =>
+        put_str(mut o, site); put_u32(mut o, headers.len().to_u32())
+        for h in headers { put_str(mut o, h.0); put_str(mut o, h.1) }
+    }
+}
+
+/// Loads a picture's bytes ahead, into the caches the images use; only into memory from a site with
+/// `image_headers`. `then` arrives with status 0, or 1 and the error's
+/// words in `reply`.
+pub fn Cmds.prefetch<Msg>(mut c: Cmds<Msg>, src: Src, move then: Msg) { c.call("image.prefetch", { mut b => put_src(mut b, src) }, move then) }
+
+/// A picture's own size. `then` arrives with status 0 and its width, height (pixels) and pixels a point in `reply`, or 1.
+pub fn Cmds.image_size<Msg>(mut c: Cmds<Msg>, src: Src, move then: Msg) { c.call("image.size", { mut b => put_src(mut b, src) }, move then) }
+
+/// Forgets decoded pictures, and with `disk` the downloads kept on disk too.
+pub fn Cmds.clear_images<Msg>(mut c: Cmds<Msg>, disk: bool) { c.tell("image.clear", { mut b => put_bool(mut b, disk) }) }
+
+// SF Symbols
+
+@derive(Copy, Eq)
+pub enum SymbolScale { Small, Medium, Large }
+
+@derive(Copy, Eq)
+pub enum Render {
+    /// One color: the style's.
+    Mono
+    /// Layers in shades of the first color.
+    Hierarchical
+    /// Each layer in a color of its own.
+    Palette
+    /// The symbol's own colors.
+    Multicolor
+}
+
+@derive(Copy, Eq)
+pub struct Symbol {
+    /// The CSS scale; 0 takes the style's font weight.
+    weight: u32 = 0
+    scale: SymbolScale = .Medium
+    render: Render = .Mono
+    /// Unset ones take the style's color.
+    colors: [Color; 3] = [Color {}, Color {}, Color {}]
+    /// How much of a variable symbol is filled, 0..1; below 0 it has no value.
+    value: f32 = -1.0
+    /// Pulses for as long as this is on.
+    pulse: bool = false
+    /// Bounces once each time this changes.
+    bounce: u32 = 0
+    /// A new symbol takes the old one's place with the system's replace transition.
+    replace: bool = false
+}
+
+/// Gives the icon described last its weight, scale, colors, value and effects, from `on_last`:
+/// `v.icon("wifi", s); v.on_last { mut v => v.symbol(Symbol { value: 0.6 }) }`. Effects follow Reduce Motion.
+/// Bytes: name, size, weight, fg, scale (0..2), render (0..3), three colors, value, pulse, bounce, replace.
+pub fn View.symbol<Msg>(mut v: View<Msg>, y: Symbol) {
+    let i = here(v)
+    let st = v.frame.nodes[i].style
+    let at = v.frame.nodes[i].text_at.to_u64()
+    let len = v.frame.nodes[i].text_len.to_u64()
+    let scale: u32 = match y.scale { .Small => 0, .Medium => 1, .Large => 2 }
+    let render: u32 = match y.render { .Mono => 0, .Hierarchical => 1, .Palette => 2, .Multicolor => 3 }
+    v.facet(i, FACET_SYMBOL) { mut o =>
+        o.push_u32_le(len.to_u32())
+        let k: u64 = 0
+        while k < len { o.push_byte(v.frame.text.view_of()[at + k]); k += 1 }
+        while o.len() % 4 != 0 { o.push_byte(0) }
+        put_f32(mut o, st.font.size); put_u32(mut o, if y.weight > 0 { y.weight } else { st.font.weight }); put_color(mut o, st.fg)
+        put_u32(mut o, scale); put_u32(mut o, render)
+        for c in y.colors { put_color(mut o, c) }
+        put_f32(mut o, y.value); put_bool(mut o, y.pulse); put_u32(mut o, y.bounce); put_bool(mut o, y.replace)
+    }
+}
+
+/// The answer `image_size` arrives with, in `c.reply`.
+pub fn Reply.picture(r: Reply) -> Picture { let b = r.body.view_of(); Picture { w: get_f32(b, 0), h: get_f32(b, 4), scale: get_f32(b, 8) } }

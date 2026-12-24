@@ -1,0 +1,613 @@
+/// Rich text as JSON, in the shape ProseMirror and Tiptap keep documents in, and as plain text; and the ways to fill a
+/// document from any of the formats.
+namespace base
+
+// Whole documents
+
+/// A document of these blocks: `rich_of(rich_from_markdown(text))`.
+pub fn rich_of(move blocks: Vec<RichBlock>) -> RichDoc { let d = RichDoc.new(); d.fill_all(move blocks); d }
+pub fn rich_markdown(text: str) -> RichDoc { rich_of(rich_from_markdown(text)) }
+pub fn rich_html(html: str) -> RichDoc { rich_of(rich_from_html(html, true)) }
+/// None when it is not JSON of a document.
+pub fn rich_json(json: str) -> Option<RichDoc> { let b = rich_from_json(json); if move b is .Some(x) { return .Some(rich_of(move x)) }; .None }
+
+pub fn RichDoc.fill_all(mut d: RichDoc, move blocks: Vec<RichBlock>) {
+    let all = move blocks
+    all = d.fitting(0, move all)
+    if all.len() == 0 { all.push(RichBlock {}) }
+    d.adopt(mut all)
+    d.cells = .None
+    d.typing = .None
+    d.put(0, 0, d.blocks.len(), move all)
+    d.settle()
+    d.ruled = false
+    d.caret(0, RichPoint {})
+}
+/// Shows another document in its place: no undo goes back past it. The rules stay.
+pub fn RichDoc.load(mut d: RichDoc, move blocks: Vec<RichBlock>) { d.fill_all(move blocks); d.forget(); d.look() }
+/// Puts other content in as a change that undo takes back.
+pub fn RichDoc.set(mut d: RichDoc, move blocks: Vec<RichBlock>) { d.begin(false, 0); d.fill_all(move blocks); d.end(); d.look() }
+
+/// Mentions are written as `rules.triggers` say.
+pub fn RichDoc.markdown(d: RichDoc) -> str { rich_to_markdown_with(d.kept(), d.rules.triggers.view_of()) }
+pub fn RichDoc.html(d: RichDoc) -> str { rich_to_html(d.kept()) }
+pub fn RichDoc.json(d: RichDoc) -> str { rich_to_json(d.kept()) }
+/// Each block on a line; a table's row on one, its cells with tabs between.
+pub fn RichDoc.text(d: RichDoc) -> str { rich_to_text(d.kept()) }
+/// Without the empty paragraph kept at the end.
+pub fn RichDoc.kept(d: RichDoc) -> [RichBlock] {
+    let n = d.blocks.len()
+    if d.rules.trailing && n > 1 && d.blocks[n - 1].kind is .Paragraph && d.blocks[n - 1].empty() && d.blocks[n - 1].path.len() == 0 { return d.blocks.view_of()[0..n - 1] }
+    d.blocks.view_of()
+}
+/// Whether there is nothing in it but empty paragraphs.
+pub fn RichDoc.is_blank(d: RichDoc) -> bool { for b in d.blocks { if !b.empty() || !(b.kind is .Paragraph) || b.path.len() > 0 { return false } }; true }
+
+/// What is selected, as blocks: cut at the ends, or the content of the selected cells.
+pub fn RichDoc.selected(d: RichDoc) -> Vec<RichBlock> {
+    let out: Vec<RichBlock> = []
+    if d.cells is .Some(s) {
+        // Selected cells make a table of their own.
+        let b = d.story(s.story)[s.block]
+        let (r0, c0, r1, c1) = rich_corners(s)
+        let t = rich_solid(.Table)
+        for r in r0..r1 + 1 { t.rows.push(b.rows[r]) }
+        for c in c0..c1 + 1 { t.cols.push(b.cols[c]) }
+        for c in b.cells { if rich_in_cells(s, c) { let x = c.clone(); x.row -= r0; x.col -= c0; t.cells.push(move x) } }
+        out.push(move t)
+        return out
+    }
+    let a = d.sel.first()
+    let z = d.sel.last()
+    if a == z { return out }
+    let blocks = d.here()
+    for i in a.block..z.block + 1 {
+        let b = blocks[i]
+        if b.solid() { if (i > a.block || a.at == 0) && (i < z.block || z.at > 0) { out.push(b.clone()) }; continue }
+        let x = b.part(if i == a.block { a.at } else { 0 }, if i == z.block { z.at } else { b.text.len() })
+        // A piece of one block is only its text.
+        if a.block == z.block && !(b.kind is .Code) && (a.at > 0 || z.at < b.text.len()) { x.path = []; x.kind = .Paragraph; x.level = 0 }
+        out.push(move x)
+    }
+    out
+}
+
+// Text
+
+pub fn rich_to_text(blocks: [RichBlock]) -> str {
+    let o = ""
+    let first = true
+    for b in blocks {
+        if !first { o.push("\n") }
+        first = false
+        rich_block_text(b, mut o)
+    }
+    o
+}
+priv fn rich_block_text(b: RichBlock, mut o: str) {
+    if b.kind is .Table {
+        for r in 0..b.rows.len() {
+            if r > 0 { o.push("\n") }
+            let any = false
+            for c in b.cells { if c.row == r { if any { o.push("\t") }; any = true; o.push(rich_to_text(c.blocks).replace("\n", " ")) } }
+        }
+        return
+    }
+    if b.kind is .Atom { o.push(b.atom.words()); return }
+    if b.solid() { return }
+    let at: u64 = 0
+    for r in b.runs { if r.atom is .Some(a) { o.push(a.words()) } else { o.push(b.text[at..at + r.len]) }; at += r.len }
+}
+
+// JSON
+
+priv fn rich_quote(mut o: std.bytes.Bytes, t: str) {
+    let hex: view str = "0123456789abcdef"
+    o.push_byte('"')
+    let b: [u8] = t
+    for c in b {
+        if c == '"' || c == '\\' { o.push_byte('\\'); o.push_byte(c) } else if c == '\n' { o.push_str("\\n") } else if c == '\t' { o.push_str("\\t") } else if c < 0x20 { o.push_str("\\u00"); o.push_byte(hex.byte((c >> 4).to_u64())); o.push_byte(hex.byte((c & 15).to_u64())) } else { o.push_byte(c) }
+    }
+    o.push_byte('"')
+}
+/// The fields of an object, with commas between.
+priv struct RichFields { any: bool = false }
+priv fn RichFields.key(mut f: RichFields, mut o: std.bytes.Bytes, name: str) { if f.any { o.push_byte(',') }; f.any = true; rich_quote(mut o, name); o.push_byte(':') }
+priv fn RichFields.str(mut f: RichFields, mut o: std.bytes.Bytes, name: str, value: str) { f.key(mut o, name); rich_quote(mut o, value) }
+priv fn RichFields.raw(mut f: RichFields, mut o: std.bytes.Bytes, name: str, value: str) { f.key(mut o, name); o.push_str(value) }
+
+priv fn rich_mark_json(mut o: std.bytes.Bytes, name: str, attrs: str, mut any: bool) {
+    if any { o.push_byte(',') }
+    any = true
+    o.push_str("{\"type\":"); rich_quote(mut o, name)
+    if attrs.len() > 0 { o.push_str(",\"attrs\":{"); o.push_str(attrs); o.push_byte('}') }
+    o.push_byte('}')
+}
+priv fn rich_marks_json(mut o: std.bytes.Bytes, m: RichMarks) {
+    if m == (RichMarks {}) { return }
+    o.push_str(",\"marks\":[")
+    let any = false
+    if m.link.len() > 0 {
+        let a = std.bytes.Bytes.new()
+        let f = RichFields {}
+        f.str(mut a, "href", m.link)
+        if m.title.len() > 0 { f.str(mut a, "title", m.title) }
+        rich_mark_json(mut o, "link", std.text.from_utf8_lossy(a.view_of()), mut any)
+    }
+    if m.fg != vein.CLEAR || m.bg != vein.CLEAR || m.family.len() > 0 || m.size > 0.0 {
+        let a = std.bytes.Bytes.new()
+        let f = RichFields {}
+        if m.fg != vein.CLEAR { f.str(mut a, "color", rich_css(m.fg)) }
+        if m.bg != vein.CLEAR { f.str(mut a, "backgroundColor", rich_css(m.bg)) }
+        if m.family.len() > 0 { f.str(mut a, "fontFamily", m.family) }
+        if m.size > 0.0 { f.str(mut a, "fontSize", "${rich_number_text(m.size)}px") }
+        rich_mark_json(mut o, "textStyle", std.text.from_utf8_lossy(a.view_of()), mut any)
+    }
+    if m.flags & RICH_HIGHLIGHT != 0 { rich_mark_json(mut o, "highlight", if m.highlight == vein.CLEAR { "" } else { "\"color\":\"${rich_css(m.highlight)}\"" }, mut any) }
+    if m.flags & RICH_BOLD != 0 { rich_mark_json(mut o, "bold", "", mut any) }
+    if m.flags & RICH_ITALIC != 0 { rich_mark_json(mut o, "italic", "", mut any) }
+    if m.flags & RICH_STRIKE != 0 { rich_mark_json(mut o, "strike", "", mut any) }
+    if m.flags & RICH_UNDERLINE != 0 { rich_mark_json(mut o, "underline", "", mut any) }
+    if m.flags & RICH_SUB != 0 { rich_mark_json(mut o, "subscript", "", mut any) }
+    if m.flags & RICH_SUPER != 0 { rich_mark_json(mut o, "superscript", "", mut any) }
+    if m.flags & RICH_CODE != 0 { rich_mark_json(mut o, "code", "", mut any) }
+    for x in m.own {
+        let a = std.bytes.Bytes.new()
+        let f = RichFields {}
+        if x.value.len() > 0 { f.str(mut a, "value", x.value) }
+        rich_mark_json(mut o, x.name, std.text.from_utf8_lossy(a.view_of()), mut any)
+    }
+    o.push_byte(']')
+}
+priv fn rich_atom_json(mut o: std.bytes.Bytes, a: RichAtom, m: RichMarks) {
+    o.push_str("{\"type\":"); rich_quote(mut o, a.name); o.push_str(",\"attrs\":{")
+    let f = RichFields {}
+    for t in a.attrs { let size = if a.name == "image" && (t.name == "width" || t.name == "height") { rich_size_of(std.num.parse_f64(t.value) ?? 0.0) } else { 0.0 }; if size > 0.0 { f.raw(mut o, t.name, rich_number_text(size)) } else { f.str(mut o, if a.name == "mention" && t.name == "char" { "mentionSuggestionChar" } else { t.name.clone() }, t.value) } }
+    o.push_byte('}')
+    rich_marks_json(mut o, m)
+    o.push_byte('}')
+}
+priv fn rich_text_json(mut o: std.bytes.Bytes, t: str, m: RichMarks, mut any: bool) {
+    if t.len() == 0 { return }
+    if any { o.push_byte(',') }
+    any = true
+    o.push_str("{\"type\":\"text\"")
+    rich_marks_json(mut o, m)
+    o.push_str(",\"text\":"); rich_quote(mut o, t); o.push_byte('}')
+}
+priv fn rich_leaf_json(mut o: std.bytes.Bytes, b: RichBlock) {
+    match b.kind {
+        .Rule => { o.push_str("{\"type\":\"horizontalRule\"}"); return }
+        .Atom => { rich_atom_json(mut o, b.atom, RichMarks {}); return }
+        .Table => { if b.form is .Grid { rich_table_json(mut o, b) } else { rich_parts_json(mut o, b) }; return }
+        .Code => {
+            o.push_str("{\"type\":\"codeBlock\",\"attrs\":{\"language\":")
+            if b.lang.len() > 0 { rich_quote(mut o, b.lang) } else { o.push_str("null") }
+            for a in b.attrs { o.push_byte(','); rich_quote(mut o, a.name); o.push_byte(':'); rich_quote(mut o, a.value) }
+            o.push_byte('}')
+            if b.text.len() > 0 { o.push_str(",\"content\":["); let any = false; rich_text_json(mut o, b.text, RichMarks {}, mut any); o.push_byte(']') }
+            o.push_byte('}')
+            return
+        }
+        _ => {}
+    }
+    o.push_str("{\"type\":")
+    rich_quote(mut o, match b.kind { .Heading => "heading", .Own => b.name.clone(), _ => "paragraph" })
+    o.push_str(",\"attrs\":{")
+    let f = RichFields {}
+    if b.kind is .Heading { f.raw(mut o, "level", "${b.level}") }
+    f.raw(mut o, "textAlign", if b.justify { "\"justify\"" } else { match b.align { .Start => "\"left\"", .Center => "\"center\"", .End => "\"right\"", _ => "null" } })
+    for a in b.attrs { f.str(mut o, a.name, a.value) }
+    o.push_byte('}')
+    if b.text.len() > 0 || b.kind is .Own {
+        o.push_str(",\"content\":[")
+        rich_inline_json(mut o, b)
+        o.push_byte(']')
+    }
+    o.push_byte('}')
+}
+priv fn rich_inline_json(mut o: std.bytes.Bytes, b: RichBlock) {
+    let any = false
+    let at: u64 = 0
+    for r in b.runs {
+        if r.atom is .Some(a) { if any { o.push_byte(',') }; any = true; rich_atom_json(mut o, a, r.marks) } else {
+            let first = true
+            for line in b.text[at..at + r.len].clone().split("\n") {
+                if !first { if any { o.push_byte(',') }; any = true; o.push_str("{\"type\":\"hardBreak\""); rich_marks_json(mut o, r.marks); o.push_byte('}') }
+                first = false
+                rich_text_json(mut o, line, r.marks, mut any)
+            }
+        }
+        at += r.len
+    }
+}
+/// Side-by-side columns, or a fold.
+priv fn rich_parts_json(mut o: std.bytes.Bytes, b: RichBlock) {
+    let fold = b.form is .Fold
+    o.push_str(if fold { "{\"type\":\"details\",\"attrs\":{" } else { "{\"type\":\"columns\",\"attrs\":{" })
+    let f = RichFields {}
+    if fold { f.raw(mut o, "open", if b.is_open() { "true" } else { "false" }) }
+    for a in b.attrs { if !fold || a.name != "open" { f.str(mut o, a.name, a.value) } }
+    o.push_str("},\"content\":[")
+    for i in 0..b.cells.len() {
+        let c = b.cells[i]
+        if i > 0 { o.push_byte(',') }
+        if fold && i == 0 {
+            o.push_str("{\"type\":\"detailsSummary\",\"content\":[")
+            if c.blocks.len() == 1 && rich_bare(c.blocks[0]) { rich_inline_json(mut o, c.blocks[0]) } else { rich_json_part(mut o, c.blocks.view_of(), 0, c.blocks.len(), 0) }
+        } else {
+            o.push_str(if fold { "{\"type\":\"detailsContent\"" } else { "{\"type\":\"column\"" })
+            if !fold && b.cols[c.col] > 0.0 { o.push_str(",\"attrs\":{\"width\":${rich_number_text(b.cols[c.col])}}") }
+            o.push_str(",\"content\":[")
+            rich_json_part(mut o, c.blocks.view_of(), 0, c.blocks.len(), 0)
+        }
+        o.push_str("]}")
+    }
+    o.push_str("]}")
+}
+priv fn rich_table_json(mut o: std.bytes.Bytes, b: RichBlock) {
+    o.push_str("{\"type\":\"table\",\"content\":[")
+    for r in 0..b.rows.len() {
+        if r > 0 { o.push_byte(',') }
+        o.push_str("{\"type\":\"tableRow\"")
+        if b.rows[r] > 0.0 { o.push_str(",\"attrs\":{\"height\":${rich_number_text(b.rows[r])}}") }
+        o.push_str(",\"content\":[")
+        let any = false
+        for c in b.cells {
+            if c.row != r { continue }
+            if any { o.push_byte(',') }
+            any = true
+            o.push_str(if c.head { "{\"type\":\"tableHeader\",\"attrs\":{" } else { "{\"type\":\"tableCell\",\"attrs\":{" })
+            let f = RichFields {}
+            f.raw(mut o, "colspan", "${c.cols}")
+            f.raw(mut o, "rowspan", "${c.rows}")
+            let wide = false
+            for k in c.col..c.col + c.cols { if b.cols[k] > 0.0 { wide = true } }
+            f.key(mut o, "colwidth")
+            if wide { o.push_byte('['); for k in c.col..c.col + c.cols { if k > c.col { o.push_byte(',') }; o.push_str(rich_number_text(b.cols[k])) }; o.push_byte(']') } else { o.push_str("null") }
+            if c.bg != vein.CLEAR { f.str(mut o, "backgroundColor", rich_css(c.bg)) }
+            o.push_str("},\"content\":[")
+            rich_json_part(mut o, c.blocks.view_of(), 0, c.blocks.len(), 0)
+            o.push_str("]}")
+        }
+        o.push_str("]}")
+    }
+    o.push_str("]}")
+}
+priv fn rich_json_part(mut o: std.bytes.Bytes, blocks: [RichBlock], from: u64, to: u64, level: u64) {
+    let i = from
+    while i < to {
+        if i > from { o.push_byte(',') }
+        if blocks[i].path.len() <= level { rich_leaf_json(mut o, blocks[i]); i += 1; continue }
+        let w = blocks[i].path[level]
+        let end = i + 1
+        while end < to && rich_shares(blocks[end], blocks[i], level, false) { end += 1 }
+        if w.kind is .Quote { o.push_str("{\"type\":\"blockquote\",\"content\":["); rich_json_part(mut o, blocks, i, end, level + 1); o.push_str("]}"); i = end; continue }
+        if w.kind is .Box {
+            o.push_str("{\"type\":"); rich_quote(mut o, w.name); o.push_str(",\"attrs\":{")
+            let f = RichFields {}
+            for a in w.attrs { f.str(mut o, a.name, a.value) }
+            // Said when what it holds could be taken for a text's.
+            let solid = true
+            for k in i..end { if blocks[k].path.len() > level + 1 || !(blocks[k].kind is .Atom) { solid = false } }
+            o.push_str(if solid { "},\"blocks\":true,\"content\":[" } else { "},\"content\":[" })
+            rich_json_part(mut o, blocks, i, end, level + 1)
+            o.push_str("]}")
+            i = end
+            continue
+        }
+        match w.kind {
+            .Ordered => { o.push_str("{\"type\":\"orderedList\",\"attrs\":{\"start\":${w.start}},\"content\":[") }
+            .Task => { o.push_str("{\"type\":\"taskList\",\"content\":[") }
+            _ => { o.push_str("{\"type\":\"bulletList\",\"content\":[") }
+        }
+        let first = true
+        while i < end {
+            let e = i + 1
+            while e < end && rich_shares(blocks[e], blocks[i], level, true) { e += 1 }
+            if !first { o.push_byte(',') }
+            first = false
+            if w.kind is .Task { o.push_str(if blocks[i].path[level].checked { "{\"type\":\"taskItem\",\"attrs\":{\"checked\":true},\"content\":[" } else { "{\"type\":\"taskItem\",\"attrs\":{\"checked\":false},\"content\":[" }) } else { o.push_str("{\"type\":\"listItem\",\"content\":[") }
+            rich_json_part(mut o, blocks, i, e, level + 1)
+            o.push_str("]}")
+            i = e
+        }
+        o.push_str("]}")
+    }
+}
+pub fn rich_to_json(blocks: [RichBlock]) -> str {
+    let o = std.bytes.Bytes.new()
+    o.push_str("{\"type\":\"doc\",\"content\":[")
+    rich_json_part(mut o, blocks, 0, blocks.len(), 0)
+    o.push_str("]}")
+    std.text.from_utf8_lossy(o.view_of())
+}
+
+/// None when `json` is not a document.
+pub fn rich_from_json(json: str) -> Option<Vec<RichBlock>> {
+    let ids = RichIds {}
+    let out: Vec<RichBlock> = []
+    let c = std.json.Cursor.new(json)
+    let fine = true
+    try { rich_read_nodes(c, [], 0, mut ids, mut out)? } catch { std.json.Bad { .. } => { fine = false } }
+    if !fine || out.len() == 0 { return .None }
+    .Some(move out)
+}
+/// Reads the blocks in a node's content.
+priv fn rich_read_nodes(c: std.json.Cursor, path: Vec<RichWrap>, deep: u64, mut ids: RichIds, mut out: Vec<RichBlock>) fails { std.json.Bad } {
+    if deep > 64 { return }
+    let list = c.opt_field("content")?
+    let all = std.json.Cursor.new("[]")
+    if list is .Some(l) { all = l } else { return }
+    loop {
+        let next = all.next_elem()?
+        let n = std.json.Cursor.new("null")
+        if next is .Some(x) { n = x } else { return }
+        let kind = n.str_or("type", "")?
+        match kind {
+            "paragraph" | "heading" => {
+                let b = RichBlock { path: path.clone() }
+                if n.opt_field("attrs")? is .Some(a) {
+                    if kind == "heading" { b.kind = .Heading; b.level = std.num.clamp<u64>(a.u64_or("level", 1)?, 1, 6).to_u32() }
+                    rich_read_side(a, mut b)
+                    b.attrs = rich_read_more(a)?
+                } else if kind == "heading" { b.kind = .Heading; b.level = 1 }
+                rich_read_inline(n, mut ids, mut b)?
+                out.push(move b)
+            }
+            "codeBlock" => {
+                let b = RichBlock { path: path.clone() }
+                rich_read_inline(n, mut ids, mut b)?
+                let lang = ""
+                let more: Vec<RichAttr> = []
+                if n.opt_field("attrs")? is .Some(a) { lang = rich_read_text(a, "language"); more = rich_read_more(a)? }
+                let x = rich_coded(b, lang)
+                x.attrs = move more
+                out.push(move x)
+            }
+            "horizontalRule" => { let b = rich_rule(); b.path = path.clone(); out.push(move b) }
+            "blockquote" => { let p = path.clone(); p.push(RichWrap { kind: .Quote, list: ids.next() }); rich_read_nodes(n, p, deep + 1, mut ids, mut out)? }
+            "bulletList" | "orderedList" | "taskList" => {
+                let w = RichWrap { kind: if kind == "bulletList" { .Bullet } else if kind == "taskList" { .Task } else { .Ordered }, list: ids.next() }
+                if n.opt_field("attrs")? is .Some(a) { w.start = std.num.min<u64>(a.u64_or("start", 1)?, 999_999_999).to_u32() }
+                if n.opt_field("content")? is .Some(l) {
+                    let items = l
+                    loop {
+                        let got = items.next_elem()?
+                        if got is .Some(item) {
+                            w.item = ids.next()
+                            w.checked = false
+                            if item.opt_field("attrs")? is .Some(a) { w.checked = a.bool_or("checked", false)? }
+                            let p = path.clone()
+                            p.push(w.clone())
+                            let was = out.len()
+                            rich_read_nodes(item, p, deep + 1, mut ids, mut out)?
+                            if out.len() == was { out.push(RichBlock { path: move p }) }
+                        } else { break }
+                    }
+                }
+            }
+            "table" => { let b = rich_read_table(n, deep, mut ids)?; b.path = path.clone(); if b.cells.len() > 0 { out.push(move b) } }
+            "columns" | "details" => { let b = rich_read_parts(n, deep, kind == "details", mut ids)?; b.path = path.clone(); if b.cells.len() > 0 { out.push(move b) } }
+            _ => {
+                let holds = rich_read_holds(n)?
+                if holds == 1 {
+                    let b = RichBlock { kind: .Own, name: kind.clone(), path: path.clone() }
+                    if n.opt_field("attrs")? is .Some(a) { rich_read_side(a, mut b); b.attrs = rich_read_more(a)? }
+                    rich_read_inline(n, mut ids, mut b)?
+                    out.push(move b)
+                    continue
+                }
+                if holds == 2 {
+                    let p = path.clone()
+                    p.push(RichWrap { kind: .Box, list: ids.next(), name: kind.clone(), attrs: rich_read_atom(n, kind)?.attrs })
+                    let was = out.len()
+                    rich_read_nodes(n, p, deep + 1, mut ids, mut out)?
+                    if out.len() == was { out.push(RichBlock { path: move p }) }
+                    continue
+                }
+                let b = rich_atom_block(rich_read_atom(n, kind)?)
+                b.atom.id = ids.next()
+                b.path = path.clone()
+                out.push(move b)
+            }
+        }
+    }
+}
+/// What a node that is not known holds: 0 nothing, so that it is an atom, 1 text, 2 blocks.
+priv fn rich_read_holds(n: std.json.Cursor) -> u32 fails { std.json.Bad } {
+    if n.bool_or("blocks", false)? { return 2 }
+    let list = n.opt_field("content")?
+    if list is .Some(l) {
+        let all = l
+        loop {
+            let next = all.next_elem()?
+            if next is .Some(x) {
+                match x.str_or("type", "")? {
+                    "text" | "hardBreak" | "mention" | "image" => { return 1 }
+                    "paragraph" | "heading" | "codeBlock" | "horizontalRule" | "blockquote" | "bulletList" | "orderedList" | "taskList" | "table" | "columns" | "details" => { return 2 }
+                    _ => { if x.opt_field("content")? is .Some(_) { return 2 } }
+                }
+            } else { return 1 }
+        }
+    }
+    0
+}
+priv fn rich_read_side(a: std.json.Cursor, mut b: RichBlock) {
+    match rich_read_text(a, "textAlign") { "left" => b.align = .Start, "center" => b.align = .Center, "right" => b.align = .End, "justify" => b.justify = true, _ => {} }
+}
+/// What the app keeps with a block: the attributes the editor has no use for itself.
+priv fn rich_read_more(a: std.json.Cursor) -> Vec<RichAttr> fails { std.json.Bad } {
+    let out: Vec<RichAttr> = []
+    let all = a
+    loop {
+        let next = all.next_field()?
+        if next is .Some(f) {
+            let name = f.key_str()?
+            if name == "textAlign" || name == "level" || name == "language" { continue }
+            match f.value.kind()? {
+                .Null => {}
+                .Str => out.push(RichAttr { name: move name, value: f.value.as_str()? })
+                _ => out.push(RichAttr { name: move name, value: std.text.from_utf8_lossy(f.value.raw()?) })
+            }
+        } else { break }
+    }
+    out
+}
+/// Side-by-side columns, or a fold.
+priv fn rich_read_parts(n: std.json.Cursor, deep: u64, fold: bool, mut ids: RichIds) -> RichBlock fails { std.json.Bad } {
+    let b = rich_solid(.Table)
+    b.form = if fold { .Fold } else { .Columns }
+    let open = false
+    if n.opt_field("attrs")? is .Some(a) { b.attrs = rich_read_more(a)?; if fold { open = a.bool_or("open", false)? } }
+    if fold { rich_set_attr(mut b.attrs, "open", if open { "true" } else { "false" }) }
+    let list = n.opt_field("content")?
+    if list is .Some(l) {
+        let all = l
+        loop {
+            let next = all.next_elem()?
+            if next is .Some(x) {
+                let at = b.cells.len()
+                if at >= (if fold { 2 } else { RICH_COLUMNS }) { break }
+                let cell = RichCell { row: if fold { at } else { 0 }, col: if fold { 0 } else { at }, story: ids.next(), blocks: [] }
+                if fold && x.str_or("type", "")? == "detailsContent" { cell.row = 1 }
+                let wide: f64 = 0.0
+                if x.opt_field("attrs")? is .Some(a) { wide = a.f64_or("width", 0.0) ?? 0.0 }
+                if fold && at == 0 && cell.row == 0 && rich_read_holds(x)? == 1 { let p = RichBlock {}; rich_read_inline(x, mut ids, mut p)?; cell.blocks.push(move p) } else { rich_read_nodes(x, [], deep + 1, mut ids, mut cell.blocks)? }
+                let inner = std.mem.take(mut cell.blocks)
+                cell.blocks = rich_flattened(move inner, RICH_LEVELS - 1)
+                if !fold { b.cols.push(rich_within(wide, 100.0).to_f32()) }
+                b.cells.push(move cell)
+            } else { break }
+        }
+    }
+    if b.cells.len() == 0 { return b }
+    if fold { b.rows = [0.0, 0.0]; b.cols = [0.0] } else { b.rows = [0.0] }
+    let d = RichDoc { blocks: [], next: ids.last }
+    d.square(mut b)
+    ids.last = d.next
+    b
+}
+/// A text attribute; "" when it is not there or is not text.
+priv fn rich_read_text(c: std.json.Cursor, key: str) -> str {
+    try { if c.opt_field(key)? is .Some(v) { if v.kind()? is .Str { return v.as_str()? } }; "" } catch { std.json.Bad { .. } => "" }
+}
+priv fn rich_read_atom(n: std.json.Cursor, kind: str) -> RichAtom fails { std.json.Bad } {
+    let a = RichAtom { name: kind.clone() }
+    if n.opt_field("attrs")? is .Some(x) {
+        let all = x
+        loop {
+            let next = all.next_field()?
+            if next is .Some(f) {
+                let name = f.key_str()?
+                if kind == "mention" && name == "mentionSuggestionChar" { name = "char" }
+                match f.value.kind()? {
+                    .Null => {}
+                    .Str => a.set(name, f.value.as_str()?)
+                    _ => a.set(name, std.text.from_utf8_lossy(f.value.raw()?))
+                }
+            } else { break }
+        }
+    }
+    a
+}
+priv fn rich_read_inline(n: std.json.Cursor, mut ids: RichIds, mut b: RichBlock) fails { std.json.Bad } {
+    let list = n.opt_field("content")?
+    if list is .Some(l) {
+        let all = l
+        loop {
+            let next = all.next_elem()?
+            if next is .Some(x) {
+                let m = rich_read_marks(x)?
+                let kind = x.str_or("type", "")?
+                if kind == "text" { b.push(x.str_or("text", "")?.replace(RICH_ATOM, ""), m) } else if kind == "hardBreak" { b.push("\n", m) } else { let a = rich_read_atom(x, kind)?; a.id = ids.next(); b.push_atom(move a, m) }
+            } else { break }
+        }
+    }
+}
+priv fn rich_read_marks(n: std.json.Cursor) -> RichMarks fails { std.json.Bad } {
+    let m = RichMarks {}
+    let list = n.opt_field("marks")?
+    if list is .Some(l) {
+        let all = l
+        loop {
+            let next = all.next_elem()?
+            if next is .Some(x) {
+                let a = x.opt_field("attrs")? ?? std.json.Cursor.new("{}")
+                let m_node = x
+                let m_name = x.str_or("type", "")?
+                match m_name {
+                    "bold" | "strong" => m.flags |= RICH_BOLD
+                    "italic" | "em" => m.flags |= RICH_ITALIC
+                    "strike" => m.flags |= RICH_STRIKE
+                    "code" => m.flags |= RICH_CODE
+                    "underline" => m.flags |= RICH_UNDERLINE
+                    "subscript" => m.flags |= RICH_SUB
+                    "superscript" => m.flags |= RICH_SUPER
+                    "highlight" => m.put(.Highlight(rich_color(rich_read_text(a, "color")) ?? vein.CLEAR))
+                    "link" => { let to = rich_read_text(a, "href"); if rich_allowed(to, []) { m.link = move to; m.title = rich_read_text(a, "title") } }
+                    "textStyle" => {
+                        m.fg = rich_color(rich_read_text(a, "color")) ?? vein.CLEAR
+                        m.bg = rich_color(rich_read_text(a, "backgroundColor")) ?? vein.CLEAR
+                        m.family = rich_read_text(a, "fontFamily")
+                        m.size = rich_length(rich_read_text(a, "fontSize"))
+                    }
+                    "" => {}
+                    _ => { let x = rich_read_atom(m_node, "")?; let value = x.get("value"); if value.len() == 0 && x.attrs.len() > 0 { value = x.attrs[0].value.clone() }; rich_set_attr(mut m.own, m_name, value) }
+                }
+            } else { break }
+        }
+    }
+    if m.flags & RICH_CODE != 0 { m = RichMarks { flags: RICH_CODE, link: m.link.clone(), title: m.title.clone() } }
+    m
+}
+priv fn rich_read_table(n: std.json.Cursor, deep: u64, mut ids: RichIds) -> RichBlock fails { std.json.Bad } {
+    let b = rich_solid(.Table)
+    let list = n.opt_field("content")?
+    if list is .Some(l) {
+        let rows = l
+        let row: u64 = 0
+        let tall_cells = false
+        loop {
+            let next = rows.next_elem()?
+            if next is .Some(r) {
+                let tall: f64 = 0.0
+                if r.opt_field("attrs")? is .Some(a) { tall = a.f64_or("height", 0.0) ?? 0.0 }
+                b.rows.push(rich_size_of(tall))
+                let col: u64 = 0
+                if r.opt_field("content")? is .Some(x) {
+                    let cells = x
+                    loop {
+                        let got = cells.next_elem()?
+                        if got is .Some(c) {
+                            let a = c.opt_field("attrs")? ?? std.json.Cursor.new("{}")
+                            while rich_covered(b, row, col, tall_cells) { col += 1 }
+                            if col >= RICH_COLUMNS { break }
+                            let cols = std.num.clamp<u64>(a.u64_or("colspan", 1)?, 1, 200)
+                            let cell = RichCell { row, col, rows: std.num.clamp<u64>(a.u64_or("rowspan", 1)?, 1, 1000), cols, head: c.str_or("type", "")? == "tableHeader", bg: rich_color(rich_read_text(a, "backgroundColor")) ?? vein.CLEAR, story: ids.next(), blocks: [] }
+                            while b.cols.len() < col + cols { b.cols.push(0.0) }
+                            if a.opt_field("colwidth")? is .Some(w) {
+                                if w.kind()? is .Array {
+                                    let sizes = w
+                                    let k = col
+                                    loop { let s = sizes.next_elem()?; if s is .Some(v) { if k < b.cols.len() { let size = v.as_f64() ?? 0.0; if size > 0.0 { b.cols[k] = rich_size_of(size) } }; k += 1 } else { break } }
+                                }
+                            }
+                            rich_read_nodes(c, [], deep + 1, mut ids, mut cell.blocks)?
+                            let flat = std.mem.take(mut cell.blocks)
+                            cell.blocks = rich_flattened(move flat, RICH_LEVELS - 1)
+                            if cell.rows > 1 { tall_cells = true }
+                            b.cells.push(move cell)
+                            col += cols
+                        } else { break }
+                    }
+                }
+                row += 1
+            } else { break }
+        }
+    }
+    let d = RichDoc { blocks: [], next: ids.last }
+    if b.cells.len() > 0 { d.square(mut b) }
+    ids.last = d.next
+    b
+}

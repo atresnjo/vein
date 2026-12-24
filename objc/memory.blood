@@ -1,0 +1,152 @@
+namespace objc
+
+/// Marks the word before an object that whatever holds these bytes has to keep alive.
+priv const HELD: u64 = 0x9ab3_5c17_e4d2_680f
+
+/// An object that a class's state, a `Fixed`, a `Side` or a block keeps alive, as a `strong` property does. It is a
+/// plain value: put `objc.strong(o)` in a field and the holder retains the new object and releases the old one.
+/// Not inside an `Option` or another enum: it can be nil itself.
+@derive(Copy) @repr(C) pub struct Strong { priv held: u64, priv o: u64 }
+/// An object that is remembered but not kept, as a `weak` property: `get` answers nil once it is gone.
+@derive(Copy) @repr(C) pub struct Weak { priv held: u64, priv o: u64 }
+
+pub fn strong(o: Option<Id>) -> Strong { Strong { held: HELD, o: raw(o) } }
+pub fn Strong.get(s: Strong) -> Option<Id> { at(s.o) }
+
+pub fn weak(o: Option<Id>) -> Weak needs { Rt, std.Unsafe } {
+    if o is .None { return Weak { held: HELD, o: 0 } }
+    let cell = CELL.make()
+    let _ = Rt.objc_initWeak(place(CELL, cell) + STATE, o)
+    Weak { held: HELD, o: raw(cell) }
+}
+pub fn Weak.get(w: Weak) -> Option<Id> needs { Rt, std.Unsafe } {
+    if w.o == 0 { return .None }
+    Rt.objc_autorelease(Rt.objc_loadWeakRetained(place(CELL, at(w.o)) + STATE))
+}
+
+/// An object that holds the address of a weak reference, which must not move.
+@derive(Copy) @repr(C) pub struct Cell { priv o: u64 }
+priv const CELL: Kind<Cell> = kind("VeinWeak")
+
+/// Before anything else of this package.
+pub fn start() needs { Kit, std.Unsafe } {
+    if !(CELL.find() is .None) { return }
+    let c = CELL.begin(c"VeinWeak", NSObject())
+    Add.v(c, c"veinDealloc", { me, _ => Rt.objc_destroyWeak(place(CELL, me) + STATE) })
+    CELL.done(c)
+    let side = SIDE.begin(c"VeinSide", NSObject())
+    Add.v(side, c"veinDealloc", { me, _ =>
+        let s = SIDE.state(me)
+        if s.at != 0 { let_go(s.at, s.size); Rt.free(s.at) }
+    })
+    SIDE.done(side)
+}
+
+/// `[c new]`, for the caller to use now or to put in a `Strong`: Blood code never owns an object by hand.
+pub fn make(c: Option<Id>) -> Option<Id> needs { Rt } { Rt.objc_autorelease(Rt.new(c)) }
+
+/// `[c alloc]`, only as the first argument of an `init…`, whose answer goes through `own`.
+pub fn alloc(c: Option<Id>) -> Option<Id> needs { Rt } { Rt.alloc(c) }
+
+/// Around what `init…`, `new…`, `copy`, `mutableCopy` and Core Foundation's `…Create…` and `…Copy…` answer: they give an
+/// object that the caller has to release, and this hands that to the pool.
+pub fn own(o: Option<Id>) -> Option<Id> needs { Rt } { Rt.objc_autorelease(o) }
+
+/// The object, which now lives at least until the end of what Apple called: for one that you took out of a collection, a
+/// state or a property, and use after it may have been taken out there. A variable alone keeps nothing alive.
+pub fn hold(o: Option<Id>) -> Option<Id> needs { Rt } { Rt.objc_autorelease(Rt.objc_retain(o)) }
+
+/// A block that Objective-C gave us, before it goes into an array, a dictionary or a property of an object. `Strong` does it
+/// by itself.
+pub fn keep(block: Option<Id>) -> Option<Id> needs { Rt } { Rt.objc_autorelease(Rt.objc_retainBlock(block)) }
+
+/// Its own autorelease pool, for loops that make many objects and for threads that have none.
+pub fn pool<R>(f: () -> R) -> R needs { Rt } {
+    let at = Rt.objc_autoreleasePoolPush()
+    defer Rt.objc_autoreleasePoolPop(at)
+    f()
+}
+
+/// `@synchronized (o)`.
+pub fn locked<R>(o: Option<Id>, f: () -> R) -> R needs { Rt } {
+    let _ = Rt.objc_sync_enter(o)
+    defer let_out(o)
+    f()
+}
+priv fn let_out(o: Option<Id>) needs { Rt } { let _ = Rt.objc_sync_exit(o) }
+
+// A place: a word of flags, a state, and what of it is retained.
+priv const STATE: u64 = 16
+priv const GONE: u64 = 1
+priv const EDITED: u64 = 2
+
+priv fn word(at: u64) -> u64 needs { std.Unsafe } { std.ffi.Ptr.from_raw<u64>(at).read() }
+priv fn put(at: u64, v: u64) needs { std.Unsafe } { std.ffi.MutPtr.from_raw<u64>(at).write(v) }
+@inline priv fn padded(size: u64) -> u64 { (size + 15) & ~15 }
+
+/// The bytes a place takes for a state of `size`.
+priv fn room(size: u64) -> u64 { STATE + 2 * padded(size) }
+
+@inline priv fn read_place<T: std.Copy>(p: u64) -> T needs { std.Unsafe } { std.ffi.Ptr.from_raw<T>(p + STATE).read() }
+
+/// Between these two a state is being edited: `open_place` marks it and `close_place` stores it.
+@inline priv fn open_place<T: std.Copy>(p: u64) -> T needs { Rt, std.Unsafe } {
+    let flags = word(p)
+    if flags & EDITED != 0 { halt("an edit of a state inside an edit of the same one; see docs/blood-host.md") }
+    put(p, flags | EDITED)
+    read_place<T>(p)
+}
+@inline priv fn close_place<T: std.Copy>(p: u64, move s: T) needs { Rt, std.Unsafe } {
+    put(p, word(p) & ~EDITED)
+    set_place<T>(p, move s)
+}
+
+@inline priv fn set_place<T: std.Copy>(p: u64, move v: T) needs { Rt, std.Unsafe } {
+    std.ffi.MutPtr.from_raw<T>(p + STATE).write(move v)
+    settle(p, std.mem.size_of<T>())
+}
+
+/// Retains what came into a state and releases what left it. The second half of a place has a copy of the pairs that
+/// are retained, and zeros elsewhere.
+priv fn settle(p: u64, size: u64) needs { Rt, std.Unsafe } {
+    let now = p + STATE
+    let kept = now + padded(size)
+    let i: u64 = 0
+    while i + 16 <= size {
+        let (a, b) = (word(now + i), word(kept + i))
+        if a != HELD && b != HELD { i += 8; continue }
+        let (x, y) = (word(now + i + 8), word(kept + i + 8))
+        if a == HELD && b == HELD && x == y { i += 16; continue }
+        if a == HELD { x = retained(x); put(now + i + 8, x) }
+        put(kept + i, if a == HELD { HELD } else { 0 })
+        put(kept + i + 8, if a == HELD { x } else { 0 })
+        if b == HELD { let _ = Rt.objc_autorelease(at(y)) }
+        i += if a == HELD { 16 } else { 8 }
+    }
+}
+
+/// Retains the object at an address. A block that Objective-C gave may still be on the stack: its copy is what lasts.
+priv fn retained(o: u64) -> u64 needs { Rt, std.Unsafe } {
+    // An address with the highest bit is a value itself, such as a small number.
+    if o != 0 && o >> 63 == 0 && word(o) == on_stack() { return raw(Rt.objc_retainBlock(at(o))) }
+    raw(Rt.objc_retain(at(o)))
+}
+
+/// The class of blocks on the stack. The fourth word of the ground remembers it.
+@inline priv fn on_stack() -> u64 needs { Rt, std.Unsafe } {
+    let at = Rt.ground().add(3)
+    if at.read() == 0 { at.write(raw(Rt.objc_getClass(c"__NSStackBlock__"))) }
+    at.read()
+}
+
+/// Releases what a state holds, at the end of its owner.
+priv fn let_go(p: u64, size: u64) needs { Rt, std.Unsafe } {
+    let kept = p + STATE + padded(size)
+    let i: u64 = 0
+    while i + 16 <= size {
+        if word(kept + i) != HELD { i += 8; continue }
+        put(kept + i, 0)
+        Rt.objc_release(at(word(kept + i + 8)))
+        i += 16
+    }
+}

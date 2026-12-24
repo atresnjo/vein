@@ -1,0 +1,463 @@
+/// The terminal on iPhone and iPad: a scroll view with the rows of host/shared/term.blood that takes text through
+/// UITextInput. UIKit's own interaction selects and copies; the keyboard and input methods write here as into any text.
+namespace host.ios.term
+
+/// A place in the text of the rows with what is composed in it, in UTF-16 units.
+@derive(Copy) struct Spot { at: u64 }
+const SPOT: objc.Kind<Spot> = objc.kind("VeinTermSpot")
+fn spot(at: u64) -> Option<objc.Id> needs { host.ios.All, std.Unsafe } { let p = SPOT.make(); SPOT.edit(p, { mut s => s.at = at }); p }
+fn at(p: Option<objc.Id>) -> u64 needs { host.ios.All, std.Unsafe } { if p is .None { 0 } else { SPOT.state(p).at } }
+
+@derive(Copy) struct Span { range: objc.Range }
+const SPAN: objc.Kind<Span> = objc.kind("VeinTermRange")
+fn span(r: objc.Range) -> Option<objc.Id> needs { host.ios.All, std.Unsafe } { let k = SPAN.make(); SPAN.edit(k, { mut s => s.range = r }); k }
+fn range(r: Option<objc.Id>) -> objc.Range needs { host.ios.All, std.Unsafe } { if r is .None { objc.Range { at: 0, len: 0 } } else { SPAN.state(r).range } }
+fn end(r: objc.Range) -> u64 { r.at + r.len }
+fn between(a: u64, b: u64) -> Option<objc.Id> needs { host.ios.All, std.Unsafe } { let from = std.num.min(a, b); span(objc.Range { at: from, len: std.num.max(a, b) - from }) }
+
+@derive(Copy) struct Box { rect: objc.Rect, starts: bool, ends: bool }
+const BOX: objc.Kind<Box> = objc.kind("VeinTermBox")
+
+@derive(Copy) struct Term {
+    sheet: objc.Strong,
+    clip: objc.Strong,     // stays where whole rows fit; the rows scroll in it
+    touches: objc.Strong, tokens: objc.Strong,
+    watching: objc.Strong, // nil when the view is gone
+    hears: objc.Weak,      // UIKit's text system
+    marked_style: objc.Strong,
+    touching: bool, placing: bool,
+    laid: objc.Size,
+    high: f64,             // of the rows that fit
+    traits: Traits,
+}
+/// How the keyboard is, which is the same for all terminals until UIKit or an app says otherwise.
+@derive(Copy) struct Traits { capitals: i64, corrects: i64, spells: i64, quotes: i64, dashes: i64, spaces: i64, predicts: i64 }
+const TERM: objc.Kind<Term> = objc.kind("VeinTermArea")
+
+pub fn load() needs { host.ios.All, std.Unsafe } {
+    let p = SPOT.begin(c"VeinTermSpot", ios.UITextPosition())
+    SPOT.done(p)
+    let r = SPAN.begin(c"VeinTermRange", ios.UITextRange())
+    objc.Add.o(r, c"start", { me, _ => spot(range(me).at) })
+    objc.Add.o(r, c"end", { me, _ => spot(end(range(me))) })
+    objc.Add.b(r, c"isEmpty", { me, _ => range(me).len == 0 })
+    SPAN.done(r)
+    let b = BOX.begin(c"VeinTermBox", ios.UITextSelectionRect())
+    objc.Add.r(b, c"rect", { me, _ => BOX.state(me).rect })
+    objc.Add.b(b, c"containsStart", { me, _ => BOX.state(me).starts })
+    objc.Add.b(b, c"containsEnd", { me, _ => BOX.state(me).ends })
+    objc.Add.i(b, c"writingDirection", { _, _ => ios.NSWritingDirectionLeftToRight })
+    objc.Add.b(b, c"isVertical", { _, _ => false })
+    BOX.done(b)
+    let c = TERM.begin(c"VeinTermArea", ios.UIScrollView())
+    objc.adopt(c, c"VeinNative")
+    objc.adopt(c, c"VeinTerminal")
+    objc.adopt(c, c"UITextInput")
+    objc.adopt(c, c"UITextInteractionDelegate")
+    objc.adopt(c, c"UIScrollViewDelegate")
+    objc.adopt(c, c"UIGestureRecognizerDelegate")
+    objc.adopt(c, c"UIAccessibilityReadingContent")
+    objc.Add.or(c, c"initWithFrame:", { me, _, move r => made(me, r) })
+    objc.Add.v(c, c"veinGone", { me, _ => gone(me) })
+    host.Add.vd(c, c"veinSet:", { me, _, move r => set(me, r) })
+    objc.Add.v(c, c"layoutSubviews", { me, _ => laid_out(me) })
+    objc.Add.vo(c, c"scrollViewDidScroll:", { me, _, _v => if !TERM.state(me).placing && TERM.state(me).watching.get() is .Some(_) { see(me, ios.UIKit.is_tracking(me) || ios.UIKit.is_decelerating(me) || ios.UIKit.is_dragging(me)) } })
+    focus(c)
+    menu(c)
+    touches(c)
+    typing(c)
+    traits(c)
+    places(c)
+    assistive(c)
+    TERM.done(c)
+    host.C.VeinOnNative(objc.lit(c"term"), TERM.find())
+}
+
+pub fn is_terminal(v: Option<objc.Id>) -> bool needs { host.ios.All, std.Unsafe } { TERM.has(v) }
+pub fn sheet(me: Option<objc.Id>) -> Option<objc.Id> needs { host.ios.All, std.Unsafe } { TERM.state(me).sheet.get() }
+fn state(me: Option<objc.Id>) -> host.shared.term.Sheet needs { host.ios.All, std.Unsafe } { host.shared.term.at(sheet(me)) }
+fn text(me: Option<objc.Id>) -> Option<objc.Id> needs { host.ios.All, std.Unsafe } { host.shared.term.text(sheet(me)) }
+fn cursor(me: Option<objc.Id>) -> u64 needs { host.ios.All, std.Unsafe } { host.shared.term.cursor(sheet(me)) }
+fn composing(me: Option<objc.Id>) -> bool needs { host.ios.All, std.Unsafe } { state(me).composes() }
+/// How long what is composed is.
+fn composed(me: Option<objc.Id>) -> u64 needs { host.ios.All, std.Unsafe } { apple.Foundation.length(state(me).composed.get()) }
+fn stop_composing(me: Option<objc.Id>) needs { host.ios.All, std.Unsafe } { host.shared.term.compose(sheet(me), objc.lit(c""), objc.Range { at: 0, len: 0 }) }
+
+fn made(it: Option<objc.Id>, r: objc.Rect) -> Option<objc.Id> needs { host.ios.All, std.Unsafe } {
+    let me = ios.UIKit.super_init_with_frame(it, TERM.cls(), r)
+    if me is .None { return me }
+    let t = Traits {
+        capitals: ios.UITextAutocapitalizationTypeNone, corrects: ios.UITextAutocorrectionTypeNo, spells: ios.UITextSpellCheckingTypeNo, quotes: ios.UITextSmartQuotesTypeNo,
+        dashes: ios.UITextSmartDashesTypeNo, spaces: ios.UITextSmartInsertDeleteTypeNo, predicts: ios.UITextInlinePredictionTypeNo,
+    }
+    let (rows, clip, watching) = (objc.strong(host.shared.term.make(me, true)), objc.strong(objc.make(ios.UIView())), objc.strong(objc.make(apple.NSMutableArray())))
+    TERM.edit(me, { mut s => s.traits = t; s.sheet = rows; s.clip = clip; s.watching = watching })
+    ios.UIKit.set_delegate(me, me)
+    ios.UIKit.set_content_inset_adjustment_behavior(me, ios.UIScrollViewContentInsetAdjustmentNever)
+    ios.UIKit.set_is_accessibility_element(me, true)
+    ios.UIKit.set_clips_to_bounds(clip.get(), true)
+    ios.UIKit.set_user_interaction_enabled(clip.get(), false)
+    ios.UIKit.add_subview(clip.get(), rows.get())
+    ios.UIKit.add_subview(me, clip.get())
+    let tokens = objc.strong(objc.own(ios.UIKit.init_with_text_input(objc.alloc(ios.UITextInputStringTokenizer()), me)))
+    // What shows cannot be changed, only selected; typing goes to the program.
+    let touches = objc.strong(ios.UIKit.text_interaction_for_mode(ios.UITextInteraction(), ios.UITextInteractionModeNonEditable))
+    TERM.edit(me, { mut s => s.tokens = tokens; s.touches = touches })
+    ios.UIKit.set_text_input(touches.get(), me)
+    ios.UIKit.set_delegate(touches.get(), me)
+    ios.UIKit.add_interaction(me, touches.get())
+    let tap = objc.own(ios.UIKit.init_with_target_action(objc.alloc(ios.UITapGestureRecognizer()), me, objc.sel(c"tapped:")))
+    ios.UIKit.set_delegate(tap, me)
+    ios.UIKit.add_gesture_recognizer(me, tap)
+    watch(me, ios.UIKeyboardWillChangeFrameNotification())
+    watch(me, ios.UIKeyboardWillHideNotification())
+    me
+}
+fn center() -> Option<objc.Id> needs { host.ios.All } { apple.Foundation.default_center(apple.NSNotificationCenter()) }
+fn watch(me: Option<objc.Id>, name: Option<objc.Id>) needs { host.ios.All, std.Unsafe } {
+    let weak = objc.weak(me)
+    let w = apple.Foundation.add_observer_for_name_object_queue_using_block(center(), name, .None, .None, objc.many(objc.Many.vo({ n => keyboard_moves(weak.get(), n) })))
+    apple.Foundation.add_object(TERM.state(me).watching.get(), w)
+}
+fn keyboard_moves(me: Option<objc.Id>, n: Option<objc.Id>) needs { host.ios.All, std.Unsafe } {
+    let weak = objc.weak(me)
+    host.ios.C.VeinAlongKeyboard(n, objc.many(objc.Many.v({ => avoid(weak.get()) })))
+}
+fn gone(me: Option<objc.Id>) needs { host.ios.All, std.Unsafe } {
+    let all = TERM.state(me).watching.get()
+    for i in 0..apple.Foundation.count(all) { apple.Foundation.remove_observer(center(), apple.Foundation.object_at_index(all, i)) }
+    TERM.edit(me, { mut t => t.watching = objc.strong(.None) })
+}
+
+// What comes
+
+fn set(me: Option<objc.Id>, r: host.Reader) needs { host.ios.All, std.Unsafe } {
+    host.shared.term.set(sheet(me), r)
+    let weak = objc.weak(me)
+    host.C.VeinAfterCommit(objc.once(objc.Once.v({ => settle(weak.get()) })))
+}
+pub fn settle(me: Option<objc.Id>) needs { host.ios.All, std.Unsafe } {
+    if me is .None || TERM.state(me).watching.get() is .None { return }
+    let picked = host.shared.term.settle(sheet(me))
+    if picked { ios.UIKit.selection_will_change(TERM.state(me).hears.get(), me) }
+    fit(me)
+    if picked { ios.UIKit.selection_did_change(TERM.state(me).hears.get(), me) }
+}
+/// Whole rows only, above the keyboard and with what is left over at the top. The end is in sight again after each change
+/// when it was before.
+fn fit(me: Option<objc.Id>) needs { host.ios.All, std.Unsafe } {
+    let (all, rows) = (ios.UIKit.bounds(me), sheet(me))
+    let room = all.h - ios.UIKit.content_inset(me).bottom
+    let high = host.shared.term.fit(rows, objc.Size { w: all.w, h: room })
+    if high <= 0.0 { return }
+    TERM.edit(me, { mut t => t.high = high; t.placing = true })
+    let s = state(me)
+    let (top, tall) = (std.num.max(room - s.bottom - high, 0.0), std.num.max(s.height(), high))
+    let (size, was) = (objc.Size { w: all.w, h: top + tall + s.bottom }, ios.UIKit.content_size(me))
+    if size.w != was.w || size.h != was.h { ios.UIKit.set_content_size(me, size) }
+    let r = objc.Rect { x: 0.0, y: top, w: all.w, h: tall }
+    if r != ios.UIKit.frame(rows) { ios.UIKit.set_frame(rows, r) }
+    let y = host.shared.term.wants(rows, high)
+    // A finger that scrolls is left alone, and what it pulled past the end comes back by itself.
+    let held = (ios.UIKit.is_tracking(me) || ios.UIKit.is_decelerating(me)) && (!state(me).follows || ios.UIKit.content_offset(me).y > y)
+    if y != ios.UIKit.content_offset(me).y && !held { ios.UIKit.set_content_offset(me, objc.Point { x: 0.0, y }) }
+    TERM.edit(me, { mut t => t.placing = false })
+    see(me, false)
+}
+fn see(me: Option<objc.Id>, moved: bool) needs { host.ios.All, std.Unsafe } {
+    let t = TERM.state(me)
+    if t.high <= 0.0 { return }
+    let y = ios.UIKit.content_offset(me).y
+    let r = objc.Rect { x: 0.0, y: y + ios.UIKit.frame(t.sheet.get()).y, w: ios.UIKit.bounds(me).w, h: t.high }
+    ios.UIKit.set_frame(t.clip.get(), r)
+    ios.UIKit.set_bounds(t.clip.get(), r)
+    host.shared.term.see(t.sheet.get(), objc.Rect { x: 0.0, y, w: r.w, h: t.high }, moved) // may bring the next batch
+}
+fn laid_out(me: Option<objc.Id>) needs { host.ios.All, std.Unsafe } {
+    ios.UIKit.super_layout_subviews(me, TERM.cls())
+    let (b, was) = (ios.UIKit.bounds(me), TERM.state(me).laid)
+    if was.w == b.w && was.h == b.h { return }
+    TERM.edit(me, { mut t => t.laid = objc.Size { w: b.w, h: b.h } })
+    fit(me)
+}
+fn avoid(me: Option<objc.Id>) needs { host.ios.All, std.Unsafe } {
+    if me is .None || TERM.state(me).watching.get() is .None { return }
+    let over = if ios.UIKit.is_first_responder(me) { std.num.min(host.ios.C.VeinKeyboardOver(me), ios.UIKit.bounds(me).h) } else { 0.0 }
+    if over == ios.UIKit.content_inset(me).bottom { return }
+    TERM.edit(me, { mut t => t.placing = true })
+    let i = objc.Insets { top: 0.0, left: 0.0, bottom: over, right: 0.0 }
+    ios.UIKit.set_scroll_indicator_insets(me, i)
+    ios.UIKit.set_content_inset(me, i)
+    TERM.edit(me, { mut t => t.placing = false })
+    fit(me)
+}
+
+// The focus
+
+fn focus(c: Option<objc.Id>) needs { host.ios.All, std.Unsafe } {
+    objc.Add.b(c, c"canBecomeFirstResponder", { _, _ => true })
+    objc.Add.b(c, c"becomeFirstResponder", { me, _ => become(me) })
+    objc.Add.b(c, c"resignFirstResponder", { me, _ => resign(me) })
+    objc.Add.o(c, c"inputAccessoryView", { me, _ => host.ios.C.VeinBarFor(me) })
+    objc.Add.o(c, c"keyCommands", { me, _ => commands(me) })
+    objc.Add.vo(c, c"veinTermKey:", { me, _, k => host.shared.term.key(sheet(me), ios.UIKit.property_list(k)) })
+}
+fn focused(me: Option<objc.Id>, on: bool) needs { host.ios.All, std.Unsafe } {
+    if on { host.C.VeinFocusInside() } // the containers around it first
+    host.shared.term.set_active(sheet(me), on)
+    if !on { stop_composing(me) }
+    avoid(me)
+    let slot = ios.UIKit.tag(me).to_u32()
+    if host.ios.C.VeinTakesFocus(me) && host.C.VeinAt(slot) == me { host.C.VeinEmit(slot, 1, if on { 1.0f32 } else { 0.0f32 }, .None) }
+}
+fn become(me: Option<objc.Id>) -> bool needs { host.ios.All, std.Unsafe } {
+    if ios.UIKit.is_first_responder(me) { return true }
+    if !ios.UIKit.super_become_first_responder(me, TERM.cls()) { return false }
+    focused(me, true)
+    true
+}
+fn resign(me: Option<objc.Id>) -> bool needs { host.ios.All, std.Unsafe } {
+    let had = ios.UIKit.is_first_responder(me)
+    if !ios.UIKit.super_resign_first_responder(me, TERM.cls()) { return false }
+    if had { focused(me, false) }
+    true
+}
+
+// Keys
+
+const COMMANDS: objc.Fixed<objc.Strong> = objc.fixed("VeinTermArea.commands")
+/// Those of a keyboard that are no text. Return and Backspace come as text does.
+fn commands(me: Option<objc.Id>) -> Option<objc.Id> needs { host.ios.All, std.Unsafe } {
+    if composing(me) { return apple.Foundation.array(apple.NSArray()) } // the input method's
+    let had = COMMANDS.get().get()
+    if !(had is .None) { return had }
+    let all = objc.make(apple.NSMutableArray())
+    let named = [
+        ("up", ios.UIKeyInputUpArrow()), ("down", ios.UIKeyInputDownArrow()), ("left", ios.UIKeyInputLeftArrow()), ("right", ios.UIKeyInputRightArrow()), ("esc", ios.UIKeyInputEscape()),
+        ("home", ios.UIKeyInputHome()), ("end", ios.UIKeyInputEnd()), ("pageup", ios.UIKeyInputPageUp()), ("pagedown", ios.UIKeyInputPageDown()), ("forward", ios.UIKeyInputDelete()), ("tab", objc.lit(c"\t")),
+        ("f1", ios.UIKeyInputF1()), ("f2", ios.UIKeyInputF2()), ("f3", ios.UIKeyInputF3()), ("f4", ios.UIKeyInputF4()), ("f5", ios.UIKeyInputF5()), ("f6", ios.UIKeyInputF6()),
+        ("f7", ios.UIKeyInputF7()), ("f8", ios.UIKeyInputF8()), ("f9", ios.UIKeyInputF9()), ("f10", ios.UIKeyInputF10()), ("f11", ios.UIKeyInputF11()), ("f12", ios.UIKeyInputF12()),
+    ]
+    for (key, input) in named {
+        command(all, input, 0, objc.ns(key))
+        command(all, input, ios.UIKeyModifierShift, host.shared.term.chord(host.shared.term.SHIFT, objc.ns(key)))
+    }
+    for (key, input) in [("left", ios.UIKeyInputLeftArrow()), ("right", ios.UIKeyInputRightArrow()), ("delete", objc.ns("\u{8}"))] {
+        command(all, input, ios.UIKeyModifierAlternate, host.shared.term.chord(host.shared.term.OPTION, objc.ns(key)))
+        command(all, input, ios.UIKeyModifierCommand, host.shared.term.chord(host.shared.term.COMMAND, objc.ns(key)))
+    }
+    let letters = apple.Foundation.components_separated_by_string(objc.lit(c"a b c d e f g h i j k l m n o p q r s t u v w x y z @ [ \\ ] ^ _ 2 6 - /"), objc.lit(c" "))
+    for i in 0..apple.Foundation.count(letters) {
+        let key = apple.Foundation.object_at_index(letters, i)
+        command(all, key, ios.UIKeyModifierControl, host.shared.term.chord(host.shared.term.CONTROL, key))
+    }
+    command(all, objc.lit(c" "), ios.UIKeyModifierControl, host.shared.term.chord(host.shared.term.CONTROL, objc.lit(c"space")))
+    COMMANDS.set(objc.strong(all))
+    all
+}
+fn command(all: Option<objc.Id>, input: Option<objc.Id>, flags: i64, chord: Option<objc.Id>) needs { host.ios.All, std.Unsafe } {
+    let c = ios.UIKit.command_with_title_image_action_input_modifier_flags_property_list(ios.UIKeyCommand(), objc.lit(c""), .None, objc.sel(c"veinTermKey:"), input, flags, chord)
+    ios.UIKit.set_wants_priority_over_system_behavior(c, true)
+    apple.Foundation.add_object(all, c)
+}
+
+// The edit menu
+
+fn menu(c: Option<objc.Id>) needs { host.ios.All, std.Unsafe } {
+    objc.Add.bso(c, c"canPerformAction:withSender:", { me, _, a, sender => can(me, a, sender) })
+    objc.Add.vo(c, c"copy:", { me, _, _s => host.shared.term.copy_selection(sheet(me)) })
+    objc.Add.vo(c, c"paste:", { me, _, _s => host.shared.term.paste(sheet(me), ios.UIKit.string(board())) })
+    objc.Add.vo(c, c"selectAll:", { me, _, _s => host.shared.term.select_all(sheet(me)) })
+}
+fn board() -> Option<objc.Id> needs { host.ios.All } { ios.UIKit.general_pasteboard(ios.UIPasteboard()) }
+fn can(me: Option<objc.Id>, a: Option<objc.Sel>, sender: Option<objc.Id>) -> bool needs { host.ios.All, std.Unsafe } {
+    if a == objc.sel(c"veinTermKey:") || a == objc.sel(c"selectAll:") { return true }
+    if a == objc.sel(c"copy:") { return state(me).selects() }
+    if a == objc.sel(c"paste:") { return ios.UIKit.has_strings(board()) }
+    if a == objc.sel(c"cut:") || a == objc.sel(c"delete:") { return false }
+    ios.UIKit.super_can_perform_action_with_sender(me, TERM.cls(), a, sender)
+}
+
+// Touches
+
+fn touches(c: Option<objc.Id>) needs { host.ios.All, std.Unsafe } {
+    objc.Add.vo(c, c"interactionWillBegin:", { me, _, _i => touch(me, true) })
+    objc.Add.vo(c, c"interactionDidEnd:", { me, _, _i => touch(me, false) })
+    objc.Add.boo(c, c"gestureRecognizer:shouldRecognizeSimultaneouslyWithGestureRecognizer:", { me, _, g, other => objc.is_kind(g, ios.UITapGestureRecognizer()) && other != ios.UIKit.pan_gesture_recognizer(me) })
+    objc.Add.vo(c, c"tapped:", { me, _, _g => tapped(me) })
+}
+fn touch(me: Option<objc.Id>, on: bool) needs { host.ios.All, std.Unsafe } { TERM.edit(me, { mut t => t.touching = on }) }
+fn tapped(me: Option<objc.Id>) needs { host.ios.All, std.Unsafe } {
+    if state(me).selects() { host.shared.term.select(sheet(me), objc.Range { at: cursor(me), len: 0 }) }
+    let _ = ios.UIKit.become_first_responder(me)
+}
+
+// Typing
+
+fn typing(c: Option<objc.Id>) needs { host.ios.All, std.Unsafe } {
+    // There is always something a program could delete.
+    objc.Add.b(c, c"hasText", { _, _ => true })
+    // A text interaction that does not edit makes it read-only to UIKit, which then brings no keyboard and sends no keys.
+    objc.Add.b(c, c"isEditable", { _, _ => true })
+    objc.Add.vo(c, c"insertText:", { me, _, s => insert(me, s) })
+    objc.Add.v(c, c"deleteBackward", { me, _ => if composing(me) { stop_composing(me) } else { host.shared.term.key(sheet(me), objc.lit(c"delete")) } })
+    // Nothing that shows can be replaced: what comes in its place is typed.
+    objc.Add.voo(c, c"replaceRange:withText:", { me, _, _r, s => insert(me, s) })
+    objc.Add.von(c, c"setMarkedText:selectedRange:", { me, _, s, move r => host.shared.term.compose(sheet(me), if s is .None { objc.lit(c"") } else { s }, r) })
+    objc.Add.v(c, c"unmarkText", { me, _ => if composing(me) { host.shared.term.typed(sheet(me), state(me).composed.get()) } })
+    objc.Add.o(c, c"markedTextRange", { me, _ => marked(me) })
+    objc.Add.o(c, c"selectedTextRange", { me, _ => selected(me) })
+    objc.Add.vo(c, c"setSelectedTextRange:", { me, _, r => set_selected(me, r) })
+}
+fn insert(me: Option<objc.Id>, s: Option<objc.Id>) needs { host.ios.All, std.Unsafe } {
+    if apple.Foundation.is_equal(s, objc.lit(c"\n")) && !composing(me) { host.shared.term.key(sheet(me), objc.lit(c"return")) }
+    else if apple.Foundation.is_equal(s, objc.lit(c"\t")) && !composing(me) { host.shared.term.key(sheet(me), objc.lit(c"tab")) }
+    else { host.shared.term.typed(sheet(me), s) }
+}
+fn marked(me: Option<objc.Id>) -> Option<objc.Id> needs { host.ios.All, std.Unsafe } { if composing(me) { span(objc.Range { at: cursor(me), len: composed(me) }) } else { .None } }
+fn selected(me: Option<objc.Id>) -> Option<objc.Id> needs { host.ios.All, std.Unsafe } {
+    if !composing(me) { return span(host.shared.term.selection(sheet(me))) }
+    let r = state(me).composed_at
+    span(objc.Range { at: cursor(me) + r.at, len: r.len })
+}
+fn set_selected(me: Option<objc.Id>, r: Option<objc.Id>) needs { host.ios.All, std.Unsafe } {
+    if r is .None || composing(me) { return }
+    let (k, now) = (range(r), host.shared.term.selection(sheet(me)))
+    // The keyboard selects as well, such as what is before the cursor to delete it; only a touch means it.
+    if (k.at == now.at && k.len == now.len) || (!TERM.state(me).touching && !state(me).selects()) { return }
+    host.shared.term.select(sheet(me), k)
+}
+
+fn traits(c: Option<objc.Id>) needs { host.ios.All, std.Unsafe } {
+    objc.Add.o(c, c"inputDelegate", { me, _ => TERM.state(me).hears.get() })
+    objc.Add.vo(c, c"setInputDelegate:", { me, _, d => hear(me, d) })
+    objc.Add.o(c, c"markedTextStyle", { me, _ => TERM.state(me).marked_style.get() })
+    objc.Add.vo(c, c"setMarkedTextStyle:", { me, _, d => set_marked_style(me, d) })
+    objc.Add.i(c, c"autocapitalizationType", { me, _ => TERM.state(me).traits.capitals })
+    objc.Add.vi(c, c"setAutocapitalizationType:", { me, _, n => set_capitals(me, n) })
+    objc.Add.i(c, c"autocorrectionType", { me, _ => TERM.state(me).traits.corrects })
+    objc.Add.vi(c, c"setAutocorrectionType:", { me, _, n => set_corrects(me, n) })
+    objc.Add.i(c, c"spellCheckingType", { me, _ => TERM.state(me).traits.spells })
+    objc.Add.vi(c, c"setSpellCheckingType:", { me, _, n => set_spells(me, n) })
+    objc.Add.i(c, c"smartQuotesType", { me, _ => TERM.state(me).traits.quotes })
+    objc.Add.vi(c, c"setSmartQuotesType:", { me, _, n => set_quotes(me, n) })
+    objc.Add.i(c, c"smartDashesType", { me, _ => TERM.state(me).traits.dashes })
+    objc.Add.vi(c, c"setSmartDashesType:", { me, _, n => set_dashes(me, n) })
+    objc.Add.i(c, c"smartInsertDeleteType", { me, _ => TERM.state(me).traits.spaces })
+    objc.Add.vi(c, c"setSmartInsertDeleteType:", { me, _, n => set_spaces(me, n) })
+    objc.Add.i(c, c"inlinePredictionType", { me, _ => TERM.state(me).traits.predicts })
+    objc.Add.vi(c, c"setInlinePredictionType:", { me, _, n => set_predicts(me, n) })
+}
+fn set_capitals(me: Option<objc.Id>, n: i64) needs { host.ios.All, std.Unsafe } { TERM.edit(me, { mut t => t.traits.capitals = n }) }
+fn set_corrects(me: Option<objc.Id>, n: i64) needs { host.ios.All, std.Unsafe } { TERM.edit(me, { mut t => t.traits.corrects = n }) }
+fn set_spells(me: Option<objc.Id>, n: i64) needs { host.ios.All, std.Unsafe } { TERM.edit(me, { mut t => t.traits.spells = n }) }
+fn set_quotes(me: Option<objc.Id>, n: i64) needs { host.ios.All, std.Unsafe } { TERM.edit(me, { mut t => t.traits.quotes = n }) }
+fn set_dashes(me: Option<objc.Id>, n: i64) needs { host.ios.All, std.Unsafe } { TERM.edit(me, { mut t => t.traits.dashes = n }) }
+fn set_spaces(me: Option<objc.Id>, n: i64) needs { host.ios.All, std.Unsafe } { TERM.edit(me, { mut t => t.traits.spaces = n }) }
+fn set_predicts(me: Option<objc.Id>, n: i64) needs { host.ios.All, std.Unsafe } { TERM.edit(me, { mut t => t.traits.predicts = n }) }
+fn hear(me: Option<objc.Id>, d: Option<objc.Id>) needs { host.ios.All, std.Unsafe } { let w = objc.weak(d); TERM.edit(me, { mut t => t.hears = w }) }
+fn set_marked_style(me: Option<objc.Id>, d: Option<objc.Id>) needs { host.ios.All, std.Unsafe } { let k = objc.strong(objc.own(apple.Foundation.copy(d))); TERM.edit(me, { mut t => t.marked_style = k }) }
+
+// Places
+
+fn places(c: Option<objc.Id>) needs { host.ios.All, std.Unsafe } {
+    objc.Add.o(c, c"tokenizer", { me, _ => TERM.state(me).tokens.get() })
+    objc.Add.o(c, c"beginningOfDocument", { _, _ => spot(0) })
+    objc.Add.o(c, c"endOfDocument", { me, _ => spot(length(me)) })
+    objc.Add.oo(c, c"textInRange:", { me, _, r => text_in(me, r) })
+    objc.Add.ooo(c, c"textRangeFromPosition:toPosition:", { _, _, a, b => if a is .None || b is .None { .None } else { between(at(a), at(b)) } })
+    objc.Add.ooi(c, c"positionFromPosition:offset:", { me, _, p, n => moved_by(me, p, n) })
+    objc.Add.ooii(c, c"positionFromPosition:inDirection:offset:", { me, _, p, d, n => moved_to(me, p, d, n) })
+    objc.Add.ioo(c, c"comparePosition:toPosition:", { _, _, a, b => if at(a) < at(b) { -1 } else if at(a) > at(b) { 1 } else { 0 } })
+    objc.Add.ioo(c, c"offsetFromPosition:toPosition:", { _, _, a, b => at(b).to_i64() - at(a).to_i64() })
+    objc.Add.ooi(c, c"positionWithinRange:farthestInDirection:", { _, _, r, d => if r is .None { .None } else { spot(if back(d) { range(r).at } else { end(range(r)) }) } })
+    objc.Add.ooi(c, c"characterRangeByExtendingPosition:inDirection:", { me, _, p, d => extended(me, at(p), d) })
+    objc.Add.ioi(c, c"baseWritingDirectionForPosition:inDirection:", { _, _, _p, _d => ios.NSWritingDirectionLeftToRight })
+    objc.Add.vio(c, c"setBaseWritingDirection:forRange:", { _, _, _d, _r => })
+    objc.Add.ro(c, c"firstRectForRange:", { me, _, r => first_rect(me, range(r)) })
+    objc.Add.ro(c, c"caretRectForPosition:", { me, _, p => caret(me, at(p)) })
+    objc.Add.oo(c, c"selectionRectsForRange:", { me, _, r => selection_boxes(me, range(r)) })
+    objc.Add.op(c, c"closestPositionToPoint:", { me, _, move p => spot(closest(me, p)) })
+    objc.Add.opo(c, c"closestPositionToPoint:withinRange:", { me, _, move p, r => spot(std.num.max(range(r).at, std.num.min(closest(me, p), end(range(r))))) })
+    objc.Add.op(c, c"characterRangeAtPoint:", { me, _, move p => character_at(me, p) })
+}
+fn back(d: i64) -> bool { d == ios.UITextLayoutDirectionLeft || d == ios.UITextLayoutDirectionUp }
+fn whole(me: Option<objc.Id>) -> Option<objc.Id> needs { host.ios.All, std.Unsafe } {
+    let s = text(me)
+    if composing(me) { apple.Foundation.string_by_replacing_characters_in_range_with_string(s, objc.Range { at: cursor(me), len: 0 }, state(me).composed.get()) } else { s }
+}
+fn length(me: Option<objc.Id>) -> u64 needs { host.ios.All, std.Unsafe } { apple.Foundation.length(text(me)) + composed(me) }
+fn composes(me: Option<objc.Id>, p: u64) -> bool needs { host.ios.All, std.Unsafe } { let c = cursor(me); composing(me) && p >= c && p <= c + composed(me) }
+/// The place in the text of the rows alone.
+fn bare(me: Option<objc.Id>, p: u64) -> u64 needs { host.ios.All, std.Unsafe } {
+    let (c, n) = (cursor(me), composed(me))
+    if p <= c { p } else if p <= c + n { c } else { p - n }
+}
+fn text_in(me: Option<objc.Id>, r: Option<objc.Id>) -> Option<objc.Id> needs { host.ios.All, std.Unsafe } {
+    if r is .None { return .None }
+    let (s, k) = (whole(me), range(r))
+    let n = apple.Foundation.length(s)
+    let from = std.num.min(k.at, n)
+    apple.Foundation.substring_with_range(s, objc.Range { at: from, len: std.num.min(k.len, n - from) })
+}
+fn moved_by(me: Option<objc.Id>, p: Option<objc.Id>, n: i64) -> Option<objc.Id> needs { host.ios.All, std.Unsafe } {
+    if p is .None { return .None }
+    let to = at(p).to_i64() + n
+    if to < 0 || to > length(me).to_i64() { .None } else { spot(to.to_u64()) }
+}
+fn moved_to(me: Option<objc.Id>, p: Option<objc.Id>, d: i64, n: i64) -> Option<objc.Id> needs { host.ios.All, std.Unsafe } {
+    if p is .None { return .None }
+    if d == ios.UITextLayoutDirectionLeft { return moved_by(me, p, 0 - n) }
+    if d == ios.UITextLayoutDirectionRight { return moved_by(me, p, n) }
+    let r = host.shared.term.box_at(sheet(me), bare(me, at(p)))
+    let down = (if d == ios.UITextLayoutDirectionUp { 0 - n } else { n }).to_f64()
+    spot(host.shared.term.place_at(sheet(me), objc.Point { x: r.x, y: r.y + r.h / 2.0 + down * state(me).row }))
+}
+fn extended(me: Option<objc.Id>, p: u64, d: i64) -> Option<objc.Id> needs { host.ios.All, std.Unsafe } { between(p, if back(d) { p - std.num.min(p, 1) } else { std.num.min(p + 1, length(me)) }) }
+fn from_sheet(me: Option<objc.Id>, r: objc.Rect) -> objc.Rect needs { host.ios.All, std.Unsafe } { ios.UIKit.convert_rect_from_view(me, r, sheet(me)) }
+fn first_rect(me: Option<objc.Id>, k: objc.Range) -> objc.Rect needs { host.ios.All, std.Unsafe } {
+    let box = objc.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+    if composes(me, k.at) { box = host.shared.term.cursor_box(sheet(me), k.at - cursor(me)) }
+    else { let all = host.shared.term.boxes(sheet(me), objc.Range { at: bare(me, k.at), len: k.len }); if all.len() > 0 { box = all[0] } }
+    from_sheet(me, box)
+}
+fn caret(me: Option<objc.Id>, p: u64) -> objc.Rect needs { host.ios.All, std.Unsafe } {
+    let box = if composes(me, p) { host.shared.term.cursor_box(sheet(me), p - cursor(me)) } else { host.shared.term.box_at(sheet(me), bare(me, p)) }
+    from_sheet(me, objc.Rect { x: box.x, y: box.y, w: 1.0, h: box.h })
+}
+fn selection_boxes(me: Option<objc.Id>, k: objc.Range) -> Option<objc.Id> needs { host.ios.All, std.Unsafe } {
+    let (from, to, all) = (bare(me, k.at), bare(me, end(k)), objc.make(apple.NSMutableArray()))
+    let found = host.shared.term.boxes(sheet(me), objc.Range { at: from, len: to - from })
+    for i in 0..found.len() {
+        let (b, r, first, last) = (BOX.make(), from_sheet(me, found[i]), i == 0, i + 1 == found.len())
+        BOX.edit(b, { mut s => s.rect = r; s.starts = first; s.ends = last })
+        apple.Foundation.add_object(all, b)
+    }
+    all
+}
+fn closest(me: Option<objc.Id>, p: objc.Point) -> u64 needs { host.ios.All, std.Unsafe } { host.shared.term.place_at(sheet(me), ios.UIKit.convert_point_to_view(me, p, sheet(me))) }
+fn character_at(me: Option<objc.Id>, p: objc.Point) -> Option<objc.Id> needs { host.ios.All, std.Unsafe } { let to = closest(me, p); between(to, std.num.min(to + 1, length(me))) }
+
+// Assistive technology
+
+fn assistive(c: Option<objc.Id>) needs { host.ios.All, std.Unsafe } {
+    objc.Add.o(c, c"accessibilityValue", { me, _ => text(me) })
+    objc.Add.b(c, c"accessibilityActivate", { me, _ => ios.UIKit.become_first_responder(me) })
+    objc.Add.ip(c, c"accessibilityLineNumberForPoint:", { me, _, move p => host.shared.term.line_at(sheet(me), closest(me, p)).to_i64() })
+    objc.Add.oi(c, c"accessibilityContentForLineNumber:", { me, _, n => apple.Foundation.substring_with_range(text(me), line(me, n)) })
+    objc.Add.ri(c, c"accessibilityFrameForLineNumber:", { me, _, n => line_frame(me, line(me, n)) })
+    objc.Add.o(c, c"accessibilityPageContent", { me, _ => page(me) })
+}
+fn line(me: Option<objc.Id>, n: i64) -> objc.Range needs { host.ios.All, std.Unsafe } { host.shared.term.range_of_line(sheet(me), std.num.max(n, 0).to_u64()) }
+fn line_frame(me: Option<objc.Id>, r: objc.Range) -> objc.Rect needs { host.ios.All, std.Unsafe } {
+    // Without the line break.
+    let all = host.shared.term.boxes(sheet(me), objc.Range { at: r.at, len: r.len - std.num.min(r.len, 1) })
+    if all.len() == 0 { return objc.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 } }
+    ios.UIKit.UIAccessibilityConvertFrameToScreenCoordinates(from_sheet(me, host.shared.term.around(all)), me)
+}
+fn page(me: Option<objc.Id>) -> Option<objc.Id> needs { host.ios.All, std.Unsafe } {
+    let s = state(me).seen
+    let from = host.shared.term.place_at(sheet(me), objc.Point { x: 0.0, y: s.y + 1.0 })
+    let to = host.shared.term.place_at(sheet(me), objc.Point { x: 1e6, y: s.y + s.h - 1.0 })
+    apple.Foundation.substring_with_range(text(me), objc.Range { at: from, len: std.num.max(to, from) - from })
+}

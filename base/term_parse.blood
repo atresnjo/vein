@@ -1,0 +1,269 @@
+/// Reads what a program writes to a terminal: characters, controls and escape sequences, in pieces that may end anywhere.
+/// Nothing in it is trusted: numbers stop at 65535, a sequence keeps 32 of them and 4096 bytes of text, and what is not
+/// known is left out.
+namespace base
+
+const TERM_PARAMS: u64 = 32
+const TERM_TEXT: u64 = 4096
+/// Answers that wait to be sent; a program that asks for more without reading gets none.
+const TERM_REPLY: u64 = 65536
+
+@derive(Copy, Eq)
+enum TermState { Text, Escape, Between, Sequence, Command, String }
+
+struct TermParse {
+    state: TermState = .Text
+    /// The numbers of a sequence. A bit of `joined` for each that follows a colon.
+    params: Vec<u32> = []
+    joined: u32 = 0
+    /// `?`, `<`, `=` or `>` before them, a byte between them and the last, and whether there was more than is kept.
+    private: u8 = 0
+    middle: u8 = 0
+    over: bool = false
+    /// The text of an operating system command.
+    text: Vec<u8> = []
+    /// A character that is not whole yet: what it is so far, how many bytes are missing, and what the next may be.
+    part: u32 = 0
+    need: u32 = 0
+    low: u8 = 0x80
+    high: u8 = 0xBF
+}
+
+fn TermScreen.feed(mut s: TermScreen, b: [u8]) {
+    let i: u64 = 0
+    while i < b.len() {
+        if s.parse.state == .Text && s.parse.need == 0 && b[i] >= 0x20 && b[i] < 0x7F { i = s.plain(b, i) } else { s.step(b[i]); i += 1 }
+    }
+}
+fn TermScreen.step(mut s: TermScreen, c: u8) {
+    if s.parse.need > 0 && s.more(c) { return }
+    if c == 0x1B {
+        if s.parse.state == .Command { s.command() }
+        s.parse.state = .Escape
+        return
+    }
+    if c == 0x18 || c == 0x1A { s.parse.state = .Text; return }
+    match s.parse.state {
+        .Text => if c < 0x20 { s.control(c) } else if c >= 0x80 { s.start(c) }
+        .Escape | .Between => {
+            if c < 0x20 { s.control(c) }
+            else if c < 0x30 { s.parse.state = .Between }
+            else if c < 0x7F {
+                let plain = s.parse.state == .Escape
+                s.parse.state = .Text
+                if plain { s.escape(c) }
+            }
+        }
+        .Sequence => s.sequence(c)
+        .Command => if c == 7 { s.command(); s.parse.state = .Text } else if c >= 0x20 && s.parse.text.len() < TERM_TEXT { s.parse.text.push(c) }
+        .String => {}
+    }
+}
+
+// Characters of several bytes. What is not UTF-8 shows as U+FFFD.
+
+fn TermScreen.start(mut s: TermScreen, c: u8) {
+    let (need, part): (u32, u32) = if c >= 0xC2 && c < 0xE0 { (1, c.to_u32() & 0x1F) } else if c >= 0xE0 && c < 0xF0 { (2, c.to_u32() & 0x0F) } else if c >= 0xF0 && c < 0xF5 { (3, c.to_u32() & 0x07) } else { (0, 0) }
+    if need == 0 { s.put(0xFFFD); return }
+    s.parse.need = need
+    s.parse.part = part
+    s.parse.low = if c == 0xE0 { 0xA0 } else if c == 0xF0 { 0x90 } else { 0x80 }
+    s.parse.high = if c == 0xED { 0x9F } else if c == 0xF4 { 0x8F } else { 0xBF }
+}
+/// Takes the next byte of a character, or answers that `c` is not part of it.
+fn TermScreen.more(mut s: TermScreen, c: u8) -> bool {
+    if c < s.parse.low || c > s.parse.high { s.parse.need = 0; s.put(0xFFFD); return false }
+    s.parse.low = 0x80
+    s.parse.high = 0xBF
+    s.parse.part = (s.parse.part << 6) | (c.to_u32() & 0x3F)
+    s.parse.need -= 1
+    if s.parse.need == 0 { s.put(s.parse.part) }
+    true
+}
+
+fn TermScreen.control(mut s: TermScreen, c: u8) {
+    match c {
+        0x07 => s.bell = true
+        0x08 => { if s.x > 0 { s.x -= 1 }; s.pending = false }
+        0x09 => s.x = std.num.min((s.x / 8 + 1) * 8, s.cols - 1)
+        0x0A | 0x0B | 0x0C => s.linefeed()
+        0x0D => { s.x = 0; s.pending = false }
+        _ => {}
+    }
+}
+fn TermScreen.escape(mut s: TermScreen, c: u8) {
+    match c {
+        '[' => {
+            s.parse.params.clear()
+            s.parse.joined = 0
+            s.parse.private = 0
+            s.parse.middle = 0
+            s.parse.over = false
+            s.parse.state = .Sequence
+        }
+        ']' => { s.parse.text.clear(); s.parse.state = .Command }
+        'P' | 'X' | '^' | '_' => s.parse.state = .String
+        '7' => s.save()
+        '8' => s.restore(s.saved)
+        'D' => s.linefeed()
+        'E' => { s.x = 0; s.linefeed() }
+        'M' => { if s.y == s.top { s.scroll_down(s.top, 1) } else if s.y > 0 { s.y -= 1 }; s.pending = false }
+        'c' => s.reset()
+        _ => {}
+    }
+}
+/// `0;title` and `2;title`.
+fn TermScreen.command(mut s: TermScreen) {
+    let t: [u8] = s.parse.text
+    if t.len() < 2 || (t[0] != '0' && t[0] != '2') || t[1] != ';' { return }
+    s.title = .Some(std.text.from_utf8_lossy(t[2..t.len()]))
+}
+
+fn TermScreen.sequence(mut s: TermScreen, c: u8) {
+    if c < 0x20 { s.control(c); return }
+    if c >= 0x40 && c < 0x7F {
+        s.parse.state = .Text
+        if !s.parse.over { s.run(c) }
+        return
+    }
+    let n = s.parse.params.len()
+    if c >= '0' && c <= ';' && s.parse.middle == 0 {
+        if n == 0 { s.parse.params.push(0); n = 1 }
+        if c <= '9' { s.parse.params[n - 1] = std.num.min(s.parse.params[n - 1] * 10 + (c - '0').to_u32(), 65535) }
+        else if n == TERM_PARAMS { s.parse.over = true }
+        else { if c == ':' { s.parse.joined |= 1u32 << n.to_u32() }; s.parse.params.push(0) }
+    }
+    else if c >= '<' && c <= '?' && n == 0 && s.parse.private == 0 { s.parse.private = c }
+    else if c < 0x30 && s.parse.middle == 0 { s.parse.middle = c }
+    else if c != 0x7F { s.parse.over = true }
+}
+/// Number `i` of the sequence, or `or` when it is 0 or not there.
+fn TermScreen.arg(s: TermScreen, i: u64, or: u64) -> u64 { if i < s.parse.params.len() && s.parse.params[i] != 0 { s.parse.params[i].to_u64() } else { or } }
+
+fn TermScreen.run(mut s: TermScreen, c: u8) {
+    if s.parse.middle != 0 {
+        if s.parse.middle == ' ' && c == 'q' && s.parse.private == 0 { s.shape = std.num.min(s.arg(0, 0), 6).to_u32() }
+        return
+    }
+    if s.parse.private != 0 {
+        if s.parse.private == '?' && (c == 'h' || c == 'l') { s.modes(c == 'h') }
+        return
+    }
+    let n = s.arg(0, 1)
+    let x = s.x
+    let y = s.y
+    let row = s.row(y)
+    match c {
+        'A' => s.goto(x, y - std.num.min(n, y))
+        'B' | 'e' => s.goto(x, y + n)
+        'C' | 'a' => s.goto(x + n, y)
+        'D' => s.goto(x - std.num.min(n, x), y)
+        'E' => s.goto(0, y + n)
+        'F' => s.goto(0, y - std.num.min(n, y))
+        'G' | '`' => s.goto(n - 1, y)
+        'd' => s.goto(x, n - 1)
+        'H' | 'f' => s.goto(s.arg(1, 1) - 1, n - 1)
+        'J' => match s.arg(0, 0) {
+            0 => { s.ring[row].erase(x, s.cols, s.cols, s.pen.bg); s.clear_rows(y + 1, s.rows) }
+            1 => { s.clear_rows(0, y); s.ring[row].erase(0, x + 1, s.cols, s.pen.bg) }
+            2 => s.clear_rows(0, s.rows)
+            3 => s.forget()
+            _ => {}
+        }
+        'K' => match s.arg(0, 0) {
+            0 => s.ring[row].erase(x, s.cols, s.cols, s.pen.bg)
+            1 => s.ring[row].erase(0, x + 1, s.cols, s.pen.bg)
+            2 => s.ring[row].erase(0, s.cols, s.cols, s.pen.bg)
+            _ => {}
+        }
+        'X' => s.ring[row].erase(x, x + n, s.cols, s.pen.bg)
+        '@' => s.ring[row].insert(x, n, s.cols, s.pen.bg)
+        'P' => s.ring[row].remove(x, n, s.cols, s.pen.bg)
+        'L' | 'M' => if y >= s.top && y <= s.bottom {
+            if c == 'L' { s.scroll_down(y, n) } else { s.scroll_up(y, n) }
+            s.goto(0, y)
+        }
+        'S' => s.scroll_up(s.top, n)
+        'T' => s.scroll_down(s.top, n)
+        'r' => {
+            let bottom = std.num.min(s.arg(1, s.rows), s.rows) - 1
+            if n - 1 < bottom { s.top = n - 1; s.bottom = bottom; s.goto(0, 0) }
+        }
+        'm' => s.style()
+        'n' => match s.arg(0, 0) {
+            5 => s.answer("\x1b[0n")
+            6 => s.answer("\x1b[${y + 1};${x + 1}R")
+            _ => {}
+        }
+        // A VT220 without options.
+        'c' => if s.arg(0, 0) == 0 { s.answer("\x1b[?62;22c") }
+        's' => s.save()
+        'u' => s.restore(s.saved)
+        _ => {}
+    }
+}
+fn TermScreen.answer(mut s: TermScreen, text: str) { if s.reply.len() < TERM_REPLY { s.reply.push_bytes(text) } }
+fn TermScreen.modes(mut s: TermScreen, on: bool) {
+    for i in 0..s.parse.params.len() {
+        match s.parse.params[i] {
+            1 => s.app_keys = on
+            7 => s.wraps = on
+            25 => s.shows = on
+            47 | 1047 => s.show(on, false)
+            1049 => s.show(on, true)
+            2004 => s.brackets = on
+            _ => {}
+        }
+    }
+}
+
+/// `CSI .. m`: colors and styles.
+fn TermScreen.style(mut s: TermScreen) {
+    let n = s.parse.params.len()
+    if n == 0 { s.pen = TermPen {}; return }
+    let i: u64 = 0
+    while i < n {
+        let end = i + 1
+        while end < n && s.parse.joined & (1u32 << end.to_u32()) != 0 { end += 1 }
+        let p = s.parse.params[i]
+        match p {
+            0 => s.pen = TermPen {}
+            1 => s.pen.style |= TERM_BOLD
+            2 => s.pen.style |= TERM_DIM
+            3 => s.pen.style |= TERM_ITALIC
+            4 => if end > i + 1 && s.parse.params[i + 1] == 0 { s.pen.style &= ~TERM_UNDER } else { s.pen.style |= TERM_UNDER }
+            7 => s.pen.style |= TERM_INVERSE
+            8 => s.pen.style |= TERM_HIDDEN
+            9 => s.pen.style |= TERM_STRIKE
+            21 | 22 => s.pen.style &= ~(TERM_BOLD | TERM_DIM)
+            23 => s.pen.style &= ~TERM_ITALIC
+            24 => s.pen.style &= ~TERM_UNDER
+            27 => s.pen.style &= ~TERM_INVERSE
+            28 => s.pen.style &= ~TERM_HIDDEN
+            29 => s.pen.style &= ~TERM_STRIKE
+            // `38;5;n` and `38;2;r;g;b`, or with colons as one. 58 is the color of an underline, which is not shown.
+            38 | 48 | 58 => {
+                let from = i + 1
+                if end == from && end < n { end = std.num.min(end + (if s.parse.params[end] == 2 { 4 } else { 2 }), n) }
+                let c = term_color(s.parse.params[from..end])
+                if p == 38 { s.pen.fg = c } else if p == 48 { s.pen.bg = c }
+            }
+            39 => s.pen.fg = 0
+            49 => s.pen.bg = 0
+            _ => {
+                if p >= 30 && p <= 37 { s.pen.fg = TERM_INDEXED | (p - 30) }
+                else if p >= 40 && p <= 47 { s.pen.bg = TERM_INDEXED | (p - 40) }
+                else if p >= 90 && p <= 97 { s.pen.fg = TERM_INDEXED | (p - 82) }
+                else if p >= 100 && p <= 107 { s.pen.bg = TERM_INDEXED | (p - 92) }
+            }
+        }
+        i = end
+    }
+}
+/// `5;n` or `2;r;g;b`, which may have the number of a color space after the 2.
+fn term_color(p: [u32]) -> u32 {
+    if p.len() >= 2 && p[0] == 5 { return TERM_INDEXED | (p[1] & 0xFF) }
+    if p.len() < 4 || p[0] != 2 { return 0 }
+    let at: u64 = if p.len() >= 5 { 2 } else { 1 }
+    TERM_RGB | ((p[at] & 0xFF) << 16) | ((p[at + 1] & 0xFF) << 8) | (p[at + 2] & 0xFF)
+}

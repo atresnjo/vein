@@ -1,0 +1,196 @@
+/// Scrolling by keyboard, on both platforms: which key moves what, how far, and the motion. What differs between the
+/// two systems is in host/mac/side/keyscroll.blood and host/ios/side/keyscroll.blood.
+namespace host.shared.keyscroll
+
+priv const LINE: u32 = 0
+priv const PAGE: u32 = 1
+priv const EDGE: u32 = 2
+/// A page leaves some of what was seen.
+priv const NOTCH: f64 = 40.0
+priv const PAGED: f64 = 0.875
+priv const FAR: f64 = 1e7
+priv const SECS: f64 = 0.2
+
+/// A scroll on its way. It gives way to anything else that scrolls the view, and goes along when a list that
+/// measures its rows on the way moves them.
+@derive(Copy) struct Glide {
+    priv scroll: objc.Weak, priv link: objc.Strong,
+    priv from: objc.Point, priv last: objc.Point, priv to: objc.Point, priv whole: objc.Size, priv began: f64,
+    /// 1 when it goes to the end, -1 to the start.
+    priv edge: i32
+}
+const GLIDE: objc.Kind<Glide> = objc.kind("VeinGlide")
+/// The glide of a scroll view.
+const GLIDES: objc.Side<objc.Strong> = objc.side("shared.keyscroll.glide")
+
+pub fn load() needs { host.side.All, std.Unsafe } {
+    let c = GLIDE.begin(c"VeinGlide", objc.NSObject())
+    objc.Add.v(c, c"tick v@:", { me, _ => tick(me) })
+    GLIDE.done(c)
+}
+
+fn of(s: Option<objc.Id>) -> Option<objc.Id> needs { host.side.All, std.Unsafe } {
+    if GLIDES.find(s) is .Some(g) { g.get() } else { .None }
+}
+
+fn notch(s: Option<objc.Id>) -> f64 needs { host.side.All, std.Unsafe } { NOTCH / host.side.keyscroll.scale(s) }
+
+fn move_to(s: Option<objc.Id>, p: objc.Point, edge: i32) needs { host.side.All, std.Unsafe } {
+    let g = of(s)
+    if !(g is .None) && GLIDE.state(g).to == p { return }
+    if g is .None {
+        g = GLIDE.make()
+        let scroll = objc.weak(s)
+        GLIDE.edit(g, { mut st => st.scroll = scroll })
+        GLIDES.edit(s, { mut held => held = objc.strong(g) })
+        let link = host.side.keyscroll.link(s, g)
+        GLIDE.edit(g, { mut st => st.link = objc.strong(link) })
+        apple.QuartzCore.add_to_run_loop_for_mode(link, apple.Foundation.main_run_loop(apple.NSRunLoop()), apple.NSRunLoopCommonModes())
+    }
+    let (at, whole, now) = (host.side.keyscroll.offset(s), host.side.keyscroll.whole(s), apple.QuartzCore.CACurrentMediaTime())
+    GLIDE.edit(g, { mut st => st.from = at; st.last = at; st.whole = whole; st.to = p; st.edge = edge; st.began = now })
+}
+
+fn stop(me: Option<objc.Id>) needs { host.side.All, std.Unsafe } {
+    let st = GLIDE.state(me)
+    apple.QuartzCore.invalidate(st.link.get())
+    let s = st.scroll.get()
+    if !(s is .None) { GLIDES.drop(s) }
+}
+
+fn shifted(st: Glide, at: objc.Point, p: objc.Point) -> Glide {
+    let g = st
+    let (dx, dy) = (at.x - p.x, at.y - p.y)
+    g.from = objc.Point { x: g.from.x + dx, y: g.from.y + dy }
+    g.to = objc.Point { x: g.to.x + dx, y: g.to.y + dy }
+    g
+}
+
+fn tick(me: Option<objc.Id>) needs { host.side.All, std.Unsafe } {
+    let st = GLIDE.state(me)
+    let s = st.scroll.get()
+    let at = if s is .None { objc.Point { x: 0.0, y: 0.0 } } else { host.side.keyscroll.offset(s) }
+    if apple.Kit.window(s) is .None || host.side.keyscroll.held(s) { stop(me); return }
+    if apple.C.hypot(at.x - st.last.x, at.y - st.last.y) > 1.0 {
+        if host.side.keyscroll.whole(s) == st.whole { stop(me); return }
+        st = shifted(st, at, st.last)
+    }
+    let t = ((apple.QuartzCore.CACurrentMediaTime() - st.began) / SECS).min(1.0)
+    let k = 1.0 - apple.C.pow(1.0 - t, 3.0)
+    let to = host.side.keyscroll.clamped(s, st.to)
+    let p = if t < 1.0 { objc.Point { x: st.from.x + (to.x - st.from.x) * k, y: st.from.y + (to.y - st.from.y) * k } } else { to }
+    host.side.keyscroll.put(s, p)
+    st.last = host.side.keyscroll.offset(s)
+    st.whole = host.side.keyscroll.whole(s)
+    if apple.C.hypot(st.last.x - p.x, st.last.y - p.y) > 1.0 { st = shifted(st, st.last, p) }
+    let now = st
+    GLIDE.edit(me, { mut g => g = now })
+    if t < 1.0 { return }
+    let edge = st.edge
+    stop(me) // the last to hold it
+    // Not before: a list gives up following its end while it is not there.
+    if edge != 0 { host.C.VeinScrollKeyed(s, edge > 0) }
+}
+
+fn moves(s: Option<objc.Id>, across: bool, sign: f64) -> bool needs { host.side.All, std.Unsafe } {
+    let at = host.side.keyscroll.offset(s)
+    let n = notch(s)
+    let to = host.side.keyscroll.clamped(s, objc.Point { x: at.x + (if across { sign * n } else { 0.0 }), y: at.y + (if across { 0.0 } else { sign * n }) })
+    (if across { to.x - at.x } else { to.y - at.y }) * sign > 0.5
+}
+
+/// The nearest scroll view from `v` outwards that can go on that way.
+fn around(from: Option<objc.Id>, across: bool, sign: f64) -> Option<objc.Id> needs { host.side.All, std.Unsafe } {
+    let v = from
+    while !(v is .None) {
+        if host.side.keyscroll.ours(v) && moves(v, across, sign) { return v }
+        v = apple.Kit.superview(v)
+    }
+    .None
+}
+
+/// The same for one that goes on sideways, where `sign` 1 is away from its start.
+fn onward(from: Option<objc.Id>, sign: f64) -> Option<objc.Id> needs { host.side.All, std.Unsafe } {
+    let v = from
+    while !(v is .None) {
+        if host.side.keyscroll.ours(v) && moves(v, true, if host.Own.rtl(v) { -sign } else { sign }) { return v }
+        v = apple.Kit.superview(v)
+    }
+    .None
+}
+
+/// Which way a key goes: across, how far, which way.
+@derive(Copy) struct Key { priv across: bool, priv how: u32, priv sign: f64 }
+
+fn key(name: str) -> Option<Key> {
+    match name {
+        "up" => .Some(Key { across: false, how: LINE, sign: -1.0 }),
+        "down" => .Some(Key { across: false, how: LINE, sign: 1.0 }),
+        "left" => .Some(Key { across: true, how: LINE, sign: -1.0 }),
+        "right" => .Some(Key { across: true, how: LINE, sign: 1.0 }),
+        "pageup" => .Some(Key { across: false, how: PAGE, sign: -1.0 }),
+        "pagedown" => .Some(Key { across: false, how: PAGE, sign: 1.0 }),
+        "home" => .Some(Key { across: false, how: EDGE, sign: -1.0 }),
+        "end" => .Some(Key { across: false, how: EDGE, sign: 1.0 }),
+        "space" => .Some(Key { across: false, how: PAGE, sign: 1.0 }),
+        _ => .None,
+    }
+}
+
+pub fn scroll_key(from: Option<objc.Id>, other: Option<objc.Id>, name: str, shift: bool, ctrl: bool, alt: bool, cmd: bool) -> bool needs { host.side.All, std.Unsafe } {
+    let .Some(k) = key(name) else { return false }
+    if ctrl || (alt && cmd) { return false }
+    let across = k.across
+    let how = k.how
+    let sign = if shift && name == "space" { -1.0 } else { k.sign }
+    if alt || cmd {
+        if across || how != LINE { return false }
+        how = if cmd { EDGE } else { PAGE }
+    }
+    let s: Option<objc.Id> = .None
+    for v in [from, other] {
+        if v is .None { continue }
+        s = around(v, across, sign)
+        if !(s is .None) { break }
+        // Up and down move a row that nothing around it scrolls.
+        if !across {
+            s = onward(v, sign)
+            if !(s is .None) {
+                across = true
+                if host.Own.rtl(s) { sign = -sign }
+                break
+            }
+        }
+    }
+    if s is .None { return false }
+    let flips = across && host.Own.rtl(s) // its stops count from the right
+    // A key held down goes on from where the scroll is headed.
+    let g = of(s)
+    let to = if g is .None { host.side.keyscroll.offset(s) } else { host.side.keyscroll.clamped(s, GLIDE.state(g).to) }
+    let room = host.side.keyscroll.room(s)
+    let seen = if across { room.w } else { room.h }
+    let n = notch(s)
+    let by = sign * (if how == LINE { n } else if how == PAGE { (seen * PAGED).max(n) } else { FAR })
+    let lead = 0.0
+    let side = false
+    let step = if how == EDGE { 0.0 } else { host.Own.stops_side(s, mut lead, mut side) }
+    if step > 0.0 && side == across {
+        // From one stop to the next, or as many as a page holds.
+        let at = if across { host.Own.mirrored(s, to.x) } else { to.y }
+        let count = if how == PAGE { apple.C.floor(apple.C.fabs(by) / step).max(1.0) } else { 1.0 }
+        let on = if flips { -1.0 } else { 1.0 }
+        by = on * ((apple.C.round((at + lead) / step) + on * sign * count) * step - lead - at)
+    }
+    if across { to.x += by } else { to.y += by }
+    // Not held to the end as it is now, which may move while it scrolls there.
+    if how != EDGE { to = host.side.keyscroll.clamped(s, to) }
+    host.side.keyscroll.flash(s)
+    let way = if flips { -sign } else { sign }
+    if !host.C.VeinReduced() {
+        move_to(s, to, if how == EDGE { if way > 0.0 { 1 } else { -1 } } else { 0 })
+        return true
+    }
+    host.side.keyscroll.put(s, host.side.keyscroll.clamped(s, to))
+    if how == EDGE { host.C.VeinScrollKeyed(s, way > 0.0) }
+    true
+}

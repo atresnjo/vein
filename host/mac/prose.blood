@@ -1,0 +1,495 @@
+/// Selecting across texts on the Mac (host/shared/across.blood): a drag runs from one text to the next, Shift extends it,
+/// and Copy takes what is selected in all of them. Of a text view Blood hears what is selected. A right click on a link
+/// offers to open or copy it, and the pointer resting on one shows where it goes. Facet 530 (base/md_view.blood) marks
+/// the view, facet 531 each of its texts.
+namespace host.mac.prose
+
+/// What each text of a text view shows: its block, the byte of the block's words it starts at, and whether it can be
+/// selected.
+@derive(Copy) struct Tag { priv block: u32, priv start: u32, priv selectable: u32 }
+const TAG: objc.Side<Tag> = objc.side("mac.prose.tag")
+/// A text view, by its slot; `waiting` while it is to tell Blood what is selected.
+@derive(Copy) struct Group { priv slot: u32, priv waiting: bool }
+const GROUP: objc.Side<Group> = objc.side("mac.prose.group")
+@derive(Copy) struct Copies { priv copier: objc.Strong }
+const COPIES: objc.Side<Copies> = objc.side("mac.prose.copier")
+
+/// The texts that have a tag, to know that there are any; and who answers the tool tips and the menu of links.
+@derive(Copy) struct Prose { priv tagged: objc.Strong, priv links: objc.Strong }
+const PROSE: objc.Fixed<Prose> = objc.fixed("mac.prose")
+
+/// Answers the tool tips of links and the items of their menu.
+@derive(Copy) struct Links { priv none: u64 }
+const LINKS: objc.Kind<Links> = objc.kind("VeinProseLinks")
+
+/// What has the focus while a selection across texts lasts, so that Edit > Copy and Select All chosen in the menu find
+/// it in the responder chain: an empty view in theirs. Keys it does not take go on to the views around it.
+@derive(Copy) struct Copier { priv x: f64 }
+const COPIER: objc.Kind<Copier> = objc.kind("VeinProseCopier")
+
+pub fn load() needs { host.mac.All, std.Unsafe } {
+    let l = LINKS.begin(c"VeinProseLinks", objc.NSObject())
+    objc.Add.ooipc(l, c"view:stringForToolTip:point:userData: @@:@q{CGPoint=dd}^v", { _, _, view, _tag, move p, _data => tip(view, p) })
+    objc.Add.vo(l, c"open:", { _, _, item => open(item) })
+    objc.Add.vo(l, c"copyLink:", { _, _, item => copy_link(item) })
+    LINKS.done(l)
+    let c = COPIER.begin(c"VeinProseCopier", mac.NSView())
+    objc.Add.b(c, c"acceptsFirstResponder", { _, _ => true })
+    objc.Add.b(c, c"isAccessibilityElement", { _, _ => false })
+    objc.Add.bo(c, c"validateMenuItem:", { me, _, m => validate(me, m) })
+    objc.Add.vo(c, c"copy:", { me, _, _sender => copy(me) })
+    objc.Add.vo(c, c"selectAll:", { me, _, _sender => select_all(me) })
+    objc.Add.vo(c, c"keyDown:", { me, _, e => key_down(me, e) })
+    COPIER.done(c)
+    host.C.VeinOnFacet(530, objc.many(host.Make.vkod({ slot, view, move b => marked(slot, view, b) })))
+    host.C.VeinOnFacet(531, objc.many(host.Make.vkod({ slot, view, move b => tagged(view, b) })))
+    let center = apple.Foundation.default_center(apple.NSNotificationCenter())
+    let _ = apple.Foundation.add_observer_for_name_object_queue_using_block(center, mac.NSTextViewDidChangeSelectionNotification(), .None, .None, objc.many(objc.Many.vo({ n => selection_changed(n) })))
+    let _ = mac.AppKit.add_local_monitor_for_events_matching_mask_handler(mac.NSEvent(), mac.NSEventMaskRightMouseDown, objc.many(objc.Many.oo({ e => right_down(e) })))
+    let _ = mac.AppKit.add_local_monitor_for_events_matching_mask_handler(mac.NSEvent(), mac.NSEventMaskLeftMouseDown | mac.NSEventMaskKeyDown, objc.many(objc.Many.oo({ e => down(e) })))
+}
+
+fn tagged_all() -> Option<objc.Id> needs { host.mac.All, std.Unsafe } {
+    let t = PROSE.get().tagged.get()
+    if !(t is .None) { return t }
+    let made = apple.Foundation.weak_objects_hash_table(apple.NSHashTable())
+    PROSE.edit({ mut p => p.tagged = objc.strong(made) })
+    made
+}
+fn links() -> Option<objc.Id> needs { host.mac.All, std.Unsafe } {
+    let l = PROSE.get().links.get()
+    if !(l is .None) { return l }
+    let made = LINKS.make()
+    PROSE.edit({ mut p => p.links = objc.strong(made) })
+    made
+}
+fn any_tags() -> bool needs { host.mac.All, std.Unsafe } { apple.Foundation.count(tagged_all()) > 0 }
+
+fn marked(slot: u32, view: Option<objc.Id>, b: host.Reader) needs { host.mac.All, std.Unsafe } {
+    host.shared.across.mark_area(view, false, b.at != 0)
+    if b.at != 0 { GROUP.edit(view, { mut g => g.slot = slot }) } else { GROUP.drop(view) }
+}
+fn tagged(view: Option<objc.Id>, args: host.Reader) needs { host.mac.All, std.Unsafe } {
+    let b = args
+    if b.at == 0 {
+        TAG.drop(view)
+        apple.Foundation.remove_object(tagged_all(), view)
+        mac.AppKit.remove_all_tool_tips(view)
+        return
+    }
+    let (block, start, selectable) = (host.C.VrU32(mut b), host.C.VrU32(mut b), host.C.VrU32(mut b))
+    TAG.edit(view, { mut t => t.block = block; t.start = start; t.selectable = selectable })
+    apple.Foundation.add_object(tagged_all(), view)
+    tips(view)
+}
+
+fn tag_of(label: Option<objc.Id>) -> Option<Tag> needs { host.mac.All, std.Unsafe } { if label is .None { .None } else { TAG.find(label) } }
+
+fn reading(v: Option<objc.Id>) -> bool needs { host.mac.All, std.Unsafe } { objc.is_kind(v, objc.cls(c"VeinReading")) }
+
+fn group_of(v: Option<objc.Id>) -> Option<objc.Id> needs { host.mac.All, std.Unsafe } {
+    let up = v
+    while !(up is .None) {
+        if !(GROUP.find(up) is .None) { return up }
+        up = mac.AppKit.superview(up)
+    }
+    .None
+}
+
+/// The selectable texts of a group, in the order they are read.
+fn collect(v: Option<objc.Id>, out: Option<objc.Id>) needs { host.mac.All, std.Unsafe } {
+    let subs = mac.AppKit.subviews(v)
+    for i in 0..apple.Foundation.count(subs) {
+        let s = apple.Foundation.object_at_index(subs, i)
+        if mac.AppKit.is_hidden(s) { continue }
+        // What is among the words of a text is copied with them, as the words it stands for.
+        if reading(s) { apple.Foundation.add_object(out, s); return }
+        collect(s, out)
+    }
+}
+
+pub fn show_selected(label: Option<objc.Id>, r: objc.Range) needs { host.mac.All, std.Unsafe } {
+    let subs = mac.AppKit.subviews(label)
+    for i in 0..apple.Foundation.count(subs) {
+        let t = apple.Foundation.object_at_index(subs, i)
+        if reading(t) {
+            if mac.AppKit.selected_range(t) != r { mac.AppKit.set_selected_range(t, r) }
+            return
+        }
+    }
+}
+
+fn clear() needs { host.mac.All, std.Unsafe } { host.shared.across.clear_selected() }
+
+fn selection_changed(n: Option<objc.Id>) needs { host.mac.All, std.Unsafe } {
+    let t = apple.Foundation.object(n)
+    let g: Option<objc.Id> = if reading(t) { group_of(t) } else { .None }
+    if !(g is .None) { report(g) }
+}
+
+/// Tells Blood what the texts of a group have selected, once the changes of this turn are over, once for each group.
+fn report(group: Option<objc.Id>) needs { host.mac.All, std.Unsafe } {
+    let .Some(was) = GROUP.find(group) else { return }
+    if was.waiting { return }
+    GROUP.edit(group, { mut g => g.waiting = true })
+    let weak = objc.weak(group)
+    objc.on_main(objc.Once.v({ => tell(weak.get()) }))
+}
+fn tell(g: Option<objc.Id>) needs { host.mac.All, std.Unsafe } {
+    if g is .None { return }
+    let .Some(group) = GROUP.find(g) else { return }
+    GROUP.edit(g, { mut x => x.waiting = false })
+    let all = objc.make(apple.NSMutableArray())
+    collect(g, all)
+    let parts: Vec<u32> = Vec.new()
+    let n: u32 = 0
+    for i in 0..apple.Foundation.count(all) {
+        let t = apple.Foundation.object_at_index(all, i)
+        let r = mac.AppKit.selected_range(t)
+        if r.len == 0 { continue }
+        let .Some(tag) = tag_of(mac.AppKit.superview(t)) else { continue }
+        let text = mac.AppKit.text_storage(t)
+        parts.push(tag.block); parts.push(tag.start)
+        parts.push(host.C.VeinCopiedLength(text, r.at).to_u32()); parts.push(host.C.VeinCopiedLength(text, r.at + r.len).to_u32())
+        n += 1
+    }
+    let body = host.C.VeinBytes()
+    host.C.VwU32(body, if mac.AppKit.pressed_mouse_buttons(mac.NSEvent()) & 1 != 0 { 1 } else { 0 })
+    host.C.VwU32(body, n)
+    for i in 0..parts.len() { host.C.VwU32(body, parts[i]) }
+    host.C.VeinEmit(group.slot, 6300, 0.0, body)
+}
+
+/// The text a view of a text view's is part of, and the link of its own under a point of that view.
+fn label_of(v: Option<objc.Id>) -> Option<objc.Id> needs { host.mac.All, std.Unsafe } {
+    if !(tag_of(v) is .None) { return v }
+    let up = mac.AppKit.superview(v)
+    if !(tag_of(up) is .None) { return up }
+    .None
+}
+fn link_at(label: Option<objc.Id>, p: objc.Point) -> Option<objc.Id> needs { host.mac.All, std.Unsafe } {
+    let page = host.mac.ink.page_of(label)
+    let o = host.C.VeinRoomOf(label)
+    if objc.is_kind(page, objc.cls(c"VeinPage")) { host.Own.link_at_slop(page, objc.Point { x: p.x - o.x, y: p.y - o.y }, 0.0) } else { .None }
+}
+fn url_of(name: Option<objc.Id>) -> Option<objc.Id> needs { host.mac.All, std.Unsafe } {
+    let nl = apple.Foundation.range_of_string(name, objc.lit(c"\n"))
+    if nl.at == objc.NOWHERE { name } else { apple.Foundation.substring_to_index(name, nl.at) }
+}
+
+/// Where a link goes as the pointer shows it: its title over it, a long one cut in the middle, its scheme and host whole.
+fn shown(name: Option<objc.Id>) -> Option<objc.Id> needs { host.mac.All, std.Unsafe } {
+    let url = url_of(name)
+    let ul = apple.Foundation.length(url)
+    let title: Option<objc.Id> = if ul < apple.Foundation.length(name) { apple.Foundation.substring_from_index(name, ul + 1) } else { .None }
+    if ul > 72 {
+        let scheme = apple.Foundation.range_of_string(url, objc.lit(c"://"))
+        let host_end = if scheme.at == objc.NOWHERE { 0 } else {
+            let from = scheme.at + scheme.len
+            apple.Foundation.range_of_string_options_range(url, objc.lit(c"/"), 0, objc.Range { at: from, len: ul - from }).at
+        }
+        if host_end == objc.NOWHERE { host_end = ul }
+        let keep = host.shared.across.most(host_end, 40)
+        if keep + 24 < ul {
+            let cut = objc.make(apple.NSMutableString())
+            apple.Foundation.append_string(cut, apple.Foundation.substring_to_index(url, keep))
+            apple.Foundation.append_string(cut, objc.lit(c"…"))
+            apple.Foundation.append_string(cut, apple.Foundation.substring_from_index(url, ul - 24))
+            url = cut
+        }
+    }
+    if apple.Foundation.length(title) == 0 { return url }
+    let both = objc.make(apple.NSMutableString())
+    apple.Foundation.append_string(both, title)
+    apple.Foundation.append_string(both, objc.lit(c"\n"))
+    apple.Foundation.append_string(both, url)
+    both
+}
+
+/// What the tool tip over a point of a view of a text view's says, for scripts; nil for a view of no such text.
+pub fn tip_at(view: Option<objc.Id>, p: objc.Point) -> Option<objc.Id> needs { host.mac.All, std.Unsafe } {
+    if label_of(view) is .None { .None } else { mac.AppKit.view_string_for_tool_tip_point_user_data(links(), view, 0, p, 0) }
+}
+fn tip(view: Option<objc.Id>, p: objc.Point) -> Option<objc.Id> needs { host.mac.All, std.Unsafe } {
+    let label = label_of(view)
+    let name: Option<objc.Id> = if label is .None { .None } else { link_at(label, mac.AppKit.convert_point_from_view(label, p, view)) }
+    if name is .None { objc.lit(c"") } else { shown(name) }
+}
+fn open(item: Option<objc.Id>) needs { host.mac.All, std.Unsafe } {
+    let a = mac.AppKit.represented_object(item)
+    host.C.VeinPressLink(apple.Foundation.object_at_index(a, 0), apple.Foundation.object_at_index(a, 1))
+}
+fn put_on_board(text: Option<objc.Id>) needs { host.mac.All, std.Unsafe } {
+    let board = mac.AppKit.general_pasteboard(mac.NSPasteboard())
+    let _ = mac.AppKit.clear_contents(board)
+    let _ = mac.AppKit.set_string_for_type(board, text, mac.NSPasteboardTypeString())
+}
+fn copy_link(item: Option<objc.Id>) needs { host.mac.All, std.Unsafe } {
+    put_on_board(url_of(apple.Foundation.object_at_index(mac.AppKit.represented_object(item), 1)))
+}
+
+const EVERYWHERE: objc.Rect = objc.Rect { x: 0.0, y: 0.0, w: 1e5, h: 1e5 }
+
+/// The text's links show where they go under the pointer, in it and in the view that selects it.
+fn tips(label: Option<objc.Id>) needs { host.mac.All, std.Unsafe } {
+    mac.AppKit.remove_all_tool_tips(label)
+    let _ = mac.AppKit.add_tool_tip_rect_owner_user_data(label, EVERYWHERE, links(), 0)
+    let weak = objc.weak(label)
+    objc.on_main(objc.Once.v({ => tips_inside(weak.get()) }))
+}
+fn tips_inside(label: Option<objc.Id>) needs { host.mac.All, std.Unsafe } {
+    let subs = mac.AppKit.subviews(label)
+    for i in 0..apple.Foundation.count(subs) {
+        let s = apple.Foundation.object_at_index(subs, i)
+        if reading(s) {
+            mac.AppKit.remove_all_tool_tips(s)
+            let _ = mac.AppKit.add_tool_tip_rect_owner_user_data(s, EVERYWHERE, links(), 0)
+        }
+    }
+}
+
+fn hit_of(e: Option<objc.Id>) -> Option<objc.Id> needs { host.mac.All } {
+    let content = mac.AppKit.content_view(mac.AppKit.window(e))
+    mac.AppKit.hit_test(content, mac.AppKit.convert_point_from_view(mac.AppKit.superview(content), mac.AppKit.location_in_window(e), .None))
+}
+
+/// A right click on a link: a menu to open it or copy where it goes.
+fn menu(e: Option<objc.Id>) -> Option<objc.Id> needs { host.mac.All, std.Unsafe } {
+    let hit = hit_of(e)
+    let label = label_of(hit)
+    let name: Option<objc.Id> = if label is .None { .None } else { link_at(label, mac.AppKit.convert_point_from_view(label, mac.AppKit.location_in_window(e), .None)) }
+    if name is .None { return e }
+    let m = objc.make(mac.NSMenu())
+    let open = mac.AppKit.add_item_with_title_action_key_equivalent(m, host.C.VeinWord(objc.lit(c"Open Link")), objc.sel(c"open:"), objc.lit(c""))
+    let copy = mac.AppKit.add_item_with_title_action_key_equivalent(m, host.C.VeinWord(objc.lit(c"Copy Link")), objc.sel(c"copyLink:"), objc.lit(c""))
+    let pair = objc.make(apple.NSMutableArray())
+    apple.Foundation.add_object(pair, label)
+    apple.Foundation.add_object(pair, name)
+    for item in [open, copy] {
+        mac.AppKit.set_target(item, links())
+        mac.AppKit.set_represented_object(item, pair)
+    }
+    mac.AppKit.pop_up_context_menu_with_event_for_view(mac.NSMenu(), m, e, hit)
+    .None
+}
+fn right_down(e: Option<objc.Id>) -> Option<objc.Id> needs { host.mac.All, std.Unsafe } { if any_tags() { menu(e) } else { e } }
+
+/// The nearest scroll view around `v` that goes up and down.
+fn scroll_of(v: Option<objc.Id>) -> Option<objc.Id> needs { host.mac.All } {
+    let s = mac.AppKit.enclosing_scroll_view(v)
+    while !(s is .None) {
+        if mac.AppKit.frame(mac.AppKit.document_view(s)).h > mac.AppKit.bounds(mac.AppKit.content_view(s)).h + 1.0 { return s }
+        s = mac.AppKit.enclosing_scroll_view(s)
+    }
+    .None
+}
+
+fn mine(me: Option<objc.Id>) -> bool needs { host.mac.All, std.Unsafe } {
+    let a = host.shared.across.area(host.shared.across.selected())
+    !(a is .None) && a == mac.AppKit.superview(me)
+}
+fn validate(me: Option<objc.Id>, m: Option<objc.Id>) -> bool needs { host.mac.All, std.Unsafe } {
+    let action = mac.AppKit.action(m)
+    if action == objc.sel(c"copy:") { return mine(me) && host.shared.across.any(host.shared.across.selected()) }
+    action == objc.sel(c"selectAll:") && !(mac.AppKit.superview(me) is .None)
+}
+fn copy(me: Option<objc.Id>) needs { host.mac.All, std.Unsafe } {
+    let text: Option<objc.Id> = if mine(me) { host.shared.across.copied(host.shared.across.selected()) } else { .None }
+    if !(text is .None) { put_on_board(text) }
+}
+fn select_all(me: Option<objc.Id>) needs { host.mac.All, std.Unsafe } {
+    let area = mac.AppKit.superview(me)
+    if area is .None { return }
+    if !mine(me) { clear(); host.shared.across.set_selected(host.shared.across.make(area)) }
+    host.shared.across.all(host.shared.across.selected())
+}
+
+fn spot_at(all: Option<objc.Id>, i: u64, at: u64) -> Option<objc.Id> needs { host.mac.All, std.Unsafe } {
+    host.shared.across.spot_of(host.shared.across.selected(), at, apple.Foundation.object_at_index(all, i))
+}
+
+/// Shift and an arrow move the end that moved last: by characters, with Option by words, with Command to the first and the last.
+fn key_down(me: Option<objc.Id>, e: Option<objc.Id>) needs { host.mac.All, std.Unsafe } {
+    let c = mac.AppKit.characters_ignoring_modifiers(e)
+    let k: u32 = if apple.Foundation.length(c) > 0 { apple.Foundation.character_at_index(c, 0).to_u32() } else { 0 }
+    let flags = mac.AppKit.modifier_flags(e)
+    let now = host.shared.across.selected()
+    if flags & mac.NSEventModifierFlagShift == 0 || k < mac.NSUpArrowFunctionKey || k > mac.NSRightArrowFunctionKey || !mine(me) || host.shared.across.to(now) is .None {
+        mac.AppKit.super_key_down(me, COPIER.cls(), e)
+        return
+    }
+    let option = flags & mac.NSEventModifierFlagOption != 0
+    let command = flags & mac.NSEventModifierFlagCommand != 0
+    let all = host.shared.across.refresh(now)
+    let to = host.shared.across.to(now)
+    let place = host.shared.across.spot(to).place
+    let n = apple.Foundation.count(all)
+    let i: u64 = 0
+    while i < n && host.shared.across.places(host.shared.across.span(apple.Foundation.object_at_index(all, i)).place, place) != 0 { i += 1 }
+    if i == n { return }
+    let text = host.shared.across.storage(apple.Foundation.object_at_index(all, i))
+    let next: Option<objc.Id> = .None
+    let first_frame = host.shared.across.span(apple.Foundation.object_at_index(all, 0)).frame
+    let last_frame = host.shared.across.span(apple.Foundation.last_object(all)).frame
+    if k == mac.NSUpArrowFunctionKey || k == mac.NSDownArrowFunctionKey {
+        let up = k == mac.NSUpArrowFunctionKey
+        let at = host.shared.across.caret(now, to, false, all)
+        if COPIER.state(me).x == 0.0 { let mid = at.x + at.w / 2.0; COPIER.edit(me, { mut s => s.x = mid }) }
+        let x = COPIER.state(me).x
+        if command { next = if up { spot_at(all, 0, 0) } else { spot_at(all, n - 1, host.shared.across.END) } }
+        else {
+            let step = at.h * 0.75
+            let y = at.y + at.h / 2.0 + (if up { -step } else { step })
+            while next is .None && y > first_frame.y - step && y < last_frame.y + last_frame.h + step {
+                // The next line that is another, over the room between texts.
+                let s = host.shared.across.at(now, objc.Point { x, y }, all)
+                let there = host.shared.across.caret(now, s, false, all)
+                let mid = there.y + there.h / 2.0
+                if (if up { mid < at.y } else { mid > at.y + at.h }) { next = s }
+                y += if up { -step } else { step }
+            }
+        }
+        if next is .None { next = if up { spot_at(all, 0, 0) } else { spot_at(all, n - 1, host.shared.across.END) } }
+    } else {
+        // Forward is to the right where the text runs that way.
+        let on = (k == mac.NSRightArrowFunctionKey) != host.C.VeinRightToLeft(apple.Foundation.string(text))
+        COPIER.edit(me, { mut s => s.x = 0.0 })
+        let at = host.shared.across.spot(to).at
+        let len = apple.Foundation.length(text)
+        if (if on { at >= len } else { at == 0 }) {
+            if on && i + 1 < n { next = spot_at(all, i + 1, 0) } else if !on && i > 0 { next = spot_at(all, i - 1, host.shared.across.END) }
+        } else {
+            let string = apple.Foundation.string(text)
+            let goes = if command { if on { host.shared.across.END } else { 0 } }
+                else if option { mac.AppKit.next_word_from_index_forward(text, at, on) }
+                else if on { let r = apple.Foundation.range_of_composed_character_sequence_at_index(string, at); r.at + r.len }
+                else { apple.Foundation.range_of_composed_character_sequence_at_index(string, at - 1).at }
+            next = spot_at(all, i, goes)
+        }
+    }
+    if next is .None { return }
+    host.shared.across.set_to(now, next)
+    let again = host.shared.across.refresh(now)
+    let r = host.shared.across.caret(now, next, false, again)
+    if r != apple.CGRectNull() {
+        let label = host.shared.across.spot(next).label.get()
+        let in_ = mac.AppKit.convert_rect_from_view(label, r, mac.AppKit.superview(me))
+        let _ = mac.AppKit.scroll_rect_to_visible(label, objc.Rect { x: in_.x, y: in_.y - 8.0, w: in_.w, h: in_.h + 16.0 })
+    }
+}
+
+/// Gives the focus to the copier of a view, made the first time.
+fn focus(area: Option<objc.Id>) needs { host.mac.All, std.Unsafe } {
+    let c: Option<objc.Id> = if COPIES.find(area) is .Some(x) { x.copier.get() } else { .None }
+    if c is .None {
+        c = COPIER.make()
+        let held = objc.strong(c)
+        COPIES.edit(area, { mut x => x.copier = held })
+    }
+    if mac.AppKit.superview(c) != area { mac.AppKit.add_subview(area, c) }
+    let w = mac.AppKit.window(area)
+    if mac.AppKit.first_responder(w) != c { let _ = mac.AppKit.make_first_responder(w, c) }
+}
+
+/// Select All in one text of several that select together takes them all. NO when `in` is not one of those.
+pub fn select_together(in_: Option<objc.Id>) -> bool needs { host.mac.All, std.Unsafe } {
+    let area = host.shared.across.area_of(in_, true)
+    if area is .None { return false }
+    focus(area)
+    let first = mac.AppKit.first_responder(mac.AppKit.window(area))
+    if !COPIER.has(first) { return false }
+    select_all(first)
+    true
+}
+
+fn span_of(all: Option<objc.Id>, label: Option<objc.Id>) -> Option<objc.Id> needs { host.mac.All, std.Unsafe } {
+    for i in 0..apple.Foundation.count(all) {
+        let s = apple.Foundation.object_at_index(all, i)
+        if host.shared.across.span(s).label.get() == label { return s }
+    }
+    .None
+}
+fn one(o: Option<objc.Id>) -> Option<objc.Id> needs { host.mac.All } { apple.Foundation.array_with_object(apple.NSArray(), o) }
+
+/// Follows a press in a text of `area` until it is let go. A press that does not move goes to the text; with Shift it
+/// goes on from what is selected.
+fn track(down: Option<objc.Id>, start: Option<objc.Id>, area: Option<objc.Id>) -> Option<objc.Id> needs { host.mac.All, std.Unsafe } {
+    let w = mac.AppKit.window(down)
+    let selected = host.shared.across.selected()
+    let now = if !(selected is .None) && host.shared.across.area(selected) == area { selected } else { host.shared.across.make(area) }
+    let all = host.shared.across.spans(now)
+    let p = mac.AppKit.convert_point_from_view(area, mac.AppKit.location_in_window(down), .None)
+    let on = span_of(all, mac.AppKit.superview(start))
+    let from = host.shared.across.at(now, p, if on is .None { all } else { one(on) })
+    if from is .None { return down }
+    let moved = false
+    if mac.AppKit.modifier_flags(down) & mac.NSEventModifierFlagShift != 0 {
+        let had = mac.AppKit.first_responder(w)
+        let there: Option<objc.Id> = if selected != now && reading(had) { span_of(all, mac.AppKit.superview(had)) } else { .None }
+        let was: Option<objc.Id> = if selected == now { host.shared.across.from(now) } else if !(there is .None) { host.shared.across.spot_of(now, mac.AppKit.selected_range(had).at, there) } else { .None }
+        if was is .None { return down }
+        let to = from
+        from = was
+        moved = true
+        focus(area)
+        host.shared.across.set_selected(now)
+        host.shared.across.set_from(now, from)
+        host.shared.across.set_to(now, to)
+        let _ = host.shared.across.refresh(now)
+    }
+    // It outlives the row it began in, whose views go to another when it scrolls away.
+    let scroll = scroll_of(start)
+    let last: Option<objc.Id> = .None
+    let start_at = mac.AppKit.location_in_window(down)
+    mac.AppKit.start_periodic_events_after_delay_with_period(mac.NSEvent(), 0.1, 0.03)
+    loop {
+        let e = mac.AppKit.next_event_matching_mask(w, mac.NSEventMaskLeftMouseDragged | mac.NSEventMaskLeftMouseUp | mac.NSEventMaskPeriodic)
+        let kind = mac.AppKit.type_(e)
+        if kind == mac.NSEventTypeLeftMouseUp || mac.AppKit.window(area) is .None {
+            mac.AppKit.stop_periodic_events(mac.NSEvent())
+            if moved { return .None }
+            // A click: the text has it, as if nothing had come between.
+            clear()
+            if kind == mac.NSEventTypeLeftMouseUp { mac.AppKit.post_event_at_start(mac.NSApp(), e, true) }
+            return down
+        }
+        if kind == mac.NSEventTypePeriodic {
+            // The mouse rests outside: it scrolls on.
+            if !moved || last is .None || scroll is .None { continue }
+            let clip = mac.AppKit.content_view(scroll)
+            let at = mac.AppKit.convert_point_from_view(clip, mac.AppKit.location_in_window(last), .None)
+            let b = mac.AppKit.bounds(clip)
+            if at.y >= b.y && at.y <= b.y + b.h { continue }
+        } else { last = e }
+        if last is .None { continue }
+        let l = mac.AppKit.location_in_window(last)
+        let (dx, dy) = (l.x - start_at.x, l.y - start_at.y)
+        if !moved && (dx * dx + dy * dy).sqrt() < 3.0 { continue }
+        if !moved {
+            moved = true
+            clear()
+            focus(area)
+            host.shared.across.set_selected(now)
+            host.shared.across.set_from(now, from)
+        }
+        let _ = mac.AppKit.autoscroll(mac.AppKit.document_view(scroll), last)
+        let to = host.shared.across.at(now, mac.AppKit.convert_point_from_view(area, l, .None), host.shared.across.spans(now))
+        if !(to is .None) { host.shared.across.set_to(now, to) }
+        let _ = host.shared.across.refresh(now)
+    }
+}
+
+fn down(e: Option<objc.Id>) -> Option<objc.Id> needs { host.mac.All, std.Unsafe } {
+    let w = mac.AppKit.window(e)
+    if mac.AppKit.type_(e) == mac.NSEventTypeKeyDown {
+        // Command-A, also where the app's menu has no Select All.
+        let in_ = mac.AppKit.first_responder(w)
+        if mac.AppKit.modifier_flags(e) & mac.NSEventModifierFlagDeviceIndependentFlagsMask != mac.NSEventModifierFlagCommand || !reading(in_) || !apple.Foundation.is_equal(mac.AppKit.characters_ignoring_modifiers(e), objc.lit(c"a")) { return e }
+        return if select_together(in_) { .None } else { e }
+    }
+    if mac.AppKit.modifier_flags(e) & mac.NSEventModifierFlagControl != 0 && any_tags() { return menu(e) }
+    let hit = hit_of(e)
+    let area: Option<objc.Id> = if reading(hit) { host.shared.across.area_of(hit, false) } else { .None }
+    if area is .None || mac.AppKit.click_count(e) > 1 { clear(); return e }
+    track(e, hit, area)
+}

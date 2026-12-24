@@ -1,0 +1,127 @@
+/// Work off the main thread (vein/work.blood). The app's jobs and what comes of them stay in Blood's boxes; here is
+/// whose turn it is. One thread does them in order. It starts with the first job and ends when none came for a while,
+/// so an app without work has none.
+namespace host.shared.work
+
+/// One job: its key, the box Blood gave it, and the app's code that it belongs to.
+@derive(Copy) struct Job { key: objc.Strong, job: u64, code: u64 }
+const JOB: objc.Kind<Job> = objc.kind("VeinWork")
+
+/// `newest` is on the main thread: by key, the only one whose message is wanted. `turn` guards `waiting` and `there`.
+@derive(Copy) struct Turn { newest: objc.Strong, turn: objc.Strong, waiting: objc.Strong, there: bool }
+const TURN: objc.Fixed<Turn> = objc.fixed("shared.work.turn")
+
+const WORK_DO: u32 = 0
+const WORK_DROP_JOB: u32 = 1
+const WORK_DROP_MADE: u32 = 2
+const NONE: u64 = 0xffff_ffff_ffff_ffff
+const USER_INITIATED: i64 = 25
+
+pub fn load() needs { host.side.All, std.Unsafe } {
+    let c = JOB.begin(c"VeinWork", objc.NSObject())
+    JOB.done(c)
+    TURN.set(Turn {
+        newest: objc.strong(objc.make(apple.NSMutableDictionary())), turn: objc.strong(objc.make(apple.NSCondition())),
+        waiting: objc.strong(objc.make(apple.NSMutableArray())), there: false,
+    })
+    host.C.VeinOnCall(objc.lit(c"work"), objc.many(host.Make.vkd({ _, move r => asked(r) })))
+}
+
+fn asked(args: host.Reader) needs { host.side.All, std.Unsafe } {
+    let a = args
+    let key = host.shared.plug.text(mut a)
+    let low = host.shared.plug.int(mut a).to_u64()
+    let job = low | (host.shared.plug.int(mut a).to_u64() << 32)
+    let w = JOB.make()
+    JOB.edit(w, { mut j => j.key = objc.strong(key); j.job = job; j.code = host.C.VeinCodeNow() })
+    let newest = TURN.get().newest.get()
+    let keyed = apple.Foundation.length(key) > 0
+    if keyed {
+        let was = objc.hold(apple.Foundation.object_for_key(newest, key))
+        if !(was is .None) { apple.Foundation.remove_object_for_key(newest, key); forget(was) }
+    }
+    if job == 0 { return }
+    if keyed { apple.Foundation.set_object_for_key(newest, w, key) }
+    ask(w)
+}
+
+/// On the main thread, with the box of the message.
+fn made(held: objc.Strong, box: u64) needs { host.side.All, std.Unsafe } {
+    let w = held.get()
+    let j = JOB.state(w)
+    let key = j.key.get()
+    let newest = TURN.get().newest.get()
+    let keyed = apple.Foundation.length(key) > 0
+    let wanted = !keyed || objc.raw(apple.Foundation.object_for_key(newest, key)) == objc.raw(w)
+    if wanted && keyed { apple.Foundation.remove_object_for_key(newest, key) }
+    if box == NONE { return }
+    if wanted {
+        let b = std.bytes.Bytes.new()
+        b.push_u64_le(box)
+        host.Own.event_slot_a_b_body(host.C.VeinLoop(), host.EV_WORK, 0, if host.shared.dev.on() { 1.0 } else { 0.0 }, 0.0, objc.data(b))
+    } else { let _ = host.C.VeinLabor(j.code, WORK_DROP_MADE, box) }
+}
+
+/// The next job, waiting up to ten seconds for one; nil when none came, and then the thread ends.
+fn next() -> Option<objc.Id> needs { host.side.All, std.Unsafe } {
+    let t = TURN.get()
+    let turn = t.turn.get()
+    let waiting = t.waiting.get()
+    apple.Foundation.lock(turn)
+    let until = apple.Foundation.date_with_time_interval_since_now(apple.NSDate(), 10.0)
+    while apple.Foundation.count(waiting) == 0 && apple.Foundation.wait_until_date(turn, until) {}
+    let w = objc.hold(apple.Foundation.first_object(waiting))
+    if w is .None { TURN.edit({ mut s => s.there = false }) } else { apple.Foundation.remove_object_at_index(waiting, 0) }
+    apple.Foundation.unlock(turn)
+    w
+}
+
+/// The thread's loop, each job in a pool of its own.
+fn work() needs { host.side.All, std.Unsafe } {
+    while objc.pool({ => one() }) {}
+    host.App.thread_leave()
+    host.App.host_thread_leave()
+}
+fn one() -> bool needs { host.side.All, std.Unsafe } {
+    let w = next()
+    if w is .None { return false }
+    let j = JOB.state(w)
+    let box = host.C.VeinLabor(j.code, WORK_DO, j.job)
+    let held = objc.strong(w)
+    objc.on_main(objc.Once.v({ => made(held, box) }))
+    true
+}
+
+fn ask(w: Option<objc.Id>) needs { host.side.All, std.Unsafe } {
+    let t = TURN.get()
+    let turn = t.turn.get()
+    apple.Foundation.lock(turn)
+    apple.Foundation.add_object(t.waiting.get(), w)
+    let start = !TURN.get().there
+    TURN.edit({ mut s => s.there = true })
+    apple.Foundation.signal(turn)
+    apple.Foundation.unlock(turn)
+    if !start { return }
+    let thread = objc.own(apple.Foundation.init_with_block(objc.alloc(apple.NSThread()), objc.once(objc.Once.v({ => work() }))))
+    apple.Foundation.set_name(thread, objc.lit(c"vein.work"))
+    apple.Foundation.set_quality_of_service(thread, USER_INITIATED)
+    // The main thread's, as the same code may run on both.
+    apple.Foundation.set_stack_size(thread, 8 << 20)
+    let _ = apple.Foundation.start(thread)
+}
+
+/// Nothing comes of `was` any more. When it is being done, `made` lets go of its message.
+fn forget(was: Option<objc.Id>) needs { host.side.All, std.Unsafe } {
+    let t = TURN.get()
+    let turn = t.turn.get()
+    let waiting = t.waiting.get()
+    apple.Foundation.lock(turn)
+    let at = apple.Foundation.index_of_object_identical_to(waiting, was)
+    let found = at != objc.NOWHERE
+    if found { apple.Foundation.remove_object_at_index(waiting, at) }
+    apple.Foundation.unlock(turn)
+    if found {
+        let j = JOB.state(was)
+        let _ = host.C.VeinLabor(j.code, WORK_DROP_JOB, j.job)
+    }
+}

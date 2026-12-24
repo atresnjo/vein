@@ -1,0 +1,203 @@
+/// Reads a unified diff into one flat list of lines the diff view can show in any order.
+namespace trunk
+
+@derive(Copy, Eq)
+pub enum LineKind { File, Hunk, Same, Added, Removed, Note }
+
+@derive(Copy)
+pub struct Line {
+    kind: LineKind
+    text: Cut
+    old: u32 = 0
+    new: u32 = 0
+    file: u32 = 0
+    /// The part that differs from the line it replaced, in bytes of `text`.
+    word: Cut = Cut {}
+}
+
+pub struct Patched { path: str, status: u8, added: u32, removed: u32, line: u32, head: Cut }
+pub struct Diff { bytes: std.bytes.Bytes, lines: Vec<Line>, files: Vec<Patched>, widest: u32 = 0 }
+pub fn Diff.new() -> Diff { Diff { bytes: std.bytes.Bytes.new(), lines: [], files: [] } }
+
+priv fn starts(b: [u8], at: u64, end: u64, s: str) -> bool { at + s.len() <= end && std.slice.eq<u8>(b[at..at + s.len()], s) }
+
+/// Parses the output of `git diff` or the patch part of `git show`.
+pub fn read_diff(raw: [u8]) -> Diff {
+    let d = Diff.new()
+    d.bytes.push_bytes(raw)
+    parse(raw, mut d.lines, mut d.files, mut d.widest)
+    d
+}
+
+priv fn parse(b: [u8], mut lines: Vec<Line>, mut files: Vec<Patched>, mut widest: u32) {
+    let n = b.len()
+    let at: u64 = 0
+    let old: u32 = 0
+    let new: u32 = 0
+    // Lines a hunk still owes, which is what tells content from headers.
+    let olds: u32 = 0
+    let news: u32 = 0
+    lines.reserve(n / 40)
+    while at < n {
+        let end = std.bytes.find_byte(b, at, n, '\n')
+        let c = b[at]
+        if files.len() > 0 && (olds > 0 || news > 0) && at < end && (c == ' ' || c == '+' || c == '-') {
+            let f = files.len() - 1
+            let l = Line { kind: .Same, text: cut(at + 1, end), file: f.to_u32() }
+            if c != '+' && olds > 0 { l.old = old; old += 1; olds -= 1 }
+            if c != '-' && news > 0 { l.new = new; new += 1; news -= 1 }
+            if c == '+' { l.kind = .Added; files[f].added += 1 }
+            if c == '-' { l.kind = .Removed; files[f].removed += 1 }
+            let tabs: u64 = at + 1
+            while tabs < end && b[tabs] == '\t' { tabs += 1 }
+            widest = std.num.max<u32>(widest, l.text.len + (tabs - at - 1).to_u32() * 3)
+            lines.push(l)
+        } else if at < end && starts(b, at, end, "diff --git ") {
+            pair_words(b, mut lines)
+            files.push(Patched { path: path_of(b[at + 11..end]), status: 'M', added: 0, removed: 0, line: lines.len().to_u32(), head: cut(at, end + 1) })
+            lines.push(Line { kind: .File, text: cut(at + 11, end), file: (files.len() - 1).to_u32() })
+            olds = 0; news = 0
+        } else if files.len() > 0 {
+            let f = files.len() - 1
+            if starts(b, at, end, "@@ ") {
+                pair_words(b, mut lines)
+                let (o, on, a, an) = hunk(b[at..end])
+                old = o; olds = on; new = a; news = an
+                lines.push(Line { kind: .Hunk, text: cut(at, end), file: f.to_u32() })
+            } else if at < end && c == '\\' {
+                lines.push(Line { kind: .Note, text: cut(at + 2, end), file: f.to_u32() })
+            } else {
+                if starts(b, at, end, "new file") { files[f].status = 'A' }
+                if starts(b, at, end, "deleted file") { files[f].status = 'D' }
+                if starts(b, at, end, "rename to ") { files[f].status = 'R'; files[f].path = std.text.from_utf8_lossy(b[at + 10..end]) }
+                if starts(b, at, end, "+++ b/") { files[f].path = std.text.from_utf8_lossy(b[at + 6..tab(b, at, end)]) }
+                if starts(b, at, end, "Binary files") { lines.push(Line { kind: .Note, text: cut(at, end), file: f.to_u32() }) }
+                files[f].head = cut(files[f].head.at.to_u64(), std.num.min<u64>(end + 1, n))
+            }
+        }
+        at = end + 1
+    }
+    pair_words(b, mut lines)
+}
+
+/// Git ends a path that has spaces with a tab.
+priv fn tab(b: [u8], at: u64, end: u64) -> u64 { std.bytes.find_byte(b, at, end, '\t') }
+
+/// `a/x b/x`: the two names are equal unless a later header says otherwise.
+priv fn path_of(b: [u8]) -> str {
+    let half = b.len() / 2
+    if half < 3 { return std.text.from_utf8_lossy(b) }
+    std.text.from_utf8_lossy(b[half + 3..b.len()])
+}
+
+/// The four numbers of `@@ -a,b +c,d @@`.
+priv fn hunk(b: [u8]) -> (u32, u32, u32, u32) {
+    let i: u64 = 4
+    let (a, an) = range(b, mut i)
+    while i < b.len() && b[i] != '+' { i += 1 }
+    i += 1
+    let (c, cn) = range(b, mut i)
+    (a, an, c, cn)
+}
+
+priv fn range(b: [u8], mut i: u64) -> (u32, u32) {
+    let first = digits(b, mut i)
+    if i < b.len() && b[i] == ',' { i += 1; return (first, digits(b, mut i)) }
+    (first, 1)
+}
+
+priv fn digits(b: [u8], mut i: u64) -> u32 {
+    let n: u32 = 0
+    while i < b.len() && b[i] >= '0' && b[i] <= '9' && n < 100_000_000 { n = n * 10 + (b[i] - '0').to_u32(); i += 1 }
+    n
+}
+
+/// Marks what changed inside the last run of removed lines and the added lines that replaced them.
+priv fn pair_words(b: [u8], mut lines: Vec<Line>) {
+    let end = lines.len()
+    let stop = end
+    while stop > 0 && !(lines[stop - 1].kind is .Hunk | .File) { stop -= 1 }
+    let i = stop
+    while i < end {
+        if lines[i].kind != .Removed { i += 1; continue }
+        let first = i
+        while i < end && lines[i].kind is .Removed | .Note { i += 1 }
+        let mid = i
+        while i < end && lines[i].kind is .Added | .Note { i += 1 }
+        let pairs = std.num.min<u64>(mid - first, i - mid)
+        for k in 0..pairs {
+            if lines[first + k].kind != .Removed || lines[mid + k].kind != .Added { continue }
+            let (x, y) = differ(lines[first + k].text.of(b), lines[mid + k].text.of(b))
+            lines[first + k].word = x
+            lines[mid + k].word = y
+        }
+    }
+}
+
+/// The middle of each line once the common start and end are gone; empty when little is shared.
+pub fn differ(a: [u8], b: [u8]) -> (Cut, Cut) {
+    let short = std.num.min<u64>(a.len(), b.len())
+    let head: u64 = 0
+    while head < short && a[head] == b[head] { head += 1 }
+    // Not in the middle of a UTF-8 character.
+    while head > 0 && ((head < a.len() && a[head] & 0xC0 == 0x80) || (head < b.len() && b[head] & 0xC0 == 0x80)) { head -= 1 }
+    let tail: u64 = 0
+    while tail < short - head && a[a.len() - 1 - tail] == b[b.len() - 1 - tail] { tail += 1 }
+    while tail > 0 && a[a.len() - tail] & 0xC0 == 0x80 { tail -= 1 }
+    let blank: u64 = 0
+    while blank < head && (a[blank] == ' ' || a[blank] == '\t') { blank += 1 }
+    if (head - blank + tail) * 3 < short - blank { return (Cut {}, Cut {}) }
+    (cut(head, a.len() - tail), cut(head, b.len() - tail))
+}
+
+/// A patch of one hunk that `git apply` accepts: the file's header, then the hunk at `line`.
+pub fn Diff.hunk_patch(d: Diff, line: u64) -> str {
+    let h = d.lines[line]
+    let f = d.files[h.file.to_u64()].head
+    let end = line + 1
+    while end < d.lines.len() && !(d.lines[end].kind is .Hunk | .File) { end += 1 }
+    let to = if end < d.lines.len() {
+        if d.lines[end].kind == .Hunk { d.lines[end].text.at.to_u64() } else { d.files[d.lines[end].file.to_u64()].head.at.to_u64() }
+    } else { d.bytes.len() }
+    let head = f.text(d.bytes.view_of())
+    let body = std.text.from_utf8_lossy(d.bytes.view_range(h.text.at.to_u64(), to))
+    "$head$body"
+}
+
+/// Bytes of a line that are drawn; a minified file can hold a megabyte in one line.
+const LONGEST: u32 = 2000
+/// The part of a line that is drawn, never cut inside a character.
+pub fn Diff.shown(d: Diff, l: Line) -> [u8] {
+    let b = l.text.of(d.bytes.view_of())
+    if l.text.len <= LONGEST { return b }
+    let n = LONGEST.to_u64()
+    while n > 0 && b[n] & 0xC0 == 0x80 { n -= 1 }
+    b[0..n]
+}
+
+/// A match of the find bar: `len` bytes of a line's text.
+@derive(Copy, Eq)
+pub struct Hit { line: u64, at: u32, len: u32 }
+
+/// Every place `want` appears in the lines of a diff, ignoring case; at most 10,000.
+pub fn Diff.find(d: Diff, want: str) -> Vec<Hit> {
+    let out: Vec<Hit> = []
+    if want == "" { return out }
+    for i in 0..d.lines.len() {
+        if d.lines[i].kind is .File | .Hunk | .Note { continue }
+        let text = d.shown(d.lines[i])
+        let at = find_text(text, 0, want)
+        while at != NONE && out.len() < 10_000 {
+            out.push(Hit { line: i, at: at.to_u32(), len: want.len().to_u32() })
+            at = find_text(text, at + want.len(), want)
+        }
+    }
+    out
+}
+/// Where the matches of a line start in the sorted list.
+pub fn first_hit(hits: Vec<Hit>, line: u64) -> u64 {
+    let lo: u64 = 0
+    let hi = hits.len()
+    while lo < hi { let mid = (lo + hi) / 2; if hits[mid].line < line { lo = mid + 1 } else { hi = mid } }
+    lo
+}

@@ -1,0 +1,1480 @@
+// Adapted from other work and changed; see THIRD_PARTY.md.
+/// Syntax highlighting. A language's text is read line by line: what one line leaves open (a comment, a string, a
+/// tag) goes on in a `SyntaxState`, so after an edit only the lines it changed are read again, up to one that starts
+/// as it did before. `code_spans` colors a whole text at once; `Highlights` follows a text that changes.
+namespace base
+
+/// What a piece of code is. `Built` is a type, a function or a tag that comes with the language; `Attr` an attribute,
+/// a parameter, a property, a key, a shell's variable or `self`; `Deletion` a line a diff takes away.
+@derive(Copy, Eq)
+pub enum SyntaxKind { Plain, Comment, Keyword, String, Number, Title, Attr, Built, Deletion, Bold, Italic }
+
+/// The color of each kind, in light and dark. `Theme.syntax` is the app's.
+@derive(Copy, Eq)
+pub struct SyntaxColors {
+    comment: vein.Color = vein.pair(0x6E7781, 0x7D7A72)
+    keyword: vein.Color = vein.pair(0x8250DF, 0xC4A7FF)
+    string: vein.Color = vein.pair(0x116329, 0x9FD68A)
+    number: vein.Color = vein.pair(0x953800, 0xF5B27A)
+    title: vein.Color = vein.pair(0x0550AE, 0x82B8FF)
+    attr: vein.Color = vein.pair(0x7D4E00, 0xF0C674)
+    built: vein.Color = vein.pair(0x0A7285, 0x6FD3D8)
+    deletion: vein.Color = vein.pair(0xCF222E, 0xF87171)
+}
+
+/// The color of `k`; unset for what keeps the text's own.
+pub fn SyntaxColors.of(c: SyntaxColors, k: SyntaxKind) -> vein.Color {
+    match k {
+        .Comment => c.comment, .Keyword => c.keyword, .String => c.string, .Number => c.number, .Title => c.title
+        .Attr => c.attr, .Built => c.built, .Deletion => c.deletion, .Plain | .Bold | .Italic => vein.Color {}
+    }
+}
+/// `k` as a run for `View.words`: comments are italic.
+pub fn SyntaxColors.run(c: SyntaxColors, k: SyntaxKind) -> vein.Run {
+    vein.Run { fg: c.of(k), italic: k == .Comment || k == .Italic, weight: if k == .Bold { 700 } else { 0 }, mono: true }
+}
+/// A piece as a span for `View.text_bytes`, `from` bytes into the text.
+pub fn SyntaxColors.span(c: SyntaxColors, p: SyntaxPiece, from: u64) -> vein.Span {
+    vein.Span { at: from.to_u32() + p.at, len: p.len, fg: c.of(p.kind), weight: if p.kind == .Bold { 700 } else { 0 }, italic: p.kind == .Comment || p.kind == .Italic }
+}
+
+/// Bytes `at..at + len` of a line are a `kind`. What no piece covers is plain. Pieces are in order and apart.
+@derive(Copy, Eq)
+pub struct SyntaxPiece { at: u32, len: u32, kind: SyntaxKind }
+
+/// What the lines before left open. The default is the start of a text.
+@derive(Copy, Eq)
+pub struct SyntaxState {
+    /// `SYN_*`: what is open.
+    mode: u8 = 0
+    /// How deep comments or elements nest, how many quotes or marks close a string, how far a block is indented.
+    count: u8 = 0
+    /// A language inside the tags of another, and which tag closes it.
+    inside: u8 = 0
+    outer: u8 = 0
+    /// The language of a block in Markdown, and the marks around it.
+    host: u8 = 0
+    fence: u8 = 0
+    /// A language in a text that ends with a word, plus 128 when that word may be indented; `ends` is the word.
+    guest: u8 = 0
+    /// How deep in the parameters of a function, plus 128 where the next one is named.
+    deep: u8 = 0
+    /// The quote or the word that closes a string.
+    tag: u32 = 0
+    ends: u32 = 0
+    /// Strings with code inside that this is in, 20 bits each.
+    nest: u64 = 0
+}
+
+const SYN_CODE: u8 = 0
+const SYN_COMMENT: u8 = 1
+const SYN_STRING: u8 = 2
+/// A string that only a quote with `count` marks after it ends, or a bracket with `count` marks in it.
+const SYN_RAW: u8 = 3
+const SYN_LONG: u8 = 4
+const SYN_VERBATIM: u8 = 5
+const SYN_CPP: u8 = 6
+const SYN_HEREDOC: u8 = 7
+const SYN_TAG: u8 = 8
+const SYN_CHILD: u8 = 9
+const SYN_POD: u8 = 10
+const SYN_VALUE: u8 = 11
+const SYN_BLOCK: u8 = 12
+const SYN_DATA: u8 = 13
+/// A string between marks that the program chose. `tag` has the one that closes it, the one that opens it 8 bits
+/// higher, and `SYN_MORE` and what follows it; `count` says how many are open.
+const SYN_CHOSEN: u8 = 14
+
+/// In `tag`, beside the quote: `{` opens code in the string; it has no escapes.
+const SYN_HOLES: u32 = 256
+const SYN_PLAIN: u32 = 512
+
+/// With `SYN_CHOSEN`: another part comes after this one, that part has not begun, and code or variables count in it.
+const SYN_MORE: u32 = 0x1_0000
+const SYN_WAITS: u32 = 0x2_0000
+const SYN_READS: u32 = 0x4_0000
+/// In `count` of a text that ends with a word: that word may be indented, and code or variables count in the text.
+const SYN_INDENTED: u8 = 1
+const SYN_ALIVE: u8 = 2
+
+// Places in `CODE_LANGUAGES`.
+const SYNTAX_JS: u8 = 1
+const SYNTAX_TS: u8 = 2
+const SYNTAX_TSX: u8 = 3
+const SYNTAX_CSS: u8 = 4
+const SYNTAX_SCSS: u8 = 5
+const SYNTAX_LESS: u8 = 6
+const SYNTAX_HTML: u8 = 7
+
+/// Reads one line, without its line break, from `st`, which is then where the next one starts. Adds its pieces to `out`.
+pub fn syntax_line(l: CodeLanguage, line: [u8], mut st: SyntaxState, mut out: Vec<SyntaxPiece>) { syn_scan(l, line, 0, line.len(), mut st, mut out) }
+
+/// The spans of a whole text in the language `name` names, for `View.text_bytes`. It reads the text each time:
+/// keep the answer in the state, or use `Highlights`, when it is shown for longer.
+pub fn code_spans(name: str, text: str, c: SyntaxColors) -> Vec<vein.Span> {
+    code_spans_in(code_language_in(CODE_LANGUAGES, code_language(name)), text, c)
+}
+/// `code_spans` in a language of the app's own.
+pub fn code_spans_in(l: CodeLanguage, text: str, c: SyntaxColors) -> Vec<vein.Span> {
+    let spans: Vec<vein.Span> = []
+    if l.scan == .Plain { return spans }
+    let st = SyntaxState {}
+    let pieces: Vec<SyntaxPiece> = []
+    let b: [u8] = text
+    let at: u64 = 0
+    while at < b.len() {
+        let end = std.bytes.find_byte(b, at, b.len(), '\n')
+        pieces.clear()
+        syntax_line(l, b[at..end], mut st, mut pieces)
+        for p in pieces { spans.push(c.span(p, at)) }
+        at = end + 1
+    }
+    spans
+}
+
+/// Where each line of a text starts reading, kept while the text changes. Tell it of every edit, then let it read on:
+/// `while h.next() < last { h.step(line(h.next())) }`. A line that was read is colored by `h.line`.
+pub struct Highlights {
+    /// The language the text is read in, and its place in `CODE_LANGUAGES`: 0 for one of the app's own.
+    lang: CodeLanguage
+    language: u64
+    priv starts: Vec<SyntaxState>
+    /// So many lines, from the first, start where `starts` says.
+    priv good: u64
+    /// Lines from the first to before the second would be good too if the first of them started as it did.
+    priv kept: u64
+    priv kept_to: u64
+    priv scratch: Vec<SyntaxPiece>
+}
+
+/// For a text of `lines` lines in the language `name` names.
+pub fn Highlights.new(name: str, lines: u64) -> Highlights {
+    let at = code_language(name)
+    let h = Highlights.of(code_language_in(CODE_LANGUAGES, at).to_owned(), lines)
+    h.language = at
+    h
+}
+/// `Highlights.new` in a language of the app's own.
+pub fn Highlights.of(move l: CodeLanguage, lines: u64) -> Highlights {
+    let h = Highlights { lang: l, language: 0, starts: [], good: 1, kept: 0, kept_to: 0, scratch: [] }
+    h.reset(lines)
+    h
+}
+/// Another text, or another language: all lines are read anew.
+pub fn Highlights.reset(mut h: Highlights, lines: u64) {
+    h.starts.clear()
+    for _ in 0..std.num.max(lines, 1) { h.starts.push(SyntaxState {}) }
+    h.good = 1; h.kept = 0; h.kept_to = 0
+}
+pub fn Highlights.lines(h: Highlights) -> u64 { h.starts.len() }
+
+/// Lines `line..line + was` became `line..line + now`. The line a change begins in counts, so `was` and `now` are at least 1.
+pub fn Highlights.edited(mut h: Highlights, line: u64, was: u64, now: u64) {
+    let n = h.starts.len()
+    let from = std.num.min(line, n - 1)
+    let gone = std.num.min(from + std.num.max(was, 1), n)
+    let added = std.num.max(now, 1)
+    // What may still be good after the change: the lines after it that were.
+    let (a, z) = if h.good > gone { (gone, h.good) } else { (std.num.max(h.kept, gone), h.kept_to) }
+    if from + added > gone {
+        let more = from + added - gone
+        for _ in 0..more { h.starts.push(SyntaxState {}) }
+        let i = n
+        while i > gone { i -= 1; h.starts[i + more] = h.starts[i] }
+    } else if from + added < gone {
+        let less = gone - from - added
+        for i in gone..n { h.starts[i - less] = h.starts[i] }
+        h.starts.truncate(n - less)
+    }
+    if z > a { h.kept = a + from + added - gone; h.kept_to = z + from + added - gone } else { h.kept = 0; h.kept_to = 0 }
+    // The first line itself starts as it did, but only if it was reached.
+    h.good = std.num.min(h.good, from + 1)
+}
+
+/// The line `step` reads next, from 0, or the number of lines when it is known where each one starts.
+pub fn Highlights.next(h: Highlights) -> u64 { if h.lang.scan == .Plain || h.good >= h.starts.len() { h.starts.len() } else { h.good - 1 } }
+
+/// Reads the line `next` said, without its line break. Nothing happens when that was none.
+pub fn Highlights.step(mut h: Highlights, line: [u8]) {
+    let i = h.good
+    if h.lang.scan == .Plain || i >= h.starts.len() { return }
+    let st = h.starts[i - 1]
+    h.scratch.clear()
+    syntax_line(h.lang, line, mut st, mut h.scratch)
+    if i >= h.kept && i < h.kept_to && h.starts[i] == st { h.good = h.kept_to; h.kept = 0; h.kept_to = 0; return }
+    h.starts[i] = st
+    h.good = i + 1
+}
+
+/// Where line `i` starts reading, as far as that is known.
+pub fn Highlights.start(h: Highlights, i: u64) -> SyntaxState { if i < h.starts.len() { h.starts[i] } else { SyntaxState {} } }
+/// The pieces of line `i`, added to `out`. A line that was not reached yet is read as it was before the edit, or as the
+/// start of a text, so its colors may change once it is.
+pub fn Highlights.line(h: Highlights, i: u64, line: [u8], mut out: Vec<SyntaxPiece>) {
+    if h.lang.scan == .Plain || i >= h.starts.len() { return }
+    let st = h.starts[i]
+    syntax_line(h.lang, line, mut st, mut out)
+}
+
+/// What a name of tree-sitter's captures (`function.method`, `string.special`) or a TextMate scope
+/// (`keyword.control.rust`) stands for. Variables, operators and marks are plain.
+pub fn syntax_kind(scope: str) -> SyntaxKind {
+    let s = if scope.starts_with("@") { scope[1..scope.len()] } else { scope }
+    for (names, kind) in SYNTAX_SCOPES {
+        for n in names.split(" ") { if s.starts_with(n) && (s.len() == n.len() || s.byte(n.len()) == '.') { return kind } }
+    }
+    .Plain
+}
+/// The first that fits counts.
+const SYNTAX_SCOPES: [(str, SyntaxKind); 9] = [
+    ("comment", .Comment)
+    ("string character escape regexp constant.character.escape markup.inserted diff.plus", .String)
+    ("markup.deleted diff.minus", .Deletion)
+    ("variable.builtin variable.parameter variable.member variable.other.member variable.other.property variable.language parameter property field attribute label key entity.other.attribute-name support.type.property-name tag.attribute", .Attr)
+    ("number float boolean constant", .Number)
+    ("function.builtin function.macro type tag support.function.builtin support.macro support.type entity.name.tag", .Built)
+    ("function method constructor module namespace title support.function support.class entity.name entity.other.inherited-class", .Title)
+    ("keyword storage conditional repeat include exception markup.heading", .Keyword)
+    ("markup.bold", .Bold)
+]
+
+// Reading bytes. Past the end there is a 0.
+
+fn syn_at(b: [u8], i: u64) -> u8 { if i < b.len() { b[i] } else { 0 } }
+fn syn_lower(c: u8) -> u8 { if c >= 'A' && c <= 'Z' { c + 32 } else { c } }
+fn syn_digit(c: u8) -> bool { c >= '0' && c <= '9' }
+fn syn_upper(c: u8) -> bool { c >= 'A' && c <= 'Z' }
+/// What a word starts with; all of what is not ASCII counts as letters.
+fn syn_letter(c: u8) -> bool { (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_' || c >= 128 }
+fn syn_blank(c: u8) -> bool { c == ' ' || c == '\t' || c == '\r' }
+fn syn_quote(c: u8) -> bool { c == '"' || c == '\'' || c == '`' }
+fn syn_has(s: str, c: u8) -> bool {
+    let a: [u8] = s
+    for x in a { if x == c { return true } }
+    false
+}
+/// Whether `s` stands at `i`.
+fn syn_is(b: [u8], i: u64, s: str) -> bool {
+    let a: [u8] = s
+    if a.len() == 0 || i + a.len() > b.len() { return false }
+    for k in 0..a.len() { if b[i + k] != a[k] { return false } }
+    true
+}
+/// Whether `word` is one of the words of `list`, which is in lower case when the case does not matter.
+fn syn_in(list: str, word: [u8], any_case: bool) -> bool {
+    let a: [u8] = list
+    let n = word.len()
+    if n == 0 { return false }
+    let i: u64 = 0
+    while i + n <= a.len() {
+        let k: u64 = 0
+        while k < n && a[i + k] == (if any_case { syn_lower(word[k]) } else { word[k] }) { k += 1 }
+        if k == n && (i + n == a.len() || a[i + n] == ' ') { return true }
+        i += k
+        while i < a.len() && a[i] != ' ' { i += 1 }
+        i += 1
+    }
+    false
+}
+/// The first place from `i` that is not blank, at most `to`.
+fn syn_skip(b: [u8], i: u64, to: u64) -> u64 { let j = i; while j < to && syn_blank(b[j]) { j += 1 }; j }
+/// Where `s` is from `i` on, or `to`.
+fn syn_find(b: [u8], i: u64, to: u64, s: str) -> u64 { let j = i; while j < to { if syn_is(b, j, s) { return j }; j += 1 }; to }
+/// The end of the letters, digits and `also` from `i` on.
+fn syn_word(b: [u8], i: u64, to: u64, also: str) -> u64 {
+    let j = i
+    while j < to && (syn_letter(b[j]) || syn_digit(b[j]) || syn_has(also, b[j])) { j += 1 }
+    j
+}
+/// How many `c` there are from `i` on.
+fn syn_run(b: [u8], i: u64, to: u64, c: u8) -> u64 { let j = i; while j < to && b[j] == c { j += 1 }; j - i }
+/// A word as a number that can be kept from line to line.
+fn syn_name(word: [u8]) -> u32 { (std.hash.wyhash(word, 7) & 0x7FFF_FFFF).to_u32() | 1 }
+fn syn_small(n: u64) -> u8 { std.num.min(n, 255).to_u8() }
+
+/// Adds bytes `from..to` as `kind`, to the last piece when it is the same and ends there.
+fn syn_put(mut out: Vec<SyntaxPiece>, from: u64, to: u64, kind: SyntaxKind) {
+    if to <= from || kind == .Plain { return }
+    let n = out.len()
+    if n > 0 {
+        let p = out[n - 1]
+        if p.kind == kind && (p.at + p.len).to_u64() == from { out[n - 1].len = to.to_u32() - p.at; return }
+    }
+    out.push(SyntaxPiece { at: from.to_u32(), len: (to - from).to_u32(), kind })
+}
+
+fn syn_scan(l: CodeLanguage, b: [u8], from: u64, to: u64, mut st: SyntaxState, mut out: Vec<SyntaxPiece>) {
+    // In a block of Markdown its closing marks come before the word that ends a text in it.
+    if st.ends != 0 && !(l.scan == .Markdown && st.fence != 0) { syn_guest(l, b, from, to, mut st, mut out); return }
+    match l.scan {
+        .Plain => {}
+        .Code => syn_code(l, b, from, to, mut st, mut out)
+        .Markup => syn_markup(l, b, from, to, mut st, mut out)
+        .Php => syn_php(l, b, from, to, mut st, mut out)
+        .Css => syn_css(l, b, from, to, mut st, mut out)
+        .Markdown => syn_markdown(l, b, from, to, mut st, mut out)
+        .Yaml => syn_yaml(l, b, from, to, mut st, mut out)
+        .Keys => syn_keys(l, b, from, to, mut st, mut out)
+        .Make => syn_make(l, b, from, to, mut st, mut out)
+        .Diff => syn_diff(b, from, to, mut out)
+    }
+}
+
+// Strings that hold code. A frame says what to go back to: the quote (8 bits), how many close it (2), `{` opens
+// code (1), one that is there (1), and how many brackets are open in the code (8). A quote above 127 is an element
+// of JSX, so many deep, and `{` then says that it was among its attributes.
+
+const SYN_FRAME: u64 = 0xF_FFFF
+const SYN_THERE: u64 = 0x100
+
+fn syn_push(mut st: SyntaxState, quote: u64, count: u64, flag: bool) -> bool {
+    if (st.nest >> 40) != 0 { return false }
+    st.nest = (st.nest << 20) | (quote << 12) | (count << 10) | (if flag { 0x200 } else { 0 }) | SYN_THERE
+    st.mode = SYN_CODE; st.tag = 0; st.count = 0
+    true
+}
+/// Goes back to the string or element around this code.
+fn syn_pop(mut st: SyntaxState) -> bool {
+    let f = st.nest & SYN_FRAME
+    st.nest = st.nest >> 20
+    let quote = f >> 12
+    let flag = (f & 0x200) != 0
+    if quote >= 128 {
+        st.mode = if flag { SYN_TAG } else { SYN_CHILD }
+        st.count = (quote - 128).to_u8(); st.tag = 0
+        return false
+    }
+    st.mode = SYN_STRING; st.count = ((f >> 10) & 3).to_u8(); st.tag = quote.to_u32() | (if flag { SYN_HOLES } else { 0 })
+    true
+}
+
+// Code
+
+/// Goes on with what is open, from `i`, and answers where that ends.
+fn syn_open(l: CodeLanguage, b: [u8], i: u64, to: u64, mut st: SyntaxState, mut out: Vec<SyntaxPiece>) -> u64 {
+    let m = st.mode
+    if m == SYN_COMMENT { return syn_comment(l, b, i, to, mut st, mut out) }
+    if m == SYN_STRING { return syn_string(l, b, i, to, mut st, mut out) }
+    if m == SYN_TAG { return syn_tag(b, i, to, mut st, mut out) }
+    if m == SYN_CHILD { return syn_child(b, i, to, mut st, mut out) }
+    if m == SYN_HEREDOC { return syn_heredoc(l, b, i, to, mut st, mut out) }
+    if m == SYN_CHOSEN { return syn_chosen(l, b, i, to, mut st, mut out) }
+    if m != SYN_POD { return syn_raw(b, i, to, mut st, mut out) }
+    syn_put(mut out, i, to, .Comment)
+    if syn_is(b, i, "=end") || syn_is(b, i, "=cut") { st.mode = SYN_CODE }
+    to
+}
+
+fn syn_comment(l: CodeLanguage, b: [u8], from: u64, to: u64, mut st: SyntaxState, mut out: Vec<SyntaxPiece>) -> u64 {
+    let i = from
+    while i < to {
+        if syn_is(b, i, l.close) {
+            i += l.close.len()
+            if st.count <= 1 { syn_put(mut out, from, i, .Comment); st.mode = SYN_CODE; st.count = 0; return i }
+            st.count -= 1
+        } else if l.nested && syn_is(b, i, l.open) {
+            i += l.open.len()
+            if st.count < 255 { st.count += 1 }
+        } else { i += 1 }
+    }
+    syn_put(mut out, from, to, .Comment)
+    to
+}
+
+/// What a variable after a sigil at `i` ends with, or `i` when there is none.
+fn syn_variable(l: CodeLanguage, b: [u8], i: u64, to: u64) -> u64 {
+    let c = syn_at(b, i + 1)
+    if i + 1 >= to { return i }
+    if b[i] != '$' {
+        if syn_letter(c) { return syn_word(b, i + 1, to, "") }
+        return i
+    }
+    if c == '{' || (c == '(' && l.hole == "$(") {
+        let shut: u8 = if c == '{' { '}' } else { ')' }
+        let deep: u64 = 0
+        for j in i + 1..to {
+            if b[j] == c { deep += 1 } else if b[j] == shut { deep -= 1; if deep == 0 { return j + 1 } }
+        }
+        return to
+    }
+    if syn_letter(c) { return syn_word(b, i + 1, to, "") }
+    if syn_digit(c) || syn_has("@#?*!$-<^+%&", c) { return i + 2 }
+    i
+}
+
+/// A string whose quote is `tag` and which `count` of them end.
+fn syn_string(l: CodeLanguage, b: [u8], from: u64, to: u64, mut st: SyntaxState, mut out: Vec<SyntaxPiece>) -> u64 {
+    let q = (st.tag & 0xFF).to_u8()
+    let n = std.num.max(st.count.to_u64(), 1)
+    let plain = (st.tag & SYN_PLAIN) != 0 || syn_has(l.flat, q)
+    let start = from
+    let i = from
+    while i < to {
+        let c = b[i]
+        if n == 2 && c == q && syn_is(b, i, "''") && (syn_at(b, i + 2) == '\'' || syn_at(b, i + 2) == '$' || syn_at(b, i + 2) == '\\') {
+            // How Nix writes its own quotes.
+            i = std.num.min(i + 3, to); continue
+        }
+        if c == q && syn_run(b, i, to, q) >= n {
+            i += if n == 1 { 1 } else { syn_run(b, i, to, q) }
+            syn_put(mut out, start, i, .String)
+            st.mode = SYN_CODE; st.tag = 0; st.count = 0
+            return i
+        }
+        let hole: u64 = 0
+        if (st.tag & SYN_HOLES) != 0 {
+            if c == '{' { if syn_at(b, i + 1) == '{' { i = std.num.min(i + 2, to); continue }; hole = 1 }
+        } else if !plain && l.hole.len() > 0 && l.hole != "$(" && !(q == '\'' && l.hole == "#{") && (l.hole != "$${" || q == '`' || !syn_has(l.long, '`')) && syn_is(b, i, l.hole) { hole = l.hole.len() }
+        if hole > 0 && syn_push(mut st, q.to_u64(), n, (st.tag & SYN_HOLES) != 0) {
+            i += hole
+            syn_put(mut out, start, i, .String)
+            return i
+        }
+        if c == '\\' && !plain && n != 2 { i = std.num.min(i + 2, to); continue }
+        if c == '$' && !(q == '\'' && n == 1) && syn_has(l.sigils, c) {
+            let e = syn_variable(l, b, i, to)
+            if e > i { syn_put(mut out, start, i, .String); syn_put(mut out, i, e, .Attr); start = e; i = e; continue }
+        }
+        i += 1
+    }
+    syn_put(mut out, start, to, .String)
+    if n == 1 && !syn_has(l.long, q) { st.mode = SYN_CODE; st.tag = 0; st.count = 0 }
+    to
+}
+
+/// Strings in which nothing but their end counts.
+fn syn_raw(b: [u8], from: u64, to: u64, mut st: SyntaxState, mut out: Vec<SyntaxPiece>) -> u64 {
+    let n = st.count.to_u64()
+    for i in from..to {
+        let end: u64 = 0
+        if st.mode == SYN_RAW && b[i] == '"' && syn_run(b, i + 1, to, '#') >= n { end = i + 1 + n }
+        if st.mode == SYN_LONG && b[i] == ']' && syn_run(b, i + 1, to, '=') == n && syn_at(b, i + 1 + n) == ']' { end = i + 2 + n }
+        if st.mode == SYN_DATA && syn_is(b, i, "]]>") { end = i + 3 }
+        if st.mode == SYN_CPP && b[i] == ')' {
+            let e = syn_find(b, i, to, "\"")
+            if e < to && syn_name(b[i + 1..e]) == st.tag { end = e + 1 }
+        }
+        if st.mode == SYN_VERBATIM && b[i] == '"' && (syn_run(b, i, to, '"') % 2 == 1) && (i == from || b[i - 1] != '"') { end = i + syn_run(b, i, to, '"') }
+        if end > 0 {
+            end = std.num.min(end, to)
+            syn_put(mut out, from, end, .String)
+            st.mode = SYN_CODE; st.count = 0; st.tag = 0
+            return end
+        }
+    }
+    syn_put(mut out, from, to, .String)
+    to
+}
+
+/// Opens a string whose mark is at `i`, with the word before it from `from` on. `how` is `SYN_MORE` and `SYN_READS`.
+fn syn_choose(l: CodeLanguage, b: [u8], from: u64, i: u64, to: u64, how: u32, mut st: SyntaxState, mut out: Vec<SyntaxPiece>) -> u64 {
+    syn_put(mut out, from, i + 1, .String)
+    st.mode = SYN_CHOSEN; st.count = 1; st.tag = syn_closing(b[i]).to_u32() | b[i].to_u32() << 8 | how
+    syn_chosen(l, b, i + 1, to, mut st, mut out)
+}
+fn syn_closing(c: u8) -> u8 { if c == '(' { ')' } else if c == '[' { ']' } else if c == '{' { '}' } else if c == '<' { '>' } else { c } }
+
+fn syn_chosen(l: CodeLanguage, b: [u8], from: u64, to: u64, mut st: SyntaxState, mut out: Vec<SyntaxPiece>) -> u64 {
+    let i = from
+    if (st.tag & SYN_WAITS) != 0 {
+        // `s{a}` and then `{b}`, which may be on the next line.
+        i = syn_skip(b, i, to)
+        if i >= to { return to }
+        if syn_letter(b[i]) || syn_digit(b[i]) || syn_has(";,)", b[i]) { st.mode = SYN_CODE; st.tag = 0; st.count = 0; return i }
+        return syn_choose(l, b, i, i, to, st.tag & SYN_READS, mut st, mut out)
+    }
+    let close = (st.tag & 0xFF).to_u8()
+    let open = ((st.tag >> 8) & 0xFF).to_u8()
+    let reads = (st.tag & SYN_READS) != 0
+    let start = i
+    while i < to {
+        let c = b[i]
+        if c == '\\' { i = std.num.min(i + 2, to); continue }
+        if c == close {
+            i += 1
+            if st.count > 1 { st.count -= 1; continue }
+            syn_put(mut out, start, i, .String)
+            if (st.tag & SYN_MORE) == 0 {
+                st.mode = SYN_CODE; st.tag = 0; st.count = 0
+                // The letters after a pattern.
+                let e = syn_word(b, i, to, "")
+                syn_put(mut out, i, e, .String)
+                return e
+            }
+            if open == close { st.tag &= 0xFFFE_FFFF; start = i; continue }
+            st.tag = (st.tag & SYN_READS) | SYN_WAITS; st.count = 0
+            return syn_chosen(l, b, i, to, mut st, mut out)
+        }
+        if c == open { if st.count < 255 { st.count += 1 }; i += 1; continue }
+        if reads && syn_at(b, i + 1) != close {
+            let e = syn_reads(l, b, start, i, to, mut out)
+            if e > i { start = e; i = e; continue }
+        }
+        i += 1
+    }
+    syn_put(mut out, start, to, .String)
+    to
+}
+/// The variable or the code at `i` of a string, which is put after the string from `start` on. `i` when there is none.
+fn syn_reads(l: CodeLanguage, b: [u8], start: u64, i: u64, to: u64, mut out: Vec<SyntaxPiece>) -> u64 {
+    if syn_has(l.sigils, b[i]) && b[i] != '%' {
+        let e = syn_variable(l, b, i, to)
+        if e > i { syn_put(mut out, start, i, .String); syn_put(mut out, i, e, .Attr) }
+        return e
+    }
+    if l.hole != "#{" || !syn_is(b, i, l.hole) { return i }
+    let deep: u64 = 0
+    // Code in code in code reads itself again, so the end is not looked for forever.
+    for j in i + 1..std.num.min(to, i + 2000) {
+        if b[j] == '{' { deep += 1 } else if b[j] == '}' {
+            deep -= 1
+            if deep > 0 { continue }
+            syn_put(mut out, start, i + 2, .String)
+            let sub = SyntaxState {}
+            syn_code(l, b, i + 2, j, mut sub, mut out)
+            syn_put(mut out, j, j + 1, .String)
+            return j + 1
+        }
+    }
+    i
+}
+
+/// Whether the word that ends such a text stands alone at the start of the line; where it starts and ends.
+fn syn_ends(b: [u8], from: u64, to: u64, word: u32, indented: bool) -> Option<CodeRange> {
+    let i = if indented { syn_skip(b, from, to) } else { from }
+    let e = syn_word(b, i, to, "")
+    if e > i && syn_name(b[i..e]) == word { .Some(CodeRange { at: i, to: e }) } else { .None }
+}
+/// A line of a text whose word names a language: `<<SQL`.
+fn syn_guest(l: CodeLanguage, b: [u8], from: u64, to: u64, mut st: SyntaxState, mut out: Vec<SyntaxPiece>) {
+    let kept = st
+    if syn_ends(b, from, to, st.ends, st.guest >= 128) is .Some(r) {
+        syn_put(mut out, r.at, r.to, .String)
+        st = SyntaxState { host: kept.host, fence: kept.fence }
+        syn_scan(l, b, r.to, to, mut st, mut out)
+        return
+    }
+    let sub = SyntaxState { guest: 0, ends: 0, host: 0, fence: 0, ..st }
+    syn_scan(code_language_in(CODE_LANGUAGES, (kept.guest & 127).to_u64()), b, from, to, mut sub, mut out)
+    st = SyntaxState { guest: kept.guest, ends: kept.ends, host: kept.host, fence: kept.fence, ..sub }
+}
+
+/// A line of a text that ends with the word `tag` on a line of its own.
+fn syn_heredoc(l: CodeLanguage, b: [u8], from: u64, to: u64, mut st: SyntaxState, mut out: Vec<SyntaxPiece>) -> u64 {
+    if syn_ends(b, from, to, st.tag, (st.count & SYN_INDENTED) != 0) is .Some(r) {
+        syn_put(mut out, r.at, r.to, .String)
+        st.mode = SYN_CODE; st.tag = 0; st.count = 0
+        return r.to
+    }
+    let start = from
+    let i = from
+    while (st.count & SYN_ALIVE) != 0 && i < to {
+        if b[i] == '\\' { i += 2; continue }
+        let e = syn_reads(l, b, start, i, to, mut out)
+        if e > i { start = e; i = e } else { i += 1 }
+    }
+    syn_put(mut out, start, to, .String)
+    to
+}
+
+fn syn_number(b: [u8], i: u64, to: u64) -> u64 {
+    let x = syn_at(b, i + 1) | 32
+    let other = syn_at(b, i) == '0' && (x == 'x' || x == 'b' || x == 'o')
+    let j = i
+    let dot = false
+    while j < to {
+        let c = b[j]
+        if !other && (c | 32) == 'e' && (syn_at(b, j + 1) == '-' || syn_at(b, j + 1) == '+') && syn_digit(syn_at(b, j + 2)) { j += 2; continue }
+        if c == '.' && !dot && syn_digit(syn_at(b, j + 1)) { dot = true; j += 1; continue }
+        if !(syn_digit(c) || (syn_letter(c) && c < 128)) { break }
+        j += 1
+    }
+    j
+}
+
+/// A word in capitals, of two letters at least.
+fn syn_caps(w: [u8]) -> bool {
+    let letters: u64 = 0
+    for c in w { if syn_upper(c) { letters += 1 } else if !(syn_digit(c) || c == '_') { return false } }
+    letters > 0 && w.len() > 1
+}
+
+/// Opens the string whose quote is at `i`, with `skip` letters before it and what those say.
+fn syn_quoted(l: CodeLanguage, b: [u8], from: u64, i: u64, to: u64, how: u32, mut st: SyntaxState, mut out: Vec<SyntaxPiece>) -> u64 {
+    let q = b[i]
+    let run = syn_run(b, i, to, q)
+    let n: u64 = if l.triple && run >= 3 { 3 } else { 1 }
+    syn_put(mut out, from, i + n, .String)
+    st.mode = SYN_STRING; st.count = n.to_u8(); st.tag = q.to_u32() | how
+    let first = out.len()
+    let e = syn_string(l, b, i + n, to, mut st, mut out)
+    if l.string_keys && st.mode == SYN_CODE && e > i + 1 && out.len() == first {
+        // `"name": value`
+        let at = if l.keywords.len() == 0 { syn_skip(b, e, to) } else { e }
+        if first > 0 && syn_at(b, at) == ':' && (l.keywords.len() == 0 || syn_at(b, e + 1) != ':') { out[first - 1].kind = .Attr }
+    }
+    e
+}
+
+fn syn_code(l: CodeLanguage, b: [u8], from: u64, to: u64, mut st: SyntaxState, mut out: Vec<SyntaxPiece>) {
+    let i = from
+    // What came before is a value, so `/` divides and `<` compares; a name is declared next; after a dot; no word was
+    // read yet; a command is named next; the word before binds a name, so that a colon after it is no key.
+    let value = false
+    let name = false
+    let dot = false
+    let first = true
+    let command = l.commands
+    let bound = false
+    // 1 after the name of a function, then how deep in its parameters, plus 1; whether one is named next.
+    let deep = (st.deep & 127).to_u64()
+    let param = st.deep >= 128
+    let word_next: u32 = 0
+    let word_kind: u8 = 0
+    let word_guest: u8 = 0
+    if l.pod && from == 0 && st.mode == SYN_CODE && syn_at(b, 0) == '=' && syn_letter(syn_at(b, 1)) { st.mode = SYN_POD }
+    while i < to {
+        if st.mode != SYN_CODE { i = syn_open(l, b, i, to, mut st, mut out); value = true; dot = false; command = false; continue }
+        let c = b[i]
+        let next = syn_at(b, i + 1)
+        if syn_blank(c) { i += 1; continue }
+        if syn_is(b, i, l.open) && !(l.open == "(*" && syn_at(b, i + 2) == ')') {
+            syn_put(mut out, i, i + l.open.len(), .Comment)
+            st.mode = SYN_COMMENT; st.count = 1
+            i = syn_comment(l, b, i + l.open.len(), to, mut st, mut out)
+            continue
+        }
+        if (syn_is(b, i, l.line) || syn_is(b, i, l.line_too)) && (c != '#' || i == from || syn_blank(b[i - 1])) && !(c == '#' && next == '[' && l.attributes) { syn_put(mut out, i, to, .Comment); break }
+        if syn_is(b, i, l.tail) { syn_put(mut out, i, to, .String); break }
+        if c == '#' && l.attributes && (next == '[' || (next == '!' && syn_at(b, i + 2) == '[')) {
+            let open: u64 = 0
+            let j = i
+            while j < to { if b[j] == '[' { open += 1 } else if b[j] == ']' { if open <= 1 { j += 1; break }; open -= 1 }; j += 1 }
+            syn_put(mut out, i, j, .Attr)
+            i = j; continue
+        }
+        if c == '#' && l.raw == .Swift {
+            let n = syn_run(b, i, to, '#')
+            if syn_at(b, i + n) == '"' {
+                syn_put(mut out, i, i + n + 1, .String)
+                st.mode = SYN_RAW; st.count = syn_small(n); i += n + 1
+                continue
+            }
+        }
+        if c == '#' && l.hash != .Plain {
+            let a = syn_skip(b, i + 1, to)
+            let e = syn_word(b, a, to, "")
+            if e > a {
+                syn_put(mut out, i, e, l.hash)
+                let after = syn_skip(b, e, to)
+                if syn_at(b, after) == '<' && syn_in("include import include_next", b[a..e], false) { let z = std.num.min(syn_find(b, after, to, ">") + 1, to); syn_put(mut out, after, z, .String); e = z }
+                if syn_in("define undef ifdef ifndef", b[a..e], false) { let z = syn_word(b, after, to, ""); syn_put(mut out, after, z, .Title); e = std.num.max(e, z) }
+                i = e; value = false; continue
+            }
+        }
+        if (c == '@' || c == '$') && l.raw == .CSharp && (next == '"' || ((next == '@' || next == '$') && syn_at(b, i + 2) == '"')) {
+            let q = if next == '"' { i + 1 } else { i + 2 }
+            if c == '@' || next == '@' { syn_put(mut out, i, q + 1, .String); st.mode = SYN_VERBATIM; i = q + 1 } else { i = syn_quoted(l, b, i, q, to, SYN_HOLES, mut st, mut out) }
+            value = true; continue
+        }
+        if c == '@' && l.at != .Plain {
+            if syn_letter(next) {
+                let e = syn_word(b, i + 1, to, if l.at == .Attr { "." } else { "" })
+                syn_put(mut out, i, e, l.at)
+                name = syn_in("@interface @implementation @protocol @class", b[i..e], false)
+                i = e; value = false; continue
+            }
+            if syn_quote(next) { syn_put(mut out, i, i + 1, .String); i += 1; continue }
+        }
+        if l.raw == .Nix && syn_is(b, i, "''") {
+            syn_put(mut out, i, i + 2, .String)
+            st.mode = SYN_STRING; st.count = 2; st.tag = 39; i += 2
+            continue
+        }
+        if l.raw == .Ruby && c == '%' {
+            let named = syn_has("wWiIqQrsx", next)
+            let at = if named { i + 2 } else { i + 1 }
+            if at < to && (!value || (named && i > from && syn_blank(b[i - 1]))) && (if named { syn_mark(b[at]) } else { syn_has("([{<|!/", next) }) {
+                i = syn_choose(l, b, i, at, to, if syn_has("wiqs", next) { 0 } else { SYN_READS }, mut st, mut out)
+                value = true; dot = false; continue
+            }
+        }
+        if l.raw == .Elixir && c == '~' && syn_letter(next) {
+            let e = syn_word(b, i + 1, to, "")
+            let reads = !syn_upper(next)
+            if e < to && syn_quote(b[e]) && syn_run(b, e, to, b[e]) >= 3 { i = syn_quoted(l, b, i, e, to, if reads { 0 } else { SYN_PLAIN }, mut st, mut out); value = true; continue }
+            if e < to && syn_mark(b[e]) { i = syn_choose(l, b, i, e, to, if reads { SYN_READS } else { 0 }, mut st, mut out); value = true; continue }
+        }
+        if l.raw == .Lua && c == '[' && (next == '[' || next == '=') {
+            let n = syn_run(b, i + 1, to, '=')
+            if syn_at(b, i + 1 + n) == '[' {
+                syn_put(mut out, i, i + n + 2, .String)
+                st.mode = SYN_LONG; st.count = syn_small(n); i += n + 2
+                continue
+            }
+        }
+        if c == '\'' && l.ticks {
+            let j = i + 1
+            if next == '\\' { j = syn_find(b, i + 3, std.num.min(to, i + 14), "'") } else {
+                if j < to { j += 1 }
+                while j < to && b[j] >= 128 && b[j] < 192 { j += 1 }
+            }
+            if j < to && b[j] == '\'' && j > i + 1 { syn_put(mut out, i, j + 1, .String); i = j + 1; value = true; continue }
+            let e = syn_word(b, i + 1, to, "")
+            syn_put(mut out, i, e, .Keyword)
+            i = std.num.max(e, i + 1); continue
+        }
+        if syn_has(l.quotes, c) || syn_has(l.long, c) { i = syn_quoted(l, b, i, i, to, 0, mut st, mut out); value = true; dot = false; command = false; continue }
+        if syn_digit(c) || (c == '.' && syn_digit(next) && !value) {
+            let e = syn_number(b, i, to)
+            if e == i { e = i + 1 }
+            syn_put(mut out, i, e, .Number)
+            i = e; value = true; dot = false; command = false; continue
+        }
+        if c == '/' && l.regex && !value {
+            let e = syn_regex(b, i, to)
+            if e > i { syn_put(mut out, i, e, .String); i = e; value = true; continue }
+        }
+        if l.heredoc.len() > 0 && syn_is(b, i, l.heredoc) {
+            let j = i + l.heredoc.len()
+            if syn_at(b, j) == '<' { i = j + 1; continue }
+            let indented = l.heredoc == "<<<" || syn_at(b, j) == '-' || syn_at(b, j) == '~'
+            if syn_at(b, j) == '-' || syn_at(b, j) == '~' { j += 1 }
+            if l.heredoc == "<<<" || l.commands { j = syn_skip(b, j, to) }
+            let quoted = syn_quote(syn_at(b, j)) || syn_at(b, j) == '\\'
+            if quoted { j += 1 }
+            let e = syn_word(b, j, to, "")
+            if e > j && syn_letter(b[j]) {
+                word_next = syn_name(b[j..e]); word_kind = (if indented { SYN_INDENTED } else { 0 }) | (if quoted { 0 } else { SYN_ALIVE })
+                word_guest = if e > j + 1 { syn_named(b[j..e]) } else { 0 }
+                if quoted && syn_quote(syn_at(b, e)) { e += 1 }
+                syn_put(mut out, i, e, .String)
+                i = e; value = true; continue
+            }
+        }
+        if c == ':' && l.symbols && (syn_letter(next) || next == ':' && l.lisp) && (i == from || syn_blank(b[i - 1]) || syn_has("([{,", b[i - 1])) {
+            let e = syn_word(b, i + 1, to, l.word)
+            if l.lisp { e = syn_word(b, i + 2, to, l.word) }
+            syn_put(mut out, i, e, .Number)
+            i = std.num.max(e, i + 1); value = true; command = false; continue
+        }
+        if syn_has(l.sigils, c) && !(c != '$' && value) {
+            let e = syn_variable(l, b, i, to)
+            if e > i {
+                syn_put(mut out, i, e, .Attr)
+                i = e; value = true; dot = false; param = false; command = false; continue
+            }
+            if next == '(' { command = l.commands; i += 1; continue }
+        }
+        if c == '<' && l.jsx && !value && (syn_letter(next) || next == '>') {
+            let e = syn_word(b, i + 1, to, "-.:")
+            // `<T,>(x: T) =>` and `<T extends U>` are types.
+            if syn_at(b, e) != ',' && !syn_is(b, syn_skip(b, e, to), "extends") {
+                syn_put(mut out, i + 1, e, .Built)
+                st.mode = SYN_TAG; st.count = 0; st.tag = 0
+                i = e; continue
+            }
+        }
+        if syn_starts(l, b, i) {
+            // The name of a command may have more in it: `apt-get`.
+            let e = if c == '-' || (l.commands && command) { syn_word(b, i, to, "-") } else { syn_word(b, i, to, l.word) }
+            // `a!= b` is not a word `a!`.
+            while e > i + 1 && syn_has("!?", b[e - 1]) && syn_at(b, e) == '=' { e -= 1 }
+            if e == i { e = i + 1 }
+            let after = syn_at(b, e)
+            if syn_quote(after) && (syn_has(l.quotes, after) || syn_has(l.long, after)) && syn_in(l.prefixes, b[i..e], false) {
+                let plain = syn_has("rR", b[e - 1]) || syn_has("rR", b[i])
+                let holes = l.triple && (syn_has("fF", b[e - 1]) || syn_has("fF", b[i]))
+                i = syn_quoted(l, b, i, e, to, (if plain { SYN_PLAIN } else { 0 }) | (if holes { SYN_HOLES } else { 0 }), mut st, mut out)
+                value = true; continue
+            }
+            if l.raw == .Perl && !name && !(i > from && b[i - 1] == '>') && syn_in("q qq qw qr qx m s tr y", b[i..e], false) {
+                let at = syn_skip(b, e, to)
+                if at < to && syn_mark(b[at]) && (at == e || syn_has("([{<", b[at])) {
+                    let how = (if syn_in("q qw tr y", b[i..e], false) { 0 } else { SYN_READS }) | (if syn_in("s tr y", b[i..e], false) { SYN_MORE } else { 0 })
+                    i = syn_choose(l, b, i, at, to, how, mut st, mut out)
+                    value = true; dot = false; first = false; continue
+                }
+            }
+            if l.raw == .Rust && (after == '"' || after == '#') && syn_in("r br cr", b[i..e], false) {
+                let n = syn_run(b, e, to, '#')
+                if syn_at(b, e + n) == '"' {
+                    syn_put(mut out, i, e + n + 1, .String)
+                    st.mode = SYN_RAW; st.count = syn_small(n); i = e + n + 1
+                    continue
+                }
+            }
+            if l.raw == .Cpp && after == '"' && syn_in("R LR uR UR u8R", b[i..e], false) {
+                let p = syn_find(b, e, to, "(")
+                if p < to {
+                    syn_put(mut out, i, p + 1, .String)
+                    st.mode = SYN_CPP; st.tag = syn_name(b[e + 1..p]); i = p + 1
+                    continue
+                }
+            }
+            let w: [u8] = b[i..e]
+            let kind: SyntaxKind = .Plain
+            let key = (after == ':' && syn_at(b, e + 1) != ':') || (after == '?' && syn_at(b, e + 1) == ':')
+            let far = syn_skip(b, e, to)
+            let sets = syn_at(b, far) == '=' && !syn_has("=>~", syn_at(b, far + 1))
+            let word = false
+            let declares = false
+            if dot && !(w.len() == 5 && syn_is(b, i, "await")) {
+                kind = if after == '(' || (after == '!' && l.macros) { .Title } else if l.proper != .Plain && syn_upper(c) { l.proper } else { .Attr }
+            } else if (first && syn_in(l.leading, w, true)) || (syn_in(l.keywords, w, l.any_case) && !(l.colon_keys && key && !bound && !syn_in("default else", w, false))) {
+                kind = .Keyword; word = true
+                declares = syn_in(l.names, w, l.any_case)
+            } else if name {
+                kind = .Title
+                deep = if l.functions.len() > 0 && param { 1 } else { 0 }
+            } else if syn_in(l.values, w, l.any_case) { kind = .Number
+            } else if syn_in(l.selves, w, false) { kind = .Attr
+            } else if l.colon_keys && key && !bound { kind = .Attr
+            } else if (l.assigns || command) && (if command { after == '=' } else { sets }) { kind = .Attr
+            } else if syn_in(l.built, w, l.any_case) { kind = .Built
+            } else if l.macros && after == '!' && syn_at(b, e + 1) != '=' { kind = .Built; e += 1
+            } else if l.caps && syn_caps(w) { kind = .Number
+            } else if l.proper != .Plain && syn_upper(c) { kind = l.proper
+            } else if command { kind = .Title
+            } else if l.lisp && i > from && b[i - 1] == '(' { kind = .Title
+            } else if l.commands && c == '-' { kind = .Attr
+            } else if after == '(' { kind = .Title
+            } else if param && deep >= 2 { kind = .Attr }
+            syn_put(mut out, i, e, kind)
+            // Which names a declaration is still waiting for: `enum class Name`, `pub fn name`.
+            param = declares && syn_in(l.functions, w, l.any_case)
+            name = declares
+            bound = word && syn_in("let var const val mut static case final", w, false)
+            command = l.commands && ((word && !syn_in("in for case function select", w, false)) || (command && kind == .Attr) || (command && syn_in("sudo command exec env time", w, false)))
+            value = !word
+            dot = false; first = false
+            i = e
+            continue
+        }
+        // Marks
+        if st.nest != 0 {
+            let paren = l.hole == "\\("
+            let up: u8 = if paren { '(' } else { '{' }
+            let down: u8 = if paren { ')' } else { '}' }
+            if c == up { if (st.nest & 0xFF) < 0xFF { st.nest += 1 } }
+            if c == down {
+                if (st.nest & 0xFF) > 0 { st.nest -= 1 } else {
+                    if syn_pop(mut st) { syn_put(mut out, i, i + 1, .String) }
+                    i += 1; continue
+                }
+            }
+        }
+        if deep == 1 { deep = if c == '(' { 2 } else { 0 }; param = c == '(' } else if deep >= 2 {
+            if c == '(' || c == '[' || c == '{' { deep += 1; param = false } else if c == ')' || c == ']' || c == '}' { deep = if deep == 2 { 0 } else { deep - 1 }; param = false } else { param = c == ',' && deep == 2 || c == '*' && param }
+        }
+        if syn_has("({=;,", c) { name = false }
+        dot = l.members && ((c == '.' && l.raw != .Perl && syn_at(b, i + 1) != '.' && !(i > from && b[i - 1] == '.')) || (l.arrows && c == '>' && i > from && b[i - 1] == '-'))
+        value = c == ')' || c == ']' || c == '}'
+        bound = false
+        command = l.commands && syn_has("|;&({`!", c)
+        i += 1
+    }
+    // A string that ends with its line takes the code in it along.
+    while st.nest != 0 {
+        let f = st.nest & SYN_FRAME
+        let quote = f >> 12
+        if quote >= 128 || ((f >> 10) & 3) > 1 || syn_has(l.long, quote.to_u8()) { break }
+        st.nest = st.nest >> 20
+        st.mode = SYN_CODE; st.count = 0; st.tag = 0
+    }
+    st.deep = if deep >= 2 { std.num.min(deep, 127).to_u8() | (if param { 128 } else { 0 }) } else { 0 }
+    if word_next == 0 || st.mode != SYN_CODE { return }
+    if word_guest != 0 && st.nest == 0 { st = SyntaxState { host: st.host, fence: st.fence, ends: word_next, guest: word_guest | (if (word_kind & SYN_INDENTED) != 0 { 128 } else { 0 }) } }
+    else { st.mode = SYN_HEREDOC; st.tag = word_next; st.count = word_kind }
+}
+/// What may open a string of the program's choice.
+fn syn_mark(c: u8) -> bool { c > ' ' && c < 127 && !syn_letter(c) && !syn_digit(c) && !syn_has("=,;:-)]}", c) }
+
+/// Whether a word starts at `i`.
+fn syn_starts(l: CodeLanguage, b: [u8], i: u64) -> bool {
+    let c = b[i]
+    if syn_letter(c) { return true }
+    if l.lisp { return syn_has(l.word, c) && !(c == '-' && syn_digit(syn_at(b, i + 1))) }
+    // An option of a command.
+    if c == '-' { return (l.commands || l.leading.len() > 0) && (syn_letter(syn_at(b, i + 1)) || syn_at(b, i + 1) == '-') && (i == 0 || syn_blank(b[i - 1])) }
+    if !syn_has(l.word, c) { return false }
+    c == '$' && !syn_has(l.sigils, c)
+}
+
+/// The end of the regular expression that starts at `i`, with the letters after it, or `i` when the line has none.
+fn syn_regex(b: [u8], i: u64, to: u64) -> u64 {
+    if syn_at(b, i + 1) == ' ' || syn_at(b, i + 1) == '=' { return i }
+    let j = i + 1
+    let set = false
+    while j < to {
+        let c = b[j]
+        if c == '\\' { j += 2; continue }
+        if c == '[' { set = true } else if c == ']' { set = false } else if c == '/' && !set { return syn_word(b, j + 1, to, "") }
+        j += 1
+    }
+    i
+}
+
+// JSX
+
+/// The attributes of a tag, after its name. `tag` is 1 in a closing one.
+fn syn_tag(b: [u8], from: u64, to: u64, mut st: SyntaxState, mut out: Vec<SyntaxPiece>) -> u64 {
+    let i = from
+    while i < to {
+        let c = b[i]
+        if c == '{' {
+            if syn_push(mut st, 128 + std.num.min(st.count.to_u64(), 127), 0, true) { return i + 1 }
+        } else if syn_quote(c) {
+            let e = i + 1
+            while e < to && b[e] != c { e += 1 }
+            e = std.num.min(e + 1, to)
+            syn_put(mut out, i, e, .String)
+            i = e; continue
+        } else if c == '/' && syn_at(b, i + 1) == '>' {
+            st.mode = if st.count > 0 { SYN_CHILD } else { SYN_CODE }
+            st.tag = 0
+            return std.num.min(i + 2, to)
+        } else if c == '>' {
+            if st.tag == 1 { if st.count > 0 { st.count -= 1 } } else if st.count < 127 { st.count += 1 }
+            st.mode = if st.count > 0 { SYN_CHILD } else { SYN_CODE }
+            st.tag = 0
+            return i + 1
+        } else if syn_letter(c) {
+            let e = syn_word(b, i, to, "-:.")
+            syn_put(mut out, i, e, .Attr)
+            i = e; continue
+        }
+        i += 1
+    }
+    to
+}
+/// What is between tags.
+fn syn_child(b: [u8], from: u64, to: u64, mut st: SyntaxState, mut out: Vec<SyntaxPiece>) -> u64 {
+    let i = from
+    while i < to {
+        if b[i] == '{' && syn_push(mut st, 128 + std.num.min(st.count.to_u64(), 127), 0, false) { return i + 1 }
+        if b[i] == '<' {
+            let shut = syn_at(b, i + 1) == '/'
+            let a = if shut { i + 2 } else { i + 1 }
+            if shut || syn_letter(syn_at(b, a)) || syn_at(b, a) == '>' {
+                let e = syn_word(b, std.num.min(a, to), to, "-.:")
+                syn_put(mut out, a, e, .Built)
+                st.mode = SYN_TAG; st.tag = if shut { 1 } else { 0 }
+                return e
+            }
+        }
+        i += 1
+    }
+    to
+}
+
+// Markup: HTML, XML, Vue, Svelte. In a tag, `tag` keeps what it is above the quote of a string in it.
+
+const SYN_SCRIPT: u32 = 0x100
+const SYN_STYLE: u32 = 0x200
+const SYN_SHUT: u32 = 0x400
+/// What `lang` said.
+const SYN_AS_TS: u32 = 0x1000
+const SYN_AS_TSX: u32 = 0x2000
+const SYN_AS_SCSS: u32 = 0x4000
+const SYN_AS_LESS: u32 = 0x8000
+
+/// Where the closing tag of `name` starts, from `i` on, or `to`.
+fn syn_shut(b: [u8], i: u64, to: u64, name: str) -> u64 {
+    let j = i
+    while j < to {
+        if b[j] == '<' && syn_at(b, j + 1) == '/' && syn_in(name, b[std.num.min(j + 2, to)..syn_word(b, std.num.min(j + 2, to), to, "")], true) { return j }
+        j += 1
+    }
+    to
+}
+
+fn syn_markup(l: CodeLanguage, b: [u8], from: u64, to: u64, mut st: SyntaxState, mut out: Vec<SyntaxPiece>) {
+    let i = from
+    while i < to || st.inside != 0 {
+        if st.inside != 0 {
+            let end = syn_shut(b, i, to, if st.outer == 1 { "script" } else { "style" })
+            let kept = st
+            let sub = SyntaxState { inside: 0, outer: 0, host: 0, fence: 0, ..st }
+            syn_scan(code_language_in(CODE_LANGUAGES, kept.inside.to_u64()), b, i, end, mut sub, mut out)
+            st = SyntaxState { inside: kept.inside, outer: kept.outer, host: kept.host, fence: kept.fence, ..sub }
+            if end == to { return }
+            st = SyntaxState { host: kept.host, fence: kept.fence }
+            i = end
+        }
+        if st.mode == SYN_COMMENT { i = syn_comment(l, b, i, to, mut st, mut out); continue }
+        if st.mode == SYN_DATA { i = syn_raw(b, i, to, mut st, mut out); continue }
+        if st.mode == SYN_STRING {
+            let q = (st.tag & 0xFF).to_u8()
+            let e = i
+            while e < to && b[e] != q { e += 1 }
+            if e < to { e += 1; st.mode = SYN_TAG; st.tag &= 0xFFFF_FF00 }
+            syn_put(mut out, i, e, .String)
+            i = e; continue
+        }
+        if st.mode == SYN_TAG { i = syn_markup_tag(l, b, i, to, mut st, mut out); continue }
+        let c = b[i]
+        if c == '<' {
+            if syn_is(b, i, "<!--") { syn_put(mut out, i, i + 4, .Comment); st.mode = SYN_COMMENT; st.count = 1; i += 4; continue }
+            if syn_is(b, i, "<![CDATA[") { syn_put(mut out, i, i + 9, .Keyword); st.mode = SYN_DATA; i += 9; continue }
+            if syn_at(b, i + 1) == '!' || syn_at(b, i + 1) == '?' {
+                let e = std.num.min(syn_find(b, i, to, ">") + 1, to)
+                syn_put(mut out, i, e, .Keyword)
+                i = e; continue
+            }
+            let shut = syn_at(b, i + 1) == '/'
+            let a = std.num.min(if shut { i + 2 } else { i + 1 }, to)
+            if shut || syn_letter(syn_at(b, a)) {
+                let e = syn_word(b, a, to, "-.:")
+                syn_put(mut out, a, e, .Built)
+                st.mode = SYN_TAG; st.count = 0
+                st.tag = if shut { SYN_SHUT } else if l.embeds && syn_in("script", b[a..e], true) { SYN_SCRIPT } else if l.embeds && syn_in("style", b[a..e], true) { SYN_STYLE } else { 0 }
+                i = e; continue
+            }
+        }
+        if c == '&' {
+            let e = syn_word(b, i + 1, to, "#")
+            if e > i + 1 && syn_at(b, e) == ';' { syn_put(mut out, i, e + 1, .Number); i = e + 1; continue }
+        }
+        if l.hole.len() > 0 && syn_is(b, i, l.hole) {
+            // `{{ code }}`, as far as it is on one line. Svelte's `{#if x}` starts with a mark.
+            let a = i + l.hole.len()
+            let e = if l.hole.len() == 2 { syn_find(b, a, to, "}}") } else { syn_find(b, a, to, "}") }
+            if syn_has("#:/@", syn_at(b, a)) { let w = syn_word(b, a + 1, to, ""); syn_put(mut out, a, w, .Keyword); a = std.num.min(w, e) }
+            let sub = SyntaxState {}
+            syn_scan(code_language_in(CODE_LANGUAGES, SYNTAX_TS.to_u64()), b, a, e, mut sub, mut out)
+            i = std.num.min(e + l.hole.len(), to); continue
+        }
+        i += 1
+    }
+}
+
+fn syn_markup_tag(l: CodeLanguage, b: [u8], from: u64, to: u64, mut st: SyntaxState, mut out: Vec<SyntaxPiece>) -> u64 {
+    let i = from
+    while i < to {
+        let c = b[i]
+        if c == '>' {
+            let t = st.tag
+            let alone = i > from && b[i - 1] == '/'
+            st.mode = SYN_CODE; st.tag = 0
+            if !alone && (t & SYN_SCRIPT) != 0 { st.inside = if (t & SYN_AS_TSX) != 0 { SYNTAX_TSX } else if (t & SYN_AS_TS) != 0 { SYNTAX_TS } else { SYNTAX_JS }; st.outer = 1 }
+            if !alone && (t & SYN_STYLE) != 0 { st.inside = if (t & SYN_AS_SCSS) != 0 { SYNTAX_SCSS } else if (t & SYN_AS_LESS) != 0 { SYNTAX_LESS } else { SYNTAX_CSS }; st.outer = 2 }
+            return i + 1
+        }
+        if c == '"' || c == '\'' {
+            let e = i + 1
+            while e < to && b[e] != c { e += 1 }
+            if e > i + 1 && e < to {
+                let w: [u8] = b[i + 1..e]
+                if syn_in("ts typescript", w, true) { st.tag |= SYN_AS_TS }
+                if syn_in("tsx", w, true) { st.tag |= SYN_AS_TSX }
+                if syn_in("scss sass", w, true) { st.tag |= SYN_AS_SCSS }
+                if syn_in("less", w, true) { st.tag |= SYN_AS_LESS }
+            }
+            syn_put(mut out, i, std.num.min(e + 1, to), .String)
+            if e >= to { st.mode = SYN_STRING; st.tag |= c.to_u32(); return to }
+            i = e + 1; continue
+        }
+        if c == '{' && l.hole.len() > 0 {
+            let e = syn_find(b, i, to, "}")
+            let sub = SyntaxState {}
+            syn_scan(code_language_in(CODE_LANGUAGES, SYNTAX_TS.to_u64()), b, i + 1, std.num.max(e, i + 1), mut sub, mut out)
+            i = std.num.min(e + 1, to); continue
+        }
+        if syn_letter(c) || c == ':' || c == '@' || c == '#' {
+            let e = syn_word(b, i + 1, to, "-:.@#")
+            syn_put(mut out, i, e, .Attr)
+            i = e; continue
+        }
+        if c == '=' {
+            let a = syn_skip(b, i + 1, to)
+            if a < to && !syn_has("\"'{>/", b[a]) {
+                let e = a
+                while e < to && !syn_blank(b[e]) && b[e] != '>' { e += 1 }
+                syn_put(mut out, a, e, .String)
+                i = e; continue
+            }
+        }
+        i += 1
+    }
+    to
+}
+
+/// PHP is read as code from the start, as in a block of Markdown, until a tag or `?>` shows that it is a page.
+/// `outer` has its highest bit set while in the page.
+fn syn_php(l: CodeLanguage, b: [u8], from: u64, to: u64, mut st: SyntaxState, mut out: Vec<SyntaxPiece>) {
+    let i = from
+    let a = syn_skip(b, from, to)
+    if st.outer < 128 && st.mode == SYN_CODE && st.nest == 0 && syn_at(b, a) == '<' && (syn_letter(syn_at(b, a + 1)) || syn_at(b, a + 1) == '!') { st.outer = 128 }
+    while i < to {
+        if st.outer >= 128 {
+            let end = syn_find(b, i, to, "<?")
+            st.outer -= 128
+            syn_markup(code_language_in(CODE_LANGUAGES, SYNTAX_HTML.to_u64()), b, i, end, mut st, mut out)
+            st.outer += 128
+            if end == to { return }
+            i = if syn_is(b, end, "<?php") { end + 5 } else if syn_is(b, end, "<?=") { end + 3 } else { end + 2 }
+            syn_put(mut out, end, i, .Keyword)
+            st = SyntaxState { host: st.host, fence: st.fence }
+            continue
+        }
+        if st.mode == SYN_CODE && syn_is(b, i, "<?") {
+            let e = if syn_is(b, i, "<?php") { i + 5 } else if syn_is(b, i, "<?=") { i + 3 } else { i + 2 }
+            syn_put(mut out, i, e, .Keyword)
+            i = e; continue
+        }
+        let end = if st.mode == SYN_CODE { syn_find(b, i, to, "?>") } else { to }
+        let before = st
+        let n = out.len()
+        syn_code(l, b, i, end, mut st, mut out)
+        if end == to { return }
+        if st.mode != SYN_CODE {
+            // It was inside a string or a comment after all.
+            out.truncate(n); st = before
+            syn_code(l, b, i, to, mut st, mut out)
+            return
+        }
+        syn_put(mut out, end, end + 2, .Keyword)
+        st = SyntaxState { host: st.host, fence: st.fence, outer: 128 }
+        i = end + 2
+    }
+}
+
+// CSS, SCSS, Less, Sass
+
+fn syn_css(l: CodeLanguage, b: [u8], from: u64, to: u64, mut st: SyntaxState, mut out: Vec<SyntaxPiece>) {
+    let i = from
+    while i < to {
+        if st.mode == SYN_COMMENT {
+            // `count` is taken by the comment, so the value it may be in is kept in `tag`.
+            let value = st.tag == 1
+            i = syn_comment(l, b, i, to, mut st, mut out)
+            if st.mode == SYN_CODE { st.tag = 0; if value { st.mode = SYN_VALUE } }
+            continue
+        }
+        let c = b[i]
+        if syn_blank(c) { i += 1; continue }
+        if syn_is(b, i, "/*") { syn_put(mut out, i, i + 2, .Comment); st.tag = if st.mode == SYN_VALUE { 1 } else { 0 }; st.mode = SYN_COMMENT; st.count = 1; i += 2; continue }
+        if syn_is(b, i, l.line) && !(i > from && b[i - 1] == ':') { syn_put(mut out, i, to, .Comment); break }
+        if st.mode == SYN_VALUE { i = syn_css_value(l, b, i, to, mut st, mut out); continue }
+        if c == '{' || c == '}' || c == ';' { i += 1; continue }
+        if c == '@' && !(syn_has(l.sigils, '@') && syn_at(b, syn_skip(b, syn_word(b, i + 1, to, "-"), to)) == ':') {
+            let e = syn_word(b, i + 1, to, "-")
+            syn_put(mut out, i, e, .Keyword)
+            // `@media (..) {`, `@use "x";`: what follows is read as a value, which a brace ends too.
+            st.mode = SYN_VALUE; st.tag = 2
+            i = e; continue
+        }
+        if syn_css_declares(l, b, i, to) {
+            let e = i
+            while e < to && b[e] != ':' { e += 1 }
+            syn_put(mut out, i, e, .Attr)
+            st.mode = SYN_VALUE; st.tag = 0
+            i = std.num.min(e + 1, to); continue
+        }
+        // A selector, up to its brace.
+        while i < to && b[i] != '{' && b[i] != ';' && b[i] != '}' {
+            let c = b[i]
+            if c == '"' || c == '\'' {
+                let e = i + 1
+                while e < to && b[e] != c { e += 1 }
+                e = std.num.min(e + 1, to)
+                syn_put(mut out, i, e, .String); i = e
+            } else if (c == '.' || c == '#' || c == ':' || c == '%') && (syn_letter(syn_at(b, i + 1)) || syn_at(b, i + 1) == ':' || syn_at(b, i + 1) == '-') {
+                let e = syn_word(b, std.num.min(i + 1, to), to, "-:")
+                syn_put(mut out, i, e, .Attr); i = e
+            } else if c == '[' {
+                let e = syn_word(b, i + 1, to, "-:")
+                syn_put(mut out, i + 1, e, .Attr); i = e
+            } else if syn_digit(c) { let e = syn_number(b, i, to); syn_put(mut out, i, e, .Number); i = std.num.max(e, i + 1)
+            } else if syn_letter(c) {
+                let e = syn_word(b, i, to, "-")
+                syn_put(mut out, i, e, .Built); i = e
+            } else if syn_is(b, i, "/*") { break
+            } else { i += 1 }
+        }
+    }
+    if l.indented && st.mode == SYN_VALUE { st.mode = SYN_CODE; st.tag = 0 }
+}
+
+/// Whether what starts at `i` is `property: value` and not a selector such as `a:hover {`.
+fn syn_css_declares(l: CodeLanguage, b: [u8], i: u64, to: u64) -> bool {
+    let e = syn_word(b, if syn_has(l.sigils, b[i]) || b[i] == '-' || b[i] == '*' { i + 1 } else { i }, to, "-")
+    if e == i { return false }
+    let at = syn_skip(b, e, to)
+    if syn_at(b, at) != ':' || syn_at(b, at + 1) == ':' { return false }
+    if syn_has(l.sigils, b[i]) || b[i] == '-' || at + 1 >= to || syn_blank(b[at + 1]) || l.indented { return !(l.indented && at + 1 < to && syn_letter(b[at + 1])) }
+    for j in at..to { if b[j] == '{' { return false }; if b[j] == ';' || b[j] == '}' { return true } }
+    // `a:hover,` goes on; `color:red` ends a block.
+    b[to - 1] != ','
+}
+
+/// One part of a value. `tag` is 2 after an at-rule, where names are not values.
+fn syn_css_value(l: CodeLanguage, b: [u8], i: u64, to: u64, mut st: SyntaxState, mut out: Vec<SyntaxPiece>) -> u64 {
+    let c = b[i]
+    if c == ';' || c == '}' || (c == '{' && (i == 0 || b[i - 1] != '#')) { st.mode = SYN_CODE; st.tag = 0; return i + 1 }
+    if c == '"' || c == '\'' {
+        let e = i + 1
+        while e < to && b[e] != c { if b[e] == '\\' { e += 1 }; e += 1 }
+        e = std.num.min(e + 1, to)
+        syn_put(mut out, i, e, .String)
+        return e
+    }
+    if c == '#' && syn_at(b, i + 1) == '{' { let e = std.num.min(syn_find(b, i, to, "}") + 1, to); syn_put(mut out, i, e, .Attr); return e }
+    if c == '#' { let e = syn_word(b, i + 1, to, ""); syn_put(mut out, i, e, .Number); return e }
+    if syn_digit(c) || ((c == '.' || c == '-') && syn_digit(syn_at(b, i + 1))) {
+        let e = syn_number(b, i + 1, to)
+        if syn_at(b, e) == '%' { e += 1 }
+        syn_put(mut out, i, e, .Number)
+        return e
+    }
+    if c == '!' { let e = syn_word(b, i + 1, to, ""); syn_put(mut out, i, e, .Keyword); return e }
+    if syn_has(l.sigils, c) || syn_is(b, i, "--") { let e = syn_word(b, i + 1, to, "-"); syn_put(mut out, i, e, .Attr); return e }
+    if syn_letter(c) || (c == '-' && syn_letter(syn_at(b, i + 1))) {
+        let e = syn_word(b, i, to, "-")
+        let kind: SyntaxKind = if syn_in(l.keywords, b[i..e], false) { .Keyword } else if syn_at(b, e) == '(' { .Built } else if st.tag == 2 { if syn_at(b, syn_skip(b, e, to)) == ':' { .Attr } else { .Plain } } else { .Number }
+        syn_put(mut out, i, e, kind)
+        // `url(a/b.png)` is not made of words.
+        if syn_in("url", b[i..e], true) && syn_at(b, e) == '(' && !syn_quote(syn_at(b, e + 1)) { let z = syn_find(b, e, to, ")"); syn_put(mut out, e + 1, z, .String); return z }
+        return e
+    }
+    i + 1
+}
+
+// Markdown
+
+/// `outer` is 1 after the first line, where YAML between `---` may stand. While in that `fence` is 1.
+fn syn_markdown(l: CodeLanguage, b: [u8], from: u64, to: u64, mut st: SyntaxState, mut out: Vec<SyntaxPiece>) {
+    let front = st.fence == 1 || (st.fence == 0 && st.outer == 0)
+    if front && (syn_is(b, from, "---") || (st.fence == 1 && syn_is(b, from, "..."))) && syn_skip(b, from + 3, to) == to {
+        syn_put(mut out, from, from + 3, .Keyword)
+        st = if st.fence == 1 { SyntaxState { outer: 1 } } else { SyntaxState { outer: 1, fence: 1, host: syn_named("yaml") } }
+        return
+    }
+    if st.fence == 1 { syn_scan(code_language_in(CODE_LANGUAGES, st.host.to_u64()), b, from, to, mut st, mut out); return }
+    syn_markdown_line(l, b, from, to, mut st, mut out)
+    if st.fence == 0 { st.outer = 1 }
+}
+fn syn_markdown_line(l: CodeLanguage, b: [u8], from: u64, to: u64, mut st: SyntaxState, mut out: Vec<SyntaxPiece>) {
+    let i = syn_skip(b, from, to)
+    if st.fence != 0 {
+        let mark: u8 = if st.fence >= 128 { '~' } else { '`' }
+        let run = syn_run(b, i, to, mark)
+        if run >= (st.fence & 127).to_u64() && syn_skip(b, i + run, to) == to { st = SyntaxState {}; return }
+        if st.host != 0 { syn_scan(code_language_in(CODE_LANGUAGES, st.host.to_u64()), b, from, to, mut st, mut out) }
+        return
+    }
+    if st.mode != SYN_COMMENT {
+        while syn_at(b, i) == '>' && i < to { syn_put(mut out, i, i + 1, .Comment); i = syn_skip(b, i + 1, to) }
+        if i >= to { return }
+        let c = b[i]
+        let run = syn_run(b, i, to, c)
+        if c == '#' && run <= 6 && (i + run == to || syn_blank(b[i + run])) { syn_put(mut out, i, to, .Keyword); return }
+        if (c == '`' || c == '~') && run >= 3 && !(c == '`' && syn_find(b, i + run, to, "`") < to) {
+            let a = syn_skip(b, i + run, to)
+            let e = a
+            while e < to && !syn_blank(b[e]) && b[e] != '{' && b[e] != ',' { e += 1 }
+            syn_put(mut out, a, e, .Number)
+            let host = syn_named(b[a..e])
+            st = SyntaxState { fence: syn_small(std.num.min(run, 127)) | (if c == '~' { 128 } else { 0 }), host }
+            return
+        }
+        // A rule across the page is no list.
+        if (c == '-' || c == '*' || c == '_') && run >= 3 && i + run == to { return }
+        let mark = if c == '-' || c == '*' || c == '+' { i + 1 } else if syn_digit(c) { let e = i; while e < to && syn_digit(b[e]) { e += 1 }; if syn_at(b, e) == '.' || syn_at(b, e) == ')' { e + 1 } else { i } } else { i }
+        if mark > i && (mark == to || syn_blank(b[mark])) { syn_put(mut out, i, mark, .Keyword); i = mark }
+    }
+    // The marks that nothing closes from here to the end of the line: they are not looked for again.
+    let open: u64 = 0
+    while i < to {
+        if st.mode == SYN_COMMENT { i = syn_comment(l, b, i, to, mut st, mut out); continue }
+        let c = b[i]
+        if c == '\\' { i += 2; continue }
+        if c == '`' {
+            let run = syn_run(b, i, to, c)
+            let bit = 1u64 << (std.num.min(run, 31) + 16)
+            let e = if (open & bit) != 0 && run < 31 { to } else { i + run }
+            while e < to { let r = syn_run(b, e, to, c); if r == run { break }; e += if r == 0 { 1 } else { r } }
+            if e < to { syn_put(mut out, i, e + run, .String); i = e + run } else { open |= bit; i += run }
+            continue
+        }
+        if (c == '*' || c == '_' || c == '~') && !(c == '_' && i > from && (syn_letter(b[i - 1]) || syn_digit(b[i - 1]))) {
+            let run = syn_run(b, i, to, c)
+            if run <= 3 && i + run < to && !syn_blank(b[i + run]) && !(c == '~' && run != 2) {
+                let bit = 1u64 << (run + (if c == '*' { 0 } else if c == '_' { 4 } else { 8 }))
+                let e = if (open & bit) != 0 { to } else { i + run }
+                while e < to && !(b[e] == c && syn_run(b, e, to, c) >= run && !syn_blank(b[e - 1])) { e += 1 }
+                if e >= to { open |= bit }
+                if e < to { syn_put(mut out, i, e + run, if c == '~' { .Deletion } else if run == 1 { .Italic } else { .Bold }); i = e + run; continue }
+            }
+            i += run; continue
+        }
+        if c == '[' {
+            let e = if (open & 1) != 0 { to } else { syn_find(b, i, to, "]") }
+            if e >= to { open |= 1 }
+            if e < to && (syn_at(b, e + 1) == '(' || syn_at(b, e + 1) == '[' || syn_at(b, e + 1) == ':') {
+                syn_put(mut out, i + 1, e, .Title)
+                let z = if b[e + 1] == '(' { syn_find(b, e, to, ")") } else if b[e + 1] == '[' { syn_find(b, e + 2, to, "]") } else { to }
+                syn_put(mut out, e + 2, z, .String)
+                i = std.num.min(z + 1, to); continue
+            }
+        }
+        if syn_is(b, i, l.open) { syn_put(mut out, i, i + 4, .Comment); st.mode = SYN_COMMENT; st.count = 1; i += 4; continue }
+        if c == '<' && (syn_letter(syn_at(b, i + 1)) || syn_at(b, i + 1) == '/') {
+            let e = if (open & 0x8000) != 0 { to } else { syn_find(b, i, to, ">") }
+            if e >= to { open |= 0x8000 }
+            if e < to {
+                let a = if b[i + 1] == '/' { i + 2 } else { i + 1 }
+                let w = syn_word(b, a, to, "-.")
+                if syn_at(b, w) == ':' { syn_put(mut out, i + 1, e, .String) } else { syn_put(mut out, a, w, .Built) }
+                i = e + 1; continue
+            }
+        }
+        i += 1
+    }
+}
+/// The language a block of Markdown names; Markdown in itself stays plain.
+fn syn_named(word: [u8]) -> u8 {
+    let l = code_language_of(word)
+    if code_language_in(CODE_LANGUAGES, l).scan == .Markdown { 0 } else { l.to_u8() }
+}
+
+// YAML, TOML, INI, Makefile, diffs
+
+fn syn_yaml(l: CodeLanguage, b: [u8], from: u64, to: u64, mut st: SyntaxState, mut out: Vec<SyntaxPiece>) {
+    let i = syn_skip(b, from, to)
+    if st.mode == SYN_BLOCK {
+        if i == to { return }
+        if i - from > st.count.to_u64() { syn_put(mut out, i, to, .String); return }
+        st.mode = SYN_CODE; st.count = 0
+    }
+    if st.mode == SYN_CODE {
+        if syn_is(b, from, "---") || syn_is(b, from, "...") { syn_put(mut out, from, from + 3, .Keyword); i = syn_skip(b, from + 3, to) }
+        if syn_at(b, from) == '%' { syn_put(mut out, from, to, .Keyword); return }
+    }
+    // A block belongs to the key it follows, or to the dash of its item, and is indented deeper.
+    let column = i - from
+    let key = st.mode == SYN_CODE
+    let flow: u64 = 0
+    while i < to {
+        if st.mode == SYN_STRING { i = syn_string(l, b, i, to, mut st, mut out); key = false; continue }
+        let c = b[i]
+        if syn_blank(c) { i += 1; continue }
+        if c == '#' && (i == from || syn_blank(b[i - 1])) { syn_put(mut out, i, to, .Comment); return }
+        if key && (c == '-' || c == '?') && (i + 1 == to || syn_blank(b[i + 1])) {
+            syn_put(mut out, i, i + 1, .Keyword)
+            column = i - from; i = syn_skip(b, i + 1, to)
+            if syn_yaml_key(b, i, to, false) > i { column = i - from }
+            continue
+        }
+        if key || flow > 0 {
+            let e = syn_yaml_key(b, i, to, flow > 0)
+            if e > i { syn_put(mut out, i, e, .Attr); i = std.num.min(syn_skip(b, e, to) + 1, to); key = false; continue }
+        }
+        if c == '{' || c == '[' { flow += 1; i += 1; continue }
+        if (c == '}' || c == ']') && flow > 0 { flow -= 1; i += 1; continue }
+        if c == ',' { i += 1; continue }
+        if c == '"' || c == '\'' { syn_put(mut out, i, i + 1, .String); st.mode = SYN_STRING; st.count = 1; st.tag = c.to_u32(); i = syn_string(l, b, i + 1, to, mut st, mut out); key = false; continue }
+        if (c == '&' || c == '*') && syn_letter(syn_at(b, i + 1)) { let e = syn_word(b, i + 1, to, "-"); syn_put(mut out, i, e, .Attr); i = e; continue }
+        if c == '!' { let e = i; while e < to && !syn_blank(b[e]) { e += 1 }; syn_put(mut out, i, e, .Built); i = e; continue }
+        if (c == '|' || c == '>') && flow == 0 {
+            syn_put(mut out, i, to, .Keyword)
+            st.mode = SYN_BLOCK; st.count = syn_small(column)
+            return
+        }
+        // Plain words, to a comment or, in a flow, to the next mark.
+        let e = i
+        while e < to && !(b[e] == '#' && e > i && syn_blank(b[e - 1])) && !(flow > 0 && syn_has(",]}", b[e])) { e += 1 }
+        let z = e
+        while z > i && syn_blank(b[z - 1]) { z -= 1 }
+        syn_put(mut out, i, z, if syn_value(l, b, i, z) { .Number } else { .String })
+        i = std.num.max(e, i + 1); key = false
+    }
+}
+/// The end of the key at `i`, which a colon and a blank follow, or `i`.
+fn syn_yaml_key(b: [u8], i: u64, to: u64, flow: bool) -> u64 {
+    let j = i
+    let c = syn_at(b, i)
+    if c == '"' || c == '\'' { j += 1; while j < to && b[j] != c { j += 1 }; if j < to { j += 1 } } else {
+        if i >= to || syn_has("{[&*!|>%@`", c) { return i }
+        while j < to && !(b[j] == ':' && (j + 1 == to || syn_blank(b[j + 1]))) {
+            if (b[j] == '#' && syn_blank(b[j - 1])) || (flow && syn_has(",]}", b[j])) { return i }
+            j += 1
+        }
+    }
+    let at = syn_skip(b, j, to)
+    if syn_at(b, at) == ':' && (flow || at + 1 >= to || syn_blank(b[at + 1])) { j } else { i }
+}
+/// Whether all of `from..to` is a number or one of the language's values.
+fn syn_value(l: CodeLanguage, b: [u8], from: u64, to: u64) -> bool {
+    if from >= to { return false }
+    if syn_in(l.values, b[from..to], true) || (to == from + 1 && b[from] == '~') { return true }
+    let i = if b[from] == '-' || b[from] == '+' || b[from] == '.' { from + 1 } else { from }
+    i < to && syn_digit(b[i]) && syn_number(b, i, to) == to
+}
+
+fn syn_keys(l: CodeLanguage, b: [u8], from: u64, to: u64, mut st: SyntaxState, mut out: Vec<SyntaxPiece>) {
+    let i = syn_skip(b, from, to)
+    if st.mode != SYN_CODE || i >= to { syn_code(l, b, from, to, mut st, mut out); return }
+    let c = b[i]
+    if syn_is(b, i, l.line) || syn_is(b, i, l.line_too) { syn_put(mut out, i, to, .Comment); return }
+    // The key: words, dots and quotes before the first `=`, or `:` in INI.
+    let e = i
+    let quote: u8 = 0
+    while e < to && (quote != 0 || !(b[e] == '=' || (!l.assigns && b[e] == ':'))) {
+        if quote != 0 { if b[e] == quote { quote = 0 } } else if b[e] == '"' || b[e] == '\'' { quote = b[e] } else if l.assigns && !(syn_letter(b[e]) || syn_digit(b[e]) || syn_has(" \t-.", b[e])) { e = to; break }
+        e += 1
+    }
+    if c == '[' && (!l.assigns || e == to) && (syn_letter(syn_at(b, i + 1)) || syn_quote(syn_at(b, i + 1)) || syn_at(b, i + 1) == '[' || !l.assigns) {
+        let z = syn_find(b, i, to, "]")
+        // An array may stand on lines of its own: `["a", 1],`.
+        if z < to && syn_find(b, i, z, ",") == z && !(l.assigns && syn_quote(syn_at(b, i + 1)) && syn_find(b, i, z, ".") == z) {
+            while z < to && b[z] == ']' { z += 1 }
+            syn_put(mut out, i, z, .Title)
+            syn_code(l, b, z, to, mut st, mut out)
+            return
+        }
+    }
+    if e < to {
+        let z = e
+        while z > i && syn_blank(b[z - 1]) { z -= 1 }
+        syn_put(mut out, i, z, .Attr)
+        i = e + 1
+        if !l.assigns {
+            i = syn_skip(b, i, to)
+            let z = to
+            while z > i && syn_blank(b[z - 1]) { z -= 1 }
+            if syn_value(l, b, i, z) || (i < z && (b[i] == '"' || b[i] == '\'') && b[z - 1] == b[i]) { syn_put(mut out, i, z, if syn_quote(b[i]) { .String } else { .Number }) }
+            return
+        }
+    } else if !l.assigns { return }
+    syn_code(l, b, i, to, mut st, mut out)
+}
+
+fn syn_make(l: CodeLanguage, b: [u8], from: u64, to: u64, mut st: SyntaxState, mut out: Vec<SyntaxPiece>) {
+    let i = syn_skip(b, from, to)
+    if st.mode == SYN_CODE && i < to && b[from] != '\t' && b[i] != '#' && !syn_in(l.leading, b[i..syn_word(b, i, to, "-")], true) {
+        // A rule, `target: needs`, or a variable, `NAME := value`. A `:` in `$(..)` is neither.
+        let deep: u64 = 0
+        for j in i..to {
+            let c = b[j]
+            if c == '(' || c == '{' { deep += 1 } else if (c == ')' || c == '}') && deep > 0 { deep -= 1 }
+            if deep > 0 || (c != '=' && c != ':') { continue }
+            let sets = c == '=' || syn_at(b, j + 1) == '=' || syn_is(b, j, "::=")
+            let z = j
+            while z > i && (syn_blank(b[z - 1]) || (sets && syn_has("?+!", b[z - 1]))) { z -= 1 }
+            if syn_find(b, i, z, "$") == z { syn_put(mut out, i, z, if sets { .Attr } else { .Title }); i = z }
+            break
+        }
+        syn_code(l, b, i, to, mut st, mut out)
+        return
+    }
+    syn_code(l, b, from, to, mut st, mut out)
+}
+
+fn syn_diff(b: [u8], from: u64, to: u64, mut out: Vec<SyntaxPiece>) {
+    if from >= to { return }
+    let c = b[from]
+    let kind: SyntaxKind = if syn_is(b, from, "+++") || syn_is(b, from, "---") || syn_is(b, from, "diff ") || syn_is(b, from, "index ") { .Comment } else if c == '@' { .Keyword } else if c == '+' || c == '>' { .String } else if c == '-' || c == '<' { .Deletion } else { .Plain }
+    syn_put(mut out, from, to, kind)
+}

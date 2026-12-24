@@ -1,0 +1,505 @@
+/// The updater's work, as desktop/update.blood asks for it: fetching the feed, downloading, and replacing the app.
+namespace host.mac.desktop.update
+
+pub fn load() needs { host.mac.All, std.Unsafe } {
+    let g = GUARD.begin(c"VeinUpdateGuard", objc.NSObject())
+    objc.adopt(g, c"NSURLSessionDataDelegate")
+    objc.Add.vooooo(g, c"URLSession:task:willPerformHTTPRedirection:newRequest:completionHandler:", { _, _, _s, _t, _r, next, go => objc.call_vo(go, if safe(apple.Foundation.url(next)) { next } else { .None }) })
+    GUARD.done(g)
+    let f = FILE.begin(c"VeinUpdateFile", GUARD.find())
+    objc.Add.voooo(f, c"URLSession:dataTask:didReceiveResponse:completionHandler:", { me, _, _s, _t, r, go => responded(me, r, go) })
+    objc.Add.vooo(f, c"URLSession:dataTask:didReceiveData:", { me, _, _s, t, d => received(me, t, d) })
+    objc.Add.vooo(f, c"URLSession:task:didCompleteWithError:", { me, _, s, _t, e => completed(me, s, e) })
+    FILE.done(f)
+    host.C.VeinOnSource(objc.lit(c"update progress"), objc.many(host.Make.okd({ slot, move _r => listen(slot) })))
+    host.C.VeinOnCall(objc.lit(c"update check"), objc.many(host.Make.vkd({ request, move r => checking(request, r) })))
+    host.C.VeinOnCall(objc.lit(c"update download"), objc.many(host.Make.vkd({ request, move r => downloading(request, r) })))
+    host.C.VeinOnCall(objc.lit(c"update stop"), objc.many(host.Make.vkd({ _request, move _r => stop(DOWNLOADS.get().download.get()) })))
+    host.C.VeinOnCall(objc.lit(c"update install"), objc.many(host.Make.vkd({ request, move r => installing(request, r) })))
+    let center = apple.Foundation.default_center(apple.NSNotificationCenter())
+    let _ = apple.Foundation.add_observer_for_name_object_queue_using_block(center, mac.NSApplicationWillTerminateNotification(), .None, .None, objc.many(objc.Many.vo({ _n => terminating() })))
+}
+
+/// `listening`: the slot that hears of progress; `download`: the file on its way; `waiting`: unpacked and checked, to
+/// be put in place when the app quits. The main thread's.
+@derive(Copy) struct Downloads { priv listening: u32, priv download: objc.Strong, priv waiting: objc.Strong }
+const DOWNLOADS: objc.Fixed<Downloads> = objc.fixed("mac.desktop.update")
+
+fn listen(slot: u32) -> Option<objc.Id> needs { host.mac.All, std.Unsafe } {
+    DOWNLOADS.edit({ mut s => s.listening = slot })
+    objc.object(objc.many(objc.Many.v({ => unlisten(slot) })))
+}
+fn unlisten(slot: u32) needs { host.mac.All, std.Unsafe } { DOWNLOADS.edit({ mut s => if s.listening == slot { s.listening = 0 } }) }
+
+fn app_path() -> Option<objc.Id> needs { host.mac.All } { apple.Foundation.string_by_resolving_symlinks_in_path(apple.Foundation.bundle_path(apple.Foundation.main_bundle(apple.NSBundle()))) }
+fn staging(who: Option<objc.Id>) -> Option<objc.Id> needs { host.mac.All } {
+    let app = app_path()
+    apple.Foundation.string_by_appending_path_component(apple.Foundation.string_by_deleting_last_path_component(app), objc.ns(".vein-update-${objc.words(apple.Foundation.last_path_component(app))}-${objc.words(who)}"))
+}
+/// Over https, or from this machine.
+fn safe(u: Option<objc.Id>) -> bool needs { host.mac.All, std.Unsafe } {
+    let scheme = apple.Foundation.scheme(u)
+    let host_ = apple.Foundation.host(u)
+    apple.Foundation.is_equal(scheme, objc.lit(c"https")) || (apple.Foundation.is_equal(scheme, objc.lit(c"http")) && (apple.Foundation.is_equal(host_, objc.lit(c"localhost")) || apple.Foundation.is_equal(host_, objc.lit(c"127.0.0.1"))))
+}
+fn utf8(s: Option<objc.Id>) -> Option<objc.Id> needs { host.mac.All } { apple.Foundation.data_using_encoding(s, apple.NSUTF8StringEncoding) }
+
+/// A path as C wants it, for `call`, while the arena lives.
+fn c_call(path: Option<objc.Id>, mode: i32) -> i32 needs { host.mac.All, std.Unsafe } {
+    let p = apple.Foundation.file_system_representation(path) ?? ""
+    provide { std.mem.Arena } { apple.C.access(std.ffi.CStr.from_str(p) catch { _ => c"" }, mode) }
+}
+
+fn archive(sha: Option<objc.Id>) -> Option<objc.Id> needs { host.mac.All, std.Unsafe } {
+    let m = apple.Foundation.default_manager(apple.NSFileManager())
+    let id = apple.Foundation.bundle_identifier(apple.Foundation.main_bundle(apple.NSBundle()))
+    let caches = apple.Foundation.first_object(apple.Foundation.ur_ls_for_directory_in_domains(m, apple.NSCachesDirectory, apple.NSUserDomainMask))
+    let dir = apple.Foundation.url_by_appending_path_component(apple.Foundation.url_by_appending_path_component(caches, if id is .None { objc.lit(c"vein") } else { id }), objc.lit(c"Updates"))
+    let none: Option<objc.Id> = .None
+    let _ = apple.Foundation.create_directory_at_url_with_intermediate_directories_attributes_error(m, dir, true, .None, mut none)
+    apple.Foundation.url_by_appending_path_component(dir, apple.Foundation.last_path_component(apple.Foundation.lowercase_string(sha)))
+}
+
+const HEX: str = "0123456789abcdef"
+
+/// Whether the file has `size` bytes (when it is not 0) and that SHA-256; any thread.
+fn matches(file: Option<objc.Id>, sha: Option<objc.Id>, size: u64) -> bool needs { host.mac.All, std.Unsafe } {
+    let none: Option<objc.Id> = .None
+    let f = apple.Foundation.file_handle_for_reading_from_url_error(apple.NSFileHandle(), file, mut none)
+    if f is .None { return false }
+    // CC_SHA256_CTX is 104 bytes.
+    let c = objc.Rt.calloc(1, 128)
+    defer objc.Rt.free(c)
+    let _ = apple.C.CC_SHA256_Init(c)
+    let n: u64 = 0
+    let more = true
+    while more {
+        let read = objc.pool({ => chunk(f, c) })
+        n += read
+        more = read > 0
+    }
+    let out = objc.Rt.calloc(1, 32)
+    defer objc.Rt.free(out)
+    let _ = apple.C.CC_SHA256_Final(out, c)
+    let hex = ""
+    for i in 0..32u64 {
+        let b = std.ffi.Ptr.from_raw<u8>(out + i).read().to_u64()
+        hex.push(HEX[(b >> 4)..(b >> 4) + 1])
+        hex.push(HEX[(b & 15)..(b & 15) + 1])
+    }
+    (size == 0 || n == size) && apple.Foundation.case_insensitive_compare(objc.ns(hex), sha) == 0
+}
+fn chunk(f: Option<objc.Id>, c: u64) -> u64 needs { host.mac.All, std.Unsafe } {
+    let none: Option<objc.Id> = .None
+    let d = apple.Foundation.read_data_up_to_length_error(f, 1u64 << 20, mut none)
+    let n = apple.Foundation.length(d)
+    let _ = apple.C.CC_SHA256_Update(c, apple.Foundation.bytes(d), n.to_u32())
+    n
+}
+
+/// Keeps to safe addresses when a server sends it on.
+@derive(Copy) struct Guard { priv none: u64 }
+const GUARD: objc.Kind<Guard> = objc.kind("VeinUpdateGuard")
+
+// The feed
+
+/// What the two answers of a feed come to; the main thread's.
+@derive(Copy) struct Feed { priv request: u32, priv manifest: objc.Strong, priv sig: objc.Strong, priv got: objc.Strong, priv wrong: objc.Strong, priv left: u32 }
+const FEEDS: objc.Side<Feed> = objc.side("mac.desktop.update.feed")
+
+fn checking(request: u32, args: host.Reader) needs { host.mac.All, std.Unsafe } {
+    let r = args
+    tidy()
+    check(request, host.C.VrStr(mut r))
+}
+
+fn check(request: u32, feed: Option<objc.Id>) needs { host.mac.All, std.Unsafe } {
+    let at = apple.Foundation.components_with_string(apple.NSURLComponents(), feed)
+    if apple.Foundation.url(at) is .None || !safe(apple.Foundation.url(at)) { host.C.VeinAnswerWords(request, 1, objc.lit(c"The update feed has to be at an https address.")); return }
+    let manifest = apple.Foundation.url(at)
+    apple.Foundation.set_path(at, apple.Foundation.string_by_appending_string(apple.Foundation.path(at), objc.lit(c".sig")))
+    let sig = apple.Foundation.url(at)
+    let c = apple.Foundation.ephemeral_session_configuration(apple.NSURLSessionConfiguration())
+    apple.Foundation.set_request_cache_policy(c, apple.NSURLRequestReloadIgnoringLocalCacheData)
+    apple.Foundation.set_timeout_interval_for_request(c, 30.0)
+    let session = apple.Foundation.session_with_configuration_delegate_delegate_queue(apple.NSURLSession(), c, GUARD.make(), .None)
+    // One object for this check, which both answers report to on the main thread.
+    let feed_ = objc.make(apple.NSObject())
+    let (m, s, g) = (objc.strong(manifest), objc.strong(sig), objc.strong(objc.make(apple.NSMutableDictionary())))
+    FEEDS.edit(feed_, { mut f => f.request = request; f.manifest = m; f.sig = s; f.got = g; f.left = 2 })
+    let held = objc.strong(feed_)
+    for u in [manifest, sig] {
+        let url = objc.strong(u)
+        apple.Foundation.resume(apple.Foundation.data_task_with_url_completion_handler(session, u, objc.once(objc.Once.vooo({ d, r, e => fetched(held, url, d, r, e) }))))
+    }
+    apple.Foundation.finish_tasks_and_invalidate(session)
+}
+/// On the session's queue.
+fn fetched(feed: objc.Strong, url: objc.Strong, d: Option<objc.Id>, r: Option<objc.Id>, e: Option<objc.Id>) needs { host.mac.All, std.Unsafe } {
+    let status = if objc.is_kind(r, apple.NSHTTPURLResponse()) { apple.Foundation.status_code(r) } else { 0 }
+    let (bytes, error) = (objc.strong(d), objc.strong(e))
+    objc.on_main(objc.Once.v({ => arrived(feed.get(), url.get(), bytes.get(), status, error.get()) }))
+}
+fn arrived(feed: Option<objc.Id>, u: Option<objc.Id>, d: Option<objc.Id>, status: i64, e: Option<objc.Id>) needs { host.mac.All, std.Unsafe } {
+    let .Some(f) = FEEDS.find(feed) else { return }
+    if !(e is .None) { let w = objc.strong(apple.Foundation.localized_description(e)); FEEDS.edit(feed, { mut v => v.wrong = w }) }
+    else if status != 200 { let w = objc.strong(objc.ns("${objc.words(apple.Foundation.last_path_component(u))} answered with $status.")); FEEDS.edit(feed, { mut v => v.wrong = w }) }
+    else { apple.Foundation.set_object_for_key(f.got.get(), d, u) }
+    FEEDS.edit(feed, { mut v => v.left -= 1 })
+    if f.left > 1 { return }
+    let done = FEEDS.find(feed) ?? f
+    if !(done.wrong.get() is .None) { host.C.VeinAnswerWords(done.request, 1, done.wrong.get()); return }
+    let out = host.C.VeinBytes()
+    let app = apple.Foundation.main_bundle(apple.NSBundle())
+    host.C.VwData(out, apple.Foundation.object_for_key(done.got.get(), done.manifest.get()))
+    host.C.VwData(out, apple.Foundation.object_for_key(done.got.get(), done.sig.get()))
+    let id = apple.Foundation.bundle_identifier(app)
+    host.C.VwStr(out, if id is .None { objc.lit(c"") } else { id })
+    let version = apple.Foundation.object_for_info_dictionary_key(app, objc.lit(c"CFBundleShortVersionString"))
+    host.C.VwStr(out, if version is .None { objc.lit(c"0") } else { version })
+    // The host is built for Apple silicon only.
+    host.C.VwStr(out, objc.lit(c"macos-aarch64"))
+    let path = app_path()
+    host.C.VwU32(out, if c_call(apple.Foundation.string_by_deleting_last_path_component(path), apple.W_OK) == 0 && c_call(path, apple.W_OK) == 0 { 1 } else { 0 })
+    host.C.VeinReply(done.request, 0, out)
+}
+
+// Downloading
+
+/// One file, which goes on where it stopped: after a dropped connection, and also after the app quit. Everything after
+/// `start` runs in the session's queue, one at a time.
+@derive(Copy) struct File {
+    priv request: u32, priv url: objc.Strong, priv sha: objc.Strong, priv size: u64,
+    priv session: objc.Strong, priv task: objc.Strong, priv file: objc.Strong, priv done: u64, priv tries: i32, priv told: f64, priv over: bool, priv again: bool
+}
+const FILE: objc.Kind<File> = objc.kind("VeinUpdateFile")
+
+fn part(me: Option<objc.Id>) -> Option<objc.Id> needs { host.mac.All, std.Unsafe } { apple.Foundation.url_by_appending_path_extension(archive(FILE.state(me).sha.get()), objc.lit(c"part")) }
+
+fn read_pair(mut r: host.Reader) -> u64 needs { host.mac.All } {
+    let low = host.C.VrU32(mut r).to_u64()
+    low | host.C.VrU32(mut r).to_u64() << 32
+}
+
+fn downloading(request: u32, args: host.Reader) needs { host.mac.All, std.Unsafe } {
+    let r = args
+    stop(DOWNLOADS.get().download.get())
+    let d = FILE.make()
+    let url = apple.Foundation.url_with_string(apple.NSURL(), host.C.VrStr(mut r))
+    let (u, s) = (objc.strong(url), objc.strong(host.C.VrStr(mut r)))
+    let size = read_pair(mut r)
+    FILE.edit(d, { mut f => f.request = request; f.url = u; f.sha = s; f.size = size })
+    DOWNLOADS.edit({ mut v => v.download = objc.strong(d) })
+    if !(url is .None) && safe(url) { start(d); return }
+    DOWNLOADS.edit({ mut v => v.download = objc.strong(.None) })
+    host.C.VeinAnswerWords(request, 1, objc.lit(c"The update has to be at an https address."))
+}
+
+fn start(me: Option<objc.Id>) needs { host.mac.All, std.Unsafe } {
+    let q = objc.make(apple.NSOperationQueue())
+    apple.Foundation.set_max_concurrent_operation_count(q, 1)
+    let c = apple.Foundation.ephemeral_session_configuration(apple.NSURLSessionConfiguration())
+    // Without a byte.
+    apple.Foundation.set_timeout_interval_for_request(c, 60.0)
+    let session = objc.strong(apple.Foundation.session_with_configuration_delegate_delegate_queue(apple.NSURLSession(), c, me, q))
+    FILE.edit(me, { mut f => f.session = session })
+    let held = objc.strong(me)
+    apple.Foundation.add_operation_with_block(q, objc.once(objc.Once.v({ => started(held.get()) })))
+}
+fn started(me: Option<objc.Id>) needs { host.mac.All, std.Unsafe } {
+    let s = FILE.state(me)
+    if matches(archive(s.sha.get()), s.sha.get(), s.size) { end(me, 0, .None) } else { go(me) }
+}
+
+fn go(me: Option<objc.Id>) needs { host.mac.All, std.Unsafe } {
+    let s = FILE.state(me)
+    if s.over { return }
+    let at = part(me)
+    if !apple.Foundation.file_exists_at_path(apple.Foundation.default_manager(apple.NSFileManager()), apple.Foundation.path(at)) { let _ = apple.Foundation.write_to_url_atomically(apple.Foundation.data(apple.NSData()), at, false) }
+    let none: Option<objc.Id> = .None
+    let _ = apple.Foundation.close_and_return_error(s.file.get(), mut none)
+    let error: Option<objc.Id> = .None
+    let file = apple.Foundation.file_handle_for_writing_to_url_error(apple.NSFileHandle(), at, mut error)
+    let kept = objc.strong(file)
+    FILE.edit(me, { mut f => f.file = kept })
+    if file is .None { end(me, 1, apple.Foundation.localized_description(error)); return }
+    let offset: u64 = 0
+    let _ = apple.Foundation.seek_to_end_returning_offset_error(file, mut offset, mut none)
+    FILE.edit(me, { mut f => f.done = offset })
+    if s.size != 0 && offset >= s.size { finish(me); return }
+    let r = apple.Foundation.request_with_url(apple.NSMutableURLRequest(), s.url.get())
+    if offset != 0 { apple.Foundation.set_value_for_http_header_field(r, objc.ns("bytes=$offset-"), objc.lit(c"Range")) }
+    let task = apple.Foundation.data_task_with_request(s.session.get(), r)
+    let t = objc.strong(task)
+    FILE.edit(me, { mut f => f.again = false; f.task = t })
+    apple.Foundation.resume(task)
+}
+
+fn responded(me: Option<objc.Id>, r: Option<objc.Id>, go_on: Option<objc.Id>) needs { host.mac.All, std.Unsafe } {
+    let status = if objc.is_kind(r, apple.NSHTTPURLResponse()) { apple.Foundation.status_code(r) } else { 0 }
+    // From the start.
+    if status == 200 || status == 416 {
+        let none: Option<objc.Id> = .None
+        let _ = apple.Foundation.truncate_at_offset_error(FILE.state(me).file.get(), 0, mut none)
+        FILE.edit(me, { mut f => f.done = 0 })
+    }
+    if status == 200 || status == 206 { objc.call_vi(go_on, apple.NSURLSessionResponseAllow); return }
+    let again = status == 408 || status == 416 || status == 429 || status >= 500
+    FILE.edit(me, { mut f => f.again = again })
+    if !again { end(me, 1, apple.Foundation.string_by_replacing_occurrences_of_string_with_string(host.C.VeinWord(objc.lit(c"The server answered with %ld.")), objc.lit(c"%ld"), objc.ns("$status"))) }
+    objc.call_vi(go_on, apple.NSURLSessionResponseCancel)
+}
+
+fn received(me: Option<objc.Id>, t: Option<objc.Id>, d: Option<objc.Id>) needs { host.mac.All, std.Unsafe } {
+    let s = FILE.state(me)
+    if s.over { return }
+    let error: Option<objc.Id> = .None
+    if !apple.Foundation.write_data_error(s.file.get(), d, mut error) { end(me, 1, apple.Foundation.localized_description(error)); return }
+    let done = s.done + apple.Foundation.length(d)
+    FILE.edit(me, { mut f => f.done = done; f.tries = 0 })
+    if s.size != 0 && done > s.size { finish(me); return }
+    let now = apple.CoreFoundation.CFAbsoluteTimeGetCurrent()
+    if now - s.told > 0.1 {
+        FILE.edit(me, { mut f => f.told = now })
+        let expected = apple.Foundation.count_of_bytes_expected_to_receive(t)
+        tell(me, if s.size != 0 { s.size } else if expected > 0 { done - apple.Foundation.count_of_bytes_received(t).to_u64() + expected.to_u64() } else { 0 })
+    }
+}
+
+fn completed(me: Option<objc.Id>, session: Option<objc.Id>, error: Option<objc.Id>) needs { host.mac.All, std.Unsafe } {
+    let s = FILE.state(me)
+    if s.over { return }
+    if error is .None { finish(me); return }
+    if apple.Foundation.code(error) == apple.NSURLErrorCancelled && !s.again { return }
+    let tries = s.tries + 1
+    FILE.edit(me, { mut f => f.tries = tries })
+    if tries > 5 { end(me, 1, if s.again { host.C.VeinWord(objc.lit(c"The server is not answering.")) } else { apple.Foundation.localized_description(error) }); return }
+    let (q, held) = (objc.strong(apple.Foundation.delegate_queue(session)), objc.strong(me))
+    let seconds = (1u64 << tries.to_u64()).to_f64() / 2.0
+    let later = objc.Queue.dispatch_time(0, (seconds * 1e9).to_i64())
+    objc.Queue.dispatch_after(later, objc.Queue.dispatch_get_global_queue(apple.QOS_CLASS_UTILITY.to_i64(), 0), objc.once(objc.Once.v({ => retried(q, held) })))
+}
+fn retried(q: objc.Strong, me: objc.Strong) needs { host.mac.All, std.Unsafe } {
+    apple.Foundation.add_operation_with_block(q.get(), objc.once(objc.Once.v({ => go(me.get()) })))
+}
+
+fn tell(me: Option<objc.Id>, all: u64) needs { host.mac.All, std.Unsafe } {
+    let done = FILE.state(me).done
+    let held = objc.strong(me)
+    objc.on_main(objc.Once.v({ => told(held.get(), done, all) }))
+}
+fn told(me: Option<objc.Id>, done: u64, all: u64) needs { host.mac.All, std.Unsafe } {
+    let s = DOWNLOADS.get()
+    if s.listening == 0 || s.download.get() != me { return }
+    let d = host.C.VeinBytes()
+    host.C.VwU64(d, done)
+    host.C.VwU64(d, all)
+    host.C.VeinEmit(s.listening, host.ON_UPDATE, 0.0, d)
+}
+
+fn finish(me: Option<objc.Id>) needs { host.mac.All, std.Unsafe } {
+    let m = apple.Foundation.default_manager(apple.NSFileManager())
+    let s = FILE.state(me)
+    let none: Option<objc.Id> = .None
+    if !matches(part(me), s.sha.get(), s.size) {
+        let _ = apple.Foundation.remove_item_at_url_error(m, part(me), mut none)
+        end(me, 1, host.C.VeinWord(objc.lit(c"The download is not what the update feed describes.")))
+        return
+    }
+    tell(me, FILE.state(me).done)
+    let to = archive(s.sha.get())
+    let _ = apple.Foundation.remove_item_at_url_error(m, to, mut none)
+    let error: Option<objc.Id> = .None
+    let ok = apple.Foundation.move_item_at_url_to_url_error(m, part(me), to, mut error)
+    end(me, if ok { 0 } else { 1 }, apple.Foundation.localized_description(error))
+}
+
+fn end(me: Option<objc.Id>, status: i32, text: Option<objc.Id>) needs { host.mac.All, std.Unsafe } {
+    let s = FILE.state(me)
+    if s.over { return }
+    FILE.edit(me, { mut f => f.over = true })
+    let none: Option<objc.Id> = .None
+    let _ = apple.Foundation.close_and_return_error(s.file.get(), mut none)
+    apple.Foundation.invalidate_and_cancel(s.session.get())
+    let (held, words) = (objc.strong(me), objc.strong(text))
+    objc.on_main(objc.Once.v({ => ended(held.get(), status, words.get()) }))
+}
+fn ended(me: Option<objc.Id>, status: i32, text: Option<objc.Id>) needs { host.mac.All, std.Unsafe } {
+    if DOWNLOADS.get().download.get() == me { DOWNLOADS.edit({ mut v => v.download = objc.strong(.None) }) }
+    host.C.VeinReply(FILE.state(me).request, status, utf8(text))
+}
+fn stop(me: Option<objc.Id>) needs { host.mac.All, std.Unsafe } {
+    if me is .None { return }
+    let held = objc.strong(me)
+    apple.Foundation.add_operation_with_block(apple.Foundation.delegate_queue(FILE.state(me).session.get()), objc.once(objc.Once.v({ => end(held.get(), 2, .None) })))
+}
+
+// Installing
+
+fn run(tool: str, args: Option<objc.Id>) -> bool needs { host.mac.All, std.Unsafe } {
+    let t = objc.make(apple.NSTask())
+    apple.Foundation.set_executable_url(t, apple.Foundation.file_url_with_path(apple.NSURL(), objc.ns(tool)))
+    apple.Foundation.set_arguments(t, args)
+    apple.Foundation.set_standard_error(t, apple.Foundation.file_handle_with_null_device(apple.NSFileHandle()))
+    let none: Option<objc.Id> = .None
+    if !apple.Foundation.launch_and_return_error(t, mut none) { return false }
+    apple.Foundation.wait_until_exit(t)
+    apple.Foundation.termination_status(t) == 0
+}
+
+/// A CF object a Security function wrote at `at`, held by the pool.
+fn written(at: u64) -> Option<objc.Id> needs { host.mac.All, std.Unsafe } { objc.own(objc.at(std.ffi.Ptr.from_raw<u64>(at).read())) }
+
+/// The team this app is signed by, or nil when it is not signed by one.
+fn team() -> Option<objc.Id> needs { host.mac.All, std.Unsafe } {
+    let out = objc.Rt.calloc(1, 16)
+    defer objc.Rt.free(out)
+    let me: Option<objc.Id> = .None
+    if apple.Security.SecCodeCopySelf(apple.kSecCSDefaultFlags, mut me) == 0 { let _ = apple.Security.SecCodeCopyStaticCode(objc.own(me), apple.kSecCSDefaultFlags, out) }
+    let code = written(out)
+    if !(code is .None) { let _ = apple.Security.SecCodeCopySigningInformation(code, apple.kSecCSSigningInformation, out + 8) }
+    apple.Foundation.object_for_key(written(out + 8), apple.kSecCodeInfoTeamIdentifier())
+}
+
+/// Signed, whole, and by the same team as this app.
+fn trusted(app: Option<objc.Id>) -> bool needs { host.mac.All, std.Unsafe } {
+    let who = team()
+    let by: Option<objc.Id> = .None
+    if !(who is .None) {
+        let _ = apple.Security.SecRequirementCreateWithString(objc.ns("anchor apple generic and certificate leaf[subject.OU] = \"${objc.words(who)}\""), apple.kSecCSDefaultFlags, mut by)
+        by = objc.own(by)
+    }
+    if !(who is .None) && by is .None { return false }
+    let out = objc.Rt.calloc(1, 8)
+    defer objc.Rt.free(out)
+    if apple.Security.SecStaticCodeCreateWithPath(apple.Foundation.file_url_with_path(apple.NSURL(), app), apple.kSecCSDefaultFlags, out) != 0 { let _ = written(out); return false }
+    apple.Security.SecStaticCodeCheckValidity(written(out), apple.kSecCSStrictValidate | apple.kSecCSCheckAllArchitectures | apple.kSecCSCheckNestedCode, by) == 0
+}
+
+/// Unpacks and checks the new app in `dir`, beside this one; what is wrong, or nil. `found` is the app.
+fn unpack(file: Option<objc.Id>, dir: Option<objc.Id>, version: Option<objc.Id>, mut found: Option<objc.Id>) -> Option<objc.Id> needs { host.mac.All, std.Unsafe } {
+    let fm = apple.Foundation.default_manager(apple.NSFileManager())
+    let none: Option<objc.Id> = .None
+    let _ = apple.Foundation.remove_item_at_path_error(fm, dir, mut none)
+    let error: Option<objc.Id> = .None
+    if !apple.Foundation.create_directory_at_path_with_intermediate_directories_attributes_error(fm, dir, false, .None, mut error) { return apple.Foundation.localized_description(error) }
+    let head = apple.Foundation.read_data_up_to_length_error(apple.Foundation.file_handle_for_reading_from_url_error(apple.NSFileHandle(), file, mut none), 2, mut none)
+    let zip = apple.Foundation.is_equal(head, objc.data("PK"[..]))
+    let args = objc.make(apple.NSMutableArray())
+    let ok = if zip {
+        for s in [objc.lit(c"-xk"), apple.Foundation.path(file), dir] { apple.Foundation.add_object(args, s) }
+        run("/usr/bin/ditto", args)
+    } else {
+        for s in [objc.lit(c"-xzf"), apple.Foundation.path(file), objc.lit(c"-C"), dir] { apple.Foundation.add_object(args, s) }
+        run("/usr/bin/tar", args)
+    }
+    if !ok { return host.C.VeinWord(objc.lit(c"The update cannot be unpacked.")) }
+    let apps = objc.make(apple.NSMutableArray())
+    let names = apple.Foundation.contents_of_directory_at_path_error(fm, dir, mut none)
+    for i in 0..apple.Foundation.count(names) {
+        let name = apple.Foundation.object_at_index(names, i)
+        if apple.Foundation.is_equal(apple.Foundation.path_extension(name), objc.lit(c"app")) && !apple.Foundation.has_prefix(name, objc.lit(c".")) { apple.Foundation.add_object(apps, apple.Foundation.string_by_appending_path_component(dir, name)) }
+    }
+    if apple.Foundation.count(apps) != 1 { return host.C.VeinWord(objc.lit(c"The update does not hold one app.")) }
+    let app = apple.Foundation.object_at_index(apps, 0)
+    let info = apple.Foundation.dictionary_with_contents_of_file(apple.NSDictionary(), apple.Foundation.string_by_appending_path_component(app, objc.lit(c"Contents/Info.plist")))
+    if !apple.Foundation.is_equal(apple.Foundation.object_for_key(info, objc.lit(c"CFBundleIdentifier")), apple.Foundation.bundle_identifier(apple.Foundation.main_bundle(apple.NSBundle()))) { return host.C.VeinWord(objc.lit(c"The update is another app.")) }
+    // Else it would be offered again and again.
+    if !apple.Foundation.is_equal(apple.Foundation.object_for_key(info, objc.lit(c"CFBundleShortVersionString")), version) { return host.C.VeinWord(objc.lit(c"The update is not the version its feed says.")) }
+    let exe = apple.Foundation.object_for_key(info, objc.lit(c"CFBundleExecutable"))
+    if !apple.Foundation.is_executable_file_at_path(fm, apple.Foundation.string_by_appending_path_component(apple.Foundation.string_by_appending_path_component(app, objc.lit(c"Contents/MacOS")), if exe is .None { objc.lit(c"?") } else { exe })) { return host.C.VeinWord(objc.lit(c"The update cannot be opened.")) }
+    if !trusted(app) { return host.C.VeinWord(objc.lit(c"The update is not signed by the maker of this app.")) }
+    found = app
+    .None
+}
+
+/// rename(2); what went wrong, or nil.
+fn renamed(from: Option<objc.Id>, to: Option<objc.Id>) -> Option<objc.Id> needs { host.mac.All, std.Unsafe } {
+    let a = apple.Foundation.file_system_representation(from) ?? ""
+    let b = apple.Foundation.file_system_representation(to) ?? ""
+    let failed = provide { std.mem.Arena } { apple.C.rename(std.ffi.CStr.from_str(a) catch { _ => c"" }, std.ffi.CStr.from_str(b) catch { _ => c"" }) }
+    if failed == 0 { return .None }
+    objc.ns(apple.C.strerror(std.ffi.Ptr.from_raw<i32>(apple.C.__error()).read()) ?? "")
+}
+
+/// Puts the new app in this one's place, or leaves everything as it was; this one goes into the new one's folder.
+fn swap(new: Option<objc.Id>) -> Option<objc.Id> needs { host.mac.All, std.Unsafe } {
+    let here = app_path()
+    let old = apple.Foundation.string_by_appending_path_component(apple.Foundation.string_by_deleting_last_path_component(new), objc.lit(c"old"))
+    let first = renamed(here, old)
+    if !(first is .None) { return first }
+    let why = renamed(new, here)
+    if why is .None { return .None }
+    let _ = renamed(old, here)
+    why
+}
+
+/// `dir` once it may go: not while the only copy of this app is in it, when a swap failed and could not be undone.
+fn spent(dir: Option<objc.Id>) -> Option<objc.Id> needs { host.mac.All } {
+    if apple.Foundation.file_exists_at_path(apple.Foundation.default_manager(apple.NSFileManager()), app_path()) { dir } else { .None }
+}
+
+/// What an installation needs on its way.
+@derive(Copy) struct Install { priv request: u32, priv sha: objc.Strong, priv size: u64, priv version: objc.Strong, priv later: bool, priv dir: objc.Strong }
+
+fn installing(request: u32, args: host.Reader) needs { host.mac.All, std.Unsafe } {
+    let r = args
+    let sha = objc.strong(host.C.VrStr(mut r))
+    let size = read_pair(mut r)
+    let version = objc.strong(host.C.VrStr(mut r))
+    let later = host.C.VrBool(mut r)
+    let job = Install { request, sha, size, version, later, dir: objc.strong(staging(objc.ns("${apple.C.getpid()}"))) }
+    objc.on(objc.Queue.dispatch_get_global_queue(apple.QOS_CLASS_USER_INITIATED.to_i64(), 0), objc.Once.v({ => unpacking(job) }))
+}
+/// On a queue of the system's.
+fn unpacking(job: Install) needs { host.mac.All, std.Unsafe } {
+    let new: Option<objc.Id> = .None
+    let sha = job.sha.get()
+    let wrong = if matches(archive(sha), sha, job.size) { unpack(archive(sha), job.dir.get(), job.version.get(), mut new) } else { host.C.VeinWord(objc.lit(c"The update has to be downloaded again.")) }
+    let (n, w) = (objc.strong(new), objc.strong(wrong))
+    objc.on_main(objc.Once.v({ => unpacked(job, n.get(), w.get()) }))
+}
+fn unpacked(job: Install, new: Option<objc.Id>, wrong: Option<objc.Id>) needs { host.mac.All, std.Unsafe } {
+    let why: Option<objc.Id> = if !(wrong is .None) { wrong } else if job.later { .None } else { swap(new) }
+    let waiting = objc.strong(if job.later && why is .None { new } else { .None })
+    DOWNLOADS.edit({ mut s => s.waiting = waiting })
+    let none: Option<objc.Id> = .None
+    let dir = job.dir.get()
+    if !(why is .None) {
+        if !(spent(dir) is .None) { let _ = apple.Foundation.remove_item_at_path_error(apple.Foundation.default_manager(apple.NSFileManager()), dir, mut none) }
+        host.C.VeinAnswerWords(job.request, 1, why)
+        return
+    }
+    // Whatever else is there was downloaded for a version before this one.
+    let _ = apple.Foundation.remove_item_at_url_error(apple.Foundation.default_manager(apple.NSFileManager()), apple.Foundation.url_by_deleting_last_path_component(archive(job.sha.get())), mut none)
+    if job.later { host.C.VeinAnswerWords(job.request, 0, objc.lit(c"")) } else { host.mac.C.VeinAfterExit(dir, true) }
+}
+
+/// What an app that ended in the middle of it left beside itself.
+fn tidy() needs { host.mac.All, std.Unsafe } {
+    let inside = objc.strong(apple.Foundation.string_by_deleting_last_path_component(app_path()))
+    let all = objc.strong(apple.Foundation.last_path_component(staging(objc.lit(c""))))
+    let own = objc.strong(apple.Foundation.last_path_component(staging(objc.ns("${apple.C.getpid()}"))))
+    objc.on(objc.Queue.dispatch_get_global_queue(apple.QOS_CLASS_UTILITY.to_i64(), 0), objc.Once.v({ => tidied(inside.get(), all.get(), own.get()) }))
+}
+fn tidied(inside: Option<objc.Id>, all: Option<objc.Id>, own: Option<objc.Id>) needs { host.mac.All, std.Unsafe } {
+    let fm = apple.Foundation.default_manager(apple.NSFileManager())
+    let none: Option<objc.Id> = .None
+    let names = apple.Foundation.contents_of_directory_at_path_error(fm, inside, mut none)
+    for i in 0..apple.Foundation.count(names) {
+        let name = apple.Foundation.object_at_index(names, i)
+        if !apple.Foundation.has_prefix(name, all) || apple.Foundation.is_equal(name, own) { continue }
+        let pid = apple.Foundation.int_value(apple.Foundation.substring_from_index(name, apple.Foundation.length(all)))
+        if apple.C.kill(pid, 0) != 0 && std.ffi.Ptr.from_raw<i32>(apple.C.__error()).read() == apple.ESRCH {
+            let _ = apple.Foundation.remove_item_at_path_error(fm, apple.Foundation.string_by_appending_path_component(inside, name), mut none)
+        }
+    }
+}
+
+fn terminating() needs { host.mac.All, std.Unsafe } {
+    let waiting = DOWNLOADS.get().waiting.get()
+    if waiting is .None { return }
+    let dir = apple.Foundation.string_by_deleting_last_path_component(waiting)
+    let _ = swap(waiting)
+    host.mac.C.VeinAfterExit(spent(dir), false)
+}

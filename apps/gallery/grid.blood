@@ -1,0 +1,241 @@
+/// The data table: a hundred thousand rows of sixty columns, filtered and sorted by the app, with pinned, grouped,
+/// drawn and edited columns.
+namespace gallery
+
+/// What the page keeps of its table.
+pub struct Sheet {
+    grid: base.GridState = base.GridState {}
+    cols: Vec<base.GridColumn> = sheet_columns()
+    /// The data rows shown, in order, once filtered or sorted; empty with `shaped` false is all of them.
+    rows: Vec<u32> = []
+    shaped: bool = false
+    filter: str = ""
+    notes: Map<u64, str> = Map.new()
+    /// The data row whose note is being edited, or -1.
+    editing: i64 = -1
+    /// Rows loaded so far, where the table loads as it scrolls.
+    loaded: u64 = 300
+    said: str = ""
+    /// Where the table was last scrolled to.
+    at: base.GridScroll = base.GridScroll {}
+}
+
+pub enum SheetMsg { Ask(base.GridAsk), Filter(str), Note(u64, str), Done, Hide(u64), Pin(u64, base.Pin), ShowAll, GoRow, GoWeek, Fit, Pick }
+
+const SHEET_ROWS: u64 = 100000
+const QUARTERS: u64 = 52
+/// Columns before the quarters, and the last one.
+const C_NAME: u64 = 0
+const C_CITY: u64 = 1
+const C_SCORE: u64 = 2
+const C_CHANGE: u64 = 3
+const C_STATUS: u64 = 4
+const C_NOTE: u64 = 5
+const C_FIRST_Q: u64 = 6
+const FIRST: [str; 12] = ["Ada", "Alan", "Barbara", "Claude", "Donald", "Edsger", "Frances", "Grace", "John", "Katherine", "Linus", "Margaret"]
+const LAST: [str; 10] = ["Allen", "Hamilton", "Hopper", "Johnson", "Knuth", "Liskov", "Lovelace", "Shannon", "Torvalds", "Turing"]
+const CITIES: [str; 8] = ["Berlin", "Kyoto", "Lima", "Nairobi", "Oslo", "Paris", "Quito", "Sydney"]
+const STATUS: [str; 3] = ["closed", "open", "waiting"]
+
+pub fn sheet_columns() -> Vec<base.GridColumn> {
+    let all: Vec<base.GridColumn> = []
+    all.push(base.GridColumn { title: "Name", width: 170.0, pin: .Left, sortable: true, fit: true, grow: 1.0, max_w: 260.0 })
+    all.push(base.GridColumn { title: "City", width: 110.0, sortable: true })
+    all.push(base.GridColumn { title: "Score", width: 80.0, align: .End, sortable: true })
+    all.push(base.GridColumn { title: "Change", width: 90.0, align: .End, sortable: true, rise: vein.GREEN, fall: vein.RED })
+    all.push(base.GridColumn { title: "Status", width: 100.0, drawn: true })
+    all.push(base.GridColumn { title: "Note", width: 180.0, drawn: true, grow: 1.0 })
+    for q in 0..QUARTERS { all.push(base.GridColumn { title: "Week ${q + 1}", width: 76.0, align: .End }) }
+    all.push(base.GridColumn { title: "Total", width: 96.0, align: .End, pin: .Right, sortable: true, selectable: false })
+    all
+}
+
+/// A number of the data, the same every time for a row and a column.
+priv fn sheet_hash(r: u64, c: u64) -> u64 { std.hash.wymix(r + 0x51ED, c + 0x7A11) }
+priv fn sheet_week(r: u64, q: u64) -> i64 { (sheet_hash(r, q + 100) % 1000).to_i64() }
+priv fn sheet_total(r: u64) -> i64 { let t: i64 = 0; for q in 0..QUARTERS { t += sheet_week(r, q) }; t }
+/// A change in hundredths, from -500 to 500.
+priv fn sheet_change(r: u64) -> i64 { (sheet_hash(r, 3) % 1001).to_i64() - 500 }
+
+/// What the rows sort by in column `c`: names and cities alphabetically, numbers by value.
+priv fn sheet_key(r: u64, c: u64) -> i64 {
+    if c == C_NAME { return ((sheet_hash(r, 0) % 12) * 100 + sheet_hash(r, 1) % 10).to_i64() }
+    if c == C_CITY { return (sheet_hash(r, 2) % 8).to_i64() }
+    if c == C_SCORE { return (sheet_hash(r, 4) % 101).to_i64() }
+    if c == C_CHANGE { return sheet_change(r) }
+    if c == C_STATUS { return (sheet_hash(r, 5) % 3).to_i64() }
+    if c >= C_FIRST_Q && c < C_FIRST_Q + QUARTERS { return sheet_week(r, c - C_FIRST_Q) }
+    sheet_total(r)
+}
+
+priv fn put_int(mut out: std.bytes.Bytes, n: i64) {
+    if n < 0 { out.push_byte('-') }
+    let digits: [u8; 20] = [0; 20]
+    let k: u64 = 0
+    let x = if n < 0 { (-n).to_u64() } else { n.to_u64() }
+    while k == 0 || x > 0 { digits[k] = '0' + (x % 10).to_u8(); x /= 10; k += 1 }
+    while k > 0 { k -= 1; out.push_byte(digits[k]) }
+}
+
+/// The text of data row `r` in column `c`.
+priv fn sheet_text(sh: Sheet, r: u64, c: u64, mut out: std.bytes.Bytes) {
+    if c == C_NAME { out.push_str(FIRST[sheet_hash(r, 0) % 12]); out.push_byte(' '); out.push_str(LAST[sheet_hash(r, 1) % 10]); return }
+    if c == C_CITY { out.push_str(CITIES[sheet_hash(r, 2) % 8]); return }
+    if c == C_SCORE { put_int(mut out, (sheet_hash(r, 4) % 101).to_i64()); return }
+    if c == C_CHANGE {
+        let ch = sheet_change(r)
+        out.push_byte(if ch < 0 { '-' } else { '+' })
+        let a = if ch < 0 { -ch } else { ch }
+        put_int(mut out, a / 100); out.push_byte('.')
+        if a % 100 < 10 { out.push_byte('0') }
+        put_int(mut out, a % 100)
+        out.push_byte('%')
+        return
+    }
+    if c == C_STATUS { out.push_str(STATUS[sheet_hash(r, 5) % 3]); return }
+    if c == C_NOTE { if sh.notes.get_view(r) is .Some(t) { out.push_str(t) }; return }
+    if c >= C_FIRST_Q && c < C_FIRST_Q + QUARTERS { put_int(mut out, sheet_week(r, c - C_FIRST_Q)); return }
+    put_int(mut out, sheet_total(r))
+}
+
+/// A drawn cell of data row `row`: a status badge, or a note that a double press edits; on a selected row in the
+/// selection's colors.
+priv fn sheet_cell(sh: Sheet, mut v: vein.View<Msg>, col: u64, row: u64, selected: bool) {
+    if col == C_STATUS {
+        let k = sheet_hash(row, 5) % 3
+        let bg = if selected { vein.argb(0x33FFFFFF, 0x33FFFFFF) } else if k == 1 { vein.argb(0x3334C759, 0x4430D158) } else { base.SYSTEM.muted }
+        v.row("", vein.Style { pad: vein.xy(8.0, 2.0), radius: 8.0, bg }) { mut v =>
+            v.text(STATUS[k], vein.Style { font: vein.font(11.0, 500), fg: if selected { vein.SELECTED_TEXT } else { vein.LABEL } })
+        }
+    } else if row.to_i64() == sh.editing {
+        let now: view str = if sh.notes.get_view(row) is .Some(n) { n } else { "" }
+        v.field_submit("note", now, "A note", vein.Style { w: .Fill }, .Sheet(.Done)) { move t => .Sheet(.Note(row, t)) }
+        v.on_last { mut v => v.focusable(vein.Focus { auto: true }) }
+    } else if sh.notes.get_view(row) is .Some(n) { v.text(n, vein.Style { fg: if selected { vein.SELECTED_TEXT } else { vein.LABEL } }) } else { v.text("Double-click to write", vein.Style { fg: if selected { vein.SELECTED_TEXT } else { vein.TERTIARY }, opacity: if selected { 0.7 } else { 1.0 } }) }
+}
+
+/// How many of columns `a` up to `b` show.
+priv fn sheet_shown(sh: Sheet, a: u64, b: u64) -> u32 { let n: u32 = 0; for k in a..b { if !sh.cols[k].hidden { n += 1 } }; n }
+
+/// The data row at table row `r`.
+priv fn sheet_row(sh: Sheet, r: u64) -> u64 { if sh.shaped { sh.rows[r].to_u64() } else { r } }
+
+/// The rows again, filtered by the name and sorted as the table asks.
+priv fn sheet_shape(mut sh: Sheet) {
+    sh.rows.clear()
+    let sort = sh.grid.sort
+    sh.shaped = sh.filter.len() > 0 || sort.col >= 0
+    if !sh.shaped { return }
+    let name = std.bytes.Bytes.new()
+    let want: [u8] = sh.filter
+    for r in 0..SHEET_ROWS {
+        if want.len() > 0 {
+            name.clear()
+            sheet_text(sh, r, C_NAME, mut name)
+            if !base_contains(name.view_of(), want) { continue }
+        }
+        sh.rows.push(r.to_u32())
+    }
+    if sort.col >= 0 {
+        let c = sort.col.to_u64()
+        if sort.down { sh.rows.sort_by_key { r => -sheet_key(r.to_u64(), c) } } else { sh.rows.sort_by_key { r => sheet_key(r.to_u64(), c) } }
+    }
+}
+
+/// Whether `text` holds `part`, ignoring the case of Latin letters.
+priv fn base_contains(text: [u8], part: [u8]) -> bool {
+    if part.len() > text.len() { return false }
+    for at in 0..text.len() - part.len() + 1 { if base.starts_folded(text[at..], part) { return true } }
+    false
+}
+
+pub fn sheet_on(mut sh: Sheet, move m: SheetMsg, mut c: vein.Cmds<Msg>) {
+    match move m {
+        .Ask(a) => {
+            sh.grid.take(sh.cols.view_of(), a)
+            match a {
+                .Sort(_) => sheet_shape(mut sh)
+                .Copy => {
+                    let count = if sh.shaped { sh.rows.len() } else { SHEET_ROWS }
+                    let text = base.grid_copy(sh.grid, sh.cols.view_of(), count, { r, col, mut out => sheet_text(sh, sheet_row(sh, r), col, mut out) })
+                    c.clipboard(text)
+                }
+                .Double(r, col) => { if r >= 0 && col == C_NOTE.to_i64() { sh.editing = sheet_row(sh, r.to_u64()).to_i64() } }
+                .Activate(r) => sh.said = "Row ${r + 1} activated"
+                .More => sh.loaded = std.num.min<u64>(sh.loaded + 300, SHEET_ROWS)
+                .Scroll(at) => sh.at = at
+                _ => {}
+            }
+        }
+        .Filter(t) => { sh.filter = move t; sheet_shape(mut sh) }
+        .Note(r, t) => sh.notes.insert(r, move t)
+        .Done => sh.editing = -1
+        .Hide(col) => { if col < sh.cols.len() { sh.cols[col].hidden = true } }
+        .Pin(col, p) => { if col < sh.cols.len() { sh.cols[col].pin = p } }
+        .ShowAll => { for k in 0..sh.cols.len() { sh.cols[k].hidden = false } }
+        .GoRow => sh.grid.scroll_to_row(49999)
+        .GoWeek => sh.grid.scroll_to_column(C_FIRST_Q + 39)
+        .Fit => sh.grid.fit(C_CITY)
+        .Pick => sh.grid.select(.Cell(4999, C_FIRST_Q + 20))
+    }
+}
+
+pub fn sheet_page(s: State, mut v: vein.View<Msg>) {
+    let sh: view Sheet = s.sheet
+    let th = base.SYSTEM
+    v.text("Data table", vein.Style { font: vein.font(15.0, 600) })
+    v.row("sheet-bar", vein.Style { gap: 12.0, align: .Center }) { mut v =>
+        wraps(mut v, 12.0)
+        v.field("sheet-filter", sh.filter, "Filter names", vein.Style { w: .Fixed(200.0) }) { move t => .Sheet(.Filter(t)) }
+        for opt in ["cells", "numbers", "stripes", "loading", "scroll-load"] {
+            v.row(opt, vein.Style { gap: 4.0, align: .Center }) { mut v =>
+                v.switch("on", s.is("grid-${opt}"), vein.Style {}, .On("grid-${opt}"))
+                v.on_last { mut v => v.access(opt, vein.Access {}) }
+                v.text(opt, vein.Style { fg: vein.SECONDARY })
+            }
+        }
+        v.button("show", "Show all columns", vein.Style {}, .Sheet(.ShowAll))
+    }
+    v.row("sheet-go", vein.Style { gap: 12.0, align: .Center }) { mut v =>
+        wraps(mut v, 12.0)
+        v.button("row", "Row 50,000", vein.Style {}, .Sheet(.GoRow))
+        v.button("week", "Week 40", vein.Style {}, .Sheet(.GoWeek))
+        v.button("fit", "Fit City", vein.Style {}, .Sheet(.Fit))
+        v.button("pick", "Select row 5,000, week 21", vein.Style {}, .Sheet(.Pick))
+        let a = sh.at
+        v.text("At ${a.x.round()}, ${a.y.round()} of ${a.content_w.round()} × ${a.content_h.round()}", vein.Style { fg: vein.SECONDARY })
+    }
+    let cells = s.is("grid-cells")
+    let lazy = s.is("grid-scroll-load")
+    let count = if lazy && !sh.shaped { sh.loaded } else if sh.shaped { sh.rows.len() } else { SHEET_ROWS }
+    let t = base.Grid {
+        style: vein.Style { w: .Fill, h: .Fixed(460.0), radius: th.radius, border: th.border, border_w: 1.0 }
+        cells, ranges: cells, numbers: if s.is("grid-numbers") { .Some(true) } else { .None }
+        odd: if s.is("grid-stripes") { vein.argb(0x08000000, 0x08FFFFFF) } else { vein.Color {} }
+        menus: true, loading: s.is("grid-loading"), more: lazy && sh.loaded < SHEET_ROWS
+    }
+    // The labels count the columns shown.
+    let groups: [base.GridGroup; 5] = [
+        base.GridGroup { label: "Person", span: sheet_shown(sh, C_NAME, C_SCORE) }
+        base.GridGroup { label: "Result", span: sheet_shown(sh, C_SCORE, C_NOTE) }
+        base.GridGroup { label: "", span: sheet_shown(sh, C_NOTE, C_FIRST_Q) }
+        base.GridGroup { label: "Weeks", span: sheet_shown(sh, C_FIRST_Q, C_FIRST_Q + QUARTERS) }
+        base.GridGroup { label: "", span: sheet_shown(sh, C_FIRST_Q + QUARTERS, sh.cols.len()) }
+    ]
+    base.grid(mut v, "sheet", "People", t, sh.cols.view_of(), groups, sh.grid, count, { a => .Sheet(.Ask(a)) }, { r, c, mut out => sheet_text(sh, sheet_row(sh, r), c, mut out) }, { r, c => if c < 0 && sheet_hash(sheet_row(sh, r), 9) % 40 == 0 { vein.argb(0x1AFF9500, 0x26FF9F0A) } else { vein.Color {} } }, { mut v, move cell =>
+        let row = if cell.row >= 0 { sheet_row(sh, cell.row.to_u64()) } else { 0 }
+        if cell.row >= 0 { sheet_cell(sh, mut v, cell.col, row, cell.selected) }
+    }, { mut v, which =>
+        if which == .Empty { v.text("No one is called that", vein.Style { fg: vein.SECONDARY }) } else { v.spinner() }
+    }, { mut v, r, c =>
+        if r < 0 {
+            v.menu_item("eye.slash|Hide column", .Sheet(.Hide(c.to_u64())))
+            v.menu_item("pin|Pin left", .Sheet(.Pin(c.to_u64(), .Left)))
+            v.menu_item("pin|Pin right", .Sheet(.Pin(c.to_u64(), .Right)))
+            v.menu_item("pin.slash|Unpin", .Sheet(.Pin(c.to_u64(), .None)))
+        } else {
+            v.menu_item("doc.on.doc|Copy", .Sheet(.Ask(.Copy)))
+        }
+    })
+    v.text(if sh.said.len() > 0 { sh.said } else { "Shift and the arrows stretch a range where cells select; the copy shortcut copies it." }, vein.Style { fg: vein.SECONDARY, lines: 0 })
+}

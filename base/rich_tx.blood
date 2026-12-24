@@ -1,0 +1,331 @@
+/// Transactions and plugins. What happens between `RichDoc.begin` and `end` is one transaction, `RichTx`: its steps,
+/// the selection before and after, where it came from and what its maker said of it. When it ends it is committed:
+/// the schema and the plugins may refuse it, history keeps it, and the plugins follow it, add to it and draw over the
+/// text.
+///
+/// A plugin is the app's own: any type of its state with `impl base.RichPlugin for MyPlugin { .. }`, each hook optional.
+/// It reaches the document where the app hands it over: `s.notes.hear_with(move e, mut s.words, mut c)` for what the
+/// editor reports, `run_with` for commands, `commit` after changes the app made itself.
+namespace base
+
+/// Where a transaction came from.
+@derive(Copy, Eq)
+pub enum RichOrigin {
+    /// The app's own code.
+    App
+    /// Typing and input methods.
+    Typing
+    /// A key, or a command of a toolbar or a menu.
+    Command
+    Paste
+    /// Text dragged and let go.
+    Drop
+    /// Undo and redo.
+    History
+    /// A plugin's `append`.
+    Plugin
+    /// Steps from elsewhere, such as a collaborator's: `RichTx.who` says whose.
+    Remote
+}
+
+/// A step that was applied, the step that takes it back and how positions moved through it.
+pub struct RichApplied { step: RichStep, back: RichStep, map: RichMap }
+
+/// One transaction: the steps between `begin` and `end`, in order.
+pub struct RichTx {
+    /// Transactions are counted from 1.
+    number: u32 = 0
+    steps: Vec<RichApplied> = []
+    before: RichSel = RichSel {}
+    sel: RichSel = RichSel {}
+    origin: RichOrigin = .App
+    /// Whose remote steps they were, or which plugin's.
+    who: str = ""
+    /// What its maker said of it, for plugins: a name and a value each.
+    meta: Vec<RichAttr> = []
+    /// Undo takes it back. Remote steps never are.
+    history: bool = true
+    /// A plugin's `append` made it.
+    appended: bool = false
+    /// Typing, which undo takes back together with the typing just before.
+    typing: bool = false
+    time: u64 = 0
+    /// The document's revision after it.
+    rev: u32 = 0
+    /// History begins a new step with it.
+    close: bool = false
+    /// The selection before it, by its positions then.
+    mark: RichBookmark = RichBookmark {}
+    priv undo: u32 = 0
+    priv rebased: u64 = 0
+    priv mirrors: Vec<u64> = []
+    /// History has it already.
+    priv kept: bool = false
+}
+/// What a transaction's maker said under `key`; "" without.
+pub fn RichTx.get(t: RichTx, key: str) -> str { rich_find_attr(t.meta, key) }
+/// Whether it changed the document, and not only the selection.
+pub fn RichTx.changed(t: RichTx) -> bool { t.steps.len() > 0 }
+/// How positions moved through it.
+pub fn RichTx.mapping(t: RichTx) -> RichMapping { let m = RichMapping {}; for s in t.steps { m.push(s.map.clone()) }; m.mirror = t.mirrors.clone(); m }
+/// Whether it changed story `story` between two positions of the document before it, or around them.
+pub fn RichTx.touches(t: RichTx, story: u32, from: u32, to: u32) -> bool {
+    let a = from
+    let z = to
+    for s in t.steps {
+        if s.map.gone.contains(story) { return true }
+        if s.step.story == story {
+            if s.step.kind is .Blocks | .Shape { return true }
+            if s.step.from <= z && s.step.to >= a { return true }
+        }
+        a = s.map.map(story, a, -1)
+        z = s.map.map(story, z, 1)
+    }
+    false
+}
+
+/// Says something of the transaction being made, or of the next one, for plugins to read with `RichTx.get`.
+pub fn RichDoc.tx_meta(mut d: RichDoc, key: str, value: str) {
+    if d.tx is .Some(_) { let t = std.mem.replace(mut d.tx, .None) ?? RichTx {}; rich_set_attr(mut t.meta, key, value); d.tx = .Some(move t); return }
+    rich_set_attr(mut d.next_meta, key, value)
+}
+/// Keeps the transaction being made, or the next one, out of undo.
+pub fn RichDoc.no_history(mut d: RichDoc) { if d.tx is .Some(_) { let t = std.mem.replace(mut d.tx, .None) ?? RichTx {}; t.history = false; d.tx = .Some(move t); return }; d.next_history = false }
+/// Undo stops before the next change: it begins a step of its own.
+pub fn RichDoc.close_history(mut d: RichDoc) { d.hist.prev_time = 0; d.hist.prev_ranges.clear() }
+/// Says where the next transaction comes from.
+pub fn RichDoc.by(mut d: RichDoc, origin: RichOrigin, who: str) { d.next_origin = origin; d.next_who = who.clone() }
+
+/// Records a step applied in the transaction being made.
+pub fn RichDoc.done(mut d: RichDoc, move s: RichStep, move back: RichStep, move map: RichMap) {
+    d.map_decos(map)
+    if d.tx is .None { return }
+    let t = std.mem.replace(mut d.tx, .None) ?? RichTx {}
+    t.steps.push(RichApplied { step: move s, back: move back, map: move map })
+    d.tx = .Some(move t)
+}
+
+/// Opens a transaction; at depth 1.
+pub fn RichDoc.open_tx(mut d: RichDoc, typing: bool, now: u64) {
+    d.txs += 1
+    let t = RichTx { number: d.txs, before: d.sel, mark: d.bookmark(d.sel), typing, time: now, origin: d.next_origin, who: std.mem.take(mut d.next_who), meta: std.mem.take(mut d.next_meta), history: d.next_history, appended: d.appending }
+    if d.appending { t.origin = .Plugin }
+    d.next_origin = .App
+    d.next_history = true
+    d.tx = .Some(move t)
+}
+/// Closes the transaction: it waits to be committed, at once unless an entry that hands it to plugins is still busy.
+pub fn RichDoc.close_tx(mut d: RichDoc) {
+    let got = std.mem.replace(mut d.tx, .None)
+    if move got is .Some(t) {
+        let x = move t
+        x.sel = d.sel
+        x.rev = d.rev
+        if x.steps.len() > 0 || x.meta.len() > 0 || x.undo > 0 { d.queue.push(move x) }
+    }
+    if d.held == 0 { d.commit_core() }
+}
+
+/// How many recent transactions the document keeps for plugins that were not handed them yet.
+priv const RICH_LOG: u64 = 64
+
+/// Hands what changed since to the plugins: they may refuse it, follow it, add to it and draw over the text. Entries
+/// that take plugins do it by themselves; call it after changing the document from the app's own code.
+pub fn RichDoc.commit<P: RichPlugin>(mut d: RichDoc, mut p: P) { d.run_queue(mut p, true) }
+/// Commits what waits without the app's plugins.
+pub fn RichDoc.commit_core(mut d: RichDoc) { let n = RichNone {}; d.run_queue(mut n, false) }
+
+priv fn RichDoc.run_queue<P: RichPlugin>(mut d: RichDoc, mut p: P, plugged: bool) {
+    if d.depth > 0 || d.held > 0 { return }
+    if plugged {
+        // What was committed without the plugins they follow now.
+        let late: Vec<RichTx> = []
+        for t in d.log { if t.number > d.handed { late.push(t.clone()) } }
+        for t in late { RichPlugin.apply(mut p, d, t); d.handed = t.number }
+    }
+    let rounds: u64 = 0
+    loop {
+        if d.queue.len() == 0 { break }
+        let batch = std.mem.take(mut d.queue)
+        let stood = batch.len()
+        let i: u64 = 0
+        while i < batch.len() {
+            let fine = d.allows(batch[i]) && (!plugged || RichPlugin.filter(p, d, batch[i]))
+            if !fine {
+                // This one and those made after it, on it, are taken back.
+                let k = batch.len()
+                while k > i { k -= 1; d.roll_back(batch[k]) }
+                stood = i
+                break
+            }
+            d.record(batch[i])
+            if plugged { RichPlugin.apply(mut p, d, batch[i]); d.handed = batch[i].number }
+            i += 1
+        }
+        let fresh: Vec<RichTx> = []
+        let n: u64 = 0
+        for t in move batch { if n < stood { fresh.push(move t) }; n += 1 }
+        let more = plugged && fresh.len() > 0 && rounds < 64
+        if more {
+            rounds += 1
+            // What the plugins add waits for the next round, which they see as well.
+            d.appending = true
+            d.held += 1
+            RichPlugin.append(mut p, mut d, fresh.view_of())
+            d.held -= 1
+            d.appending = false
+        } else if rounds >= 64 { d.queue.clear() }
+        for t in move fresh { d.log.push(move t) }
+        // The oldest go now and then, all at once.
+        if d.log.len() > 2 * RICH_LOG {
+            let all = std.mem.take(mut d.log)
+            let cut = all.len() - RICH_LOG
+            let k: u64 = 0
+            for t in move all { if k >= cut { d.log.push(move t) }; k += 1 }
+        }
+        if !more { break }
+    }
+    // The matches of a query follow the text.
+    if d.search.query.search.len() > 0 && d.version != d.searched { d.searched = d.version; d.show_matches() }
+    if plugged {
+        let out: Vec<RichDeco> = []
+        RichPlugin.decorations(p, d, mut out)
+        d.decorate(RICH_PLUGINS, move out)
+        d.locked = !RichPlugin.editable(p, d)
+        RichPlugin.view(mut p, d)
+    }
+}
+
+/// Takes a transaction back without a trace: it was refused.
+priv fn RichDoc.roll_back(mut d: RichDoc, t: RichTx) {
+    let k = t.steps.len()
+    let maps: Vec<RichMap> = []
+    d.silent += 1
+    d.depth += 1
+    while k > 0 { k -= 1; maps.push(d.map_of(t.steps[k].back)); let _ = d.step(t.steps[k].back.clone()) }
+    if t.kept { d.unkeep(maps.view_of()) }
+    d.depth -= 1
+    d.silent -= 1
+    d.hist_pending = .None
+    d.typing = .None
+    d.place(t.before)
+}
+
+/// Whether the schema lets a transaction's document be. A document that did not fit before is left to `fix`.
+priv fn RichDoc.allows(mut d: RichDoc, t: RichTx) -> bool {
+    if !d.schema.strict() { return true }
+    // What all have agreed on stands, or this document would no longer be theirs.
+    if t.origin is .Remote { d.valid = d.check() is .None; return true }
+    let deep = false
+    for s in t.steps {
+        if s.step.kind is .Blocks | .Shape { deep = true }
+        if s.step.kind is .Text && (s.step.blocks.len() > 1 || s.step.to > s.step.from) { deep = true }
+    }
+    if !deep && !d.schema.inline_rules() { return true }
+    if d.check() is .None { d.valid = true; return true }
+    if !d.valid { return true }
+    false
+}
+
+// Plugins
+
+/// What a press in the text was: where, how many in a row, and with which keys.
+@derive(Copy)
+pub struct RichClick {
+    story: u32
+    pos: u32
+    /// 1, 2 for a double press, 3 for a triple one.
+    count: u32 = 1
+    /// Command (Control elsewhere), Shift, Option.
+    cmd: bool = false
+    shift: bool = false
+    alt: bool = false
+    /// The atom pressed, by its number; 0 for text.
+    atom: u32 = 0
+    /// The link or the task box pressed.
+    link: bool = false
+    task: bool = false
+}
+
+/// A plugin of the app's: behavior it adds to an editor, with its own state. Every hook has a default that does
+/// nothing. Hooks that answer true take the matter over, and the editor does nothing more with it.
+pub trait RichPlugin {
+    /// Whether a transaction may stand; false takes it back, with those made after it.
+    fn filter(_p: Self, _d: RichDoc, _t: RichTx) -> bool { true }
+    /// Follows a transaction that stands: the plugin's state after it.
+    fn apply(mut _p: Self, _d: RichDoc, _t: RichTx) {}
+    /// After transactions that stood, changes the document more: what it changes is one more transaction, marked
+    /// `appended`, which the plugins follow again.
+    fn append(mut _p: Self, mut _d: RichDoc, _all: [RichTx]) {}
+    /// What to draw over the text without changing it.
+    fn decorations(_p: Self, _d: RichDoc, mut _out: Vec<RichDeco>) {}
+    /// The editors are about to show the document as it is now.
+    fn view(mut _p: Self, _d: RichDoc) {}
+    /// A key, before the kit's and the editor's own: chords as `View.keys` writes them, `return`, `tab`, `delete`,
+    /// `forward`, `esc` and the arrows.
+    fn key(mut _p: Self, mut _d: RichDoc, _key: str) -> bool { false }
+    /// Text typed over the text from one position to another of a story, before it goes in.
+    fn text(mut _p: Self, mut _d: RichDoc, _story: u32, _from: u32, _to: u32, _text: str) -> bool { false }
+    /// A press in the text, after the editor placed the caret.
+    fn click(mut _p: Self, mut _d: RichDoc, _c: RichClick) -> bool { false }
+    /// A paste of `piece`, which is what the clipboard held as the editor reads it.
+    fn paste(mut _p: Self, mut _d: RichDoc, _x: RichPasted, _piece: [RichBlock]) -> bool { false }
+    /// Text dragged to a position of a story; `moved` when it leaves where it was.
+    fn drop(mut _p: Self, mut _d: RichDoc, _story: u32, _pos: u32, _piece: [RichBlock], _moved: bool) -> bool { false }
+    /// Changes what is pasted or dropped before it goes in.
+    fn pasted(_p: Self, _d: RichDoc, mut _piece: Vec<RichBlock>) {}
+    /// Changes pasted text before it is read, and pasted HTML.
+    fn pasted_text(_p: Self, _d: RichDoc, mut _text: str, _plain: bool) {}
+    fn pasted_html(_p: Self, _d: RichDoc, mut _html: str) {}
+    /// Changes what is copied or cut before it goes on the clipboard.
+    fn copied(_p: Self, _d: RichDoc, mut _piece: Vec<RichBlock>) {}
+    /// The text a copy puts on the clipboard for apps that take only text; false leaves it to the editor.
+    fn copy_text(_p: Self, _d: RichDoc, _piece: [RichBlock], mut _text: str) -> bool { false }
+    /// The editor got the focus, or lost it.
+    fn focus(mut _p: Self, mut _d: RichDoc, _on: bool) {}
+    /// A command of the plugin's own, `RichCmd.Own(name, arg)`: whether it did it.
+    fn command(mut _p: Self, mut _d: RichDoc, _name: str, _arg: str) -> bool { false }
+    /// Whether that command would do something now.
+    fn can(_p: Self, _d: RichDoc, _name: str, _arg: str) -> bool { false }
+    /// Whether the text may be edited; any plugin's false makes it read only.
+    fn editable(_p: Self, _d: RichDoc) -> bool { true }
+}
+
+/// No plugins.
+pub struct RichNone {}
+impl RichPlugin for RichNone {}
+
+/// Two plugins, `a` first. Pairs in pairs hold more.
+pub struct RichPlugins<A, B> { a: A, b: B }
+impl<A: RichPlugin, B: RichPlugin> RichPlugin for RichPlugins<A, B> {
+    fn filter(p: Self, d: RichDoc, t: RichTx) -> bool { RichPlugin.filter(p.a, d, t) && RichPlugin.filter(p.b, d, t) }
+    fn apply(mut p: Self, d: RichDoc, t: RichTx) { RichPlugin.apply(mut p.a, d, t); RichPlugin.apply(mut p.b, d, t) }
+    fn append(mut p: Self, mut d: RichDoc, all: [RichTx]) { RichPlugin.append(mut p.a, mut d, all); RichPlugin.append(mut p.b, mut d, all) }
+    fn decorations(p: Self, d: RichDoc, mut out: Vec<RichDeco>) { RichPlugin.decorations(p.a, d, mut out); RichPlugin.decorations(p.b, d, mut out) }
+    fn view(mut p: Self, d: RichDoc) { RichPlugin.view(mut p.a, d); RichPlugin.view(mut p.b, d) }
+    fn key(mut p: Self, mut d: RichDoc, key: str) -> bool { RichPlugin.key(mut p.a, mut d, key) || RichPlugin.key(mut p.b, mut d, key) }
+    fn text(mut p: Self, mut d: RichDoc, story: u32, from: u32, to: u32, text: str) -> bool { RichPlugin.text(mut p.a, mut d, story, from, to, text) || RichPlugin.text(mut p.b, mut d, story, from, to, text) }
+    fn click(mut p: Self, mut d: RichDoc, c: RichClick) -> bool { RichPlugin.click(mut p.a, mut d, c) || RichPlugin.click(mut p.b, mut d, c) }
+    fn paste(mut p: Self, mut d: RichDoc, x: RichPasted, piece: [RichBlock]) -> bool { RichPlugin.paste(mut p.a, mut d, x, piece) || RichPlugin.paste(mut p.b, mut d, x, piece) }
+    fn drop(mut p: Self, mut d: RichDoc, story: u32, pos: u32, piece: [RichBlock], moved: bool) -> bool { RichPlugin.drop(mut p.a, mut d, story, pos, piece, moved) || RichPlugin.drop(mut p.b, mut d, story, pos, piece, moved) }
+    fn pasted(p: Self, d: RichDoc, mut piece: Vec<RichBlock>) { RichPlugin.pasted(p.a, d, mut piece); RichPlugin.pasted(p.b, d, mut piece) }
+    fn pasted_text(p: Self, d: RichDoc, mut text: str, plain: bool) { RichPlugin.pasted_text(p.a, d, mut text, plain); RichPlugin.pasted_text(p.b, d, mut text, plain) }
+    fn pasted_html(p: Self, d: RichDoc, mut html: str) { RichPlugin.pasted_html(p.a, d, mut html); RichPlugin.pasted_html(p.b, d, mut html) }
+    fn copied(p: Self, d: RichDoc, mut piece: Vec<RichBlock>) { RichPlugin.copied(p.a, d, mut piece); RichPlugin.copied(p.b, d, mut piece) }
+    fn copy_text(p: Self, d: RichDoc, piece: [RichBlock], mut text: str) -> bool { RichPlugin.copy_text(p.a, d, piece, mut text) || RichPlugin.copy_text(p.b, d, piece, mut text) }
+    fn focus(mut p: Self, mut d: RichDoc, on: bool) { RichPlugin.focus(mut p.a, mut d, on); RichPlugin.focus(mut p.b, mut d, on) }
+    fn command(mut p: Self, mut d: RichDoc, name: str, arg: str) -> bool { RichPlugin.command(mut p.a, mut d, name, arg) || RichPlugin.command(mut p.b, mut d, name, arg) }
+    fn can(p: Self, d: RichDoc, name: str, arg: str) -> bool { RichPlugin.can(p.a, d, name, arg) || RichPlugin.can(p.b, d, name, arg) }
+    fn editable(p: Self, d: RichDoc) -> bool { RichPlugin.editable(p.a, d) && RichPlugin.editable(p.b, d) }
+}
+
+/// Makes changes in `body` as one transaction, which the plugins may refuse, follow and add to.
+@inline
+pub fn RichDoc.change<P: RichPlugin>(mut d: RichDoc, mut p: P, body: (mut RichDoc) -> ()) {
+    d.held += 1
+    d.begin(false, 0)
+    body(mut d)
+    d.end()
+    d.held -= 1
+    d.commit(mut p)
+}

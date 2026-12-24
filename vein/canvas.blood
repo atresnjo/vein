@@ -1,0 +1,383 @@
+/// Vector drawing: a canvas records operations as bytes, and the host draws them with Core Graphics only when
+/// those bytes change. Paths are built as in HTML's canvas: begin, move, line, curves, close, then fill, stroke
+/// or clip. Coordinates are points in the node's own space, y down; angles are radians, clockwise.
+namespace vein
+
+/// How a path's inside is decided where it crosses itself.
+@derive(Copy, Eq)
+pub enum Winding { NonZero, EvenOdd }
+@derive(Copy, Eq)
+pub enum Cap { Butt, Round, Square }
+@derive(Copy, Eq)
+pub enum Join { Miter, Round, Bevel }
+
+/// How what is drawn next mixes with what is under it, in Core Graphics' order. A node's own blend (`Filter`)
+/// takes the modes up to `Luminosity` and `PlusDarker`, `PlusLighter`.
+@derive(Copy, Eq)
+pub enum Blend {
+    Normal, Multiply, Screen, Overlay, Darken, Lighten, ColorDodge, ColorBurn, SoftLight, HardLight, Difference, Exclusion
+    Hue, Saturation, Color, Luminosity, Clear, Copy, SourceIn, SourceOut, SourceAtop, DestinationOver, DestinationIn
+    DestinationOut, DestinationAtop, Xor, PlusDarker, PlusLighter
+}
+pub fn blend_code(b: Blend) -> u32 {
+    match b {
+        .Normal => 0, .Multiply => 1, .Screen => 2, .Overlay => 3, .Darken => 4, .Lighten => 5, .ColorDodge => 6, .ColorBurn => 7
+        .SoftLight => 8, .HardLight => 9, .Difference => 10, .Exclusion => 11, .Hue => 12, .Saturation => 13, .Color => 14
+        .Luminosity => 15, .Clear => 16, .Copy => 17, .SourceIn => 18, .SourceOut => 19, .SourceAtop => 20, .DestinationOver => 21
+        .DestinationIn => 22, .DestinationOut => 23, .DestinationAtop => 24, .Xor => 25, .PlusDarker => 26, .PlusLighter => 27
+    }
+}
+
+/// A gradient in a canvas's coordinates: a line from one point to another, a circle around a center, or a
+/// turn around a center that starts at an angle. Its colors are `Stop`s.
+@derive(Copy, Eq)
+pub enum Ramp { Linear(f32, f32, f32, f32), Radial(f32, f32, f32), Conic(f32, f32, f32) }
+
+/// Operations, as the host reads them. 1..6 are the shapes that draw in one call.
+priv const C_BEGIN: u32 = 16
+priv const C_MOVE: u32 = 17
+priv const C_LINE: u32 = 18
+priv const C_QUAD: u32 = 19
+priv const C_CUBIC: u32 = 20
+priv const C_ARC: u32 = 21
+priv const C_CLOSE: u32 = 22
+priv const C_RECT: u32 = 23
+priv const C_ROUND: u32 = 24
+priv const C_ELLIPSE: u32 = 25
+priv const C_FILL: u32 = 30
+priv const C_STROKE: u32 = 31
+priv const C_CLIP: u32 = 32
+priv const C_GRADIENT: u32 = 33
+priv const C_ERASE: u32 = 34
+priv const C_WIDTH: u32 = 40
+priv const C_CAP: u32 = 41
+priv const C_JOIN: u32 = 42
+priv const C_MITER: u32 = 43
+priv const C_DASH: u32 = 44
+priv const C_SAVE: u32 = 50
+priv const C_RESTORE: u32 = 51
+priv const C_TRANSLATE: u32 = 52
+priv const C_SCALE: u32 = 53
+priv const C_ROTATE: u32 = 54
+priv const C_TRANSFORM: u32 = 55
+priv const C_ALPHA: u32 = 56
+priv const C_SHADOW: u32 = 57
+priv const C_BLEND: u32 = 58
+priv const C_TEXT: u32 = 60
+priv const C_IMAGE: u32 = 61
+priv const C_GLYPH: u32 = 62
+
+/// Vector drawing in the node's own coordinates.
+pub struct Canvas { out: std.bytes.Bytes }
+priv fn Canvas.f(mut c: Canvas, n: f32) { c.out.push_u32_le(n.to_bits()) }
+priv fn Canvas.u(mut c: Canvas, n: u32) { c.out.push_u32_le(n) }
+priv fn Canvas.c(mut c: Canvas, color: Color) { c.out.push_u32_le(color.light); c.out.push_u32_le(color.dark) }
+priv fn Canvas.op(mut c: Canvas, op: u32, color: Color) { c.u(op); c.c(color) }
+priv fn Canvas.s(mut c: Canvas, s: str) {
+    c.u(s.len().to_u32()); c.out.push_str(s)
+    let pad = (4 - s.len() % 4) % 4
+    for _ in 0..pad { c.out.push_byte(0) }
+}
+priv fn Canvas.stops(mut c: Canvas, stops: [Stop]) {
+    c.u(stops.len().to_u32())
+    for i in 0..stops.len() { c.c(stops[i].color); c.f(stop_at(stops, i)) }
+}
+
+// Shapes that draw in one call
+
+pub fn Canvas.line(mut c: Canvas, x0: f32, y0: f32, x1: f32, y1: f32, w: f32, color: Color) {
+    c.op(1, color); c.f(w); c.f(x0); c.f(y0); c.f(x1); c.f(y1)
+}
+/// A filled disc.
+pub fn Canvas.dot(mut c: Canvas, x: f32, y: f32, r: f32, color: Color) { c.op(2, color); c.f(r); c.f(x); c.f(y); c.f(0.0); c.f(0.0) }
+/// An S-curve that leaves and arrives vertically.
+pub fn Canvas.curve(mut c: Canvas, x0: f32, y0: f32, x1: f32, y1: f32, w: f32, color: Color) {
+    c.op(3, color); c.f(w); c.f(x0); c.f(y0); c.f(x1); c.f(y1)
+}
+/// Sideways from the first point, then a rounded corner and straight to the second.
+pub fn Canvas.elbow(mut c: Canvas, x0: f32, y0: f32, x1: f32, y1: f32, w: f32, color: Color) {
+    c.op(6, color); c.f(w); c.f(x0); c.f(y0); c.f(x1); c.f(y1)
+}
+/// An arc of `from`..`to` turns, clockwise from the top.
+pub fn Canvas.arc(mut c: Canvas, x: f32, y: f32, r: f32, w: f32, from: f32, to: f32, color: Color) {
+    c.op(4, color); c.f(w); c.f(x); c.f(y); c.f(from); c.f(to); c.f(r)
+}
+/// A filled rectangle with rounded corners.
+pub fn Canvas.fill(mut c: Canvas, x: f32, y: f32, w: f32, h: f32, radius: f32, color: Color) {
+    c.op(5, color); c.f(radius); c.f(x); c.f(y); c.f(w); c.f(h)
+}
+/// Makes a rectangle transparent again.
+pub fn Canvas.erase(mut c: Canvas, x: f32, y: f32, w: f32, h: f32) { c.u(C_ERASE); c.f(x); c.f(y); c.f(w); c.f(h) }
+
+// The path
+
+/// Starts a new path, forgetting the one before.
+pub fn Canvas.begin(mut c: Canvas) { c.u(C_BEGIN) }
+pub fn Canvas.move_to(mut c: Canvas, x: f32, y: f32) { c.u(C_MOVE); c.f(x); c.f(y) }
+pub fn Canvas.line_to(mut c: Canvas, x: f32, y: f32) { c.u(C_LINE); c.f(x); c.f(y) }
+/// A quadratic curve pulled toward `cx`, `cy`.
+pub fn Canvas.quad_to(mut c: Canvas, cx: f32, cy: f32, x: f32, y: f32) { c.u(C_QUAD); c.f(cx); c.f(cy); c.f(x); c.f(y) }
+/// A cubic curve with two control points.
+pub fn Canvas.cubic_to(mut c: Canvas, ax: f32, ay: f32, bx: f32, by: f32, x: f32, y: f32) { c.u(C_CUBIC); c.f(ax); c.f(ay); c.f(bx); c.f(by); c.f(x); c.f(y) }
+/// An arc around `x`, `y` from angle `from` to `to`, counterclockwise when `back`; joined to the path by a line.
+pub fn Canvas.arc_to(mut c: Canvas, x: f32, y: f32, r: f32, from: f32, to: f32, back: bool) {
+    c.u(C_ARC); c.f(x); c.f(y); c.f(r); c.f(from); c.f(to); c.u(if back { 1 } else { 0 })
+}
+pub fn Canvas.rect(mut c: Canvas, x: f32, y: f32, w: f32, h: f32) { c.u(C_RECT); c.f(x); c.f(y); c.f(w); c.f(h) }
+pub fn Canvas.round_rect(mut c: Canvas, x: f32, y: f32, w: f32, h: f32, r: f32) { c.u(C_ROUND); c.f(x); c.f(y); c.f(w); c.f(h); c.f(r) }
+pub fn Canvas.ellipse(mut c: Canvas, x: f32, y: f32, rx: f32, ry: f32) { c.u(C_ELLIPSE); c.f(x); c.f(y); c.f(rx); c.f(ry) }
+/// Back to where the figure started.
+pub fn Canvas.close(mut c: Canvas) { c.u(C_CLOSE) }
+/// Adds a path built beforehand, which can also be hit tested.
+pub fn Canvas.path(mut c: Canvas, p: Path) {
+    let i: u64 = 0
+    while i < p.ops.len() {
+        let op = p.ops[i].to_bits()
+        let n = path_args(op)
+        c.u(op)
+        for k in 0..n { c.f(p.ops[i + 1 + k]) }
+        if op == C_ARC { c.u(p.ops[i + 6].to_bits()) }
+        i += 1 + n + (if op == C_ARC { 1 } else { 0 })
+    }
+}
+
+/// Fills the path.
+pub fn Canvas.fill_path(mut c: Canvas, color: Color, rule: Winding) { c.op(C_FILL, color); c.u(if rule == .EvenOdd { 1 } else { 0 }) }
+/// Strokes the path with the line set by `line`, `dash` and their defaults (1 point, butt caps, miter joins).
+pub fn Canvas.stroke_path(mut c: Canvas, color: Color) { c.op(C_STROKE, color) }
+/// Draws only inside the path from now until the next `restore`.
+pub fn Canvas.clip_path(mut c: Canvas, rule: Winding) { c.u(C_CLIP); c.u(if rule == .EvenOdd { 1 } else { 0 }) }
+/// Fills the path, or the outline its stroke would draw, with a gradient.
+pub fn Canvas.gradient(mut c: Canvas, r: Ramp, stops: [Stop], stroke: bool) {
+    c.u(C_GRADIENT); c.u(if stroke { 1 } else { 0 })
+    match r {
+        .Linear(x0, y0, x1, y1) => { c.u(0); c.f(x0); c.f(y0); c.f(x1); c.f(y1) }
+        .Radial(x, y, radius) => { c.u(1); c.f(x); c.f(y); c.f(radius); c.f(0.0) }
+        .Conic(x, y, from) => { c.u(2); c.f(x); c.f(y); c.f(from); c.f(0.0) }
+    }
+    c.stops(stops)
+}
+
+// The drawing state, kept by `save` and given back by `restore`
+
+/// How strokes look from here on.
+pub fn Canvas.line_style(mut c: Canvas, width: f32, cap: Cap, join: Join) {
+    c.u(C_WIDTH); c.f(width)
+    c.u(C_CAP); c.u(match cap { .Butt => 0, .Round => 1, .Square => 2 })
+    c.u(C_JOIN); c.u(match join { .Miter => 0, .Round => 1, .Bevel => 2 })
+}
+/// How far a miter join may reach, in line widths.
+pub fn Canvas.miter(mut c: Canvas, limit: f32) { c.u(C_MITER); c.f(limit) }
+/// Dashes and gaps in turn, starting `phase` into the pattern; none is a solid line.
+pub fn Canvas.dash(mut c: Canvas, phase: f32, lengths: [f32]) {
+    c.u(C_DASH); c.f(phase); c.u(lengths.len().to_u32())
+    for n in lengths { c.f(n) }
+}
+pub fn Canvas.save(mut c: Canvas) { c.u(C_SAVE) }
+pub fn Canvas.restore(mut c: Canvas) { c.u(C_RESTORE) }
+pub fn Canvas.translate(mut c: Canvas, x: f32, y: f32) { c.u(C_TRANSLATE); c.f(x); c.f(y) }
+pub fn Canvas.scale(mut c: Canvas, x: f32, y: f32) { c.u(C_SCALE); c.f(x); c.f(y) }
+pub fn Canvas.rotate(mut c: Canvas, angle: f32) { c.u(C_ROTATE); c.f(angle) }
+/// Multiplies the transform by the matrix `a b c d tx ty`.
+pub fn Canvas.transform(mut c: Canvas, a: f32, b: f32, cc: f32, d: f32, tx: f32, ty: f32) {
+    c.u(C_TRANSFORM); c.f(a); c.f(b); c.f(cc); c.f(d); c.f(tx); c.f(ty)
+}
+/// The opacity of what is drawn next, 0..1.
+pub fn Canvas.alpha(mut c: Canvas, a: f32) { c.u(C_ALPHA); c.f(a) }
+/// A shadow under what is drawn next; a clear color ends it.
+pub fn Canvas.shadow(mut c: Canvas, color: Color, x: f32, y: f32, blur: f32) { c.op(C_SHADOW, color); c.f(x); c.f(y); c.f(blur) }
+pub fn Canvas.blend(mut c: Canvas, b: Blend) { c.u(C_BLEND); c.u(blend_code(b)) }
+
+// Text and images
+
+/// One line of text whose top is at `y`; `align` puts `x` at its start, middle or end. Longer than `max_w`
+/// (when above 0) it is cut short with an ellipsis.
+pub fn Canvas.text(mut c: Canvas, text: str, x: f32, y: f32, f: Font, color: Color, align: Align, max_w: f32) {
+    c.op(C_TEXT, color); c.f(x); c.f(y); c.f(f.size); c.u(f.weight); c.u(if f.mono { 1 } else { 0 }); c.u(match align { .Center => 1, .End => 2, _ => 0 }); c.f(max_w)
+    c.s(text)
+}
+/// An image from the app's bundle or asset catalog by name, an SF Symbol as `"sf:name"` in `LABEL`, or a file by
+/// its full path, stretched over the rectangle.
+pub fn Canvas.image(mut c: Canvas, name: str, x: f32, y: f32, w: f32, h: f32) { c.u(C_IMAGE); c.f(x); c.f(y); c.f(w); c.f(h); c.s(name) }
+
+/// One glyph of the font family `family` (`"STIX Two Math"`) at `size` points, standing on `x`, `y`: the glyph of `glyph`
+/// when that is one character (in the system's own font where the family lacks it), else the glyph of that name in the
+/// font, for those without a character of their own.
+pub fn Canvas.glyph(mut c: Canvas, family: str, glyph: str, x: f32, y: f32, size: f32, color: Color) {
+    c.op(C_GLYPH, color); c.f(x); c.f(y); c.f(size); c.s(family); c.s(glyph)
+}
+
+/// Draws `draw` into a leaf. It is drawn again only when its operations or its size change.
+@inline
+pub fn View.canvas<Msg>(mut v: View<Msg>, s: Style, draw: (mut Canvas) -> ()) {
+    let i = put(mut v, "", K_CANVAS, .Leaf, s)
+    let at = v.frame.data.len()
+    let c = Canvas { out: std.mem.replace(mut v.frame.data, std.bytes.Bytes.new()) }
+    draw(mut c)
+    let Canvas { out } = move c
+    v.frame.data = move out
+    v.frame.nodes[i].data_at = at.to_u32()
+    v.frame.nodes[i].data_len = (v.frame.data.len() - at).to_u32()
+}
+
+/// For a leaf without text, such as a canvas, among words or in a row whose children line up by baseline: how far
+/// under its top it stands on the line, instead of on its lower edge. Bytes: points.
+pub const FACET_STANDS: u32 = 440
+pub fn View.stands<Msg>(mut v: View<Msg>, at: f32) { v.facet(here(v), FACET_STANDS) { mut o => put_f32(mut o, at) } }
+
+/// For a canvas: where it is one path that is filled, stroked or both with plain colors, the host keeps it as a
+/// shape layer, and a new path with as many points travels to its place over `secs` (at once under Reduce Motion).
+/// Bytes: secs.
+pub fn View.morph<Msg>(mut v: View<Msg>, secs: f32) { v.facet(here(v), FACET_MORPH) { mut o => put_f32(mut o, secs) } }
+
+// Paths that can be kept and hit tested
+
+/// A path built once, to draw with `Canvas.path` and to find under the pointer with `contains` and `touches`.
+pub struct Path { ops: Vec<f32> }
+pub fn Path.new() -> Path { Path { ops: [] } }
+priv fn Path.op(mut p: Path, op: u32) { p.ops.push(std.f32.from_bits(op)) }
+pub fn Path.move_to(mut p: Path, x: f32, y: f32) { p.op(C_MOVE); p.ops.push(x); p.ops.push(y) }
+pub fn Path.line_to(mut p: Path, x: f32, y: f32) { p.op(C_LINE); p.ops.push(x); p.ops.push(y) }
+pub fn Path.quad_to(mut p: Path, cx: f32, cy: f32, x: f32, y: f32) { p.op(C_QUAD); p.ops.push(cx); p.ops.push(cy); p.ops.push(x); p.ops.push(y) }
+pub fn Path.cubic_to(mut p: Path, ax: f32, ay: f32, bx: f32, by: f32, x: f32, y: f32) {
+    p.op(C_CUBIC); p.ops.push(ax); p.ops.push(ay); p.ops.push(bx); p.ops.push(by); p.ops.push(x); p.ops.push(y)
+}
+pub fn Path.arc_to(mut p: Path, x: f32, y: f32, r: f32, from: f32, to: f32, back: bool) {
+    p.op(C_ARC); p.ops.push(x); p.ops.push(y); p.ops.push(r); p.ops.push(from); p.ops.push(to); p.op(if back { 1 } else { 0 })
+}
+pub fn Path.rect(mut p: Path, x: f32, y: f32, w: f32, h: f32) { p.op(C_RECT); p.ops.push(x); p.ops.push(y); p.ops.push(w); p.ops.push(h) }
+pub fn Path.round_rect(mut p: Path, x: f32, y: f32, w: f32, h: f32, r: f32) { p.op(C_ROUND); p.ops.push(x); p.ops.push(y); p.ops.push(w); p.ops.push(h); p.ops.push(r) }
+pub fn Path.ellipse(mut p: Path, x: f32, y: f32, rx: f32, ry: f32) { p.op(C_ELLIPSE); p.ops.push(x); p.ops.push(y); p.ops.push(rx); p.ops.push(ry) }
+pub fn Path.close(mut p: Path) { p.op(C_CLOSE) }
+
+priv fn path_args(op: u32) -> u64 {
+    if op == C_MOVE || op == C_LINE { 2 } else if op == C_QUAD || op == C_RECT || op == C_ELLIPSE { 4 } else if op == C_CUBIC { 6 }
+    else if op == C_ARC { 5 } else if op == C_ROUND { 5 } else { 0 }
+}
+
+/// Whether the point is inside the filled path.
+pub fn Path.contains(p: Path, x: f32, y: f32, rule: Winding) -> bool {
+    let flat = p.flatten()
+    let winding: i64 = 0
+    walk_segments(flat) { ax, ay, bx, by =>
+        if (ay <= y) != (by <= y) {
+            let cross = ax + (y - ay) / (by - ay) * (bx - ax)
+            if cross > x { winding += if by > ay { 1 } else { -1 } }
+        }
+    }
+    if rule == .EvenOdd { winding % 2 != 0 } else { winding != 0 }
+}
+
+/// Whether the point is on the path's stroke of `width`, with round joins and without dashes.
+pub fn Path.touches(p: Path, x: f32, y: f32, width: f32) -> bool {
+    let flat = p.flatten()
+    let reach = width * 0.5
+    let near = false
+    walk_segments(flat) { ax, ay, bx, by =>
+        let dx = bx - ax
+        let dy = by - ay
+        let len = dx * dx + dy * dy
+        let t = if len > 0.0 { std.f32.clamp(((x - ax) * dx + (y - ay) * dy) / len, 0.0, 1.0) } else { 0.0 }
+        if std.f32.hypot(ax + t * dx - x, ay + t * dy - y) <= reach { near = true }
+    }
+    near
+}
+
+/// Calls `visit` with each straight segment of a flattened path, closing every figure.
+@inline
+priv fn walk_segments(flat: Vec<f32>, visit: (f32, f32, f32, f32) -> ()) {
+    let i: u64 = 0
+    while i < flat.len() {
+        let n = flat[i].to_u64()
+        let first = i + 1
+        for k in 0..n {
+            let a = first + k * 2
+            let b = if k + 1 < n { a + 2 } else { first }
+            visit(flat[a], flat[a + 1], flat[b], flat[b + 1])
+        }
+        i = first + n * 2
+    }
+}
+
+/// The path as figures of straight segments: each is its point count, then its points.
+pub fn Path.flatten(p: Path) -> Vec<f32> {
+    let out: Vec<f32> = []
+    let start: u64 = 0
+    let x: f32 = 0.0
+    let y: f32 = 0.0
+    let i: u64 = 0
+    while i < p.ops.len() {
+        let op = p.ops[i].to_bits()
+        let a = i + 1
+        if op == C_MOVE || (out.len() == 0 && op != C_CLOSE && op != C_RECT && op != C_ROUND && op != C_ELLIPSE) {
+            start = figure(mut out)
+            if op == C_MOVE { x = p.ops[a]; y = p.ops[a + 1]; point(mut out, start, x, y) }
+        }
+        if op == C_LINE { x = p.ops[a]; y = p.ops[a + 1]; point(mut out, start, x, y) }
+        else if op == C_QUAD {
+            for s in 1..17 {
+                let t = s.to_f32() / 16.0
+                let u = 1.0 - t
+                point(mut out, start, u * u * x + 2.0 * u * t * p.ops[a] + t * t * p.ops[a + 2], u * u * y + 2.0 * u * t * p.ops[a + 1] + t * t * p.ops[a + 3])
+            }
+            x = p.ops[a + 2]; y = p.ops[a + 3]
+        } else if op == C_CUBIC {
+            for s in 1..17 {
+                let t = s.to_f32() / 16.0
+                let u = 1.0 - t
+                let px = u * u * u * x + 3.0 * u * u * t * p.ops[a] + 3.0 * u * t * t * p.ops[a + 2] + t * t * t * p.ops[a + 4]
+                let py = u * u * u * y + 3.0 * u * u * t * p.ops[a + 1] + 3.0 * u * t * t * p.ops[a + 3] + t * t * t * p.ops[a + 5]
+                point(mut out, start, px, py)
+            }
+            x = p.ops[a + 4]; y = p.ops[a + 5]
+        } else if op == C_ARC {
+            let cx = p.ops[a]
+            let cy = p.ops[a + 1]
+            let r = p.ops[a + 2]
+            let from = p.ops[a + 3]
+            let to = p.ops[a + 4]
+            let back = p.ops[a + 5].to_bits() != 0
+            let sweep = arc_sweep(from, to, back)
+            for s in 0..33 {
+                let t = from + sweep * s.to_f32() / 32.0
+                x = cx + r * std.f32.cos(t); y = cy + r * std.f32.sin(t)
+                point(mut out, start, x, y)
+            }
+        } else if op == C_RECT || op == C_ROUND {
+            let rx = p.ops[a]
+            let ry = p.ops[a + 1]
+            let w = p.ops[a + 2]
+            let h = p.ops[a + 3]
+            let r = if op == C_ROUND { std.f32.max(0.0, std.f32.min(p.ops[a + 4], std.f32.min(w, h) * 0.5)) } else { 0.0 }
+            start = figure(mut out)
+            // Corners clockwise from the top right, each a quarter turn around its center.
+            for k in 0..4 {
+                let cx = if k == 0 || k == 1 { rx + w - r } else { rx + r }
+                let cy = if k == 1 || k == 2 { ry + h - r } else { ry + r }
+                for s in 0..9 {
+                    let t = (k.to_f32() - 1.0 + s.to_f32() / 8.0) * std.f32.HALF_PI
+                    point(mut out, start, cx + r * std.f32.cos(t), cy + r * std.f32.sin(t))
+                }
+            }
+            x = rx; y = ry
+        } else if op == C_ELLIPSE {
+            start = figure(mut out)
+            for s in 0..48 {
+                let t = s.to_f32() / 48.0 * 2.0 * std.f32.PI
+                point(mut out, start, p.ops[a] + p.ops[a + 2] * std.f32.cos(t), p.ops[a + 1] + p.ops[a + 3] * std.f32.sin(t))
+            }
+        } else if op == C_CLOSE && start < out.len() {
+            x = out[start + 1]; y = out[start + 2]
+        }
+        i = a + path_args(op) + (if op == C_ARC { 1 } else { 0 })
+    }
+    out
+}
+priv fn figure(mut out: Vec<f32>) -> u64 { out.push(0.0); out.len() - 1 }
+priv fn point(mut out: Vec<f32>, start: u64, x: f32, y: f32) { out.push(x); out.push(y); out[start] = out[start] + 1.0 }
+/// The angle an arc turns through, as Core Graphics draws it.
+priv fn arc_sweep(from: f32, to: f32, back: bool) -> f32 {
+    let full = 2.0 * std.f32.PI
+    let d = to - from
+    if back { if d <= -full { -full } else { -std.f32.rem_euclid(-d, full) } } else { if d >= full { full } else { std.f32.rem_euclid(d, full) } }
+}

@@ -1,0 +1,380 @@
+/// `View` describes one frame. An event replays the same function with the event in hand, and the
+/// node it belongs to answers with its message, so no handler is ever stored.
+namespace vein
+
+@derive(Copy, Eq)
+pub enum Ev { None, Tap, Double, Text, Submit, Toggle, Pick, Drag, Close, Change, Custom }
+
+pub struct View<Msg> {
+    frame: Frame
+    env: Env
+    open: Vec<u32>
+    counts: Vec<u32>
+    scrolls: Scrolls
+    /// The node an event is for, and what happened to it.
+    target: u64
+    ev: Ev
+    ev_text: str
+    ev_a: f32
+    ev_b: f32
+    /// The node whose menu was asked for last.
+    menu_at: u64
+    /// How many menus were asked for, so that each one is made anew, in order.
+    menus: u64
+    /// For `.Custom`: which event (`ON_*`, or a component's own code) and its bytes.
+    ev_code: u32
+    ev_body: std.bytes.Bytes
+    /// The node added or closed last, which `on_last` speaks about.
+    last: u64
+    /// Messages for `on`, in order.
+    queue: Vec<Msg>
+    /// What the framework remembers for each node, by id. See local.blood.
+    locals: Map<u64, Local>
+    touched: bool
+    stamp: u32
+    late: Vec<Late>
+    out: std.bytes.Bytes
+    twins: Twins
+}
+
+/// Buffers a view borrows from the runtime and gives back, so a warm frame allocates nothing.
+pub struct Desk { frame: Frame, open: Vec<u32>, counts: Vec<u32>, twins: Twins }
+pub fn Desk.new() -> Desk { Desk { frame: Frame.new(), open: [], counts: [], twins: Twins.new() } }
+
+/// What a view borrows from the runtime besides the frame.
+pub struct Bag<Msg> { scrolls: Scrolls, locals: Map<u64, Local>, queue: Vec<Msg>, late: Vec<Late>, out: std.bytes.Bytes, body: std.bytes.Bytes }
+pub fn Bag.new<Msg>() -> Bag<Msg> {
+    Bag<Msg> { scrolls: Scrolls.new(), locals: Map.new(), queue: [], late: [], out: std.bytes.Bytes.new(), body: std.bytes.Bytes.new() }
+}
+
+pub fn View.start<Msg>(move desk: Desk, move bag: Bag<Msg>, env: Env) -> View<Msg> {
+    let Desk { frame, open, counts, twins } = move desk
+    let f = move frame
+    f.clear()
+    let Bag { scrolls, locals, queue, late, out, body } = move bag
+    View<Msg> {
+        frame: move f, env, open: move open, counts: move counts, scrolls: move scrolls
+        target: 0, ev: .None, ev_text: "", ev_a: 0.0, ev_b: 0.0, menu_at: 0, menus: 0
+        ev_code: 0, ev_body: move body, last: 0, queue: move queue, locals: move locals, touched: false, stamp: 0, late: move late, out: move out, twins: move twins
+    }
+}
+
+pub fn key_hash(key: str) -> u64 { std.hash.wyhash(key, 7) | 1 }
+
+/// Adds a node under the open container. An empty key is numbered by position.
+pub fn put<Msg>(mut v: View<Msg>, key: str, kind: u32, flow: Flow, s: Style) -> u64 {
+    let i = v.frame.nodes.len()
+    let depth = v.open.len()
+    let parent: u32 = 0xFFFF_FFFF
+    let seed: u64 = 1
+    let k: u64 = 0
+    if depth > 0 {
+        parent = v.open[depth - 1]
+        seed = v.frame.nodes[parent.to_u64()].id
+        k = (v.counts[depth - 1].to_u64() + 1) << 1
+        v.counts[depth - 1] += 1
+    }
+    if key.len() > 0 { k = key_hash(key); v.twins.name(k, key) }
+    add(mut v, k, seed, parent, kind, flow, s)
+    if kind == K_SCROLL { tell_scroll_id(mut v, i) }
+    if v.frame.turned && directed(v, i) { tell_dir(mut v, i) }
+    i
+}
+
+/// The id of a node of `kind` with this key's number, in the node `seed`.
+priv fn node_id(seed: u64, k: u64, kind: u32) -> u64 { std.hash.wymix(seed ^ 0x9E37_79B9_7F4A_7C15, k ^ (kind.to_u64() << 56)) | 1 }
+
+priv fn add<Msg>(mut v: View<Msg>, k: u64, seed: u64, parent: u32, kind: u32, flow: Flow, s: Style) {
+    let i = v.frame.nodes.len()
+    let id = node_id(seed, k, kind)
+    let rtl = dir_of(v, s.dir, parent)
+    // A canvas is drawn from the left, and hears the pointer where it is drawn.
+    if kind == K_CANVAS { rtl = false }
+    if rtl { v.frame.turned = true }
+    v.last = i
+    v.frame.nodes.push(Node {
+        id, key: k, kind, flow, parent, end: (i + 1).to_u32()
+        text_at: v.frame.text.len().to_u32(), data_at: v.frame.data.len().to_u32(), style: s, rtl
+    })
+}
+
+pub fn enter<Msg>(mut v: View<Msg>, i: u64) { v.open.push(i.to_u32()); v.counts.push(0) }
+pub fn leave<Msg>(mut v: View<Msg>) {
+    let last = v.open.len() - 1
+    let i = v.open[last].to_u64()
+    v.open.truncate(last)
+    v.counts.truncate(last)
+    v.frame.nodes[i].end = v.frame.nodes.len().to_u32()
+    v.last = i
+}
+
+pub fn say<Msg>(mut v: View<Msg>, i: u64, text: str) {
+    v.frame.nodes[i].text_at = v.frame.text.len().to_u32()
+    v.frame.nodes[i].text_len = text.len().to_u32()
+    v.frame.text.push_str(text)
+}
+
+priv fn hit<Msg>(v: View<Msg>, i: u64, ev: Ev) -> bool { v.ev == ev && v.target == v.frame.nodes[i].id }
+
+// Containers
+
+@inline
+pub fn View.col<Msg>(mut v: View<Msg>, key: str, s: Style, body: (mut View<Msg>) -> ()) {
+    let i = put(mut v, key, K_BOX, .Col, s)
+    enter(mut v, i); body(mut v); leave(mut v)
+}
+
+@inline
+pub fn View.row<Msg>(mut v: View<Msg>, key: str, s: Style, body: (mut View<Msg>) -> ()) {
+    let i = put(mut v, key, K_BOX, .Row, s)
+    enter(mut v, i); body(mut v); leave(mut v)
+}
+
+@inline
+pub fn View.stack<Msg>(mut v: View<Msg>, key: str, s: Style, body: (mut View<Msg>) -> ()) {
+    let i = put(mut v, key, K_BOX, .Stack, s)
+    enter(mut v, i); body(mut v); leave(mut v)
+}
+
+/// A column over the platform's translucent sidebar or bar material.
+@inline
+pub fn View.material<Msg>(mut v: View<Msg>, key: str, s: Style, body: (mut View<Msg>) -> ()) {
+    let i = put(mut v, key, K_MATERIAL, .Col, s)
+    enter(mut v, i); body(mut v); leave(mut v)
+}
+
+/// A native scroll view around a column.
+@inline
+pub fn View.scroll<Msg>(mut v: View<Msg>, key: str, s: Style, body: (mut View<Msg>) -> ()) {
+    let i = put(mut v, key, K_SCROLL, .Col, s)
+    enter(mut v, i); body(mut v); leave(mut v)
+}
+
+/// A native scroll view around a row, which scrolls sideways.
+@inline
+pub fn View.scroll_x<Msg>(mut v: View<Msg>, key: str, s: Style, body: (mut View<Msg>) -> ()) {
+    let i = put(mut v, key, K_SCROLL, .Row, s)
+    enter(mut v, i); body(mut v); leave(mut v)
+}
+
+/// A sheet over the window while it is described: UIKit's sheet on iOS, a window sheet on macOS.
+@inline
+pub fn View.sheet<Msg>(mut v: View<Msg>, key: str, s: Style, move close: Msg, body: (mut View<Msg>) -> ()) {
+    let i = put(mut v, key, K_SHEET, .Col, s)
+    if hit(v, i, .Close) { v.queue.push(move close) }
+    enter(mut v, i); body(mut v); leave(mut v)
+}
+
+// Interaction, for the container being described
+
+pub fn here<Msg>(v: View<Msg>) -> u64 { v.open[v.open.len() - 1].to_u64() }
+
+pub fn View.on_tap<Msg>(mut v: View<Msg>, move msg: Msg) {
+    let i = here(v)
+    v.frame.nodes[i].flags |= F_TAP
+    if hit(v, i, .Tap) { v.queue.push(move msg) }
+}
+
+pub const SHIFT: u32 = 1
+pub const COMMAND: u32 = 2
+pub const OPTION: u32 = 4
+
+/// `on_tap` for a control: it counts on release, by keyboard and by assistive technology.
+pub fn View.on_press<Msg>(mut v: View<Msg>, move msg: Msg) {
+    let i = here(v)
+    v.frame.nodes[i].flags |= F_TAP | F_PRESS
+    if hit(v, i, .Tap) { v.queue.push(move msg) }
+}
+
+/// Whether this container is being pressed now, for components that handle it themselves.
+pub fn View.pressed_now<Msg>(mut v: View<Msg>) -> bool {
+    let i = here(v)
+    v.frame.nodes[i].flags |= F_TAP | F_PRESS
+    hit(v, i, .Tap)
+}
+
+/// `on_tap` that is told which modifier keys were held: `SHIFT`, `COMMAND` and `OPTION`, added up.
+@inline
+pub fn View.on_tap_with<Msg>(mut v: View<Msg>, to: u32 -> Msg) {
+    let i = here(v)
+    v.frame.nodes[i].flags |= F_TAP
+    if hit(v, i, .Tap) { v.queue.push(to(v.ev_a.to_u32())) }
+}
+
+pub fn View.on_double<Msg>(mut v: View<Msg>, move msg: Msg) {
+    let i = here(v)
+    v.frame.nodes[i].flags |= F_DOUBLE
+    if hit(v, i, .Double) { v.queue.push(move msg) }
+}
+
+/// Reports horizontal movement in points while the pointer drags this container, away from the side it starts from.
+@inline
+pub fn View.on_drag<Msg>(mut v: View<Msg>, to: f32 -> Msg) {
+    let i = here(v)
+    v.frame.nodes[i].flags |= F_DRAG
+    if hit(v, i, .Drag) { v.queue.push(to(if v.frame.nodes[i].rtl { -v.ev_a } else { v.ev_a })) }
+}
+
+/// `on_drag` for vertical movement.
+@inline
+pub fn View.on_drag_y<Msg>(mut v: View<Msg>, to: f32 -> Msg) {
+    let i = here(v)
+    v.frame.nodes[i].flags |= F_DRAG | F_DRAG_Y
+    if hit(v, i, .Drag) { v.queue.push(to(v.ev_a)) }
+}
+
+/// Lets this container move the macOS window, as a title bar does.
+pub fn View.window_drag<Msg>(mut v: View<Msg>) { let i = here(v); v.frame.nodes[i].flags |= F_WINDOW_DRAG }
+
+/// This container's context menu. On macOS `body` runs only once the menu is asked for, so a long
+/// list pays nothing for the menus of its rows.
+@inline
+pub fn View.menu<Msg>(mut v: View<Msg>, body: (mut View<Msg>) -> ()) {
+    let i = here(v)
+    v.frame.nodes[i].flags |= F_MENU
+    if v.frame.nodes[i].rtl && !directed(v, i) { tell_dir(mut v, i) }
+    if v.menu_at == v.frame.nodes[i].id || v.env.platform == .Ios { body(mut v) }
+}
+
+/// An entry in this container's context menu, `"symbol|Title"`; `"-"` is a line.
+pub fn View.menu_item<Msg>(mut v: View<Msg>, title: str, move msg: Msg) {
+    let i = put(mut v, if title == "-" { "" } else { title }, K_MENU_ITEM, .Leaf, Style {})
+    v.frame.nodes[i].id ^= v.menus << 1
+    say_symbol(mut v, i, title, false)
+    if hit(v, i, .Tap) { v.queue.push(move msg) }
+}
+
+/// A menu bar entry with a shortcut such as `"cmd+shift+p"`, `"up"` or `""`. Without a menu it is
+/// only a shortcut. One with no modifier, or only Shift, never steals from typing.
+pub fn View.command<Msg>(mut v: View<Msg>, menu: str, title: str, shortcut: str, move msg: Msg) {
+    let i = put(mut v, title, K_COMMAND, .Leaf, Style {})
+    say(mut v, i, title)
+    v.frame.data.push_str(menu); v.frame.data.push_byte('\n'); v.frame.data.push_str(shortcut)
+    v.frame.nodes[i].data_len = (menu.len() + shortcut.len() + 1).to_u32()
+    if hit(v, i, .Tap) { v.queue.push(move msg) }
+}
+
+pub const CHANGED_FILES: u32 = 1
+pub const CHANGED_GIT: u32 = 2
+
+/// Control and Option were both let go.
+pub const CHANGED_KEYS: u32 = 4
+
+/// Sent when the app comes to the front (0), when keys are let go, and when a watched folder changes:
+/// what changed (`CHANGED_*`) and the folder's position in the last `watch`.
+@inline
+pub fn View.on_change<Msg>(mut v: View<Msg>, to: (u32, u64) -> Msg) {
+    if v.ev == .Change { v.queue.push(to(v.ev_a.to_u32(), v.ev_b.to_u64())) }
+}
+
+// Leaves
+
+pub fn View.text<Msg>(mut v: View<Msg>, text: str, s: Style) {
+    let i = put(mut v, "", K_TEXT, .Leaf, s)
+    say(mut v, i, text)
+}
+
+/// Text from bytes that are already UTF-8, without building a `str`.
+pub fn View.text_bytes<Msg>(mut v: View<Msg>, text: [u8], s: Style, spans: [Span]) {
+    let i = put(mut v, "", K_TEXT, .Leaf, s)
+    v.frame.nodes[i].text_len = text.len().to_u32()
+    v.frame.text.push_bytes(text)
+    for p in spans {
+        v.frame.data.push_u32_le(p.at); v.frame.data.push_u32_le(p.len)
+        v.frame.data.push_u32_le(p.fg.light); v.frame.data.push_u32_le(p.fg.dark)
+        v.frame.data.push_u32_le(p.bg.light); v.frame.data.push_u32_le(p.bg.dark)
+        v.frame.data.push_u32_le(p.weight | (if p.italic { SPAN_ITALIC } else { 0 }))
+    }
+    v.frame.nodes[i].data_len = (spans.len() * 28).to_u32()
+}
+
+pub fn View.rich<Msg>(mut v: View<Msg>, text: str, s: Style, spans: [Span]) { v.text_bytes(text, s, spans) }
+
+/// An SF Symbol, sized by `style.font`. One named `.forward` or `.backward`, such as `chevron.forward`, points
+/// where the text runs; `.right` and `.left` always point there.
+pub fn View.icon<Msg>(mut v: View<Msg>, symbol: str, s: Style) {
+    let i = put(mut v, "", K_ICON, .Leaf, s)
+    say_symbol(mut v, i, symbol, true)
+}
+
+pub fn View.space<Msg>(mut v: View<Msg>) { let _ = put(mut v, "", K_BOX, .Leaf, Style { w: .Fill }) }
+pub fn View.rect<Msg>(mut v: View<Msg>, s: Style) { let _ = put(mut v, "", K_BOX, .Leaf, s) }
+pub fn View.spinner<Msg>(mut v: View<Msg>) { let _ = put(mut v, "", K_SPINNER, .Leaf, Style {}) }
+
+/// A native push button. A title of `"symbol|Title"` shows an SF Symbol beside or without the title.
+pub fn View.button<Msg>(mut v: View<Msg>, key: str, title: str, s: Style, move msg: Msg) {
+    let i = put(mut v, key, K_BUTTON, .Leaf, s)
+    say_symbol(mut v, i, title, false)
+    if hit(v, i, .Tap) && !s.disabled { v.queue.push(move msg) }
+}
+
+/// The one button Return presses.
+pub fn View.primary<Msg>(mut v: View<Msg>, key: str, title: str, s: Style, move msg: Msg) {
+    let i = put(mut v, key, K_BUTTON, .Leaf, s)
+    say_symbol(mut v, i, title, false)
+    v.frame.nodes[i].flags |= F_PRIMARY
+    if hit(v, i, .Tap) && !s.disabled { v.queue.push(move msg) }
+}
+
+priv fn hint<Msg>(mut v: View<Msg>, i: u64, text: str) {
+    v.frame.nodes[i].data_at = v.frame.data.len().to_u32()
+    v.frame.nodes[i].data_len = text.len().to_u32()
+    v.frame.data.push_str(text)
+}
+
+@inline
+pub fn View.field<Msg>(mut v: View<Msg>, key: str, value: str, placeholder: str, s: Style, to: (move str) -> Msg) {
+    let i = put(mut v, key, K_FIELD, .Leaf, s)
+    say(mut v, i, value); hint(mut v, i, placeholder)
+    if hit(v, i, .Text) { let t = v.ev_text.clone(); v.queue.push(to(move t)) }
+}
+
+/// A field that also sends `submit` on Return.
+@inline
+pub fn View.field_submit<Msg>(mut v: View<Msg>, key: str, value: str, placeholder: str, s: Style, move submit: Msg, to: (move str) -> Msg) {
+    let i = put(mut v, key, K_FIELD, .Leaf, s)
+    say(mut v, i, value); hint(mut v, i, placeholder)
+    if hit(v, i, .Text) { let t = v.ev_text.clone(); v.queue.push(to(move t)) }
+    if hit(v, i, .Submit) { v.queue.push(move submit) }
+}
+
+@inline
+pub fn View.area<Msg>(mut v: View<Msg>, key: str, value: str, placeholder: str, s: Style, to: (move str) -> Msg) {
+    let i = put(mut v, key, K_AREA, .Leaf, s)
+    say(mut v, i, value); hint(mut v, i, placeholder)
+    if hit(v, i, .Text) { let t = v.ev_text.clone(); v.queue.push(to(move t)) }
+}
+
+pub fn View.switch<Msg>(mut v: View<Msg>, key: str, on: bool, s: Style, move msg: Msg) {
+    let i = put(mut v, key, K_SWITCH, .Leaf, s)
+    v.frame.nodes[i].value = if on { 1 } else { 0 }
+    if hit(v, i, .Toggle) { v.queue.push(move msg) }
+}
+
+priv fn items<Msg>(mut v: View<Msg>, i: u64, titles: [str], at: u64) {
+    v.frame.nodes[i].text_at = v.frame.text.len().to_u32()
+    for n in 0..titles.len() {
+        if n > 0 { v.frame.text.push_byte('\n') }
+        v.frame.text.push_str(titles[n])
+    }
+    v.frame.nodes[i].text_len = v.frame.text.len().to_u32() - v.frame.nodes[i].text_at
+    v.frame.nodes[i].value = at.to_u32()
+}
+
+/// A row of titles with the one at `at` chosen, or none when `at` is past the last.
+/// `"symbol|Title"` has an SF Symbol before its title; an iPhone, which has no room for both, shows the symbol and says the
+/// title.
+@inline
+pub fn View.segments<Msg>(mut v: View<Msg>, key: str, titles: [str], at: u64, s: Style, to: u64 -> Msg) {
+    let i = put(mut v, key, K_SEGMENTS, .Leaf, s)
+    items(mut v, i, titles, at)
+    if hit(v, i, .Pick) { v.queue.push(to(v.ev_a.to_u64())) }
+}
+
+/// The platform's tab bar; each title is `"symbol|Title"`.
+@inline
+pub fn View.tabs<Msg>(mut v: View<Msg>, key: str, titles: [str], at: u64, s: Style, to: u64 -> Msg) {
+    let i = put(mut v, key, K_TABS, .Leaf, s)
+    items(mut v, i, titles, at)
+    if hit(v, i, .Pick) { v.queue.push(to(v.ev_a.to_u64())) }
+}

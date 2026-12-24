@@ -1,0 +1,142 @@
+/// Metal shaders over what other nodes draw: an effect over a node's children or the whole window, a change from what
+/// they showed to what they show, and overlays and pages that come and go through one. The source is as `View.shader`
+/// has it, with more to read:
+///
+/// - `sample_content(uv)`: an effect's children, or the window.
+/// - `sample_backdrop(uv)`: what is drawn behind the effect in its window.
+/// - `sample_from(uv)` and `sample_to(uv)`: the side a change leaves, and the one it comes to.
+/// - `vein.progress`: an effect's `progress`, or how far a change is, 0 to 1.
+/// - `vein.overflow`: how many points beyond the box it draws. `uv` goes below 0 and above 1 there.
+///
+/// Each takes a point of the box and answers a straight color, clear outside the picture. They read the `vein` that
+/// `shade` is given: in a function of your own, take a `Vein vein`, too. What the system cannot draw into a picture is
+/// clear in it: videos, web pages, materials.
+///
+/// What a shader is over keeps its presses, focus and accessibility. Pictures are taken again only when what they show
+/// changed, at most once a display frame, and nothing is drawn while nothing moves. Without a GPU, or when the source
+/// does not compile (the log says why), the nodes show as they are.
+namespace vein
+
+/// What a page or an overlay comes and goes through.
+pub const FACET_THROUGH: u32 = 601
+/// What moves an effect's progress.
+pub const FACET_PROGRESS: u32 = 603
+
+/// How an effect runs.
+@derive(Copy)
+pub struct Effect {
+    progress: f32 = 0.0
+    /// How `progress` goes to a new value, on the host's own clock. Without seconds it is there at once, and so it is
+    /// with Reduce Motion.
+    motion: Motion = Motion { curve: .Linear, secs: 0.0 }
+    /// Points beyond the box that the shader draws and its pictures reach, for a glow or a blur's edge.
+    reach: f32 = 0.0
+    /// Stops `vein.time`.
+    paused: bool = false
+}
+
+/// What a change does without its shader: when there is no GPU, the source does not compile, or the user wants less
+/// motion.
+@derive(Copy, Eq)
+pub enum Fallback { Fade, None }
+
+/// How a change from what was shown runs.
+@derive(Copy)
+pub struct Changing {
+    secs: f32 = 0.3
+    reach: f32 = 0.0
+    fallback: Fallback = .Fade
+    paused: bool = false
+}
+
+/// Draws its children, a column, through a shader. `source` may be "" for none.
+@inline
+pub fn View.effect<Msg>(mut v: View<Msg>, key: str, source: str, uniforms: [f32], e: Effect, s: Style, body: (mut View<Msg>) -> ()) {
+    v.native_box(key, "effect", s, { mut o => effect_args(mut o, 0, source, uniforms, e) }) { mut v => body(mut v) }
+}
+
+/// Goes from what its children, a column, showed to what they show through a shader when `value` changes, and not for
+/// the first one. A change that begins while one runs starts from what shows then. For a value that is not a number,
+/// `vein.key_hash` makes one of a text.
+@inline
+pub fn View.changing<Msg>(mut v: View<Msg>, key: str, value: u64, source: str, uniforms: [f32], c: Changing, s: Style, body: (mut View<Msg>) -> ()) {
+    v.native_box(key, "effect", s, { mut o => changing_args(mut o, 1, value, source, uniforms, c) }) { mut v => body(mut v) }
+}
+
+/// `effect` over all that its window shows, overlays too, while it is described. It takes no room. Of several with a
+/// source that compiles the last one added draws. `reach` means nothing here.
+pub fn View.window_effect<Msg>(mut v: View<Msg>, key: str, source: str, uniforms: [f32], e: Effect) {
+    v.native(key, "effect", NOWHERE) { mut o => effect_args(mut o, 2, source, uniforms, e) }
+    v.on_last { mut v => v.pin(PIN_L | PIN_T, Insets {}) }
+}
+
+/// `changing` for all that its window shows, overlays too. It takes no room.
+pub fn View.window_changing<Msg>(mut v: View<Msg>, key: str, value: u64, source: str, uniforms: [f32], c: Changing) {
+    v.native(key, "effect", NOWHERE) { mut o => changing_args(mut o, 3, value, source, uniforms, c) }
+    v.on_last { mut v => v.pin(PIN_L | PIN_T, Insets {}) }
+}
+priv const NOWHERE: Style = Style { w: .Fixed(0.0), h: .Fixed(0.0) }
+
+/// Bytes: kind (1 changes, 2 for the window), source, count, uniforms, paused, reach.
+priv fn put_effect(mut o: std.bytes.Bytes, kind: u32, source: str, uniforms: [f32], paused: bool, reach: f32) {
+    put_u32(mut o, kind)
+    put_source(mut o, source, uniforms)
+    put_bool(mut o, paused); put_f32(mut o, reach)
+}
+priv fn put_source(mut o: std.bytes.Bytes, source: str, uniforms: [f32]) {
+    put_str(mut o, source); put_u32(mut o, uniforms.len().to_u32())
+    for n in uniforms { put_f32(mut o, n) }
+}
+/// Bytes: `put_effect`, progress, its motion.
+pub fn effect_args(mut o: std.bytes.Bytes, kind: u32, source: str, uniforms: [f32], e: Effect) {
+    put_effect(mut o, kind, source, uniforms, e.paused, e.reach)
+    put_f32(mut o, e.progress); put_motion(mut o, e.motion)
+}
+/// Bytes: `put_effect`, value (low and high word), seconds, whether nothing plays without a shader.
+pub fn changing_args(mut o: std.bytes.Bytes, kind: u32, value: u64, source: str, uniforms: [f32], c: Changing) {
+    put_effect(mut o, kind, source, uniforms, c.paused, c.reach)
+    put_id(mut o, value); put_f32(mut o, c.secs); put_bool(mut o, c.fallback == .None)
+}
+
+/// Inside an effect: its progress follows the clock, a finger or a scroll view (`Driver`), without sending events.
+/// Scroll and drag count in points: `low` is where progress is 0, `high` where it is 1. A clock goes from 0 to 1 in each
+/// pass, along `curve`. A drag starts from `d.rest`; let go, progress returns to the effect's own by its motion. The
+/// effect's own also holds while there is nothing to follow.
+/// With Reduce Motion only a drag moves it; a clock that ends is at its end.
+/// Bytes: driver (and 16 when points across count from the right), seconds, delay, passes, direction, run, source (low
+/// and high word), rest, low, high, motion.
+pub fn View.drives_progress<Msg>(mut v: View<Msg>, d: Drive, low: f32, high: f32, curve: Curve) {
+    let driver: u32 = match d.by { .Time => 0, .ScrollX => 1, .ScrollY => 2, .DragX => 3, .DragY => 4 }
+    if v.rtl_around() { driver |= 16 }
+    let way: u32 = match d.direction { .Forward => 0, .Reverse => 1, .Alternate => 2, .AlternateReverse => 3 }
+    v.facet(here(v), FACET_PROGRESS) { mut o =>
+        put_u32(mut o, driver); put_f32(mut o, d.secs); put_f32(mut o, d.delay); put_u32(mut o, d.passes); put_u32(mut o, way)
+        put_u32(mut o, d.run); put_id(mut o, d.source); put_f32(mut o, d.rest); put_f32(mut o, low); put_f32(mut o, high)
+        put_motion(mut o, Motion { curve, secs: 1.0 })
+    }
+}
+
+/// Seconds a page or an overlay takes to come or go through a shader, when you have no other wish.
+pub const THROUGH_SECS: f32 = 0.35
+
+/// Inside an overlay, or anything in it: it comes and goes through a shader in place of the presence of the overlay and
+/// of the boxes it holds, and of its backdrop's fade. `sample_from` is the window without it and `sample_to` the window with it;
+/// `vein.progress` goes from 0 to 1 as it comes and from 1 to 0 as it goes, so one shader draws both ways.
+///
+/// Its presence plays instead without a GPU, for a source that does not compile, with Reduce Motion, for an overlay in
+/// a window of its own (`Overlay.detach` on the Mac), and for one that is swiped away. One that comes or goes while
+/// another does ends that one first.
+pub fn View.overlay_through<Msg>(mut v: View<Msg>, source: str, uniforms: [f32], secs: f32) {
+    let at = v.open.len()
+    while at > 0 {
+        at -= 1
+        let i = v.open[at].to_u64()
+        if v.frame.nodes[i].kind == K_OVERLAY { passes_through(mut v, i, source, uniforms, secs); return }
+    }
+}
+
+/// Node `i`, an overlay or a page (`native.page_through`), comes and goes through a shader.
+/// Bytes: source, count, uniforms, seconds.
+pub fn passes_through<Msg>(mut v: View<Msg>, i: u64, source: str, uniforms: [f32], secs: f32) {
+    v.facet(i, FACET_THROUGH) { mut o => put_source(mut o, source, uniforms); put_f32(mut o, secs) }
+}

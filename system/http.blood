@@ -1,0 +1,155 @@
+/// Requests to a server. `fetch` brings the whole answer in one message; `fetching`, described in a view,
+/// tells how it goes and hands over the body as it comes, and stops when it is not described any more.
+namespace system
+
+@derive(Copy)
+pub struct Request {
+    url: view str
+    /// "" is GET, or POST when there is something to send.
+    verb: view str = no_text()
+    body: [u8] = no_bytes()
+    /// Sends this file instead of `body`, without reading it into memory. Paths are those of files.blood.
+    from: view str = no_text()
+    /// Saves the body in this file once all of it is there. A refusal (a status that is not 2xx) is not saved.
+    into: view str = no_text()
+    /// How long the server may stay silent.
+    patience_ms: u32 = 60000
+    /// Go where a redirect points. What a header says of the user stays with the server it was meant for.
+    follow: bool = true
+    /// Another number starts `fetching` over, such as after a failure.
+    again: u32 = 0
+}
+
+/// Sends a request; `then` arrives with its `answer`. Another request with the same key cancels the one
+/// before, whose message comes as `.Cancelled`: a search while typing. "" stands for no key.
+pub fn fetch<Msg>(mut c: vein.Cmds<Msg>, key: str, r: Request, headers: [(str, str)], move then: Msg) {
+    c.call("http", { mut o => vein.put_str(mut o, key); put_request(mut o, r, headers) }, move then)
+}
+pub fn cancel<Msg>(mut c: vein.Cmds<Msg>, key: str) { c.tell("http.cancel") { mut o => vein.put_str(mut o, key) } }
+
+priv fn put_request(mut o: std.bytes.Bytes, r: Request, headers: [(str, str)]) {
+    vein.put_str(mut o, r.url); vein.put_str(mut o, r.verb); vein.put_str(mut o, r.from); vein.put_str(mut o, r.into)
+    vein.put_u32(mut o, r.patience_ms); vein.put_bool(mut o, r.follow)
+    put_headers(mut o, headers)
+    vein.blob(mut o, r.body)
+    vein.put_u32(mut o, r.again)
+}
+priv fn put_headers(mut o: std.bytes.Bytes, headers: [(str, str)]) {
+    vein.put_u32(mut o, headers.len().to_u32())
+    for h in headers { vein.put_str(mut o, h.0); vein.put_str(mut o, h.1) }
+}
+
+/// What a server answered, any status. It borrows the reply.
+@derive(Copy)
+pub struct Answer {
+    /// 200, 404; 0 when no server answered.
+    status: u32
+    /// Where it came from, after redirects.
+    url: [u8]
+    /// Lines of `Name: value`.
+    headers: [u8]
+    body: [u8]
+}
+/// The answer to `fetch`. When none came, `outcome` and `words` say why.
+pub fn answer(r: vein.Reply) -> Answer { if r.status == 0 { answer_in(r.body.view_of()) } else { answer_in(no_bytes()) } }
+priv fn answer_in(b: [u8]) -> Answer {
+    let at: u64 = 4
+    let url = part(b, mut at)
+    let headers = part(b, mut at)
+    Answer { status: vein.get_u32(b, 0), url, headers, body: part(b, mut at) }
+}
+/// A status from 200 to 299.
+pub fn Answer.ok(a: Answer) -> bool { a.status >= 200 && a.status < 300 }
+pub fn Answer.text(a: Answer) -> str { std.text.from_utf8_lossy(a.body) }
+/// The value of a header in any case, or nothing.
+pub fn Answer.header(a: Answer, name: str) -> [u8] from { a } {
+    let at: u64 = 0
+    while at < a.headers.len() {
+        let end = std.bytes.find_byte(a.headers, at, a.headers.len(), '\n')
+        let colon = std.bytes.find_byte(a.headers, at, end, ':')
+        if colon < end && same_word(a.headers[at..colon], name) { return a.headers[std.num.min<u64>(colon + 2, end)..end] }
+        at = end + 1
+    }
+    a.headers[0..0]
+}
+priv fn same_word(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() { if small(a[i]) != small(b[i]) { return false } }
+    true
+}
+priv fn small(b: u8) -> u8 { if b >= 'A' && b <= 'Z' { b + 32 } else { b } }
+
+@derive(Copy)
+pub enum Fetched {
+    /// The server answered; the body follows.
+    Head(Answer)
+    /// So much of the body or file was sent.
+    Sent { got: u64, all: u64 }
+    /// More of the body: `got` of `all` bytes are here, where 0 is a size nobody told. With `into` the bytes
+    /// go to the file and only the numbers come.
+    Part { bytes: [u8], got: u64, all: u64 }
+    Done
+    Lost { why: Outcome, words: [u8] }
+}
+/// A request for as long as it is described. It starts over when it changes.
+@inline
+pub fn fetching<Msg>(mut v: vein.View<Msg>, key: str, r: Request, headers: [(str, str)], to: Fetched -> Msg) {
+    v.listen(key, "http", { mut o => put_request(mut o, r, headers) }, { code, b => to(fetched(code, b)) })
+}
+pub fn fetched(code: u32, b: [u8]) -> Fetched {
+    let at: u64 = 0
+    match code {
+        3200 => .Head(answer_in(b))
+        3201 => .Sent { got: part_u64(b, mut at), all: part_u64(b, mut at) }
+        3202 => { let got = part_u64(b, mut at); let all = part_u64(b, mut at); .Part { bytes: part(b, mut at), got, all } }
+        3203 => .Done
+        _ => { let why = outcome_of(part_u32(b, mut at)); .Lost { why, words: part(b, mut at) } }
+    }
+}
+
+// Writing what is sent
+
+/// `q=native+shell&page=2`: for a form's body with `Content-Type: application/x-www-form-urlencoded`, or
+/// after a `?` in an address.
+pub fn query(pairs: [(str, str)]) -> str {
+    let o = std.bytes.Bytes.new()
+    for p in pairs {
+        if o.len() > 0 { o.push_byte('&') }
+        put_escaped(mut o, p.0); o.push_byte('='); put_escaped(mut o, p.1)
+    }
+    std.text.from_utf8_lossy(o.view_of())
+}
+priv fn put_escaped(mut o: std.bytes.Bytes, s: [u8]) {
+    let hex: [u8] = b"0123456789ABCDEF"
+    for b in s {
+        if (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '-' || b == '.' || b == '_' || b == '*' { o.push_byte(b) }
+        else if b == ' ' { o.push_byte('+') }
+        else { o.push_byte('%'); o.push_byte(hex[(b >> 4).to_u64()]); o.push_byte(hex[(b & 15).to_u64()]) }
+    }
+}
+
+/// A form with files (`multipart/form-data`): add its fields, then send `body()` with `FORM_TYPE`.
+pub struct Form { priv out: std.bytes.Bytes }
+/// The `Content-Type` of a `Form`.
+pub const FORM_TYPE: str = "multipart/form-data; boundary=vein-8f2c61d0b7e94a35-form"
+priv const FORM_EDGE: str = "--vein-8f2c61d0b7e94a35-form"
+pub fn Form.new() -> Form { Form { out: std.bytes.Bytes.new() } }
+priv fn Form.start(mut f: Form, name: str) {
+    f.out.push_str(FORM_EDGE); f.out.push_str("\r\nContent-Disposition: form-data; name=\""); put_quoted(mut f.out, name); f.out.push_byte('"')
+}
+pub fn Form.field(mut f: Form, name: str, value: str) {
+    f.start(name)
+    f.out.push_str("\r\n\r\n"); f.out.push_str(value); f.out.push_str("\r\n")
+}
+/// `kind` is the media type, such as `"image/png"`.
+pub fn Form.file(mut f: Form, name: str, file_name: str, kind: str, bytes: [u8]) {
+    f.start(name)
+    f.out.push_str("; filename=\""); put_quoted(mut f.out, file_name)
+    f.out.push_str("\"\r\nContent-Type: "); f.out.push_str(kind); f.out.push_str("\r\n\r\n")
+    f.out.push_bytes(bytes); f.out.push_str("\r\n")
+}
+/// Everything added, closed. Nothing may be added after it.
+pub fn Form.body(mut f: Form) -> [u8] { f.out.push_str(FORM_EDGE); f.out.push_str("--\r\n"); f.out.view_of() }
+priv fn put_quoted(mut o: std.bytes.Bytes, s: [u8]) {
+    for b in s { if b == '"' { o.push_str("%22") } else if b == '\r' { o.push_str("%0D") } else if b == '\n' { o.push_str("%0A") } else { o.push_byte(b) } }
+}

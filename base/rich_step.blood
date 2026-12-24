@@ -1,0 +1,733 @@
+// Adapted from other work and changed; see THIRD_PARTY.md.
+/// Steps: the changes a document goes through, each one that can be taken back, carried over another change and
+/// written out. Every change of the blocks is one (`RichDoc.put` finds the smallest that does it), and a transaction
+/// (`RichTx`, rich_tx.blood) is the steps between `begin` and `end`.
+///
+/// Positions count as the system counts text, story by story: UTF-16 units from the story's start, one for the end of
+/// each block (`rich_flat`). A step and its map belong to one story; cells are stories of their own.
+namespace base
+
+/// What a step does.
+@derive(Copy, Eq)
+pub enum RichStepKind {
+    /// The text from `from` to `to` gives way to `blocks`: the first of them joins the text before, the last the text
+    /// after, and takes its kind and its place from itself. With none, the two ends join.
+    Text
+    /// The whole blocks from `from` to `to` give way to `blocks`; with `count` 0 they go in before the block at `from`,
+    /// or after the last when `from` is past the end.
+    Blocks
+    /// The whole blocks from `from` to `to` take the kind, level, language, alignment, wraps, name and attributes of
+    /// `blocks`, one each, and keep their text.
+    Shape
+    /// `mark` is set on the text from `from` to `to`, or taken off it.
+    Mark, Unmark
+    /// The text from `from` to `to` takes the marks of `blocks`, one for each block it is in.
+    Restyle
+    /// Attribute `name` of the atom at `from` is `value`; an empty one takes it off.
+    Attr
+    /// Attribute `name` of the document is `value`.
+    DocAttr
+}
+
+/// One change of a story.
+pub struct RichStep {
+    kind: RichStepKind = .Text
+    story: u32 = 0
+    from: u32 = 0
+    to: u32 = 0
+    /// For `Blocks`, how many blocks there were from `from` to `to`; 0 puts them in.
+    count: u64 = 0
+    blocks: Vec<RichBlock> = []
+    mark: RichMark = .Bold
+    name: str = ""
+    value: str = ""
+}
+
+/// Content between two positions, as copying takes it: `open_start` when it begins inside a block's text, `open_end`
+/// when it ends inside one.
+pub struct RichSlice { blocks: Vec<RichBlock> = [], open_start: bool = false, open_end: bool = false }
+
+// Maps
+
+/// How positions of one story move through one step: where each changed stretch begins, how long it was and how long it
+/// is now, three numbers each. Stories in `gone` went with the blocks they were in.
+pub struct RichMap { story: u32 = 0, ranges: Vec<u32> = [], inverted: bool = false, gone: Vec<u32> = [] }
+
+/// Where a position went through a map. `deleted`: what was on the side it keeps to is gone; `before` and `after`: what
+/// was before or after it; `across`: both.
+@derive(Copy)
+pub struct RichMapped { pos: u32, deleted: bool = false, before: bool = false, after: bool = false, across: bool = false, recover: u64 = 0, can_recover: bool = false }
+
+priv const RICH_DEL_BEFORE: u32 = 1
+priv const RICH_DEL_AFTER: u32 = 2
+priv const RICH_DEL_ACROSS: u32 = 4
+priv const RICH_DEL_SIDE: u32 = 8
+
+priv fn rich_mapped(pos: u32, del: u32) -> RichMapped {
+    RichMapped { pos, deleted: del & RICH_DEL_SIDE != 0, before: del & (RICH_DEL_BEFORE | RICH_DEL_ACROSS) != 0, after: del & (RICH_DEL_AFTER | RICH_DEL_ACROSS) != 0, across: del & RICH_DEL_ACROSS != 0 }
+}
+priv fn rich_del_of(m: RichMapped) -> u32 {
+    let d: u32 = 0
+    if m.deleted { d |= RICH_DEL_SIDE }
+    if m.across { d |= RICH_DEL_ACROSS } else { if m.before { d |= RICH_DEL_BEFORE }; if m.after { d |= RICH_DEL_AFTER } }
+    d
+}
+
+/// A map that moves nothing.
+pub fn rich_no_map(story: u32) -> RichMap { RichMap { story } }
+/// Whether it moves nothing.
+pub fn RichMap.empty(m: RichMap) -> bool { m.ranges.len() == 0 && m.gone.len() == 0 }
+
+/// Where `pos` of `story` goes. `assoc` below 0 keeps it before what is put in right there, else after.
+pub fn RichMap.map_result(m: RichMap, story: u32, pos: u32, assoc: i32) -> RichMapped {
+    if m.gone.contains(story) { return rich_mapped(0, RICH_DEL_SIDE | RICH_DEL_ACROSS) }
+    if story != m.story { return RichMapped { pos } }
+    let diff: i64 = 0
+    let old_at: u64 = if m.inverted { 2 } else { 1 }
+    let new_at: u64 = if m.inverted { 1 } else { 2 }
+    let p = pos.to_i64()
+    let i: u64 = 0
+    while i + 2 < m.ranges.len() {
+        let start = m.ranges[i].to_i64() - (if m.inverted { diff } else { 0 })
+        if start > p { break }
+        let old = m.ranges[i + old_at].to_i64()
+        let new = m.ranges[i + new_at].to_i64()
+        let end = start + old
+        if p <= end {
+            let side: i32 = if old == 0 { assoc } else if p == start { -1 } else if p == end { 1 } else { assoc }
+            let at = start + diff + (if side < 0 { 0 } else { new })
+            let del = if p == start { RICH_DEL_AFTER } else if p == end { RICH_DEL_BEFORE } else { RICH_DEL_ACROSS }
+            if (assoc < 0 && p != start) || (assoc >= 0 && p != end) { del |= RICH_DEL_SIDE }
+            let r = rich_mapped(rich_clamp_pos(at), del)
+            if p != (if assoc < 0 { start } else { end }) { r.recover = i / 3 + (p - start).to_u64() * 0x10000; r.can_recover = true }
+            return r
+        }
+        diff += new - old
+        i += 3
+    }
+    RichMapped { pos: rich_clamp_pos(p + diff) }
+}
+priv fn rich_clamp_pos(p: i64) -> u32 { if p < 0 { 0 } else { p.to_u32() } }
+pub fn RichMap.map(m: RichMap, story: u32, pos: u32, assoc: i32) -> u32 { m.map_result(story, pos, assoc).pos }
+/// Where a position that `map_result` said can be recovered goes back to through this map, its mirror.
+pub fn RichMap.recover(m: RichMap, value: u64) -> u32 {
+    let index = value & 0xFFFF
+    let offset = (value / 0x10000).to_i64()
+    if index * 3 + 2 >= m.ranges.len() { return 0 }
+    let diff: i64 = 0
+    if !m.inverted { for i in 0..index { diff += m.ranges[i * 3 + 2].to_i64() - m.ranges[i * 3 + 1].to_i64() } }
+    rich_clamp_pos(m.ranges[index * 3].to_i64() + diff + offset)
+}
+/// The map that takes positions back.
+pub fn RichMap.invert(m: RichMap) -> RichMap { RichMap { story: m.story, ranges: m.ranges.clone(), inverted: !m.inverted, gone: [] } }
+/// Calls `f` with each changed stretch: where it was, where it ended, where it is now and where it ends now.
+@inline
+pub fn RichMap.each(m: RichMap, f: (u32, u32, u32, u32) -> ()) {
+    let diff: i64 = 0
+    let old_at: u64 = if m.inverted { 2 } else { 1 }
+    let new_at: u64 = if m.inverted { 1 } else { 2 }
+    let i: u64 = 0
+    while i + 2 < m.ranges.len() {
+        let start = m.ranges[i].to_i64()
+        let old = m.ranges[i + old_at].to_i64()
+        let new = m.ranges[i + new_at].to_i64()
+        let now = start + diff
+        f(start.to_u32(), (start + old).to_u32(), rich_clamp_pos(now), rich_clamp_pos(now + new))
+        diff += new - old
+        i += 3
+    }
+}
+
+/// Maps one after another. A map can have a mirror, the map that undoes it, so that a position carried through both
+/// comes back where it was even when the first deleted it.
+pub struct RichMapping { maps: Vec<RichMap> = [], mirror: Vec<u64> = [] }
+
+pub fn RichMapping.push(mut m: RichMapping, move map: RichMap) { m.maps.push(move map) }
+/// Adds a map, the mirror of map number `of` when it has one.
+pub fn RichMapping.push_mirrored(mut m: RichMapping, move map: RichMap, of: u64) {
+    m.maps.push(move map)
+    m.set_mirror(of, m.maps.len() - 1)
+}
+pub fn RichMapping.set_mirror(mut m: RichMapping, n: u64, of: u64) { m.mirror.push(n); m.mirror.push(of) }
+pub fn RichMapping.get_mirror(m: RichMapping, n: u64) -> Option<u64> {
+    let i: u64 = 0
+    while i + 1 < m.mirror.len() {
+        if m.mirror[i] == n { return .Some(m.mirror[i + 1]) }
+        if m.mirror[i + 1] == n { return .Some(m.mirror[i]) }
+        i += 2
+    }
+    .None
+}
+/// The maps from number `from` up to `to`, with their mirrors.
+pub fn RichMapping.slice(m: RichMapping, from: u64, to: u64) -> RichMapping {
+    let out = RichMapping {}
+    let hi = std.num.min<u64>(to, m.maps.len())
+    for i in from..hi { out.maps.push(m.maps[i].clone()) }
+    let i: u64 = 0
+    while i + 1 < m.mirror.len() {
+        let a = m.mirror[i]
+        let b = m.mirror[i + 1]
+        if a >= from && a < hi && b >= from && b < hi { out.mirror.push(a - from); out.mirror.push(b - from) }
+        i += 2
+    }
+    out
+}
+pub fn RichMapping.slice_from(m: RichMapping, from: u64) -> RichMapping { m.slice(from, m.maps.len()) }
+/// Adds all of another mapping's maps, with their mirrors.
+pub fn RichMapping.append(mut m: RichMapping, o: RichMapping) {
+    let base = m.maps.len()
+    for x in o.maps { m.maps.push(x.clone()) }
+    let i: u64 = 0
+    while i + 1 < o.mirror.len() { m.mirror.push(o.mirror[i] + base); m.mirror.push(o.mirror[i + 1] + base); i += 2 }
+}
+/// Adds the inverses of another mapping's maps, last first.
+pub fn RichMapping.append_inverted(mut m: RichMapping, o: RichMapping) {
+    let total = m.maps.len() + o.maps.len()
+    let i = o.maps.len()
+    while i > 0 {
+        i -= 1
+        let mirror = o.get_mirror(i)
+        m.maps.push(o.maps[i].invert())
+        if mirror is .Some(x) { if x > i { m.set_mirror(m.maps.len() - 1, total - x - 1) } }
+    }
+}
+/// The mapping that takes positions back.
+pub fn RichMapping.invert(m: RichMapping) -> RichMapping { let o = RichMapping {}; o.append_inverted(m); o }
+
+pub fn RichMapping.map_result(m: RichMapping, story: u32, pos: u32, assoc: i32) -> RichMapped {
+    let del: u32 = 0
+    let p = pos
+    let i: u64 = 0
+    while i < m.maps.len() {
+        let r = m.maps[i].map_result(story, p, assoc)
+        if r.can_recover {
+            if m.get_mirror(i) is .Some(corr) {
+                if corr > i && corr < m.maps.len() {
+                    p = m.maps[corr].recover(r.recover)
+                    i = corr + 1
+                    continue
+                }
+            }
+        }
+        del |= rich_del_of(r)
+        p = r.pos
+        i += 1
+    }
+    rich_mapped(p, del)
+}
+pub fn RichMapping.map(m: RichMapping, story: u32, pos: u32, assoc: i32) -> u32 { m.map_result(story, pos, assoc).pos }
+/// A selection carried through the mapping; a story that is gone leaves it at the start of the document.
+pub fn RichMapping.map_sel(m: RichMapping, d: RichDoc, s: RichSel, before: [RichBlock]) -> RichSel {
+    let a = m.map_result(s.story, rich_flat(before, s.anchor), 1)
+    let h = m.map_result(s.story, rich_flat(before, s.head), 1)
+    if (a.across && h.across) || m.gone_story(s.story) { return RichSel {} }
+    let blocks = d.story(s.story)
+    RichSel { story: s.story, anchor: rich_point(blocks, a.pos), head: rich_point(blocks, h.pos) }
+}
+pub fn RichMapping.gone_story(m: RichMapping, story: u32) -> bool { for x in m.maps { if x.gone.contains(story) { return true } }; false }
+
+// The sizes of stories
+
+/// The size of a story: the position its end is at.
+pub fn rich_story_size(blocks: [RichBlock]) -> u32 {
+    let n: u32 = 0
+    for b in blocks { n += b.wide + 1 }
+    if n > 0 { n - 1 } else { 0 }
+}
+/// Where block `i` begins; past the end, one past the story's size.
+pub fn rich_start_of(blocks: [RichBlock], i: u64) -> u32 {
+    let n: u32 = 0
+    for k in 0..std.num.min<u64>(i, blocks.len()) { n += blocks[k].wide + 1 }
+    n
+}
+/// The size of blocks laid end to end, with the end of each.
+priv fn rich_span_of(blocks: [RichBlock]) -> u32 { let n: u32 = 0; for b in blocks { n += b.wide + 1 }; n }
+/// The size of a slice's blocks as they go in: their text and the ends between them.
+priv fn rich_slice_size(blocks: [RichBlock]) -> u32 { let n = rich_span_of(blocks); if n > 0 { n - 1 } else { 0 } }
+/// The cells' stories in some blocks, at any depth.
+pub fn rich_stories_in(blocks: [RichBlock], mut out: Vec<u32>) {
+    for b in blocks { for c in b.cells { out.push(c.story); rich_stories_in(c.blocks.view_of(), mut out) } }
+}
+
+// Steps
+
+/// A step that puts a slice between two positions of a story's text.
+pub fn rich_text_step(story: u32, from: u32, to: u32, move blocks: Vec<RichBlock>) -> RichStep { RichStep { kind: .Text, story, from, to, blocks: move blocks } }
+/// A step that puts a mark on the text between two positions, or takes it off.
+pub fn rich_mark_step(story: u32, from: u32, to: u32, mark: RichMark, on: bool) -> RichStep { RichStep { kind: if on { .Mark } else { .Unmark }, story, from, to, mark: mark.clone() } }
+/// A step that sets an attribute of the atom at a position.
+pub fn rich_attr_step(story: u32, at: u32, name: str, value: str) -> RichStep { RichStep { kind: .Attr, story, from: at, to: at, name: name.clone(), value: value.clone() } }
+/// A step that sets an attribute of the document.
+pub fn rich_doc_attr_step(name: str, value: str) -> RichStep { RichStep { kind: .DocAttr, name: name.clone(), value: value.clone() } }
+/// A step that puts whole blocks in place of `count` blocks from block `at` of a story.
+pub fn RichDoc.blocks_step(d: RichDoc, story: u32, at: u64, count: u64, move blocks: Vec<RichBlock>) -> RichStep {
+    let bs = d.story(story)
+    let from = if at >= bs.len() { rich_story_size(bs) + 1 } else { rich_start_of(bs, at) }
+    let to = if count == 0 { from } else { rich_start_of(bs, at + count) - 1 }
+    RichStep { kind: .Blocks, story, from, to, count, blocks: move blocks }
+}
+
+/// The value of an attribute of the document; "" without.
+pub fn RichDoc.attr(d: RichDoc, name: str) -> str { rich_find_attr(d.attrs, name) }
+
+/// The blocks a step changes, as block numbers from and one past the last, and the blocks they become; None when it
+/// does not fit the story.
+pub fn RichDoc.step_result(d: RichDoc, s: RichStep) -> Option<(u64, u64, Vec<RichBlock>)> {
+    if s.story != 0 && d.home(s.story) is .None { return .None }
+    let bs = d.story(s.story)
+    let size = rich_story_size(bs)
+    if !d.stories_free(s) { return .None }
+    match s.kind {
+        .Text => {
+            if s.from > s.to || s.to > size { return .None }
+            let a = rich_point(bs, s.from)
+            let z = rich_point(bs, s.to)
+            if bs[a.block].solid() || bs[z.block].solid() { return .None }
+            for x in s.blocks { if x.kind is .Table && !d.holds_table(s.story) { return .None } }
+            .Some((a.block, z.block + 1, rich_text_apply(bs, a, z, s.blocks.view_of())))
+        }
+        .Blocks => {
+            let at = bs.len()
+            if s.from <= size {
+                let p = rich_point(bs, s.from)
+                if p.at != 0 { return .None }
+                at = p.block
+            } else if s.count > 0 { return .None }
+            let end = at
+            if s.count > 0 {
+                if s.to > size || s.to < s.from { return .None }
+                let z = rich_point(bs, s.to)
+                if z.at != bs[z.block].text.len() || z.block < at { return .None }
+                end = z.block + 1
+            }
+            if end - at == bs.len() && s.blocks.len() == 0 { return .None }
+            .Some((at, end, s.blocks.clone()))
+        }
+        .Shape => {
+            if s.from > s.to || s.to > size { return .None }
+            let a = rich_point(bs, s.from)
+            let z = rich_point(bs, s.to)
+            if a.at != 0 || z.at != bs[z.block].text.len() || z.block + 1 - a.block != s.blocks.len() { return .None }
+            let out: Vec<RichBlock> = []
+            for i in a.block..z.block + 1 {
+                let b = bs[i].clone()
+                let w = s.blocks[i - a.block]
+                if (b.solid() || w.solid()) && b.kind != w.kind { return .None }
+                rich_take_shape(mut b, w)
+                out.push(move b)
+            }
+            .Some((a.block, z.block + 1, move out))
+        }
+        .Mark | .Unmark | .Restyle => {
+            if s.from > s.to || s.to > size { return .None }
+            let a = rich_point(bs, s.from)
+            let z = rich_point(bs, s.to)
+            if s.kind is .Restyle && s.blocks.len() != z.block + 1 - a.block { return .None }
+            let out: Vec<RichBlock> = []
+            for i in a.block..z.block + 1 {
+                let b = bs[i].clone()
+                let lo = if i == a.block { a.at } else { 0 }
+                let hi = if i == z.block { z.at } else { b.text.len() }
+                if s.kind is .Restyle {
+                    let w = s.blocks[i - a.block]
+                    if !b.solid() && lo < hi {
+                        let t: view str = b.text[lo..hi]
+                        if w.text != t { return .None }
+                        let x = b.part(0, lo)
+                        x.push_part(w, 0, w.text.len())
+                        x.push_part(b, hi, b.text.len())
+                        b.runs = std.mem.take(mut x.runs)
+                    }
+                } else if !b.solid() && !(b.kind is .Code) && !d.takes_no_marks(b) && lo < hi && (s.kind is .Unmark || d.allows_mark(b, s.mark)) {
+                    let on = s.kind is .Mark
+                    b.remark(lo, hi) { mut m => if on { d.put_mark(mut m, s.mark) } else { m.take(s.mark) } }
+                }
+                out.push(move b)
+            }
+            .Some((a.block, z.block + 1, move out))
+        }
+        .Attr => {
+            if s.from > size { return .None }
+            let p = rich_point(bs, s.from)
+            let b = bs[p.block].clone()
+            if b.kind is .Atom { if p.at != 0 { return .None }; rich_atom_attr(mut b.atom, s.name, s.value); return .Some((p.block, p.block + 1, [move b])) }
+            let at: u64 = 0
+            for i in 0..b.runs.len() {
+                if at == p.at {
+                    let x = std.mem.replace(mut b.runs[i].atom, .None)
+                    if move x is .Some(a) { let y = move a; rich_atom_attr(mut y, s.name, s.value); b.runs[i].atom = .Some(move y); return .Some((p.block, p.block + 1, [move b])) }
+                    return .None
+                }
+                at += b.runs[i].len
+            }
+            .None
+        }
+        .DocAttr => .Some((0, 0, []))
+    }
+}
+/// Whether the cells a step brings have stories of their own: none the document has outside what the step replaces.
+priv fn RichDoc.stories_free(d: RichDoc, s: RichStep) -> bool {
+    if !(s.kind is .Text | .Blocks) || s.blocks.len() == 0 { return true }
+    let brought: Vec<u32> = []
+    rich_stories_in(s.blocks.view_of(), mut brought)
+    if brought.len() == 0 { return true }
+    let bs = d.story(s.story)
+    let gone: Vec<u32> = []
+    if (s.kind is .Text || s.count > 0) && s.from <= s.to && s.from <= rich_story_size(bs) {
+        let a = rich_point(bs, s.from).block
+        let z = rich_point(bs, s.to).block
+        rich_stories_in(bs[a..z + 1], mut gone)
+    }
+    for i in 0..brought.len() {
+        let x = brought[i]
+        if x == 0 { return false }
+        for k in i + 1..brought.len() { if brought[k] == x { return false } }
+        if !gone.contains(x) && d.home(x) is .Some(_) { return false }
+    }
+    true
+}
+/// Sets an atom's attribute; an empty value takes it off.
+priv fn rich_atom_attr(mut a: RichAtom, name: str, value: str) {
+    if value.len() > 0 { a.set(name, value); return }
+    let kept: Vec<RichAttr> = []
+    for x in a.attrs { if x.name != name { kept.push(x.clone()) } }
+    a.attrs = move kept
+}
+/// The kind, level, language, alignment, wraps, name and attributes of `w`, on `b`.
+priv fn rich_take_shape(mut b: RichBlock, w: RichBlock) {
+    b.kind = w.kind; b.level = w.level; b.lang = w.lang.clone(); b.align = w.align; b.justify = w.justify
+    b.path = w.path.clone(); b.name = w.name.clone(); b.attrs = w.attrs.clone()
+}
+/// A block with only the shape of `b`.
+priv fn rich_shape_of(b: RichBlock) -> RichBlock { if b.solid() { let x = rich_solid(b.kind); rich_take_shape(mut x, b); x } else { b.like() } }
+/// Whether two blocks have the same shape.
+priv fn rich_same_shape(a: RichBlock, b: RichBlock) -> bool {
+    a.kind == b.kind && a.level == b.level && a.lang == b.lang && a.align == b.align && a.justify == b.justify && a.path == b.path && a.name == b.name && a.attrs == b.attrs
+}
+
+/// Joins a slice into the text between two places: the blocks that take the place of those from `a` to `z`.
+priv fn rich_text_apply(bs: [RichBlock], a: RichPoint, z: RichPoint, slice: [RichBlock]) -> Vec<RichBlock> {
+    let last = bs[z.block]
+    let left = bs[a.block].part(0, a.at)
+    if slice.len() == 0 { left.push_part(last, z.at, last.text.len()); return [move left] }
+    left.push_part(slice[0], 0, slice[0].text.len())
+    if slice.len() == 1 { left.push_part(last, z.at, last.text.len()); return [move left] }
+    let out: Vec<RichBlock> = [move left]
+    for k in 1..slice.len() - 1 { out.push(slice[k].clone()) }
+    let end = slice[slice.len() - 1].clone()
+    end.push_part(last, z.at, last.text.len())
+    out.push(move end)
+    out
+}
+/// The text between two places as a slice that `rich_text_apply` puts back.
+priv fn rich_cut_slice(bs: [RichBlock], a: RichPoint, z: RichPoint) -> Vec<RichBlock> {
+    if a.block == z.block { return [bs[a.block].part(a.at, z.at)] }
+    let out: Vec<RichBlock> = [bs[a.block].part(a.at, bs[a.block].text.len())]
+    for i in a.block + 1..z.block { out.push(bs[i].clone()) }
+    out.push(bs[z.block].part(0, z.at))
+    out
+}
+
+/// The step that takes `s` back, in the document before it.
+pub fn RichDoc.back_of(d: RichDoc, s: RichStep) -> RichStep {
+    let bs = d.story(s.story)
+    match s.kind {
+        .Text => {
+            let a = rich_point(bs, s.from)
+            let z = rich_point(bs, s.to)
+            let size = if s.blocks.len() == 0 { 0 } else { rich_slice_size(s.blocks.view_of()) }
+            rich_text_step(s.story, s.from, s.from + size, rich_cut_slice(bs, a, z))
+        }
+        .Blocks => {
+            let gone: Vec<RichBlock> = []
+            if s.count > 0 { let a = rich_point(bs, s.from); let z = rich_point(bs, s.to); for i in a.block..z.block + 1 { gone.push(bs[i].clone()) } }
+            let to = if s.blocks.len() > 0 { s.from + rich_span_of(s.blocks.view_of()) - 1 } else { s.from }
+            RichStep { kind: .Blocks, story: s.story, from: s.from, to, count: s.blocks.len(), blocks: move gone }
+        }
+        .Shape => {
+            let a = rich_point(bs, s.from)
+            let z = rich_point(bs, s.to)
+            let was: Vec<RichBlock> = []
+            for i in a.block..z.block + 1 { was.push(rich_shape_of(bs[i])) }
+            RichStep { kind: .Shape, story: s.story, from: s.from, to: s.to, blocks: move was }
+        }
+        .Mark | .Unmark | .Restyle => {
+            let a = rich_point(bs, s.from)
+            let z = rich_point(bs, s.to)
+            let was: Vec<RichBlock> = []
+            for i in a.block..z.block + 1 {
+                let b = bs[i]
+                if b.solid() { was.push(RichBlock {}); continue }
+                was.push(b.part(if i == a.block { a.at } else { 0 }, if i == z.block { z.at } else { b.text.len() }))
+            }
+            RichStep { kind: .Restyle, story: s.story, from: s.from, to: s.to, blocks: move was }
+        }
+        .Attr => {
+            let p = rich_point(bs, s.from)
+            let b = bs[p.block]
+            let old = ""
+            if b.kind is .Atom { old = b.atom.get(s.name) } else {
+                let at: u64 = 0
+                for r in b.runs { if at == p.at { if r.atom is .Some(x) { old = x.get(s.name) } }; at += r.len }
+            }
+            rich_attr_step(s.story, s.from, s.name, old)
+        }
+        .DocAttr => rich_doc_attr_step(s.name, d.attr(s.name))
+    }
+}
+
+/// How positions move through `s`, in the document before it.
+pub fn RichDoc.map_of(d: RichDoc, s: RichStep) -> RichMap {
+    let bs = d.story(s.story)
+    match s.kind {
+        .Text => {
+            let size = if s.blocks.len() == 0 { 0 } else { rich_slice_size(s.blocks.view_of()) }
+            if s.to == s.from && size == 0 { return rich_no_map(s.story) }
+            RichMap { story: s.story, ranges: [s.from, s.to - s.from, size] }
+        }
+        .Blocks => {
+            let old: u32 = 0
+            let was: Vec<RichBlock> = []
+            if s.count > 0 { let a = rich_point(bs, s.from); let z = rich_point(bs, s.to); for i in a.block..z.block + 1 { old += bs[i].wide + 1; was.push(bs[i].clone()) } }
+            let new = rich_span_of(s.blocks.view_of())
+            let kept: Vec<u32> = []
+            rich_stories_in(s.blocks.view_of(), mut kept)
+            let lost: Vec<u32> = []
+            rich_stories_in(was.view_of(), mut lost)
+            let out: Vec<u32> = []
+            for x in lost { if !kept.contains(x) { out.push(x) } }
+            // Past the end there is one more place, where blocks after the last go: what lands there is held to the end.
+            RichMap { story: s.story, ranges: [s.from, old, new], gone: move out }
+        }
+        _ => rich_no_map(s.story)
+    }
+}
+
+/// `s` carried over the changes of `m`, made since the document it was made for; None when what it changed is gone.
+pub fn RichStep.map(s: RichStep, m: RichMapping) -> Option<RichStep> {
+    if m.gone_story(s.story) || (s.from > s.to && !(s.kind is .Blocks | .DocAttr)) { return .None }
+    let o = s.clone()
+    match s.kind {
+        .Text => {
+            let a = m.map_result(s.story, s.from, 1)
+            let z = m.map_result(s.story, s.to, -1)
+            if a.across && z.across { return .None }
+            o.from = a.pos
+            o.to = std.num.max<u32>(a.pos, z.pos)
+        }
+        .Blocks => {
+            if s.count == 0 { o.from = m.map(s.story, s.from, 1); o.to = o.from; return .Some(move o) }
+            let a = m.map_result(s.story, s.from, 1)
+            let z = m.map_result(s.story, s.to, -1)
+            if (a.across && z.across) || z.pos < a.pos { return .None }
+            o.from = a.pos
+            o.to = z.pos
+        }
+        .Shape | .Mark | .Unmark | .Restyle => {
+            let a = m.map_result(s.story, s.from, 1)
+            let z = m.map_result(s.story, s.to, -1)
+            if (a.deleted && z.deleted) || z.pos < a.pos { return .None }
+            if s.kind is .Restyle && z.pos - a.pos != s.to - s.from { return .None }
+            o.from = a.pos
+            o.to = z.pos
+        }
+        .Attr => {
+            let a = m.map_result(s.story, s.from, 1)
+            if a.deleted { return .None }
+            o.from = a.pos
+            o.to = a.pos
+        }
+        .DocAttr => {}
+    }
+    .Some(move o)
+}
+
+/// Joins `o`, which came right after `s`, into one step where both are typing in one place.
+pub fn RichStep.merge(s: RichStep, o: RichStep) -> Option<RichStep> {
+    if s.kind != o.kind || s.story != o.story || !(s.kind is .Text) || s.blocks.len() > 1 || o.blocks.len() > 1 { return .None }
+    let size = if s.blocks.len() == 0 { 0 } else { s.blocks[0].wide }
+    if s.from + size == o.from && o.from == o.to {
+        // Typing on.
+        let b = if s.blocks.len() > 0 { s.blocks[0].clone() } else { RichBlock {} }
+        if o.blocks.len() > 0 { b.push_part(o.blocks[0], 0, o.blocks[0].text.len()) }
+        return .Some(rich_text_step(s.story, s.from, s.to, [move b]))
+    }
+    if o.to == s.from && s.blocks.len() == 0 && o.blocks.len() == 0 { return .Some(rich_text_step(s.story, o.from, s.to, [])) }
+    .None
+}
+
+/// Applies a step as it is: a change of its own, or one of the change being made.
+pub fn RichDoc.step(mut d: RichDoc, move s: RichStep) -> bool {
+    if d.depth == 0 { d.begin(false, 0); let done = d.step(move s); d.end(); return done }
+    if s.kind is .DocAttr {
+        let back = d.back_of(s)
+        rich_set_attr(mut d.attrs, s.name, s.value)
+        if s.value.len() == 0 { let kept: Vec<RichAttr> = []; for a in d.attrs { if a.name != s.name { kept.push(a.clone()) } }; d.attrs = move kept }
+        d.rev += 1
+        d.version = d.rev
+        d.done(move s, move back, rich_no_map(0))
+        return true
+    }
+    let got = d.step_result(s)
+    if move got is .Some(r) {
+        let (from, to, blocks) = move r
+        let story = s.story
+        let mark = d.bookmark(d.sel)
+        let m = RichMapping {}
+        m.push(d.map_of(s))
+        d.stepping = .Some(move s)
+        d.put(story, from, to - from, move blocks)
+        // The selection goes along.
+        d.sel = d.unmark(mark.map(m))
+        return true
+    }
+    false
+}
+
+// What `put` makes of a change
+
+/// The smallest step that turns blocks `at` to `at + n` of a story into `now`, as `put` is about to.
+pub fn RichDoc.find_step(d: RichDoc, story: u32, at: u64, n: u64, now: [RichBlock]) -> Option<RichStep> {
+    let bs = d.story(story)
+    let was = bs[at..at + n]
+    let m = now.len()
+    let p: u64 = 0
+    while p < n && p < m && rich_same_block(was[p], now[p]) { p += 1 }
+    let q: u64 = 0
+    while q < n - p && q < m - p && rich_same_block(was[n - 1 - q], now[m - 1 - q]) { q += 1 }
+    if p == n && p == m { return .None }
+    let o = was[p..n - q]
+    let w = now[p..m - q]
+    let base = at + p
+    if o.len() > 0 && o.len() == w.len() {
+        let text = true
+        let shape = true
+        for i in 0..o.len() {
+            if !rich_same_text(o[i], w[i]) { text = false }
+            if !rich_same_shape(o[i], w[i]) { shape = false }
+            if o[i].solid() || w[i].solid() { if !rich_same_block(rich_shape_free(o[i]), rich_shape_free(w[i])) { text = false } }
+        }
+        let from = rich_start_of(bs, base)
+        let to = rich_start_of(bs, base + o.len()) - 1
+        if text {
+            let shapes: Vec<RichBlock> = []
+            for x in w { shapes.push(rich_shape_of(x)) }
+            return .Some(RichStep { kind: .Shape, story, from, to, blocks: move shapes })
+        }
+        if shape && rich_same_letters(o, w) {
+            let carry: Vec<RichBlock> = []
+            for x in w { if x.solid() { carry.push(RichBlock {}) } else { carry.push(x.part(0, x.text.len())) } }
+            return .Some(RichStep { kind: .Restyle, story, from, to, blocks: move carry })
+        }
+    }
+    if o.len() > 0 && w.len() > 0 && !o[0].solid() && !o[o.len() - 1].solid() && !w[0].solid() && !w[w.len() - 1].solid() && rich_same_shape(o[0], w[0]) {
+        let start = rich_start_of(bs, base)
+        let s = rich_text_between(story, start, o, w)
+        // Made again from the step, it must be what `put` was given.
+        let made = rich_text_apply(o, rich_point(o, s.from - start), rich_point(o, s.to - start), s.blocks.view_of())
+        if made.len() == w.len() && rich_same_block(made[0], w[0]) && rich_same_block(made[made.len() - 1], w[w.len() - 1]) { return .Some(move s) }
+    }
+    let kept: Vec<RichBlock> = []
+    for x in w { kept.push(x.clone()) }
+    .Some(d.blocks_step(story, base, o.len(), move kept))
+}
+/// The text step from `o` to `w`, which begin at position `start`: what they begin and end with alike stays.
+priv fn rich_text_between(story: u32, start: u32, o: [RichBlock], w: [RichBlock]) -> RichStep {
+    let first_o = o[0]
+    let first_w = w[0]
+    let last_o = o[o.len() - 1]
+    let last_w = w[w.len() - 1]
+    let head = rich_alike_from_start(first_o, first_w)
+    let tail = rich_alike_from_end(last_o, last_w)
+    // What is alike at both ends of one block cannot overlap.
+    let room_o = if o.len() == 1 { first_o.text.len() - head } else { last_o.text.len() }
+    let room_w = if w.len() == 1 { first_w.text.len() - head } else { last_w.text.len() }
+    tail = std.num.min<u64>(tail, std.num.min<u64>(room_o, room_w))
+    let tail_o = last_o.text.len() - tail
+    while tail_o < last_o.text.len() && !last_o.text.is_char_boundary(tail_o) { tail_o += 1 }
+    let tail_w = last_w.text.len() - (last_o.text.len() - tail_o)
+    let from = start + rich_flat(o, RichPoint { block: 0, at: head })
+    let to = start + rich_flat(o, RichPoint { block: o.len() - 1, at: tail_o })
+    let slice: Vec<RichBlock> = []
+    if w.len() == 1 {
+        let part = first_w.part(head, std.num.max<u64>(tail_w, head))
+        if part.text.len() > 0 { slice.push(move part) }
+    } else {
+        slice.push(first_w.part(head, first_w.text.len()))
+        for i in 1..w.len() - 1 { slice.push(w[i].clone()) }
+        slice.push(last_w.part(0, tail_w))
+    }
+    rich_text_step(story, from, to, move slice)
+}
+/// How many bytes two blocks begin with alike, marks and atoms too.
+priv fn rich_alike_from_start(a: RichBlock, b: RichBlock) -> u64 {
+    let x: [u8] = a.text
+    let y: [u8] = b.text
+    let n: u64 = 0
+    while n < x.len() && n < y.len() && x[n] == y[n] { n += 1 }
+    n = a.text.floor_char_boundary(n)
+    let k: u64 = 0
+    while k < n {
+        let (ma, ea, xa) = rich_marks_run(a, k)
+        let (mb, eb, xb) = rich_marks_run(b, k)
+        if ma != mb || !rich_same_atom(xa, xb) { return k }
+        k = std.num.min<u64>(ea, eb)
+    }
+    n
+}
+/// How many bytes two blocks end with alike, marks and atoms too.
+priv fn rich_alike_from_end(a: RichBlock, b: RichBlock) -> u64 {
+    let x: [u8] = a.text
+    let y: [u8] = b.text
+    let n: u64 = 0
+    while n < x.len() && n < y.len() && x[x.len() - 1 - n] == y[y.len() - 1 - n] { n += 1 }
+    while n > 0 && !a.text.is_char_boundary(a.text.len() - n) { n -= 1 }
+    let off_a = a.text.len() - n
+    let off_b = b.text.len() - n
+    // What lies before the last place the marks differ is not alike.
+    let cut: u64 = 0
+    let k: u64 = 0
+    while k < n {
+        let (ma, ea, xa) = rich_marks_run(a, off_a + k)
+        let (mb, eb, xb) = rich_marks_run(b, off_b + k)
+        let next = std.num.max<u64>(std.num.min<u64>(ea - off_a, eb - off_b), k + 1)
+        if ma != mb || !rich_same_atom(xa, xb) { cut = next }
+        k = next
+    }
+    if cut >= n { 0 } else { n - cut }
+}
+/// The marks at byte `at`, where their run ends, and its atom.
+priv fn rich_marks_run(b: RichBlock, at: u64) -> (RichMarks, u64, Option<RichAtom>) {
+    let p: u64 = 0
+    for r in b.runs { if at < p + r.len { return (r.marks.clone(), p + r.len, r.atom.clone()) }; p += r.len }
+    (RichMarks {}, at + 1, .None)
+}
+priv fn rich_same_atom(a: Option<RichAtom>, b: Option<RichAtom>) -> bool {
+    if a is .Some(x) { if b is .Some(y) { return x.id == y.id && x.name == y.name && x.attrs == y.attrs }; return false }
+    b is .None
+}
+/// Whether two blocks hold the same text with the same marks and atoms.
+priv fn rich_same_text(a: RichBlock, b: RichBlock) -> bool {
+    if a.text != b.text || a.runs.len() != b.runs.len() { return false }
+    for i in 0..a.runs.len() { if a.runs[i].len != b.runs[i].len || a.runs[i].marks != b.runs[i].marks || !rich_same_atom(a.runs[i].atom, b.runs[i].atom) { return false } }
+    true
+}
+/// Whether the blocks hold the same letters, whatever their marks.
+priv fn rich_same_letters(a: [RichBlock], b: [RichBlock]) -> bool {
+    for i in 0..a.len() { if a[i].text != b[i].text { return false }; if a[i].solid() && !rich_same_block(a[i], b[i]) { return false } }
+    true
+}
+/// A block without its shape, to compare what it holds.
+priv fn rich_shape_free(b: RichBlock) -> RichBlock { let x = b.clone(); x.path = []; x.align = .Auto; x.justify = false; x.attrs = []; x }
+/// Whether two blocks are the same, with all they hold.
+pub fn rich_same_block(a: RichBlock, b: RichBlock) -> bool {
+    if !rich_same_shape(a, b) || !rich_same_text(a, b) || a.form != b.form || a.cols != b.cols || a.rows != b.rows || a.cells.len() != b.cells.len() { return false }
+    if a.kind is .Atom { if a.atom.id != b.atom.id || a.atom.name != b.atom.name || a.atom.attrs != b.atom.attrs { return false } }
+    for i in 0..a.cells.len() {
+        let x = a.cells[i]
+        let y = b.cells[i]
+        if x.row != y.row || x.col != y.col || x.rows != y.rows || x.cols != y.cols || x.head != y.head || x.bg != y.bg || x.story != y.story || x.attrs != y.attrs || x.blocks.len() != y.blocks.len() { return false }
+        for k in 0..x.blocks.len() { if !rich_same_block(x.blocks[k], y.blocks[k]) { return false } }
+    }
+    true
+}

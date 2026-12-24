@@ -1,0 +1,442 @@
+/// The chart itself: a box that finds out how large it is, lays out the scales, follows the pointer and the keys,
+/// and shows the line, dots and tooltip of the row that is hovered. Marks are described inside it with a `Pen`.
+namespace plot
+
+/// The line across the plot at the row hovered; in a band it is as wide as the band.
+@derive(Copy, Eq)
+pub struct Cross {
+    on: bool = true
+    line: vein.Color = vein.argb(0x3800_0000, 0x38FF_FFFF)
+    width: f32 = 1.0
+    band: vein.Color = vein.argb(0x0D00_0000, 0x14FF_FFFF)
+    radius: f32 = 0.0
+}
+
+/// Where the tooltip goes: `Top` over the cross line, `Pointer` beside the pointer (or the mark, when the keys are
+/// used) toward the middle, always inside the chart. `Auto` is `Pointer` for slices, dots, cells and flows, and
+/// `Top` for the others.
+@derive(Copy, Eq)
+pub enum At { Auto, Top, Pointer, Hidden }
+
+@derive(Copy)
+pub struct Tip {
+    at: At = .Auto
+    gap: f32 = 10.0
+    style: vein.Style = vein.Style { bg: vein.SURFACE, border: vein.SEPARATOR, border_w: 1.0, radius: 10.0, shadow: true, pad: vein.Insets { l: 10.0, t: 8.0, r: 10.0, b: 8.0 }, gap: 2.0, align: .Start }
+}
+
+/// How things in a chart move. Under Reduce Motion nothing does.
+@derive(Copy)
+pub struct Moves {
+    /// The marks as they first come: bars grow, lines are uncovered, slices sweep.
+    appear: vein.Motion = vein.Motion { curve: .Bezier(0.22, 1.0, 0.36, 1.0), secs: 0.8 }
+    /// To new numbers and new scales, and rows that come or go.
+    update: vein.Motion = vein.Motion { curve: .Spring(0.45, 0.0) }
+    /// The looks of marks as the hover moves.
+    hover: vein.Motion = vein.Motion { curve: .Spring(0.25, 0.0) }
+    /// The cross line, dots and tooltip from row to row when the keys move them; the pointer moves them at once.
+    glide: vein.Motion = vein.Motion { what: vein.MOVE_FRAME, curve: .Spring(0.25, 0.0) }
+    /// The same things as they come and go.
+    fade: vein.Motion = vein.Motion { what: vein.MOVE_OPACITY, curve: .EaseOut, secs: 0.12 }
+}
+
+/// When the marks come in: never, each time the chart comes on screen, or only the first time in this run of the
+/// app. A new `Chart.turn` lets them come in again in every case but `Never`.
+@derive(Copy, Eq)
+pub enum Appear { Never, Always, Once }
+
+@derive(Copy)
+pub struct Chart {
+    /// Its size has to come from here or from the parent: the marks have none of their own.
+    style: vein.Style = vein.Style { h: .Fixed(220.0) }
+    /// Room around the plot, besides what the axes outside it take.
+    pad: vein.Insets = vein.Insets {}
+    x: Scale = Scale {}
+    y: Scale = Scale {}
+    /// The second scale of numbers, for marks with `y2`.
+    y2: Scale = Scale {}
+    /// Makes `y` and `y2` have their ticks at the same heights, when neither names its numbers.
+    align: bool = true
+    /// Follows the pointer, a finger and the keys. Without it a chart is a picture, such as a sparkline.
+    interactive: bool = true
+    cross: Cross = Cross {}
+    /// Laid over the cell or the leaf that is hovered.
+    over: vein.Style = vein.Style { border: vein.LABEL, border_w: 2.0, radius: 3.0 }
+    tip: Tip = Tip {}
+    moves: Moves = Moves {}
+    appear: Appear = .Always
+    turn: u32 = 0
+    /// How the numbers on the axes are written: `base.marks_of(locale)`.
+    marks: base.Marks = base.Marks {}
+}
+
+/// The hover moved: to a row, or away.
+@derive(Copy, Eq)
+pub struct Hover { row: Option<u64> }
+
+/// Set in `Local.n`: the pointer is over the chart, the keys moved the hover last, the chart has the focus. The bits
+/// after them are what the host measured, see `labels_fit`.
+const OVER: u64 = 1
+const KEYED: u64 = 2
+const FOCUS: u64 = 4
+
+/// A chart of `rows` rows. `label` is what assistive technology calls it. `body` describes the marks, from the back
+/// to the front, and is run several times for a frame; `tip` fills the tooltip for a row. Answers when the hover
+/// moved, for an app that shows the row somewhere else. A chart runs left to right in every language, as numbers do.
+///
+/// The arrow keys, Home and End move the hover while the chart has the focus, and Escape ends it.
+@inline
+pub fn chart<Msg>(mut v: vein.View<Msg>, key: str, label: str, c: Chart, rows: u64, body: (mut Pen) -> (), tip: (mut vein.View<Msg>, u64) -> ()) -> Option<Hover> {
+    chart_with(mut v, key, label, c, rows, { mut p => body(mut p) }, { mut _, move _ => }) { mut v, i => tip(mut v, i) }
+}
+
+/// `chart` with views of the app's own between the marks and the hover's line and tooltip, where the scales have their
+/// numbers: `views` describes them with `Plot.put`. Assistive technology reads the chart as one image with them in it,
+/// so what has to be reached by itself goes beside the chart.
+@inline
+pub fn chart_with<Msg>(mut v: vein.View<Msg>, key: str, label: str, c: Chart, rows: u64, body: (mut Pen) -> (), views: (mut vein.View<Msg>, move Plot) -> (), tip: (mut vein.View<Msg>, u64) -> ()) -> Option<Hover> {
+    let moved: Option<Hover> = .None
+    // A chart runs left to right everywhere; its tooltip goes with what is around it.
+    let rtl = v.rtl()
+    let box = v.ltr(c.style)
+    v.stack(key, box) { mut v =>
+        let l = v.local()
+        let was = l
+        let p = chart_start(mut v, c, rows, mut l)
+        let at = p.out.len()
+        if p.w > 0.0 && p.h > 0.0 {
+            p.head()
+            let pass: u32 = 0
+            while pass < 3 {
+                p.start(pass)
+                body(mut p)
+                pass = p.settle(c, pass)
+            }
+        }
+        let scales = p.scales(c)
+        let s = chart_stop(mut v, label, c, mut p, at, mut l)
+        if scales.full_w > 0.0 && scales.full_h > 0.0 { views(mut v, move scales) }
+        if s.row >= 0 && c.interactive {
+            chart_over(mut v, c, s)
+            if s.tips {
+                let k = s.row.to_u64()
+                let look = c.tip.style
+                if rtl { look.dir = .Rtl }
+                v.col("tip", vein.Style { align: .Start, opacity: if s.known { 1.0 } else { 0.0 } }) { mut v =>
+                    v.pin(vein.PIN_L | vein.PIN_T, vein.Insets { l: s.tip_x, t: s.tip_y, r: -10000.0, b: -10000.0 })
+                    chart_float(mut v, c, s.keyed)
+                    v.access("", vein.Access { hidden: true })
+                    if base.extent(mut v, true) is .Some(w) { l.m = (l.m & 0xFFFF_FFFF) | (w.to_bits().to_u64() << 32) }
+                    v.col("card", look) { mut v =>
+                        if base.extent(mut v, false) is .Some(h) { l.m = (l.m & 0xFFFF_FFFF_0000_0000) | h.to_bits().to_u64() }
+                        tip(mut v, k)
+                    }
+                }
+            }
+        }
+        if l != was { v.remember(l) }
+        if l.at != was.at { moved = .Some(Hover { row: if l.at >= 0 { .Some(l.at.to_u64()) } else { .None } }) }
+    }
+    moved
+}
+
+/// The part of a view that is at its place in the chart: where it begins, its middle, or where it ends.
+@derive(Copy, Eq)
+pub enum Hold { Start, Middle, End }
+
+/// The scales of a chart as they are drawn, for the views in it.
+@derive(Copy)
+pub struct Plot {
+    x: Track, y: Track, y2: Track
+    /// The room inside the axes, in the chart.
+    left: f32, top: f32, w: f32, h: f32
+    /// The row hovered, -1 for none.
+    row: i64
+    full_w: f32, full_h: f32
+    moves: vein.Motion
+}
+fn Pen.scales(p: Pen, c: Chart) -> Plot {
+    Plot { x: p.tx, y: p.ty, y2: p.tz, left: p.plot.x, top: p.plot.y, w: p.plot.w, h: p.plot.h, row: p.row, full_w: p.w, full_h: p.h, moves: c.moves.update }
+}
+/// Puts a view at a place of the scales, which it moves along with: `s.put(mut v, "high", 12.0, 140.0, .Middle, .End)
+/// { mut v => .. }`. `a` and `b` say which part of it is there, sideways and up and down. One whose place is not in the
+/// plot, or is not a number, is left out.
+@inline
+pub fn Plot.put<Msg>(s: Plot, mut v: vein.View<Msg>, key: str, x: f64, y: f64, a: Hold, b: Hold, body: (mut vein.View<Msg>) -> ()) { s.put_at(mut v, key, s.x.at(x), s.y.at(y), a, b) { mut v => body(mut v) } }
+/// The same at points of the chart, such as `s.y2.at(price)`.
+@inline
+pub fn Plot.put_at<Msg>(s: Plot, mut v: vein.View<Msg>, key: str, x: f32, y: f32, a: Hold, b: Hold, body: (mut vein.View<Msg>) -> ()) {
+    if s.holds(x, y) {
+        v.col(key, vein.Style { align: held(a), justify: match b { .Start => .Start, .Middle => .Center, .End => .End } }) { mut v =>
+            s.hold(mut v, x, y, a, b)
+            body(mut v)
+        }
+    }
+}
+fn Plot.holds(s: Plot, x: f32, y: f32) -> bool { x >= s.left - 0.5 && x <= s.left + s.w + 0.5 && y >= s.top - 0.5 && y <= s.top + s.h + 0.5 }
+fn held(h: Hold) -> vein.Align { match h { .Start => .Start, .Middle => .Center, .End => .End } }
+/// Pins the box a view is in: by the edge that is at the place, or as far to both sides of it.
+fn Plot.hold<Msg>(s: Plot, mut v: vein.View<Msg>, x: f32, y: f32, a: Hold, b: Hold) {
+    let i = vein.Insets { l: -10000.0, t: -10000.0, r: -10000.0, b: -10000.0 }
+    let (rx, ry) = (s.full_w - x, s.full_h - y)
+    let (wide, tall) = (std.f32.max(x, rx), std.f32.max(y, ry))
+    let edges = match a { .Start => vein.PIN_L, .Middle => vein.PIN_L | vein.PIN_R, .End => vein.PIN_R } | match b { .Start => vein.PIN_T, .Middle => vein.PIN_T | vein.PIN_B, .End => vein.PIN_B }
+    match a { .Start => i.l = x, .Middle => { i.l = x - wide; i.r = rx - wide }, .End => i.r = rx }
+    match b { .Start => i.t = y, .Middle => { i.t = y - tall; i.b = ry - tall }, .End => i.b = ry }
+    v.pin(edges, i)
+    let m = s.moves
+    m.what = vein.MOVE_FRAME
+    v.motion(m)
+}
+
+/// Where the things over the marks go.
+@derive(Copy)
+struct Shown {
+    row: i64 = -1
+    keyed: bool = false
+    cross: Option<Area> = .None
+    band: bool = false
+    boxed: Option<Area> = .None
+    spots: [Lit; 16] = [Lit {}; 16]
+    spot_n: u64 = 0
+    tips: bool = false
+    /// The tooltip has been measured.
+    known: bool = false
+    tip_x: f32 = 0.0
+    tip_y: f32 = 0.0
+}
+
+/// Takes the event in hand and borrows the frame's bytes for the pen.
+fn chart_start<Msg>(mut v: vein.View<Msg>, c: Chart, rows: u64, mut l: vein.Local) -> Pen {
+    if base.extent(mut v, true) is .Some(w) { l.a = w }
+    let p = Pen {
+        out: std.mem.replace(mut v.frame.data, std.bytes.Bytes.new()), tmp: std.mem.replace(mut v.out, std.bytes.Bytes.new()), pass: 0
+        rows, n: rows, given: Given {}, x0: NONE, at0: NONE, bottom: 0, base: 0, keep: 0, mark: 0, marks: c.marks
+        w: if c.style.w is .Fixed(w) { w } else { l.a }, h: if c.style.h is .Fixed(h) { h } else { l.b }
+        plot: Area {}, room: vein.Insets {}, half: 0.0, top: 1.0, low: 0.0, labels: 0, fit: l.n, ask: 0
+        tx: Track {}, ty: Track {}, tz: Track {}, ex: Span {}, ey: Span {}, ez: Span {}, places_x: 0, places_y: 0
+        numbers: false, across: c.y.kind == .Band, bars: false, cells: false, radial: false, groups: 1, piles: [NONE; 16], names: [Names {}; 3], other: vein.CLEAR
+        row: if l.at < rows.to_i64() { l.at } else { -1 }, probe: false, mx: l.c, my: l.d, hits: false, hit: -1, near: std.f32.INFINITY
+        go: GO_NONE, to: -1, grid: false, plain: false, first: -1, last: -1, before: -1, after: -1, here: false, quit: false
+        lit: false, spots: [Lit {}; 16], spot_n: 0, tip: .None, boxed: .None, words: (0, 0)
+    }
+    p.bottom = p.tmp.len()
+    p.plot = Area { x: c.pad.l, y: c.pad.t, w: std.f32.max(p.w - c.pad.l - c.pad.r, 0.0), h: std.f32.max(p.h - c.pad.t - c.pad.b, 0.0) }
+    if !c.interactive { return p }
+    v.focusable(vein.Focus {})
+    if v.focus_change() is .Some(on) {
+        l.n = if on { l.n | FOCUS } else { l.n & ~FOCUS }
+        if !on && l.n & OVER == 0 { l.at = -1 }
+    }
+    if v.hover() is .Some(over) {
+        l.n = if over { l.n | OVER } else { l.n & ~OVER }
+        if !over { l.at = -1 }
+    }
+    // A finger moves it sideways, and scrolls when it goes up or down.
+    if v.pointer(vein.POINT_HOVER | vein.POINT_DOWN | vein.POINT_MOVE | vein.POINT_UP | vein.POINT_CANCEL, 1) is .Some(e) {
+        if e.phase == vein.POINT_UP || e.phase == vein.POINT_CANCEL {
+            if v.env.platform == .Ios { l.n &= ~OVER; l.at = -1 }
+        } else { p.probe = true; p.mx = e.x; p.my = e.y }
+    }
+    if v.hears(vein.ON_KEY) {
+        let back = if c.x.reverse { GO_ON } else { GO_BACK }
+        let on = if c.x.reverse { GO_BACK } else { GO_ON }
+        match v.ev_text {
+            "left" => p.go = back, "right" => p.go = on, "home" => p.go = GO_FIRST, "end" => p.go = GO_LAST
+            "up" => p.go = if c.y.reverse { GO_DOWN } else { GO_UP }, "down" => p.go = if c.y.reverse { GO_UP } else { GO_DOWN }, "esc" => p.quit = true, _ => {}
+        }
+    }
+    let step = v.access_step()
+    if step != 0.0 { p.go = if step > 0.0 { GO_ON } else { GO_BACK }; p.plain = true }
+    p
+}
+
+/// After a pass: the scales once all numbers were seen, their places once the axes have their room. The next pass.
+fn Pen.settle(mut p: Pen, c: Chart, pass: u32) -> u32 {
+    let (sx, sy) = (c.x, c.y)
+    if p.cells { sx.inner = 0.0; sx.outer = 0.0; sy.inner = 0.0; sy.outer = 0.0 }
+    if pass == 0 {
+        if p.cells && p.across {
+            // A grid's rows are along x: what was seen as lying across is seen again.
+            p.across = false
+            p.ex = Span {}; p.ey = Span {}; p.ez = Span {}; p.places_x = 0; p.places_y = 0
+            return 0
+        }
+        if p.names[0].n > 0 || p.names[1].n > 0 { p.base = p.keep }
+        p.tx.kind = if sx.kind != .Auto { sx.kind } else if p.across { .Linear } else if p.cells || p.bars { .Band } else if p.numbers && p.names[0].n == 0 { .Linear } else { .Point }
+        p.ty.kind = if sy.kind != .Auto { sy.kind } else if p.cells { .Band } else { .Linear }
+        p.tx.count = if sx.count > 0 { sx.count } else { std.num.max<u64>(p.places_x, p.names[0].n) }
+        p.ty.count = if sy.count > 0 { sy.count } else { std.num.max<u64>(p.places_y, p.names[1].n) }
+        domain(mut p.tx, sx, p.ex)
+        domain(mut p.ty, sy, p.ey)
+        domain(mut p.tz, c.y2, p.ez)
+        if c.align && p.ty.kind == .Linear && p.ey.some && p.ez.some && sy.lo is .None && sy.hi is .None && c.y2.lo is .None && c.y2.hi is .None {
+            if align_two(p.ey, p.ez, std.f64.clamp(std.f64.floor((p.plot.h / 32.0).to_f64()), 2.0, 10.0)) is .Some(a) {
+                p.ty.lo = a.a_lo; p.ty.hi = a.a_hi; p.ty.each = a.a_step
+                p.tz.lo = a.b_lo; p.tz.hi = a.b_hi; p.tz.each = a.b_step
+            }
+        }
+        return 1
+    }
+    if pass != 1 { return 3 }
+    p.fitted()
+    let i = vein.Insets { l: c.pad.l + p.room.l, t: c.pad.t + p.room.t, r: c.pad.r + p.room.r, b: c.pad.b + p.room.b }
+    p.plot = Area { x: i.l, y: i.t, w: std.f32.max(p.w - i.l - i.r, 0.0), h: std.f32.max(p.h - i.t - i.b, 0.0) }
+    let (x0, x1, y0, y1) = (p.plot.x, p.plot.x + p.plot.w, p.plot.y, p.plot.y + p.plot.h)
+    p.tx.lay(sx, x0, x1)
+    let (up, down) = label_room(p.plot.h, std.f32.max(p.half - i.t, 0.0), std.f32.max(p.half - i.b, 0.0), p.top, p.low)
+    if p.ty.kind == .Linear { p.ty.lay(sy, y1 - down, y0 + up) } else { p.ty.lay(sy, y0, y1) }
+    p.tz.lay(c.y2, y1 - down, y0 + up)
+    2
+}
+fn domain(mut t: Track, s: Scale, e: Span) {
+    if t.kind != .Linear { return }
+    if e.some { t.lo = e.lo; t.hi = e.hi }
+    if s.lo is .Some(n) { t.lo = n; if !e.some { t.hi = n + 1.0 } }
+    if s.hi is .Some(n) { t.hi = n; if !e.some && s.lo is .None { t.lo = std.f64.min(0.0, n - 1.0) } }
+}
+
+/// Where row `i` is along the way the pointer looks for rows.
+fn Pen.row_at(p: Pen, i: u64) -> f32 {
+    if p.at0 != NONE { let x = p.get(p.at0, i); return if p.across { p.ty.at(x) } else { p.tx.at(x) } }
+    if p.across { p.ty.at(i.to_f64()) } else { p.tx.at(p.spot_of(i)) }
+}
+
+/// Leaves room at the front of what the host gets.
+fn Pen.head(mut p: Pen) { let at = p.out.len(); p.out.resize(at + HEAD, 0) }
+fn Pen.head_f(mut p: Pen, at: u64, n: f32) { p.out.put_u32_le(at, n.to_bits()) }
+fn Pen.head_move(mut p: Pen, at: u64, m: vein.Motion) {
+    let (kind, a, b, c, d): (u32, f32, f32, f32, f32) = match m.curve {
+        .Linear => (0, 0.0, 0.0, 1.0, 1.0), .Ease => (1, 0.25, 0.1, 0.25, 1.0), .EaseIn => (1, 0.42, 0.0, 1.0, 1.0), .EaseOut => (1, 0.0, 0.0, 0.58, 1.0)
+        .EaseInOut => (1, 0.42, 0.0, 0.58, 1.0), .Bezier(x1, y1, x2, y2) => (1, x1, y1, x2, y2), .Spring(t, bounce) => (2, t, bounce, 0.0, 0.0)
+    }
+    p.out.put_u32_le(at, kind)
+    p.head_f(at + 4, a); p.head_f(at + 8, b); p.head_f(at + 12, c); p.head_f(at + 16, d); p.head_f(at + 20, m.secs); p.head_f(at + 24, m.delay)
+}
+fn Pen.head_track(mut p: Pen, at: u64, t: Track, used: bool) {
+    let on: u32 = if !used { 0 } else if t.kind == .Linear { 1 } else { 2 }
+    let (lo, hi) = if on == 2 { (0.0f64, 1.0f64) } else { (t.lo, t.hi) }
+    p.out.put_u32_le(at, on)
+    p.out.put_u64_le(at + 4, lo.to_bits()); p.out.put_u64_le(at + 12, hi.to_bits())
+    p.head_f(at + 20, t.a); p.head_f(at + 24, t.b)
+}
+/// Fills in the front: whose chart it is (low, high), turn, flags (1 comes in once, 2 comes in), its size, the plot
+/// (x, y, w, h), the row hovered where marks show it (from 1), three motions (appear, update, hover: curve, four
+/// numbers, secs, delay), three scales (x, y, y2: 1 for numbers and 2 for places, lo and hi as f64, their points) and
+/// what the labels outside the plot are where the host is to measure them.
+fn Pen.seal(mut p: Pen, at: u64, id: u64, c: Chart) {
+    p.out.put_u64_le(at, id)
+    p.out.put_u32_le(at + 8, c.turn)
+    p.out.put_u32_le(at + 12, match c.appear { .Never => 0, .Always => 2, .Once => 3 })
+    p.head_f(at + 16, p.w); p.head_f(at + 20, p.h)
+    p.head_f(at + 24, p.plot.x); p.head_f(at + 28, p.plot.y); p.head_f(at + 32, p.plot.w); p.head_f(at + 36, p.plot.h)
+    p.out.put_u32_le(at + 40, if p.lit && p.row >= 0 { (p.row + 1).to_u32() } else { 0 })
+    p.head_move(at + 44, c.moves.appear); p.head_move(at + 72, c.moves.update); p.head_move(at + 100, c.moves.hover)
+    p.head_track(at + 128, p.tx, true); p.head_track(at + 156, p.ty, true); p.head_track(at + 184, p.tz, p.ez.some)
+    p.out.put_u32_le(at + 212, p.ask.to_u32())
+}
+
+/// Finds the row the event in hand moves the hover to, gives the bytes back with the marks' node, and says where the
+/// things over the marks go.
+fn chart_stop<Msg>(mut v: vein.View<Msg>, label: str, c: Chart, mut p: Pen, at: u64, mut l: vein.Local) -> Shown {
+    if !p.hits && (p.probe || p.go != GO_NONE) {
+        p.given = Given {}
+        let from = if p.across { p.my } else { p.mx }
+        for i in 0..p.rows {
+            let x = p.row_at(i)
+            if !std.f32.is_finite(x) { continue }
+            p.stop(i)
+            if p.probe && std.f32.abs(x - from) < p.near { p.near = std.f32.abs(x - from); p.hit = i.to_i64() }
+        }
+    }
+    let follow = c.tip.at == .Pointer || (c.tip.at == .Auto && p.hits)
+    if p.probe {
+        l.at = p.hit
+        l.n = (l.n | OVER) & ~KEYED
+        if follow { l.c = p.mx; l.d = p.my }
+    } else if p.go != GO_NONE { l.at = if p.at0 != NONE && !p.hits { p.place_step() } else { p.stepped() }; l.n |= KEYED }
+    if p.quit { l.at = -1 }
+
+    let drawn = p.out.len() > at
+    if drawn { p.seal(at, v.id(), c) }
+    let s = Shown { row: p.row, keyed: l.n & KEYED != 0, boxed: p.boxed, spots: p.spots, spot_n: p.spot_n }
+    if p.row >= 0 && drawn { chart_place(p, c, l, follow, mut s) }
+    let (a, b) = p.words
+    v.access_by(label, "", vein.Access { role: .Image }) { mut o => o.push_bytes(p.tmp.view_range(a, b)) }
+    v.access_more(vein.AccessMore { one: true })
+    if c.interactive { chart_keys(mut v, p.grid, p.row >= 0) }
+
+    v.frame.data = std.mem.replace(mut p.out, std.bytes.Bytes.new())
+    p.tmp.truncate(p.bottom)
+    v.out = std.mem.replace(mut p.tmp, std.bytes.Bytes.new())
+    let i = vein.put(mut v, "marks", vein.K_NATIVE, .Leaf, vein.Style {})
+    vein.say(mut v, i, "plot")
+    v.frame.nodes[i].id ^= vein.key_hash("plot") << 1
+    vein.native_done(mut v, i, at)
+    v.on_last { mut v =>
+        v.pin(vein.PIN_ALL, vein.Insets {})
+        if v.hears(ON_LABELS) { l.n = labels_fit(l.n, v.ev_body.view_of()) }
+        if !(c.style.h is .Fixed(_)) { if base.extent(mut v, false) is .Some(h) { l.b = h } }
+    }
+    s
+}
+fn chart_keys<Msg>(mut v: vein.View<Msg>, grid: bool, hovers: bool) {
+    // Escape belongs to what is around the chart while there is no hover to end.
+    let _ = v.keys(if grid { if hovers { "left,right,home,end,up,down,esc" } else { "left,right,home,end,up,down" } } else if hovers { "left,right,home,end,esc" } else { "left,right,home,end" })
+}
+
+fn chart_place(p: Pen, c: Chart, l: vein.Local, follow: bool, mut s: Shown) {
+    let a = p.plot
+    let on = p.row_at(p.row.to_u64())
+    let lines = !p.hits && std.f32.is_finite(on)
+    if lines && c.cross.on {
+        let band = if p.across { p.ty.band } else { p.tx.band }
+        let wide = if band > 0.0 { band } else { c.cross.width }
+        s.band = band > 0.0
+        s.cross = .Some(if p.across { Area { x: a.x, y: on - wide * 0.5, w: a.w, h: wide } } else { Area { x: on - wide * 0.5, y: a.y, w: wide, h: a.h } })
+    }
+    let (tw, th) = (std.f32.from_bits((l.m >> 32).to_u32()), std.f32.from_bits((l.m & 0xFFFF_FFFF).to_u32()))
+    s.known = tw > 0.0 && th > 0.0
+    let point: Option<(f32, f32)> = if follow && l.n & KEYED == 0 { .Some((l.c, l.d)) } else if p.tip is .Some(t) { .Some(t) } else if lines { .Some(if p.across { (a.x + a.w * 0.5, on) } else { (on, a.y) }) } else { .None }
+    if point is .Some((x, y)) {
+        s.tips = c.tip.at != .Hidden
+        let g = c.tip.gap
+        let (tx, ty): (f32, f32) = (0.0, 0.0)
+        if follow || p.across {
+            tx = if x < a.x + a.w * 0.5 { x + g } else { x - g - tw }
+            ty = if y < a.y + a.h * 0.5 { y + g } else { y - g - th }
+        } else { tx = (if lines { on } else { x }) - tw * 0.5; ty = a.y + g }
+        s.tip_x = std.f32.round(std.f32.max(std.f32.min(tx, a.x + a.w - tw), std.f32.min(a.x, p.w - tw)))
+        s.tip_y = std.f32.round(std.f32.max(std.f32.min(ty, p.h - th), 0.0))
+    }
+}
+
+/// Fades in and out, and glides when the keys move it.
+fn chart_float<Msg>(mut v: vein.View<Msg>, c: Chart, keyed: bool) {
+    v.motion(if keyed { c.moves.glide } else { vein.Motion { what: vein.MOVE_FRAME, curve: .Linear, secs: 0.0 } })
+    v.presence(vein.Presence { motion: c.moves.fade, leave: c.moves.fade })
+}
+fn chart_over<Msg>(mut v: vein.View<Msg>, c: Chart, s: Shown) {
+    if s.cross is .Some(a) {
+        v.stack("cross", vein.Style { w: .Fixed(a.w), h: .Fixed(a.h), bg: if s.band { c.cross.band } else { c.cross.line }, radius: if s.band { c.cross.radius } else { 0.0 } }) { mut v =>
+            v.pin(vein.PIN_L | vein.PIN_T, vein.Insets { l: a.x, t: a.y })
+            chart_float(mut v, c, s.keyed)
+        }
+    }
+    if s.boxed is .Some(a) {
+        let look = c.over
+        look.w = .Fixed(a.w); look.h = .Fixed(a.h)
+        v.stack("over", look) { mut v =>
+            v.pin(vein.PIN_L | vein.PIN_T, vein.Insets { l: a.x, t: a.y })
+            chart_float(mut v, c, s.keyed)
+        }
+    }
+    for k in 0..s.spot_n {
+        let d = s.spots[k]
+        let r = d.r + d.ring_w
+        v.stack("", vein.Style { w: .Fixed(r * 2.0), h: .Fixed(r * 2.0), radius: r, bg: d.color, border: d.ring, border_w: d.ring_w }) { mut v =>
+            v.pin(vein.PIN_L | vein.PIN_T, vein.Insets { l: d.x - r, t: d.y - r })
+            chart_float(mut v, c, s.keyed)
+        }
+    }
+}

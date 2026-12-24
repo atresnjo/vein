@@ -1,0 +1,469 @@
+/// Runs the client against real repositories in a temporary folder, with real Git and no window.
+namespace trunk
+
+/// A state and the world around it: programs run one after another, files live in memory.
+struct World { s: State, dir: str, files: Map<str, Vec<u8>>, copied: str = "", title: str = "", watched: u64 = 0, env: Vec<str> = [] }
+
+priv fn run_in(dir: str, args: [str], input: str, env: Vec<str>) -> (i32, Vec<u8>) needs { std.sys.Process, std.sys.Fs } {
+    let said = "$dir/.stdin"
+    // Before the folder exists there is nothing to say either.
+    if input == "" { said = "/dev/null" }
+    if input != "" { try { std.sys.Fs.write(said, std.bytes.of_str(input))? } catch { _ => {} } }
+    let cmd = std.sys.command("/bin/sh")
+    for a in ["-c", "f=$$1; shift; exec \"$$@\" <\"$$f\"", "sh", said] { std.sys.arg(mut cmd, a) }
+    for a in args { std.sys.arg(mut cmd, a) }
+    std.sys.in_dir(mut cmd, dir)
+    let vars: Vec<str> = ["PATH=/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin", "HOME=$dir", "GIT_CONFIG_NOSYSTEM=1", "GIT_AUTHOR_NAME=Ada", "GIT_AUTHOR_EMAIL=ada@example.test", "GIT_COMMITTER_NAME=Ada", "GIT_COMMITTER_EMAIL=ada@example.test"]
+    for e in env { vars.push(e.clone()) }
+    cmd.env = .Some(move vars)
+    try {
+        let o = std.sys.run_bytes(cmd, 50_000_000)?
+        let code: i32 = match o.status { .Code { code } => code.to_i32(), _ => 255 }
+        let body = o.stdout.view_of().to_vec()
+        if code != 0 { for b in o.stderr { body.push(b) } }
+        (code, move body)
+    } catch { _ => (127, []) }
+}
+
+/// Runs a shell line in the test's folder and returns what it printed.
+priv fn World.sh(w: World, line: str) -> str needs { std.sys.Process, std.sys.Fs } {
+    let (_, out) = run_in(w.dir, ["sh", "-c", line.clone()], "", [])
+    std.text.from_utf8_lossy(out).trim()
+}
+
+/// Sends a message and everything it leads to, except timers.
+priv fn World.send(mut w: World, move m: Msg) needs { std.sys.Process, std.sys.Fs } {
+    let c = Fx.new(1_800_000_000)
+    on(mut w.s, move m, mut c)
+    w.settle(move c)
+}
+priv fn World.settle(mut w: World, move first: Fx) needs { std.sys.Process, std.sys.Fs } {
+    let queue: Vec<Do> = move first.out
+    let rounds: u64 = 0
+    while queue.len() > 0 {
+        rounds += 1
+        assert rounds < 200
+        let batch = std.mem.replace(mut queue, [])
+        for d in move batch {
+            let c = Fx.new(1_800_000_000)
+            let then: Option<Msg> = .None
+            match move d {
+                .Exec { args, input, then: t } => {
+                    if args[0] == "open" || args[0] == "osascript" || args[0] == "gh" { continue }
+                    let (code, body) = run_in(w.dir, args, input, w.env)
+                    c.status = code; c.body.push_bytes(body); then = .Some(move t)
+                }
+                .Load { name, then: t } => { match w.files.get_view(name) { .Some(b) => c.body.push_bytes(b.view_of()), .None => { c.status = 1 } }; then = .Some(move t) }
+                .Save { name, body } => w.files.insert(move name, move body)
+                .Copy(t) => w.copied = move t
+                .Title(t) => w.title = move t
+                .Watch(p) => w.watched = p.len()
+                _ => {}
+            }
+            if move then is .Some(t) { on(mut w.s, move t, mut c); let more = std.mem.replace(mut c.out, []); for o in move more { queue.push(move o) } }
+        }
+    }
+}
+priv fn World.act(mut w: World, a: Act) needs { std.sys.Process, std.sys.Fs } { w.send(.Do(a)) }
+priv fn World.r(w: World) -> view Repo { w.s.repos[w.s.cur] }
+/// The text of the newest toast, whose detail is empty unless something failed.
+priv fn World.toast(w: World) -> str { if w.s.toasts.len() == 0 { "" } else { w.s.toasts[w.s.toasts.len() - 1].text.clone() } }
+priv fn World.side(w: World, kind: RowKind, label: str) -> u64 {
+    let r = w.r()
+    for i in 0..r.side.len() { if r.side[i].kind == kind && r.side[i].label == label { return i } }
+    NONE
+}
+priv fn World.row(w: World, staged: bool, label: str) -> u64 {
+    let rows = w.r().rows(staged)
+    for i in 0..rows.len() { if rows[i].label == label { return i } }
+    NONE
+}
+
+const SETUP: str = "set -e; git init -q -b main one; cd one; mkdir -p src/deep; for i in 1 2 3 4 5 6 7 8 9; do echo line $$i >> src/a.txt; done; echo b > src/deep/b.txt; echo c > c.txt; git add -A; git commit -q -m 'feat: first'; echo more >> c.txt; git commit -q -am 'fix: second'; git switch -q -c feat/x; echo x > x.txt; git add -A; git commit -q -m 'x'; git switch -q main; git tag v1; cd ..; git clone -q --bare one hub.git; cd one; git remote add origin ../hub.git; git fetch -q; git branch -q --set-upstream-to=origin/main main"
+
+/// Makes a repository with a remote in a fresh folder and opens it.
+priv fn world(name: str) -> World needs { std.sys.Process, std.sys.Fs } {
+    let dir = "/tmp/trunk-live/$name"
+    let (_, _) = run_in("/tmp", ["/bin/sh", "-c", "rm -rf '$dir'; mkdir -p '$dir'"], "", [])
+    let w = World { s: State.new(), dir: move dir, files: Map.new() }
+    let said = w.sh("$SETUP 2>&1 || echo FAILED")
+    assert said == ""
+    let c = Fx.new(1_800_000_000)
+    init(mut w.s, mut c)
+    w.settle(move c)
+    let full = w.sh("cd one && pwd -P")
+    w.open(full)
+    w
+}
+priv fn World.open(mut w: World, path: str) needs { std.sys.Process, std.sys.Fs } {
+    let c = Fx.new(1_800_000_000)
+    w.s.open(path, mut c)
+    w.settle(move c)
+}
+
+
+test "opening reads everything there is" {
+    provide { std.sys.Host } {
+        let w = world("open")
+        let r = w.r()
+        assert r.loaded
+        assert r.history.commits.len() == 3
+        assert r.head.name == "main"
+        assert r.head.upstream == "origin/main"
+        assert r.remotes.len() == 1
+        assert r.trees.len() == 1
+        assert w.side(.Remote, "origin") != NONE
+        assert w.side(.Ref, "v1") == NONE // tags start folded
+        assert w.title == "one"
+        assert w.watched == 1
+    }
+}
+
+test "staging, committing, amending and pushing" {
+    provide { std.sys.Host } {
+        let w = world("commit")
+        let _ = w.sh("cd one && sed -i '' 's/line 1/LINE 1/;s/line 9/LINE 9/' src/a.txt && echo new > src/new.txt && echo z >> c.txt")
+        w.send(.Front)
+        w.act(.Local)
+        assert w.r().unstaged.len() == 4 // c.txt, src/, a.txt, new.txt
+        // A folder stands for what is under it.
+        w.send(.Row { staged: false, i: w.row(false, "src"), act: .Only })
+        assert w.r().picked().len() == 2
+        w.act(.Toggle)
+        assert w.r().staged.len() == 3
+        assert w.r().unstaged.len() == 1
+        // Nothing of the old selection is left there, so the next file takes its place.
+        assert w.r().file == "c.txt"
+        w.act(.Commit)
+        assert w.toast() == "Commit subject is empty"
+        w.send(.Subject("feat: more"))
+        w.send(.Body("Why it matters."))
+        w.act(.Commit)
+        assert w.toast() == "Committed"
+        assert w.sh("git -C one log -1 --format=%B") == "feat: more\n\nWhy it matters."
+        assert w.r().history.commits.len() == 4
+        assert w.r().head.ahead == 1
+        assert w.r().subject == ""
+        w.act(.Commit)
+        assert w.toast() == "Nothing staged to commit"
+        w.send(.Amend)
+        assert w.r().subject == "feat: more"
+        assert w.r().body == "Why it matters."
+        w.send(.Subject("feat: amended"))
+        w.act(.CommitPush)
+        assert w.toast() == "Pushed"
+        assert w.sh("git -C hub.git log -1 --format=%s main") == "feat: amended"
+        assert w.sh("git -C one rev-list --count main") == "3"
+        assert w.r().head.ahead == 0
+    }
+}
+
+test "hunks stage and unstage on their own" {
+    provide { std.sys.Host } {
+        let w = world("hunk")
+        let _ = w.sh("cd one && sed -i '' 's/line 1/LINE 1/;s/line 9/LINE 9/' src/a.txt")
+        w.send(.Front)
+        w.act(.Local)
+        w.send(.Row { staged: false, i: w.row(false, "a.txt"), act: .Only })
+        let hunks: Vec<u64> = []
+        for i in 0..w.r().work.lines.len() { if w.r().work.lines[i].kind == .Hunk { hunks.push(i) } }
+        assert hunks.len() == 2
+        w.send(.Hunk(hunks[1]))
+        assert w.sh("git -C one diff --cached | grep -c '^+LINE'") == "1"
+        assert w.sh("git -C one diff | grep -c '^+LINE'") == "1"
+        w.send(.Row { staged: true, i: w.row(true, "a.txt"), act: .Only })
+        w.send(.Hunk(1))
+        assert w.sh("git -C one diff --cached") == ""
+    }
+}
+
+test "unstaging works before the first commit and after a rename" {
+    provide { std.sys.Host } {
+        let w = world("unstage")
+        let _ = w.sh("git init -q -b main two && cd two && echo a > a && echo b > 'b [x].txt' && git add -A")
+        w.open(w.sh("cd two && pwd -P"))
+        w.act(.Local)
+        assert w.r().staged.len() == 2
+        w.act(.UnstageAll)
+        assert w.r().staged.len() == 0
+        assert w.sh("git -C two status --porcelain | grep -c '??'") == "2"
+        w.act(.StageAll)
+        w.send(.Subject("one"))
+        w.act(.Commit)
+        let _ = w.sh("cd two && git mv a renamed")
+        w.send(.Front)
+        assert w.r().staged.len() == 1
+        assert w.r().changes[0].status == 'R'
+        w.send(.Row { staged: true, i: 0, act: .Only })
+        w.act(.Toggle)
+        assert w.sh("git -C two diff --cached --name-only") == ""
+        assert w.sh("ls two/renamed") == "two/renamed"
+    }
+}
+
+test "reverting keeps a copy" {
+    provide { std.sys.Host } {
+        let w = world("revert")
+        let _ = w.sh("cd one && echo changed > c.txt && echo made > 'new file.txt' && git mv src/a.txt src/moved.txt && echo tail >> src/moved.txt && git add src")
+        w.send(.Front)
+        w.act(.Local)
+        w.send(.Row { staged: false, i: w.row(false, "c.txt"), act: .Only })
+        w.send(.Move { by: .Down, extend: true })
+        assert w.r().picked().len() == 2
+        w.act(.RevertPicked)
+        assert w.s.sheet is .Confirm { .. }
+        assert w.sh("cat one/c.txt") == "changed" // not before the answer
+        w.send(.Confirm)
+        assert w.sh("cat one/c.txt") == "c\nmore"
+        assert w.sh("ls one/'new file.txt' 2>/dev/null") == ""
+        let kept = w.sh("find . -path '*trash*' -type f | sort | xargs -I{} basename {}")
+        assert kept == "c.txt\nnew file.txt"
+        w.send(.Row { staged: true, i: w.row(true, "moved.txt"), act: .Only })
+        w.act(.RevertPicked)
+        w.send(.Confirm)
+        assert w.sh("git -C one status --porcelain") == ""
+        assert w.sh("tail -1 one/src/a.txt") == "line 9"
+    }
+}
+
+test "stashes: some files, everything, apply, pop and drop" {
+    provide { std.sys.Host } {
+        let w = world("stash")
+        let _ = w.sh("cd one && echo 1 >> c.txt && echo 2 >> src/deep/b.txt && echo 3 > new.txt")
+        w.send(.Front)
+        w.act(.Local)
+        w.send(.Row { staged: false, i: w.row(false, "new.txt"), act: .Stash })
+        assert w.r().stashes.len() == 1
+        assert w.sh("git -C one status --porcelain | wc -l | tr -d ' '") == "2"
+        w.act(.Stash)
+        assert w.r().stashes.len() == 2
+        assert w.sh("git -C one status --porcelain") == ""
+        w.send(.Side { i: w.side(.Stash, w.r().stashes[0].text), act: .Go })
+        assert w.r().detail.diff.files.len() == 2
+        w.send(.Side { i: w.side(.Stash, w.r().stashes[0].text), act: .Apply })
+        assert w.sh("git -C one status --porcelain | wc -l | tr -d ' '") == "2"
+        assert w.r().stashes.len() == 2
+        w.send(.Side { i: w.side(.Stash, w.r().stashes[0].text), act: .Drop })
+        w.send(.Confirm)
+        assert w.r().stashes.len() == 1
+        w.send(.Side { i: w.side(.Stash, w.r().stashes[0].text), act: .Pop })
+        assert w.r().stashes.len() == 0
+        assert w.sh("cat one/new.txt") == "3"
+    }
+}
+
+test "branches: make, check out, merge, upstream, delete" {
+    provide { std.sys.Host } {
+        let w = world("branch")
+        w.send(.Side { i: w.side(.Ref, "x"), act: .Checkout })
+        assert w.r().head.name == "feat/x"
+        w.act(.CheckoutBranch)
+        w.send(.Query("main"))
+        w.send(.LaunchAt)
+        assert w.r().head.name == "main"
+        w.send(.Side { i: w.side(.Ref, "x"), act: .Merge })
+        assert w.sh("cat one/x.txt") == "x"
+        w.act(.NewBranch)
+        w.send(.Query("topic one"))
+        w.send(.LaunchAt)
+        assert w.r().head.name == "topic-one"
+        assert w.r().head.upstream == ""
+        w.act(.Push)
+        assert w.r().head.upstream == "origin/topic-one"
+        w.send(.Side { i: w.side(.Ref, "topic-one"), act: .NoUpstream })
+        assert w.r().head.upstream == ""
+        w.send(.Side { i: w.side(.Ref, "topic-one"), act: .Upstream })
+        w.send(.Query("origin/main"))
+        w.send(.LaunchAt)
+        assert w.r().head.upstream == "origin/main"
+        // A branch that only the remote has becomes a local one that follows it.
+        let _ = w.sh("git -C hub.git branch far/away main && git -C one fetch -q")
+        w.send(.Front)
+        w.act(.CheckoutBranch)
+        w.send(.Query("origin/far/away"))
+        w.send(.LaunchAt)
+        assert w.r().head.name == "far/away"
+        assert w.r().head.upstream == "origin/far/away"
+        w.send(.Side { i: w.side(.Ref, "topic-one"), act: .Delete })
+        w.send(.Confirm)
+        // Git refuses, since it holds a commit nothing else does; a second answer insists.
+        assert w.s.sheet is .Confirm { .. }
+        assert w.sh("git -C one branch --list topic-one") != ""
+        w.send(.Confirm)
+        assert w.sh("git -C one branch --list topic-one") == ""
+    }
+}
+
+test "commits: check out, pick, revert, reset" {
+    provide { std.sys.Host } {
+        let w = world("commits")
+        let x: u64 = 0
+        for i in 0..w.r().history.commits.len() { if w.r().history.commits[i].subject.text(w.r().history.bytes.view_of()) == "x" { x = i } }
+        w.send(.Commit { i: x, act: .Pick })
+        assert w.toast().starts_with("Picked")
+        assert w.sh("git -C one log -1 --format=%s") == "x"
+        w.send(.Commit { i: (w.r().history.index.lookup(w.r().head.key) ?? 0).to_u64(), act: .Revert })
+        assert w.sh("git -C one log -1 --format=%s") == "Revert \"x\""
+        w.send(.Commit { i: (w.r().history.index.lookup(sha_key(w.sh("git -C one rev-parse HEAD~2"), 0)) ?? 0).to_u64(), act: .Reset })
+        assert w.s.sheet is .Confirm { .. }
+        w.send(.Confirm)
+        assert w.sh("git -C one log -1 --format=%s") == "fix: second"
+        w.send(.Commit { i: w.r().history.commits.len() - 1, act: .Checkout })
+        assert w.r().head.name == "(detached)"
+        w.act(.Push)
+        assert w.toast() == "Check out a branch before pushing."
+    }
+}
+
+test "fetching and pulling, with local changes in the way" {
+    provide { std.sys.Host } {
+        let w = world("pull")
+        let _ = w.sh("git clone -q hub.git other && cd other && echo theirs > theirs.txt && git add -A && git commit -q -m theirs && git push -q")
+        let _ = w.sh("cd one && echo mine >> src/a.txt")
+        w.act(.Fetch)
+        assert w.toast() == "Fetched"
+        assert w.r().head.behind == 1
+        w.act(.Pull)
+        assert w.toast() == "Pulled"
+        assert w.sh("cat one/theirs.txt") == "theirs"
+        assert w.sh("tail -1 one/src/a.txt") == "mine"
+        assert w.r().head.behind == 0
+    }
+}
+
+test "remotes: add, rename, edit, remove, and what is refused" {
+    provide { std.sys.Host } {
+        let w = world("remotes")
+        w.act(.AddRemote)
+        w.send(.Name("origin")); w.send(.Url("../hub.git")); w.send(.Submit)
+        assert w.s.wrong == "There is already a remote called origin."
+        w.send(.Name("bad name")); w.send(.Submit)
+        assert w.s.wrong == "That is not a valid remote name."
+        w.send(.Name("up/stream")); w.send(.Url("")); w.send(.Submit)
+        assert w.s.wrong == "Enter a URL or a path."
+        w.send(.Url("../hub.git")); w.send(.Submit)
+        // It has no branches yet and shows all the same.
+        assert w.side(.Remote, "up/stream") != NONE
+        w.send(.Side { i: w.side(.Remote, "up/stream"), act: .Fetch })
+        assert w.r().remote_of("up/stream/main") == "up/stream"
+        w.send(.Side { i: w.side(.Remote, "up/stream"), act: .Edit })
+        w.send(.Url("https://example.test/x.git")); w.send(.Submit)
+        assert w.sh("git -C one remote get-url up/stream") == "https://example.test/x.git"
+        w.send(.Side { i: w.side(.Remote, "up/stream"), act: .Rename })
+        w.send(.Name("other")); w.send(.Submit)
+        assert w.side(.Remote, "other") != NONE
+        w.send(.Side { i: w.side(.Remote, "other"), act: .Remove }); w.send(.Confirm)
+        assert w.sh("git -C one remote") == "origin"
+    }
+}
+
+test "a failing hook can be read and skipped once" {
+    provide { std.sys.Host } {
+        let w = world("hooks")
+        let _ = w.sh("cd one && printf '#!/bin/sh\necho pre-commit says no >&2; exit 1\n' > .git/hooks/pre-commit && chmod +x .git/hooks/pre-commit && cp .git/hooks/pre-commit .git/hooks/pre-push && echo y >> c.txt && git add -A")
+        w.send(.Front)
+        w.send(.Subject("skip me"))
+        w.act(.Commit)
+        assert w.s.sheet is .Output { retry: .Some(_), .. }
+        assert w.sh("git -C one log -1 --format=%s") == "fix: second"
+        w.send(.Retry)
+        assert w.sh("git -C one log -1 --format=%s") == "skip me"
+        w.act(.Push)
+        assert w.s.sheet is .Output { retry: .Some(_), .. }
+        w.send(.Retry)
+        assert w.sh("git -C hub.git log -1 --format=%s main") == "skip me"
+    }
+}
+
+test "worktrees: listed, opened in a tab, deleted with their branch" {
+    provide { std.sys.Host } {
+        let w = world("trees")
+        let _ = w.sh("cd one && git worktree add -q -b side ../side && echo lost > ../side/lost.txt")
+        w.send(.Front)
+        assert w.r().trees.len() == 2
+        w.send(.Side { i: w.side(.Tree, "side"), act: .Open })
+        assert w.s.space().tabs.len() == 2
+        assert w.r().head.name == "side"
+        assert w.watched == 3 // Git's folder of a linked worktree lies outside it
+        w.send(.Tab(0))
+        w.send(.Side { i: w.side(.Tree, "side"), act: .DropBranch })
+        assert w.s.sheet is .Confirm { .. }
+        w.send(.Confirm)
+        assert w.r().trees.len() == 1
+        assert w.sh("ls -d side 2>/dev/null") == ""
+        assert w.sh("git -C one branch --list side") == ""
+    }
+}
+
+test "workspaces keep their own tabs" {
+    provide { std.sys.Host } {
+        let w = world("spaces")
+        w.act(.NewSpace)
+        w.send(.Query("Work")); w.send(.LaunchAt)
+        assert w.s.space().name == "Work"
+        assert w.s.cur == NONE
+        w.open(w.sh("git init -q two && cd two && pwd -P"))
+        assert w.s.space().tabs.len() == 1
+        // A repository of the other workspace is gone to, not opened twice.
+        w.open(w.sh("cd one && pwd -P"))
+        assert w.s.space().name == "Default"
+        assert w.r().subject == ""
+        w.act(.Spaces)
+        w.send(.Move { by: .Down, extend: false })
+        w.act(.Drop)
+        assert w.s.saved.spaces.len() == 2 // the first press only asks
+        w.act(.Drop)
+        assert w.s.saved.spaces.len() == 1
+        w.act(.Spaces)
+        w.act(.Drop)
+        assert w.toast() == "Cannot delete the last workspace"
+        // What was open comes back after a restart.
+        let again = World { s: State.new(), dir: w.dir.clone(), files: Map.new() }
+        std.mem.swap(mut again.files, mut w.files)
+        let c = Fx.new(1_800_000_000)
+        init(mut again.s, mut c)
+        again.settle(move c)
+        assert again.r().history.commits.len() == 3
+    }
+}
+
+test "tabs switch by recent use and keep what was typed" {
+    provide { std.sys.Host } {
+        let w = world("tabs")
+        w.send(.Subject("half a thought"))
+        for n in ["two", "three"] { w.open(w.sh("git init -q $n && cd $n && pwd -P")) }
+        w.send(.Tab(0))
+        assert w.r().subject == "half a thought"
+        w.send(.Switch(false)); w.send(.Release)
+        assert w.title == "three"
+        w.send(.Switch(false)); w.send(.Release)
+        assert w.title == "one"
+        w.send(.Switch(false)); w.send(.Switch(false)); w.send(.Release)
+        assert w.title == "two"
+        w.act(.CloseTab)
+        assert w.s.space().tabs.len() == 2
+        assert w.s.repos.len() == 2
+        w.open("${w.dir}/one/src")
+        assert w.s.space().tabs.len() == 2 // a folder inside an open repository
+        assert w.title == "one"
+        w.open("${w.dir}/hub-that-is-not-there")
+        assert w.toast().starts_with("Could not open")
+        assert w.s.space().tabs.len() == 2
+    }
+}
+
+test "finding text in a difference" {
+    provide { std.sys.Host } {
+        let w = world("find")
+        w.send(.Commit { i: w.r().history.commits.len() - 1, act: .Select })
+        w.act(.Find)
+        w.send(.FindText("LINE"))
+        assert w.r().hits.len() == 9
+        w.act(.FindPrev)
+        assert w.r().hit == 8
+        w.act(.FindNext)
+        assert w.r().hit == 0
+        w.act(.Escape)
+        assert w.r().hits.len() == 0
+    }
+}

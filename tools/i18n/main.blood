@@ -1,0 +1,324 @@
+/// Reads an app's `locales/` for `bin/vein`:
+///
+///     locales FOLDER TABLE LANGUAGES [SOURCES...]
+///
+/// writes TABLE, which the app carries (`Table` in i18n/words.blood), and LANGUAGES, their tags a line each. The files
+/// are rust-i18n's: YAML, JSON or TOML, one per language, named `en.yml` or `shop.en.yml`, or with `_version: 2` one for
+/// all, each key followed by its text in every language. Keys written out in the Blood of SOURCES must be in them.
+namespace locales
+
+/// A file's content: a text, a list, which is no text, or more under keys.
+enum Node { Text(str), List, Keys(Vec<Field>) }
+struct Field { key: str, node: Node }
+
+struct Entry { language: str, key: str, text: str, order: u64 }
+struct Book { entries: Vec<Entry>, wrong: Vec<str> }
+
+/// A file being read.
+struct Source { path: str, text: str }
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let a = std.os.args()
+        if a.len() < 3 { std.sys.Stdio.eprintln("usage: locales FOLDER TABLE LANGUAGES [SOURCES...]"); return 2 }
+        try { run(a)? } catch {
+            std.sys.IoError { .. } => { std.sys.Stdio.eprintln("${a[0]}: its files cannot be read, or its table not written"); 1 }
+        }
+    }
+}
+
+fn run(a: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let book = Book { entries: [], wrong: [] }
+    for path in files(a[0], [".yml", ".yaml", ".json", ".toml"])? {
+        let text = try { std.sys.Fs.read_text(path)? } catch { std.Malformed { at } => { book.wrong.push("${path}: byte ${at} is not UTF-8"); continue }, _ => ? }
+        read(mut book, Source { path: path.clone(), text: move text })
+    }
+    book.sort()
+    if book.wrong.len() == 0 {
+        for i in 3..a.len() { for path in files(a[i], [".blood"])? {
+            let text = try { std.sys.Fs.read_text(path)? } catch { std.Malformed { .. } => continue, _ => ? }
+            used(mut book, Source { path: path.clone(), text: move text })
+        } }
+    }
+    for w in book.wrong { std.sys.Stdio.eprintln(w) }
+    if book.wrong.len() > 0 { return 1 }
+    let (table, languages) = written(book)
+    std.sys.Fs.write(a[1], std.bytes.Bytes.into_vec(move table))?
+    std.sys.write_text(a[2], languages)?
+    0
+}
+
+/// The files in `folder` and those in it with one of these endings, sorted.
+fn files(folder: str, endings: [str]) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let all: Vec<str> = []
+    for e in std.sys.Fs.list(folder)? {
+        if e.name.starts_with(".") { continue }
+        let path = "${folder}/${e.name}"
+        if e.kind == .Dir { for f in files(path, endings)? { all.push(f.clone()) }; continue }
+        for end in endings { if e.name.ends_with(end) { all.push(path.clone()) } }
+    }
+    all.sort()
+    all
+}
+
+fn Book.says(mut b: Book, s: Source, line: u64, what: str) { b.wrong.push("${s.path}:${line}: ${what}") }
+
+// Reading a file
+
+fn read(mut book: Book, s: Source) {
+    let name: str = s.path[last(s.path, '/') + 1..last(s.path, '.')]
+    let node = try {
+        if s.path.ends_with(".json") { of_json(std.json.Value.parse(s.text)?) }
+        else if s.path.ends_with(".toml") { of_toml(toml.parse(s.text)?) }
+        else {
+            let doc = yaml.parse_with(s.text, yaml.Options { allow_duplicate_keys: false, validate_aliases: true })?
+            if doc.root_id() is .Some(id) { of_yaml(doc, id) } else { Node.Text("") }
+        }
+    } catch {
+        std.json.Bad { at, field, expected, found } => {
+            let bad = std.json.Bad { at, field, expected, found }
+            book.says(s, bad.location(s.text).line, "this is no JSON: expected ${bad.expected}, found ${bad.found}"); return
+        }
+        toml.Error { line, msg, .. } => { book.says(s, line, "this is no TOML: ${msg}"); return }
+        yaml.Error { line, msg, .. } => { book.says(s, line, "this is no YAML: ${msg}"); return }
+    }
+    match node {
+        .Keys(fields) => {
+            let version = "1"
+            for f in fields { if f.key == "_version" { if f.node is .Text(v) { version = v.clone() } } }
+            if version == "2" { every(mut book, s, "", fields); return }
+            let dot = last(name, '.')
+            let language: str = name[if dot < name.len() { dot + 1 } else { 0 }..name.len()].clone()
+            if !is_tag(language) { book.says(s, 1, "`${language}` is no language such as en or zh-CN; the file's name ends with its language, or it has _version: 2 and every language"); return }
+            for f in fields { if f.key != "_version" { flatten(mut book, s, language, f.key, f.node) } }
+        }
+        // An empty file has no keys yet.
+        .Text(t) => if t != "" { book.says(s, 1, "there are no keys, only a text") }
+        .List => book.says(s, 1, "there are no keys, only a list")
+    }
+}
+
+/// The keys of one language.
+fn flatten(mut book: Book, s: Source, language: str, key: str, n: Node) {
+    match n {
+        .Text(t) => book.put(language, key, t)
+        .List => book.says(s, line_of(s.text, key), "`${key}` is a list, not a text")
+        .Keys(fields) => for f in fields { flatten(mut book, s, language, "${key}.${f.key}", f.node) }
+    }
+}
+
+/// Keys that end in their texts by language.
+fn every(mut book: Book, s: Source, under: str, fields: Vec<Field>) {
+    for f in fields {
+        if under == "" && f.key == "_version" { continue }
+        let key = if under == "" { f.key.clone() } else { "${under}.${f.key}" }
+        let .Keys(inner) = f.node else {
+            book.says(s, line_of(s.text, key), "`${key}` has no languages under it")
+            continue
+        }
+        let deeper = false
+        for i in inner { match i.node {
+            .Text(t) => if is_tag(i.key) { book.put(i.key, key, t) } else { book.says(s, line_of(s.text, "${key}.${i.key}"), "`${i.key}` under `${key}` is no language such as en or zh-CN") }
+            .List => book.says(s, line_of(s.text, "${key}.${i.key}"), "`${key}.${i.key}` is a list, not a text")
+            // A language's plural forms: `en: { one: .., other: .. }`.
+            .Keys(forms) => if is_tag(i.key) && plural(forms) { for f in forms { if f.node is .Text(t) { book.put(i.key, "${key}.${f.key}", t) } } } else { deeper = true }
+        } }
+        if deeper { every(mut book, s, key, [Field { key: i.key.clone(), node: i.node.clone() } for i in inner if i.node is .Keys(_) && !(is_tag(i.key) && plural_node(i.node))]) }
+    }
+}
+
+/// Texts by CLDR's names of plural forms, `zero`, `one`, `two`, `few`, `many` and `other`.
+fn plural(forms: Vec<Field>) -> bool {
+    if forms.len() == 0 { return false }
+    for f in forms {
+        if !(f.node is .Text(_)) { return false }
+        if f.key != "zero" && f.key != "one" && f.key != "two" && f.key != "few" && f.key != "many" && f.key != "other" { return false }
+    }
+    true
+}
+fn plural_node(n: Node) -> bool { if n is .Keys(forms) { plural(forms) } else { false } }
+
+fn Book.put(mut b: Book, language: str, key: str, text: str) {
+    b.entries.push(Entry { language: language.clone(), key: key.clone(), text: text.clone(), order: b.entries.len() })
+}
+
+fn of_yaml(doc: yaml.Doc, at: yaml.NodeId) -> Node {
+    let id = doc.resolve(at) ?? at
+    match doc.kind(id) {
+        .Map => {
+            let fields: Vec<Field> = []
+            let next = doc.first_child(id)
+            while next is .Some(k) {
+                let .Some(value) = doc.next_child(id, k) else { break }
+                fields.push(Field { key: doc.as_str(doc.resolve(k) ?? k) ?? "", node: of_yaml(doc, value) })
+                next = doc.next_child(id, value)
+            }
+            .Keys(move fields)
+        }
+        .Seq => .List
+        _ => .Text(if doc.is_null(id) { "" } else { doc.as_str(id) ?? "" })
+    }
+}
+
+fn of_json(v: std.json.Value) -> Node {
+    match v {
+        .Str { value } => .Text(value.clone())
+        .Null => .Text("")
+        .List { .. } => .List
+        .Object { keys, values } => .Keys([Field { key: keys[i].clone(), node: of_json(values[i]) } for i in 0..keys.len()])
+        _ => .Text(v.encode())
+    }
+}
+
+fn of_toml(v: toml.Value) -> Node {
+    match v {
+        .Str { v } => .Text(v.clone())
+        .Array { .. } => .List
+        .Table { entries } => .Keys([Field { key: e.key.clone(), node: of_toml(e.value) } for e in entries])
+        _ => .Text(toml.encode_json(v, false).replace("\"", ""))
+    }
+}
+
+/// `en`, `zh-CN`, `zh-Hant-TW`, `ca-valencia`.
+fn is_tag(t: str) -> bool {
+    let n: u64 = 0
+    for p in t.split("-") {
+        let b: [u8] = p
+        for i in 0..b.len() {
+            let c = b[i]
+            let small = c >= 'a' && c <= 'z'
+            let big = c >= 'A' && c <= 'Z'
+            let digit = c >= '0' && c <= '9'
+            let fits = if n == 0 { small } else if b.len() == 2 { big || digit } else if b.len() == 4 && i == 0 { big || digit } else { small || digit }
+            if !fits { return false }
+        }
+        if b.len() < 2 || b.len() > (if n == 0 { 3 } else { 8 }) { return false }
+        n += 1
+    }
+    true
+}
+
+/// Where `c` is last in `s`; its length when it is not in it.
+fn last(s: str, c: u8) -> u64 {
+    let i = s.len()
+    while i > 0 { i -= 1; if s.byte(i) == c { return i } }
+    s.len()
+}
+
+/// The line `key` is on: each of its parts is looked for after the one before. The readers do not keep it.
+fn line_of(text: str, key: str) -> u64 {
+    let at: u64 = 0
+    for p in key.split(".") {
+        let from = at
+        loop {
+            let found = text.find_from(p, from) ?? text.len()
+            if found >= text.len() { break }
+            let end = found + p.len()
+            let before: u8 = if found == 0 { '\n' } else { text.byte(found - 1) }
+            while end < text.len() && (text.byte(end) == '"' || text.byte(end) == '\'' || text.byte(end) == ' ') { end += 1 }
+            let after: u8 = if end < text.len() { text.byte(end) } else { '\n' }
+            if !word(before) && (after == ':' || after == '=' || after == '.' || after == ']') { at = found; break }
+            from = found + 1
+        }
+    }
+    line_at(text, at)
+}
+fn word(c: u8) -> bool { (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '-' || c >= 0x80 }
+fn line_at(text: str, at: u64) -> u64 { let n: u64 = 1; for i in 0..at { if text.byte(i) == '\n' { n += 1 } }; n }
+
+// Keys in the app's code
+
+/// Finds the keys written out in calls that read them, and says which no language has.
+fn used(mut book: Book, s: Source) {
+    let keys: Set<str> = Set.new()
+    for e in book.entries {
+        let _ = keys.insert(e.key.clone())
+        // A text with plural forms is read by its own key.
+        if e.key.ends_with(".other") { let _ = keys.insert(e.key[0..e.key.len() - 6].clone()) }
+    }
+    for call in [(".t(", 0u64), (".fill(", 0), (".t_in(", 1), ("i18n.text(", 2)] {
+        let at: u64 = 0
+        loop {
+            let found = s.text.find_from(call.0, at) ?? s.text.len()
+            if found >= s.text.len() { break }
+            at = found + call.0.len()
+            if commented(s.text, found) { continue }
+            if argument(s.text, at, call.1) is .Some(key) { if !keys.contains(key) { book.says(s, line_at(s.text, found), "no language has `${key}`") } }
+        }
+    }
+}
+
+/// Whether a comment starts before `at` on its line.
+fn commented(text: str, at: u64) -> bool {
+    let from = at
+    while from > 0 && text.byte(from - 1) != '\n' { from -= 1 }
+    let line: view str = text[from..at]
+    line.trim().starts_with("//")
+}
+
+/// Argument `n` of the call whose arguments begin at `at`, when it is one text without `$`.
+fn argument(text: str, at: u64, n: u64) -> Option<str> {
+    let i = at
+    let depth: u64 = 0
+    let skip = n
+    while skip > 0 {
+        if i >= text.len() { return .None }
+        let c = text.byte(i)
+        if c == '"' { i = past(text, i); continue }
+        if c == '(' || c == '[' || c == '{' { depth += 1 }
+        if c == ')' || c == ']' || c == '}' { if depth == 0 { return .None }; depth -= 1 }
+        if c == ',' && depth == 0 { skip -= 1 }
+        i += 1
+    }
+    while i < text.len() && (text.byte(i) == ' ' || text.byte(i) == '\n') { i += 1 }
+    if i >= text.len() || text.byte(i) != '"' { return .None }
+    let end = past(text, i)
+    if end >= text.len() || (text.byte(end) != ',' && text.byte(end) != ')') { return .None }
+    let key: view str = text[i + 1..end - 1]
+    if key.contains("$") || key.contains("\\") { return .None }
+    .Some(key.to_owned())
+}
+/// Behind the text in quotes at `at`.
+fn past(text: str, at: u64) -> u64 {
+    let i = at + 1
+    while i < text.len() && text.byte(i) != '"' { i += if text.byte(i) == '\\' { 2 } else { 1 } }
+    std.num.min<u64>(i + 1, text.len())
+}
+
+// Writing the table
+
+/// By language and key; of a key that is there twice the last file's.
+fn Book.sort(mut b: Book) {
+    b.entries.sort_by { x, y => match std.text.cmp(x.language, y.language) { .Equal => match std.text.cmp(x.key, y.key) { .Equal => if x.order < y.order { .Less } else if x.order > y.order { .Greater } else { .Equal }, o => o }, o => o } }
+    let kept: Vec<Entry> = []
+    for e in move std.mem.replace(mut b.entries, []) {
+        let n = kept.len()
+        if n > 0 && kept[n - 1].language == e.language && kept[n - 1].key == e.key { kept.truncate(n - 1) }
+        kept.push(move e)
+    }
+    b.entries = move kept
+}
+
+fn written(b: Book) -> (std.bytes.Bytes, str) {
+    let text = std.bytes.Bytes.new()
+    let tags = std.bytes.Bytes.new()
+    let texts = std.bytes.Bytes.new()
+    let lines = ""
+    let count: u32 = 0
+    let from: u64 = 0
+    while from < b.entries.len() {
+        let end = from
+        while end < b.entries.len() && b.entries[end].language == b.entries[from].language { end += 1 }
+        lay(mut tags, mut text, b.entries[from].language)
+        tags.push_u32_le(from.to_u32()); tags.push_u32_le((end - from).to_u32())
+        for i in from..end { lay(mut texts, mut text, b.entries[i].key); lay(mut texts, mut text, b.entries[i].text) }
+        lines.push("${b.entries[from].language}\n")
+        count += 1
+        from = end
+    }
+    let o = std.bytes.Bytes.new()
+    o.push_u32_le(count); o.push_u32_le(b.entries.len().to_u32())
+    o.push_bytes(tags.view_of()); o.push_bytes(texts.view_of()); o.push_bytes(text.view_of())
+    (move o, move lines)
+}
+fn lay(mut at: std.bytes.Bytes, mut text: std.bytes.Bytes, s: str) { at.push_u32_le(text.len().to_u32()); at.push_u32_le(s.len().to_u32()); text.push_str(s) }

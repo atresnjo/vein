@@ -1,0 +1,78 @@
+/// Work off the main thread: the app's `work` takes a job there, and what it makes comes back as a message.
+namespace vein
+
+/// Work has come to its end; the body is the box that holds the message, and `a` is 1 where it has to stay.
+pub const EV_WORK: u32 = 17
+
+/// What `vein_send` is asked where there is no app, on the thread that works: to do a job, or to let go of a job or
+/// of a message nobody wants any more.
+priv const WORK_DO: u32 = 0
+priv const WORK_DROP_JOB: u32 = 1
+
+/// Has the app's `work` (`send_working`) do `job` on a thread of its own. The job moves there and the message it
+/// makes moves back to `on`, so nothing of the state is shared. Jobs are done one after the other, in the order they
+/// were asked for. A job with the same `key` as an earlier one replaces it: nothing comes of the earlier one any
+/// more. With an empty key each stands by itself.
+pub fn Cmds.work<Msg, Job: std.Storable + std.Portable>(mut c: Cmds<Msg>, key: str, move job: Job) {
+    let box = std.hot.box_new_shared<Job>(move job)
+    c.tell("work") { mut o => blob(mut o, key); o.push_u64_le(box) }
+}
+/// Nothing comes of the work with this key any more.
+pub fn Cmds.drop_work<Msg>(mut c: Cmds<Msg>, key: str) {
+    c.tell("work") { mut o => blob(mut o, key); o.push_u64_le(0) }
+}
+
+/// `send` for an app that has work done off the main thread. `work` sees its job and nothing else.
+pub fn send_working<S: std.Storable, Msg: std.Storable + std.Portable + std.Clone, Job: std.Storable + std.Portable>(
+    h: u64, events: [u8],
+    init: (mut S, mut Cmds<Msg>) -> (), view: (S, mut View<Msg>) -> (), on: (mut S, move Msg, mut Cmds<Msg>) -> (), work: (move Job) -> Msg,
+) -> u64 needs { Measure } {
+    if h == 0 { return labor<Msg, Job>(events, work) }
+    let .Some(got) = std.hot.try_box_take<Runtime<S, Msg>>(h) else { return REFUSED }
+    let r = move got
+    let n = if r.collect(events) { r.send(events, init, view, on) } else { REFUSED }
+    let _ = std.hot.try_box_put<Runtime<S, Msg>>(h, move r)
+    n
+}
+
+priv fn u64_at(b: [u8], at: u64) -> u64 { u32_at(b, at).to_u64() | (u32_at(b, at + 4).to_u64() << 32) }
+
+/// Runs on any thread: it touches the box it is given, and no app.
+priv fn labor<Msg: std.Storable + std.Portable, Job: std.Storable + std.Portable>(asked: [u8], work: (move Job) -> Msg) -> u64 {
+    if asked.len() != 12 { return REFUSED }
+    let what = u32_at(asked, 0)
+    let box = u64_at(asked, 4)
+    if what == WORK_DROP_JOB { return if std.hot.try_box_drop<Job>(box) { 0 } else { REFUSED } }
+    if what != WORK_DO { return if std.hot.try_box_drop<Msg>(box) { 0 } else { REFUSED } }
+    let .Some(job) = std.hot.try_box_into_inner<Job>(box) else { return REFUSED }
+    std.hot.box_new_shared<Msg>(work(move job))
+}
+
+/// Takes the messages of finished work out of their boxes, for `send` to hear in their place among the events. False
+/// when one is not there as a `Msg`.
+priv fn Runtime.collect<S: std.Storable, Msg: std.Storable + std.Clone>(mut r: Runtime<S, Msg>, events: [u8]) -> bool {
+    let at: u64 = 0
+    while at + 20 <= events.len() {
+        let n = u32_at(events, at + 16).to_u64()
+        if u32_at(events, at) == EV_WORK && n == 8 {
+            let box = u64_at(events, at + 20)
+            if f32_at(events, at + 8) == 1.0 {
+                let .Some(m) = std.hot.try_box_take<Msg>(box) else { return false }
+                r.worked.push(m.clone())
+                let _ = std.hot.try_box_put<Msg>(box, move m)
+            } else {
+                let .Some(m) = std.hot.try_box_into_inner<Msg>(box) else { return false }
+                r.worked.push(move m)
+            }
+        }
+        at += 20 + ((n + 3) / 4) * 4
+    }
+    true
+}
+
+/// Queues the first of them.
+fn Runtime.next_worked<S: std.Storable, Msg: std.Storable>(mut r: Runtime<S, Msg>) -> bool {
+    if r.worked.len() == 0 { return false }
+    try { r.cmds.queue.push(r.worked.remove(0)?) } catch { std.NotFound { .. } => { return false } }
+    true
+}

@@ -1,0 +1,245 @@
+/// A diff view's text selection on the Mac: a drag from one line's text runs over the rows to another's, and Blood
+/// draws what it covers and copies it, rows out of view included. Facet 560 (base/diff_view.blood) names a line's text
+/// by its item and side (2 for the one column of a unified view); the text under the pointer hears 6600 as the drag
+/// goes on, and the one selected from hears 6601 for Copy and 6602 for Select All, from the keys or the Edit menu.
+namespace host.mac.diffpick
+
+/// A line's text: its slot, item and side.
+@derive(Copy) struct Line { priv slot: u32, priv item: u32, priv side: u32 }
+const LINE: objc.Side<Line> = objc.side("mac.diffpick.line")
+@derive(Copy) struct Copies { priv copier: objc.Strong }
+const COPIES: objc.Side<Copies> = objc.side("mac.diffpick.copier")
+
+/// The text selected from while its selection lasts: Copy goes to it. The list it is in and its side: when its row
+/// scrolls away, another line's text there speaks for it.
+@derive(Copy) struct Pick { priv active: objc.Weak, priv list: objc.Weak, priv side: u32 }
+const PICK: objc.Fixed<Pick> = objc.fixed("mac.diffpick")
+
+/// What has the focus while a selection lasts, so that Edit > Copy and Select All, chosen in the menu, find it in the
+/// responder chain: an empty view in the list, which outlives its rows.
+@derive(Copy) struct Copier { priv none: u64 }
+const COPIER: objc.Kind<Copier> = objc.kind("VeinDiffCopier")
+
+pub fn load() needs { host.mac.All, std.Unsafe } {
+    let c = COPIER.begin(c"VeinDiffCopier", mac.NSView())
+    objc.Add.b(c, c"acceptsFirstResponder", { _, _ => true })
+    objc.Add.b(c, c"isAccessibilityElement", { _, _ => false })
+    objc.Add.bo(c, c"validateMenuItem:", { me, _, m => validate(me, m) })
+    objc.Add.vo(c, c"copy:", { me, _, _sender => copy(me) })
+    objc.Add.vo(c, c"selectAll:", { _, _, _sender => select_all() })
+    COPIER.done(c)
+    host.C.VeinOnFacet(560, objc.many(host.Make.vkod({ slot, view, move b => facet(slot, view, b) })))
+    let _ = mac.AppKit.add_local_monitor_for_events_matching_mask_handler(mac.NSEvent(), mac.NSEventMaskLeftMouseDown | mac.NSEventMaskKeyDown, objc.many(objc.Many.oo({ e => down(e) })))
+}
+
+fn facet(slot: u32, view: Option<objc.Id>, args: host.Reader) needs { host.mac.All, std.Unsafe } {
+    let b = args
+    if b.at == 0 { LINE.drop(view); return }
+    let (item, side) = (host.C.VrU32(mut b), host.C.VrU32(mut b))
+    LINE.edit(view, { mut l => l.slot = slot; l.item = item; l.side = side })
+}
+
+/// The line's text a view is, or is in.
+fn line_of(view: Option<objc.Id>) -> Option<objc.Id> needs { host.mac.All, std.Unsafe } {
+    let v = view
+    for _k in 0..3u32 {
+        if v is .None { return .None }
+        if !(LINE.find(v) is .None) { return v }
+        v = mac.AppKit.superview(v)
+    }
+    .None
+}
+fn part(line: Option<objc.Id>) -> Line needs { host.mac.All, std.Unsafe } { LINE.find(line) ?? Line { slot: 0, item: 0, side: 0 } }
+
+fn reading(line: Option<objc.Id>) -> Option<objc.Id> needs { host.mac.All, std.Unsafe } {
+    let subs = mac.AppKit.subviews(line)
+    for i in 0..apple.Foundation.count(subs) {
+        let s = apple.Foundation.object_at_index(subs, i)
+        if objc.is_kind(s, mac.NSTextView()) { return s }
+    }
+    .None
+}
+
+/// The lines' texts of a side in a list, wherever its rows are.
+fn collect(v: Option<objc.Id>, side: u32, out: Option<objc.Id>) needs { host.mac.All, std.Unsafe } {
+    let subs = mac.AppKit.subviews(v)
+    for i in 0..apple.Foundation.count(subs) {
+        let s = apple.Foundation.object_at_index(subs, i)
+        if mac.AppKit.is_hidden(s) { continue }
+        let is_line = if LINE.find(s) is .Some(l) { l.side == side && !(reading(s) is .None) } else { false }
+        if is_line { apple.Foundation.add_object(out, s) } else { collect(s, side, out) }
+    }
+}
+
+/// Where a point of the window falls among the texts: the item of the nearest line on that height and the UTF-16
+/// offset in it; above a line its start, below it its end.
+@derive(Copy) struct Point { priv item: u32, priv at: u32, priv found: bool }
+fn at(all: Option<objc.Id>, p: objc.Point) -> Point needs { host.mac.All, std.Unsafe } {
+    let best: Option<objc.Id> = .None
+    let far = 1.7976931348623157e308
+    for i in 0..apple.Foundation.count(all) {
+        let line = apple.Foundation.object_at_index(all, i)
+        let q = mac.AppKit.convert_point_from_view(line, p, .None)
+        let b = mac.AppKit.bounds(line)
+        let dy = if q.y < b.y { b.y - q.y } else if q.y > b.y + b.h { q.y - (b.y + b.h) } else { 0.0 }
+        if dy < far { far = dy; best = line }
+    }
+    if best is .None { return Point { item: 0, at: 0, found: false } }
+    let t = reading(best)
+    let q = mac.AppKit.convert_point_from_view(t, p, .None)
+    let n = apple.Foundation.length(mac.AppKit.string(t))
+    let b = mac.AppKit.bounds(t)
+    let flipped = mac.AppKit.is_flipped(t)
+    let i: u64 = 0
+    if (if flipped { q.y < b.y } else { q.y > b.y + b.h }) { i = 0 }
+    else if (if flipped { q.y > b.y + b.h } else { q.y < b.y }) { i = n }
+    else {
+        let f = 0.0
+        i = mac.AppKit.character_index_for_point_in_text_container(mac.AppKit.layout_manager(t), q, mac.AppKit.text_container(t), mut f)
+        if f > 0.5 { i += 1 }
+    }
+    Point { item: part(best).item, at: (if i < n { i } else { n }).to_u32(), found: true }
+}
+
+fn emit(line: Option<objc.Id>, code: u32, b: f32, body: Option<objc.Id>) needs { host.mac.All, std.Unsafe } {
+    if !(mac.AppKit.window(line) is .None) { host.C.VeinEmit(part(line).slot, code, b, body) }
+}
+
+fn hold(line: Option<objc.Id>) needs { host.mac.All, std.Unsafe } {
+    let (active, list, side) = (objc.weak(line), objc.weak(mac.AppKit.enclosing_scroll_view(line)), part(line).side)
+    PICK.set(Pick { active, list, side })
+}
+
+/// The text that speaks for the selection: the one selected from, or one of its side that is still in the list.
+fn held() -> Option<objc.Id> needs { host.mac.All, std.Unsafe } {
+    let p = PICK.get()
+    let list = p.list.get()
+    if mac.AppKit.window(list) is .None { return .None }
+    let line = p.active.get()
+    if !(mac.AppKit.window(line) is .None) { if LINE.find(line) is .Some(l) { if l.side == p.side { return line } } }
+    let all = objc.make(apple.NSMutableArray())
+    collect(mac.AppKit.document_view(list), p.side, all)
+    apple.Foundation.first_object(all)
+}
+
+fn clear() needs { host.mac.All, std.Unsafe } {
+    let line = held()
+    PICK.edit({ mut p => p.active = objc.weak(.None); p.list = objc.weak(.None) })
+    if !(line is .None) { emit(line, 6600, 0.0, .None) }
+}
+
+/// Whether Copy in a window is for the selection: the focus is in its list, or nowhere since its row went away.
+fn copies(w: Option<objc.Id>) -> bool needs { host.mac.All, std.Unsafe } {
+    let list = PICK.get().list.get()
+    if list is .None || mac.AppKit.window(list) != w { return false }
+    let r = mac.AppKit.first_responder(w)
+    r == w || (objc.is_kind(r, mac.NSView()) && mac.AppKit.is_descendant_of(r, list))
+}
+
+fn validate(me: Option<objc.Id>, m: Option<objc.Id>) -> bool needs { host.mac.All, std.Unsafe } {
+    let action = mac.AppKit.action(m)
+    if action == objc.sel(c"copy:") { return copies(mac.AppKit.window(me)) && !(held() is .None) }
+    if action == objc.sel(c"selectAll:") { return !(held() is .None) }
+    false
+}
+fn copy(me: Option<objc.Id>) needs { host.mac.All, std.Unsafe } {
+    let line: Option<objc.Id> = if copies(mac.AppKit.window(me)) { held() } else { .None }
+    if !(line is .None) { emit(line, 6601, 0.0, .None) }
+}
+fn select_all() needs { host.mac.All, std.Unsafe } {
+    let line = held()
+    if !(line is .None) { emit(line, 6602, 0.0, .None) }
+}
+
+/// Gives the focus to the list's copier, made the first time.
+fn focus(list: Option<objc.Id>) needs { host.mac.All, std.Unsafe } {
+    if list is .None { return }
+    let c: Option<objc.Id> = if COPIES.find(list) is .Some(x) { x.copier.get() } else { .None }
+    if c is .None {
+        c = COPIER.make()
+        let kept = objc.strong(c)
+        COPIES.edit(list, { mut x => x.copier = kept })
+    }
+    if mac.AppKit.superview(c) != list { mac.AppKit.add_subview(list, c) }
+    let _ = mac.AppKit.make_first_responder(mac.AppKit.window(list), c)
+}
+
+/// Follows a press in a line's text until it is let go. A press that does not move goes to the text.
+fn track(down: Option<objc.Id>, start: Option<objc.Id>) -> Option<objc.Id> needs { host.mac.All, std.Unsafe } {
+    let list = mac.AppKit.enclosing_scroll_view(start)
+    let side = part(start).side
+    let (from, from_at) = (part(start).item, 0u32)
+    let w = mac.AppKit.window(down)
+    let moved = false
+    let last: Option<objc.Id> = .None
+    let (told, told_at) = (0xffff_ffffu32, 0u32)
+    let begun = mac.AppKit.location_in_window(down)
+    loop {
+        let e = mac.AppKit.next_event_matching_mask(w, mac.NSEventMaskLeftMouseDragged | mac.NSEventMaskLeftMouseUp | mac.NSEventMaskPeriodic)
+        let kind = mac.AppKit.type_(e)
+        if kind == mac.NSEventTypeLeftMouseUp {
+            if moved { mac.AppKit.stop_periodic_events(mac.NSEvent()); return .None }
+            mac.AppKit.post_event_at_start(mac.NSApp(), e, true)
+            return down
+        }
+        // Held still past an edge, it scrolls on.
+        if kind == mac.NSEventTypePeriodic {
+            if last is .None { continue }
+            e = last
+        } else { last = e }
+        let l = mac.AppKit.location_in_window(e)
+        let (dx, dy) = (l.x - begun.x, l.y - begun.y)
+        if !moved && (dx * dx + dy * dy).sqrt() < 3.0 { continue }
+        let all = objc.make(apple.NSMutableArray())
+        if !moved {
+            moved = true
+            collect(mac.AppKit.document_view(list), side, all)
+            let first = at(apple.Foundation.array_with_object(apple.NSArray(), start), begun)
+            if first.found { from = first.item; from_at = first.at }
+            mac.AppKit.set_selected_range(reading(start), objc.Range { at: 0, len: 0 })
+            hold(start)
+            focus(list)
+            mac.AppKit.start_periodic_events_after_delay_with_period(mac.NSEvent(), 0.1, 0.05)
+        } else {
+            let _ = mac.AppKit.autoscroll(mac.AppKit.content_view(list), e)
+            collect(mac.AppKit.document_view(list), side, all)
+        }
+        let p = at(all, l)
+        if !p.found || (p.item == told && p.at == told_at) { continue }
+        told = p.item
+        told_at = p.at
+        let body = host.C.VeinBytes()
+        host.C.VwU32(body, from); host.C.VwU32(body, from_at); host.C.VwU32(body, p.item); host.C.VwU32(body, p.at)
+        emit(if apple.Foundation.contains_object(all, start) { start } else { apple.Foundation.first_object(all) }, 6600, 1.0, body)
+    }
+}
+
+fn down(e: Option<objc.Id>) -> Option<objc.Id> needs { host.mac.All, std.Unsafe } {
+    let w = mac.AppKit.window(e)
+    if mac.AppKit.type_(e) == mac.NSEventTypeKeyDown {
+        if mac.AppKit.modifier_flags(e) & mac.NSEventModifierFlagDeviceIndependentFlagsMask != mac.NSEventModifierFlagCommand { return e }
+        let key = mac.AppKit.characters_ignoring_modifiers(e)
+        let r = mac.AppKit.first_responder(w)
+        let line: Option<objc.Id> = if objc.is_kind(r, mac.NSView()) { line_of(r) } else { .None }
+        if apple.Foundation.is_equal_to_string(key, objc.lit(c"c")) && copies(w) {
+            let h = held()
+            if h is .None { return e }
+            emit(h, 6601, 0.0, .None)
+            return .None
+        }
+        if apple.Foundation.is_equal_to_string(key, objc.lit(c"a")) && !(line is .None) {
+            mac.AppKit.set_selected_range(reading(line), objc.Range { at: 0, len: 0 })
+            hold(line)
+            emit(line, 6602, 0.0, .None)
+            focus(PICK.get().list.get()) // `line` may have gone with the update
+            return .None
+        }
+        return e
+    }
+    let content = mac.AppKit.content_view(w)
+    let hit = mac.AppKit.hit_test(content, mac.AppKit.convert_point_from_view(mac.AppKit.superview(content), mac.AppKit.location_in_window(e), .None))
+    let line: Option<objc.Id> = if objc.is_kind(hit, mac.NSTextView()) { line_of(hit) } else { .None }
+    if !(PICK.get().list.get() is .None) && !objc.is_kind(hit, mac.NSScroller()) { clear() }
+    if line is .None || mac.AppKit.click_count(e) > 1 || mac.AppKit.modifier_flags(e) & mac.NSEventModifierFlagShift != 0 { return e }
+    track(e, line)
+}

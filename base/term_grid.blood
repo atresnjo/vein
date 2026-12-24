@@ -1,0 +1,464 @@
+/// The screen of a terminal and the lines that scrolled off it: cells, rows, and what moves and changes them. What a
+/// program wrote is read in `term_parse`.
+namespace base
+
+/// A cell of the screen. `ch` is a character, or one with marks on it from `TermMarks`, or 0 for a blank, and how it looks.
+/// Colors are 0 for the terminal's own, `TERM_INDEXED` and a number, or `TERM_RGB` and red, green and blue.
+@derive(Copy, Eq)
+struct TermCell { ch: u32 = 0, fg: u32 = 0, bg: u32 = 0 }
+
+const TERM_BASE: u32 = 0x003F_FFFF
+const TERM_MARKED: u32 = 0x0020_0000
+/// The left half of a wide character, and its right half.
+const TERM_WIDE: u32 = 0x0040_0000
+const TERM_TAIL: u32 = 0x0080_0000
+const TERM_STYLE: u32 = 0x7F00_0000
+const TERM_BOLD: u32 = 0x0100_0000
+const TERM_DIM: u32 = 0x0200_0000
+const TERM_ITALIC: u32 = 0x0400_0000
+const TERM_UNDER: u32 = 0x0800_0000
+const TERM_INVERSE: u32 = 0x1000_0000
+const TERM_HIDDEN: u32 = 0x2000_0000
+const TERM_STRIKE: u32 = 0x4000_0000
+const TERM_INDEXED: u32 = 0x0100_0000
+const TERM_RGB: u32 = 0x0200_0000
+
+/// The largest screen and scrollback: what an app asks for beyond is cut.
+const TERM_COLS: u64 = 2000
+const TERM_ROWS: u64 = 1000
+const TERM_KEEP: u64 = 100_000
+
+fn term_blank(bg: u32) -> TermCell { TermCell { ch: 0, fg: 0, bg } }
+
+/// A row. Cells past its last are blank and have no color. `wraps` when its text goes on in the next one. `stamp` tells
+/// one look of a row from another; 0 is one that was not described yet.
+@derive(std.Default)
+struct TermRow { cells: Vec<TermCell> = [], wraps: bool = false, stamp: u64 = 0 }
+
+fn TermRow.clear(mut r: TermRow, cols: u64, bg: u32) {
+    r.cells.clear()
+    if bg != 0 { r.fill(cols, term_blank(bg)) }
+    r.wraps = false
+    r.stamp = 0
+}
+fn TermRow.fill(mut r: TermRow, to: u64, c: TermCell) { while r.cells.len() < to { r.cells.push(c) } }
+/// Clears a wide character with a half on each side of `x`.
+fn TermRow.part(mut r: TermRow, x: u64) {
+    if x == 0 || x >= r.cells.len() || r.cells[x].ch & TERM_TAIL == 0 { return }
+    r.cells[x - 1] = term_blank(r.cells[x - 1].bg)
+    r.cells[x] = term_blank(r.cells[x].bg)
+}
+fn TermRow.erase(mut r: TermRow, from: u64, to: u64, cols: u64, bg: u32) {
+    let end = std.num.min(to, cols)
+    if from >= end { return }
+    r.part(from)
+    r.part(end)
+    r.stamp = 0
+    if end == cols {
+        r.wraps = false
+        if from < r.cells.len() { r.cells.truncate(from) }
+    }
+    if bg != 0 { r.fill(from, TermCell {}); r.fill(end, TermCell {}) }
+    let stop = std.num.min(end, r.cells.len())
+    let i = from
+    while i < stop { r.cells[i] = term_blank(bg); i += 1 }
+}
+/// Puts `n` blanks in at `x`; what goes past the end is gone.
+fn TermRow.insert(mut r: TermRow, x: u64, n: u64, cols: u64, bg: u32) {
+    let k = std.num.min(n, cols - x)
+    r.part(x)
+    r.wraps = false
+    r.stamp = 0
+    if x >= r.cells.len() { r.erase(x, x + k, cols, bg); return }
+    let was = r.cells.len()
+    r.fill(std.num.min(was + k, cols), TermCell {})
+    let len = r.cells.len()
+    if x + k < len { r.cells.copy_within(x + k, x, len - x - k) }
+    for i in x..std.num.min(x + k, len) { r.cells[i] = term_blank(bg) }
+    if len == cols && r.cells[len - 1].ch & TERM_WIDE != 0 { r.cells[len - 1] = term_blank(r.cells[len - 1].bg) }
+}
+/// Takes `n` cells out at `x`; blanks come in at the end.
+fn TermRow.remove(mut r: TermRow, x: u64, n: u64, cols: u64, bg: u32) {
+    let k = std.num.min(n, cols - x)
+    r.part(x)
+    r.part(x + k)
+    r.wraps = false
+    r.stamp = 0
+    let len = r.cells.len()
+    if x + k < len { r.cells.copy_within(x, x + k, len - x - k); r.cells.truncate(len - k) } else if x < len { r.cells.truncate(x) }
+    if bg != 0 { r.fill(cols - k, TermCell {}); r.erase(cols - k, cols, cols, bg) }
+}
+/// Cuts a row to a narrower screen.
+fn TermRow.cut(mut r: TermRow, cols: u64) {
+    if r.cells.len() <= cols { return }
+    r.part(cols)
+    r.cells.truncate(cols)
+    r.stamp = 0
+}
+fn TermRow.is_blank(r: TermRow) -> bool {
+    for c in r.cells { if (c.ch != 0 && c.ch != 0x20) || c.bg != 0 { return false } }
+    true
+}
+
+/// Characters with marks on them: each is another one and the mark that came next. There are only so many, and past
+/// that further marks are left out.
+struct TermMarks { all: Vec<TermMark> = [], known: Map<u64, u32> }
+@derive(Copy)
+struct TermMark { before: u32, mark: u32, depth: u32 }
+const TERM_MARKS: u64 = 8192
+const TERM_MARK_DEPTH: u32 = 8
+
+/// `base` with `mark` on it, or `.None` when it can have no more.
+fn TermMarks.join(mut m: TermMarks, base: u32, mark: u32) -> Option<u32> {
+    let key = (base.to_u64() << 32) | mark.to_u64()
+    if m.known.lookup(key) is .Some(i) { return .Some(TERM_MARKED | i) }
+    let depth = if base & TERM_MARKED != 0 { m.all[(base & (TERM_MARKED - 1)).to_u64()].depth + 1 } else { 1 }
+    if depth > TERM_MARK_DEPTH || m.all.len() >= TERM_MARKS { return .None }
+    let i = m.all.len().to_u32()
+    m.all.push(TermMark { before: base, mark, depth })
+    m.known.insert(key, i)
+    .Some(TERM_MARKED | i)
+}
+/// Writes the text of a cell, and answers how many UTF-16 units it has.
+fn TermMarks.write(m: TermMarks, ch: u32, mut out: std.bytes.Bytes) -> u32 {
+    let base = ch & TERM_BASE
+    if base & TERM_MARKED != 0 {
+        let k = m.all[(base & (TERM_MARKED - 1)).to_u64()]
+        return m.write(k.before, mut out) + term_scalar(mut out, k.mark)
+    }
+    term_scalar(mut out, if base == 0 { 0x20 } else { base })
+}
+fn term_scalar(mut out: std.bytes.Bytes, c: u32) -> u32 { let _ = out.push_scalar(c); if c >= 0x10000 { 2 } else { 1 } }
+
+@derive(Copy)
+struct TermPen { style: u32 = 0, fg: u32 = 0, bg: u32 = 0 }
+@derive(Copy)
+struct TermSaved { x: u64 = 0, y: u64 = 0, pen: TermPen = TermPen {} }
+
+/// All a program writes to. `ring` has the lines that are kept and after them the rows of the screen; the first of them
+/// is at `head`, which is 0 until the ring is full. `gone` counts those that were dropped before it.
+struct TermScreen {
+    cols: u64
+    rows: u64
+    keep: u64
+    ring: Vec<TermRow>
+    head: u64 = 0
+    gone: u64 = 0
+    /// The rows of the primary screen while the alternate one shows, and its cursor.
+    aside: Vec<TermRow> = []
+    other: TermSaved = TermSaved {}
+    alternate: bool = false
+    x: u64 = 0
+    y: u64 = 0
+    /// The last column was written: the next character goes to the next row first.
+    pending: bool = false
+    pen: TermPen = TermPen {}
+    saved: TermSaved = TermSaved {}
+    /// The rows that scroll.
+    top: u64 = 0
+    bottom: u64
+    shows: bool = true
+    /// The cursor's shape as `CSI Ps SP q` numbers it.
+    shape: u32 = 0
+    wraps: bool = true
+    app_keys: bool = false
+    brackets: bool = false
+    marks: TermMarks
+    parse: TermParse
+    /// What the program made it say: answers to queries, a title, the bell.
+    reply: Vec<u8> = []
+    title: Option<str> = .None
+    bell: bool = false
+    /// Counts what gives the lines other numbers. `hold` is a line, from the first that is kept, that stays the same one.
+    turned: u32 = 0
+    hold: u64 = 0
+}
+
+fn TermScreen.new(cols: u64, rows: u64, keep: u64) -> TermScreen {
+    let w = std.num.clamp(cols, 1, TERM_COLS)
+    let h = std.num.clamp(rows, 1, TERM_ROWS)
+    let ring: Vec<TermRow> = []
+    for _ in 0..h { ring.push(TermRow {}) }
+    TermScreen { cols: w, rows: h, keep: std.num.min(keep, TERM_KEEP), ring: move ring, bottom: h - 1, marks: TermMarks { known: std.Map.new() }, parse: TermParse {} }
+}
+fn TermScreen.reset(mut s: TermScreen) {
+    let new = TermScreen.new(s.cols, s.rows, s.keep)
+    new.reply = std.mem.take(mut s.reply)
+    new.title = std.mem.take(mut s.title)
+    new.bell = s.bell
+    new.gone = s.gone + s.kept()
+    new.turned = s.turned + 1
+    s = move new
+}
+
+/// How many lines there are, and how many of them are above the screen.
+fn TermScreen.lines(s: TermScreen) -> u64 { s.ring.len() }
+fn TermScreen.kept(s: TermScreen) -> u64 { s.ring.len() - s.rows }
+/// Where in the ring line `i` is, and row `y` of the screen.
+@inline
+fn TermScreen.at(s: TermScreen, i: u64) -> u64 { let k = s.head + i; if k >= s.ring.len() { k - s.ring.len() } else { k } }
+@inline
+fn TermScreen.row(s: TermScreen, y: u64) -> u64 { s.at(s.ring.len() - s.rows + y) }
+
+// The cursor.
+
+fn TermScreen.goto(mut s: TermScreen, x: u64, y: u64) { s.x = std.num.min(x, s.cols - 1); s.y = std.num.min(y, s.rows - 1); s.pending = false }
+fn TermScreen.save(mut s: TermScreen) { s.saved = TermSaved { x: s.x, y: s.y, pen: s.pen } }
+fn TermScreen.restore(mut s: TermScreen, to: TermSaved) { s.goto(to.x, to.y); s.pen = to.pen }
+fn TermScreen.linefeed(mut s: TermScreen) {
+    s.pending = false
+    if s.y == s.bottom { s.scroll_line() } else if s.y + 1 < s.rows { s.y += 1 }
+}
+fn TermScreen.wrap(mut s: TermScreen) {
+    let k = s.row(s.y)
+    s.ring[k].wraps = true
+    s.x = 0
+    s.linefeed()
+}
+
+// Writing.
+
+/// Writes the ASCII characters `b` starts with at `from`, and answers where they end.
+fn TermScreen.plain(mut s: TermScreen, b: [u8], from: u64) -> u64 {
+    let i = from
+    let pen = s.pen
+    while i < b.len() && b[i] >= 0x20 && b[i] < 0x7F {
+        if s.pending && s.wraps { s.wrap() }
+        let k = s.row(s.y)
+        let x = s.x
+        let end = i + std.num.min(s.cols - x, b.len() - i)
+        let n = i
+        while n < end && b[n] >= 0x20 && b[n] < 0x7F { n += 1 }
+        s.ring[k].ascii(x, b, i, n, pen)
+        x += n - i
+        i = n
+        s.pending = x >= s.cols
+        s.x = if s.pending { s.cols - 1 } else { x }
+    }
+    i
+}
+fn TermRow.ascii(mut r: TermRow, x: u64, b: [u8], from: u64, to: u64, pen: TermPen) {
+    r.stamp = 0
+    let at = x
+    let i = from
+    if at < r.cells.len() {
+        r.part(at)
+        r.part(at + to - from)
+        while i < to && at < r.cells.len() { r.cells[at] = TermCell { ch: b[i].to_u32() | pen.style, fg: pen.fg, bg: pen.bg }; at += 1; i += 1 }
+    } else { r.fill(at, TermCell {}) }
+    while i < to { r.cells.push(TermCell { ch: b[i].to_u32() | pen.style, fg: pen.fg, bg: pen.bg }); i += 1 }
+}
+/// Writes any other character.
+fn TermScreen.put(mut s: TermScreen, c: u32) {
+    let width = std.text.char_width(std.text.Char(c))
+    if width == 0 { s.mark(c); return }
+    if s.pending && s.wraps { s.wrap() }
+    // A wide character that does not fit wraps whole; on a screen of one column it never does, and gets that one.
+    let wide = width == 2 && s.cols > 1
+    if wide && s.x + 1 >= s.cols { if !s.wraps { return }; s.wrap() }
+    let n: u64 = if wide { 2 } else { 1 }
+    let k = s.row(s.y)
+    let x = s.x
+    let pen = s.pen
+    let r = std.mem.take(mut s.ring[k])
+    r.part(x)
+    r.part(x + n)
+    r.fill(x + n, TermCell {})
+    r.cells[x] = TermCell { ch: c | pen.style | (if wide { TERM_WIDE } else { 0 }), fg: pen.fg, bg: pen.bg }
+    if wide { r.cells[x + 1] = TermCell { ch: TERM_TAIL | pen.style, fg: pen.fg, bg: pen.bg } }
+    r.stamp = 0
+    s.ring[k] = move r
+    s.pending = x + n >= s.cols
+    s.x = if s.pending { s.cols - 1 } else { x + n }
+}
+/// Puts a mark on the character before the cursor.
+fn TermScreen.mark(mut s: TermScreen, c: u32) {
+    // Controls, blanks of no width and those that turn the direction are no marks.
+    if c < 0x300 || c == 0x200B || c == 0x200E || c == 0x200F || (c >= 0x2028 && c <= 0x202E) || (c >= 0x2060 && c <= 0x206F) || c == 0xFEFF { return }
+    if s.x == 0 && !s.pending { return }
+    let k = s.row(s.y)
+    let x = if s.pending { s.x } else { s.x - 1 }
+    if x >= s.ring[k].cells.len() { return }
+    if s.ring[k].cells[x].ch & TERM_TAIL != 0 && x > 0 { x -= 1 }
+    let old = s.ring[k].cells[x].ch
+    let on = if old & TERM_BASE == 0 { 0x20 } else { old & TERM_BASE }
+    if s.marks.join(on, c) is .Some(new) { s.ring[k].cells[x].ch = (old & ~TERM_BASE) | new; s.ring[k].stamp = 0 }
+}
+
+// Scrolling.
+
+/// Turns rows `from..to` of the screen by `n`, so that row `from + n` comes first.
+fn TermScreen.turn(mut s: TermScreen, from: u64, to: u64, n: u64) { s.flip(from, from + n); s.flip(from + n, to); s.flip(from, to) }
+fn TermScreen.flip(mut s: TermScreen, from: u64, to: u64) {
+    let a = from
+    let b = to
+    while a + 1 < b { b -= 1; let i = s.row(a); let k = s.row(b); s.ring.swap(i, k); a += 1 }
+}
+fn TermScreen.clear_rows(mut s: TermScreen, from: u64, to: u64) {
+    for y in from..to { let k = s.row(y); s.ring[k].clear(s.cols, s.pen.bg) }
+}
+/// Scrolls rows `top` to the last that scrolls up or down by `n`; what leaves is gone.
+fn TermScreen.scroll_up(mut s: TermScreen, top: u64, n: u64) {
+    let end = s.bottom + 1
+    let k = std.num.min(n, end - top)
+    if k < end - top { s.turn(top, end, k) }
+    s.clear_rows(end - k, end)
+}
+fn TermScreen.scroll_down(mut s: TermScreen, top: u64, n: u64) {
+    let end = s.bottom + 1
+    let k = std.num.min(n, end - top)
+    if k < end - top { s.turn(top, end, end - top - k) }
+    s.clear_rows(top, top + k)
+}
+/// Scrolls up by one; a line that leaves at the top of the primary screen is kept.
+fn TermScreen.scroll_line(mut s: TermScreen) {
+    if s.top > 0 || s.alternate || s.keep == 0 { s.scroll_up(s.top, 1); return }
+    if s.ring.len() < s.keep + s.rows { s.ring.push(TermRow {}) } else {
+        // The oldest line becomes the new row, so that a full scrollback allocates nothing.
+        s.head = s.at(1)
+        s.gone += 1
+        if s.hold > 0 { s.hold -= 1 }
+    }
+    let last = s.row(s.rows - 1)
+    s.ring[last].clear(s.cols, s.pen.bg)
+    let y = s.rows - 1
+    while y > s.bottom { let i = s.row(y); let k = s.row(y - 1); s.ring.swap(i, k); y -= 1 }
+}
+/// Keeps another number of lines above the screen.
+fn TermScreen.set_keep(mut s: TermScreen, keep: u64) {
+    s.keep = std.num.min(keep, TERM_KEEP)
+    let drop = s.kept() - std.num.min(s.kept(), s.keep)
+    // The ring starts at its first row again, since it is no longer full.
+    let rows: Vec<TermRow> = []
+    for i in drop..s.ring.len() { let k = s.at(i); rows.push(std.mem.take(mut s.ring[k])) }
+    s.ring = move rows
+    s.head = 0
+    s.gone += drop
+    s.hold -= std.num.min(s.hold, drop)
+}
+/// Forgets the lines above the screen.
+fn TermScreen.forget(mut s: TermScreen) {
+    if s.kept() == 0 { return }
+    let keep = s.keep
+    s.set_keep(0)
+    s.keep = keep
+}
+
+/// Shows the alternate screen, or the primary one again; with `back` its cursor too.
+fn TermScreen.show(mut s: TermScreen, alternate: bool, back: bool) {
+    if alternate == s.alternate { return }
+    if alternate {
+        s.other = TermSaved { x: s.x, y: s.y, pen: s.pen }
+        for y in 0..s.rows { let k = s.row(y); s.aside.push(std.mem.take(mut s.ring[k])) }
+    } else {
+        for y in 0..s.rows { let k = s.row(y); s.ring[k] = std.mem.take(mut s.aside[y]) }
+        s.aside.clear()
+        if back { s.restore(s.other) }
+    }
+    s.alternate = alternate
+}
+
+// Another size.
+
+/// Lines wrapped anew, and where the cursor, the first row of the screen and the line that is held came to be.
+struct TermLay { rows: Vec<TermRow> = [], x: u64, y: u64, top: u64, hold: u64 }
+
+/// The primary screen and the lines above it wrap to the new width, the cursor on the same character. The alternate
+/// screen is cut: its program draws it again.
+fn TermScreen.resize(mut s: TermScreen, cols: u64, rows: u64) {
+    let w = std.num.clamp(cols, 1, TERM_COLS)
+    let h = std.num.clamp(rows, 1, TERM_ROWS)
+    if w == s.cols && h == s.rows { return }
+    let kept = s.kept()
+    // Only the last lines that can be kept wrap anew: on a very narrow screen each becomes many.
+    let first = kept
+    let need: u64 = 0
+    while first > 0 && need < s.keep {
+        first -= 1
+        let k = s.at(first)
+        let n = s.ring[k].cells.len()
+        need += if s.ring[k].wraps { n / w } else { (std.num.max(n, 1) - 1) / w + 1 }
+    }
+    let old: Vec<TermRow> = []
+    let alt: Vec<TermRow> = []
+    for i in first..s.ring.len() {
+        let k = s.at(i)
+        if s.alternate && i >= kept { alt.push(std.mem.take(mut s.ring[k])) } else { old.push(std.mem.take(mut s.ring[k])) }
+    }
+    for i in 0..s.aside.len() { old.push(std.mem.take(mut s.aside[i])) }
+    let from = if s.alternate { s.other } else { TermSaved { x: s.x + (if s.pending { 1 } else { 0 }), y: s.y } }
+    let l = TermLay { x: from.x, y: kept - first + from.y, top: kept - first, hold: s.hold - std.num.min(s.hold, first) }
+    l.lay(move old, w)
+    while l.rows.len() > l.y + 1 && l.rows[l.rows.len() - 1].is_blank() { l.rows.truncate(l.rows.len() - 1) }
+    let len = l.rows.len()
+    let top = std.num.max(l.top, std.num.min(len - std.num.min(len, h), l.y))
+    while l.rows.len() < top + h { l.rows.push(TermRow {}) }
+    l.rows.truncate(top + h)
+    let drop = top - std.num.min(top, s.keep)
+    let y = l.y - std.num.min(l.y, top)
+
+    s.ring.clear()
+    s.aside.clear()
+    s.head = 0
+    for i in drop..top { s.ring.push(std.mem.take(mut l.rows[i])) }
+    if s.alternate {
+        for i in top..top + h { s.aside.push(std.mem.take(mut l.rows[i])) }
+        s.other.x = std.num.min(l.x, w - 1); s.other.y = std.num.min(y, h - 1)
+        let above: u64 = 0
+        let end = alt.len()
+        while end - above > h { if s.y + 1 < end - above && alt[end - 1].is_blank() { end -= 1 } else { above += 1; if s.y > 0 { s.y -= 1 } } }
+        for i in above..end { alt[i].cut(w); s.ring.push(std.mem.take(mut alt[i])) }
+        for _ in end - above..h { s.ring.push(TermRow {}) }
+    } else {
+        for i in top..top + h { s.ring.push(std.mem.take(mut l.rows[i])) }
+        s.x = l.x
+        s.y = y
+    }
+    s.gone += kept + s.rows
+    s.hold = l.hold - std.num.min(l.hold, drop)
+    s.turned += 1
+    s.cols = w
+    s.rows = h
+    s.top = 0
+    s.bottom = h - 1
+    s.goto(s.x, s.y)
+}
+fn TermLay.lay(mut l: TermLay, move old: Vec<TermRow>, cols: u64) {
+    let was = TermSaved { x: l.x, y: l.y }
+    let top = l.top
+    let hold = l.hold
+    let i: u64 = 0
+    while i < old.len() {
+        if !old[i].wraps && old[i].cells.len() <= cols {
+            // A line of one row, as most are.
+            if i == was.y { l.y = l.rows.len() }
+            if i == top { l.top = l.rows.len() }
+            if i == hold { l.hold = l.rows.len() }
+            l.rows.push(std.mem.take(mut old[i]))
+            i += 1
+            continue
+        }
+        let row = TermRow {}
+        loop {
+            let from = std.mem.take(mut old[i])
+            let len = from.cells.len()
+            for x in 0..std.num.max(len, 1) {
+                let c = if x < len { from.cells[x] } else { TermCell {} }
+                if cols == 1 { if c.ch & TERM_TAIL != 0 { continue }; c.ch &= ~TERM_WIDE }
+                let wide = c.ch & TERM_WIDE != 0
+                if row.cells.len() + (if wide { 2 } else { 1 }) > cols {
+                    row.wraps = true
+                    l.rows.push(std.mem.replace(mut row, TermRow {}))
+                }
+                if x == 0 && i == top { l.top = l.rows.len() }
+                if x == 0 && i == hold { l.hold = l.rows.len() }
+                if i == was.y && x == was.x { l.x = row.cells.len(); l.y = l.rows.len() }
+                if x < len { row.cells.push(c) }
+            }
+            if i == was.y && was.x >= std.num.max(len, 1) { l.x = row.cells.len() + was.x - len; l.y = l.rows.len() }
+            i += 1
+            if !from.wraps || i >= old.len() { break }
+        }
+        l.rows.push(move row)
+    }
+}

@@ -1,0 +1,105 @@
+/// Connections that stay open for as long as a view describes them: WebSocket and server-sent events.
+namespace system
+
+@derive(Copy)
+pub enum Heard {
+    /// Connected; what is sent goes out.
+    Open
+    Text([u8])
+    Data([u8])
+    /// The other side closed it, with its code and reason; 1005 when it gave none.
+    Closed { code: u32, reason: [u8] }
+    /// It never opened, or broke. It does not connect again by itself: describe it with another `again`.
+    Lost { why: Outcome, words: [u8] }
+}
+
+/// A WebSocket. `key` is also its name for `send`. A header `Sec-WebSocket-Protocol` asks for a protocol.
+/// It connects over when the address, a header or `again` changes, and closes when it is not described.
+@inline
+pub fn socket<Msg>(mut v: vein.View<Msg>, key: str, url: str, headers: [(str, str)], again: u32, to: Heard -> Msg) {
+    v.listen(key, "socket", { mut o => vein.put_str(mut o, key); put_stream(mut o, url, headers, again) }, { code, b => to(heard(code, b)) })
+}
+/// How a socket finds out that the network went away quietly, which nobody tells it.
+@derive(Copy)
+pub struct Pings {
+    /// Asks the other side for a sign of life this long after the last one; 0 never does.
+    every_ms: u32 = 0
+    /// How long it may take to answer. After that the socket is `.Lost` with `.TimedOut`. A message counts as well.
+    answer_ms: u32 = 10000
+}
+/// `socket` that pings. Other `pings` than before connect it over.
+@inline
+pub fn socket_with<Msg>(mut v: vein.View<Msg>, key: str, url: str, headers: [(str, str)], again: u32, pings: Pings, to: Heard -> Msg) {
+    v.listen(key, "socket", { mut o => vein.put_str(mut o, key); put_stream(mut o, url, headers, again); vein.put_u32(mut o, pings.every_ms); vein.put_u32(mut o, pings.answer_ms) }, { code, b => to(heard(code, b)) })
+}
+priv fn put_stream(mut o: std.bytes.Bytes, url: str, headers: [(str, str)], again: u32) {
+    vein.put_str(mut o, url)
+    put_headers(mut o, headers)
+    vein.put_u32(mut o, again)
+}
+pub fn heard(code: u32, b: [u8]) -> Heard {
+    let at: u64 = 0
+    match code {
+        3210 => .Open
+        3211 => .Text(b)
+        3212 => .Data(b)
+        3213 => { let n = part_u32(b, mut at); .Closed { code: n, reason: part(b, mut at) } }
+        _ => { let why = outcome_of(part_u32(b, mut at)); .Lost { why, words: part(b, mut at) } }
+    }
+}
+/// Sends text to the socket with this key, in order. What is sent before it opens waits.
+pub fn send<Msg>(mut c: vein.Cmds<Msg>, key: str, text: str) { c.tell("socket.send") { mut o => vein.put_str(mut o, key); vein.put_bool(mut o, false); vein.blob(mut o, text) } }
+pub fn send_bytes<Msg>(mut c: vein.Cmds<Msg>, key: str, bytes: [u8]) { c.tell("socket.send") { mut o => vein.put_str(mut o, key); vein.put_bool(mut o, true); vein.blob(mut o, bytes) } }
+/// Closes it with a code (1000, or 3000 to 4999) and a short reason. `.Closed` follows.
+pub fn hang_up<Msg>(mut c: vein.Cmds<Msg>, key: str, code: u32, reason: str) { c.tell("socket.close") { mut o => vein.put_str(mut o, key); vein.put_u32(mut o, code); vein.put_str(mut o, reason) } }
+
+@derive(Copy)
+pub enum Told {
+    Open
+    /// `name` is "message" unless the server gave it one.
+    Event { name: [u8], data: [u8], id: [u8] }
+    /// The connection broke. It comes back by itself after `retry_ms`, asking for what it missed; 0 is never.
+    Lost { why: Outcome, words: [u8], retry_ms: u32 }
+}
+/// A server's event stream (`text/event-stream`).
+@inline
+pub fn events<Msg>(mut v: vein.View<Msg>, key: str, url: str, headers: [(str, str)], again: u32, to: Told -> Msg) {
+    v.listen(key, "events", { mut o => put_stream(mut o, url, headers, again) }, { code, b => to(told(code, b)) })
+}
+pub fn told(code: u32, b: [u8]) -> Told {
+    let at: u64 = 0
+    match code {
+        3220 => .Open
+        3221 => { let name = part(b, mut at); let id = part(b, mut at); .Event { name, id, data: part(b, mut at) } }
+        _ => { let why = outcome_of(part_u32(b, mut at)); let retry_ms = part_u32(b, mut at); .Lost { why, retry_ms, words: part(b, mut at) } }
+    }
+}
+
+// How the device reaches the network
+
+@derive(Copy, Eq)
+pub enum Link { Unknown, None, Wifi, Cellular, Wired, Other }
+@derive(Copy, Eq)
+pub enum Cellular { Unknown, Restricted, Allowed }
+@derive(Copy, Eq)
+pub struct Network {
+    /// False only when the system knows there is no way out. A server can still be out of reach.
+    online: bool = true
+    link: Link = .Unknown
+    /// Cellular data or a phone's hotspot.
+    expensive: bool = false
+    /// Low Data Mode.
+    constrained: bool = false
+    /// Whether the user lets the app use cellular data (iOS).
+    cellular: Cellular = .Unknown
+}
+pub fn get_network<Msg>(mut c: vein.Cmds<Msg>, move then: Msg) { c.call("network", { _ => {} }, move then) }
+/// The network now, and each time it changes: when to try again what failed offline.
+@inline
+pub fn on_network<Msg>(mut v: vein.View<Msg>, to: Network -> Msg) { v.listen("network", "network", { _ => {} }, { _, b => to(network_in(b)) }) }
+/// Reads the answer to `get_network`.
+pub fn network_in(b: [u8]) -> Network {
+    let link: Link = match vein.get_u32(b, 0) { 1 => .None, 2 => .Wifi, 3 => .Cellular, 4 => .Wired, 5 => .Other, _ => .Unknown }
+    let cellular: Cellular = match vein.get_u32(b, 12) { 1 => .Restricted, 2 => .Allowed, _ => .Unknown }
+    Network { online: link != .None, link, expensive: vein.get_u32(b, 4) != 0, constrained: vein.get_u32(b, 8) != 0, cellular }
+}

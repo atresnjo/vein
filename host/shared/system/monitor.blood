@@ -1,0 +1,290 @@
+/// The performance monitor: what frames cost while the app runs. All that measures comes when it is turned on and goes
+/// when it is turned off: a display link, a timer, two observers of the run loop, and `VeinHearRounds`.
+///
+/// A frame is a refresh of the display in which something changed: operations were applied, a view scrolled, a canvas,
+/// chart or shader was drawn. Its cost is what the main thread worked since the refresh before.
+namespace host.shared.system.monitor
+
+pub const MONITOR_OFF: u32 = 0
+pub const MONITOR_HIDDEN: u32 = 1
+pub const MONITOR_PILL: u32 = 2
+pub const MONITOR_PANEL: u32 = 3
+pub const FRAMES: u32 = 120
+
+/// Milliseconds.
+@derive(Copy) pub struct Spread { pub mean: f64, pub p50: f64, pub p95: f64, pub most: f64 }
+/// `fps`, `most`, `hz`: frames shown in the last second, those the main thread could keep up with, refreshes; 0 unknown.
+/// `dropped`, `cpu`: shares, of the frames those longer than a refresh, and of one core, -1 unknown. `rounds`, `bytes`:
+/// of Vein in the last second, and of operations in one. `tick`, `gap`: between refreshes, and between shown frames.
+/// `main`, `own`: a frame's work on the main thread, and Vein's part of it. `blood`, `apply`: of one round. `frames`:
+/// the last frames' work, the newest last.
+@derive(Copy) pub struct Readings {
+    pub fps: f64, pub most: f64, pub hz: f64, pub dropped: f64, pub cpu: f64, pub rounds: f64, pub bytes: f64, pub memory: u64, pub views: u32,
+    pub tick: Spread, pub gap: Spread, pub main: Spread, pub own: Spread, pub blood: Spread, pub apply: Spread, pub count: u32, pub frames: [f32; 120],
+}
+
+const ON_MONITOR: u32 = 6950
+/// The first frames and rounds fill caches, and are not counted.
+const WARM: i64 = 4
+
+// Rings of the last numbers
+
+@derive(Copy) struct Ring { priv count: u32, priv next: u32, priv v: [f64; 120] }
+const EMPTY: Ring = Ring { count: 0, next: 0, v: [0f64; 120] }
+const FRAME_AT: objc.Fixed<Ring> = objc.fixed("shared.system.monitor.frame_at")
+const FRAME: objc.Fixed<Ring> = objc.fixed("shared.system.monitor.frame")
+const FRAME_OWN: objc.Fixed<Ring> = objc.fixed("shared.system.monitor.frame_own")
+const TICKS: objc.Fixed<Ring> = objc.fixed("shared.system.monitor.ticks")
+const ROUND_AT: objc.Fixed<Ring> = objc.fixed("shared.system.monitor.round_at")
+const BLOOD: objc.Fixed<Ring> = objc.fixed("shared.system.monitor.blood")
+const APPLY: objc.Fixed<Ring> = objc.fixed("shared.system.monitor.apply")
+const SIZES: objc.Fixed<Ring> = objc.fixed("shared.system.monitor.bytes")
+
+fn push(mut r: Ring, n: f64) {
+    r.v[r.next.to_u64()] = n
+    r.next = (r.next + 1) % FRAMES
+    if r.count < FRAMES { r.count += 1 }
+}
+fn add(to: objc.Fixed<Ring>, n: f64) needs { host.side.All, std.Unsafe } { to.edit({ mut r => push(mut r, n) }) }
+/// 0 is the oldest.
+fn at(r: Ring, i: u32) -> f64 { r.v[((r.next + FRAMES - r.count + i) % FRAMES).to_u64()] }
+fn mean(r: Ring) -> f64 {
+    let all = 0.0f64
+    for i in 0..r.count { all += r.v[i.to_u64()] }
+    if r.count > 0 { all / r.count.to_f64() } else { 0.0 }
+}
+fn spread(r: Ring) -> Spread needs { host.side.All } {
+    if r.count == 0 { return Spread { mean: 0.0, p50: 0.0, p95: 0.0, most: 0.0 } }
+    let v = r.v
+    for i in 1..r.count.to_u64() {
+        let (n, j) = (v[i], i)
+        while j > 0 && v[j - 1] > n { v[j] = v[j - 1]; j -= 1 }
+        v[j] = n
+    }
+    Spread { mean: mean(r), p50: v[((r.count - 1) / 2).to_u64()], p95: v[apple.C.ceil(r.count.to_f64() * 0.95).to_u64() - 1], most: v[(r.count - 1).to_u64()] }
+}
+
+fn cpu_seconds() -> f64 needs { host.side.All } {
+    let never = apple.Timeval { tv_sec: 0, tv_usec: 0 }
+    let u = apple.Rusage { ru_utime: never, ru_stime: never, ru_maxrss: 0, ru_ixrss: 0, ru_idrss: 0, ru_isrss: 0, ru_minflt: 0, ru_majflt: 0, ru_nswap: 0, ru_inblock: 0, ru_oublock: 0, ru_msgsnd: 0, ru_msgrcv: 0, ru_nsignals: 0, ru_nvcsw: 0, ru_nivcsw: 0 }
+    let _ = apple.C.getrusage(0, mut u)
+    (u.ru_utime.tv_sec + u.ru_stime.tv_sec).to_f64() + (u.ru_utime.tv_usec + u.ru_stime.tv_usec).to_f64() / 1000000.0
+}
+/// What Activity Monitor shows as an app's memory.
+fn footprint() -> u64 needs { host.side.All, std.Unsafe } {
+    let info = apple.TaskVmInfo { before: [0u64; 18], phys_footprint: 0, after: [0u64; 45] }
+    let n: u32 = 128
+    if apple.C.task_info_with(apple.mach_task_self_(), 22, mut info, mut n) == 0 { info.phys_footprint } else { 0 }
+}
+
+// The meter, while it is on
+
+/// `since`: awake since, 0 while asleep; seconds.
+@derive(Copy) struct Meter {
+    priv link: objc.Strong, priv timer: objc.Strong, priv woke: objc.Strong, priv rests: objc.Strong, priv screen: objc.Strong,
+    priv since: f64, priv worked: f64, priv own: f64, priv last: f64, priv hz: f64,
+    priv changed: bool, priv drawn: u64, priv cold_frames: i64, priv cold_rounds: i64, priv cpu: f64, priv cpu_at: f64, priv share: f64, priv beats: u32,
+}
+const METER: objc.Kind<Meter> = objc.kind("VeinMeter")
+
+@derive(Copy) struct Now { priv meter: objc.Strong, priv shows: u32, priv hearing: objc.Strong }
+const NOW: objc.Fixed<Now> = objc.fixed("shared.system.monitor.now")
+
+pub fn load() needs { host.side.All, std.Unsafe } {
+    let c = METER.begin(c"VeinMeter", objc.NSObject())
+    objc.Add.vo(c, c"refresh:", { me, _, link => refresh(me, link) })
+    METER.done(c)
+    let hearing = objc.strong(objc.make(apple.NSMutableSet()))
+    NOW.edit({ mut n => n.hearing = hearing })
+    host.C.VeinOnCall(objc.lit(c"monitor"), objc.many(host.Make.vkd({ _request, move a => asked(a) })))
+    host.C.VeinOnSource(objc.lit(c"monitor"), objc.many(host.Make.okd({ slot, move _a => hear(slot) })))
+    host.C.VeinAtLaunch(objc.many(objc.Many.v({ => launched() })))
+}
+fn asked(args: host.Reader) needs { host.side.All, std.Unsafe } { let a = args; set(host.C.VrU32(mut a)) }
+fn number(n: u32) -> Option<objc.Id> needs { host.side.All } { apple.Foundation.number_with_unsigned_int(apple.NSNumber(), n) }
+fn hear(slot: u32) -> Option<objc.Id> needs { host.side.All, std.Unsafe } {
+    apple.Foundation.add_object(NOW.get().hearing.get(), number(slot))
+    host.C.VeinEmit(slot, ON_MONITOR, 0.0, body_of(.None))
+    objc.object(objc.many(objc.Many.v({ => deaf(slot) })))
+}
+fn deaf(slot: u32) needs { host.side.All, std.Unsafe } { apple.Foundation.remove_object(NOW.get().hearing.get(), number(slot)) }
+fn launched() needs { host.side.All, std.Unsafe } {
+    let p = apple.Foundation.process_info(apple.NSProcessInfo())
+    if apple.Foundation.contains_object(apple.Foundation.arguments(p), objc.lit(c"--fps")) { set(MONITOR_PANEL); return }
+    match objc.words(apple.Foundation.object_for_key(apple.Foundation.environment(p), objc.lit(c"VEIN_FPS"))) {
+        "" | "0" | "false" => {}
+        "collapsed" => set(MONITOR_PILL),
+        "hidden" => set(MONITOR_HIDDEN),
+        _ => set(MONITOR_PANEL),
+    }
+}
+
+pub fn set(wanted: u32) needs { host.side.All, std.Unsafe } {
+    let mode = std.num.min(wanted, MONITOR_PANEL)
+    if mode == NOW.get().shows { return }
+    NOW.edit({ mut n => n.shows = mode })
+    if mode > 0 && NOW.get().meter.get() is .None {
+        let me = METER.make()
+        let kept = objc.strong(me)
+        NOW.edit({ mut n => n.meter = kept })
+        start(me)
+    }
+    let me = NOW.get().meter.get()
+    if mode > 0 { tell(me); return }
+    stop(me)
+    NOW.edit({ mut n => n.meter = objc.strong(.None) })
+    host.side.monitor.show(MONITOR_OFF, .None)
+    report(.None)
+}
+
+
+fn start(me: Option<objc.Id>) needs { host.side.All, std.Unsafe } {
+    for r in [FRAME_AT, FRAME, FRAME_OWN, TICKS, ROUND_AT, BLOOD, APPLY, SIZES] { r.set(EMPTY) }
+    let (now, cpu, drawn, weak) = (apple.QuartzCore.CACurrentMediaTime(), cpu_seconds(), host.shared.loop.drawn(), objc.weak(me))
+    // First thing after a sleep, and last before one: after Core Animation's own observer, which draws and commits.
+    let first = objc.own(apple.CoreFoundation.CFRunLoopObserverCreateWithHandler(.None, apple.kCFRunLoopAfterWaiting, 1, -9223372036854775807 - 1, objc.many(objc.Many.vou({ _o, _a => woke(weak.get()) }))))
+    let last = objc.own(apple.CoreFoundation.CFRunLoopObserverCreateWithHandler(.None, apple.kCFRunLoopBeforeWaiting, 1, 9223372036854775807, objc.many(objc.Many.vou({ _o, _a => rests(weak.get()) }))))
+    apple.CoreFoundation.CFRunLoopAddObserver(apple.CoreFoundation.CFRunLoopGetMain(), first, apple.kCFRunLoopCommonModes())
+    apple.CoreFoundation.CFRunLoopAddObserver(apple.CoreFoundation.CFRunLoopGetMain(), last, apple.kCFRunLoopCommonModes())
+    let timer = apple.Foundation.timer_with_time_interval_repeats_block(apple.NSTimer(), 0.5, true, objc.many(objc.Many.vo({ _t => beat(weak.get()) })))
+    METER.edit(me, { mut m =>
+        m.since = now; m.cpu_at = now; m.cpu = cpu; m.share = -1.0; m.drawn = drawn; m.cold_frames = WARM; m.cold_rounds = WARM
+        m.woke = objc.strong(first); m.rests = objc.strong(last); m.timer = objc.strong(timer)
+    })
+    host.shared.loop.hear_rounds(true)
+    follow(me)
+    apple.Foundation.add_timer_for_mode(apple.Foundation.main_run_loop(apple.NSRunLoop()), timer, apple.NSRunLoopCommonModes())
+}
+fn stop(me: Option<objc.Id>) needs { host.side.All, std.Unsafe } {
+    let m = METER.state(me)
+    host.shared.loop.hear_rounds(false)
+    apple.QuartzCore.invalidate(m.link.get())
+    apple.Foundation.invalidate(m.timer.get())
+    apple.CoreFoundation.CFRunLoopObserverInvalidate(m.woke.get())
+    apple.CoreFoundation.CFRunLoopObserverInvalidate(m.rests.get())
+}
+/// Keeps to the display the app is on.
+fn follow(me: Option<objc.Id>) needs { host.side.All, std.Unsafe } {
+    let (m, screen) = (METER.state(me), host.side.monitor.screen())
+    if screen is .None || (!(m.link.get() is .None) && host.shared.system.small.same(screen, m.screen.get())) { return }
+    apple.QuartzCore.invalidate(m.link.get())
+    let link = host.side.monitor.link(screen, me, objc.sel(c"refresh:"))
+    METER.edit(me, { mut s => s.screen = objc.strong(screen); s.last = 0.0; s.link = objc.strong(link) })
+    apple.QuartzCore.add_to_run_loop_for_mode(link, apple.Foundation.main_run_loop(apple.NSRunLoop()), apple.NSRunLoopCommonModes())
+}
+
+fn woke(me: Option<objc.Id>) needs { host.side.All, std.Unsafe } { if !(me is .None) { let now = apple.QuartzCore.CACurrentMediaTime(); METER.edit(me, { mut m => m.since = now }) } }
+fn rests(me: Option<objc.Id>) needs { host.side.All, std.Unsafe } {
+    if me is .None { return }
+    let now = apple.QuartzCore.CACurrentMediaTime()
+    METER.edit(me, { mut m => if m.since != 0.0 { m.worked += now - m.since }; m.since = 0.0 })
+}
+fn u32_at(p: u64) -> u32 needs { std.Unsafe } { std.ffi.Ptr.from_raw<u32>(p).read() }
+/// Whether one of the events is a scroll. An event: kind, slot, a, b, length, then the body.
+fn scrolls(events: Option<objc.Id>) -> bool needs { host.side.All, std.Unsafe } {
+    let p = apple.Foundation.bytes(events)
+    let end = p + apple.Foundation.length(events)
+    while p + 20 <= end {
+        if u32_at(p) == host.EV_SCROLL { return true }
+        p += 20 + ((u32_at(p + 16).to_u64() + 3) & ~3u64)
+    }
+    false
+}
+pub fn round(events: Option<objc.Id>, blood: u64, apply: u64, bytes: u64) needs { host.side.All, std.Unsafe } {
+    let me = NOW.get().meter.get()
+    if me is .None { return }
+    let changed = bytes > 0 || METER.state(me).changed || scrolls(events)
+    METER.edit(me, { mut m => m.own += (blood + apply).to_f64() / 1000000000.0; m.changed = changed })
+    if bytes == 0 { return }
+    if METER.state(me).cold_rounds > 0 { METER.edit(me, { mut m => m.cold_rounds -= 1 }); return }
+    add(ROUND_AT, apple.QuartzCore.CACurrentMediaTime())
+    add(BLOOD, blood.to_f64() / 1000000.0)
+    add(APPLY, apply.to_f64() / 1000000.0)
+    add(SIZES, bytes.to_f64())
+}
+fn refresh(me: Option<objc.Id>, link: Option<objc.Id>) needs { host.side.All, std.Unsafe } {
+    let (now, period, drawn) = (apple.QuartzCore.CACurrentMediaTime(), apple.QuartzCore.target_timestamp(link) - apple.QuartzCore.timestamp(link), host.shared.loop.drawn())
+    let m = METER.state(me)
+    let hz = m.hz
+    if period > 0.0 { let n = 1.0 / period; hz = if apple.C.fabs(hz - n) < hz * 0.1 { hz + (n - hz) * 0.1 } else { n } }
+    // A longer pause is no late refresh.
+    if m.last != 0.0 && now - m.last < 0.1 { add(TICKS, (now - m.last) * 1000.0) }
+    let cost = m.worked + (if m.since != 0.0 { now - m.since } else { 0.0 })
+    let shown = m.changed || m.drawn != drawn
+    METER.edit(me, { mut s => s.hz = hz; s.last = now; s.worked = 0.0; s.own = 0.0; s.since = now; s.changed = false; s.drawn = drawn })
+    if !shown { return }
+    if m.cold_frames > 0 { METER.edit(me, { mut s => s.cold_frames -= 1 }); return }
+    add(FRAME_AT, now)
+    add(FRAME, cost * 1000.0)
+    add(FRAME_OWN, m.own * 1000.0)
+}
+
+fn views() -> u32 needs { host.side.All } {
+    let (all, none, n) = (host.Own.views(host.C.VeinLoop()), apple.Foundation.null(apple.NSNull()), 0u32)
+    for i in 0..host.shared.system.small.count(all) { if host.shared.system.small.at(all, i) != none { n += 1 } }
+    n
+}
+fn read(me: Option<objc.Id>) -> Readings needs { host.side.All, std.Unsafe } {
+    let (m, now, frame_at, frame) = (METER.state(me), apple.QuartzCore.CACurrentMediaTime(), FRAME_AT.get(), FRAME.get())
+    let refresh = 1000.0 / (if m.hz != 0.0 { m.hz } else { 60.0 })
+    let (first, shown, late, gaps, frames) = (0.0f64, 0u32, 0u32, EMPTY, [0f32; 120])
+    for i in 0..frame_at.count {
+        let t = at(frame_at, i)
+        if now - t <= 1.0 { if shown == 0 { first = t }; shown += 1 }
+        if at(frame, i) > refresh { late += 1 }
+        if i > 0 { push(mut gaps, (t - at(frame_at, i - 1)) * 1000.0) }
+        frames[i.to_u64()] = at(frame, i).to_f32()
+    }
+    let (round_at, rounds) = (ROUND_AT.get(), 0u32)
+    for i in 0..round_at.count { if now - at(round_at, i) <= 1.0 { rounds += 1 } }
+    let main = spread(frame)
+    let could = if main.mean > 0.0 { 1000.0 / main.mean } else { 0.0 }
+    Readings {
+        // Over the time from the first to now, so that an app that came to rest reads low.
+        fps: if shown > 1 && now > first { (shown - 1).to_f64() / (now - first) } else { 0.0 }, most: if m.hz != 0.0 { std.num.min(could, m.hz) } else { could }, hz: m.hz,
+        dropped: if frame.count > 0 { late.to_f64() / frame.count.to_f64() } else { 0.0 }, cpu: m.share, rounds: rounds.to_f64(), bytes: mean(SIZES.get()), memory: footprint(), views: views(),
+        tick: spread(TICKS.get()), gap: spread(gaps), main, own: spread(FRAME_OWN.get()), blood: spread(BLOOD.get()), apply: spread(APPLY.get()), count: frame.count, frames,
+    }
+}
+fn printed(n: f64) -> str needs { host.side.All } { host.shared.system.small.printed(c"%.2f", n) }
+fn whole(n: f64) -> str needs { host.side.All } { host.shared.system.small.printed(c"%.0f", n) }
+fn numbers(s: Spread) -> str needs { host.side.All } { "${printed(s.mean)}/${printed(s.p50)}/${printed(s.p95)}/${printed(s.most)}" }
+fn beat(me: Option<objc.Id>) needs { host.side.All, std.Unsafe } {
+    if me is .None { return }
+    follow(me)
+    METER.edit(me, { mut m => m.beats += 1 })
+    let second = METER.state(me).beats % 2 == 0
+    if second {
+        let (now, cpu) = (apple.QuartzCore.CACurrentMediaTime(), cpu_seconds())
+        METER.edit(me, { mut m => m.share = (cpu - m.cpu) / (now - m.cpu_at); m.cpu = cpu; m.cpu_at = now })
+    }
+    let r = read(me)
+    host.side.monitor.show(NOW.get().shows, .Some(r))
+    if !second { return }
+    // Milliseconds as mean/median/95th percentile/longest.
+    host.log("fps ${whole(r.fps)}/${whole(r.hz)} frame ${numbers(r.main)} gap ${numbers(r.gap)} over ${whole(r.dropped * 100.0)}% own ${numbers(r.own)} rounds ${whole(r.rounds)} blood ${numbers(r.blood)} apply ${numbers(r.apply)} bytes ${whole(r.bytes)} cpu ${whole(r.cpu * 100.0)}% mem ${host.shared.system.small.printed(c"%.1f", r.memory.to_f64() / 1000000.0)} MB views ${r.views}")
+    report(.Some(r))
+}
+
+/// Tells who listens how the monitor shows, and what it read, which may be nothing yet.
+fn body_of(read: Option<Readings>) -> Option<objc.Id> needs { host.side.All, std.Unsafe } {
+    let d = host.C.VeinBytes()
+    host.C.VwU32(d, NOW.get().shows)
+    let .Some(r) = read else { host.C.VwU32(d, 0); return d }
+    host.C.VwU32(d, 1)
+    for n in [r.fps, r.hz, r.dropped, r.main.mean, r.own.mean, r.own.p95] { host.C.VwF32(d, n.to_f32()) }
+    host.C.VwU64(d, r.memory)
+    d
+}
+fn report(r: Option<Readings>) needs { host.side.All, std.Unsafe } {
+    let all = apple.Foundation.all_objects(NOW.get().hearing.get())
+    let n = host.shared.system.small.count(all)
+    if n == 0 { return }
+    let d = body_of(r)
+    for i in 0..n { host.C.VeinEmit(apple.Foundation.unsigned_int_value(host.shared.system.small.at(all, i)), ON_MONITOR, 0.0, d) }
+}
+fn tell(me: Option<objc.Id>) needs { host.side.All, std.Unsafe } {
+    let r = read(me)
+    host.side.monitor.show(NOW.get().shows, .Some(r))
+    report(if METER.state(me).beats > 1 { .Some(r) } else { .None })
+}

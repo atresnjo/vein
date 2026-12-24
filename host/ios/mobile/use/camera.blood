@@ -1,0 +1,124 @@
+/// The system's camera for one photo, and a full screen code scanner: mobile's `take_photo` and `scan`.
+namespace host.ios.mobile.use.camera
+
+pub fn load() needs { host.ios.All, std.Unsafe } {
+    let c = SHOOTER.begin(c"VeinMobileShooter", objc.NSObject())
+    objc.adopt(c, c"UIImagePickerControllerDelegate")
+    objc.adopt(c, c"UINavigationControllerDelegate")
+    objc.Add.voo(c, c"imagePickerController:didFinishPickingMediaWithInfo:", { me, _, p, info => shot(me, p, info) })
+    objc.Add.vo(c, c"imagePickerControllerDidCancel:", { me, _, p => cancelled(me, p) })
+    SHOOTER.done(c)
+    let s = SCAN.begin(c"VeinMobileScan", ios.UIViewController())
+    objc.Add.v(s, c"viewDidLoad", { me, _ => loaded(me) })
+    objc.Add.vb(s, c"viewDidDisappear:", { me, _, animated => left(me, animated) })
+    SCAN.done(s)
+    BUSY.set(objc.strong(objc.make(apple.NSMutableSet())))
+    host.C.VeinOnCall(objc.lit(c"mobile.photo"), objc.many(host.Make.vkd({ request, move a => photo(request, a) })))
+    host.C.VeinOnCall(objc.lit(c"mobile.scan"), objc.many(host.Make.vkd({ request, move a => scan(request, a) })))
+}
+
+// One photo
+
+@derive(Copy) struct Shooter { priv request: u32, priv longest: u32, priv quality: f32 }
+const SHOOTER: objc.Kind<Shooter> = objc.kind("VeinMobileShooter")
+/// The delegates of the cameras that are open, which nobody else keeps.
+const BUSY: objc.Fixed<objc.Strong> = objc.fixed("ios.mobile.use.camera.busy")
+
+fn photo(request: u32, args: host.Reader) needs { host.ios.All, std.Unsafe } {
+    let k = ios.UIImagePickerController()
+    if !ios.UIKit.is_source_type_available(k, ios.UIImagePickerControllerSourceTypeCamera) { host.C.VeinMediaUnsupported(request); return }
+    let (a, s) = (args, SHOOTER.make())
+    let (longest, quality, front) = (host.C.VrU32(mut a), host.C.VrF32(mut a), host.C.VrBool(mut a))
+    SHOOTER.edit(s, { mut n => n.request = request; n.longest = longest; n.quality = quality })
+    let p = objc.make(k)
+    ios.UIKit.set_source_type(p, ios.UIImagePickerControllerSourceTypeCamera)
+    if front && ios.UIKit.is_camera_device_available(k, ios.UIImagePickerControllerCameraDeviceFront) { ios.UIKit.set_camera_device(p, ios.UIImagePickerControllerCameraDeviceFront) }
+    ios.UIKit.set_delegate(p, s)
+    apple.Foundation.add_object(BUSY.get().get(), s)
+    show(p)
+}
+fn show(c: Option<objc.Id>) needs { host.ios.All } { ios.UIKit.present_view_controller_animated_completion(host.ios.C.VeinPresenter(ios.UIKit.view_(host.ios.C.VeinTheRoot())), c, true, .None) }
+fn shot(me: Option<objc.Id>, p: Option<objc.Id>, info: Option<objc.Id>) needs { host.ios.All, std.Unsafe } {
+    ios.UIKit.dismiss_view_controller_animated_completion(p, true, .None)
+    let (image, s) = (objc.strong(apple.Foundation.object_for_key(info, ios.UIImagePickerControllerOriginalImage())), SHOOTER.state(me))
+    objc.on(apple.Dispatch.dispatch_get_global_queue(apple.QOS_CLASS_USER_INITIATED.to_i64(), 0), objc.Once.v({ => write(s, image) }))
+    apple.Foundation.remove_object(BUSY.get().get(), me)
+}
+/// Drawn again upright, which also drops the camera's metadata.
+fn write(s: Shooter, image: objc.Strong) needs { host.ios.All, std.Unsafe } {
+    let size = ios.UIKit.size(image.get())
+    let longest = std.num.max(size.w, size.h)
+    let scale = if s.longest > 0 && longest > s.longest.to_f64() { s.longest.to_f64() / longest } else { 1.0 }
+    let f = ios.UIKit.preferred_format(ios.UIGraphicsImageRendererFormat())
+    ios.UIKit.set_scale(f, 1.0)
+    let (w, h) = ((size.w * scale).round(), (size.h * scale).round())
+    let r = objc.own(ios.UIKit.init_with_size_format(objc.alloc(ios.UIGraphicsImageRenderer()), objc.Size { w, h }, f))
+    let upright = ios.UIKit.image_with_actions(r, objc.many(objc.Many.vo({ _c => ios.UIKit.draw_in_rect(image.get(), objc.Rect { x: 0.0, y: 0.0, w, h }) })))
+    let jpeg = ios.UIKit.UIImageJPEGRepresentation(upright, s.quality.to_f64())
+    let file = host.C.VeinMediaTemp(objc.lit(c"jpg"))
+    if !(jpeg is .None) && apple.Foundation.write_to_url_atomically(jpeg, file, true) { host.C.VeinAnswer(s.request, host.DONE, host.C.VeinList(host.shared.system.small.one(apple.Foundation.path(file)))) } else { host.C.VeinAnswerWords(s.request, host.FAILED, objc.lit(c"the photo could not be written")) }
+}
+fn cancelled(me: Option<objc.Id>, p: Option<objc.Id>) needs { host.ios.All, std.Unsafe } {
+    ios.UIKit.dismiss_view_controller_animated_completion(p, true, .None)
+    host.C.VeinAnswer(SHOOTER.state(me).request, host.CANCELLED, .None)
+    apple.Foundation.remove_object(BUSY.get().get(), me)
+}
+
+// The scanner
+
+/// The camera full screen with a close button, until a code is read.
+@derive(Copy) struct Scan { priv request: u32, priv codes: u32, priv answered: bool, priv camera: objc.Strong }
+const SCAN: objc.Kind<Scan> = objc.kind("VeinMobileScan")
+
+fn scan(request: u32, args: host.Reader) needs { host.ios.All, std.Unsafe } {
+    let k = apple.AVCaptureDevice()
+    let allowed = apple.AVFoundation.authorization_status_for_media_type(k, apple.AVMediaTypeVideo())
+    if allowed == apple.AVAuthorizationStatusDenied || allowed == apple.AVAuthorizationStatusRestricted { host.C.VeinAnswerWords(request, host.DENIED, objc.lit(c"the camera is not allowed")); return }
+    if apple.AVFoundation.default_device_with_media_type(k, apple.AVMediaTypeVideo()) is .None { host.C.VeinMediaUnsupported(request); return }
+    let (a, s) = (args, SCAN.make())
+    let codes = host.C.VrU32(mut a)
+    SCAN.edit(s, { mut n => n.request = request; n.codes = if codes == 0 { 1 } else { codes } })
+    ios.UIKit.set_modal_presentation_style(s, ios.UIModalPresentationFullScreen)
+    show(s)
+}
+fn loaded(me: Option<objc.Id>) needs { host.ios.All, std.Unsafe } {
+    ios.UIKit.super_view_did_load(me, SCAN.cls())
+    let (all, weak) = (ios.UIKit.view_(me), objc.weak(me))
+    ios.UIKit.set_background_color(all, ios.UIKit.black_color(ios.UIColor()))
+    ios.UIKit.set_override_user_interface_style(me, ios.UIUserInterfaceStyleDark) // the close button and the clock are light over the camera
+    let camera = host.ios.C.VeinMediaScanner(SCAN.state(me).codes, objc.many(objc.Many.voo({ kind, text => found(weak.get(), kind, text) })))
+    SCAN.edit(me, { mut s => s.camera = objc.strong(camera) })
+    ios.UIKit.set_frame(camera, ios.UIKit.bounds(all))
+    ios.UIKit.set_autoresizing_mask(camera, ios.UIViewAutoresizingFlexibleWidth | ios.UIViewAutoresizingFlexibleHeight)
+    ios.UIKit.add_subview(all, camera)
+    let look = ios.UIKit.gray_button_configuration(ios.UIButtonConfiguration())
+    ios.UIKit.set_image(look, ios.UIKit.system_image_named(ios.UIImage(), objc.lit(c"xmark")))
+    ios.UIKit.set_corner_style(look, ios.UIButtonConfigurationCornerStyleCapsule)
+    let close = ios.UIKit.button_with_configuration_primary_action(ios.UIButton(), look, ios.UIKit.action_with_handler(ios.UIAction(), objc.many(objc.Many.vo({ _a => end(weak.get(), host.CANCELLED, .None) }))))
+    ios.UIKit.set_accessibility_label(close, host.C.VeinWord(objc.lit(c"Close")))
+    ios.UIKit.set_translates_autoresizing_mask_into_constraints(close, false)
+    ios.UIKit.add_subview(all, close)
+    let safe = ios.UIKit.safe_area_layout_guide(all)
+    ios.UIKit.activate_constraints(ios.NSLayoutConstraint(), host.shared.system.small.both(
+        host.shared.system.small.one(ios.UIKit.constraint_equal_to_anchor_constant(ios.UIKit.top_anchor(close), ios.UIKit.top_anchor(safe), 12.0)),
+        ios.UIKit.constraint_equal_to_anchor_constant(ios.UIKit.trailing_anchor(close), ios.UIKit.trailing_anchor(safe), -16.0)))
+}
+fn found(me: Option<objc.Id>, kind: Option<objc.Id>, text: Option<objc.Id>) needs { host.ios.All, std.Unsafe } {
+    let d = host.C.VeinBytes()
+    host.C.VwStr(d, kind)
+    host.C.VwStr(d, text)
+    end(me, host.DONE, d)
+}
+fn end(me: Option<objc.Id>, status: i32, body: Option<objc.Id>) needs { host.ios.All, std.Unsafe } {
+    if me is .None { return }
+    let s = SCAN.state(me)
+    if s.answered { return }
+    SCAN.edit(me, { mut n => n.answered = true })
+    if objc.responds(s.camera.get(), c"veinGone") { host.Own.vein_gone(s.camera.get()) }
+    ios.UIKit.dismiss_view_controller_animated_completion(me, true, .None)
+    host.C.VeinAnswer(s.request, status, body)
+}
+fn left(me: Option<objc.Id>, animated: bool) needs { host.ios.All, std.Unsafe } {
+    ios.UIKit.super_view_did_disappear(me, SCAN.cls(), animated)
+    end(me, host.CANCELLED, .None)
+}

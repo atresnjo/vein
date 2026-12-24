@@ -1,0 +1,954 @@
+/// Markdown's blocks: CommonMark's containers and leaves line by line, with GitHub's tables, task lists, alerts and
+/// footnotes, then each leaf's text read by md_inline.blood.
+namespace base.md
+
+@derive(Copy, Eq)
+enum Raw { Root, Quote, List, Item, Note, Para, Heading, Fenced, Indented, Html, Math, Rule, Table, Container }
+
+/// A block as the lines are read, before its text is.
+@derive(Copy)
+struct RawBlock {
+    kind: Raw
+    parent: u64 = 0
+    end: u64 = 0
+    /// Where its first line starts in the source.
+    src: u64 = 0
+    /// Its lines in `Lines.text`.
+    at: u64 = 0
+    len: u64 = 0
+    /// A heading's level, a list's first number, a fence's length, an HTML block's kind, a table's columns.
+    n: u64 = 0
+    /// A list's or item's marker: `-`, `*`, `+`, `.`, `)`; a fence's character.
+    ch: u8 = 0
+    ordered: bool = false
+    loose: bool = false
+    /// Columns an item's content is indented by; a fence's indent.
+    indent: u64 = 0
+    info_at: u64 = 0
+    info_len: u64 = 0
+    /// A fence's line after its language; a container's attributes.
+    extra_at: u64 = 0
+    extra_len: u64 = 0
+    open: bool = true
+    /// Bytes at the start of a paragraph that are link definitions.
+    skip: u64 = 0
+    /// How many definitions the blocks before this one hold.
+    defs: u64 = 0
+    /// An item whose first line was blank.
+    empty: bool = false
+    /// Lines of text it has.
+    lines: u64 = 0
+}
+
+struct Lines {
+    raws: Vec<RawBlock> = []
+    text: str = ""
+    /// Open blocks, outermost first.
+    open: Vec<u64> = []
+    /// A blank line was met; the container it was met in.
+    blank: bool = false
+    blank_in: u64 = 0
+    o: Options = Options {}
+    /// Where the line being read starts in the source.
+    line_at: u64 = 0
+    /// The containers and tags of the app's syntax.
+    containers: Vec<str> = []
+    tags: Vec<str> = []
+}
+
+// Reading a source
+
+/// Reads `text` from byte `from` on into `d`, after the blocks it keeps.
+fn read_tail(mut d: Doc, text: str, from_at: u64, streaming: bool) {
+    let from = from_at
+    let first = d.blocks.len()
+    // Front matter, read as a block of its own at the start.
+    let open_front = false
+    if from == 0 && d.options.frontmatter {
+        let end = front_matter(text, streaming)
+        open_front = end > 0 && front_matter(text, false) == 0
+        if end > 0 { custom_text(mut d, "frontmatter", front_text(text, end), ""); from = end }
+    }
+    let tail: view str = text[from..text.len()]
+    let src = if streaming { repair(tail) } else { own(tail) }
+    // The blocks before the one the repair changed are complete, unless that one starts right below them: what arrives
+    // next may make its line one of theirs (`$` is no formula once it goes on as `$a`).
+    let same = if streaming { std.bytes.common_prefix_len(src, tail) } else { tail.len() + 1 }
+    let touched = if streaming { below(tail, same) } else { tail.len() }
+    let p = lines_read(src, d)
+    let defs = d.defs.len()
+    collect_defs(mut d, mut p)
+    d.keep = d.mark(from)
+    d.keep.defs = defs
+    let details: Vec<u64> = []
+    let c = p.raws[0].end
+    let r: u64 = 1
+    while r < c {
+        let start = p.raws[r].src
+        if details.len() == 0 && start <= touched {
+            d.keep = d.mark(from + start)
+            d.keep.defs = defs + p.raws[r].defs
+        }
+        if p.raws[r].end == c && details.len() == 0 && open_list(p, src, r) { list_items(mut d, p, r, from, 0xFFFF_FFFF_FFFF_FFFF) }
+        else { convert(mut d, p, r, 0, mut details) }
+        r = p.raws[r].end
+    }
+    // An item the repair made may turn out to be none (`[+ b`).
+    if d.item.src >= from + same { d.item_list = 0xFFFF_FFFF_FFFF_FFFF }
+    // Disclosures the HTML left open end with the text.
+    while details.len() > 0 { let k = details.len() - 1; d.close(details[k]); details.truncate(k) }
+    // Front matter whose end has not arrived is read again with what follows.
+    if open_front { d.keep = Mark {} }
+    let k = first
+    while k < d.blocks.len() { d.tops.push(k.to_u32()); k = d.blocks[k].end.to_u64() }
+    let n: u64 = 0
+    for t in d.tops { if t.to_u64() < d.keep.blocks { n += 1 } }
+    d.keep.tops = n
+    if d.item_list < d.blocks.len() { let m: u64 = 0; for t in d.tops { if t.to_u64() <= d.item_list { m += 1 } }; d.item.tops = m }
+}
+
+/// `at`, or the end of the line above it when that is not blank.
+fn below(s: str, at: u64) -> u64 {
+    let b: [u8] = s
+    let line = at
+    while line > 0 && b[line - 1] != 10 { line -= 1 }
+    let k = line
+    if k > 0 { k -= 1 }
+    while k > 0 && (b[k - 1] == 32 || b[k - 1] == 9 || b[k - 1] == 13) { k -= 1 }
+    if k == 0 || b[k - 1] == 10 { at } else { line - 1 }
+}
+
+/// Whether raw block `r` is a tight list of two items or more at the start of its lines, whose last item a longer
+/// text may read again by itself.
+fn open_list(p: Lines, src: str, r: u64) -> bool {
+    let b = p.raws[r]
+    if b.kind != .List || b.loose || b.src >= src.len() || src.byte(b.src) == ' ' || src.byte(b.src) == '>' { return false }
+    let items: u64 = 0
+    let k = r + 1
+    while k < b.end { items += 1; k = p.raws[k].end }
+    items >= 2
+}
+
+/// Writes the items of list `r` into the list block `list`, or a new one when that is none, and keeps where its last
+/// item starts.
+fn list_items(mut d: Doc, p: Lines, r: u64, from: u64, list: u64) {
+    let b = p.raws[r]
+    let i = if list < d.blocks.len() { list } else { d.add(Block { kind: .List, n: b.n.to_u32(), flags: if b.ordered { ORDERED } else { 0 } }) }
+    let details: Vec<u64> = []
+    let k = r + 1
+    while k < b.end {
+        if p.raws[k].end == b.end {
+            d.item = d.mark(from + p.raws[k].src)
+            d.item_list = i
+            d.item_ch = b.ch
+        }
+        convert(mut d, p, k, 1, mut details)
+        k = p.raws[k].end
+    }
+    while details.len() > 0 { let n = details.len() - 1; d.close(details[n]); details.truncate(n) }
+    d.close(i)
+}
+
+/// A longer text whose last block is the tight list read before, read again from its last item: what items arrive
+/// become items of it. Answers whether it could.
+fn read_item(mut d: Doc, text: str, streaming: bool) -> bool {
+    let at = d.item.src
+    let list = d.item_list
+    if list >= d.blocks.len() || at > text.len() { return false }
+    let tail: view str = text[at..text.len()]
+    let src = if streaming { repair(tail) } else { own(tail) }
+    let p = lines_read(src, d)
+    // One tight list of the same marker, defining nothing.
+    if p.raws.len() < 2 || p.raws[1].kind != .List || p.raws[1].end != p.raws[0].end || p.raws[1].loose || p.raws[1].ch != d.item_ch { return false }
+    if (d.blocks[list].flags & ORDERED != 0) != p.raws[1].ordered { return false }
+    for r in 0..p.raws.len() {
+        if p.raws[r].kind == .Note { return false }
+        if p.raws[r].kind == .Para { let (def, _, _, _, _) = link_def(own(p.text[p.raws[r].at..p.raws[r].at + p.raws[r].len]), 0); if def { return false } }
+    }
+    d.back(d.item)
+    list_items(mut d, p, 1, at, list)
+    if streaming && d.item.src >= at + std.bytes.common_prefix_len(src, tail) { d.item_list = 0xFFFF_FFFF_FFFF_FFFF }
+    true
+}
+
+/// Reads the lines of `src` into blocks.
+fn lines_read(src: str, d: Doc) -> Lines {
+    let p = Lines { o: d.options.clone() }
+    for e in d.exts { if e is .Container(_, c) { p.containers.push(own(c)) }; if e is .Tag(_, t) { p.tags.push(t.lower()) } }
+    p.raws.push(RawBlock { kind: .Root })
+    p.open.push(0)
+    let at: u64 = 0
+    while at < src.len() {
+        let end = src.find_byte_from(at) { c => c == '\n' } ?? src.len()
+        let stop = if end > at && src.byte(end - 1) == '\r' { end - 1 } else { end }
+        p.line_at = at
+        let line: view str = src[at..stop]
+        if line.contains("\t") { let wide = expand_tabs(line); add_line(mut p, wide) } else { add_line(mut p, line) }
+        at = end + 1
+    }
+    while p.open.len() > 1 { close_tip(mut p) }
+    p.raws[0].end = p.raws.len()
+    p
+}
+
+fn expand_tabs(line: str) -> str {
+    let out = ""
+    let col: u64 = 0
+    let i: u64 = 0
+    while i < line.len() {
+        let c = line.byte(i)
+        if c == '\t' { let n = 4 - col % 4; for _ in 0..n { out.push_byte(' ') }; col += n; i += 1; continue }
+        let (_, n) = char_at(line, i)
+        out.push(line[i..i + n])
+        col += 1
+        i += n
+    }
+    out
+}
+
+// Line helpers
+
+fn spaces(line: str, pos: u64) -> u64 { let i = pos; while i < line.len() && line.byte(i) == ' ' { i += 1 }; i - pos }
+fn is_blank(line: str, pos: u64) -> bool { pos + spaces(line, pos) >= line.len() }
+fn byte_at(line: str, i: u64) -> u8 { if i < line.len() { line.byte(i) } else { 0 } }
+
+/// How many times `c` repeats from `i`.
+fn run_of(line: str, i: u64, c: u8) -> u64 { let k = i; while k < line.len() && line.byte(k) == c { k += 1 }; k - i }
+
+fn is_rule(line: str, pos: u64) -> bool {
+    let i = pos + spaces(line, pos)
+    let c = byte_at(line, i)
+    if c != '-' && c != '*' && c != '_' { return false }
+    let n: u64 = 0
+    while i < line.len() {
+        let b = line.byte(i)
+        if b == c { n += 1 } else if b != ' ' { return false }
+        i += 1
+    }
+    n >= 3
+}
+
+/// The level of a setext underline (`===` 1, `---` 2), or 0.
+fn setext(line: str, pos: u64) -> u64 {
+    let i = pos + spaces(line, pos)
+    if i - pos > 3 { return 0 }
+    let c = byte_at(line, i)
+    if c != '=' && c != '-' { return 0 }
+    let n = run_of(line, i, c)
+    if !is_blank(line, i + n) { return 0 }
+    if c == '=' { 1 } else { 2 }
+}
+
+/// A list marker at `pos`: whether there is one, ordered, its character, its number and its length.
+fn list_marker(line: str, pos: u64) -> (bool, bool, u8, u64, u64) {
+    let c = byte_at(line, pos)
+    if c == '-' || c == '*' || c == '+' {
+        let next = byte_at(line, pos + 1)
+        if next == 0 || next == ' ' { return (true, false, c, 0, 1) }
+        return (false, false, 0, 0, 0)
+    }
+    let i = pos
+    let n: u64 = 0
+    while i < line.len() && i - pos < 9 && line.byte(i) >= '0' && line.byte(i) <= '9' { n = n * 10 + (line.byte(i) - '0').to_u64(); i += 1 }
+    if i == pos { return (false, false, 0, 0, 0) }
+    let d = byte_at(line, i)
+    if d != '.' && d != ')' { return (false, false, 0, 0, 0) }
+    let next = byte_at(line, i + 1)
+    if next != 0 && next != ' ' { return (false, false, 0, 0, 0) }
+    (true, true, d, n, i + 1 - pos)
+}
+
+/// The cells of a table row: unescaped `|` part them, the outer ones are optional.
+fn row_cells(line: str) -> Vec<str> {
+    let t = line.trim()
+    let out: Vec<str> = []
+    let start: u64 = 0
+    let i: u64 = 0
+    let code: u64 = 0
+    while i < t.len() {
+        let c = t.byte(i)
+        if c == '\\' { i += 2; continue }
+        if c == '`' { let n = run_of(t, i, '`'); code = if code == 0 { n } else if code == n { 0 } else { code }; i += n; continue }
+        if c == '|' && code == 0 { out.push(own(t[start..i])); start = i + 1 }
+        i += 1
+    }
+    if start <= t.len() { out.push(own(t[std.num.min(start, t.len())..t.len()])) }
+    if t.len() > 0 && t.byte(0) == '|' && out.len() > 0 {
+        let rest: Vec<str> = []
+        for k in 1..out.len() { rest.push(own(out[k])) }
+        out = move rest
+    }
+    if t.len() > 1 && t.byte(t.len() - 1) == '|' && !t.ends_with("\\|") && out.len() > 0 { out.truncate(out.len() - 1) }
+    out
+}
+
+/// The alignments of a delimiter row, or none when `line` is not one.
+fn delimiter_row(line: str) -> Vec<u32> {
+    let none: Vec<u32> = []
+    let t = line.trim()
+    if t.len() == 0 || !t.contains("-") { return none }
+    for k in 0..t.len() { let c = t.byte(k); if c != '|' && c != '-' && c != ':' && c != ' ' { return none } }
+    let out: Vec<u32> = []
+    for cell in row_cells(t) {
+        let c = cell.trim()
+        if c.len() == 0 || !c.contains("-") { return none }
+        let left = c.byte(0) == ':'
+        let right = c.byte(c.len() - 1) == ':'
+        out.push(if left && right { 2 } else if right { 3 } else if left { 1 } else { 0 })
+    }
+    out
+}
+
+// HTML blocks
+
+const HTML_BLOCKS: [str; 62] = ["address", "article", "aside", "base", "basefont", "blockquote", "body", "caption", "center", "col", "colgroup", "dd", "details", "dialog", "dir", "div", "dl", "dt", "fieldset", "figcaption", "figure", "footer", "form", "frame", "frameset", "h1", "h2", "h3", "h4", "h5", "h6", "head", "header", "hr", "html", "iframe", "legend", "li", "link", "main", "menu", "menuitem", "nav", "noframes", "ol", "optgroup", "option", "p", "param", "search", "section", "summary", "table", "tbody", "td", "tfoot", "th", "thead", "title", "tr", "track", "ul"]
+
+/// The tag name at `i` (after `<` or `</`), in lower case, and where it ends.
+fn tag_name(line: str, i: u64) -> (str, u64) {
+    let name = ""
+    let k = i
+    while k < line.len() {
+        let c = line.byte(k)
+        let ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (k > i && ((c >= '0' && c <= '9') || c == '-'))
+        if !ok { break }
+        name.push_byte(lower_byte(c))
+        k += 1
+    }
+    (name, k)
+}
+
+/// The kind of HTML block starting at `pos` (CommonMark's 1 to 7), or 0.
+fn html_start(line: str, pos: u64, in_para: bool, tags: [str]) -> u64 {
+    let i = pos + spaces(line, pos)
+    if i - pos > 3 || byte_at(line, i) != '<' { return 0 }
+    let rest: view str = line[i..line.len()]
+    if rest.starts_with("<!--") { return 2 }
+    if rest.starts_with("<?") { return 3 }
+    if rest.starts_with("<![CDATA[") { return 5 }
+    if rest.len() > 2 && rest.byte(1) == '!' && byte_at(rest, 2) >= 'A' && byte_at(rest, 2) <= 'Z' { return 4 }
+    let close = byte_at(line, i + 1) == '/'
+    let (name, e) = tag_name(line, if close { i + 2 } else { i + 1 })
+    if name.len() == 0 { return 0 }
+    let after = byte_at(line, e)
+    if !close && (name == "script" || name == "pre" || name == "style" || name == "textarea") && (after == 0 || after == ' ' || after == '>') { return 1 }
+    let ends = after == 0 || after == ' ' || after == '>' || (after == '/' && byte_at(line, e + 1) == '>')
+    for b in HTML_BLOCKS { if b == name && ends { return 6 } }
+    for t in tags { if t == name && ends { return if among_words(line, e, name, close) { 0 } else { 6 } } }
+    if in_para || !html_element(name) { return 0 }
+    // A whole tag alone on its line.
+    let gt = line.find_byte_from(e) { c => c == '>' } ?? line.len()
+    if gt >= line.len() || !is_blank(line, gt + 1) { return 0 }
+    7
+}
+
+/// Whether the HTML block of `kind` ends on `line`.
+fn html_ends(kind: u64, line: str) -> bool {
+    match kind {
+        1 => { let l = line.lower(); l.contains("</script>") || l.contains("</pre>") || l.contains("</style>") || l.contains("</textarea>") }
+        2 => line.contains("-->")
+        3 => line.contains("?>")
+        4 => line.contains(">")
+        5 => line.contains("]]>")
+        _ => false
+    }
+}
+
+// Blocks as lines arrive
+
+fn tip(p: Lines) -> u64 { p.open[p.open.len() - 1] }
+
+fn close_tip(mut p: Lines) {
+    let k = p.open.len() - 1
+    let r = p.open[k]
+    p.raws[r].open = false
+    p.raws[r].end = p.raws.len()
+    if p.raws[r].kind == .Indented {
+        // Blank lines at its end are not code.
+        let t: view str = p.text[p.raws[r].at..p.raws[r].at + p.raws[r].len]
+        let n = t.len()
+        while n > 0 && (t.byte(n - 1) == '\n' || t.byte(n - 1) == ' ') { n -= 1 }
+        p.raws[r].len = n
+    }
+    p.open.truncate(k)
+}
+
+/// Closes the open blocks past the first `keep`.
+fn close_to(mut p: Lines, keep: u64) { while p.open.len() > keep { close_tip(mut p) } }
+
+/// Adds a block inside the innermost open one.
+fn open_block(mut p: Lines, b: RawBlock) -> u64 {
+    let parent = tip(p)
+    // Blocks apart by a blank line make the list they are in loose.
+    if p.blank && (p.raws[parent].kind == .Item || p.raws[parent].kind == .List) && p.raws.len() > parent + 1 {
+        let k = p.blank_in
+        let inside = false
+        loop { if k == parent { inside = true; break }; if k == 0 { break }; k = p.raws[k].parent }
+        if inside {
+            let list = if p.raws[parent].kind == .List { parent } else { p.raws[parent].parent }
+            p.raws[list].loose = true
+        }
+    }
+    p.blank = false
+    let i = p.raws.len()
+    let k = b
+    k.parent = parent
+    k.src = p.line_at
+    k.at = p.text.len()
+    k.end = i + 1
+    p.raws.push(k)
+    p.open.push(i)
+    i
+}
+
+fn add_text(mut p: Lines, s: str) {
+    let r = tip(p)
+    if p.raws[r].lines > 0 { p.text.push_byte('\n') }
+    p.text.push(s)
+    p.raws[r].lines += 1
+    p.raws[r].len = p.text.len() - p.raws[r].at
+}
+
+fn is_leaf(k: Raw) -> bool { match k { .Para | .Heading | .Fenced | .Indented | .Html | .Math | .Rule | .Table => true, _ => false } }
+
+fn add_line(mut p: Lines, line: str) {
+    let pos: u64 = 0
+    let k: u64 = 1
+    // Open containers the line goes on in, and leaves that take it whole.
+    while k < p.open.len() {
+        let r = p.open[k]
+        let kind = p.raws[r].kind
+        if kind == .Quote {
+            let i = pos + spaces(line, pos)
+            if i - pos <= 3 && byte_at(line, i) == '>' { pos = i + 1; if byte_at(line, pos) == ' ' { pos += 1 } } else { break }
+        } else if kind == .Item || kind == .Note {
+            let need = p.raws[r].indent
+            if is_blank(line, pos) {
+                // An item that began with a blank line ends at a second one.
+                if p.raws[r].empty && r + 1 == p.raws.len() { break }
+                pos = std.num.min(pos + need, line.len())
+            } else if spaces(line, pos) >= need { pos += need } else { break }
+        } else if kind == .List {
+            // A list goes on only in its items.
+        } else if kind == .Container {
+            let i = pos + spaces(line, pos)
+            let n = run_of(line, i, ':')
+            if i - pos <= 3 && n >= p.raws[r].n && is_blank(line, i + n) { close_to(mut p, k); return }
+        } else if kind == .Fenced {
+            let i = pos + spaces(line, pos)
+            let c = p.raws[r].ch
+            let n = run_of(line, i, c)
+            if i - pos <= 3 && n >= p.raws[r].n && is_blank(line, i + n) { close_to(mut p, k); return }
+            let drop = std.num.min(spaces(line, pos), p.raws[r].indent)
+            add_text(mut p, line[pos + drop..line.len()])
+            return
+        } else if kind == .Indented {
+            if spaces(line, pos) >= 4 { add_text(mut p, line[pos + 4..line.len()]); return }
+            if is_blank(line, pos) { add_text(mut p, ""); return }
+            break
+        } else if kind == .Html {
+            let n = p.raws[r].n
+            if n >= 6 && is_blank(line, pos) { close_to(mut p, k); p.blank = true; p.blank_in = tip(p); return }
+            add_text(mut p, line[pos..line.len()])
+            if html_ends(n, line[pos..line.len()]) { close_to(mut p, k) }
+            return
+        } else if kind == .Math {
+            let rest: view str = line[pos..line.len()]
+            let end = rest.find("$$$$") ?? rest.len()
+            if end < rest.len() { add_text(mut p, rest[0..end]); close_to(mut p, k) } else { add_text(mut p, rest) }
+            return
+        } else { break }
+        k += 1
+    }
+    // A list whose next line is no item of it ends.
+    if k > 1 && k - 1 < p.open.len() && p.raws[p.open[k - 1]].kind == .List && !is_blank(line, pos) {
+        let i = pos + spaces(line, pos)
+        let (yes, _, ch, _, _) = list_marker(line, i)
+        if !(yes && ch == p.raws[p.open[k - 1]].ch && i - pos <= 3) || is_rule(line, pos) { k -= 1 }
+    }
+    let matched = k
+    let last = tip(p)
+    let para = (p.raws[last].kind == .Para || p.raws[last].kind == .Table) && p.raws[last].open
+    let all = matched >= p.open.len() - 1 && para
+    let started = false
+    // New blocks.
+    loop {
+        let ind = spaces(line, pos)
+        let i = pos + ind
+        let c = byte_at(line, i)
+        let in_para = para && !started
+        if ind >= 4 {
+            if in_para || is_blank(line, pos) { break }
+            close_to(mut p, matched)
+            let _ = open_block(mut p, RawBlock { kind: .Indented })
+            add_text(mut p, line[pos + 4..line.len()])
+            return
+        }
+        if c == '>' {
+            close_to(mut p, matched)
+            let _ = open_block(mut p, RawBlock { kind: .Quote })
+            pos = i + 1
+            if byte_at(line, pos) == ' ' { pos += 1 }
+            started = true
+            matched = p.open.len()
+            continue
+        }
+        if c == '#' {
+            let n = run_of(line, i, '#')
+            let after = byte_at(line, i + n)
+            if n <= 6 && (after == 0 || after == ' ') {
+                close_to(mut p, matched)
+                let _ = open_block(mut p, RawBlock { kind: .Heading, n })
+                let text = line[std.num.min(i + n + 1, line.len())..line.len()].trim()
+                // A closing run of `#`.
+                let e = text.len()
+                while e > 0 && text.byte(e - 1) == '#' { e -= 1 }
+                let body = if e == 0 { "" } else if text.byte(e - 1) == ' ' { text[0..e].trim() } else { own(text) }
+                add_text(mut p, body)
+                close_tip(mut p)
+                return
+            }
+        }
+        if c == '`' || c == '~' {
+            let n = run_of(line, i, c)
+            let info = line[i + n..line.len()].trim()
+            if n >= 3 && !(c == '`' && info.contains("`")) {
+                close_to(mut p, matched)
+                let f = open_block(mut p, RawBlock { kind: .Fenced, ch: c, n, indent: ind })
+                let lang_end = info.find_byte_from(0) { b => b == ' ' } ?? info.len()
+                p.raws[f].info_at = p.text.len()
+                p.text.push(info[0..lang_end])
+                p.raws[f].info_len = lang_end
+                p.raws[f].extra_at = p.text.len()
+                p.text.push(info[lang_end..info.len()].trim())
+                p.raws[f].extra_len = p.text.len() - p.raws[f].extra_at
+                p.raws[f].at = p.text.len()
+                return
+            }
+        }
+        if c == '$' && p.o.math && byte_at(line, i + 1) == '$' {
+            let rest = line[i + 2..line.len()]
+            close_to(mut p, matched)
+            let _ = open_block(mut p, RawBlock { kind: .Math })
+            let end = rest.find("$$$$") ?? rest.len()
+            if end < rest.len() { add_text(mut p, rest[0..end].trim()); close_tip(mut p) } else if !is_blank(rest, 0) { add_text(mut p, rest.trim()) }
+            return
+        }
+        if c == '<' && p.o.html {
+            let kind = html_start(line, pos, in_para, p.tags)
+            if kind > 0 {
+                close_to(mut p, matched)
+                let _ = open_block(mut p, RawBlock { kind: .Html, n: kind })
+                add_text(mut p, line[pos..line.len()])
+                if html_ends(kind, line[pos..line.len()]) { close_tip(mut p) }
+                return
+            }
+        }
+        if all && !started {
+            let level = setext(line, pos)
+            if level > 0 && p.raws[last].kind == .Para {
+                p.raws[last].kind = .Heading
+                p.raws[last].n = level
+                close_to(mut p, matched)
+                return
+            }
+            if p.raws[last].kind == .Para && !p.text[p.raws[last].at..p.raws[last].at + p.raws[last].len].contains("\n") {
+                let aligns = delimiter_row(line[pos..line.len()])
+                let head = row_cells(p.text[p.raws[last].at..p.raws[last].at + p.raws[last].len])
+                if aligns.len() > 0 && aligns.len() == head.len() && p.text[p.raws[last].at..p.raws[last].at + p.raws[last].len].contains("|") {
+                    p.raws[last].kind = .Table
+                    p.raws[last].n = aligns.len()
+                    add_text(mut p, line[pos..line.len()])
+                    return
+                }
+            }
+        }
+        if c == ':' && p.containers.len() > 0 && run_of(line, i, ':') >= 3 {
+            let n = run_of(line, i, ':')
+            let (syntax, attrs) = container_line(own(line[i + n..line.len()].trim()))
+            let known = false
+            for t in p.containers { if t == syntax { known = true } }
+            if known {
+                close_to(mut p, matched)
+                let f = open_block(mut p, RawBlock { kind: .Container, n })
+                p.raws[f].info_at = p.text.len()
+                p.text.push(syntax)
+                p.raws[f].info_len = syntax.len()
+                p.raws[f].extra_at = p.text.len()
+                p.text.push(attrs)
+                p.raws[f].extra_len = attrs.len()
+                p.raws[f].at = p.text.len()
+                return
+            }
+        }
+        if is_rule(line, pos) {
+            close_to(mut p, matched)
+            let _ = open_block(mut p, RawBlock { kind: .Rule })
+            close_tip(mut p)
+            return
+        }
+        if c == '[' && byte_at(line, i + 1) == '^' && !in_para {
+            let close = line.find_byte_from(i + 2) { b => b == ']' } ?? line.len()
+            if close < line.len() && close > i + 2 && byte_at(line, close + 1) == ':' {
+                close_to(mut p, matched)
+                let f = open_block(mut p, RawBlock { kind: .Note, indent: 4 })
+                p.raws[f].info_at = p.text.len()
+                p.text.push(line[i + 2..close])
+                p.raws[f].info_len = close - i - 2
+                p.raws[f].at = p.text.len()
+                pos = close + 2
+                if byte_at(line, pos) == ' ' { pos += 1 }
+                started = true
+                matched = p.open.len()
+                continue
+            }
+        }
+        let (yes, ordered, ch, start, w) = list_marker(line, i)
+        if yes {
+            let rest_at = i + w
+            let blank_rest = is_blank(line, rest_at)
+            // An item interrupts a paragraph only with content, and numbered only from 1. The paragraph of an item
+            // the line does not go on in is no such paragraph: `2.` after `1. First` is the next item.
+            let ok = !(all && !started) || (!blank_rest && (!ordered || start == 1))
+            if ok {
+                close_to(mut p, matched)
+                let t = tip(p)
+                if !(p.raws[t].kind == .List && p.raws[t].ch == ch) {
+                    if p.raws[t].kind == .List { close_tip(mut p) }
+                    let _ = open_block(mut p, RawBlock { kind: .List, ordered, ch, n: start })
+                }
+                let gap = spaces(line, rest_at)
+                let content = if blank_rest || gap > 4 { ind + w + 1 } else { ind + w + gap }
+                let _ = open_block(mut p, RawBlock { kind: .Item, indent: content, empty: blank_rest })
+                pos = std.num.min(pos + content, line.len())
+                if blank_rest { pos = line.len() }
+                started = true
+                matched = p.open.len()
+                continue
+            }
+        }
+        break
+    }
+    // What is left of the line.
+    let t = tip(p)
+    let tip_para = (p.raws[t].kind == .Para || p.raws[t].kind == .Table) && p.raws[t].open
+    if !started && tip_para && !is_blank(line, pos) {
+        // A paragraph goes on, also lazily in containers the line did not go on in.
+        add_text(mut p, line[pos + spaces(line, pos)..line.len()])
+        return
+    }
+    if !started { close_to(mut p, matched) }
+    if is_blank(line, pos) {
+        let t2 = tip(p)
+        if p.raws[t2].kind == .Para || p.raws[t2].kind == .Table { close_tip(mut p) }
+        p.blank = true
+        p.blank_in = tip(p)
+        return
+    }
+    let t3 = tip(p)
+    if is_leaf(p.raws[t3].kind) { close_tip(mut p) }
+    let _ = open_block(mut p, RawBlock { kind: .Para })
+    add_text(mut p, line[pos + spaces(line, pos)..line.len()])
+}
+
+// Definitions
+
+/// Takes the link definitions at the start of each paragraph, and counts them for each block.
+fn collect_defs(mut d: Doc, mut p: Lines) {
+    let total: u64 = 0
+    for r in 0..p.raws.len() {
+        p.raws[r].defs = total
+        if p.raws[r].kind == .Note {
+            let key = "^${fold_label(p.text[p.raws[r].info_at..p.raws[r].info_at + p.raws[r].info_len])}"
+            let known = false
+            for def in d.defs { if def.label == key { known = true } }
+            if !known { d.defs.push(Def { label: key, url: "", title: "" }); total += 1 }
+            continue
+        }
+        if p.raws[r].kind != .Para { continue }
+        let content = own(p.text[p.raws[r].at..p.raws[r].at + p.raws[r].len])
+        let at: u64 = 0
+        loop {
+            let (ok, end, label, url, title) = link_def(content, at)
+            if !ok { break }
+            let key = fold_label(label)
+            let known = false
+            for def in d.defs { if def.label == key { known = true } }
+            if !known && key.len() > 0 { d.defs.push(Def { label: key, url, title }); total += 1 }
+            at = end
+        }
+        p.raws[r].skip = at
+    }
+    p.raws[0].defs = total
+}
+
+/// A link definition at byte `at` of `s`: whether there is one, where it ends, its label, URL and title.
+fn link_def(s: str, at: u64) -> (bool, u64, str, str, str) {
+    let no = (false, at, "", "", "")
+    let i = at + spaces(s, at)
+    if byte_at(s, i) != '[' || byte_at(s, i + 1) == '^' { return no }
+    let close = i + 1
+    while close < s.len() && s.byte(close) != ']' { if s.byte(close) == '\\' { close += 2; continue }; if s.byte(close) == '[' { return no }; close += 1 }
+    if close >= s.len() || byte_at(s, close + 1) != ':' || close == i + 1 { return no }
+    let label = own(s[i + 1..close])
+    let k = skip_ws(s, close + 2)
+    let (ok, dest, after) = destination(s, k)
+    if !ok || after == k { return no }
+    let e = after
+    let title = ""
+    let t = skip_ws(s, e)
+    if t > e {
+        let (tok, tt, tend) = link_title(s, t)
+        if tok && line_rest_blank(s, tend) { title = tt; e = tend }
+    }
+    if !line_rest_blank(s, e) { return no }
+    let end = s.find_byte_from(e) { c => c == '\n' } ?? s.len()
+    (true, std.num.min(end + 1, s.len()), label, dest, title)
+}
+
+fn skip_ws(s: str, i: u64) -> u64 { let k = i; while k < s.len() && (s.byte(k) == ' ' || s.byte(k) == '\n') { k += 1 }; k }
+fn line_rest_blank(s: str, i: u64) -> bool { let k = i; while k < s.len() && s.byte(k) == ' ' { k += 1 }; k >= s.len() || s.byte(k) == '\n' }
+
+/// A link destination at `i`: `<…>` or a run without spaces and with balanced parentheses.
+fn destination(s: str, i: u64) -> (bool, str, u64) {
+    if byte_at(s, i) == '<' {
+        let k = i + 1
+        while k < s.len() && s.byte(k) != '>' && s.byte(k) != '\n' && s.byte(k) != '<' { if s.byte(k) == '\\' { k += 1 }; k += 1 }
+        if byte_at(s, k) != '>' { return (false, "", i) }
+        return (true, unescape(own(s[i + 1..k])), k + 1)
+    }
+    let k = i
+    let depth: u64 = 0
+    while k < s.len() {
+        let c = s.byte(k)
+        if c == '\\' && k + 1 < s.len() { k += 2; continue }
+        if c == ' ' || c == '\n' || c < 0x20 { break }
+        if c == '(' { depth += 1 }
+        if c == ')' { if depth == 0 { break }; depth -= 1 }
+        k += 1
+    }
+    if depth > 0 { return (false, "", i) }
+    (true, unescape(own(s[i..k])), k)
+}
+
+/// A link title at `i`: in `"…"`, `'…'` or `(…)`.
+fn link_title(s: str, i: u64) -> (bool, str, u64) {
+    let open = byte_at(s, i)
+    let close = if open == '(' { ')' } else { open }
+    if open != '"' && open != '\'' && open != '(' { return (false, "", i) }
+    let k = i + 1
+    while k < s.len() && s.byte(k) != close { if s.byte(k) == '\\' { k += 1 }; k += 1 }
+    if k >= s.len() { return (false, "", i) }
+    (true, unescape(own(s[i + 1..k])), k + 1)
+}
+
+/// `s` with backslash escapes and entities read.
+fn unescape(s: str) -> str {
+    if !s.contains("\\") && !s.contains("&") { return own(s) }
+    let out = ""
+    let i: u64 = 0
+    while i < s.len() {
+        let c = s.byte(i)
+        if c == '\\' && i + 1 < s.len() && is_ascii_punct(s.byte(i + 1).to_u32()) { out.push_byte(s.byte(i + 1)); i += 2; continue }
+        if c == '&' {
+            let (t, len) = entity(s, i)
+            if len > 0 { out.push(t); i += len; continue }
+        }
+        let (_, n) = char_at(s, i)
+        out.push(s[i..i + n])
+        i += n
+    }
+    out
+}
+
+// From raw blocks to the document's
+
+/// Writes raw block `r` and what is in it into `d`. `details` are the disclosures HTML opened and has not closed.
+fn convert(mut d: Doc, p: Lines, r: u64, depth: u64, mut details: Vec<u64>) {
+    let b = p.raws[r]
+    let content: view str = p.text[b.at..b.at + b.len]
+    match b.kind {
+        .Root => {}
+        .Para => {
+            let rest: view str = content[std.num.min(b.skip, content.len())..content.len()]
+            if rest.trim().len() == 0 { return }
+            let i = d.add(Block { kind: .Paragraph })
+            inline(mut d, rest, i)
+        }
+        .Heading => {
+            let i = d.add(Block { kind: .Heading, n: b.n.to_u32() })
+            inline(mut d, content, i)
+            let anchor = unique_slug(d, slug(own(d.words(i))))
+            d.put_info(i, anchor)
+        }
+        .Fenced | .Indented => {
+            let custom = if b.kind == .Fenced { language_name(d, own(p.text[b.info_at..b.info_at + b.info_len])) } else { "" }
+            if custom.len() > 0 {
+                let meta = "meta=${p.text[b.extra_at..b.extra_at + b.extra_len]}\n"
+                custom_text(mut d, custom, own(content), meta)
+                return
+            }
+            let i = d.add(Block { kind: .Code })
+            d.blocks[i].at = d.text.len().to_u32()
+            d.text.push(content)
+            d.blocks[i].len = content.len().to_u32()
+            d.put_info(i, unescape(p.text[b.info_at..b.info_at + b.info_len]))
+            d.highlight(i)
+        }
+        .Math => {
+            let i = d.add(Block { kind: .Math })
+            d.blocks[i].at = d.text.len().to_u32()
+            d.text.push(content.trim())
+            d.blocks[i].len = content.trim().len().to_u32()
+        }
+        .Rule => { let _ = d.add(Block { kind: .Rule }) }
+        .Html => html_fragment(mut d, content, mut details)
+        .Table => table_block(mut d, content, b.n)
+        .Quote => {
+            let alert = if d.options.alerts { alert_of(p, r) } else { 0 }
+            let i = d.add(Block { kind: .Quote, flags: alert })
+            children(mut d, p, r, depth, mut details, alert > 0)
+            d.close(i)
+        }
+        .List => {
+            let i = d.add(Block { kind: .List, n: b.n.to_u32(), flags: (if b.ordered { ORDERED } else { 0 }) | (if b.loose { LOOSE } else { 0 }) })
+            children(mut d, p, r, depth, mut details, false)
+            d.close(i)
+        }
+        .Item => {
+            let task = task_of(p, r)
+            let i = d.add(Block { kind: .Item, flags: task, n: if task > 0 { d.next_task() } else { 0 } })
+            children(mut d, p, r, depth, mut details, task > 0)
+            d.close(i)
+        }
+        .Container => {
+            let i = d.add(Block { kind: .Custom })
+            d.put_info(i, container_name(d, own(p.text[b.info_at..b.info_at + b.info_len])))
+            d.blocks[i].at = d.text.len().to_u32()
+            put_attrs(mut d, i, own(p.text[b.extra_at..b.extra_at + b.extra_len]))
+            children(mut d, p, r, depth, mut details, false)
+            d.close(i)
+        }
+        .Note => {
+            let i = d.add(Block { kind: .Footnote })
+            // As its references name it.
+            d.put_info(i, fold_label(p.text[b.info_at..b.info_at + b.info_len]))
+            children(mut d, p, r, depth, mut details, false)
+            d.close(i)
+        }
+    }
+}
+
+/// Writes the blocks inside raw block `r`; with `strip`, its first paragraph loses its first line (an alert's marker)
+/// or its task box.
+fn children(mut d: Doc, p: Lines, r: u64, depth: u64, mut details: Vec<u64>, strip: bool) {
+    if depth > 64 { return }
+    let c = r + 1
+    let first = true
+    let opened = details.len()
+    while c < p.raws[r].end {
+        if first && strip && p.raws[c].kind == .Para {
+            let b = p.raws[c]
+            let content: view str = p.text[b.at..b.at + b.len]
+            let rest = strip_first(p.raws[r].kind, content)
+            if rest.trim().len() > 0 {
+                let i = d.add(Block { kind: .Paragraph })
+                inline(mut d, rest, i)
+            }
+        } else {
+            convert(mut d, p, c, depth + 1, mut details)
+        }
+        first = false
+        c = p.raws[c].end
+    }
+    // Disclosures opened in a block end with it.
+    while details.len() > opened { let k = details.len() - 1; d.close(details[k]); details.truncate(k) }
+}
+
+fn strip_first(kind: Raw, content: str) -> str {
+    if kind == .Quote {
+        let nl = content.find_byte_from(0) { b => b == '\n' } ?? content.len()
+        return own(content[std.num.min(nl + 1, content.len())..content.len()])
+    }
+    let t = content.trim_start()
+    t[std.num.min(3u64, t.len())..t.len()].trim_start()
+}
+
+/// The alert a quote's first line names, or 0.
+fn alert_of(p: Lines, r: u64) -> u32 {
+    let c = r + 1
+    if c >= p.raws[r].end || p.raws[c].kind != .Para { return 0 }
+    let content: view str = p.text[p.raws[c].at..p.raws[c].at + p.raws[c].len]
+    let nl = content.find_byte_from(0) { b => b == '\n' } ?? content.len()
+    let first = content[0..nl].trim().upper()
+    if first == "[!NOTE]" { ALERT_NOTE } else if first == "[!TIP]" { ALERT_TIP } else if first == "[!IMPORTANT]" { ALERT_IMPORTANT }
+    else if first == "[!WARNING]" { ALERT_WARNING } else if first == "[!CAUTION]" { ALERT_CAUTION } else { 0 }
+}
+
+/// An item's task box: `TASK`, with `DONE` when ticked; 0 for none.
+fn task_of(p: Lines, r: u64) -> u32 {
+    let c = r + 1
+    if c >= p.raws[r].end || p.raws[c].kind != .Para { return 0 }
+    let t: view str = p.text[p.raws[c].at..p.raws[c].at + p.raws[c].len]
+    if t.len() < 3 || t.byte(0) != '[' || t.byte(2) != ']' { return 0 }
+    let after = byte_at(t, 3)
+    if after != 0 && after != ' ' && after != '\n' { return 0 }
+    let m = t.byte(1)
+    if m == ' ' { TASK } else if m == 'x' || m == 'X' { TASK | DONE } else { 0 }
+}
+
+/// An anchor no heading before has: `-1`, `-2` after one that has.
+fn unique_slug(d: Doc, s: str) -> str {
+    // The numbers taken, in one walk: a changelog has the same few headings hundreds of times.
+    let taken: Vec<u64> = []
+    for b in d.blocks {
+        if b.kind != .Heading || b.info_len.to_u64() < s.len() { continue }
+        if slug_number(d.text[b.info_at.to_u64()..(b.info_at + b.info_len).to_u64()], s) is .Some(n) { taken.push(n) }
+    }
+    if taken.is_empty() { return own(s) }
+    let used: Vec<bool> = []
+    for _ in 0..taken.len() + 1 { used.push(false) }
+    for n in taken { if n < used.len() { used[n] = true } }
+    let n: u64 = 0
+    while n < used.len() - 1 && used[n] { n += 1 }
+    if n == 0 { own(s) } else { "$s-$n" }
+}
+/// Which `unique_slug` of `s` an anchor is: 0 `s` itself, 2 `s-2`.
+fn slug_number(anchor: str, s: str) -> Option<u64> {
+    if !anchor.starts_with(s) { return .None }
+    let n = s.len()
+    if anchor.len() == n { return .Some(0) }
+    if anchor.len() < n + 2 || anchor.len() > n + 10 || anchor.byte(n) != '-' || anchor.byte(n + 1) == '0' { return .None }
+    let out: u64 = 0
+    for i in n + 1..anchor.len() { let c = anchor.byte(i); if c < '0' || c > '9' { return .None }; out = out * 10 + (c - '0').to_u64() }
+    .Some(out)
+}
+
+fn table_block(mut d: Doc, content: str, cols: u64) {
+    let t = d.add(Block { kind: .Table, n: cols.to_u32() })
+    let aligns: Vec<u32> = []
+    let at: u64 = 0
+    let row: u64 = 0
+    while at < content.len() {
+        let end = content.find_byte_from(at) { c => c == '\n' } ?? content.len()
+        let line: view str = content[at..end]
+        if row == 1 { aligns = delimiter_row(line) } else {
+            let cells = row_cells(line)
+            let r = d.add(Block { kind: .Row, flags: if row == 0 { HEAD } else { 0 } })
+            for c in 0..cols {
+                let i = d.add(Block { kind: .Cell, flags: if c < aligns.len() { aligns[c] } else { 0 } })
+                if c < cells.len() { inline(mut d, cells[c].trim().replace("\\|", "|"), i) }
+                else { d.blocks[i].at = d.text.len().to_u32() }
+            }
+            d.close(r)
+        }
+        row += 1
+        at = end + 1
+    }
+    // The header row came before the alignments.
+    if t + 2 < d.blocks.len() {
+        let c = t + 2
+        let k: u64 = 0
+        while c < d.blocks[t + 1].end.to_u64() { d.blocks[c].flags = if k < aligns.len() { aligns[k] } else { 0 }; c += 1; k += 1 }
+    }
+    d.close(t)
+}

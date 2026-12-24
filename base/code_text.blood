@@ -1,0 +1,568 @@
+// Adapted from other work and changed; see THIRD_PARTY.md.
+/// The text of a code editor: its bytes, where its lines start, what changes it, and how a caret moves through it.
+/// Places are bytes of UTF-8 text. Lines end with `\n`; other line breaks become one as text comes in.
+namespace base
+
+/// A place in a text as people count it: the line and the character in it, from 0.
+@derive(Copy, Eq)
+pub struct CodePoint { line: u64 = 0, column: u64 = 0 }
+
+/// Bytes `at..to` of a text.
+@derive(Copy, Eq)
+pub struct CodeRange { at: u64 = 0, to: u64 = 0 }
+pub fn CodeRange.is_empty(r: CodeRange) -> bool { r.at == r.to }
+pub fn CodeRange.len(r: CodeRange) -> u64 { r.to - r.at }
+pub fn CodeRange.has(r: CodeRange, at: u64) -> bool { at >= r.at && at < r.to }
+
+/// A replacement in a text: `old`, which was at `at`, is now `new` at `now`. The parts of one change are in order and apart.
+struct CodePart { at: u64, now: u64, old: Vec<u8>, new: Vec<u8> }
+
+struct CodeText {
+    bytes: std.bytes.Bytes
+    starts: Vec<u64>
+}
+
+/// Bytes with every line break as `\n`.
+fn code_plain(text: [u8]) -> Vec<u8> {
+    if text.find_byte(0, text.len(), '\r') == text.len() { return code_own(text) }
+    let out: Vec<u8> = []
+    for i in 0..text.len() {
+        if text[i] != '\r' { out.push(text[i]) } else if i + 1 == text.len() || text[i + 1] != '\n' { out.push('\n') }
+    }
+    out
+}
+
+fn CodeText.new(move bytes: Vec<u8>) -> CodeText {
+    let t = CodeText { bytes: std.bytes.Bytes.from_vec(move bytes), starts: [] }
+    t.count()
+    t
+}
+fn CodeText.count(mut t: CodeText) {
+    t.starts.clear()
+    t.starts.push(0)
+    let b = t.bytes.view_of()
+    let at: u64 = 0
+    while at < b.len() {
+        at = b.find_byte(at, b.len(), '\n')
+        if at < b.len() { at += 1; t.starts.push(at) }
+    }
+}
+fn CodeText.len(t: CodeText) -> u64 { t.bytes.len() }
+fn CodeText.lines(t: CodeText) -> u64 { t.starts.len() }
+fn CodeText.view(t: CodeText) -> [u8] { t.bytes.view_of() }
+fn CodeText.start(t: CodeText, line: u64) -> u64 { if line < t.starts.len() { t.starts[line] } else { t.bytes.len() } }
+/// Where a line ends, before its break.
+fn CodeText.end(t: CodeText, line: u64) -> u64 { if line + 1 < t.starts.len() { t.starts[line + 1] - 1 } else { t.bytes.len() } }
+fn CodeText.line(t: CodeText, line: u64) -> [u8] { t.bytes.view_range(t.start(line), t.end(line)) }
+fn CodeText.line_of(t: CodeText, at: u64) -> u64 { code_after(t.starts, at) - 1 }
+/// `at` in the text, and never inside a character.
+fn CodeText.clip(t: CodeText, at: u64) -> u64 {
+    let b = t.bytes.view_of()
+    let i = std.num.min(at, b.len())
+    while i > 0 && i < b.len() && code_inside(b[i]) { i -= 1 }
+    i
+}
+fn CodeText.point(t: CodeText, at: u64) -> CodePoint {
+    let i = t.clip(at)
+    let line = t.line_of(i)
+    CodePoint { line, column: code_count(t.bytes.view_range(t.start(line), i)) }
+}
+fn CodeText.place(t: CodeText, p: CodePoint) -> u64 {
+    if p.line >= t.lines() { return t.len() }
+    let b = t.bytes.view_of()
+    let i = t.start(p.line)
+    let end = t.end(p.line)
+    let left = p.column
+    while i < end && left > 0 { i += code_long(b[i]); left -= 1 }
+    i
+}
+
+/// Puts `with` in the place of `was` bytes at `at`.
+fn CodeText.splice(mut t: CodeText, at: u64, was: u64, with: [u8]) {
+    let len = t.bytes.len()
+    let n = with.len()
+    let tail = at + was
+    if n > was { t.bytes.resize(len + n - was, 0) }
+    t.bytes.copy_within(at + n, tail, len - tail)
+    if n < was { t.bytes.truncate(len - (was - n)) }
+    t.bytes.copy_from_slice(at, with, 0, n)
+
+    let from = code_after(t.starts, at)
+    let to = code_after(t.starts, tail)
+    let lines = t.starts.len()
+    let more: u64 = 0
+    for c in with { if c == '\n' { more += 1 } }
+    let gone = to - from
+    if more > gone { for _ in gone..more { t.starts.push(0) } }
+    t.starts.copy_within(from + more, to, lines - to)
+    if more < gone { t.starts.truncate(lines - (gone - more)) }
+    let i = from
+    for k in 0..n { if with[k] == '\n' { t.starts[i] = at + k + 1; i += 1 } }
+    if n != was { for k in i..t.starts.len() { t.starts[k] = t.starts[k] + n - was } }
+}
+/// Applies a change whose places are of the text as it is.
+fn CodeText.apply(mut t: CodeText, parts: [CodePart]) {
+    if parts.len() <= 16 {
+        let i = parts.len()
+        while i > 0 { i -= 1; t.splice(parts[i].at, parts[i].old.len(), parts[i].new) }
+        return
+    }
+    let out = std.bytes.Bytes.with_capacity(t.len())
+    let at: u64 = 0
+    for p in parts { out.push_bytes(t.bytes.view_range(at, p.at)); out.push_bytes(p.new); at = p.at + p.old.len() }
+    out.push_bytes(t.bytes.view_range(at, t.len()))
+    t.bytes = move out
+    t.count()
+}
+
+/// Where `at` is after a change. Inside something replaced it goes to its start, or with `right` to its end; so it does
+/// where something was put in.
+fn code_map(parts: [CodePart], at: u64, right: bool) -> u64 {
+    let lo: u64 = 0
+    let hi = parts.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        let from = parts[mid].at
+        let end = from + parts[mid].old.len()
+        if end < at || (end == at && (from < at || right)) { lo = mid + 1 } else { hi = mid }
+    }
+    if lo < parts.len() && parts[lo].at < at { return if right { parts[lo].now + parts[lo].new.len() } else { parts[lo].now } }
+    if lo == 0 { return at }
+    let i = lo - 1
+    at + parts[i].now + parts[i].new.len() - parts[i].at - parts[i].old.len()
+}
+/// Turns a change into the one that takes it back, and back again.
+fn code_flip(mut parts: Vec<CodePart>) {
+    for i in 0..parts.len() {
+        let old = std.mem.take(mut parts[i].old)
+        let new = std.mem.replace(mut parts[i].new, move old)
+        parts[i].old = move new
+        let at = parts[i].at
+        parts[i].at = parts[i].now
+        parts[i].now = at
+    }
+}
+
+// Bytes and characters.
+
+/// How many of the sorted `list` are at most `x`.
+fn code_after(list: [u64], x: u64) -> u64 {
+    let lo: u64 = 0
+    let hi = list.len()
+    while lo < hi { let mid = (lo + hi) / 2; if list[mid] <= x { lo = mid + 1 } else { hi = mid } }
+    lo
+}
+fn code_inside(c: u8) -> bool { c >= 0x80 && c < 0xC0 }
+fn code_long(c: u8) -> u64 { if c < 0x80 { 1 } else if c < 0xE0 { 2 } else if c < 0xF0 { 3 } else { 4 } }
+fn code_own(b: [u8]) -> Vec<u8> { let out = std.Vec.with_capacity_u8(b.len()); out.push_bytes(b); out }
+fn code_bytes(b: [u8]) -> [u8] from { b } { b }
+/// How many characters there are.
+fn code_count(b: [u8]) -> u64 { let n: u64 = 0; for c in b { if !code_inside(c) { n += 1 } }; n }
+/// The character at `at`, 0 past the end.
+fn code_char(b: [u8], at: u64) -> u32 {
+    if at >= b.len() { return 0 }
+    let c = b[at].to_u32()
+    if c < 0x80 { return c }
+    let n = code_long(b[at])
+    if at + n > b.len() { return 0xFFFD }
+    let x = if n == 2 { c & 0x1F } else if n == 3 { c & 0x0F } else { c & 0x07 }
+    for i in 1..n { x = (x << 6) | (b[at + i].to_u32() & 0x3F) }
+    if x > 0x10FFFF || (x >= 0xD800 && x < 0xE000) { 0xFFFD } else { x }
+}
+/// Where the character before `at` starts.
+fn code_back(b: [u8], at: u64) -> u64 {
+    if at == 0 { return 0 }
+    let i = at - 1
+    while i > 0 && code_inside(b[i]) { i -= 1 }
+    i
+}
+fn code_push(mut out: Vec<u8>, c: u32) {
+    if c < 0x80 { out.push(c.to_u8()) }
+    else if c < 0x800 { out.push((0xC0 | (c >> 6)).to_u8()); out.push((0x80 | (c & 0x3F)).to_u8()) }
+    else if c < 0x10000 { out.push((0xE0 | (c >> 12)).to_u8()); out.push((0x80 | ((c >> 6) & 0x3F)).to_u8()); out.push((0x80 | (c & 0x3F)).to_u8()) }
+    else { out.push((0xF0 | (c >> 18)).to_u8()); out.push((0x80 | ((c >> 12) & 0x3F)).to_u8()); out.push((0x80 | ((c >> 6) & 0x3F)).to_u8()); out.push((0x80 | (c & 0x3F)).to_u8()) }
+}
+/// The place after what one press of an arrow passes, and before.
+fn code_next(b: [u8], at: u64) -> u64 { std.text.next_grapheme_bytes(b, at) }
+fn code_prev(b: [u8], at: u64) -> u64 {
+    if at == 0 { return 0 }
+    if b[at - 1] < 0x80 && (at == 1 || b[at - 2] < 0x80) { return at - 1 }
+    // Characters are read from their line's start.
+    let from = at - 1
+    while from > 0 && b[from - 1] != '\n' && at - from < 4096 { from -= 1 }
+    while from > 0 && code_inside(b[from]) { from -= 1 }
+    from + std.text.prev_grapheme_bytes(b[from..at], at - from)
+}
+/// Whether a character ends and another starts at `at`.
+fn code_edge(b: [u8], at: u64) -> bool {
+    at == 0 || at >= b.len() || (b[at] < 0x80 && b[at - 1] < 0x80) || code_next(b, code_prev(b, at)) == at
+}
+fn code_blank(c: u8) -> bool { c == ' ' || c == '\t' }
+/// How many spaces and tabs a line starts with.
+fn code_lead(line: [u8]) -> u64 { let i: u64 = 0; while i < line.len() && code_blank(line[i]) { i += 1 }; i }
+/// The end of a line without the spaces and tabs it ends with.
+fn code_trail(line: [u8]) -> u64 { let i = line.len(); while i > 0 && code_blank(line[i - 1]) { i -= 1 }; i }
+fn code_empty(line: [u8]) -> bool { code_lead(line) == line.len() }
+/// The column at the end of `text`, whose tabs go on to the next stop.
+fn code_column(text: [u8], tab: u64) -> u64 {
+    let n: u64 = 0
+    for c in text { if c == '\t' { n += tab - n % tab } else if !code_inside(c) { n += 1 } }
+    n
+}
+fn code_put(mut out: Vec<u8>, more: [u8]) { out.push_bytes(more) }
+fn code_spaces(mut out: Vec<u8>, n: u64) { for _ in 0..n { out.push(' ') } }
+fn code_text(b: [u8]) -> str { std.text.from_utf8_lossy(b) }
+fn code_is(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() { if a[i] != b[i] { return false } }
+    true
+}
+
+// Words.
+
+const CODE_NONE: u8 = 0
+const CODE_SPACE: u8 = 1
+const CODE_PUNCT: u8 = 2
+const CODE_WORD: u8 = 3
+/// Chinese, Japanese and Korean: a run of them is one word, apart from the Latin words beside it.
+const CODE_IDEO: u8 = 4
+
+fn code_alnum(c: u32) -> bool {
+    if c < 0x80 { (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') } else { std.text.is_alphanumeric(std.text.Char(c)) }
+}
+fn code_ideo(c: u32) -> bool {
+    (c >= 0x3040 && c <= 0x30FF) || (c >= 0x3400 && c <= 0x4DBF) || (c >= 0x4E00 && c <= 0x9FFF) || (c >= 0xAC00 && c <= 0xD7AF)
+        || (c >= 0xF900 && c <= 0xFAFF) || (c >= 0x20000 && c <= 0x3134F)
+}
+fn code_class(c: u32, word: str) -> u8 {
+    if c < 0x80 {
+        let x = c.to_u8()
+        return if x <= ' ' { CODE_SPACE } else if code_alnum(c) || x == '_' || syn_has(word, x) { CODE_WORD } else { CODE_PUNCT }
+    }
+    if std.text.is_whitespace(std.text.Char(c)) { CODE_SPACE } else if code_ideo(c) { CODE_IDEO } else if code_alnum(c) { CODE_WORD } else { CODE_PUNCT }
+}
+/// What is at `at`, nothing at the end of a line.
+fn code_class_at(b: [u8], at: u64, word: str) -> u8 { if at >= b.len() || b[at] == '\n' { CODE_NONE } else { code_class(code_char(b, at), word) } }
+fn code_class_before(b: [u8], at: u64, word: str) -> u8 { if at == 0 || b[at - 1] == '\n' { CODE_NONE } else { code_class_at(b, code_prev(b, at), word) } }
+fn code_run_end(b: [u8], at: u64, class: u8, word: str) -> u64 { let i = at; while code_class_at(b, i, word) == class { i = code_next(b, i) }; i }
+fn code_run_start(b: [u8], at: u64, class: u8, word: str) -> u64 { let i = at; while code_class_before(b, i, word) == class { i = code_prev(b, i) }; i }
+fn code_wordy(class: u8) -> bool { class == CODE_WORD || class == CODE_IDEO }
+
+/// Past the end of the next word. One mark right before a word goes with it, as the dot in `foo.bar`; from the end of a
+/// line on into the next one.
+fn CodeText.word_end(t: CodeText, from: u64, word: str) -> u64 {
+    let b = t.view()
+    let at = t.clip(from)
+    if at >= b.len() { return b.len() }
+    if b[at] == '\n' { at += 1 }
+    let first = true
+    while true {
+        at = code_run_end(b, at, CODE_SPACE, word)
+        let class = code_class_at(b, at, word)
+        if class == CODE_NONE { return at }
+        let end = code_run_end(b, at, class, word)
+        if !(first && class == CODE_PUNCT && end == code_next(b, at) && code_class_before(b, at, word) != class && code_wordy(code_class_at(b, end, word))) { return end }
+        first = false
+        at = end
+    }
+    at
+}
+/// The start of the word before.
+fn CodeText.word_start(t: CodeText, from: u64, word: str) -> u64 {
+    let b = t.view()
+    let at = t.clip(from)
+    if at == 0 { return 0 }
+    if b[at - 1] == '\n' { at -= 1 }
+    let first = true
+    while true {
+        at = code_run_start(b, at, CODE_SPACE, word)
+        let class = code_class_before(b, at, word)
+        if class == CODE_NONE { return at }
+        let start = code_run_start(b, at, class, word)
+        if !(first && class == CODE_PUNCT && code_prev(b, at) == start && code_wordy(code_class_at(b, at, word))) { return start }
+        first = false
+        at = start
+    }
+    at
+}
+/// The word at `at`, else the one before it, else the run of blanks or marks there.
+fn CodeText.word_at(t: CodeText, from: u64, word: str) -> CodeRange {
+    let b = t.view()
+    let at = t.clip(from)
+    let after = code_class_at(b, at, word)
+    let before = code_class_before(b, at, word)
+    let class = if code_wordy(after) { after } else if code_wordy(before) { before } else if after != CODE_NONE { after } else { before }
+    if class == CODE_NONE { return CodeRange { at, to: at } }
+    CodeRange { at: code_run_start(b, at, class, word), to: code_run_end(b, at, class, word) }
+}
+
+/// Whether a part of a word starts at `at` in `w`: a hump of `fooBar`, the end of the capitals of `HTMLParser`, either
+/// side of underscores.
+fn code_hump(w: [u8], at: u64) -> bool {
+    if at == 0 || at >= w.len() || code_inside(w[at]) { return false }
+    let c = code_char(w, at)
+    let was = code_char(w, code_back(w, at))
+    let next = code_char(w, at + code_long(w[at]))
+    let up = code_upper(c)
+    ((code_lower(was) || (was >= '0' && was <= '9')) && up) || (code_upper(was) && up && code_lower(next)) || (was == '_') != (c == '_')
+}
+fn code_upper(c: u32) -> bool { if c < 0x80 { c >= 'A' && c <= 'Z' } else { std.text.lower_char(std.text.Char(c)) != c } }
+fn code_lower(c: u32) -> bool { if c < 0x80 { c >= 'a' && c <= 'z' } else { std.text.upper_char(std.text.Char(c)) != c } }
+fn code_bars(b: [u8]) -> bool { for c in b { if c != '_' { return false } }; true }
+
+/// Past the end of the next part of a word.
+fn CodeText.part_end(t: CodeText, from: u64, word: str) -> u64 {
+    let b = t.view()
+    let at = code_run_end(b, t.clip(from), CODE_SPACE, word)
+    if code_class_at(b, at, word) != CODE_WORD { return t.word_end(from, word) }
+    let start = code_run_start(b, at, CODE_WORD, word)
+    let end = code_run_end(b, at, CODE_WORD, word)
+    let w = b[start..end]
+    let i = at + 1
+    while i < end {
+        // Underscores alone go with the part after them.
+        if code_hump(w, i - start) && !code_bars(b[at..i]) { return i }
+        i += 1
+    }
+    end
+}
+/// The start of the part of a word before.
+fn CodeText.part_start(t: CodeText, from: u64, word: str) -> u64 {
+    let b = t.view()
+    let at = code_run_start(b, t.clip(from), CODE_SPACE, word)
+    if code_class_before(b, at, word) != CODE_WORD { return t.word_start(from, word) }
+    let start = code_run_start(b, at, CODE_WORD, word)
+    let end = code_run_end(b, at, CODE_WORD, word)
+    let w = b[start..end]
+    let i = at - 1
+    while i > start {
+        if code_hump(w, i - start) && !code_bars(b[i..at]) { return i }
+        i -= 1
+    }
+    start
+}
+
+/// The blank line after the paragraph, or the end of the text.
+fn CodeText.paragraph_end(t: CodeText, from: u64) -> u64 {
+    let line = t.line_of(t.clip(from))
+    let n = t.lines()
+    let i = line + 1
+    if code_empty(t.line(line)) { while i < n && code_empty(t.line(i)) { i += 1 } }
+    while i < n && !code_empty(t.line(i)) { i += 1 }
+    t.start(i)
+}
+/// The blank line before the paragraph, or the start of the text.
+fn CodeText.paragraph_start(t: CodeText, from: u64) -> u64 {
+    let i = t.line_of(t.clip(from))
+    if code_empty(t.line(i)) { while i > 0 && code_empty(t.line(i - 1)) { i -= 1 } }
+    while i > 0 && !code_empty(t.line(i - 1)) { i -= 1 }
+    if i == 0 { 0 } else { t.start(i - 1) }
+}
+
+// Brackets. What is looked for is ASCII, so bytes are enough.
+
+/// How far a bracket's partner is looked for.
+const CODE_REACH: u64 = 100_000
+
+/// The other one of a pair that `c` opens in `pairs`, 0 for none.
+fn code_closer(pairs: str, c: u8) -> u8 { let p: [u8] = pairs; let i: u64 = 0; while i + 1 < p.len() { if p[i] == c { return p[i + 1] }; i += 2 }; 0 }
+fn code_opener(pairs: str, c: u8) -> u8 { let p: [u8] = pairs; let i: u64 = 0; while i + 1 < p.len() { if p[i + 1] == c { return p[i] }; i += 2 }; 0 }
+
+fn code_find_close(b: [u8], from: u64, open: u8, close: u8) -> Option<u64> {
+    let deep: u64 = 0
+    for i in from..std.num.min(b.len(), from + CODE_REACH) {
+        if b[i] == close { if deep == 0 { return .Some(i) }; deep -= 1 } else if b[i] == open { deep += 1 }
+    }
+    .None
+}
+fn code_find_open(b: [u8], from: u64, open: u8, close: u8) -> Option<u64> {
+    let deep: u64 = 0
+    let i = from
+    let end = if from > CODE_REACH { from - CODE_REACH } else { 0 }
+    while i > end {
+        i -= 1
+        if b[i] == open { if deep == 0 { return .Some(i) }; deep -= 1 } else if b[i] == close { deep += 1 }
+    }
+    .None
+}
+/// The bracket at `at` or right before it, and its partner.
+fn code_brackets(b: [u8], at: u64, pairs: str) -> Option<CodeRange> {
+    for k in 0..2u64 {
+        if (k == 0 && at >= b.len()) || (k == 1 && at == 0) { continue }
+        let i = at - k
+        let close = code_closer(pairs, b[i])
+        if close != 0 { return if code_find_close(b, i + 1, b[i], close) is .Some(to) { .Some(CodeRange { at: i, to }) } else { .None } }
+        let open = code_opener(pairs, b[i])
+        if open != 0 { return if code_find_open(b, i, open, b[i]) is .Some(from) { .Some(CodeRange { at: from, to: i }) } else { .None } }
+    }
+    .None
+}
+/// The nearest pair of brackets around `r`.
+fn code_around(b: [u8], r: CodeRange, pairs: str) -> Option<CodeRange> {
+    let p: [u8] = pairs
+    let deep: [u64; 8] = [0, 0, 0, 0, 0, 0, 0, 0]
+    let i = r.at
+    let end = if r.at > CODE_REACH { r.at - CODE_REACH } else { 0 }
+    while i > end {
+        i -= 1
+        let k: u64 = 0
+        while k + 1 < p.len() && k < 16 && b[i] != p[k] && b[i] != p[k + 1] { k += 2 }
+        if k + 1 >= p.len() || k >= 16 { continue }
+        if b[i] == p[k + 1] { deep[k / 2] += 1 } else if deep[k / 2] > 0 { deep[k / 2] -= 1 }
+        else if code_find_close(b, i + 1, p[k], p[k + 1]) is .Some(to) { if to >= r.to { return .Some(CodeRange { at: i, to }) } }
+    }
+    .None
+}
+
+// The indentation a language asks for.
+
+/// A line without the comment it ends with, and without blanks around it.
+fn CodeLanguage.bare(l: CodeLanguage, line: [u8]) -> CodeRange {
+    let end = line.len()
+    if !l.line.is_empty() {
+        let quote: u8 = 0
+        let i: u64 = 0
+        while i < line.len() {
+            let c = line[i]
+            if quote != 0 { if c == '\\' { i += 1 } else if c == quote { quote = 0 } }
+            // `#` only as a word of its own: not the one in `$#` and `a#b`.
+            else if syn_is(line, i, l.line) && (l.line != "#" || i == 0 || line[i - 1] <= ' ') { end = i; break }
+            else if syn_has(l.quotes, c) { quote = c }
+            i += 1
+        }
+    }
+    let at = code_lead(line[0..end])
+    end = std.num.max(at, code_trail(line[0..end]))
+    if !l.close.is_empty() && end >= at + l.close.len() && syn_is(line, end - l.close.len(), l.close) {
+        let i = end - l.close.len()
+        while i > at { i -= 1; if syn_is(line, i, l.open) { end = std.num.max(at, code_trail(line[0..i])); break } }
+    }
+    CodeRange { at, to: end }
+}
+/// Whether the line after `line` is indented deeper.
+fn CodeLanguage.indents(l: CodeLanguage, line: [u8]) -> bool {
+    let r = l.bare(line)
+    if r.is_empty() { return false }
+    let c = line[r.at..r.to]
+    let last = c[c.len() - 1]
+    if code_closer(l.brackets, last) != 0 || code_ends_any(c, l.opens) { return true }
+    if code_starts_any(c, l.begins) && !code_ends_any(c, l.closes) { return true }
+    match l.dent {
+        .Brackets => false
+        .Python => last == ':'
+        .Arrow => code_ends(c, "->")
+        .Yaml => dent_yaml(c)
+        .Ruby => dent_ruby(c)
+        .Lua => code_ends_word(c, "then do else repeat") || (last == ')' && code_says(c, "function"))
+        .Shell => {
+            let s = if code_ends(c, ";;") { c[0..code_trail(c[0..c.len() - 2])] } else { c }
+            code_ends_word(s, "then do else in") || (s.len() > 0 && s[s.len() - 1] == ')' && !syn_has("$", s[0]) && s.find_byte(0, s.len(), '(') == s.len())
+        }
+        .Fish => code_starts_word(c, "function if else while for switch case begin") && !code_ends_word(c, "end")
+        .Elixir => code_ends_word(c, "do else after rescue catch fn") || code_ends(c, "->")
+        .Haskell => code_ends_word(c, "where do of let then else") || (last == '=' && !code_ends(c, "=="))
+        .Julia => code_ends_word(c, "do") || (code_starts_word(c, "function if elseif else for while begin let module struct mutable try catch finally macro quote") && !code_ends_word(c, "end"))
+        .Make => {
+            // A rule at the start of a line; `x := y` is no rule.
+            let colon = c.find_byte(0, c.len(), ':')
+            r.at == 0 && colon < c.len() && c[0..colon].find_byte(0, colon, '=') == colon && !syn_is(c, colon, ":=") && !syn_is(c, colon, "::=")
+        }
+        .Html => if code_tag(c) is .Some(n) { !n.is_empty() && !syn_in(CODE_VOID, c[n.at..n.to], true) } else { false }
+        .Xml => if code_tag(c) is .Some(n) { !n.is_empty() } else { false }
+        .Jsx => code_tag(c).is_some()
+    }
+}
+/// Whether a line that starts as `line` does goes one step out.
+fn CodeLanguage.outdents(l: CodeLanguage, line: [u8]) -> bool {
+    let c = line[code_lead(line)..std.num.max(code_trail(line), code_lead(line))]
+    if c.len() == 0 { return false }
+    if code_opener(l.brackets, c[0]) != 0 || code_starts_any(c, l.closes) { return true }
+    match l.dent {
+        .Python => code_starts_word(c, "else elif except finally")
+        .Ruby => code_starts_word(c, "end else elsif when in rescue ensure")
+        .Lua | .Julia => code_starts_word(c, "end else elseif until")
+        .Shell => code_starts_word(c, "fi done esac else elif")
+        .Fish => code_starts_word(c, "end else case")
+        .Elixir => code_starts_word(c, "end else after rescue catch")
+        .Html | .Xml | .Jsx => syn_is(c, 0, "</") || syn_is(c, 0, "/>")
+        _ => false
+    }
+}
+/// Whether typing `c` between `before` and `after` closes it at once: only before a blank, the end of the line or what
+/// closes something, and a quote not right after a word.
+fn CodeLanguage.closes(l: CodeLanguage, c: u8, before: u32, after: u32) -> bool {
+    let close = code_closer(l.pairs, c)
+    if close == 0 { return false }
+    if after > 0x7F || (after > ' ' && !syn_has(";:.,=>", after.to_u8()) && code_opener(l.brackets, after.to_u8()) == 0 && code_opener(l.pairs, after.to_u8()) == 0) { return false }
+    close != c || before == 0 || !code_wordy(code_class(before, l.word))
+}
+
+fn dent_yaml(c: [u8]) -> bool {
+    if dent_item(c) { return true }
+    // A block of text: `key: |`, `- >-`.
+    let n = c.len()
+    while n > 0 && (syn_digit(c[n - 1]) || c[n - 1] == '-' || c[n - 1] == '+') { n -= 1 }
+    n > 0 && (c[n - 1] == '|' || c[n - 1] == '>') && dent_item(c[0..code_trail(c[0..n - 1])])
+}
+fn dent_item(c: [u8]) -> bool { code_ends(c, ":") || code_ends(c, " -") || (c.len() == 1 && c[0] == '-') }
+fn dent_ruby(all: [u8]) -> bool {
+    let c = all
+    if code_ends(c, "|") {
+        // `do |a, b|`
+        let i = c.len() - 1
+        while i > 0 && c[i - 1] != '|' { i -= 1 }
+        if i > 0 { c = all[0..code_trail(all[0..i - 1])] }
+    }
+    if code_ends_word(c, "do") || code_ends(c, "{") { return true }
+    if !code_starts_word(c, "def class module if unless while until for case begin else elsif when in rescue ensure") || code_ends_word(c, "end") { return false }
+    // `def f(a) = a * 2` has no end.
+    !(code_starts_word(c, "def") && (syn_find(c, 0, c.len(), ") = ") < c.len() || (c.find_byte(0, c.len(), '(') == c.len() && syn_find(c, 0, c.len(), " = ") < c.len())))
+}
+fn code_ends(c: [u8], s: str) -> bool { c.len() >= s.len() && syn_is(c, c.len() - s.len(), s) }
+/// Whether the first word of `c` is one of `words`.
+fn code_starts_word(c: [u8], words: str) -> bool { syn_in(words, c[0..syn_word(c, 0, c.len(), "")], false) }
+/// Whether the last word is; not one after a dot.
+fn code_ends_word(c: [u8], words: str) -> bool {
+    let i = c.len()
+    while i > 0 && (syn_letter(c[i - 1]) || syn_digit(c[i - 1])) { i -= 1 }
+    (i == 0 || c[i - 1] != '.') && syn_in(words, c[i..c.len()], false)
+}
+/// Whether `c` ends, or starts, with one of `list`: words as a whole, marks as they are.
+fn code_ends_any(c: [u8], list: str) -> bool {
+    if list.is_empty() { return false }
+    for w in list.split(" ") { if !w.is_empty() && if syn_letter(w.byte(0)) { code_ends_word(c, w) } else { code_ends(c, w) } { return true } }
+    false
+}
+fn code_starts_any(c: [u8], list: str) -> bool {
+    if list.is_empty() { return false }
+    for w in list.split(" ") { if !w.is_empty() && if syn_letter(w.byte(0)) { code_starts_word(c, w) } else { syn_is(c, 0, w) } { return true } }
+    false
+}
+/// Whether `word` is one of the words of `c`.
+fn code_says(c: [u8], word: str) -> bool {
+    let i: u64 = 0
+    while i < c.len() {
+        let end = syn_word(c, i, c.len(), "")
+        if end > i && code_is(c[i..end], word) { return true }
+        i = std.num.max(end, i + 1)
+    }
+    false
+}
+
+/// HTML's elements without an end.
+const CODE_VOID: str = "area base br col embed hr img input link meta param source track wbr"
+
+/// The name of the tag that `c` ends with and leaves open; empty for `<>`.
+fn code_tag(c: [u8]) -> Option<CodeRange> {
+    let n = c.len()
+    if n < 2 || c[n - 1] != '>' || syn_has("=-/", c[n - 2]) { return .None }
+    let at = n - 1
+    while at > 0 && c[at - 1] != '<' { at -= 1 }
+    if at == 0 { return .None }
+    // `a < b`, `Array<T>`: a tag follows no name.
+    if at > 1 && (syn_letter(c[at - 2]) || syn_digit(c[at - 2]) || syn_has("$$.", c[at - 2])) { return .None }
+    if syn_has("/?!", c[at]) { return .None }
+    let to = syn_word(c, at, n - 1, "-:.")
+    if to < n - 1 && (to == at || c[to] > ' ') { return .None }
+    .Some(CodeRange { at, to })
+}

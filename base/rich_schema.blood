@@ -1,0 +1,693 @@
+// Adapted from other work and changed; see THIRD_PARTY.md.
+/// The schema: what a document may hold, as the app says it. Node types and marks go by the names of rich_pos.blood;
+/// each node type holds what its content expression says (`"block+"`, `"paragraph block*"`, `"(heading | paragraph)
+/// image?"`, `"text*"`), its text takes the marks it allows, and its attributes have defaults and kinds. Without an
+/// app's spec a type holds what the editor gives it. With any, `RichDoc.set_schema` makes the document fit, and a
+/// transaction that would break it is taken back.
+namespace base
+
+/// An attribute: what it is when not given, whether it must be given, and its kind: `string`, `number`, `boolean`, or
+/// empty for any.
+pub struct RichAttrSpec { name: str, default: str = "", required: bool = false, kind: str = "" }
+
+/// What the app says of a node type.
+pub struct RichNodeSpec {
+    name: str
+    /// What it holds; empty keeps what the editor's own type holds.
+    content: str = ""
+    /// The groups it is in, with spaces between, which content expressions may name: `block`, `inline`, `list`.
+    group: str = ""
+    /// The marks its text takes: `_` all, empty none, or names and groups with spaces between.
+    marks: str = "_"
+    attrs: Vec<RichAttrSpec> = []
+}
+/// What the app says of a mark. An own mark's attribute is `value`.
+pub struct RichMarkSpec {
+    name: str
+    attrs: Vec<RichAttrSpec> = []
+    /// Text typed at its end has it too.
+    inclusive: bool = true
+    /// The marks it takes off where it is set: names and groups with spaces between, `_` for all others.
+    excludes: str = ""
+    group: str = ""
+}
+pub struct RichSchema { nodes: Vec<RichNodeSpec> = [], marks: Vec<RichMarkSpec> = [] }
+/// Whether the app said anything, so that the schema is kept to.
+pub fn RichSchema.strict(s: RichSchema) -> bool { s.nodes.len() > 0 || s.marks.len() > 0 }
+/// Whether what it says reaches into the text of blocks: their inline content or their marks.
+pub fn RichSchema.inline_rules(s: RichSchema) -> bool {
+    for n in s.nodes { if n.marks != "_" || (n.content.len() > 0 && n.content != "inline*" && n.content != "block+" && n.content != "block*") { return true } }
+    s.marks.len() > 0
+}
+pub fn RichSchema.node(s: RichSchema, name: str) -> Option<u64> { for i in 0..s.nodes.len() { if s.nodes[i].name == name { return .Some(i) } }; .None }
+pub fn RichSchema.mark(s: RichSchema, name: str) -> Option<u64> { for i in 0..s.marks.len() { if s.marks[i].name == name { return .Some(i) } }; .None }
+
+/// The editor's own types: what each holds and its groups.
+priv const RICH_TYPES: [str; 22] = [
+    "doc", "paragraph", "heading", "codeBlock", "blockquote", "bulletList", "orderedList", "taskList", "listItem", "taskItem", "horizontalRule"
+    "table", "tableCell", "tableHeader", "columns", "column", "details", "detailsSummary", "detailsContent", "image", "mention", "text"
+]
+priv fn rich_own_content(name: str) -> str {
+    match name {
+        "doc" | "blockquote" | "listItem" | "taskItem" | "tableCell" | "tableHeader" | "column" | "detailsSummary" | "detailsContent" => "block+"
+        "paragraph" | "heading" => "inline*", "codeBlock" => "text*"
+        "bulletList" | "orderedList" => "listItem+", "taskList" => "taskItem+"
+        _ => ""
+    }
+}
+priv fn rich_own_group(name: str) -> str {
+    match name {
+        "paragraph" | "heading" | "codeBlock" | "blockquote" | "horizontalRule" | "table" | "columns" | "details" => "block"
+        "bulletList" | "orderedList" | "taskList" => "block list"
+        "image" => "block inline", "mention" | "text" | "hardBreak" => "inline"
+        _ => ""
+    }
+}
+
+/// The node types there are, by number, with what each holds, its groups and its marks.
+pub struct RichKinds { names: Vec<str> = [], content: Vec<str> = [], groups: Vec<str> = [], marks: Vec<str> = [], priv compiled: Vec<Option<RichContent>> = [] }
+/// The types of the document: the editor's own, the kit's, those the app names, and the atoms in the document.
+pub fn RichDoc.kinds(d: RichDoc) -> RichKinds {
+    let k = RichKinds {}
+    let all: [str] = RICH_TYPES
+    for n in all { k.add(n, rich_own_content(n), rich_own_group(n), if n == "codeBlock" { "" } else { "_" }) }
+    k.add("hardBreak", "", "inline", "_")
+    for b in d.kit.blocks { k.add(b.name, "inline*", "block", if b.plain { "" } else { "_" }) }
+    for b in d.kit.boxes { k.add(b.name, "block+", "block", "_") }
+    rich_atoms_in(d.blocks.view_of(), mut k)
+    for s in d.schema.nodes {
+        let i = k.add(s.name, "", "block", "_")
+        if s.content.len() > 0 { k.content[i] = s.content.clone() }
+        if s.group.len() > 0 { k.groups[i] = s.group.clone() }
+        k.marks[i] = s.marks.clone()
+    }
+    for _ in 0..k.names.len() { k.compiled.push(.None) }
+    k
+}
+priv fn rich_atoms_in(blocks: [RichBlock], mut k: RichKinds) {
+    for b in blocks {
+        if b.kind is .Atom { let _ = k.add(b.atom.name, "", "block inline", "_") }
+        for r in b.runs { if r.atom is .Some(a) { let _ = k.add(a.name, "", "block inline", "_") } }
+        for c in b.cells { rich_atoms_in(c.blocks.view_of(), mut k) }
+    }
+}
+/// Adds a type unless it is there; its number.
+pub fn RichKinds.add(mut k: RichKinds, name: str, content: str, group: str, marks: str) -> u64 {
+    if k.find(name) is .Some(i) { return i }
+    k.names.push(name.clone()); k.content.push(content.clone()); k.groups.push(group.clone()); k.marks.push(marks.clone())
+    k.names.len() - 1
+}
+pub fn RichKinds.find(k: RichKinds, name: str) -> Option<u64> { for i in 0..k.names.len() { if k.names[i] == name { return .Some(i) } }; .None }
+/// The types a name in a content expression stands for: the type, or those of the group.
+pub fn RichKinds.named(k: RichKinds, name: str) -> Vec<u32> {
+    let out: Vec<u32> = []
+    if k.find(name) is .Some(i) { out.push(i.to_u32()); return out }
+    for i in 0..k.names.len() { for g in k.groups[i].split(" ") { if g == name { out.push(i.to_u32()) } } }
+    out
+}
+/// What a type holds, compiled; None when it may hold anything or nothing is said.
+pub fn RichKinds.content_of(mut k: RichKinds, name: str) -> Option<RichContent> {
+    let i: u64 = 0
+    if k.find(name) is .Some(x) { i = x } else { return .None }
+    if k.content[i].len() == 0 { return .None }
+    if k.compiled[i] is .None { let c = rich_compile(k.content[i], k); k.compiled[i] = .Some(move c) }
+    k.compiled[i].clone()
+}
+
+// Content expressions, after ProseMirror's: read into an automaton of all ways at once, then one of states.
+
+@derive(Copy)
+priv struct RichNfaEdge { from: u32, term: i64, to: i64 }
+priv struct RichNfa { edges: Vec<RichNfaEdge> = [], nodes: u32 = 0, wrong: str = "" }
+@derive(Copy)
+pub struct RichDfaEdge { kind: u32, to: u32 }
+pub struct RichDfaState { next: Vec<RichDfaEdge> = [], end: bool = false }
+/// A content expression compiled: its states, the first the start. `wrong` says what is wrong with the expression.
+pub struct RichContent { states: Vec<RichDfaState> = [], wrong: str = "" }
+
+priv fn RichNfa.node(mut n: RichNfa) -> u32 { n.nodes += 1; n.nodes - 1 }
+priv fn RichNfa.edge(mut n: RichNfa, from: u32, to: i64, term: i64) -> u64 { n.edges.push(RichNfaEdge { from, term, to }); n.edges.len() - 1 }
+priv fn RichNfa.connect(mut n: RichNfa, ends: [u64], to: u32) { for e in ends { n.edges[e].to = to.to_i64() } }
+
+/// The words of an expression: names, numbers and signs.
+priv fn rich_tokens(t: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let b: [u8] = t
+    let i: u64 = 0
+    while i < b.len() {
+        let c = b[i]
+        if c == ' ' || c == '\t' || c == '\n' { i += 1; continue }
+        if (c | 32) >= 'a' && (c | 32) <= 'z' || c == '_' || (c >= '0' && c <= '9') || c == '-' {
+            let j = i
+            while j < b.len() && ((b[j] | 32) >= 'a' && (b[j] | 32) <= 'z' || b[j] == '_' || (b[j] >= '0' && b[j] <= '9') || b[j] == '-') { j += 1 }
+            out.push(t[i..j].clone())
+            i = j
+            continue
+        }
+        out.push(t[i..i + 1].clone())
+        i += 1
+    }
+    out
+}
+/// One way a piece repeats: 0 `*`, 1 `+`, 2 `?`, 3 `{min,max}` (max below 0 for no end).
+@derive(Copy)
+priv struct RichRepeat { how: u8, min: u32 = 0, max: i64 = 0 }
+
+priv fn rich_compile(expr: str, k: RichKinds) -> RichContent {
+    let t = rich_tokens(expr)
+    let n = RichNfa {}
+    let start = n.node()
+    let (ends, at) = n.choice(t.view_of(), 0, start, k)
+    if at < t.len() && n.wrong.len() == 0 { n.wrong = "unexpected `${t[at]}` in `$expr`" }
+    let last = n.node()
+    n.connect(ends.view_of(), last)
+    if n.wrong.len() > 0 { return RichContent { wrong: n.wrong.clone() } }
+    rich_dfa(n, last)
+}
+priv fn RichNfa.choice(mut n: RichNfa, t: [str], at: u64, from: u32, k: RichKinds) -> (Vec<u64>, u64) {
+    let (out, next) = n.seq(t, at, from, k)
+    let i = next
+    while i < t.len() && t[i] == "|" {
+        let (more, after) = n.seq(t, i + 1, from, k)
+        for e in more { out.push(e) }
+        i = after
+    }
+    (out, i)
+}
+priv fn RichNfa.seq(mut n: RichNfa, t: [str], at: u64, from: u32, k: RichKinds) -> (Vec<u64>, u64) {
+    let (out, next) = n.piece(t, at, from, k)
+    let i = next
+    while i < t.len() && t[i] != ")" && t[i] != "|" && n.wrong.len() == 0 {
+        let s = n.node()
+        n.connect(out.view_of(), s)
+        let (more, after) = n.piece(t, i, s, k)
+        out = move more
+        i = after
+    }
+    (out, i)
+}
+/// Where the atom at `at` ends: after a name, or after the bracket that closes it.
+priv fn rich_atom_end(t: [str], at: u64) -> u64 {
+    if at >= t.len() { return at }
+    if t[at] != "(" { return at + 1 }
+    let deep: u64 = 0
+    let i = at
+    while i < t.len() { if t[i] == "(" { deep += 1 } else if t[i] == ")" { deep -= 1; if deep == 0 { return i + 1 } }; i += 1 }
+    t.len()
+}
+priv fn RichNfa.piece(mut n: RichNfa, t: [str], at: u64, from: u32, k: RichKinds) -> (Vec<u64>, u64) {
+    if at >= t.len() || t[at] == ")" || t[at] == "|" { n.wrong = "something is missing in the expression"; return ([], at) }
+    let end = rich_atom_end(t, at)
+    let reps: Vec<RichRepeat> = []
+    let i = end
+    loop {
+        if i >= t.len() { break }
+        if t[i] == "*" { reps.push(RichRepeat { how: 0 }); i += 1 } else if t[i] == "+" { reps.push(RichRepeat { how: 1 }); i += 1 } else if t[i] == "?" { reps.push(RichRepeat { how: 2 }); i += 1 } else if t[i] == "{" {
+            let min = rich_count_of(if i + 1 < t.len() { t[i + 1] } else { "" })
+            let max = min.to_i64()
+            let j = i + 2
+            if j < t.len() && t[j] == "," { j += 1; if j < t.len() && t[j] != "}" { max = rich_count_of(t[j]).to_i64(); j += 1 } else { max = -1 } }
+            if j >= t.len() || t[j] != "}" { n.wrong = "a repeat without its `}`"; return ([], t.len()) }
+            reps.push(RichRepeat { how: 3, min, max })
+            i = j + 1
+        } else { break }
+    }
+    (n.repeated(t, at, from, k, reps.view_of()), i)
+}
+priv fn rich_count_of(t: str) -> u32 { let x: u32 = 0; for c in t.chars() { if c >= '0' && c <= '9' && x < 1000 { x = x * 10 + (c - '0') } }; x }
+/// The atom at `at` with its repeats, from the innermost out.
+priv fn RichNfa.repeated(mut n: RichNfa, t: [str], at: u64, from: u32, k: RichKinds, reps: [RichRepeat]) -> Vec<u64> {
+    if reps.len() == 0 { return n.atom(t, at, from, k) }
+    let r = reps[reps.len() - 1]
+    let inner = reps[0..reps.len() - 1]
+    match r.how {
+        0 => { let back = n.node(); let _ = n.edge(from, back.to_i64(), -1); let e = n.repeated(t, at, back, k, inner); n.connect(e.view_of(), back); [n.edge(back, -1, -1)] }
+        1 => { let back = n.node(); let a = n.repeated(t, at, from, k, inner); n.connect(a.view_of(), back); let b = n.repeated(t, at, back, k, inner); n.connect(b.view_of(), back); [n.edge(back, -1, -1)] }
+        2 => { let out: Vec<u64> = [n.edge(from, -1, -1)]; for e in n.repeated(t, at, from, k, inner) { out.push(e) }; out }
+        _ => {
+            let cur = from
+            for _ in 0..r.min { let next = n.node(); let e = n.repeated(t, at, cur, k, inner); n.connect(e.view_of(), next); cur = next }
+            if r.max < 0 { let e = n.repeated(t, at, cur, k, inner); n.connect(e.view_of(), cur) } else {
+                let i = r.min.to_i64()
+                while i < r.max { let next = n.node(); let _ = n.edge(cur, next.to_i64(), -1); let e = n.repeated(t, at, cur, k, inner); n.connect(e.view_of(), next); cur = next; i += 1 }
+            }
+            [n.edge(cur, -1, -1)]
+        }
+    }
+}
+priv fn RichNfa.atom(mut n: RichNfa, t: [str], at: u64, from: u32, k: RichKinds) -> Vec<u64> {
+    if t[at] == "(" {
+        let (out, next) = n.choice(t, at + 1, from, k)
+        if next >= t.len() || t[next] != ")" { n.wrong = "a `(` that is not closed" }
+        return out
+    }
+    let kinds = k.named(t[at])
+    if kinds.len() == 0 { n.wrong = "no node type or group is called `${t[at]}`"; return [] }
+    let out: Vec<u64> = []
+    for x in kinds { out.push(n.edge(from, -1, x.to_i64())) }
+    out
+}
+/// The nodes reached from `node` without taking a type, in order.
+priv fn rich_null_from(n: RichNfa, node: u32) -> Vec<u32> {
+    let out: Vec<u32> = [node]
+    let i: u64 = 0
+    while i < out.len() {
+        let at = out[i]
+        for e in n.edges { if e.from == at && e.term < 0 && e.to >= 0 && !out.contains(e.to.to_u32()) { out.push(e.to.to_u32()) } }
+        i += 1
+    }
+    out.sort()
+    out
+}
+priv fn rich_key_of(all: [u32]) -> str { let o = ""; for x in all { o.push("$x,") }; o }
+priv fn rich_dfa(n: RichNfa, last: u32) -> RichContent {
+    let c = RichContent {}
+    let keys: Vec<str> = []
+    let sets: Vec<Vec<u32>> = [rich_null_from(n, 0)]
+    keys.push(rich_key_of(sets[0].view_of()))
+    let i: u64 = 0
+    while i < sets.len() && sets.len() < 512 {
+        let here = sets[i].clone()
+        let out: Vec<(u32, Vec<u32>)> = []
+        for node in here {
+            for e in n.edges {
+                if e.from != node || e.term < 0 || e.to < 0 { continue }
+                let term = e.term.to_u32()
+                let k: u64 = out.len()
+                for j in 0..out.len() { if out[j].0 == term { k = j } }
+                if k == out.len() { out.push((term, [])) }
+                for x in rich_null_from(n, e.to.to_u32()) { if !out[k].1.contains(x) { out[k].1.push(x) } }
+            }
+        }
+        let state = RichDfaState { end: here.contains(last) }
+        for o in out {
+            let set = o.1.clone()
+            set.sort()
+            let key = rich_key_of(set.view_of())
+            let to = keys.len()
+            for j in 0..keys.len() { if keys[j] == key { to = j } }
+            if to == keys.len() { keys.push(move key); sets.push(move set) }
+            state.next.push(RichDfaEdge { kind: o.0, to: to.to_u32() })
+        }
+        c.states.push(move state)
+        i += 1
+    }
+    while c.states.len() < sets.len() { c.states.push(RichDfaState {}) }
+    c
+}
+/// The state after a type, from a state.
+pub fn RichContent.step(c: RichContent, state: u32, kind: u32) -> Option<u32> {
+    if state.to_u64() >= c.states.len() { return .None }
+    for e in c.states[state.to_u64()].next { if e.kind == kind { return .Some(e.to) } }
+    .None
+}
+pub fn RichContent.ends(c: RichContent, state: u32) -> bool { state.to_u64() < c.states.len() && c.states[state.to_u64()].end }
+/// The types to put before `after`, from a state, so that it fits, and with `to_end` so that nothing more is needed;
+/// only types `can` makes. None when no such types are.
+pub fn RichContent.fill_before(c: RichContent, state: u32, after: [u32], to_end: bool, can: [bool]) -> Option<Vec<u32>> {
+    if state.to_u64() >= c.states.len() { return .None }
+    let seen: Vec<u32> = [state]
+    let path: Vec<u32> = []
+    let states: Vec<u32> = [state]
+    let tried: Vec<u64> = [0]
+    loop {
+        let at = states[states.len() - 1]
+        // Does the rest fit from here?
+        if tried[tried.len() - 1] == 0 {
+            let s: Option<u32> = .Some(at)
+            for x in after { if s is .Some(v) { s = c.step(v, x) } }
+            if s is .Some(v) { if !to_end || c.ends(v) { return .Some(move path) } }
+        }
+        let i = tried[tried.len() - 1]
+        let next = c.states[at.to_u64()].next
+        if i >= next.len() {
+            let _ = states.try_pop()
+            let _ = tried.try_pop()
+            if path.len() == 0 { return .None }
+            let _ = path.try_pop()
+            if tried.len() == 0 { return .None }
+            continue
+        }
+        let last = tried.len() - 1
+        tried[last] = i + 1
+        let e = next[i]
+        if e.kind.to_u64() < can.len() && can[e.kind.to_u64()] && !seen.contains(e.to) && path.len() < 16 {
+            seen.push(e.to)
+            path.push(e.kind)
+            states.push(e.to)
+            tried.push(0)
+        }
+    }
+}
+
+// Checking a document
+
+/// Whether a mark may be in the text of a type: by `_`, names, and groups of the marks the schema names.
+priv fn RichDoc.mark_allowed(d: RichDoc, marks: str, name: str) -> bool {
+    if marks == "_" { return true }
+    if marks.len() == 0 { return false }
+    let group = if d.schema.mark(name) is .Some(i) { d.schema.marks[i].group.clone() } else { "" }
+    for m in marks.split(" ") { if m == name || m == "_" { return true }; for g in group.split(" ") { if g.len() > 0 && g == m { return true } } }
+    false
+}
+/// Whether a mark may go on a block's text.
+pub fn RichDoc.allows_mark(d: RichDoc, b: RichBlock, k: RichMark) -> bool {
+    if !d.schema.strict() { return true }
+    let s = if d.schema.node(rich_node_name(b)) is .Some(i) { d.schema.nodes[i].marks.clone() } else if b.kind is .Code { "" } else { "_" }
+    d.mark_allowed(s, rich_mark_name(k))
+}
+/// Sets a mark on marks, taking off those it excludes.
+pub fn RichDoc.put_mark(d: RichDoc, mut m: RichMarks, k: RichMark) {
+    m.put(k)
+    if d.schema.mark(rich_mark_name(k)) is .Some(i) {
+        let ex = d.schema.marks[i].excludes.clone()
+        if ex.len() == 0 { return }
+        let mine = rich_mark_name(k)
+        for x in rich_marks_named(m) {
+            if x.0 == mine { continue }
+            let hit = ex == "_"
+            for w in ex.split(" ") { if w == x.0 { hit = true } }
+            if hit { let got = rich_mark_named(x.0, x.1.view_of()); if move got is .Some(t) { m.take(t) } }
+        }
+    }
+}
+/// Whether an own mark ends where its text ends, so that typing after it does not have it.
+pub fn RichDoc.mark_ends(d: RichDoc, name: str) -> bool {
+    for x in d.kit.marks { if x.name == name && x.ends { return true } }
+    if d.schema.mark(name) is .Some(i) { return !d.schema.marks[i].inclusive }
+    false
+}
+priv fn rich_attr_fits(s: RichAttrSpec, v: str) -> bool {
+    if s.kind == "number" { let digits = false; for c in v.chars() { if c >= '0' && c <= '9' { digits = true } else if c != '.' && c != '-' { return false } }; return digits }
+    if s.kind == "boolean" { return v == "true" || v == "false" }
+    true
+}
+/// What is wrong with a list of attributes by its specs; None when nothing is.
+priv fn rich_attrs_wrong(specs: [RichAttrSpec], have: [RichAttr], what: str) -> Option<str> {
+    for s in specs {
+        let v = rich_attr_in(have, s.name)
+        if v.len() == 0 { if s.required && s.default.len() == 0 { return .Some("$what needs `${s.name}`") }; continue }
+        if !rich_attr_fits(s, v) { return .Some("$what has `${s.name}` that is not a ${s.kind}") }
+    }
+    .None
+}
+/// What is wrong with the document by the schema; None when nothing is.
+pub fn RichDoc.check(d: RichDoc) -> Option<str> {
+    let k = d.kinds()
+    d.check_units(mut k, d.blocks.view_of(), 0, d.blocks.len(), 0, "doc")
+}
+priv fn RichDoc.check_units(d: RichDoc, mut k: RichKinds, bs: [RichBlock], from: u64, to: u64, level: u64, holder: str) -> Option<str> {
+    let rule = k.content_of(holder)
+    if rule is .Some(c) { if c.wrong.len() > 0 { return .Some("the content of `$holder`: ${c.wrong}") } }
+    let state: u32 = 0
+    let i = from
+    while i < to {
+        let b = bs[i]
+        let name = ""
+        if b.path.len() > level {
+            let w = b.path[level]
+            let end = std.num.min<u64>(rich_group(bs, i, level, false).1, to)
+            name = rich_wrap_name(w)
+            if d.schema.node(name) is .Some(x) { if rich_attrs_wrong(d.schema.nodes[x].attrs.view_of(), rich_wrap_attrs(w).view_of(), "a `$name`") is .Some(e) { return .Some(e) } }
+            if w.is_list() {
+                let items = k.content_of(name)
+                let s: u32 = 0
+                let j = i
+                while j < end {
+                    let item_end = std.num.min<u64>(rich_group(bs, j, level, true).1, end)
+                    let item = rich_item_name(bs[j].path[level])
+                    if items is .Some(c) {
+                        let kind = (k.find(item) ?? 0).to_u32()
+                        if c.step(s, kind) is .Some(v) { s = v } else { return .Some("a `$name` cannot hold a `$item`") }
+                    }
+                    let inner = d.check_units(mut k, bs, j, item_end, level + 1, item)
+                    if move inner is .Some(e) { return .Some(move e) }
+                    j = item_end
+                }
+                if items is .Some(c) { if !c.ends(s) { return .Some("a `$name` needs more in it") } }
+            } else {
+                let inner = d.check_units(mut k, bs, i, end, level + 1, name)
+                if move inner is .Some(e) { return .Some(move e) }
+            }
+            i = end
+        } else {
+            name = rich_node_name(b)
+            let inner = d.check_block(mut k, b)
+            if move inner is .Some(e) { return .Some(move e) }
+            i += 1
+        }
+        if rule is .Some(c) {
+            let kind: u32 = 0
+            if k.find(name) is .Some(x) { kind = x.to_u32() } else { return .Some("`$name` is no node type of the schema") }
+            if c.step(state, kind) is .Some(v) { state = v } else { return .Some("a `$holder` cannot hold a `$name` there") }
+        }
+    }
+    if rule is .Some(c) { if !c.ends(state) { return .Some("a `$holder` needs more in it") } }
+    .None
+}
+/// What is wrong with one block: its text, its marks, its attributes and its cells.
+priv fn RichDoc.check_block(d: RichDoc, mut k: RichKinds, b: RichBlock) -> Option<str> {
+    let name = rich_node_name(b)
+    if d.schema.node(name) is .Some(x) { if rich_attrs_wrong(d.schema.nodes[x].attrs.view_of(), rich_node_attrs(b).view_of(), "a `$name`") is .Some(e) { return .Some(e) } }
+    if b.kind is .Table {
+        for c in b.cells {
+            let inner = d.check_units(mut k, c.blocks.view_of(), 0, c.blocks.len(), 0, rich_cell_name(b, c))
+            if move inner is .Some(e) { return .Some(move e) }
+        }
+        return .None
+    }
+    if b.solid() { return .None }
+    let marks = if k.find(name) is .Some(x) { k.marks[x].clone() } else { "_" }
+    let rule = k.content_of(name)
+    let state: u32 = 0
+    let at: u64 = 0
+    for r in b.runs {
+        for m in rich_marks_named(r.marks) {
+            if !d.mark_allowed(marks, m.0) { return .Some("a `$name` cannot have `${m.0}` text") }
+            if d.schema.mark(m.0) is .Some(x) { if rich_attrs_wrong(d.schema.marks[x].attrs.view_of(), m.1.view_of(), "`${m.0}`") is .Some(e) { return .Some(e) } }
+        }
+        if rule is .Some(c) {
+            let kinds: Vec<str> = []
+            if r.atom is .Some(a) { kinds.push(a.name.clone()) } else {
+                let words = false
+                let bytes: [u8] = b.text
+                for i in at..at + r.len {
+                    if bytes[i] == '\n' { if words { kinds.push("text") }; words = false; kinds.push("hardBreak") } else { words = true }
+                }
+                if words { kinds.push("text") }
+            }
+            for x in kinds {
+                let kind = (k.find(x) ?? 0xFFFF).to_u32()
+                if c.step(state, kind) is .Some(v) { state = v } else { return .Some("a `$name` cannot hold `$x`") }
+            }
+        }
+        if r.atom is .Some(a) { if d.schema.node(a.name) is .Some(x) { if rich_attrs_wrong(d.schema.nodes[x].attrs.view_of(), a.attrs.view_of(), "a `${a.name}`") is .Some(e) { return .Some(e) } } }
+        at += r.len
+    }
+    if rule is .Some(c) { if !c.ends(state) { return .Some("a `$name` needs more in it") } }
+    .None
+}
+
+// Making a document fit
+
+/// Takes on a schema and makes the document fit it as far as it can: `fix`.
+pub fn RichDoc.set_schema(mut d: RichDoc, move s: RichSchema) {
+    d.schema = move s
+    if !d.schema.strict() { d.valid = true; return }
+    // Until it fits, changes are let in: `check` says what is wrong.
+    d.valid = false
+    let _ = d.fix()
+    d.valid = d.check() is .None
+}
+/// Makes the document fit the schema as far as it can, as one change: what must be there is put in, blocks of a kind
+/// that may not be there become one that may, marks that may not be there are taken off and attributes not given get
+/// their defaults. Whether it changed anything.
+pub fn RichDoc.fix(mut d: RichDoc) -> bool {
+    if !d.schema.strict() { return false }
+    let rev = d.version
+    d.begin(false, 0)
+    d.no_history()
+    let k = d.kinds()
+    d.fix_units(mut k, 0, 0, d.blocks.len(), 0, "doc", [])
+    d.end()
+    d.version != rev
+}
+/// A block of a type, empty, in `path`; None for one that cannot be made by itself.
+pub fn RichDoc.filler(mut d: RichDoc, name: str, path: [RichWrap]) -> Option<RichBlock> {
+    let p = path.to_vec()
+    let b = match name {
+        "paragraph" => RichBlock { path: move p }
+        "heading" => RichBlock { kind: .Heading, level: 1, path: move p }
+        "codeBlock" => RichBlock { kind: .Code, path: move p }
+        "horizontalRule" => { let x = rich_rule(); x.path = move p; x }
+        "blockquote" => { p.push(RichWrap { kind: .Quote, list: d.fresh() }); RichBlock { path: move p } }
+        "bulletList" | "orderedList" | "taskList" => { p.push(RichWrap { kind: if name == "taskList" { .Task } else if name == "orderedList" { .Ordered } else { .Bullet }, list: d.fresh(), item: d.fresh() }); RichBlock { path: move p } }
+        _ => {
+            if d.kit.block(name) is .Some(_) { RichBlock { kind: .Own, name: name.clone(), path: move p } }
+            else if d.kit.box(name) is .Some(_) { p.push(RichWrap { kind: .Box, list: d.fresh(), name: name.clone() }); RichBlock { path: move p } }
+            else if d.schema.node(name) is .Some(i) {
+                let s = d.schema.nodes[i].clone()
+                for a in s.attrs { if a.required && a.default.len() == 0 { return .None } }
+                let x = RichBlock { kind: .Own, name: name.clone(), path: move p }
+                if s.content.len() == 0 || s.group.contains("inline") { x = rich_atom_block(RichAtom { id: d.fresh(), name: name.clone() }); x.path = path.to_vec() }
+                x
+            } else { return .None }
+        }
+    }
+    let x = move b
+    d.give_defaults(mut x)
+    .Some(move x)
+}
+/// Attributes a block's specs give that it lacks.
+priv fn RichDoc.give_defaults(d: RichDoc, mut b: RichBlock) {
+    let name = rich_node_name(b)
+    if d.schema.node(name) is .Some(i) {
+        for a in d.schema.nodes[i].attrs {
+            if a.default.len() == 0 { continue }
+            if b.kind is .Atom { if b.atom.get(a.name).len() == 0 { b.atom.set(a.name, a.default) } } else if b.attr(a.name).len() == 0 { rich_set_attr(mut b.attrs, a.name, a.default) }
+        }
+    }
+    for i in 0..b.runs.len() {
+        let x = std.mem.replace(mut b.runs[i].atom, .None)
+        if move x is .Some(a) {
+            let y = move a
+            if d.schema.node(y.name) is .Some(n) { for s in d.schema.nodes[n].attrs { if s.default.len() > 0 && y.get(s.name).len() == 0 { y.set(s.name, s.default) } } }
+            b.runs[i].atom = .Some(move y)
+        }
+    }
+}
+/// Takes off the marks a block's text may not have.
+priv fn RichDoc.fit_marks(d: RichDoc, mut b: RichBlock, marks: str) -> bool {
+    if marks == "_" || b.solid() { return false }
+    let any = false
+    for r in b.runs { for m in rich_marks_named(r.marks) { if !d.mark_allowed(marks, m.0) { any = true } } }
+    if !any { return false }
+    let n = b.text.len()
+    b.remark(0, n) { mut m =>
+        for x in rich_marks_named(m) { if !d.mark_allowed(marks, x.0) { let got = rich_mark_named(x.0, x.1.view_of()); if move got is .Some(t) { m.take(t) } } }
+    }
+    true
+}
+priv fn RichDoc.fix_units(mut d: RichDoc, mut k: RichKinds, story: u32, from: u64, to: u64, level: u64, holder: str, path: [RichWrap]) {
+    let rule = k.content_of(holder)
+    // Of an expression that is wrong nothing can be followed.
+    if rule is .Some(c) { if c.wrong.len() > 0 { rule = .None } }
+    let state: u32 = 0
+    let can: Vec<bool> = []
+    for n in k.names { can.push(d.can_fill(n)) }
+    let i = from
+    let end_of = to
+    while i < end_of {
+        let b = d.story(story)[i].clone()
+        let name = ""
+        let next = i + 1
+        if b.path.len() > level {
+            let w = b.path[level].clone()
+            let end = std.num.min<u64>(rich_group(d.story(story), i, level, false).1, end_of)
+            name = rich_wrap_name(w)
+            if w.is_list() {
+                let j = i
+                while j < end {
+                    let item_end = std.num.min<u64>(rich_group(d.story(story), j, level, true).1, end)
+                    let inner = b.path[0..level + 1].to_vec()
+                    inner[level].item = d.story(story)[j].path[level].item
+                    let before = d.story(story).len()
+                    d.fix_units(mut k, story, j, item_end, level + 1, rich_item_name(w), inner.view_of())
+                    let grew = d.story(story).len() - before
+                    end += grew
+                    end_of += grew
+                    j = item_end + grew
+                }
+            } else {
+                let before = d.story(story).len()
+                d.fix_units(mut k, story, i, end, level + 1, name, b.path[0..level + 1])
+                let grew = d.story(story).len() - before
+                end += grew
+                end_of += grew
+            }
+            next = end
+        } else {
+            name = rich_node_name(b)
+            let x = b.clone()
+            let changed = false
+            d.give_defaults(mut x)
+            let marks = if k.find(name) is .Some(n) { k.marks[n].clone() } else { "_" }
+            if d.fit_marks(mut x, marks) { changed = true }
+            if !rich_same_block(x, b) || changed { d.put(story, i, 1, [move x]) }
+            if b.kind is .Table {
+                for c in d.story(story)[i].cells.clone() { d.fix_units(mut k, c.story, 0, c.blocks.len(), 0, rich_cell_name(b, c), []) }
+            }
+        }
+        if rule is .Some(c) {
+            let kind = (k.find(name) ?? 0xFFFF).to_u32()
+            let got = c.step(state, kind)
+            if got is .None {
+                // Something put before it may make it fit; else a block of text becomes one that may be there.
+                let rest: Vec<u32> = []
+                let j = i
+                while j < end_of { let bj = d.story(story)[j]; let nm = if bj.path.len() > level { rich_wrap_name(bj.path[level]) } else { rich_node_name(bj) }; rest.push((k.find(nm) ?? 0xFFFF).to_u32()); j = if bj.path.len() > level { std.num.min<u64>(rich_group(d.story(story), j, level, false).1, end_of) } else { j + 1 } }
+                let fill = c.fill_before(state, rest.view_of(), true, can.view_of())
+                if move fill is .Some(f) {
+                    let blocks: Vec<RichBlock> = []
+                    for t in f { let x = d.filler(k.names[t.to_u64()], path); if move x is .Some(y) { blocks.push(move y) } }
+                    let n = blocks.len()
+                    for t in f { state = c.step(state, t) ?? state }
+                    d.put(story, i, 0, move blocks)
+                    next += n
+                    end_of += n
+                    got = c.step(state, kind)
+                } else if !b.solid() && b.path.len() <= level {
+                    for e in c.states[state.to_u64()].next {
+                        let nm = k.names[e.kind.to_u64()].clone()
+                        let made = d.filler(nm, path)
+                        if move made is .Some(m) {
+                            if !m.solid() && m.path.len() == path.len() {
+                                let x = d.story(story)[i].clone()
+                                rich_take_shape(mut x, m)
+                                x.path = path.to_vec()
+                                d.put(story, i, 1, [move x])
+                                got = .Some(e.to)
+                                break
+                            }
+                        }
+                    }
+                }
+            }
+            if got is .Some(v) { state = v }
+        }
+        i = next
+    }
+    if rule is .Some(c) {
+        if !c.ends(state) {
+            let fill = c.fill_before(state, [], true, can.view_of())
+            if move fill is .Some(f) {
+                let blocks: Vec<RichBlock> = []
+                for t in f { let x = d.filler(k.names[t.to_u64()], path); if move x is .Some(y) { blocks.push(move y) } }
+                d.put(story, end_of, 0, move blocks)
+            }
+        }
+    }
+}
+/// Content as the schema takes it: marks its blocks may not have go, attributes not given get their defaults.
+pub fn RichDoc.fit_schema(d: RichDoc, mut all: Vec<RichBlock>) {
+    for i in 0..all.len() {
+        let b = all[i].clone()
+        d.give_defaults(mut b)
+        let name = rich_node_name(b)
+        let marks = if d.schema.node(name) is .Some(n) { d.schema.nodes[n].marks.clone() } else if b.kind is .Code { "" } else { "_" }
+        let _ = d.fit_marks(mut b, marks)
+        for c in 0..b.cells.len() { let inner = std.mem.take(mut b.cells[c].blocks); d.fit_schema(mut inner); b.cells[c].blocks = move inner }
+        all[i] = move b
+    }
+}
+/// Whether `fix` can make a block of a type by itself.
+priv fn RichDoc.can_fill(d: RichDoc, name: str) -> bool {
+    match name {
+        "paragraph" | "heading" | "codeBlock" | "horizontalRule" | "blockquote" | "bulletList" | "orderedList" | "taskList" => true
+        _ => {
+            if d.kit.block(name) is .Some(_) || d.kit.box(name) is .Some(_) { return true }
+            if d.schema.node(name) is .Some(i) { for a in d.schema.nodes[i].attrs { if a.required && a.default.len() == 0 { return false } }; return true }
+            false
+        }
+    }
+}

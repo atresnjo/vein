@@ -1,0 +1,384 @@
+/// Makes what `desktop.Updates` reads: a key pair, a feed, and its signature. From where the feed is to be:
+///
+///     blood run feed.main -- key updates.key                   writes a secret key and prints the public one
+///     blood run feed.main -- feed updates.key App.app App.tar.gz URL [NOTES]
+///                                                              writes latest.json and latest.json.sig
+///
+/// URL is where the archive will be: a whole address, or its name when it lies next to the feed. An update for both
+/// kinds of Mac is one feed: the second `feed` adds to a latest.json of the same version.
+namespace feed
+
+/// What of Core Foundation reads the app's Info.plist and its program's kinds. References are addresses; it lets
+/// them go when it ends.
+extern service F {
+    fn CFDataCreate(allocator: u64, @ptr bytes: Option<[u8]>, length: i64) -> u64 = "CFDataCreate";
+    fn CFPropertyListCreateWithData(allocator: u64, data: u64, options: u64, format: u64, error: u64) -> u64 = "CFPropertyListCreateWithData";
+    fn CFGetTypeID(x: u64) -> u64 = "CFGetTypeID";
+    fn CFDictionaryGetTypeID() -> u64 = "CFDictionaryGetTypeID";
+    fn CFStringGetTypeID() -> u64 = "CFStringGetTypeID";
+    fn CFDictionaryGetValue(d: u64, key: u64) -> u64 = "CFDictionaryGetValue";
+    fn CFStringCreateWithCString(allocator: u64, text: std.ffi.CStr, encoding: u32) -> u64 = "CFStringCreateWithCString";
+    fn CFStringGetLength(s: u64) -> i64 = "CFStringGetLength";
+    fn CFStringGetCString(s: u64, @ptr mut buffer: [u8], size: i64, encoding: u32) -> bool = "CFStringGetCString";
+    fn CFURLCreateFromFileSystemRepresentation(allocator: u64, path: std.ffi.CStr, length: i64, directory: bool) -> u64 = "CFURLCreateFromFileSystemRepresentation";
+    fn CFBundleCreate(allocator: u64, url: u64) -> u64 = "CFBundleCreate";
+    fn CFBundleCopyExecutableArchitectures(bundle: u64) -> u64 = "CFBundleCopyExecutableArchitectures";
+    fn CFArrayGetCount(a: u64) -> i64 = "CFArrayGetCount";
+    fn CFArrayGetValueAtIndex(a: u64, i: i64) -> u64 = "CFArrayGetValueAtIndex";
+    fn CFNumberGetValue(n: u64, kind: i64, @ptr mut value: [i32]) -> bool = "CFNumberGetValue";
+}
+
+const UTF8: u32 = 0x0800_0100
+/// kCFNumberSInt32Type
+const SINT32: i64 = 3
+/// The program kinds a bundle tells, and the feed's names for them.
+const ARM64: i32 = 0x0100_000C
+const X86_64: i32 = 0x0100_0007
+
+pub fn main() -> u8 {
+    provide { std.Unsafe } { provide { F } { provide { std.os.Libc } { provide { std.mem.Arena } { provide { std.sys.Host } {
+        let args = std.os.args()
+        let said = if args.len() == 2 && args[0] == "key" { key(args[1]) }
+            else if (args.len() == 5 || args.len() == 6) && args[0] == "feed" { feed(args) }
+            else { "!key FILE, or feed KEY APP ARCHIVE URL [NOTES]" }
+        if said.starts_with("!") { std.sys.Stdio.eprintln("feed: ${said[1..]}"); return 1 }
+        let line = std.bytes.Bytes.new()
+        line.push_str("$said\n")
+        try { std.sys.Stdio.write_out(line.view_of())? } catch { std.sys.IoError { .. } => {} }
+        0
+    } } } } }
+}
+
+/// Writes a new secret key, readable by its owner alone, and answers the public one; or "!" and why not.
+fn key(path: str) -> str needs { std.os.Libc, std.sys.Fs, std.sys.Random } {
+    let there = std.sys.Fs.exists(path) catch { _ => false }
+    if there { return "!$path is there already" }
+    let seed = std.crypto.ed25519_keygen() catch { _ => return "!no randomness for a key" }
+    let text = std.enc.base64_str(seed[..], .Standard)
+    let fd = std.os.open(path, std.os.O_WRONLY | std.os.O_CREAT | std.os.O_EXCL, 384) catch { _ => return "!$path cannot be written" }
+    let written = try { std.os.write_all(fd, std.bytes.of_str(text))?; true } catch { std.os.Errno { .. } => false }
+    let closed = try { std.os.close(move fd)?; true } catch { std.os.Errno { .. } => false }
+    if !written || !closed { return "!$path cannot be written" }
+    let public = std.crypto.ed25519_public(seed)
+    std.enc.base64_str(public[..], .Standard)
+}
+
+/// The seed in a key file, or why there is none.
+fn seed_of(path: str, mut seed: [u8; 32]) -> str needs { std.sys.Fs } {
+    let text = std.sys.Fs.read_text(path) catch { _ => return "!$path cannot be read" }
+    let bytes = std.enc.base64_decode_vec(std.bytes.of_str(text.trim()), .Standard) catch { _ => return "!$path holds no key" }
+    if bytes.len() != 32 { return "!$path holds no key" }
+    for i in 0..32u64 { seed[i] = bytes[i] }
+    ""
+}
+
+/// A Core Foundation string as text, or "" when it is no string.
+fn text_of(s: u64) -> str needs { F, std.Unsafe } {
+    if s == 0 || F.CFGetTypeID(s) != F.CFStringGetTypeID() { return "" }
+    let size = F.CFStringGetLength(s) * 4 + 1
+    let buf: Vec<u8> = Vec.filled(size.to_u64(), 0u8)
+    if !F.CFStringGetCString(s, mut buf, size, UTF8) { return "" }
+    let n: u64 = 0
+    while n < buf.len() && buf[n] != 0 { n += 1 }
+    std.text.from_utf8_slice(buf.view_of()[..n]) catch { _ => "" }
+}
+
+fn info_string(info: u64, name: std.ffi.CStr) -> str needs { F, std.Unsafe } {
+    text_of(F.CFDictionaryGetValue(info, F.CFStringCreateWithCString(0, name, UTF8)))
+}
+
+/// Whether the app's program runs on this kind of Mac.
+fn runs(archs: u64, kind: i32) -> bool needs { F, std.Unsafe } {
+    if archs == 0 { return false }
+    for i in 0..F.CFArrayGetCount(archs) {
+        let v: [i32; 1] = [0]
+        if F.CFNumberGetValue(F.CFArrayGetValueAtIndex(archs, i), SINT32, mut v[..]) && v[0] == kind { return true }
+    }
+    false
+}
+
+/// Writes latest.json and its signature, and answers what it holds; or "!" and why not.
+fn feed(args: Vec<str>) -> str needs { F, std.Unsafe, std.mem.Arena, std.sys.Fs } {
+    let seed: [u8; 32] = [0u8; 32]
+    let bad = seed_of(args[1], mut seed)
+    if bad.len() > 0 { return bad }
+    let app = args[2]
+    let plist = std.sys.Fs.read("$app/Contents/Info.plist") catch { _ => Vec.new() }
+    let info = if plist.len() == 0 { 0u64 } else { F.CFPropertyListCreateWithData(0, F.CFDataCreate(0, .Some(plist[..]), plist.len().to_i64()), 0, 0, 0) }
+    if info == 0 || F.CFGetTypeID(info) != F.CFDictionaryGetTypeID() { return "!$app is no app" }
+    let id = info_string(info, c"CFBundleIdentifier")
+    let version = info_string(info, c"CFBundleShortVersionString")
+    let program = info_string(info, c"CFBundleExecutable")
+    if id.len() == 0 || version.len() == 0 || program.len() == 0 { return "!$app is no app" }
+    let archive = std.sys.Fs.read(args[3]) catch { _ => return "!${args[3]} cannot be read" }
+
+    let j = Json { nodes: Vec.new() }
+    let asset = j.object()
+    j.put(asset, "url", j.string(args[4]))
+    j.put(asset, "sha256", j.string(std.enc.hex_str(std.crypto.sha256(archive.view_of())[..])))
+    j.put(asset, "size", j.number("${archive.len()}"))
+
+    // The platforms of the feed there already when it is of this version.
+    let platforms = j.object()
+    let was_text = std.sys.Fs.read_text("latest.json") catch { _ => "" }
+    if was_text.len() > 0 {
+        let p = Parser { s: was_text, at: 0, ok: true }
+        let was = p.value(mut j)
+        p.space()
+        if p.ok && p.at == p.s.len() && j.nodes[was].kind == OBJECT {
+            let v = j.field(was, "version")
+            if v != NONE && j.nodes[v].kind == STRING && j.nodes[v].text == version {
+                let had = j.field(was, "platforms")
+                if had != NONE && j.nodes[had].kind == OBJECT { platforms = had }
+            }
+        }
+    }
+    let name = std.ffi.CStr.from_str(app) catch { _ => return "!$app is no app" }
+    let bundle = F.CFBundleCreate(0, F.CFURLCreateFromFileSystemRepresentation(0, name, app.len().to_i64(), true))
+    let archs = if bundle == 0 { 0u64 } else { F.CFBundleCopyExecutableArchitectures(bundle) }
+    if runs(archs, ARM64) { j.put(platforms, "macos-aarch64", asset) }
+    if runs(archs, X86_64) { j.put(platforms, "macos-x86_64", asset) }
+    if j.nodes[platforms].keys.len() == 0 { return "!$program runs on no Mac" }
+    let top = j.object()
+    j.put(top, "id", j.string(id))
+    j.put(top, "version", j.string(version))
+    j.put(top, "platforms", platforms)
+    if args.len() == 6 { j.put(top, "notes", j.string(args[5])) }
+
+    let manifest = std.bytes.Bytes.new()
+    j.write(mut manifest, top, 0)
+    let bytes = manifest.view_of()
+    let copy: Vec<u8> = Vec.new()
+    for b in bytes { copy.push(b) }
+    try { std.sys.Fs.write("latest.json", copy)? } catch { std.sys.IoError { .. } => { return "!latest.json cannot be written" } }
+    // The signature is of these words first, so that it means nothing for any other file.
+    let message = std.bytes.Bytes.with_capacity(bytes.len() + 32)
+    message.push_str("vein-updater-manifest"); message.push_byte(0); message.push_bytes(bytes)
+    let signature = std.crypto.ed25519_sign_bytes(seed, message.view_of())
+    try { std.sys.Fs.write("latest.json.sig", std.bytes.of_str(std.enc.base64_str(signature[..], .Standard)))? } catch { std.sys.IoError { .. } => { return "!latest.json.sig cannot be written" } }
+    let names = j.sorted_keys(platforms)
+    let shown = ""
+    for i in 0..names.len() { if i > 0 { shown.push(", ") }; shown.push(j.nodes[platforms].keys[names[i]]) }
+    "$id $version: $shown"
+}
+
+// JSON, as Foundation's JSONSerialization reads it and writes it pretty, with sorted keys and slashes as they are.
+
+const NULL: u8 = 0
+const BOOL: u8 = 1
+const NUMBER: u8 = 2
+const STRING: u8 = 3
+const ARRAY: u8 = 4
+const OBJECT: u8 = 5
+const NONE: u64 = 0xFFFF_FFFF_FFFF_FFFF
+
+/// A value: its kind, its text (a string's, a number's as written, "true" or "false"), and its items, with their keys
+/// in an object.
+struct Node { priv kind: u8, priv text: str, priv kids: Vec<u64>, priv keys: Vec<str> }
+struct Json { priv nodes: Vec<Node> }
+
+fn Json.add(mut j_: Json, kind: u8, text: str) -> u64 {
+    j_.nodes.push(Node { kind, text: text.clone(), kids: Vec.new(), keys: Vec.new() })
+    j_.nodes.len() - 1
+}
+fn Json.object(mut j_: Json) -> u64 { j_.add(OBJECT, "") }
+fn Json.string(mut j_: Json, s: str) -> u64 { j_.add(STRING, s) }
+fn Json.number(mut j_: Json, s: str) -> u64 { j_.add(NUMBER, s) }
+
+/// Sets a key of an object; a later value of a key replaces the earlier.
+fn Json.put(mut j_: Json, o: u64, key: str, v: u64) {
+    for i in 0..j_.nodes[o].keys.len() { if j_.nodes[o].keys[i] == key { j_.nodes[o].kids[i] = v; return } }
+    j_.nodes[o].keys.push(key.clone())
+    j_.nodes[o].kids.push(v)
+}
+fn Json.field(j_: Json, o: u64, key: str) -> u64 {
+    for i in 0..j_.nodes[o].keys.len() { if j_.nodes[o].keys[i] == key { return j_.nodes[o].kids[i] } }
+    NONE
+}
+
+fn before(a: str, b: str) -> bool {
+    let n = std.num.min(a.len(), b.len())
+    for i in 0..n { if a.byte(i) != b.byte(i) { return a.byte(i) < b.byte(i) } }
+    a.len() < b.len()
+}
+/// The places of an object's keys, in their order.
+fn Json.sorted_keys(j_: Json, o: u64) -> Vec<u64> {
+    let out: Vec<u64> = Vec.new()
+    for i in 0..j_.nodes[o].keys.len() {
+        out.push(i)
+        let k = out.len() - 1
+        while k > 0 && before(j_.nodes[o].keys[out[k]], j_.nodes[o].keys[out[k - 1]]) {
+            let t = out[k]; out[k] = out[k - 1]; out[k - 1] = t
+            k -= 1
+        }
+    }
+    out
+}
+
+fn indent(mut b: std.bytes.Bytes, depth: u64) { for _ in 0..depth { b.push_str("  ") } }
+
+fn quote(mut b: std.bytes.Bytes, s: str) {
+    let digits: [u8; 16] = [48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 97, 98, 99, 100, 101, 102]
+    b.push_byte(34)
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c == 34 { b.push_str("\\\"") }
+        else if c == 92 { b.push_str("\\\\") }
+        else if c == 10 { b.push_str("\\n") }
+        else if c == 13 { b.push_str("\\r") }
+        else if c == 9 { b.push_str("\\t") }
+        else if c == 8 { b.push_str("\\b") }
+        else if c == 12 { b.push_str("\\f") }
+        else if c < 0x20 { b.push_str("\\u00"); b.push_byte(digits[(c >> 4).to_u64()]); b.push_byte(digits[(c & 15).to_u64()]) }
+        else { b.push_byte(c) }
+    }
+    b.push_byte(34)
+}
+
+fn Json.write(j_: Json, mut b: std.bytes.Bytes, v: u64, depth: u64) {
+    let kind = j_.nodes[v].kind
+    if kind == NULL { b.push_str("null") }
+    else if kind == BOOL || kind == NUMBER { b.push_str(j_.nodes[v].text) }
+    else if kind == STRING { quote(mut b, j_.nodes[v].text) }
+    else {
+        let object = kind == OBJECT
+        b.push_str(if object { "{\n" } else { "[\n" })
+        let order: Vec<u64> = if object { j_.sorted_keys(v) } else { Vec.new() }
+        if !object { for i in 0..j_.nodes[v].kids.len() { order.push(i) } }
+        if order.len() == 0 { b.push_str("\n") }
+        for i in 0..order.len() {
+            indent(mut b, depth + 1)
+            if object { quote(mut b, j_.nodes[v].keys[order[i]]); b.push_str(" : ") }
+            j_.write(mut b, j_.nodes[v].kids[order[i]], depth + 1)
+            b.push_str(if i + 1 < order.len() { ",\n" } else { "\n" })
+        }
+        indent(mut b, depth)
+        b.push_str(if object { "}" } else { "]" })
+    }
+}
+
+struct Parser { priv s: str, priv at: u64, priv ok: bool }
+
+fn Parser.space(mut p_: Parser) {
+    while p_.at < p_.s.len() {
+        let c = p_.s.byte(p_.at)
+        if c != 32 && c != 9 && c != 10 && c != 13 { return }
+        p_.at += 1
+    }
+}
+fn Parser.peek(p_: Parser) -> u8 { if p_.at < p_.s.len() { p_.s.byte(p_.at) } else { 0 } }
+fn Parser.word(mut p_: Parser, w: str) -> bool {
+    if p_.at + w.len() > p_.s.len() || p_.s[p_.at..p_.at + w.len()] != w { p_.ok = false; return false }
+    p_.at += w.len()
+    true
+}
+
+fn hex4(s: str, at: u64) -> u64 {
+    if at + 4 > s.len() { return NONE }
+    let v: u64 = 0
+    for i in at..at + 4 {
+        let c = s.byte(i)
+        let d = if c >= 48 && c <= 57 { c - 48 } else if c >= 97 && c <= 102 { c - 87 } else if c >= 65 && c <= 70 { c - 55 } else { return NONE }
+        v = v * 16 + d.to_u64()
+    }
+    v
+}
+fn put_utf8(mut b: std.bytes.Bytes, c: u64) {
+    if c < 0x80 { b.push_byte(c.to_u8()) }
+    else if c < 0x800 { b.push_byte((0xC0 | c >> 6).to_u8()); b.push_byte((0x80 | c & 63).to_u8()) }
+    else if c < 0x1_0000 { b.push_byte((0xE0 | c >> 12).to_u8()); b.push_byte((0x80 | (c >> 6) & 63).to_u8()); b.push_byte((0x80 | c & 63).to_u8()) }
+    else { b.push_byte((0xF0 | c >> 18).to_u8()); b.push_byte((0x80 | (c >> 12) & 63).to_u8()); b.push_byte((0x80 | (c >> 6) & 63).to_u8()); b.push_byte((0x80 | c & 63).to_u8()) }
+}
+
+fn Parser.string(mut p_: Parser) -> str {
+    let b = std.bytes.Bytes.new()
+    p_.at += 1
+    while p_.ok {
+        if p_.at >= p_.s.len() { p_.ok = false; break }
+        let c = p_.s.byte(p_.at)
+        p_.at += 1
+        if c == 34 { break }
+        if c < 0x20 { p_.ok = false; break }
+        if c != 92 { b.push_byte(c); continue }
+        let e = p_.peek()
+        p_.at += 1
+        if e == 34 || e == 92 || e == 47 { b.push_byte(e) }
+        else if e == 98 { b.push_byte(8) } else if e == 102 { b.push_byte(12) } else if e == 110 { b.push_byte(10) }
+        else if e == 114 { b.push_byte(13) } else if e == 116 { b.push_byte(9) }
+        else if e == 117 {
+            let u = hex4(p_.s, p_.at)
+            if u == NONE { p_.ok = false; break }
+            p_.at += 4
+            if u >= 0xD800 && u < 0xDC00 && p_.at + 6 <= p_.s.len() && p_.s.byte(p_.at) == 92 && p_.s.byte(p_.at + 1) == 117 {
+                let low = hex4(p_.s, p_.at + 2)
+                if low != NONE && low >= 0xDC00 && low < 0xE000 { p_.at += 6; put_utf8(mut b, 0x1_0000 + ((u - 0xD800) << 10) + (low - 0xDC00)); continue }
+            }
+            if u >= 0xD800 && u < 0xE000 { p_.ok = false; break }
+            put_utf8(mut b, u)
+        } else { p_.ok = false; break }
+    }
+    b.to_str() catch { _ => { p_.ok = false; "" } }
+}
+
+/// One value into `j`, and its place; `ok` turns false on what is no JSON.
+fn Parser.value(mut p_: Parser, mut j: Json) -> u64 {
+    p_.space()
+    let c = p_.peek()
+    if c == 123 {
+        let o = j.object()
+        p_.at += 1
+        p_.space()
+        if p_.peek() == 125 { p_.at += 1; return o }
+        while p_.ok {
+            p_.space()
+            if p_.peek() != 34 { p_.ok = false; break }
+            let k = p_.string()
+            p_.space()
+            if p_.peek() != 58 { p_.ok = false; break }
+            p_.at += 1
+            let v = p_.value(mut j)
+            j.put(o, k, v)
+            p_.space()
+            let next = p_.peek()
+            p_.at += 1
+            if next == 125 { break }
+            if next != 44 { p_.ok = false }
+        }
+        return o
+    }
+    if c == 91 {
+        let a = j.add(ARRAY, "")
+        p_.at += 1
+        p_.space()
+        if p_.peek() == 93 { p_.at += 1; return a }
+        while p_.ok {
+            let v = p_.value(mut j)
+            j.nodes[a].kids.push(v)
+            p_.space()
+            let next = p_.peek()
+            p_.at += 1
+            if next == 93 { break }
+            if next != 44 { p_.ok = false }
+        }
+        return a
+    }
+    if c == 34 { let s = p_.string(); return j.string(s) }
+    if c == 116 { p_.word("true"); return j.add(BOOL, "true") }
+    if c == 102 { p_.word("false"); return j.add(BOOL, "false") }
+    if c == 110 { p_.word("null"); return j.add(NULL, "") }
+    let from = p_.at
+    if p_.peek() == 45 { p_.at += 1 }
+    let digits = p_.at
+    while p_.peek() >= 48 && p_.peek() <= 57 { p_.at += 1 }
+    if p_.at == digits { p_.ok = false; return j.add(NULL, "") }
+    if p_.peek() == 46 { p_.at += 1; let f = p_.at; while p_.peek() >= 48 && p_.peek() <= 57 { p_.at += 1 }; if p_.at == f { p_.ok = false } }
+    if p_.peek() == 101 || p_.peek() == 69 {
+        p_.at += 1
+        if p_.peek() == 43 || p_.peek() == 45 { p_.at += 1 }
+        let f = p_.at
+        while p_.peek() >= 48 && p_.peek() <= 57 { p_.at += 1 }
+        if p_.at == f { p_.ok = false }
+    }
+    let t = p_.s[from..p_.at].clone()
+    j.number(t)
+}

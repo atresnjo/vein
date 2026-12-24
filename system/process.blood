@@ -1,0 +1,114 @@
+/// Programs that run for as long as a view describes them, and what they write as they write it. On the Mac; on iOS they
+/// answer that there are none. For a short one whose whole output is wanted there is `Cmds.exec`.
+///
+///     system.spawn(mut v, "log", "git", ["log", "--oneline"], [], system.Program { lines: true }) { e => match e {
+///         .Output(line) => .Line(std.text.from_utf8_lossy(line))
+///         _ => .Nothing
+///     } }
+///
+/// At most 32 run at once. With all they started in their session they end with the view, its key or its arguments: they
+/// are asked to, and after a quarter of a second made to. When the app itself ends they end at once.
+namespace system
+
+/// How a program runs.
+@derive(Copy)
+pub struct Program {
+    /// The folder it runs in; "" is the user's home.
+    cwd: view str = no_text()
+    /// Output comes line by line, without the line's end: a message each. No line is longer than 8 MiB.
+    lines: bool = false
+    /// It can be written to with `write_to`. Without this its input is empty.
+    input: bool = false
+    /// It runs in a terminal of so many columns and rows, which has input and one output. Another size resizes it.
+    terminal: Option<(u32, u32)> = .None
+    /// After so many milliseconds it is ended; 0 is never.
+    timeout: u32 = 0
+    /// Another number runs it anew.
+    again: u32 = 0
+}
+
+@derive(Copy)
+pub enum Run {
+    Started { pid: u32 }
+    /// What it wrote to its output, and to its errors. A piece may end inside a character; a line never does.
+    Output([u8])
+    Error([u8])
+    /// It ended, and this is the last of it: with its code, or by a signal such as "SIGTERM". `why` is `.Done` when it did
+    /// so by itself, `.TimedOut` after its time, and `.Failed` after a line that was too long; `words` say so.
+    Ended { code: Option<u32>, signal: [u8], why: Outcome, words: [u8] }
+    /// It did not start: `.Nothing` when there is no such program or folder, `.Denied` when it may not run, and
+    /// `.Unsupported` on iOS.
+    Lost { why: Outcome, words: [u8] }
+    /// It does not read: more than 1 MiB waits, and what was written now was left out.
+    Behind
+}
+
+/// Runs `command` with `args`, without a shell. `command` is the path of a program or a name in `PATH`; "" is the user's own
+/// shell, as a terminal starts it. `env` has names and values beyond the app's own environment. `key` is also its name for
+/// `write_to` and the others, so no two programs share one.
+@inline
+pub fn spawn<Msg>(mut v: vein.View<Msg>, key: str, command: str, args: [str], env: [(str, str)], how: Program, to: Run -> Msg) {
+    let i = vein.put(mut v, key, vein.K_LISTEN, .Leaf, vein.Style {})
+    vein.say(mut v, i, "program")
+    v.frame.nodes[i].id ^= vein.key_hash("program") << 1
+    let at = v.frame.data.len()
+    put_program(mut v.frame.data, key, command, args, env, how)
+    vein.native_done(mut v, i, at)
+    if v.ev == .Custom && v.target == v.frame.nodes[i].id {
+        let from: u64 = 0
+        loop {
+            let m = to(run_heard(v.ev_code, v.ev_body.view_of(), how.lines, mut from))
+            v.queue.push(move m)
+            if from >= v.ev_body.len() { break }
+        }
+    }
+}
+/// Bytes: columns and rows of its terminal, 0 without one; then what makes it another program: the key, command, arguments,
+/// folder, environment, whether it has input and lines, its time, and the number it runs for.
+pub fn put_program(mut o: std.bytes.Bytes, key: str, command: str, args: [str], env: [(str, str)], how: Program) {
+    let size = how.terminal ?? (0, 0)
+    vein.put_u32(mut o, size.0); vein.put_u32(mut o, size.1)
+    vein.put_bool(mut o, how.terminal.is_some())
+    vein.put_str(mut o, key); vein.put_str(mut o, command)
+    put_list(mut o, args)
+    vein.put_str(mut o, how.cwd)
+    put_headers(mut o, env)
+    vein.put_bool(mut o, how.lines); vein.put_bool(mut o, how.input)
+    vein.put_u32(mut o, how.timeout); vein.put_u32(mut o, how.again)
+}
+/// Reads an event from `at` on, which moves past what was read: with `lines` a piece of output holds several.
+pub fn run_heard(code: u32, b: [u8], lines: bool, mut at: u64) -> Run from { b } {
+    if lines && code == 6751 { return .Output(part(b, mut at)) }
+    if lines && code == 6752 { return .Error(part(b, mut at)) }
+    let got = match code {
+        6750 => .Started { pid: vein.get_u32(b, 0) }
+        6751 => .Output(b)
+        6752 => .Error(b)
+        6753 => {
+            let has = part_bool(b, mut at)
+            let code = part_u32(b, mut at)
+            let signal = part(b, mut at)
+            let why = outcome_of(part_u32(b, mut at))
+            .Ended { code: if has { .Some(code) } else { .None }, signal, why, words: part(b, mut at) }
+        }
+        6755 => .Behind
+        _ => { let why = outcome_of(part_u32(b, mut at)); .Lost { why, words: part(b, mut at) } }
+    }
+    at = b.len()
+    got
+}
+
+/// Writes to the input of the program with this key, in order.
+pub fn write_to<Msg>(mut c: vein.Cmds<Msg>, key: str, bytes: [u8]) { c.tell("program.write") { mut o => vein.put_str(mut o, key); vein.blob(mut o, bytes) } }
+/// Its input ends once what was written is read. In a terminal this is what Control-D does.
+pub fn end_input<Msg>(mut c: vein.Cmds<Msg>, key: str) { c.tell("program.end") { mut o => vein.put_str(mut o, key) } }
+
+@derive(Copy, Eq)
+pub enum Signal { Hangup, Interrupt, Quit, Kill, Terminate, Pause, Resume, User1, User2 }
+/// Sends a signal to the program and what runs in its group.
+pub fn signal<Msg>(mut c: vein.Cmds<Msg>, key: str, s: Signal) {
+    let n: u32 = match s { .Hangup => 1, .Interrupt => 2, .Quit => 3, .Kill => 9, .Terminate => 15, .Pause => 17, .Resume => 19, .User1 => 30, .User2 => 31 }
+    c.tell("program.signal") { mut o => vein.put_str(mut o, key); vein.put_u32(mut o, n) }
+}
+/// Ends it and all it started, as when its view goes; `.Ended` follows.
+pub fn end_program<Msg>(mut c: vein.Cmds<Msg>, key: str) { c.tell("program.stop") { mut o => vein.put_str(mut o, key) } }

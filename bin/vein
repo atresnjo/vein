@@ -1,0 +1,900 @@
+#!/bin/sh
+# vein: build, run and package apps written in Blood with native views.
+set -eu
+ROOT=$(cd "$(dirname "$0")/.." && pwd -P)
+PATH="$HOME/.blood/bin:$PATH"; export PATH
+BLOOD=0.0.19 # the version this framework is written for
+die() { echo "vein: $*" >&2; exit 1; }
+usage() {
+  cat <<'U'
+usage: vein <command> <app> [--ios | --device] [--dev] [--fps]
+  new NAME        start an app in apps/NAME
+  dev APP         run it and show every save in the running app (--ios: on the booted simulator)
+  run APP         build and open it (--ios: on the booted simulator; --device: on a connected iPhone)
+  build APP       build the .app bundle and print its path
+  library APP     an .xcframework that shows the app in a view of another Mac app (--ios: of an iPhone app)
+  package APP     a signed, notarized .dmg (--zip: a .zip; --ios: a signed .ipa)
+  test [APP]      run all tests, or an app's
+  host            check the Blood of the host, for the Mac and iOS
+  script APP F    build, then drive the app offscreen with the script F
+  check [APP]     build the Gallery (or APP) for development, open each page of apps/APP/checks offscreen, do its steps
+                  and check what it shows (--ios: in the booted simulator, also right to left and with Reduce Motion)
+  doctor [APP]    check the tools, and what signing APP needs
+With --fps, dev and run start the app with the performance monitor on: as a panel, as a pill (--fps=collapsed), or only
+in the log (--fps=hidden).
+VEIN_SIM and VEIN_DEVICE pick another simulator or device by its identifier.
+U
+  exit "${1:-0}"
+}
+[ $# -gt 0 ] || usage 2
+cmd=$1; shift
+guest="" # set while building a framework
+app=""; script=""; where=mac; mode=""; pack=dmg; fps=""
+for a in "$@"; do
+  case $a in
+    --ios) where=sim ;; --device) where=device ;; --dev) mode=--dev ;; --zip) pack=zip ;;
+    --fps) fps=1 ;; --fps=collapsed | --fps=hidden) fps=${a#--fps=} ;;
+    -h | --help) usage ;;
+    -*) die "unknown option $a" ;;
+    *) if [ -z "$app" ]; then app=$a; else script=$a; fi ;;
+  esac
+done
+if [ -n "$fps" ]; then
+  case $cmd in run | dev) ;; *) die "--fps is for run and dev" ;; esac
+  export VEIN_FPS="$fps" SIMCTL_CHILD_VEIN_FPS="$fps" DEVICECTL_CHILD_VEIN_FPS="$fps" # simctl and devicectl hand theirs on as the first
+fi
+cd "$ROOT"
+
+# What an app's vein.conf may set. For signing, the environment wins: VEIN_TEAM and so on.
+conf() {
+  [ -f "apps/$app/vein.conf" ] || die "no apps/$app/vein.conf"
+  NAME=$app ID=io.github.atresnjo.vein.$app VERSION=0.1.0 BUILD=1 WIDTH=1000 HEIGHT=680 MIN_WIDTH=480 MIN_HEIGHT=360 CATEGORY=public.app-category.utilities TOOLKIT=vein SCHEMES= USES= PLIST=
+  TEAM= MAC_IDENTITY= IOS_IDENTITY= PROFILE= NOTARY=
+  . "./apps/$app/vein.conf"
+  TEAM=${VEIN_TEAM:-$TEAM} MAC_IDENTITY=${VEIN_MAC_IDENTITY:-$MAC_IDENTITY} IOS_IDENTITY=${VEIN_IOS_IDENTITY:-$IOS_IDENTITY} PROFILE=${VEIN_PROFILE:-$PROFILE} NOTARY=${VEIN_NOTARY:-$NOTARY}
+  out="build/$app-$where"; [ "$mode" != --dev ] || out="$out-dev"
+  mkdir -p "$out"
+  bundle="$out/$NAME.app"
+  if [ -n "$guest" ]; then
+    module=$(printf %s "$NAME" | tr -cd 'A-Za-z0-9_'); case $module in "" | [0-9]*) module="App$module" ;; esac
+    out="$out-library"; mkdir -p "$out"; bundle="$out/$module.framework"
+  fi
+  side=ios; [ $where != mac ] || side=mac
+}
+
+# The folders of a package and of those it uses, by name. Packages that come with Blood have none here.
+uses() {
+  for p in "$@"; do
+    d=$p; [ -f "$d/package.blood" ] || d="apps/$p"
+    [ -f "$d/package.blood" ] || continue
+    case " $seen " in *" $d "*) continue ;; esac
+    seen="$seen $d"
+    uses $(tr '}' '\n' < "$d/package.blood" | sed -n 's/.*Dep {.*name: "\([^"]*\)".*/\1/p')
+  done
+}
+
+# Whether FILE is there and nothing in PLACES is newer.
+fresh() {
+  file=$1; shift
+  [ -e "$file" ] && [ -z "$(find "$@" -newer "$file" 2>/dev/null | head -1)" ]
+}
+# Puts NEW in the place of FILE, unless they are the same.
+put() { if cmp -s "$1" "$2"; then rm "$1"; else mv "$1" "$2"; fi; }
+
+plist() { # key type value
+  printf '  <key>%s</key><%s>%s</%s>\n' "$1" "$2" "$(printf %s "$3" | sed 's/&/\&amp;/g; s/</\&lt;/g')" "$2"
+}
+
+# Blood lets a newer build in this workspace cut an older one short, so builds of several apps take turns.
+turn() {
+  perl -MFcntl=:flock -e 'open my $turn, ">>", "build/turn" or die; flock $turn, LOCK_EX; my $s = system @ARGV; exit($s & 127 ? 1 : $s >> 8)' blood build "$@"
+}
+
+# Puts together the package `host` of one system in the folder $1: host/shared, host/$2, and the parts named in $3, or
+# all of them for `*`. host/load.blood is written here: it calls the `load` of every file.
+stage() {
+  mkdir -p "$1/host"
+  if [ "$3" = "*" ]; then parts=""; else parts="--exclude=/*/*/use/*"; fi
+  set -f
+  for u in $3; do [ "$u" = "*" ] || parts="--include=/shared/*/use/$u.blood --include=/$2/*/use/$u.blood $parts"; done
+  rsync -a --delete --include='*/' --include='*.blood' --exclude='*' objc apple "$1/"
+  if [ $2 = mac ]; then other=ios; else other=mac; fi
+  rsync -a --delete --exclude=/load.blood --exclude=/added.blood --exclude=/$other $parts --include='*/' --include='*.blood' --exclude='*' host/ "$1/host/"
+  set +f
+  # Each op of an `Add` calls a C function of its own, `vein_add_<op>`, which hands the op's letters to objc.add_shaped:
+  # a development run checks them against what Apple declares (objc/check.blood).
+  added=$(grep -rl '= "vein_add_method";' "$1/objc" "$1/host" || true)
+  [ -z "$added" ] || perl -pi -e 's/^(\s*fn ([a-z]+)\(.*)= "vein_add_method";$/$1= "vein_add_$2";/' $added
+  {
+    printf 'namespace host.added\n\n// Written by bin/vein: one export for each shape of a method, see objc/check.blood.\n'
+    grep -rhoE '= "vein_add_[a-z]+";' "$1/objc" "$1/host" | sed 's/= "vein_add_\([a-z]*\)";/\1/' | LC_ALL=C sort -u | while read -r op; do
+      printf '@export("vein_add_%s") pub fn add_%s(c: Option<objc.Id>, name: std.ffi.CStr, imp: u64) { provide { std.Unsafe, std.mem.Arena } { provide { objc.Rt } { objc.add_shaped(c, name, imp, "%s") } } }\n' $op $op $op
+    done
+  } > "$1/added.new"; put "$1/added.new" "$1/host/added.blood"
+  echo 'Workspace { members: ["host", "objc", "apple"] }' > "$1/workspace.new"; put "$1/workspace.new" "$1/workspace.blood"
+  {
+    printf 'namespace host\n\n@export("vein_host_load") pub fn vein_host_load() { provide { std.Unsafe } { provide { host.side.All } { load() } } }\n\n'
+    printf 'fn load() needs { host.side.All, std.Unsafe } {\n    if !objc.first("host") { return }\n    objc.start()\n'
+    # The base classes first: others are made from them, or give them methods.
+    (cd "$1/host" && echo $2/base.blood && find shared -name '*.blood' | LC_ALL=C sort && find $2 -name '*.blood' ! -path $2/base.blood | LC_ALL=C sort) | while IFS= read -r f; do
+      if grep -q '^pub fn load()' "$1/host/$f"; then sed -n 's/^namespace \([a-z0-9_.]*\).*/    \1.load()/p' "$1/host/$f" | head -1; fi
+    done
+    echo '    objc.checked()'
+    echo '}'
+  } > "$1/load.new"; put "$1/load.new" "$1/host/load.blood"
+}
+
+# Checks the host's Blood for both systems, with every part, without building anything.
+check_host() {
+  for side in mac ios; do
+    kept="build/host-check/$side"; stage "$kept" $side "*"
+    (cd "$kept" && blood check host) > "$kept.said" 2>&1 & eval "$side=\$!"
+  done
+  failed=0
+  for side in mac ios; do eval "wait \$$side" || failed=1; sed "s/^/$side: /" "build/host-check/$side.said"; done
+  return $failed
+}
+
+# The host as one library, $kept/libhost.a. Its exports are those of one package only, so the files of this system are
+# put together into one, with the parts the app names in USES and a list of what to load; see docs/blood-host.md. Its
+# runtime is its own, beside the app's, and stays inside, but for the place a trap goes back to, which host/shared/dev.blood
+# looks for. A trap in it ends the app.
+kept="" # set by `build`
+blood_host() { # always as a job of its own
+  exec 9> "$kept/turn"; perl -MFcntl=:flock -e 'open my $turn, ">&=9" or die; flock $turn, LOCK_EX' # builds of several apps make the same
+  find host/shared host/$side -name '*.blood' > "$kept/files.new"; put "$kept/files.new" "$kept/files" # one that is gone counts too
+  if fresh "$kept/libhost.a" host/package.blood "$kept/files" $(cat "$kept/files") objc apple "$(command -v blood)" "$HOME/.blood/default" bin/vein; then return; fi
+  touch "$kept/began"
+  stage "$kept" $side "$USES"
+  (cd "$kept" && blood build host --emit staticlib --target "$blood" -o host.a) >&2 9>&- || return 1
+  case $where in mac) made="macos 15.0" ;; sim) made="ios-simulator 17.0" ;; device) made="ios 17.0" ;; esac
+  xcrun ld -r -arch arm64 -platform_version $made "$(xcrun --sdk $sdk --show-sdk-version)" -syslibroot "$(xcrun --sdk $sdk --show-sdk-path)" -all_load "$kept/host.a" \
+    -alias _vein_trapped __longjmp -unexported_symbol __longjmp -unexported_symbol '_blood_*' -alias ___blood_export_jmp _vein_host_jmp -o "$kept/host.new" >&2 || return 1
+  xcrun libtool -static -o "$kept/libhost.new" "$kept/host.new" >&2 || return 1
+  rm "$kept/host.new"; touch -r "$kept/began" "$kept/libhost.new"; mv "$kept/libhost.new" "$kept/libhost.a"
+}
+
+# Lets reloaded code use the runtime inside the app: clears the "private" mark of its symbols in an archive.
+OPEN='
+  my $at = 8;
+  while ($at + 60 <= length $_) {
+    my ($name, $size) = (substr($_, $at, 16), substr($_, $at + 48, 10) + 0);
+    my $o = $at + 60 + ($name =~ m{^#1/(\d+)} ? $1 : 0);
+    if (substr($_, $o, 4) eq "\xcf\xfa\xed\xfe" && index(substr($_, $o, $size), "\0_blood_cdylib_last_trap\0") > 0) {
+      my ($c, $commands) = ($o + 32, unpack("V", substr($_, $o + 16, 4)));
+      for my $i (1 .. $commands) {
+        my ($kind, $length, $symbols, $count) = unpack("V4", substr($_, $c, 16));
+        if ($kind == 2) { for my $s (0 .. $count - 1) { my $t = $o + $symbols + 16 * $s + 4; substr($_, $t, 1) = chr(ord(substr($_, $t, 1)) & 0xef); } }
+        $c += $length;
+      }
+      $found = 1;
+    }
+    $at += 60 + $size + $size % 2;
+  }
+  END { exit !$found }'
+
+build() {
+  case $where in
+    mac) sdk=macosx; target=arm64-apple-macos15.0; blood=$target; bin="$bundle/Contents/MacOS"; res="$bundle/Contents/Resources"; info="$bundle/Contents/Info.plist" ;;
+    sim) sdk=iphonesimulator; target=arm64-apple-ios17.0-simulator; blood=ios-sim-arm64; bin=$bundle; res=$bundle; info="$bundle/Info.plist" ;;
+    device) sdk=iphoneos; target=arm64-apple-ios17.0; blood=ios-arm64; bin=$bundle; res=$bundle; info="$bundle/Info.plist" ;;
+  esac
+  exe="$bin/$app"; lib="$out/libapp.a"
+  if [ -n "$guest" ]; then
+    [ "$TOOLKIT" != ui ] || die "$app has no Vein views to show in another app"
+    bin=$bundle; res=$bundle; info="$bundle/Info.plist"; found="@rpath/$module.framework/$module"
+    if [ $where = mac ]; then bin="$bundle/Versions/A"; res="$bin/Resources"; info="$res/Info.plist"; found="@rpath/$module.framework/Versions/A/$module"; fi
+    exe="$bin/$module"
+  fi
+  mkdir -p "$bin" "$res"
+  [ "$TOOLKIT" != ui ] || [ $where = mac ] || die "$app is for the Mac"
+
+  seen=""; uses "$app"
+  texts
+  if [ "$TOOLKIT" != ui ]; then # beside the app's own Blood
+    kept="build/host-$where/blood$(printf %s "$USES" | tr -s ' ' '\n' | sort | sed '/./s/^/-/' | tr -d '\n')"; mkdir -p "$kept"
+    blood_host & host_job=$!
+  fi
+  # 64 zeros where the package `objc` begins to keep what lasts as long as the app.
+  [ -s build/zeros ] || head -c 64 /dev/zero > build/zeros
+  ground='-Wl,-sectcreate,__DATA,__vein,build/zeros -Wl,-alias,section$start$__DATA$__vein,_vein_ground'
+  # Blood, when a source or the compiler changed. What is saved while it builds counts for the next time.
+  if [ ! -e "$lib" ] || ! fresh "$out/blood" $seen workspace.blood package.lock "$(command -v blood)" "$HOME/.blood/default" bin/vein; then
+    touch "$out/began"
+    if [ "$TOOLKIT" = ui ]; then # an app on Blood's own `ui` is a program by itself
+      # Blood links it, and lets no package name such flags, so clang reads them from its variable. BLOOD_DIRECT_LD=0: else Blood
+      # links with what clang once told it, which it keeps for all projects on this Mac.
+      (export BLOOD_DIRECT_LD=0 CCC_OVERRIDE_OPTIONS="+${ground% *} +${ground#* }"; turn "$app.main" ${mode:---release} -o "$lib" >&2)
+    else
+      turn "$app" --emit staticlib --target "$blood" $mode -o "$lib" >&2
+    fi
+    mv "$out/began" "$out/blood"
+  fi
+
+  if [ "$TOOLKIT" = ui ]; then
+    if ! fresh "$exe" "$lib"; then cp "$lib" "$exe.new"; mv "$exe.new" "$exe"; fi
+  else
+    wait $host_job || die "the host did not compile"
+    # An app begins at `main_c` of host/mac/main.blood or host/ios/main.blood. Blood keeps the name `main` for itself.
+    small="-dead_strip -Wl,-x"; begin="-Wl,-e,_vein_main"; lists=""
+    if [ -n "$guest" ]; then
+      # Only what the header names is seen from outside.
+      begin="-dynamiclib -install_name $found"
+      for f in $(told | sed -n 's/.*\(Vein[A-Za-z]*\)(.*;$/\1/p'); do begin="$begin -Wl,-exported_symbol,_$f"; done
+    fi
+    if [ "$mode" = --dev ]; then
+      # The section tells host/shared/dev.blood that it may put new code in the app's place. No other build has it.
+      small="-Wl,-sectcreate,__DATA,__vein_dev,build/zeros"
+      if ! fresh "$out/libdev.a" "$lib" bin/vein; then
+        perl -0777 -pe "$OPEN" "$lib" > "$out/libdev.new" || die "Blood's runtime is not where it was; this vein needs Blood $BLOOD"
+        mv "$out/libdev.new" "$out/libdev.a"
+      fi
+      lib="$out/libdev.a"
+    fi
+    if [ $where = sim ] && [ -z "$guest" ]; then
+      # The simulator looks for them in the program itself. Without them it lets no app keep a secret.
+      may -c "Add :application-identifier string $ID"
+      lists="$out/rights.plist"; small="$small -Wl,-sectcreate,__TEXT,__entitlements,$out/rights.plist"
+    fi
+    if ! fresh "$exe" "$lib" "$kept/libhost.a" $lists bin/vein; then
+      # What Blood names of the system links nothing by itself; what stays unused is left out.
+      frames="Foundation CoreFoundation CoreGraphics CoreText QuartzCore ImageIO IOSurface Metal CoreImage CoreMedia AVFoundation AVKit WebKit MapKit CoreLocation Network Security LocalAuthentication UserNotifications UniformTypeIdentifiers Speech StoreKit Photos PhotosUI PDFKit Symbols"
+      if [ $side = mac ]; then frames="$frames AppKit Carbon IOKit Quartz ServiceManagement"; else frames="$frames UIKit CoreMotion CoreTelephony SafariServices"; fi
+      # The app's Blood and the host's each have a runtime with the same names; these are the app's, for the host's Blood.
+      own="-Wl,-u,_blood_thread_leave -Wl,-alias,___blood_trap_guard_reset,_vein_app_guard_reset -Wl,-alias,_blood_thread_leave,_vein_app_thread_leave -Wl,-alias,_blood_cdylib_last_trap,_vein_app_last_trap -Wl,-alias,_blood_last_trap_msg,_vein_app_trap_message"
+      clang -target $target -isysroot "$(xcrun --sdk $sdk --show-sdk-path)" "$kept/libhost.a" "$lib" -lobjc $(printf -- '-framework %s ' $frames) -Wl,-dead_strip_dylibs $ground $own $begin $small -o "$exe.new"
+      [ -n "$mode" ] || strip -x "$exe.new" 2>/dev/null || true
+      mv "$exe.new" "$exe"
+    fi
+  fi
+
+  {
+    echo '<?xml version="1.0" encoding="UTF-8"?><!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd"><plist version="1.0"><dict>'
+    plist CFBundleDisplayName string "$NAME"; plist CFBundleName string "$NAME"; plist CFBundleExecutable string "$(basename "$exe")"
+    plist CFBundleIdentifier string "$ID"; plist CFBundlePackageType string $([ -n "$guest" ] && echo FMWK || echo APPL); plist CFBundleInfoDictionaryVersion string 6.0
+    plist CFBundleShortVersionString string "$VERSION"; plist CFBundleVersion string "$BUILD"
+    if [ -n "$guest" ]; then
+      # The rest is for the app around it to say, permission texts too.
+      if [ $where = mac ]; then plist LSMinimumSystemVersion string 15.0; else
+        plist MinimumOSVersion string 17.0
+        printf '  <key>CFBundleSupportedPlatforms</key><array><string>%s</string></array>\n  <key>UIDeviceFamily</key><array><integer>1</integer><integer>2</integer></array>\n' $([ $where = sim ] && echo iPhoneSimulator || echo iPhoneOS)
+      fi
+    elif [ -n "$SCHEMES" ]; then
+      printf '  <key>CFBundleURLTypes</key><array><dict><key>CFBundleURLName</key><string>%s</string><key>CFBundleURLSchemes</key><array>' "$ID"
+      printf '<string>%s</string>' $SCHEMES
+      printf '</array></dict></array>\n'
+    fi
+    if [ -n "$guest" ]; then :; elif [ $where = mac ]; then
+      plist LSMinimumSystemVersion string 15.0; plist LSApplicationCategoryType string "$CATEGORY"; plist CFBundleIconFile string AppIcon
+      printf '  <key>NSHighResolutionCapable</key><true/>\n'
+      plist VeinWidth integer "$WIDTH"; plist VeinHeight integer "$HEIGHT"; plist VeinMinWidth integer "$MIN_WIDTH"; plist VeinMinHeight integer "$MIN_HEIGHT"
+    else
+      plist MinimumOSVersion string 17.0
+      printf '  <key>LSRequiresIPhoneOS</key><true/>\n  <key>UILaunchScreen</key><dict/>\n  <key>UIDeviceFamily</key><array><integer>1</integer><integer>2</integer></array>\n'
+      printf '  <key>UIApplicationSupportsIndirectInputEvents</key><true/>\n'
+      printf '  <key>UIApplicationSceneManifest</key><dict><key>UIApplicationSupportsMultipleScenes</key><true/></dict>\n'
+      printf '  <key>UISupportedInterfaceOrientations</key><array><string>UIInterfaceOrientationPortrait</string><string>UIInterfaceOrientationLandscapeLeft</string><string>UIInterfaceOrientationLandscapeRight</string></array>\n'
+      [ $where != device ] || made_with
+    fi
+    # The system's own words in the app, such as a text's menu, and its formats come in these languages only.
+    if [ -f "$out/languages" ]; then
+      # Those written right to left would turn a Mac's windows and system controls by themselves, which Vein decides
+      # (docs/direction.md): there, and in another app, host/shared/i18n.blood is told of them instead. On iOS each window
+      # is kept as it is (VeinUpright), so all are named.
+      rtl='^(ar|ckb|dv|fa|he|iw|ps|sd|ug|ur|yi)(-|$)'
+      ltr=$(grep -Ev "$rtl" "$out/languages" || echo en)
+      plist CFBundleDevelopmentRegion string "$(echo "$ltr" | grep -x en || echo "$ltr" | head -1)"
+      printf '  <key>CFBundleLocalizations</key><array>'; 
+      if [ $where = mac ] || [ -n "$guest" ]; then
+        echo "$ltr" | sed 's|.*|<string>&</string>|'; printf '</array>\n'
+        printf '  <key>VeinRightToLeft</key><array>'; { grep -E "$rtl" "$out/languages" || true; } | sed 's|.*|<string>&</string>|'; printf '</array>\n'
+      else sed 's|.*|<string>&</string>|' "$out/languages"; printf '</array>\n'; fi
+    fi
+    # Keys of the app's own, as XML: usage texts, background modes, document types, LSUIElement.
+    [ -z "$PLIST" ] || [ -n "$guest" ] || printf '%s\n' "$PLIST"
+    echo '</dict></plist>'
+  } > "$out/Info.plist"
+  put "$out/Info.plist" "$info"
+  plutil -lint -s "$info"
+  folder fonts
+  if [ ! -f "$out/locales.bin" ]; then rm -f "$res/locales.bin"; elif ! cmp -s "$out/locales.bin" "$res/locales.bin"; then cp "$out/locales.bin" "$res/locales.bin"; fi
+  resources
+  if [ -n "$guest" ]; then outside; else [ ! -f "apps/$app/icon.png" ] || icon; fi
+  [ $where = device ] && [ -z "$guest" ] || sign -
+  echo "$ROOT/$bundle"
+}
+
+# The header of a framework: what host/shared/guest.blood and guest.blood of the system export.
+told() {
+  if [ $where = mac ]; then kit=AppKit; else kit=UIKit; fi
+  cat <<H
+// $NAME inside another app; docs/embedding.md tells more. Everything here is for the main thread.
+@import $kit;
+
+NS_ASSUME_NONNULL_BEGIN
+
+H
+  if [ $where = mac ]; then cat <<'H'
+/// A view that shows the app in as much room as it is given. The app starts when one is first shown, there is one of it,
+/// and it keeps its state while no view shows it. Of several, the one that came into a window last shows it.
+NS_SWIFT_UI_ACTOR NSView *VeinMakeView(void);
+H
+  else cat <<'H'
+/// A view controller that shows the app in as much room as it is given. The app starts when one is first shown, there is
+/// one of it, and it keeps its state while none shows it. Of several, the one that appeared last shows it.
+NS_SWIFT_UI_ACTOR UIViewController *VeinMakeViewController(void);
+H
+  fi
+  cat <<'H'
+/// Says something to the app, which hears it with `system.on_host`. What it is told before it listens waits for it, up
+/// to 16 of these.
+NS_SWIFT_UI_ACTOR void VeinTell(NSString *name, NSString *text);
+/// The block is called with what the app says with `system.tell_host`: a name and a text.
+NS_SWIFT_UI_ACTOR void VeinSetTold(void (^_Nullable told)(NSString *name, NSString *text));
+/// Hands the app a link, which it hears with `system.on_link`.
+NS_SWIFT_UI_ACTOR void VeinOpen(NSURL *url);
+
+NS_ASSUME_NONNULL_END
+H
+}
+
+# What makes a framework of the bundle: its header, its module, and on the Mac its links.
+outside() {
+  mkdir -p "$bin/Headers" "$bin/Modules"
+  told > "$out/VeinApp.new"; put "$out/VeinApp.new" "$bin/Headers/VeinApp.h"
+  printf 'framework module %s {\n  header "VeinApp.h"\n  export *\n}\n' "$module" > "$out/module.new"
+  put "$out/module.new" "$bin/Modules/module.modulemap"
+  [ $where = mac ] || return 0
+  [ -L "$bundle/Versions/Current" ] || ln -s A "$bundle/Versions/Current"
+  for n in "$module" Headers Modules Resources; do [ -L "$bundle/$n" ] || ln -s "Versions/Current/$n" "$bundle/$n"; done
+}
+
+# An .xcframework of the app for the Mac, or for the iPhone and its simulator.
+library() {
+  guest=1; all_of=""
+  if [ $where = mac ]; then places=mac; else places="sim device"; fi
+  for where in $places; do conf; build > /dev/null; all_of="$all_of -framework $bundle"; done
+  kit="build/$app-$side-library/$module.xcframework"
+  rm -rf "$kit"; mkdir -p "$(dirname "$kit")"
+  xcodebuild -create-xcframework $all_of -output "$kit" >&2
+  echo "$ROOT/$kit"
+}
+
+# Reads the app's `locales` into one table, $out/locales.bin, when they or the code that names their keys changed.
+# tools/i18n does it, built once. It says what is wrong with a file, and which keys no language has.
+texts() {
+  if [ ! -d "apps/$app/locales" ]; then rm -f "$out/locales.bin" "$out/languages"; return; fi
+  if ! fresh build/i18n tools/i18n package.lock "$(command -v blood)" "$HOME/.blood/default"; then turn locales.main --release -o build/i18n >&2 || return 1; touch build/i18n; fi
+  if fresh "$out/texts" $seen build/i18n; then return; fi
+  touch "$out/texts.began"
+  build/i18n "apps/$app/locales" "$out/locales.new" "$out/languages.new" $(for d in $seen; do if [ "$d" != i18n ] && grep -q '"i18n"' "$d/package.blood"; then echo "$d"; fi; done) || return 1
+  chmod 644 "$out/locales.new"; put "$out/locales.new" "$out/locales.bin"; put "$out/languages.new" "$out/languages"; mv "$out/texts.began" "$out/texts"
+}
+
+# Keeps a folder of the app in its bundle, as it is now.
+folder() {
+  if [ ! -d "apps/$app/$1" ]; then rm -rf "$res/$1"
+  elif ! diff -rq "apps/$app/$1" "$res/$1" >/dev/null 2>&1; then rm -rf "$res/$1"; cp -R "apps/$app/$1" "$res/$1"; fi
+}
+
+# What lies in the app's resources folder goes into the bundle beside what the build puts there, for `app:` paths
+# and sounds; what left the folder leaves the bundle. iOS asks apps to say why they read files' dates: unless the
+# app has a privacy manifest of its own, one says the app reads those of its own and of the files the user picked.
+resources() {
+  from="apps/$app/resources"; list="$out/resources.list"
+  [ ! -f "$list" ] || while IFS= read -r f; do [ -e "$from/$f" ] || rm -f "$res/$f"; done < "$list"
+  if [ -d "$from" ]; then (cd "$from" && find . -type f | sed 's|^\./||') > "$list"; rsync -a "$from/" "$res/"; else rm -f "$list"; fi
+  [ $where != mac ] && [ ! -f "$from/PrivacyInfo.xcprivacy" ] || return 0
+  printf '%s' '<?xml version="1.0" encoding="UTF-8"?><!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd"><plist version="1.0"><dict><key>NSPrivacyTracking</key><false/><key>NSPrivacyAccessedAPITypes</key><array><dict><key>NSPrivacyAccessedAPIType</key><string>NSPrivacyAccessedAPICategoryFileTimestamp</string><key>NSPrivacyAccessedAPITypeReasons</key><array><string>C617.1</string><string>3B52.1</string></array></dict></array></dict></plist>' > "$out/PrivacyInfo.new"
+  put "$out/PrivacyInfo.new" "$res/PrivacyInfo.xcprivacy"
+}
+
+# What the App Store wants to know about the tools.
+made_with() {
+  version=$(xcrun --sdk $sdk --show-sdk-version); platform=$(xcrun --sdk $sdk --show-sdk-build-version)
+  xcode=$(xcodebuild -version | awk 'NR == 1 { split($2, v, "."); printf "%02d%d%d", v[1], v[2], v[3] } NR == 2 { print " " $3 }')
+  printf '  <key>CFBundleSupportedPlatforms</key><array><string>iPhoneOS</string></array>\n  <key>UIRequiredDeviceCapabilities</key><array><string>arm64</string></array>\n'
+  plist DTPlatformName string $sdk; plist DTPlatformVersion string "$version"; plist DTPlatformBuild string "$platform"
+  plist DTSDKName string "$sdk$version"; plist DTSDKBuild string "$platform"; plist DTCompiler string com.apple.compilers.llvm.clang.1_0
+  plist DTXcode string "${xcode% *}"; plist DTXcodeBuild string "${xcode#* }"; plist BuildMachineOSBuild string "$(sw_vers -buildVersion)"
+}
+
+icon() {
+  src="apps/$app/icon.png"
+  if [ $where = mac ]; then
+    if fresh "$res/AppIcon.icns" "$src"; then return; fi
+    set="$out/AppIcon.iconset"; mkdir -p "$set"
+    for s in 16 32 128 256 512; do
+      sips -z $s $s "$src" --out "$set/icon_${s}x$s.png" >/dev/null
+      sips -z $((s * 2)) $((s * 2)) "$src" --out "$set/icon_${s}x$s@2x.png" >/dev/null
+    done
+    iconutil -c icns "$set" -o "$res/AppIcon.icns"
+  else
+    if ! fresh "$out/icon.plist" "$src"; then
+      cat="$out/Assets.xcassets/AppIcon.appiconset"; mkdir -p "$cat"
+      cp "$src" "$cat/icon.png"
+      echo '{"images":[{"idiom":"universal","platform":"ios","size":"1024x1024","filename":"icon.png"}],"info":{"author":"vein","version":1}}' > "$cat/Contents.json"
+      xcrun actool "$out/Assets.xcassets" --compile "$bundle" --platform $sdk --minimum-deployment-target 17.0 --app-icon AppIcon --output-partial-info-plist "$out/icon.plist" >/dev/null
+    fi
+    cp "$info" "$out/Info.plist"
+    /usr/libexec/PlistBuddy -c "Merge $out/icon.plist" "$out/Info.plist" >/dev/null
+    put "$out/Info.plist" "$info"
+  fi
+}
+
+# IDENTITY [OPTIONS]: signs the bundle, unless it is signed that way and nothing in it changed since.
+sign() {
+  if [ "$(cat "$out/signed" 2>/dev/null)" = "$*" ] && fresh "$out/signed" "$bundle" ${rights:+"$rights"}; then return; fi
+  rm -f "$out/signed"
+  codesign --force --sign "$@" ${rights:+--entitlements "$rights"} "$bundle" 2>"$out/codesign.log" || { cat "$out/codesign.log" >&2; die "could not sign $NAME"; }
+  echo "$*" > "$out/signed"
+}
+rights=""
+
+# What an iOS app may do, in rights.plist: its own ios.entitlements, and what PlistBuddy adds.
+may() {
+  if [ -f "apps/$app/ios.entitlements" ]; then cp "apps/$app/ios.entitlements" "$out/rights.new"; else rm -f "$out/rights.new"; plutil -create xml1 "$out/rights.new"; fi
+  /usr/libexec/PlistBuddy "$@" "$out/rights.new"
+  put "$out/rights.new" "$out/rights.plist"
+}
+
+# development or distribution: finds the provisioning profile and the identity in it, and signs for iOS.
+sign_ios() {
+  debug=false; [ "$1" != development ] || debug=true
+  [ -n "$TEAM$PROFILE" ] || die "set TEAM in apps/$app/vein.conf (or VEIN_TEAM) to sign for iOS"
+  now=$(date -u +%Y-%m-%dT%H:%M:%SZ); best=""
+  case $PROFILE in "" | /*) ;; *) PROFILE="apps/$app/$PROFILE" ;; esac
+  [ -z "$PROFILE" ] || [ -f "$PROFILE" ] || die "no profile at $PROFILE"
+  for p in ${PROFILE:+"$PROFILE"} "$HOME/Library/Developer/Xcode/UserData/Provisioning Profiles"/*.mobileprovision "$HOME/Library/MobileDevice/Provisioning Profiles"/*.mobileprovision; do
+    [ -z "$PROFILE" ] || [ "$p" = "$PROFILE" ] || break
+    [ -f "$p" ] && security cms -D -i "$p" -o "$out/this.plist" 2>/dev/null || continue
+    team=$(plutil -extract TeamIdentifier.0 raw "$out/this.plist"); covers=$(plutil -extract Entitlements.application-identifier raw "$out/this.plist" 2>/dev/null || true)
+    [ -z "$TEAM" ] || [ "$team" = "$TEAM" ] || continue
+    [ "$(plutil -extract Entitlements.get-task-allow raw "$out/this.plist" 2>/dev/null || echo false)" = $debug ] || continue
+    [ "$(plutil -extract ExpirationDate raw "$out/this.plist")" \> "$now" ] || continue
+    case "$team.$ID" in $covers) ;; *) continue ;; esac
+    who=$IOS_IDENTITY; i=0
+    while [ -z "$who" ] && cert=$(plutil -extract DeveloperCertificates.$i raw "$out/this.plist" 2>/dev/null); do
+      hash=$(echo "$cert" | base64 -d | shasum | cut -d' ' -f1 | tr a-f A-F); i=$((i + 1))
+      if security find-identity -v -p codesigning | grep -q "$hash"; then who=$hash; fi
+    done
+    [ -n "$who" ] || continue
+    best=$p; signer=$who; its=$team
+    [ "$covers" != "$team.$ID" ] || break # rather than one for many apps
+  done
+  rm -f "$out/this.plist"
+  [ -n "$best" ] || die "no $1 profile for $ID${TEAM:+ in team $TEAM} with a certificate from this Mac. Make one in Xcode (Settings, Accounts) or at developer.apple.com, or name one with PROFILE"
+  cmp -s "$best" "$bundle/embedded.mobileprovision" || cp "$best" "$bundle/embedded.mobileprovision"
+  may -c "Add :application-identifier string $its.$ID" -c "Add :com.apple.developer.team-identifier string $its" -c "Add :get-task-allow bool $debug"
+  rights="$out/rights.plist"
+  sign "$signer" --generate-entitlement-der
+}
+
+# Has Apple check FILE.
+notarize() {
+  echo "Apple is checking $(basename "$1"); this takes some minutes" >&2
+  xcrun notarytool submit "$1" --keychain-profile "$NOTARY" --wait > "$out/notary.log" 2>&1 || true
+  grep -q "status: Accepted" "$out/notary.log" || { cat "$out/notary.log" >&2; die "Apple did not accept it; xcrun notarytool log ID --keychain-profile ... says why"; }
+}
+
+package() {
+  if [ $where != mac ]; then
+    build >/dev/null
+    sign_ios distribution
+    file="$out/$NAME.ipa"; rm -rf "$out/Payload" "$file"; mkdir "$out/Payload"
+    ditto "$bundle" "$out/Payload/$NAME.app"
+    ditto -c -k --norsrc --noextattr --keepParent "$out/Payload" "$file"; rm -r "$out/Payload"
+    echo "$ROOT/$file"; return
+  fi
+  who=$MAC_IDENTITY
+  [ -n "$who" ] || who=$(security find-identity -v -p codesigning | grep "Developer ID Application: .*(${TEAM:-.*})" | head -1 | awk '{ print $2 }')
+  [ -n "$who" ] || die "no Developer ID Application identity${TEAM:+ of team $TEAM} on this Mac; set MAC_IDENTITY in apps/$app/vein.conf, or - to only try it out"
+  build >/dev/null
+  [ ! -f "apps/$app/mac.entitlements" ] || rights="apps/$app/mac.entitlements"
+  stamp=--timestamp; if [ "$who" = - ]; then stamp=--timestamp=none; NOTARY=""; fi
+  sign "$who" --options runtime $stamp
+  codesign --verify --deep --strict "$bundle"
+  file="$out/$NAME-$VERSION.$pack"; rm -f "$file"
+  if [ -n "$NOTARY" ]; then
+    ditto -c -k --keepParent "$bundle" "$out/notary.zip"
+    notarize "$out/notary.zip"; rm "$out/notary.zip"
+    xcrun stapler staple -q "$bundle"; touch "$out/signed"
+  fi
+  if [ $pack = zip ]; then ditto -c -k --norsrc --noextattr --keepParent "$bundle" "$file"
+  else
+    rm -rf "$out/disk"; mkdir "$out/disk"
+    ditto "$bundle" "$out/disk/$NAME.app"; ln -s /Applications "$out/disk/Applications"
+    hdiutil create -quiet -volname "$NAME" -srcfolder "$out/disk" -format UDZO "$file"; rm -r "$out/disk"
+    codesign --force --sign "$who" $stamp "$file" 2>"$out/codesign.log" || { cat "$out/codesign.log" >&2; die "could not sign the disk image"; }
+    if [ -n "$NOTARY" ]; then notarize "$file"; xcrun stapler staple -q "$file"; fi
+  fi
+  [ -n "$NOTARY" ] || echo "vein: not notarized, so other Macs will refuse it. Store a login with xcrun notarytool store-credentials and set NOTARY to its name" >&2
+  echo "$ROOT/$file"
+}
+
+run_device() {
+  build >/dev/null
+  sign_ios development
+  device=${VEIN_DEVICE:-}
+  if [ -z "$device" ]; then
+    xcrun devicectl list devices --quiet --filter "connectionProperties.pairingState == 'paired' AND hardwareProperties.reality == 'physical' AND hardwareProperties.platform == 'iOS'" --json-output "$out/devices.json" >/dev/null 2>&1 || true
+    device=$(plutil -extract result.devices.0.identifier raw "$out/devices.json" 2>/dev/null) || die "no paired iPhone or iPad; connect one, or set VEIN_DEVICE"
+  fi
+  xcrun devicectl device install app --quiet --device "$device" "$bundle"
+  xcrun devicectl device process launch --quiet --terminate-existing --device "$device" "$ID"
+}
+
+simulator() {
+  sim=${VEIN_SIM:-booted}
+  xcrun simctl list devices | grep Booted | grep -q "${VEIN_SIM:-.}" || die "no simulator is running${VEIN_SIM:+ as $VEIN_SIM}"
+}
+
+#### vein dev
+
+# DIR PID SECONDS PLACES...: waits, and prints what happened and when: `blood`, `texts` or `host` for a changed file, `gone`
+# when process PID ended, `stuck` after SECONDS (0: never), or what the app left in DIR/did. With PID `mark` it only
+# notes how the files are now.
+WATCH='
+  use File::Find; use Time::HiRes qw(stat sleep time);
+  my ($dir, $pid, $limit, @places) = @ARGV;
+  sub look {
+    my %now;
+    find({ no_chdir => 1, wanted => sub { if (m{\.(blood|lock)$|^apps/.*/[^.][^/]*$} && !/_tests\.blood$|\.md$/ && -f) { my @s = stat($_); $now{$_} = "$s[9] $s[7]" if @s; } } }, grep { -e } @places);
+    \%now;
+  }
+  sub text { my $f = shift; join "", map { "$_\t$f->{$_}\n" } sort keys %$f }
+  sub note { open my $f, ">", "$dir/seen" or die; print $f text(shift); close $f }
+  if ($pid eq "mark") { note(look()); exit }
+  open my $f, "<", "$dir/seen" or die; my %was = map { chomp; split /\t/ } <$f>; close $f;
+  my $end = $limit && time + $limit;
+  for (;;) {
+    my $now = look();
+    if (text($now) ne text(\%was)) {
+      for (;;) { sleep 0.02; my $then = look(); last if text($then) eq text($now); $now = $then } # still being written
+      note($now);
+      my @new = grep { ($was{$_} // "") ne ($now->{$_} // "") } keys %{{ %was, %$now }};
+      my ($when) = sort { $b <=> $a } map { $_ + 0 } @$now{grep { $now->{$_} } @new}, 0;
+      my @code = grep { !m{^apps/[^/]+/locales/} } @new;
+      printf "%s %d", (grep { !/\.blood$/ || m{^(host|objc|apple)/} || /(package|workspace)\.blood$/ } @code) ? "host" : @code ? "blood" : "texts", 1000 * ($when || time);
+      exit;
+    }
+    if (open my $f, "<", "$dir/did") { my $t = join "", <$f>; close $f; unlink "$dir/did"; print $t; exit }
+    if ($pid && !kill 0, $pid) { print "gone"; exit }
+    if ($end && time > $end) { print "stuck"; exit }
+    sleep 0.1;
+  }'
+watch() { perl -e "$WATCH" "$live" "$@" $seen workspace.blood package.lock host/package.blood objc apple host/shared host/$side; } # paths from the root, so apps/ is an app and all in it counts
+mark() { seen=""; uses "$app"; watch mark 0; }
+say() { printf '%s\n%s' "$1" "$2" > "$live/say.new"; mv "$live/say.new" "$live/say"; }
+took() { perl -MTime::HiRes=time -e 'printf "%.1f s", time - $ARGV[0] / 1000' "$1"; }
+# What a tool said, without its good news.
+heard() { grep -v "^ok: " "$live/log" || true; }
+
+quit() {
+  [ $pid != 0 ] || return 0
+  [ $where = mac ] || xcrun simctl terminate "$sim" "$ID" 2>/dev/null || true
+  kill $pid 2>/dev/null || true
+  wait $pid 2>/dev/null || true
+  pid=0
+}
+
+# Builds everything and opens the app afresh. The one that runs stays until the new one is ready.
+start() {
+  mark; conf
+  if ! "$ROOT/bin/vein" build "$app" --dev $flag >/dev/null 2>"$live/log"; then heard >&2; say error "$(heard)"; wrong=1; return; fi
+  heard >&2
+  quit
+  rm -f "$live"/say "$live"/did "$live"/*.dylib "$live"/texts*
+  owed=0 wrong=0; [ ! -f "$out/locales.bin" ] || cp "$out/locales.bin" "$live/texts"
+  if [ $where = mac ]; then VEIN_DEV="$live" "$bundle/Contents/MacOS/$app" </dev/null &
+  else
+    xcrun simctl install "$sim" "$bundle"
+    SIMCTL_CHILD_VEIN_DEV="$live" xcrun simctl launch --console --terminate-running-process "$sim" "$ID" </dev/null &
+  fi
+  pid=$!; limit=0; stuck=0
+  echo "$1"
+  # The first image of an app takes Blood longest: have it over with.
+  [ -z "$space" ] || turn "$space.vein_send" --dev --emit dylib --target arm64-apple-macos15.0 -o "$live/0.dylib" >/dev/null 2>&1 || true
+}
+
+# Reads the app's `locales` again, and has the running app show them when they changed or were wrong before.
+retext() {
+  if ! texts 2>"$live/log"; then heard >&2; say error "$(heard)"; limit=0 wrong=1; return 1; fi
+  [ -f "$out/locales.bin" ] || return 0
+  if [ $wrong = 0 ] && cmp -s "$out/locales.bin" "$live/texts"; then return; fi
+  n=$((n + 1)); wrong=0
+  cp "$out/locales.bin" "$live/texts"; cp "$live/texts" "$live/texts.$n"
+  say texts "$live/texts.$n"; limit=5
+}
+
+# Builds only `vein_send`, which all of the app's code hangs on, and has the running app take it.
+# Blood makes such images only for the Mac. The simulator runs the same code; its mark says for which system it is.
+reload() {
+  n=$((n + 1)); image="$live/$n.dylib"
+  if ! turn "$space.vein_send" --dev --emit dylib --target arm64-apple-macos15.0 -o "$image" >"$live/log" 2>&1; then heard >&2; say error "$(heard)"; limit=0; return; fi
+  if [ $where = sim ]; then
+    xcrun vtool -set-build-version iossim 17.0 17.0 -replace -output "$image.sim" "$image" 2>/dev/null
+    codesign --force --sign - "$image.sim" 2>/dev/null
+    mv "$image.sim" "$image"
+  fi
+  rm -f "$live/did"; say load "$image"; limit=5 owed=0
+}
+
+dev() {
+  [ $where != device ] || die "vein dev runs on this Mac, or with --ios in the simulator"
+  mode=--dev; conf
+  flag=""; if [ $where = sim ]; then flag=--ios; simulator; fi
+  live="$ROOT/$out/live"
+  if [ -f "$live/pid" ] && ps -o args= -p "$(cat "$live/pid")" 2>/dev/null | grep -q "vein dev"; then die "$app is in dev already, in process $(cat "$live/pid")"; fi
+  rm -rf "$live"; mkdir -p "$live"; echo $$ > "$live/pid"
+  entry=$(grep -l '@export("vein_send")' "apps/$app"/*.blood 2>/dev/null | head -1)
+  space=$(sed -n 's/^namespace \([a-zA-Z0-9_.]*\).*/\1/p' ${entry:-/dev/null} | head -1)
+  pid=0 n=0 limit=0 stuck=0 since=0 eyes=0 owed=0 wrong=0
+  trap 'kill $eyes 2>/dev/null; quit; rm -rf "$live"' EXIT
+  trap 'exit 130' INT; trap 'exit 143' TERM HUP
+  start "$NAME is running; save a file to change it, Ctrl-C to stop"
+  while :; do
+    watch $pid $limit > "$live/event" & eyes=$!
+    wait $eyes || true
+    what=$(cat "$live/event")
+    case $what in
+      blood\ * | texts\ *)
+        since=${what#* }; [ "${what% *}" = texts ] || owed=1 # code that did not build, or waits for its texts, is tried again
+        if [ $pid = 0 ] || [ $stuck = 1 ] || [ -z "$space" ]; then start "restarted"
+        elif retext && [ $owed = 1 ]; then reload; fi ;;
+      host\ *) start "restarted: more than its Blood changed" ;;
+      ok) limit=0; echo "reloaded in $(took $since)" ;;
+      trap) limit=0 ;;
+      restart*) start "restarted: ${what#restart }" ;;
+      stuck) limit=0 stuck=1; echo "vein: $NAME does not answer; the next save restarts it" >&2 ;;
+      gone)
+        code=0; wait $pid || code=$?; pid=0 limit=0
+        [ $code != 0 ] || exit 0
+        echo "vein: $NAME ended ($code); the next save starts it again" >&2 ;;
+      *) die "the watcher ended" ;;
+    esac
+  done
+}
+
+#### vein check
+
+# SIDE: the messages with fixed types that the host of that system declares and calls, a line each: where, the selector
+# and the letters of objc.Add, between tabs. A script's `calls` has the running app compare them with its methods.
+CALLS='
+  use File::Find;
+  my $side = shift;
+  my (%used, @files);
+  find({ no_chdir => 1, wanted => sub { push @files, $_ if /\.blood$/ } }, "host/shared", "host/$side", "apple/shared", "apple/$side");
+  # By namespace, service and name, as host.Own.at(…) and mac.AppKit.set_frame(…) call them.
+  for my $f (grep { m{^host/} } @files) { open my $h, "<", $f or die; while (<$h>) { $used{"$1.$2"} = 1 while /\b((?:[a-z_0-9]+\.)+[A-Z][A-Za-z0-9]*)\.([a-z_][a-z_0-9]*)\(/g } }
+  my %letter = ("Option<objc.Id>" => "o", "objc.Id" => "o", "Option<objc.Sel>" => "s", "bool" => "b", "i64" => "i", "u64" => "u",
+    "i32" => "w", "u32" => "k", "u16" => "h", "u8" => "b", "f64" => "f", "f32" => "g", "objc.Rect" => "r", "objc.Point" => "p",
+    "objc.Size" => "z", "objc.Range" => "n", "objc.Insets" => "e", "objc.Affine" => "a", "objc.Matrix" => "m", "host.Reader" => "d",
+    "host.Style" => "y", "host.Paint" => "q", "host.Color" => "u", "std.ffi.CStr" => "c");
+  sub letter {
+    my $t = shift;
+    $t =~ s/^\s+|\s+$//g;
+    my $pointer = $t =~ s/^\@ptr\s+//;
+    $pointer = 1 if $t =~ s/^mut\s+//;
+    $t =~ s/^move\s+//;
+    $t =~ s/^[a-z_0-9]+\s*:\s*//;
+    return "c" if $pointer;
+    return "o" if $t =~ /^Option<objc\.(Block|OnceBlock)</;
+    return $letter{$t};
+  }
+  sub split_top { # at the commas outside brackets; the > of -> closes nothing
+    my ($s, @out, $depth, $cur) = (shift);
+    for my $ch (split //, $s) {
+      $depth++ if $ch =~ /[<(\[]/; $depth-- if $ch =~ /[>)\]]/ && !($ch eq ">" && substr($cur // "", -1) eq "-");
+      if ($ch eq "," && !$depth) { push @out, $cur; $cur = "" } else { $cur .= $ch }
+    }
+    push @out, $cur if defined $cur && $cur =~ /\S/;
+    @out;
+  }
+  for my $f (sort @files) {
+    open my $h, "<", $f or die;
+    my ($service, $space) = ("", "");
+    while (my $line = <$h>) {
+      $space = $1 if $line =~ /^namespace\s+([a-z_0-9.]+)/;
+      $service = $1 if $line =~ /^\s*(?:pub\s+)?extern\s+service\s+([A-Za-z0-9_]+)/;
+      next unless $line =~ /^\s*\@objc(_super)?\("([^"]+)"\)\s+(?:priv\s+)?fn\s+([a-z_0-9]+)\(/;
+      my ($super, $sel, $name, $at) = ($1, $2, $3, $+[0]);
+      next unless $used{"$space.$service.$name"};
+      my ($depth, $i) = (1, $at);
+      while ($i < length $line && $depth) { my $ch = substr($line, $i, 1); $depth++ if $ch eq "("; $depth-- if $ch eq ")"; $i++ }
+      my $params = substr($line, $at, $i - 1 - $at);
+      my ($ret) = substr($line, $i) =~ /^\s*->\s*(.*?)\s*;/;
+      next if $params =~ /\.\.\./;
+      my @p = split_top($params);
+      splice @p, 0, $super ? 2 : 1;
+      my ($letters, $ok) = (defined $ret ? letter($ret) : "v", 1);
+      $ok = 0 unless defined $letters;
+      for (@p) { my $l = letter($_); if (defined $l) { $letters .= $l } else { $ok = 0 } }
+      print "$f:$.\t$sel\t$letters\n" if $ok;
+    }
+  }'
+
+# FILE SIDE DIR [STEP...]: from the app'"'"'s checks, the script of a run, DIR/script, and what it expects, DIR/expect. The STEPs
+# come first. Each step says itself first, for the run to know where it is.
+PLAN='
+  my ($file, $side, $dir, @before) = @ARGV;
+  open my $in, "<", $file or die "no $file\n";
+  open my $s, ">", "$dir/script" or die; open my $e, ">", "$dir/expect" or die;
+  my ($page, $n, $k) = ("(start)", 0, 0);
+  sub step { print $s "say step | $page | $_[0]\n" }
+  sub texts { my ($what, $all) = @_; $k++; my $f = "$dir/$n-$k.ax"; print $s "ax $f\n"; print $e "$f\t$page\t$what\t$_\n" for grep { length } map { s/^\s+|\s+$//gr } split /\|/, $all }
+  step("calls"); print $s "calls $dir/calls\n";
+  for (@before) { step($_); if (/^expect\s+(.*)/) { texts($_, $1) } else { print $s "$_\n" } }
+  while (<$in>) {
+    chomp;
+    next if /^\s*(#|$)/;
+    if (/^(\S[^:]*):\s*(.*)$/) {
+      # A phone shows one page or the list of them; the bar above a page goes back.
+      if ($n && $side eq "ios") { step("back"); print $s "tap back\nwait 300\n" }
+      ($page, $n, $k) = ($1, $n + 1, 0);
+      (my $key = $page) =~ tr/ /_/;
+      step("open"); print $s "tap $key\nwait 400\n";
+      texts("open", $2);
+      next;
+    }
+    s/^\s+//;
+    if (s/^(mac|ios):\s*//) { next if $1 ne $side }
+    step($_);
+    if (/^expect\s+(.*)/) { texts($_, $1) } else { print $s "$_\n" }
+  }
+  print $s "say done\nquit\n";
+  print $n;'
+
+# DIR LIMIT STOP COMMAND...: runs the app and says at which page and step it crashed, hung (no step for LIMIT seconds; STOP
+# then ends it), or complained, and which texts its accessibility tree did not have. DIR/log has all it said.
+RUN='
+  use IO::Select; use Time::HiRes qw(time);
+  my ($dir, $limit, $stop, @command) = @ARGV;
+  my $pid = open my $out, "-|";
+  die "vein check: cannot start the app\n" unless defined $pid;
+  if (!$pid) { open STDERR, ">&STDOUT"; exec @command or die "cannot run $command[0]\n" }
+  open my $log, ">", "$dir/log" or die;
+  my ($page, $step, $done, $hung, @bad) = ("(start)", "launch", 0, 0);
+  my ($ready, $last, $buf) = (IO::Select->new($out), time, "");
+  while (1) {
+    if ($ready->can_read(0.5)) {
+      my $got = sysread $out, my $part, 65536;
+      last unless $got;
+      $buf .= $part;
+      while ($buf =~ s/^(.*?)\r?\n//) {
+        my $l = $1;
+        print $log "$l\n";
+        if ($l =~ /^step \| (.*?) \| (.*)$/) { ($page, $step, $last) = ($1, $2, time); next }
+        if ($l eq "done") { $done = 1; next }
+        # The keyboard of the simulator warns of its own backdrop at times (style 39xx), whatever the app does.
+        push @bad, "$page, $step: $l" if $l =~ /vein: |^script: |^blood trap|\*\*\* (?!warning: using _UIBackdropView with an unsupported style constant: 39)|unrecognized selector|EXC_|Thread \d+ Crashed/;
+      }
+    } elsif (time - $last > $limit) {
+      push @bad, "$page, $step: no step for $limit s: it hangs";
+      $hung = 1; kill 9, $pid; system $stop if $stop ne "";
+      last;
+    }
+  }
+  close $out;
+  my $code = $?;
+  push @bad, "$page, $step: the app ended before its script" . ($code & 127 ? ", by signal " . ($code & 127) : $code ? ", with " . ($code >> 8) : "") if !$done && !$hung;
+  open my $e, "<", "$dir/expect" or die;
+  my @expected = <$e>;
+  for (@expected) {
+    chomp;
+    my ($f, $p, $what, $text) = split /\t/;
+    next if !$done && !-e $f;
+    my $tree = do { local $/; open my $a, "<", $f or do { push @bad, "$p, $what: no accessibility tree"; next }; <$a> };
+    push @bad, "$p, $what: \"$text\" is not in the accessibility tree" if index($tree, $text) < 0;
+  }
+  my %seen;
+  @bad = grep { !$seen{$_}++ } @bad;
+  print "  $_\n" for @bad[0 .. ($#bad < 29 ? $#bad : 29)];
+  print "  and ${\(@bad - 30)} more, in $dir/log\n" if @bad > 30;
+  exit(@bad ? 1 : 0);'
+
+# A run of the app with the script of its checks, on the Mac or in the simulator; `rtl` turns the Gallery right to left
+# first, `still` has the simulator reduce motion, and makes sure the app heard of it.
+check_run() {
+  pass=$1; name="the Mac"
+  [ $where = mac ] || name="the simulator"
+  case $pass in rtl) set -- "toggle rtl"; name="$name, right to left" ;; still) set -- "tap press" "wait 400" "expect less motion true" "tap back" "wait 300"; name="$name, with Reduce Motion" ;; *) set -- ;; esac
+  rm -f "$dir"/*.ax "$dir/script" "$dir/expect" "$dir/log"
+  pages=$(perl -e "$PLAN" "apps/$app/checks" $side "$dir" "$@")
+  begun=$(date +%s)
+  if [ $where = mac ]; then
+    VEIN_RUN=1 VEIN_SCRIPT="$dir/script" perl -e "$RUN" "$dir" "${VEIN_CHECK_LIMIT:-20}" "" "$bundle/Contents/MacOS/$app" > "$dir/said" && ok=1 || ok=0
+  else
+    if [ $pass = still ]; then xcrun simctl spawn "$sim" defaults write com.apple.Accessibility ReduceMotionEnabled -bool true; fi
+    SIMCTL_CHILD_VEIN_RUN=1 SIMCTL_CHILD_VEIN_SCRIPT="$dir/script" perl -e "$RUN" "$dir" "${VEIN_CHECK_LIMIT:-40}" "xcrun simctl terminate $sim $ID" \
+      xcrun simctl launch --console-pty --terminate-running-process "$sim" "$ID" > "$dir/said" && ok=1 || ok=0
+    if [ $pass = still ]; then xcrun simctl spawn "$sim" defaults write com.apple.Accessibility ReduceMotionEnabled -bool false; fi
+  fi
+  took=$(($(date +%s) - begun))
+  if [ $ok = 1 ]; then echo "ok    $pages pages on $name in $took s"; return 0; fi
+  echo "FAIL  $pages pages on $name in $took s:"; cat "$dir/said"
+  for f in log script; do cp "$dir/$f" "$dir/$pass.$f"; done
+  return 1
+}
+
+check() {
+  [ -n "$app" ] || app=gallery
+  [ $where != device ] || die "vein check runs on this Mac, or with --ios in a simulator"
+  mode=--dev; conf
+  [ -f "apps/$app/checks" ] || die "apps/$app/checks says what to check, and there is none"
+  [ $where = mac ] || simulator
+  build > /dev/null
+  dir=$(mktemp -d /tmp/vein-check.XXXXXX)
+  perl -e "$CALLS" $side > "$dir/calls"
+  failed=0
+  if [ $where = mac ]; then check_run plain || failed=1
+  else
+    xcrun simctl install "$sim" "$bundle"
+    # UIKit tells of its own controls only once something that assists asks: without it a native button has no label and
+    # a view no frame. The setting goes back to what it was.
+    was=$(xcrun simctl spawn "$sim" defaults read com.apple.Accessibility ApplicationAccessibilityEnabled 2>/dev/null || true)
+    xcrun simctl spawn "$sim" defaults write com.apple.Accessibility ApplicationAccessibilityEnabled -bool true
+    for pass in plain rtl still; do check_run $pass || failed=1; done
+    if [ -n "$was" ]; then xcrun simctl spawn "$sim" defaults write com.apple.Accessibility ApplicationAccessibilityEnabled -bool "$was"
+    else xcrun simctl spawn "$sim" defaults delete com.apple.Accessibility ApplicationAccessibilityEnabled; fi
+  fi
+  if [ $failed = 1 ]; then echo "vein check: what the app said is in $dir" >&2; return 1; fi
+  rm -f "$dir"/*; rmdir "$dir"
+}
+
+#### vein doctor
+
+good() { echo "ok    $*"; }
+bad() { echo "MISS  $*"; missing=1; }
+doctor() {
+  missing=0
+  if got=$(blood -V 2>/dev/null); then
+    case $got in "blood $BLOOD "* | "blood $BLOOD") good "$got" ;; *) bad "$got; Vein is written for $BLOOD: blood toolchain install $BLOOD" ;; esac
+  else bad "Blood: see https://blood-lang.org"; fi
+  if got=$(xcodebuild -version 2>/dev/null); then good $got "at $(xcode-select -p)"; else bad "Xcode: install it, then sudo xcode-select -s /Applications/Xcode.app"; fi
+  for s in macosx iphonesimulator iphoneos; do
+    if got=$(xcrun --sdk $s --show-sdk-version 2>/dev/null); then good "$s SDK $got"; else bad "$s SDK: add the platform in Xcode, Settings, Components"; fi
+  done
+  for t in perl codesign plutil sips iconutil hdiutil; do command -v $t >/dev/null || bad "$t, a part of macOS"; done
+  for t in vtool actool simctl notarytool stapler devicectl; do xcrun -f $t >/dev/null 2>&1 || bad "$t, a part of Xcode"; done
+  good "$(xcrun simctl list devices 2>/dev/null | grep -c Booted || true) running simulators"
+  good "$(security find-identity -v -p codesigning 2>/dev/null | grep -c '"Developer ID Application' || true) Developer ID identities, for vein package"
+  if [ -n "$app" ]; then
+    conf
+    good "$NAME is $ID, version $VERSION ($BUILD)"
+    [ -n "$TEAM$PROFILE" ] || echo "--    TEAM is not set: no iPhone, no .ipa"
+    [ -n "$NOTARY" ] || echo "--    NOTARY is not set: vein package cannot notarize"
+  fi
+  return $missing
+}
+
+# A development run: the app says what is wrong in its views (vein/twins.blood). simctl and devicectl hand theirs on.
+case $cmd in run|dev|script|check) export VEIN_RUN=1 SIMCTL_CHILD_VEIN_RUN=1 DEVICECTL_CHILD_VEIN_RUN=1 ;; esac
+
+case $cmd in
+  build) [ -n "$app" ] || usage 2; conf; build ;;
+  dev) [ -n "$app" ] || usage 2; dev ;;
+  run)
+    [ -n "$app" ] || usage 2; conf
+    case $where in
+      mac) path=$(build); open ${fps:+-n --env "VEIN_FPS=$fps"} --env VEIN_RUN=1 "$path" ;; # anew: one that runs already keeps its environment
+      sim) simulator; path=$(build); xcrun simctl install "$sim" "$path"; xcrun simctl launch --terminate-running-process "$sim" "$ID" ;;
+      device) run_device ;;
+    esac ;;
+  package) [ -n "$app" ] || usage 2; [ $where = mac ] || where=device; mode=""; conf; package ;;
+  library) [ -n "$app" ] || usage 2; [ $where != device ] || where=sim; mode=""; library ;;
+  script) [ -n "$script" ] || usage 2; conf; path=$(build); VEIN_SCRIPT=$script exec "$path/Contents/MacOS/$app" ;;
+  test) if [ -n "$app" ]; then blood test "$app"; else blood test vein base trunk apps/pulse; fi ;;
+  host) check_host ;;
+  check) check ;;
+  doctor) doctor ;;
+  new)
+    [ -n "$app" ] || usage 2
+    case $app in [!a-z]* | *[!a-z0-9_]*) die "a name is small letters, digits and _, and begins with a letter" ;; esac
+    if [ -e "apps/$app" ] || [ -e "$app" ]; then die "there is a package called $app already"; fi
+    mkdir -p "apps/$app"
+    for f in template/*; do sed "s/__APP__/$app/g" "$f" > "apps/$app/$(basename "$f" | sed "s/__APP__/$app/")"; done
+    echo "created apps/$app; try: vein dev $app" ;;
+  help | -h | --help) usage ;;
+  *) usage 2 ;;
+esac

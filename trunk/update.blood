@@ -1,0 +1,811 @@
+/// Every change to the state. The world answers with messages; nothing here waits.
+namespace trunk
+
+/// Finds out where home is and which `PATH` a login shell has, which an app started from the Dock lacks.
+const SHELL: str = "echo \"$$HOME\"; \"$${SHELL:-/bin/zsh}\" -l -c 'echo ==; /usr/bin/printenv PATH' </dev/null 2>/dev/null"
+
+pub fn init(mut s: State, mut c: Fx) {
+    c.out.push(.Env { name: "GIT_TERMINAL_PROMPT", value: "0" })
+    c.out.push(.Env { name: "GIT_OPTIONAL_LOCKS", value: "0" })
+    c.out.push(.Load { name: "session.json", then: .Booted })
+    c.out.push(.Load { name: "repositories.txt", then: .ScanLoaded })
+    c.exec(["sh", "-c", SHELL], .Shell)
+}
+
+fn State.save(s: State, mut c: Fx) { c.out.push(.Save { name: "session.json", body: std.bytes.of_str(std.json.encode<Session>(s.saved)) }) }
+
+fn State.toast(mut s: State, kind: ToastKind, text: str, detail: str, mut c: Fx) {
+    s.toast_id += 1
+    s.toasts.push(Toast { id: s.toast_id, kind, text: text.clone(), detail: detail.clone() })
+    while s.toasts.len() > 4 { let _ = s.toasts.try_remove(0) }
+    c.after(if kind == .Failed { 9000 } else { 2800 }, .Untoast(s.toast_id))
+}
+
+// Tabs and workspaces
+
+/// Opens a folder in a tab, or goes to the tab that has it in whichever workspace.
+fn State.open(mut s: State, path: str, mut c: Fx) {
+    let p = path.trim()
+    if p.starts_with("~") { p = "${s.home}${p[1..p.len()]}" }
+    while p.len() > 1 && p.ends_with("/") { p = p[0..p.len() - 1].clone() }
+    s.sheet = .None
+    for w in 0..s.saved.spaces.len() {
+        for t in 0..s.saved.spaces[w].tabs.len() { if s.saved.spaces[w].tabs[t] == p { s.saved.space = w; s.saved.spaces[w].at = t; return s.show(mut c) } }
+    }
+    let w = s.saved.space
+    s.saved.spaces[w].tabs.push(move p)
+    s.saved.spaces[w].at = s.saved.spaces[w].tabs.len() - 1
+    s.show(mut c)
+}
+
+/// Loads a folder's repository unless it already is, and returns its place.
+fn State.load(mut s: State, root: str, mut c: Fx) -> u64 {
+    let i = s.find(root)
+    if i != NONE { return i }
+    s.repos.push(Repo.new(s.next_id, root))
+    s.next_id += 1
+    let at = s.repos.len() - 1
+    s.repos[at].open(mut c)
+    at
+}
+
+/// Puts the workspace's current tab on screen.
+fn State.show(mut s: State, mut c: Fx) {
+    let w = s.saved.space
+    if s.saved.spaces[w].tabs.len() == 0 { s.cur = NONE; c.out.push(.Title("Marrow")); return s.save(mut c) }
+    if s.saved.spaces[w].at >= s.saved.spaces[w].tabs.len() { s.saved.spaces[w].at = 0 }
+    let root = s.saved.spaces[w].tabs[s.saved.spaces[w].at].clone()
+    let i = s.load(root, mut c)
+    s.cur = i
+    s.ticks += 1
+    s.repos[i].used = s.ticks
+    if s.repos[i].loaded { s.repos[i].ask_rest(mut c) }
+    c.out.push(.Title(last_part(root)))
+    s.save(mut c)
+}
+
+/// Loads the next tab nobody has looked at yet, this workspace's first, so that opening it is instant.
+fn State.load_next(mut s: State, mut c: Fx) {
+    for r in s.repos { if !r.loaded { return } }
+    for k in 0..s.saved.spaces.len() {
+        let w = (s.saved.space + k) % s.saved.spaces.len()
+        for t in 0..s.saved.spaces[w].tabs.len() {
+            let root = s.saved.spaces[w].tabs[t].clone()
+            if s.find(root) == NONE { let _ = s.load(root, mut c); return }
+        }
+    }
+}
+
+fn State.drop_repo(mut s: State, root: str, mut c: Fx) {
+    let i = s.find(root)
+    if i == NONE { return }
+    let _ = s.repos.try_remove(i)
+    s.cur = NONE
+    s.watch(mut c)
+}
+
+fn State.close_tab(mut s: State, i: u64, mut c: Fx) {
+    let w = s.saved.space
+    if i >= s.saved.spaces[w].tabs.len() { return }
+    let was = s.saved.spaces[w].at
+    let root = s.saved.spaces[w].tabs[i].clone()
+    let _ = s.saved.spaces[w].tabs.try_remove(i)
+    if i < was || (i == was && was > 0 && was >= s.saved.spaces[w].tabs.len()) { s.saved.spaces[w].at = was - 1 }
+    s.drop_repo(root, mut c)
+    s.show(mut c)
+}
+
+/// Moves a tab along the strip. The one in front stays in front.
+fn State.move_tab(mut s: State, from: u64, to: u64, mut c: Fx) {
+    let w = s.saved.space
+    let count = s.saved.spaces[w].tabs.len()
+    if from >= count || to >= count || from == to { return }
+    let .Some(tab) = s.saved.spaces[w].tabs.try_remove(from) else { return }
+    let _ = try s.saved.spaces[w].tabs.insert(to, move tab)
+    let at = s.saved.spaces[w].at
+    s.saved.spaces[w].at = if at == from { to } else if from < at && at <= to { at - 1 } else if to <= at && at < from { at + 1 } else { at }
+    s.save(mut c)
+}
+
+fn State.go_tab(mut s: State, i: u64, mut c: Fx) {
+    let w = s.saved.space
+    if i < s.saved.spaces[w].tabs.len() { s.saved.spaces[w].at = i; s.show(mut c) }
+}
+
+fn State.drop_space(mut s: State, i: u64, mut c: Fx) {
+    if s.saved.spaces.len() == 1 { return s.toast(.Failed, "Cannot delete the last workspace", "", mut c) }
+    if s.armed != i { s.armed = i; let at = s.pick; s.build_picks(); s.pick = at; return }
+    s.armed = NONE
+    let roots: Vec<str> = [t.clone() for t in s.saved.spaces[i].tabs]
+    let _ = s.saved.spaces.try_remove(i)
+    if s.saved.space > i || s.saved.space == s.saved.spaces.len() { s.saved.space = std.num.max<u64>(s.saved.space, 1) - 1 }
+    for r in roots { s.drop_repo(r, mut c) }
+    s.show(mut c)
+    s.build_picks()
+}
+
+/// Watches the folder of every loaded repository, and Git's own folder when it lies elsewhere.
+fn State.watch(mut s: State, mut c: Fx) {
+    let paths: Vec<str> = []
+    s.watched.clear()
+    for r in s.repos {
+        if !r.found { continue }
+        paths.push(r.root.clone()); s.watched.push((r.id, false))
+        if r.common != "" && !r.common.starts_with("${r.root}/") { paths.push(r.common.clone()); s.watched.push((r.id, true)) }
+    }
+    c.out.push(.Watch(move paths))
+}
+
+// Jobs
+
+fn State.run(mut s: State, move j: Job, mut c: Fx) {
+    if s.cur == NONE || j.steps.len() == 0 { return }
+    let i = s.cur
+    if s.repos[i].job is .Some(_) { return s.toast(.Info, "${s.repos[i].busy()}… Wait for it to finish.", "", mut c) }
+    s.repos[i].job = .Some(move j)
+    s.repos[i].step(mut c)
+}
+/// Starts the job's current program.
+priv fn Repo.step(r: Repo, mut c: Fx) {
+    if r.job is .Some(j) {
+        let w: view Work = j.steps[j.at]
+        c.out.push(.Exec { args: w.args.clone(), input: w.input.clone(), then: .Got { repo: r.id, what: .Ran } })
+    }
+}
+
+priv fn State.ran(mut s: State, i: u64, mut c: Fx) {
+    let .Some(j) = std.mem.replace(mut s.repos[i].job, .None) else { return }
+    if (c.ok() || j.steps[j.at].soft) && j.at + 1 < j.steps.len() {
+        j.at += 1
+        s.repos[i].job = .Some(move j)
+        return s.repos[i].step(mut c)
+    }
+    s.repos[i].refresh(mut c)
+    if c.ok() {
+        if j.done != "" { s.toast(.Done, j.done, "", mut c) }
+        if j.kind == .Commit { let r = 0; s.repos[i].subject = ""; s.repos[i].body = ""; s.repos[i].amend = false; if s.repos[i].at == r { s.repos[i].at_key = 0 } }
+        if j.then is .Some(a) { if i == s.cur { s.act(a, mut c) } }
+        return
+    }
+    let text = c.text().trim()
+    let title = "${j.doing} failed"
+    if j.kind != .Plain && hook_failed(text) {
+        let what = if j.kind == .Push { "A Git hook stopped the push" } else { "A Git hook stopped the commit" }
+        s.sheet = .Output { title: move what, text: move text, retry: .Some(without_hooks(move j)) }
+        return
+    }
+    if text.contains("not fully merged") {
+        let args: Vec<str> = []
+        for a in j.steps[j.at].args { args.push(if a == "-d" { "-D" } else { a.clone() }) }
+        j.steps[j.at].args = move args
+        return s.confirm("Delete it anyway?", "It has commits that are merged nowhere else. They will be lost.", "Delete Anyway", move j)
+    }
+    let first = std.bytes.find_byte(text, 0, text.len(), '\n')
+    s.toast(.Failed, "$title: ${text[0..first]}", text, mut c)
+}
+
+priv fn State.commit(mut s: State, push: bool, mut c: Fx) {
+    if s.cur == NONE { return }
+    let r: view Repo = s.repos[s.cur]
+    if r.staged.len() == 0 && !r.amend { return s.toast(.Failed, "Nothing staged to commit", "", mut c) }
+    if r.subject.trim().is_empty() { return s.toast(.Failed, "Commit subject is empty", "", mut c) }
+    let w = r.git(["commit", "-F", "-"])
+    if r.amend { w.args.push("--amend") }
+    w.input = if r.body.trim().is_empty() { r.subject.trim() } else { "${r.subject.trim()}\n\n${r.body.trim()}" }
+    let j = job("Committing", if r.amend { "Amended" } else { "Committed" }, [move w])
+    j.kind = .Commit
+    if push { j.then = .Some(.Push) }
+    s.run(move j, mut c)
+}
+
+/// Asks first, then runs the job.
+fn State.confirm(mut s: State, title: str, text: str, button: str, move j: Job) { s.sheet = .Confirm { title: title.clone(), text: text.clone(), button: button.clone(), job: .Some(move j) } }
+
+priv fn State.trash(s: State, c: Fx) -> str { "${s.home}/Library/Application Support/io.github.atresnjo.vein.marrow/trash/${last_part(s.repos[s.cur].root)}-${c.now}" }
+
+priv fn State.revert(mut s: State, files: Vec<u64>, mut c: Fx) {
+    if files.len() == 0 { return }
+    let j = s.repos[s.cur].revert_job(files, s.trash(c))
+    let what = if files.len() == 1 { last_part(s.repos[s.cur].changes[files[0]].path) } else { "${files.len()} files" }
+    s.confirm("Revert $what?", "The changes go away. Marrow keeps a copy in its trash folder.", "Revert", move j)
+}
+
+priv fn State.toggle(mut s: State, files: Vec<u64>, mut c: Fx) {
+    if files.len() == 0 { return }
+    let r: view Repo = s.repos[s.cur]
+    let j = if r.changes[files[0]].staged { r.unstage_job(files) } else { r.stage_job(files) }
+    s.run(move j, mut c)
+}
+priv fn State.all(s: State, staged: bool) -> Vec<u64> { let out: Vec<u64> = []; let r: view Repo = s.repos[s.cur]; for i in 0..r.changes.len() { if r.changes[i].staged == staged { out.push(i) } }; out }
+
+/// Commands that make sense without an open repository.
+priv fn free(a: Act) -> bool { a is .Launch | .Open | .Browse | .Spaces | .NewSpace | .Account | .Sidebar | .NextTab | .PrevTab | .LastTab | .Escape | .Drop }
+
+fn State.act(mut s: State, a: Act, mut c: Fx) {
+    if s.sheet is .Launch && s.mode is .Spaces && s.pick < s.picks.len() {
+        if s.picks[s.pick].target is .Space(i) {
+            let i = i
+            if a == .Refresh { return s.launch(.RenameSpace(i), mut c) }
+            if a == .Drop { return s.drop_space(i, mut c) }
+            if a == .Commits { s.saved.space = i; s.show(mut c); return s.launch(.Account, mut c) }
+        }
+    }
+    if s.cur == NONE && !free(a) { return }
+    let account = s.space().account.clone()
+    match a {
+        .Launch => s.launch(.Quick, mut c)
+        .Open => s.launch(.Open, mut c)
+        .Browse => c.out.push(.PickFolder(.Picked))
+        .CheckoutBranch => s.launch(.Branch, mut c)
+        .NewBranch => s.launch(.NewBranch { from: "" }, mut c)
+        .Spaces => s.launch(.Spaces, mut c)
+        .NewSpace => s.launch(.NewSpace, mut c)
+        .Account => s.launch(.Account, mut c)
+        .Refresh => s.repos[s.cur].refresh(mut c)
+        .Fetch => { let j = s.repos[s.cur].fetch_job("", account); s.run(move j, mut c) }
+        .Pull => { let w = s.repos[s.cur].git(["pull", "--no-edit", "--autostash"]); s.run(job("Pulling", as_who("Pulled", account), [signed(move w, account)]), mut c) }
+        .Push => match s.repos[s.cur].push_job(account) { .Ok(j) => s.run(move j, mut c), .Err(why) => s.toast(.Failed, why, "", mut c) }
+        .Stash => { let w = s.repos[s.cur].git(["stash", "push", "--include-untracked", "-q"]); s.run(job("Stashing", "Stashed", [move w]), mut c) }
+        .AddRemote => { s.name = ""; s.url = ""; s.wrong = ""; s.sheet = .Remote { old: "", rename: false }; c.focus("remote-name") }
+        .Local => { s.repos[s.cur].page = .Local; s.repos[s.cur].area = .Main; s.repos[s.cur].find_again() }
+        .Commits => { s.repos[s.cur].page = .Commits; s.repos[s.cur].area = .Main; s.repos[s.cur].find_again() }
+        .Sidebar => { s.saved.sidebar = !s.saved.sidebar; s.save(mut c) }
+        .Commit => s.commit(false, mut c)
+        .CommitPush => s.commit(true, mut c)
+        .StageAll => { let w = s.repos[s.cur].git(["add", "-A"]); s.run(job("Staging", "", [move w]), mut c) }
+        .UnstageAll => { let f = s.all(true); s.toggle(f, mut c) }
+        .Toggle => {
+            if s.repos[s.cur].area == .Side { let at = s.repos[s.cur].side_at; return s.side_open(at, mut c) }
+            if s.repos[s.cur].page == .Local { let f = s.repos[s.cur].picked(); s.toggle(f, mut c) }
+        }
+        .StashPicked => if s.repos[s.cur].page == .Local { let f = s.repos[s.cur].picked(); if f.len() > 0 { let j = s.repos[s.cur].stash_job(f); s.run(move j, mut c) } }
+        .RevertPicked => if s.repos[s.cur].page == .Local { let f = s.repos[s.cur].picked(); s.revert(f, mut c) }
+        .CopyPicked => if s.repos[s.cur].page == .Local {
+            let r: view Repo = s.repos[s.cur]
+            let names: Vec<str> = [r.changes[i].path.clone() for i in r.picked()]
+            if names.len() > 0 { let text = std.text.join(names, "\n"); let n = names.len(); c.out.push(.Copy(move text)); s.toast(.Done, "Copied ${plural(n, "path")}", "", mut c) }
+        } else if s.repos[s.cur].at < s.repos[s.cur].history.commits.len() { let at = s.repos[s.cur].at; s.on_commit(at, .CopySha, mut c) }
+        .PickAll => if s.repos[s.cur].page == .Local { let n = s.repos[s.cur].rows(s.repos[s.cur].on_staged).len(); for k in 0..n { let key = s.repos[s.cur].rows(s.repos[s.cur].on_staged)[k].key.clone(); s.repos[s.cur].sel.insert(move key, true) } }
+        .Find => { s.repos[s.cur].finding = true; if s.repos[s.cur].page == .Commits { s.repos[s.cur].panel = 1 }; s.repos[s.cur].find_again(); c.focus("find") }
+        .FindNext | .FindPrev => {
+            let n = s.repos[s.cur].hits.len()
+            if n == 0 { return }
+            let at = s.repos[s.cur].hit
+            s.repos[s.cur].hit = if a == .FindNext { (at + 1) % n } else { (at + n - 1) % n }
+            s.repos[s.cur].show_hit(mut c)
+        }
+        .Escape => {
+            if s.switching { s.switching = false; s.switch_shown = false }
+            else if !(s.sheet is .None) { s.sheet = .None }
+            else if s.cur != NONE { s.repos[s.cur].finding = false; s.repos[s.cur].hits.clear() }
+        }
+        .CloseTab => { let at = s.space().at; s.close_tab(at, mut c) }
+        .NextTab => { let n = s.space().tabs.len(); if n > 1 { let at = (s.space().at + 1) % n; s.go_tab(at, mut c) } }
+        .PrevTab => { let n = s.space().tabs.len(); if n > 1 { let at = (s.space().at + n - 1) % n; s.go_tab(at, mut c) } }
+        .LastTab => { let n = s.space().tabs.len(); if n > 0 { s.go_tab(n - 1, mut c) } }
+        .Drop => {}
+    }
+}
+
+// Moving with the keyboard
+
+/// Where a selection in a list of `n` rows goes.
+priv fn stepped(at: u64, n: u64, by: Step) -> u64 {
+    if n == 0 { return 0 }
+    match by {
+        .Up | .Left => std.num.max<u64>(at, 1) - 1, .Down | .Right => std.num.min<u64>(at + 1, n - 1)
+        .PageUp => std.num.max<u64>(at, 20) - 20, .PageDown => std.num.min<u64>(at + 20, n - 1)
+        .Home => 0, .End => n - 1
+    }
+}
+
+priv fn State.moved(mut s: State, by: Step, extend: bool, mut c: Fx) {
+    if s.sheet is .Launch { if !(by is .Left | .Right) { s.move_pick(by, mut c) }; return }
+    if s.cur == NONE || !(s.sheet is .None) { return }
+    let i = s.cur
+    if s.repos[i].area == .Side {
+        let at = s.repos[i].side_at
+        if at >= s.repos[i].side.len() { return }
+        if by is .Left | .Right {
+            let row: view Row = s.repos[i].side[at]
+            if row.kind is .Section | .Folder | .Remote {
+                let key = row.key.clone()
+                if s.repos[i].closed.contains_str(key) != (by == .Left) { return s.repos[i].fold(key, mut c) }
+            }
+            if by == .Left { let depth = row.depth; let k = at; while k > 0 && s.repos[i].side[k].depth >= depth { k -= 1 }; s.repos[i].side_at = k } else { return }
+        } else { s.repos[i].side_at = stepped(at, s.repos[i].side.len(), by) }
+        c.reveal(s.repos[i].list("side"), s.repos[i].side_at.to_f32() * SIDE_H + SIDE_H / 2.0)
+        return
+    }
+    if s.repos[i].page == .Commits {
+        if by is .Left | .Right { return }
+        let to = stepped(s.repos[i].at, s.repos[i].history.commits.len(), by)
+        if to == s.repos[i].at { return }
+        s.repos[i].select(to, mut c)
+        c.reveal(s.repos[i].list("history"), to.to_f32() * ROW_H + ROW_H / 2.0)
+        return
+    }
+    let staged = s.repos[i].on_staged
+    let at = s.repos[i].row_at(staged, s.repos[i].cursor)
+    if at == NONE { return }
+    if by is .Left | .Right {
+        let key = s.repos[i].cursor.clone()
+        if s.repos[i].rows(staged)[at].kind == .Folder && s.repos[i].closed.contains_str(key) != (by == .Left) { s.repos[i].fold(key, mut c) }
+        return
+    }
+    let to = stepped(at, s.repos[i].rows(staged).len(), by)
+    // Past the end of one side, the selection goes on in the other.
+    if to == at && !extend {
+        if by == .Down && !staged && s.repos[i].staged.len() > 0 { s.repos[i].pick(true, 0, .Only, mut c) }
+        if by == .Up && staged && s.repos[i].unstaged.len() > 0 { let last = s.repos[i].unstaged.len() - 1; s.repos[i].pick(false, last, .Only, mut c) }
+    } else { s.repos[i].pick(staged, to, if extend { .Range } else { .Only }, mut c) }
+    let row = s.repos[i].row_at(s.repos[i].on_staged, s.repos[i].cursor)
+    if row != NONE { c.reveal(s.repos[i].list(if s.repos[i].on_staged { "staged" } else { "unstaged" }), row.to_f32() * SIDE_H + SIDE_H / 2.0) }
+}
+
+fn Repo.fold(mut r: Repo, key: str, mut c: Fx) {
+    if r.closed.remove(key.clone()) is .None { r.closed.insert(key.clone(), true) }
+    if key.starts_with("staged:") || key.starts_with("unstaged:") { r.build_files(); if r.page == .Local { r.settle(r.first_picked(), mut c) } } else { r.build_side() }
+}
+
+// The sidebar
+
+/// What Return or a double click does to a row.
+priv fn State.side_open(mut s: State, i: u64, mut c: Fx) {
+    let r: view Repo = s.repos[s.cur]
+    if i >= r.side.len() { return }
+    match r.side[i].kind {
+        .Section | .Folder | .Remote => { let key = r.side[i].key.clone(); s.repos[s.cur].fold(key, mut c) }
+        .Ref => if !r.refs[r.side[i].item].head { s.on_side(i, .Checkout, mut c) }
+        .Tree => s.on_side(i, .Open, mut c)
+        _ => s.on_side(i, .Go, mut c)
+    }
+}
+
+priv fn State.on_side(mut s: State, i: u64, act: SideAct, mut c: Fx) {
+    if s.cur == NONE || i >= s.repos[s.cur].side.len() { return }
+    s.repos[s.cur].side_at = i
+    s.repos[s.cur].area = .Side
+    let r: view Repo = s.repos[s.cur]
+    let k = r.side[i].item
+    match r.side[i].kind {
+        .Section | .Folder => { let key = r.side[i].key.clone(); if act == .Go { s.repos[s.cur].fold(key, mut c) } else if act == .Add { s.act(.AddRemote, mut c) } }
+        .Ref => {
+            let name = r.refs[k].name.clone()
+            let kind = r.refs[k].kind
+            match act {
+                .Go => { let key = r.refs[k].key; s.repos[s.cur].go_to(key, mut c) }
+                .Checkout => { let j = r.checkout_job(name, kind); s.run(move j, mut c) }
+                .Merge => { let j = job("Merging", "Merged $name", [r.git(["merge", "--no-edit", name])]); s.run(move j, mut c) }
+                .Copy => { s.toast(.Done, "Copied $name", "", mut c); c.out.push(.Copy(move name)) }
+                .NewBranch => s.launch(.NewBranch { from: move name }, mut c)
+                .Upstream => s.launch(.Upstream(move name), mut c)
+                .NoUpstream => { let j = job("Removing upstream", "$name has no upstream now", [r.git(["branch", "--unset-upstream", name])]); s.run(move j, mut c) }
+                .Delete => {
+                    let w = r.git([if kind == .Tag { "tag" } else { "branch" }, "-d", name.clone()])
+                    s.confirm("Delete $name?", "Git refuses when the branch has commits that are merged nowhere else.", "Delete", job("Deleting", "Deleted $name", [move w]))
+                }
+                _ => {}
+            }
+        }
+        .Stash => {
+            let name = r.stashes[k].name.clone()
+            match act {
+                .Go => { let key = r.stashes[k].key; s.show_stash(key, name, mut c) }
+                .Apply => { let j = job("Applying stash", "Applied the stash", [r.git(["stash", "apply", "-q", name])]); s.run(move j, mut c) }
+                .Pop => { let j = job("Popping stash", "Popped the stash", [r.git(["stash", "pop", "-q", name])]); s.run(move j, mut c) }
+                .Drop => { let w = r.git(["stash", "drop", "-q", name]); let text = r.stashes[k].text.clone(); s.confirm("Drop this stash?", text, "Drop", job("Dropping stash", "Dropped the stash", [move w])) }
+                _ => {}
+            }
+        }
+        .Remote => {
+            let name = r.remotes[k].name.clone()
+            let url = r.remotes[k].url.clone()
+            match act {
+                .Go => { let key = r.side[i].key.clone(); s.repos[s.cur].fold(key, mut c) }
+                .Fetch => { let j = r.fetch_job(name, s.space().account); s.run(move j, mut c) }
+                .Copy => { c.out.push(.Copy(move url)); s.toast(.Done, "Copied the URL of $name", "", mut c) }
+                .Add => s.act(.AddRemote, mut c)
+                .Edit | .Rename => { s.name = name.clone(); s.url = move url; s.wrong = ""; s.sheet = .Remote { old: move name, rename: act == .Rename }; c.focus(if act == .Rename { "remote-name" } else { "remote-url" }) }
+                .Remove => { let w = r.git(["remote", "remove", name.clone()]); s.confirm("Remove $name?", "Its remote branches disappear from this repository. Nothing changes on the server.", "Remove", job("Removing remote", "Removed $name", [move w])) }
+                _ => {}
+            }
+        }
+        .Tree => {
+            let path = r.trees[k].path.clone()
+            let branch = r.trees[k].branch.clone()
+            match act {
+                .Go => { let key = r.trees[k].key; s.repos[s.cur].go_to(key, mut c) }
+                .Open => s.open(path, mut c)
+                .Reveal => c.exec(["open", "-R", move path], .Nothing)
+                .Terminal => c.exec(["open", "-a", "Terminal", move path], .Nothing)
+                .CopyPath => { c.out.push(.Copy(move path)); s.toast(.Done, "Copied the path", "", mut c) }
+                .Prune => { let j = job("Pruning", "Pruned missing worktrees", [r.git(["worktree", "prune"])]); s.run(move j, mut c) }
+                .DropTree | .DropBranch => {
+                    let args: Vec<str> = ["git", "-C", path.clone(), "status", "--porcelain", "--untracked-files=all"]
+                    c.exec(move args, .Got { repo: r.id, what: .Dirty { path: move path, branch: if act == .DropBranch { branch } else { "" } } })
+                }
+                _ => {}
+            }
+        }
+        .File => {}
+    }
+}
+
+/// A stash is not in the history, so its patch is shown in place of the selected commit's.
+priv fn State.show_stash(mut s: State, key: u64, name: str, mut c: Fx) {
+    let r: view Repo = s.repos[s.cur]
+    if r.history.index.contains(key) { return s.repos[s.cur].go_to(key, mut c) }
+    s.repos[s.cur].page = .Commits
+    s.repos[s.cur].panel = 1
+    s.repos[s.cur].at_key = key
+    s.repos[s.cur].asking = true
+    s.repos[s.cur].ask(mut c, ["show", "--format=%cn%x00%ce%x00%ct%x00%B%x00", "--patch", "--first-parent", "-m", "-M", "--no-color", "--no-ext-diff", name.clone()], .Detail(key))
+}
+
+priv fn State.on_commit(mut s: State, i: u64, act: CommitAct, mut c: Fx) {
+    if s.cur == NONE || i >= s.repos[s.cur].history.commits.len() { return }
+    s.repos[s.cur].area = .Main
+    s.repos[s.cur].select(i, mut c)
+    let r: view Repo = s.repos[s.cur]
+    let sha = r.history.commits[i].sha.text(r.history.bytes.view_of())
+    let short = sha[0..7].clone()
+    match act {
+        .Select => {}
+        .CopySha => { c.out.push(.Copy(move sha)); s.toast(.Done, "Copied $short", "", mut c) }
+        .Checkout => { let j = job("Checking out", "Checked out $short", [r.git(["switch", "--detach", sha])]); s.run(move j, mut c) }
+        .Branch => s.launch(.NewBranch { from: move sha }, mut c)
+        .Pick => { let j = job("Cherry-picking", "Picked $short", [r.git(["cherry-pick", sha])]); s.run(move j, mut c) }
+        .Revert => { let j = job("Reverting", "Reverted $short", [r.git(["revert", "--no-edit", sha])]); s.run(move j, mut c) }
+        .Reset => { let w = r.git(["reset", "--mixed", "-q", sha]); let head = r.head.name.clone(); s.confirm("Move $head to $short?", "Your files stay as they are; later commits become local changes.", "Reset", job("Resetting", "Moved $head to $short", [move w])) }
+    }
+}
+
+/// Opens or copies a file of the working tree by its path in the repository.
+priv fn State.with_file(mut s: State, path: str, act: FileAct, mut c: Fx) {
+    let full = "${s.repos[s.cur].root}/$path"
+    match act {
+        .Reveal => c.exec(["open", "-R", move full], .Nothing)
+        .Editor => c.exec(["open", "-a", "Zed", move full], .Nothing)
+        .Open => c.exec(["open", move full], .Nothing)
+        .CopyPath => { c.out.push(.Copy(path.clone())); s.toast(.Done, "Copied the path", "", mut c) }
+        .Jump => {}
+    }
+}
+
+priv fn State.on_row(mut s: State, staged: bool, i: u64, act: RowAct, mut c: Fx) {
+    if s.cur == NONE || i >= s.repos[s.cur].rows(staged).len() { return }
+    let at = s.cur
+    s.repos[at].area = .Main
+    if act is .Only | .Toggle | .Range { return s.repos[at].pick(staged, i, act, mut c) }
+    // A menu on a row outside the selection acts on that row.
+    if staged != s.repos[at].on_staged || !s.repos[at].sel.contains_str(s.repos[at].rows(staged)[i].key) { s.repos[at].pick(staged, i, .Only, mut c) }
+    let files = s.repos[at].picked()
+    if files.len() == 0 { return }
+    let path = s.repos[at].changes[files[0]].path.clone()
+    match act {
+        .Stage => s.toggle(files, mut c)
+        .Stash => { let j = s.repos[at].stash_job(files); s.run(move j, mut c) }
+        .Revert => s.revert(files, mut c)
+        .CopyPath => s.act(.CopyPicked, mut c)
+        .Reveal => s.with_file(path, .Reveal, mut c)
+        .Editor => s.with_file(path, .Editor, mut c)
+        .Open => s.with_file(path, .Open, mut c)
+        _ => {}
+    }
+}
+
+// Answers
+
+priv fn State.got(mut s: State, i: u64, move what: Got, mut c: Fx) {
+    let ok = c.ok()
+    match move what {
+        .Found => {
+            let lines = c.text().lines()
+            let old = s.repos[i].root.clone()
+            if !ok || lines.len() < 2 {
+                // Not a repository: the tab goes and says why.
+                let text = c.text()
+                let w = s.space_of(old)
+                if w != NONE { let t = s.saved.spaces[w].tabs.index_of(old) ?? 0; let _ = s.saved.spaces[w].tabs.try_remove(t); if s.saved.spaces[w].at > 0 && s.saved.spaces[w].at >= t { s.saved.spaces[w].at -= 1 } }
+                s.saved.recent.retain { r => r != old }
+                s.drop_repo(old, mut c)
+                s.toast(.Failed, "Could not open $old", text, mut c)
+                s.show(mut c)
+                return s.load_next(mut c)
+            }
+            let root = lines[0].clone()
+            let w = s.space_of(old)
+            if root != old {
+                // The folder was inside a repository that may have a tab already.
+                if s.space_of(root) != NONE {
+                    if w != NONE { let t = s.saved.spaces[w].tabs.index_of(old) ?? 0; let _ = s.saved.spaces[w].tabs.try_remove(t) }
+                    s.drop_repo(old, mut c)
+                    return s.open(root, mut c)
+                }
+                if w != NONE { for t in 0..s.saved.spaces[w].tabs.len() { if s.saved.spaces[w].tabs[t] == old { s.saved.spaces[w].tabs[t] = root.clone() } } }
+                s.repos[i].root = root.clone()
+            }
+            s.repos[i].common = lines[1].clone()
+            s.repos[i].found = true
+            s.saved.recent.retain { r => r != root }
+            let _ = try s.saved.recent.insert(0, move root)
+            s.saved.recent.truncate(30)
+            s.save(mut c)
+            s.watch(mut c)
+            s.repos[i].ask_log(mut c)
+            s.repos[i].refresh(mut c)
+        }
+        .CachedLog => if ok && !s.repos[i].loaded && s.repos[i].history.commits.len() == 0 {
+            s.repos[i].history = read_log(c.body.view_of())
+            s.repos[i].cached = true
+            s.repos[i].select(0, mut c)
+        }
+        .CachedRefs => if ok && s.repos[i].refs_hash == 0 {
+            s.repos[i].refs = read_refs(c.body.view_of())
+            s.repos[i].badges = by_commit(s.repos[i].refs)
+            s.repos[i].build_side()
+        }
+        .Refs => {
+            let hash = std.hash.wyhash(c.text(), 1)
+            if !ok || hash == s.repos[i].refs_hash { return }
+            let moved = s.repos[i].refs_hash != 0
+            s.repos[i].refs_hash = hash
+            s.repos[i].refs = read_refs(c.body.view_of())
+            s.repos[i].badges = by_commit(s.repos[i].refs)
+            s.repos[i].build_side()
+            c.out.push(.Save { name: s.repos[i].cache("refs"), body: c.body.view_of().to_vec() })
+            if moved { s.repos[i].ask_log(mut c) }
+        }
+        .Stashes => if ok { s.repos[i].stashes = read_stashes(c.body.view_of()); s.repos[i].build_side() }
+        .Remotes => { s.repos[i].remotes = read_remotes(if ok { c.body.view_of() } else { "" }); s.repos[i].build_side() }
+        .Trees => if ok { s.repos[i].trees = read_trees(c.body.view_of()); s.repos[i].build_side() }
+        .Status => {
+            if !ok { return }
+            let was = s.repos[i].first_picked()
+            let old = s.repos[i].head.key
+            let head = Head {}
+            let files: Vec<Change> = []
+            read_status(c.body.view_of(), mut head, mut files)
+            files.sort_by { a, b => std.text.cmp(a.path, b.path) }
+            s.repos[i].head = move head
+            s.repos[i].changes = move files
+            s.repos[i].build_files()
+            s.repos[i].settle(was, mut c)
+            // A commit or checkout elsewhere can leave HEAD on a commit the list does not have.
+            if s.repos[i].loaded && s.repos[i].head.key != old && !s.repos[i].history.index.contains(s.repos[i].head.key) { s.repos[i].ask_log(mut c) }
+        }
+        .Log => {
+            let first = !s.repos[i].loaded
+            s.repos[i].loaded = true
+            let hash = std.hash.wyhash(c.text(), 1)
+            if ok && hash != s.repos[i].log_hash {
+                s.repos[i].log_hash = hash
+                s.repos[i].history = read_log(c.body.view_of())
+                if !s.repos[i].whole { c.out.push(.Save { name: s.repos[i].cache("log"), body: c.body.view_of().to_vec() }) }
+                let row: u64 = 0
+                if s.repos[i].history.index.lookup(s.repos[i].at_key) is .Some(k) { row = k.to_u64() }
+                s.repos[i].select(row, mut c)
+            }
+            if first { s.repos[i].more = s.repos[i].history.commits.len() >= FIRST }
+            if i == s.cur { s.repos[i].ask_rest(mut c) }
+            if first { s.load_next(mut c) }
+        }
+        .Detail(key) => {
+            s.repos[i].asking = false
+            if ok { s.repos[i].detail = read_detail(key, c.body.view_of()); s.repos[i].find_again(); if i == s.cur { c.scroll_to("diff", 0.0) } }
+            if key != s.repos[i].at_key { s.repos[i].ask_detail(mut c) }
+        }
+        .Work => {
+            s.repos[i].asking_work = false
+            s.repos[i].work = read_diff(c.body.view_of())
+            s.repos[i].find_again()
+            // The selection moved while this one was loading.
+            let d: view Diff = s.repos[i].work
+            if d.files.len() > 0 && s.repos[i].file != "" && !d.files[0].path.ends_with(s.repos[i].file) && !s.repos[i].file.ends_with(d.files[0].path) { s.repos[i].ask_work(mut c) }
+        }
+        .Amended => if ok {
+            let text = c.text().trim()
+            let end = std.bytes.find_byte(text, 0, text.len(), '\n')
+            s.repos[i].subject = text[0..end].clone()
+            s.repos[i].body = text[end..text.len()].trim()
+        }
+        .Ran => s.ran(i, mut c)
+        .Dirty { path, branch } => {
+            let n = if ok { c.text().lines().len() } else { 0 }
+            let lost = if n == 0 { "It has no uncommitted changes." } else { "${plural(n, "uncommitted file")} will be lost." }
+            let also = if branch == "" { "" } else { " The branch $branch goes too, with commits that are nowhere else." }
+            let j = s.repos[i].drop_tree_job(path, branch)
+            s.confirm("Delete ${last_part(path)}?", "$lost$also", "Delete", move j)
+        }
+    }
+}
+/// The workspace with a tab for this folder, or `NONE`.
+priv fn State.space_of(s: State, root: str) -> u64 {
+    for w in 0..s.saved.spaces.len() { if s.saved.spaces[w].tabs.contains(root) { return w } }
+    NONE
+}
+
+// Everything else
+
+pub fn on(mut s: State, move m: Msg, mut c: Fx) {
+    match move m {
+        .Nothing => {}
+        .Booted => {
+            s.booted = true
+            if c.ok() { match (try std.json.decode<Session>(c.text())) { .Ok(v) => { s.saved = v }, .Err(_) => {} } }
+            if s.saved.spaces.len() == 0 { s.saved.spaces.push(Space {}) }
+            if s.saved.space >= s.saved.spaces.len() { s.saved.space = 0 }
+            s.show(mut c)
+        }
+        .Shell => {
+            let lines = c.text().lines()
+            if lines.len() > 0 { s.home = lines[0].clone() }
+            for i in 0..lines.len() { if lines[i] == "==" && i + 1 < lines.len() && lines[i + 1].contains("/bin") { c.out.push(.Env { name: "PATH", value: lines[i + 1].clone() }) } }
+        }
+        .Accounts => { s.accounts = if c.ok() { read_accounts(c.text()) } else { [] }; if s.sheet is .Launch && s.mode is .Account { s.build_picks() } }
+        .ScanLoaded => if c.ok() && s.known.len() == 0 { s.known = c.text().lines() }
+        .Scanned => {
+            s.known = read_scan(c.text())
+            c.out.push(.Save { name: "repositories.txt", body: std.bytes.of_str(std.text.join(s.known, "\n")) })
+            if s.sheet is .Launch && s.mode is .Quick | .Open { let at = s.pick; s.build_picks(); if at < s.picks.len() { s.pick = at } }
+        }
+        .Got { repo, what } => for i in 0..s.repos.len() { if s.repos[i].id == repo { return s.got(i, move what, mut c) } }
+        .Picked => if c.ok() { let path = c.text(); s.open(path, mut c) }
+        .Front => if s.cur != NONE { s.repos[s.cur].refresh(mut c) }
+        .Changed { at, files } => if at < s.watched.len() {
+            let (id, own) = s.watched[at]
+            for r in s.repos { if r.id == id { if files && !own { r.ask_status(mut c) } else { r.refresh(mut c) } } }
+        }
+        .Do(a) => s.act(a, mut c)
+        .Move { by, extend } => s.moved(by, extend, mut c)
+        .Tab(i) => s.go_tab(i, mut c)
+        .CloseTab(i) => s.close_tab(i, mut c)
+        .MoveTab { from, to } => s.move_tab(from, to, mut c)
+        .Switch(back) => {
+            if !s.switching {
+                s.switch_list.clear()
+                let used: Vec<u64> = []
+                for t in 0..s.space().tabs.len() { let k = s.find(s.space().tabs[t]); used.push(((if k == NONE { 0 } else { s.repos[k].used }) << 16) | t) }
+                used.sort()
+                for k in 0..used.len() { s.switch_list.push(used[used.len() - 1 - k] & 0xFFFF) }
+                if s.switch_list.len() < 2 { return }
+                s.switching = true; s.switch_at = 0
+                s.ticks += 1
+                // A quick press switches without the list ever showing.
+                c.after(180, .SwitchShow(s.ticks))
+            }
+            let n = s.switch_list.len()
+            s.switch_at = if back { (s.switch_at + n - 1) % n } else { (s.switch_at + 1) % n }
+        }
+        .SwitchShow(tick) => if s.switching && tick == s.ticks { s.switch_shown = true }
+        .Release => if s.switching { let t = s.switch_list[s.switch_at]; s.switching = false; s.switch_shown = false; s.go_tab(t, mut c) }
+        .Side { i, act } => s.on_side(i, act, mut c)
+        .Fold(key) => if s.cur != NONE { s.repos[s.cur].fold(key, mut c) }
+        .FoldAll => if s.cur != NONE {
+            for row in s.repos[s.cur].side { if row.kind is .Folder | .Remote { s.repos[s.cur].closed.insert(row.key.clone(), true) } }
+            s.repos[s.cur].build_side()
+        }
+        .ShowHead => if s.cur != NONE { s.show_head(mut c) }
+        .Filter(t) => if s.cur != NONE { s.repos[s.cur].filter = move t; s.repos[s.cur].build_side() }
+        .Commit { i, act } => s.on_commit(i, act, mut c)
+        .Row { staged, i, act } => s.on_row(staged, i, act, mut c)
+        .File { i, act } => if s.cur != NONE && i < s.repos[s.cur].detail.diff.files.len() {
+            let path = s.repos[s.cur].detail.diff.files[i].path.clone()
+            if act == .Jump { s.repos[s.cur].panel = 1; c.scroll_to("diff", s.repos[s.cur].detail.diff.files[i].line.to_f32() * LINE_H) } else { s.with_file(path, act, mut c) }
+        }
+        .Parent(key) => if s.cur != NONE { s.repos[s.cur].go_to(key, mut c) }
+        .Panel(i) => if s.cur != NONE { s.repos[s.cur].panel = i }
+        .Hunk(line) => if s.cur != NONE {
+            let r: view Repo = s.repos[s.cur]
+            let w = r.git(["apply", "--cached", "--whitespace=nowarn"])
+            if r.file_staged { w.args.push("--reverse") }
+            w.args.push("-")
+            w.input = r.work.hunk_patch(line)
+            let j = job(if r.file_staged { "Unstaging" } else { "Staging" }, "", [move w])
+            s.run(move j, mut c)
+        }
+        .Subject(t) => if s.cur != NONE { s.repos[s.cur].subject = move t }
+        .Body(t) => if s.cur != NONE { s.repos[s.cur].body = move t }
+        .Amend => if s.cur != NONE {
+            s.repos[s.cur].amend = !s.repos[s.cur].amend
+            if s.repos[s.cur].amend && s.repos[s.cur].subject == "" { s.repos[s.cur].ask(mut c, ["log", "-1", "--format=%B"], .Amended) }
+        }
+        .FindText(t) => if s.cur != NONE { s.repos[s.cur].find = move t; s.repos[s.cur].hit = 0; s.repos[s.cur].find_again(); s.repos[s.cur].show_hit(mut c) }
+        .Query(t) => { s.query = move t; s.armed = NONE; s.build_picks(); c.scroll_to("picks", 0.0) }
+        .Launch(i) => s.launch_pick(i, mut c)
+        .LaunchAt => { let i = s.pick; s.launch_pick(i, mut c) }
+        .PickAct { i, act } => { s.pick = i; s.act(match act { .Rename => .Refresh, .Drop => .Drop, .Account => .Commits }, mut c) }
+        .Name(t) => { s.name = move t; s.wrong = "" }
+        .Url(t) => { s.url = move t; s.wrong = "" }
+        .Submit => s.submit(mut c)
+        .Confirm => {
+            let sheet = std.mem.replace(mut s.sheet, .None)
+            if move sheet is .Confirm { job: .Some(j), .. } { s.run(move j, mut c) }
+        }
+        .Retry => {
+            let sheet = std.mem.replace(mut s.sheet, .None)
+            if move sheet is .Output { retry: .Some(j), .. } { s.run(move j, mut c) }
+        }
+        .Close => { s.sheet = .None; s.armed = NONE }
+        .CopyText => { match s.sheet { .Output { text, .. } => c.out.push(.Copy(text.clone())), _ => {} } }
+        .Toast(id) => {
+            let at = NONE
+            for i in 0..s.toasts.len() { if s.toasts[i].id == id { at = i } }
+            if at == NONE { return }
+            if s.toasts[at].detail != "" { s.sheet = .Output { title: s.toasts[at].text.clone(), text: s.toasts[at].detail.clone(), retry: .None } }
+            let _ = s.toasts.try_remove(at)
+        }
+        .Untoast(id) => s.toasts.retain { t => t.id != id }
+        .Size { what, by } => {
+            match what {
+                .Side => s.saved.side = resized(s.saved.side, by, 190.0, 520.0)
+                .List => s.saved.list = resized(s.saved.list, by, 220.0, 800.0)
+                .Files => s.saved.files = resized(s.saved.files, by, 160.0, 700.0)
+                .Detail => s.saved.detail = resized(s.saved.detail, 0.0 - by, 140.0, 900.0)
+                // `by` is in thousandths of the column's height.
+                .Split => s.saved.split = resized(s.saved.split, by, 120.0, 880.0)
+            }
+            c.after(600, .Nothing)
+        }
+    }
+}
+
+priv fn resized(was: u64, by: f32, lo: f32, hi: f32) -> u64 { std.f32.max(std.f32.min(was.to_f32() + by, hi), lo).to_u64() }
+
+/// Opens every folder above the current branch and selects its row.
+priv fn State.show_head(mut s: State, mut c: Fx) {
+    let i = s.cur
+    let name = s.repos[i].head.name.clone()
+    let _ = s.repos[i].closed.remove("Branches")
+    for k in 0..name.len() { if std.text.byte(name, k) == '/' { let _ = s.repos[i].closed.remove("Branches:${name[0..k + 1]}") } }
+    s.repos[i].filter = ""
+    s.repos[i].build_side()
+    for k in 0..s.repos[i].side.len() {
+        if s.repos[i].side[k].kind == .Ref && s.repos[i].refs[s.repos[i].side[k].item].head {
+            s.repos[i].side_at = k
+            s.repos[i].area = .Side
+            c.reveal(s.repos[i].list("side"), k.to_f32() * SIDE_H + SIDE_H / 2.0)
+        }
+    }
+}
+
+/// Adds or changes a remote from the dialog's fields.
+priv fn State.submit(mut s: State, mut c: Fx) {
+    let (old, rename) = match s.sheet { .Remote { old, rename } => (old.clone(), rename), _ => return }
+    let name = s.name.trim()
+    let url = s.url.trim()
+    s.wrong = s.repos[s.cur].bad_remote(name, old)
+    if s.wrong == "" && !rename && (url == "" || url.starts_with("-") || url.contains(" ") || url.contains("\n")) { s.wrong = "Enter a URL or a path." }
+    if s.wrong != "" { return }
+    s.sheet = .None
+    let r: view Repo = s.repos[s.cur]
+    let j = if rename { job("Renaming remote", "Renamed $old to $name", [r.git(["remote", "rename", old, name])]) }
+        else if old != "" { job("Changing remote", "Changed $name", [r.git(["remote", "set-url", old, url])]) }
+        else { job("Adding remote", "Added $name", [r.git(["remote", "add", name, url])]) }
+    s.run(move j, mut c)
+}
+
+priv fn State.launch_pick(mut s: State, i: u64, mut c: Fx) {
+    if i >= s.picks.len() { return }
+    let target = std.mem.replace(mut s.picks[i].target, .None)
+    if target is .None { return }
+    s.sheet = .None
+    match move target {
+        .None => {}
+        .Act(a) => s.act(a, mut c)
+        .Repo(path) => s.open(path, mut c)
+        .Checkout { name, kind } => if s.cur != NONE { let j = s.repos[s.cur].checkout_job(name, kind); s.run(move j, mut c) }
+        .Branch { name, from } => if s.cur != NONE {
+            let w = s.repos[s.cur].git(["switch", "-c", name.clone()])
+            if from != "" { w.args.push(move from); w.args.push("--no-track") }
+            s.run(job("Creating branch", "Created $name", [move w]), mut c)
+        }
+        .Upstream { branch, to } => { let w = s.repos[s.cur].git(["branch", "--set-upstream-to=refs/remotes/$to", "--", branch.clone()]); s.run(job("Setting upstream", "$branch now follows $to", [move w]), mut c) }
+        .Space(w) => { s.saved.space = w; s.show(mut c) }
+        .NewSpace(name) => { s.saved.spaces.push(Space { name: move name }); s.saved.space = s.saved.spaces.len() - 1; s.show(mut c) }
+        .RenameSpace { i, name } => { s.saved.spaces[i].name = move name; s.save(mut c) }
+        .Account(login) => { let w = s.saved.space; let name = s.space().name.clone(); s.saved.spaces[w].account = login.clone(); s.save(mut c); s.toast(.Done, if login == "" { "$name uses Git's own settings" } else { "$name uses $login" }, "", mut c) }
+        .AddAccount => c.exec(["osascript", "-e", "tell application \"Terminal\" to do script \"gh auth login\"", "-e", "tell application \"Terminal\" to activate"], .Nothing)
+    }
+}

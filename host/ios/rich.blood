@@ -1,0 +1,881 @@
+/// The rich text editor on iOS: the system's text view, whose document is the app's; its grip, undo, drops and writing
+/// tools. What both systems share is in host/shared/rich.blood.
+namespace host.ios.rich
+
+/// The document has the steps; the system's gestures, keys and menus ask here.
+@derive(Copy) struct Undo { priv core: objc.Weak }
+const UNDO: objc.Kind<Undo> = objc.kind("VeinRichUndo")
+@derive(Copy) struct Text { priv core: objc.Strong, priv undo: objc.Strong }
+const TEXT: objc.Kind<Text> = objc.kind("VeinRichText")
+/// The handle that drags a block elsewhere, beside the one the caret is in.
+@derive(Copy) struct Grip { priv text: objc.Weak, priv at: u64, priv mark: objc.Strong, priv to: u64, priv moved: bool }
+const GRIP: objc.Kind<Grip> = objc.kind("VeinRichGrip")
+/// Watches a selection being dragged out of a cell, where the text view has nothing more to select. It takes no touches.
+@derive(Copy) struct Reach { priv text: objc.Weak, priv from: objc.Range }
+const REACH: objc.Kind<Reach> = objc.kind("VeinRichReach")
+/// `rich`: the system's text view, whose document is the app's.
+@derive(Copy) struct Rich {
+    priv core: objc.Strong, priv text: objc.Strong, priv over: objc.Strong, priv grip: objc.Strong, priv reach: objc.Strong,
+    priv dragged: objc.Range, priv undoes: u32, priv tap: objc.Strong, priv check: objc.Strong, priv taps: u64
+}
+const RICH: objc.Kind<Rich> = objc.kind("VeinRich")
+/// What a drop from another app brings, as its parts come in.
+@derive(Copy) struct Drop { priv own: objc.Strong, priv html: objc.Strong, priv rtf: objc.Strong, priv lines: objc.Strong, priv paths: objc.Strong, priv text: objc.Strong, priv at: u64 }
+const DROP: objc.Kind<Drop> = objc.kind("VeinRichDrop")
+/// The keyboard in the screen's coordinates, empty while there is none.
+const KEYBOARD: objc.Fixed<objc.Rect> = objc.fixed("ios.rich.keyboard")
+
+pub fn load() needs { host.ios.All, std.Unsafe } {
+    let u = UNDO.begin(c"VeinRichUndo", apple.NSUndoManager())
+    objc.Add.o(u, c"init", { me, _ => undo_made(me) })
+    objc.Add.b(u, c"canUndo", { me, _ => host.shared.rich.has(UNDO.state(me).core.get(), host.shared.rich.RICH_UNDOES) })
+    objc.Add.b(u, c"canRedo", { me, _ => host.shared.rich.has(UNDO.state(me).core.get(), host.shared.rich.RICH_REDOES) })
+    objc.Add.v(u, c"undo", { me, _ => step(me, host.shared.rich.RICH_UNDOES, c"undo") })
+    objc.Add.v(u, c"redo", { me, _ => step(me, host.shared.rich.RICH_REDOES, c"redo") })
+    UNDO.done(u)
+    text_class()
+    grip_class()
+    reach_class()
+    rich_class()
+    DROP.done(DROP.begin(c"VeinRichDrop", objc.NSObject()))
+    host.C.VeinOnCall(objc.lit(c"rich_board"), objc.many(host.Make.vkd({ _request, move r => board(r) })))
+    let center = apple.Foundation.default_center(apple.NSNotificationCenter())
+    let _ = apple.Foundation.add_observer_for_name_object_queue_using_block(center, ios.UIKeyboardWillChangeFrameNotification(), .None, apple.Foundation.main_queue(apple.NSOperationQueue()), objc.many(objc.Many.vo({ n => keyboard_moved(n) })))
+}
+
+fn undo_made(it: Option<objc.Id>) -> Option<objc.Id> needs { host.ios.All, std.Unsafe } {
+    let me = ios.UIKit.super_init(it, UNDO.cls())
+    apple.Foundation.disable_undo_registration(me)
+    me
+}
+fn step(me: Option<objc.Id>, flag: u32, name: std.ffi.CStr) needs { host.ios.All, std.Unsafe } {
+    let c = UNDO.state(me).core.get()
+    if host.shared.rich.has(c, flag) { host.shared.rich.key(c, objc.lit(name)) }
+}
+
+fn keyboard_moved(n: Option<objc.Id>) needs { host.ios.All, std.Unsafe } {
+    let r = ios.UIKit.cg_rect_value(apple.Foundation.object_for_key(apple.Foundation.user_info(n), ios.UIKeyboardFrameEndUserInfoKey()))
+    let screen = ios.UIKit.bounds(ios.UIKit.main_screen(ios.UIScreen()))
+    let bottom = screen.y + screen.h
+    // One that floats covers nothing for long.
+    KEYBOARD.set(if r.h > 0.0 && r.y + r.h >= bottom - 1.0 && r.y < bottom - 1.0 { r } else { objc.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 } })
+    let _ = ios.UIKit.send_action_to_from_for_event(ios.UIKit.shared_application(ios.UIApplication()), objc.sel(c"richReveal"), .None, .None, .None)
+}
+
+// The text view
+
+fn text_class() needs { host.ios.All, std.Unsafe } {
+    let c = TEXT.begin(c"VeinRichText", ios.UITextView())
+    objc.Add.o(c, c"undoManager", { me, _ => undo_of(me) })
+    objc.Add.v(c, c"deleteBackward", { me, _ => delete_backward(me) })
+    objc.Add.von(c, c"setMarkedText:selectedRange:", { me, _, s, move r => marked(me, s, r) })
+    objc.Add.v(c, c"unmarkText", { me, _ => unmarked(me) })
+    objc.Add.b(c, c"becomeFirstResponder", { me, _ => become(me) })
+    objc.Add.b(c, c"resignFirstResponder", { me, _ => resign(me) })
+    objc.Add.o(c, c"inputAccessoryView", { me, _ => if ios.UIKit.is_editable(me) { host.ios.C.VeinBarFor(me) } else { .None } })
+    objc.Add.o(c, c"keyCommands", { me, _ => key_commands(me) })
+    objc.Add.vo(c, c"richKey:", { me, _, k => rich_key(me, k) })
+    objc.Add.voo(c, c"pressesBegan:withEvent:", { me, _, presses, e => presses_began(me, presses, e) })
+    objc.Add.bso(c, c"canPerformAction:withSender:", { me, _, a, sender => can_perform(me, a, sender) })
+    objc.Add.vo(c, c"copy:", { me, _, _s => host.shared.rich.copy(core(me), false) })
+    objc.Add.vo(c, c"cut:", { me, _, _s => host.shared.rich.copy(core(me), true) })
+    objc.Add.vo(c, c"delete:", { me, _, _s => key(me, c"delete") })
+    objc.Add.vo(c, c"paste:", { me, _, _s => take(me, false) })
+    objc.Add.vo(c, c"pasteAndMatchStyle:", { me, _, _s => take(me, true) })
+    objc.Add.vo(c, c"toggleBoldface:", { me, _, _s => key(me, c"cmd+b") })
+    objc.Add.vo(c, c"toggleItalics:", { me, _, _s => key(me, c"cmd+i") })
+    objc.Add.vo(c, c"toggleUnderline:", { me, _, _s => key(me, c"cmd+u") })
+    objc.Add.v(c, c"richReveal", { me, _ => reveal(me) })
+    objc.Add.o(c, c"accessibilityValue", { me, _ => if apple.Foundation.length(ios.UIKit.text_storage(me)) > 0 { ios.UIKit.super_accessibility_value(me, TEXT.cls()) } else { host.shared.rich.hint(core(me)) } })
+    objc.Add.o(c, c"accessibilityCustomActions", { me, _ => custom_actions(me) })
+    TEXT.done(c)
+}
+fn core(me: Option<objc.Id>) -> Option<objc.Id> needs { host.ios.All, std.Unsafe } { TEXT.state(me).core.get() }
+fn key(me: Option<objc.Id>, name: std.ffi.CStr) needs { host.ios.All, std.Unsafe } { host.shared.rich.key(core(me), objc.lit(name)) }
+fn undo_of(me: Option<objc.Id>) -> Option<objc.Id> needs { host.ios.All, std.Unsafe } {
+    let u = TEXT.state(me).undo.get()
+    if u is .None {
+        u = UNDO.make()
+        let kept = objc.strong(u)
+        TEXT.edit(me, { mut x => x.undo = kept })
+    }
+    let w = objc.weak(core(me))
+    UNDO.edit(u, { mut x => x.core = w })
+    u
+}
+fn delete_backward(me: Option<objc.Id>) needs { host.ios.All, std.Unsafe } {
+    if ios.UIKit.is_editable(me) && ios.UIKit.marked_text_range(me) is .None && host.shared.rich.joins(core(me), false) { key(me, c"delete"); reveal(me) }
+    else { ios.UIKit.super_delete_backward(me, TEXT.cls()) }
+}
+fn marked(me: Option<objc.Id>, s: Option<objc.Id>, r: objc.Range) needs { host.ios.All, std.Unsafe } {
+    if ios.UIKit.marked_text_range(me) is .None { host.shared.rich.clear(core(me)) }
+    ios.UIKit.super_set_marked_text_selected_range(me, TEXT.cls(), s, r)
+    host.shared.rich.composing(core(me), !(ios.UIKit.marked_text_range(me) is .None))
+}
+fn unmarked(me: Option<objc.Id>) needs { host.ios.All, std.Unsafe } {
+    ios.UIKit.super_unmark_text(me, TEXT.cls())
+    // It may be in the middle of putting in what was composed.
+    let weak = objc.weak(core(me))
+    objc.on_main(objc.Once.v({ => changed_later(weak.get()) }))
+}
+fn changed_later(c: Option<objc.Id>) needs { host.ios.All, std.Unsafe } { if !(c is .None) { host.shared.rich.changed(c) } }
+fn become(me: Option<objc.Id>) -> bool needs { host.ios.All, std.Unsafe } {
+    let had = ios.UIKit.is_first_responder(me)
+    let ok = ios.UIKit.super_become_first_responder(me, TEXT.cls())
+    if ok && !had { host.C.VeinFocusInside(); host.shared.rich.focused(core(me), true) }
+    ok
+}
+fn resign(me: Option<objc.Id>) -> bool needs { host.ios.All, std.Unsafe } {
+    let had = ios.UIKit.is_first_responder(me)
+    let ok = ios.UIKit.super_resign_first_responder(me, TEXT.cls())
+    if ok && had && !(core(me) is .None) { host.shared.rich.focused(core(me), false) }
+    ok
+}
+
+// Keys
+
+fn key_input(name: str) -> Option<objc.Id> needs { host.ios.All, std.Unsafe } {
+    if name == "return" { return objc.lit(c"\r") }
+    if name == "tab" { return objc.lit(c"\t") }
+    if name == "forward" { return ios.UIKeyInputDelete() }
+    if name == "up" { return ios.UIKeyInputUpArrow() }
+    if name == "down" { return ios.UIKeyInputDownArrow() }
+    if name == "left" { return ios.UIKeyInputLeftArrow() }
+    if name == "right" { return ios.UIKeyInputRightArrow() }
+    if name == "esc" { return ios.UIKeyInputEscape() }
+    if name == "space" { return objc.lit(c" ") }
+    if name == "delete" { return objc.lit(c"\x08") }
+    if name == "home" { return ios.UIKeyInputHome() }
+    if name == "end" { return ios.UIKeyInputEnd() }
+    if name == "pageup" { return ios.UIKeyInputPageUp() }
+    if name == "pagedown" { return ios.UIKeyInputPageDown() }
+    objc.ns(name)
+}
+fn add_command(all: Option<objc.Id>, name: Option<objc.Id>) needs { host.ios.All, std.Unsafe } {
+    let parts = apple.Foundation.components_separated_by_string(name, objc.lit(c"+"))
+    let f: i64 = 0
+    for i in 0..apple.Foundation.count(parts) {
+        let p = objc.words(apple.Foundation.object_at_index(parts, i))
+        f = f | (if p == "cmd" { ios.UIKeyModifierCommand } else if p == "shift" { ios.UIKeyModifierShift } else if p == "alt" { ios.UIKeyModifierAlternate } else if p == "ctrl" { ios.UIKeyModifierControl } else { 0 })
+    }
+    let c = ios.UIKit.command_with_title_image_action_input_modifier_flags_property_list(ios.UIKeyCommand(), objc.lit(c""), .None, objc.sel(c"richKey:"), key_input(objc.words(apple.Foundation.last_object(parts))), f, name)
+    ios.UIKit.set_wants_priority_over_system_behavior(c, true)
+    apple.Foundation.add_object(all, c)
+}
+fn key_commands(me: Option<objc.Id>) -> Option<objc.Id> needs { host.ios.All, std.Unsafe } {
+    let all = objc.make(apple.NSMutableArray())
+    let theirs = ios.UIKit.super_key_commands(me, TEXT.cls())
+    if !(theirs is .None) { apple.Foundation.add_objects_from_array(all, theirs) }
+    // An input method has all keys while it composes.
+    if !ios.UIKit.is_editable(me) || !(ios.UIKit.marked_text_range(me) is .None) { return all }
+    let c = core(me)
+    let chords = host.shared.rich.chords(c)
+    for i in 0..apple.Foundation.count(chords) { add_command(all, apple.Foundation.object_at_index(chords, i)) }
+    for name in [c"shift+return", c"alt+return", c"cmd+return"] { add_command(all, objc.lit(name)) }
+    if host.shared.rich.has(c, host.shared.rich.RICH_TABS) { add_command(all, objc.lit(c"tab")); add_command(all, objc.lit(c"shift+tab")) }
+    if host.shared.rich.joins(c, true) { add_command(all, objc.lit(c"forward")) }
+    let lists = host.shared.rich.has(c, host.shared.rich.RICH_LISTS)
+    for arrow in [c"up", c"down", c"left", c"right", c"shift+up", c"shift+down", c"shift+left", c"shift+right"] {
+        let a = objc.lit(arrow)
+        let vertical = objc.spelled(arrow) == "up" || objc.spelled(arrow) == "down"
+        if (lists && vertical) || host.shared.rich.leaves(c, a) { add_command(all, a) }
+    }
+    all
+}
+fn rich_key(me: Option<objc.Id>, k: Option<objc.Id>) needs { host.ios.All, std.Unsafe } {
+    let name = ios.UIKit.property_list(k)
+    let w = objc.words(name)
+    // Often what sends the text away.
+    if w == "cmd+return" && host.ios.C.VeinBubble(me, name) { return }
+    let plain = w == "left" || w == "right" || w == "shift+left" || w == "shift+right"
+    let c = core(me)
+    host.shared.rich.key(c, if plain { host.shared.rich.onward(c, name) } else { name })
+    reveal(me)
+}
+/// Escape is not a command, which would keep it from an input method.
+fn presses_began(me: Option<objc.Id>, presses: Option<objc.Id>, e: Option<objc.Id>) needs { host.ios.All, std.Unsafe } {
+    let rest = objc.own(apple.Foundation.mutable_copy(presses))
+    let all = ios.UIKeyModifierControl | ios.UIKeyModifierAlternate | ios.UIKeyModifierShift | ios.UIKeyModifierCommand
+    let c = core(me)
+    let mine = ios.UIKit.marked_text_range(me) is .None && (host.shared.rich.has(c, host.shared.rich.RICH_LISTS) || host.shared.rich.has(c, host.shared.rich.RICH_TAKES_BACK) || host.shared.rich.has(c, host.shared.rich.RICH_ESCAPES))
+    if mine {
+        let list = apple.Foundation.all_objects(presses)
+        for i in 0..apple.Foundation.count(list) {
+            let p = apple.Foundation.object_at_index(list, i)
+            let k = ios.UIKit.key(p)
+            if !(k is .None) && ios.UIKit.key_code(k) == ios.UIKeyboardHIDUsageKeyboardEscape && ios.UIKit.modifier_flags(k) & all == 0 { key(me, c"esc"); apple.Foundation.remove_object(rest, p) }
+        }
+    }
+    if apple.Foundation.count(rest) > 0 { ios.UIKit.super_presses_began_with_event(me, TEXT.cls(), rest, e) }
+}
+
+// The edit menu
+
+fn board_now() -> Option<objc.Id> needs { host.ios.All } { ios.UIKit.general_pasteboard(ios.UIPasteboard()) }
+fn taken() -> Option<objc.Id> needs { host.ios.All, std.Unsafe } {
+    let all = objc.make(apple.NSMutableArray())
+    for t in [objc.lit(host.shared.rich.TYPE), apple.UniformTypeIdentifiers.identifier(apple.UTTypeHTML()), apple.UniformTypeIdentifiers.identifier(apple.UTTypeRTF()), apple.UniformTypeIdentifiers.identifier(apple.UTTypeUTF8PlainText()), apple.UniformTypeIdentifiers.identifier(apple.UTTypeText()), apple.UniformTypeIdentifiers.identifier(apple.UTTypeImage()), apple.UniformTypeIdentifiers.identifier(apple.UTTypeURL())] { apple.Foundation.add_object(all, t) }
+    all
+}
+fn holds(b: Option<objc.Id>) -> bool needs { host.ios.All, std.Unsafe } { ios.UIKit.has_strings(b) || ios.UIKit.has_images(b) || ios.UIKit.has_ur_ls(b) || ios.UIKit.contains_pasteboard_types(b, taken()) }
+fn words(d: Option<objc.Id>) -> Option<objc.Id> needs { host.ios.All, std.Unsafe } {
+    if apple.Foundation.length(d) == 0 { return .None }
+    let s = objc.own(apple.Foundation.init_with_data_encoding(objc.alloc(apple.NSString()), d, 4))
+    if s is .None { objc.own(apple.Foundation.init_with_data_encoding(objc.alloc(apple.NSString()), d, 10)) } else { s }
+}
+/// Some apps have only RTF.
+fn html_of(rtf: Option<objc.Id>) -> Option<objc.Id> needs { host.ios.All, std.Unsafe } {
+    if apple.Foundation.length(rtf) == 0 { return .None }
+    let e: Option<objc.Id> = .None
+    let options = apple.Foundation.dictionary_with_object_for_key(apple.NSDictionary(), ios.NSRTFTextDocumentType(), ios.NSDocumentTypeDocumentAttribute())
+    let s = objc.own(ios.UIKit.init_with_data_options_document_attributes_error(objc.alloc(apple.NSAttributedString()), rtf, options, 0, mut e))
+    if apple.Foundation.length(s) == 0 { return .None }
+    let attrs = apple.Foundation.dictionary_with_object_for_key(apple.NSDictionary(), ios.NSHTMLTextDocumentType(), ios.NSDocumentTypeDocumentAttribute())
+    words(apple.Kit.data_from_range_document_attributes_error(s, objc.Range { at: 0, len: apple.Foundation.length(s) }, attrs, mut e))
+}
+fn can_perform(me: Option<objc.Id>, a: Option<objc.Sel>, sender: Option<objc.Id>) -> bool needs { host.ios.All, std.Unsafe } {
+    let editable = ios.UIKit.is_editable(me)
+    let some = ios.UIKit.selected_range(me).len > 0 || host.shared.rich.has(core(me), host.shared.rich.RICH_TAKES_BACK)
+    if a == objc.sel(c"copy:") { return some }
+    if a == objc.sel(c"cut:") || a == objc.sel(c"delete:") { return some && editable }
+    if a == objc.sel(c"paste:") { return editable && holds(board_now()) }
+    if a == objc.sel(c"pasteAndMatchStyle:") { return editable && ios.UIKit.has_strings(board_now()) }
+    if a == objc.sel(c"toggleBoldface:") || a == objc.sel(c"toggleItalics:") || a == objc.sel(c"toggleUnderline:") { return editable }
+    // The document has a direction for each paragraph from its letters.
+    if a == objc.sel(c"makeTextWritingDirectionLeftToRight:") || a == objc.sel(c"makeTextWritingDirectionRightToLeft:") { return false }
+    ios.UIKit.super_can_perform_action_with_sender(me, TEXT.cls(), a, sender)
+}
+fn take(me: Option<objc.Id>, plain: bool) needs { host.ios.All, std.Unsafe } {
+    let b = board_now()
+    if !ios.UIKit.is_editable(me) { return }
+    let own = words(ios.UIKit.data_for_pasteboard_type(b, objc.lit(host.shared.rich.TYPE)))
+    let html = words(ios.UIKit.data_for_pasteboard_type(b, apple.UniformTypeIdentifiers.identifier(apple.UTTypeHTML())))
+    let text = ios.UIKit.string(b)
+    if html is .None && own is .None && !plain { html = html_of(ios.UIKit.data_for_pasteboard_type(b, apple.UniformTypeIdentifiers.identifier(apple.UTTypeRTF()))) }
+    if apple.Foundation.length(text) == 0 { text = apple.Foundation.absolute_string(ios.UIKit.url(b)) }
+    let paths = objc.make(apple.NSMutableArray())
+    if apple.Foundation.length(text) == 0 && apple.Foundation.length(html) == 0 {
+        let images = ios.UIKit.images(b)
+        for i in 0..apple.Foundation.count(images) {
+            let file = host.shared.rich.file(ios.UIKit.UIImagePNGRepresentation(apple.Foundation.object_at_index(images, i)))
+            if !(file is .None) { apple.Foundation.add_object(paths, file) }
+        }
+    }
+    host.shared.rich.paste(core(me), plain, own, html, text, paths)
+    reveal(me)
+}
+
+// Keeping the caret in sight
+
+fn reveal(me: Option<objc.Id>) needs { host.ios.All, std.Unsafe } {
+    let weak = objc.weak(me)
+    objc.on_main(objc.Once.v({ => revealed(weak.get()) }))
+}
+fn revealed(t: Option<objc.Id>) needs { host.ios.All, std.Unsafe } {
+    if t is .None || !ios.UIKit.is_first_responder(t) { return }
+    let sel = ios.UIKit.selected_range(t)
+    let r = host.shared.rich.rect_for(core(t), objc.Range { at: sel.at + sel.len, len: 0 })
+    sight(t, objc.Rect { x: r.x - 8.0, y: r.y - 16.0, w: r.w + 16.0, h: r.h + 32.0 })
+}
+/// Scrolls what is around no further than it takes for `r` to be seen above the keyboard.
+fn sight(me: Option<objc.Id>, r: objc.Rect) needs { host.ios.All, std.Unsafe } {
+    let w = ios.UIKit.window(me)
+    if w is .None { return }
+    let kb = KEYBOARD.get()
+    let end = if kb.w <= 0.0 || kb.h <= 0.0 { 1.7976931348623157e308 } else { ios.UIKit.convert_rect_from_coordinate_space(w, kb, ios.UIKit.coordinate_space(ios.UIKit.screen(ios.UIKit.window_scene(w)))).y }
+    let scroll = objc.cls(c"VeinScroll")
+    let p = me
+    while !(p is .None) {
+        let s: Option<objc.Id> = if RICH.has(p) && RICH.state(p).text.get() != me { RICH.state(p).text.get() } else if p == me || objc.is_kind(p, scroll) { p } else { .None }
+        let next = ios.UIKit.superview(p)
+        if s is .None || !ios.UIKit.is_scroll_enabled(s) { p = next; continue }
+        let at = ios.UIKit.convert_rect_from_view(s, r, me)
+        let i = ios.UIKit.adjusted_content_inset(s)
+        let b = ios.UIKit.bounds(s)
+        let seen = ios.UIKit.convert_rect_to_view(s, objc.Rect { x: b.x + i.left, y: b.y + i.top, w: b.w - i.left - i.right, h: b.h - i.top - i.bottom }, .None)
+        let bottom = ios.UIKit.convert_point_from_view(s, objc.Point { x: 0.0, y: (seen.y + seen.h).min(end) }, .None).y
+        let top = b.y + i.top
+        let offset = ios.UIKit.content_offset(s)
+        let y = offset.y
+        if at.y + at.h > bottom { y += at.y + at.h - bottom }
+        if at.y - (y - offset.y) < top { y = offset.y + at.y - top }
+        y = y.min(ios.UIKit.content_size(s).h + i.bottom - b.h).max(-i.top)
+        if (y - offset.y).abs() > 0.5 { ios.UIKit.set_content_offset(s, objc.Point { x: offset.x, y }) }
+        p = next
+    }
+}
+
+fn custom_actions(me: Option<objc.Id>) -> Option<objc.Id> needs { host.ios.All, std.Unsafe } {
+    let theirs = ios.UIKit.super_accessibility_custom_actions(me, TEXT.cls())
+    let storage = ios.UIKit.text_storage(me)
+    let n = apple.Foundation.length(storage)
+    let sel = ios.UIKit.selected_range(me).at
+    let at = apple.Foundation.paragraph_range_for_range(apple.Foundation.string(storage), objc.Range { at: if sel < n { sel } else { n }, len: 0 }).at
+    let c = core(me)
+    let flags = host.shared.rich.line(host.shared.rich.line_at(c, at)).flags
+    if !ios.UIKit.is_editable(me) || flags & host.shared.rich.LINE_TASK == 0 { return theirs }
+    let kept = objc.strong(c)
+    let action = objc.own(ios.UIKit.init_with_name_action_handler(objc.alloc(ios.UIAccessibilityCustomAction()), host.C.VeinWord(if flags & host.shared.rich.LINE_CHECKED != 0 { objc.lit(c"Uncheck") } else { objc.lit(c"Check") }), objc.many(objc.Many.bo({ _a => check_from(kept, at) }))))
+    let all = if theirs is .None { objc.make(apple.NSArray()) } else { theirs }
+    apple.Foundation.array_by_adding_object(all, action)
+}
+fn check_from(core: objc.Strong, at: u64) -> bool needs { host.ios.All, std.Unsafe } { host.shared.rich.check(core.get(), at); true }
+
+// The grip
+
+fn grip_class() needs { host.ios.All, std.Unsafe } {
+    let c = GRIP.begin(c"VeinRichGrip", ios.UIView())
+    objc.Add.or(c, c"initWithFrame:", { me, _, move r => grip_made(me, r) })
+    objc.Add.bpo(c, c"pointInside:withEvent:", { me, _, move p, _e => let b = ios.UIKit.bounds(me); p.x >= b.x - 10.0 && p.x < b.x + b.w + 10.0 && p.y >= b.y - 12.0 && p.y < b.y + b.h + 12.0 })
+    objc.Add.o(c, c"accessibilityLabel", { _, _ => host.C.VeinWord(objc.lit(c"Move block")) })
+    objc.Add.vr(c, c"drawRect:", { me, _, move _r => grip_draw(me) })
+    objc.Add.vo(c, c"dragged:", { me, _, g => grip_dragged(me, g) })
+    objc.Add.b(c, c"accessibilityActivate", { me, _ => host.shared.rich.grip(grip_core(me), GRIP.state(me).at); true })
+    objc.Add.v(c, c"accessibilityIncrement", { me, _ => grip_step(me, true) })
+    objc.Add.v(c, c"accessibilityDecrement", { me, _ => grip_step(me, false) })
+    GRIP.done(c)
+}
+fn grip_core(me: Option<objc.Id>) -> Option<objc.Id> needs { host.ios.All, std.Unsafe } {
+    let t = GRIP.state(me).text.get()
+    if t is .None { .None } else { core(t) }
+}
+fn grip_made(it: Option<objc.Id>, r: objc.Rect) -> Option<objc.Id> needs { host.ios.All, std.Unsafe } {
+    let me = ios.UIKit.super_init_with_frame(it, GRIP.cls(), r)
+    if me is .None { return me }
+    ios.UIKit.set_background_color(me, ios.UIKit.clear_color(ios.UIColor()))
+    ios.UIKit.set_is_accessibility_element(me, true)
+    ios.UIKit.set_accessibility_traits(me, ios.UIAccessibilityTraitAdjustable())
+    // From the first touch on, before the page around scrolls.
+    let drag = objc.own(ios.UIKit.init_with_target_action(objc.alloc(ios.UILongPressGestureRecognizer()), me, objc.sel(c"dragged:")))
+    ios.UIKit.set_minimum_press_duration(drag, 0.0)
+    ios.UIKit.add_gesture_recognizer(me, drag)
+    me
+}
+fn grip_draw(me: Option<objc.Id>) needs { host.ios.All, std.Unsafe } {
+    ios.UIKit.set_fill(ios.UIKit.tertiary_label_color(ios.UIColor()))
+    let b = ios.UIKit.bounds(me)
+    for x in 0..2u32 { for y in 0..3u32 {
+        ios.UIKit.fill(ios.UIKit.bezier_path_with_oval_in_rect(ios.UIBezierPath(), objc.Rect { x: b.x + b.w / 2.0 - 4.0 + x.to_f64() * 5.0, y: b.y + b.h / 2.0 - 6.5 + y.to_f64() * 5.0, w: 3.0, h: 3.0 }))
+    } }
+}
+fn grip_dragged(me: Option<objc.Id>, g: Option<objc.Id>) needs { host.ios.All, std.Unsafe } {
+    let in_ = ios.UIKit.superview(me)
+    let s = ios.UIKit.state(g)
+    if s == ios.UIGestureRecognizerStateBegan { GRIP.edit(me, { mut x => x.moved = false }); return }
+    let text = GRIP.state(me).text.get()
+    let c = grip_core(me)
+    if s == ios.UIGestureRecognizerStateChanged {
+        let y = ios.UIKit.location_in_view(g, in_).y
+        let gap = host.shared.rich.gap_at(c, y)
+        let mark = GRIP.state(me).mark.get()
+        if mark is .None { mark = objc.make(ios.UIView()); ios.UIKit.add_subview(in_, mark) }
+        let kept = objc.strong(mark)
+        GRIP.edit(me, { mut x => x.to = gap.at; x.moved = true; x.mark = kept })
+        ios.UIKit.set_background_color(mark, ios.UIKit.tint_color(me))
+        let rtl = host.shared.rich.has(c, host.shared.rich.RICH_FROM_RIGHT)
+        let f = ios.UIKit.frame(me)
+        let w = ios.UIKit.bounds(in_).w
+        ios.UIKit.set_frame(mark, objc.Rect { x: if rtl { 0.0 } else { f.x + f.w }, y: gap.height, w: (if rtl { f.x } else { w - (f.x + f.w) }).max(0.0), h: 2.0 })
+        sight(text, objc.Rect { x: 0.0, y: y - 40.0, w: 1.0, h: 80.0 })
+        return
+    }
+    let x = GRIP.state(me)
+    ios.UIKit.remove_from_superview(x.mark.get())
+    GRIP.edit(me, { mut y => y.mark = objc.strong(.None); y.moved = false })
+    if s == ios.UIGestureRecognizerStateEnded { if x.moved { host.shared.rich.shift(c, x.at, x.to) } else { host.shared.rich.grip(c, x.at) } }
+}
+/// To the far side of the block above or below.
+fn grip_step(me: Option<objc.Id>, down: bool) needs { host.ios.All, std.Unsafe } {
+    let c = grip_core(me)
+    let end = ios.UIKit.bounds(ios.UIKit.superview(me)).h
+    let at = GRIP.state(me).at
+    let (last, passed) = (at, 0u32)
+    let f = ios.UIKit.frame(me)
+    let y = f.y + f.h / 2.0
+    while y >= 0.0 && y <= end {
+        let to = host.shared.rich.gap_at(c, y).at
+        // Down, the first other place is the end of this block itself.
+        let moves = if down {
+            if to != at && to != last { passed += 1 }
+            to != at && to != last && passed == 2
+        } else { to < at }
+        if moves { host.shared.rich.shift(c, at, to); return }
+        last = to
+        y += if down { 3.0 } else { -3.0 }
+    }
+}
+
+// The reach
+
+fn reach_class() needs { host.ios.All, std.Unsafe } {
+    let c = REACH.begin(c"VeinRichReach", ios.UIGestureRecognizer())
+    objc.adopt(c, c"UIGestureRecognizerDelegate")
+    objc.Add.o(c, c"init", { me, _ => reach_made(me) })
+    objc.Add.boo(c, c"gestureRecognizer:shouldRecognizeSimultaneouslyWithGestureRecognizer:", { _, _, _g, _o => true })
+    objc.Add.bo(c, c"canPreventGestureRecognizer:", { _, _, _g => false })
+    objc.Add.bo(c, c"canBePreventedByGestureRecognizer:", { _, _, _g => false })
+    objc.Add.voo(c, c"touchesBegan:withEvent:", { me, _, _t, _e => reach_began(me) })
+    objc.Add.voo(c, c"touchesMoved:withEvent:", { me, _, t, _e => reach_moved(me, t) })
+    objc.Add.voo(c, c"touchesEnded:withEvent:", { me, _, _t, _e => ios.UIKit.set_state(me, ios.UIGestureRecognizerStateFailed) })
+    objc.Add.voo(c, c"touchesCancelled:withEvent:", { me, _, _t, _e => ios.UIKit.set_state(me, ios.UIGestureRecognizerStateFailed) })
+    REACH.done(c)
+}
+fn reach_made(it: Option<objc.Id>) -> Option<objc.Id> needs { host.ios.All, std.Unsafe } {
+    let me = ios.UIKit.super_init_with_target_action(it, REACH.cls(), .None, .None)
+    if me is .None { return me }
+    ios.UIKit.set_cancels_touches_in_view(me, false)
+    ios.UIKit.set_delays_touches_ended(me, false)
+    ios.UIKit.set_delegate(me, me)
+    me
+}
+fn reach_began(me: Option<objc.Id>) needs { host.ios.All, std.Unsafe } {
+    let t = REACH.state(me).text.get()
+    let r = ios.UIKit.selected_range(t)
+    REACH.edit(me, { mut x => x.from = r })
+}
+fn reach_moved(me: Option<objc.Id>, touches: Option<objc.Id>) needs { host.ios.All, std.Unsafe } {
+    let x = REACH.state(me)
+    let t = x.text.get()
+    let sel = ios.UIKit.selected_range(t)
+    // A swipe that scrolls leaves the selection as it was.
+    if t is .None || !ios.UIKit.is_first_responder(t) || sel.len == 0 || x.from == sel { return }
+    let p = ios.UIKit.location_in_view(apple.Foundation.any_object(touches), t)
+    let b = ios.UIKit.bounds(t)
+    if !(p.x >= b.x - 6.0 && p.x < b.x + b.w + 6.0 && p.y >= b.y - 4.0 && p.y < b.y + b.h + 4.0) { host.shared.rich.reach(core(t), p) }
+}
+
+// The editor's view
+
+fn rich_class() needs { host.ios.All, std.Unsafe } {
+    let c = RICH.begin(c"VeinRich", ios.UIView())
+    objc.adopt(c, c"VeinNative")
+    objc.adopt(c, c"VeinRichView")
+    objc.adopt(c, c"UITextViewDelegate")
+    objc.adopt(c, c"UITextDragDelegate")
+    objc.adopt(c, c"UITextDropDelegate")
+    objc.adopt(c, c"UIGestureRecognizerDelegate")
+    rich_own(c)
+    rich_delegate(c)
+    RICH.done(c)
+    host.C.VeinOnNative(objc.lit(c"rich"), RICH.find())
+}
+fn rich_own(c: Option<objc.Id>) needs { host.ios.All, std.Unsafe } {
+    objc.Add.or(c, c"initWithFrame:", { me, _, move r => made(me, r) })
+    objc.Add.o(c, c"core", { me, _ => RICH.state(me).core.get() })
+    host.Add.vd(c, c"veinSet:", { me, _, move r => host.shared.rich.set(RICH.state(me).core.get(), r) })
+    objc.Add.o(c, c"veinInside", { me, _ => RICH.state(me).over.get() })
+    objc.Add.v(c, c"veinGone", { me, _ => host.shared.rich.gone(RICH.state(me).core.get()) })
+    objc.Add.b(c, c"becomeFirstResponder", { me, _ => ios.UIKit.become_first_responder(RICH.state(me).text.get()) })
+    objc.Add.vr(c, c"setFrame:", { me, _, move r => framed(me, r) })
+    objc.Add.vo(c, c"tapped:", { me, _, g => tapped(me, g) })
+    objc.Add.vo(c, c"checked:", { me, _, g => checked(me, g) })
+}
+/// Blood builds at most about 48 closures in one function, so the methods come in parts.
+fn rich_delegate(c: Option<objc.Id>) needs { host.ios.All, std.Unsafe } {
+    objc.Add.bono(c, c"textView:shouldChangeTextInRange:replacementText:", { me, _, t, move r, s => should_change(me, t, r, s) })
+    objc.Add.vo(c, c"textViewDidChange:", { me, _, _t => host.shared.rich.changed(RICH.state(me).core.get()); reveal(RICH.state(me).text.get()) })
+    objc.Add.vo(c, c"textViewDidChangeSelection:", { me, _, _t => host.shared.rich.moved(RICH.state(me).core.get()); hold(me) })
+    objc.Add.vo(c, c"textViewDidEndEditing:", { me, _, _t => hold(me) })
+    objc.Add.vo(c, c"scrollViewDidScroll:", { me, _, _s => slide(me) })
+    objc.Add.oooo(c, c"textView:primaryActionForTextItem:defaultAction:", { me, _, _t, item, _usual => primary(me, item) })
+    objc.Add.oooo(c, c"textView:menuConfigurationForTextItem:defaultMenu:", { _, _, _t, item, menu => if ios.UIKit.content_type(item) == ios.UITextItemContentTypeLink { ios.UIKit.configuration_with_menu(ios.UITextItemMenuConfiguration(), menu) } else { .None } })
+    objc.Add.oono(c, c"textView:editMenuForTextInRange:suggestedActions:", { me, _, t, move r, all => edit_menu(me, t, r, all) })
+    objc.Add.boo(c, c"gestureRecognizer:shouldReceiveTouch:", { me, _, g, t => receives(me, g, t) })
+    objc.Add.boo(c, c"gestureRecognizer:shouldBeRequiredToFailByGestureRecognizer:", { me, _, g, o => let x = RICH.state(me); g == x.check.get() && o != x.tap.get() && objc.is_kind(o, ios.UITapGestureRecognizer()) })
+    objc.Add.boo(c, c"gestureRecognizer:shouldRecognizeSimultaneouslyWithGestureRecognizer:", { me, _, g, o => let tap = RICH.state(me).tap.get(); g == tap || o == tap })
+    objc.Add.ooo(c, c"textDraggableView:itemsForDrag:", { me, _, _v, drag => drag_items(me, drag) })
+    objc.Add.ooo(c, c"textDroppableView:proposalForDrop:", { me, _, _v, drop => proposal(me, drop) })
+    objc.Add.voo(c, c"textDroppableView:willPerformDrop:", { me, _, _v, drop => will_drop(me, drop) })
+}
+
+fn made(it: Option<objc.Id>, r: objc.Rect) -> Option<objc.Id> needs { host.ios.All, std.Unsafe } {
+    let me = ios.UIKit.super_init_with_frame(it, RICH.cls(), r)
+    if me is .None { return me }
+    let c = host.shared.rich.make(me)
+    let box = host.shared.rich.box(c)
+    let text = objc.own(ios.UIKit.init_with_frame_text_container(objc.alloc(TEXT.find()), ios.UIKit.bounds(me), box))
+    let kept = objc.strong(c)
+    TEXT.edit(text, { mut x => x.core = kept })
+    apple.Kit.set_width_tracks_text_view(box, false)
+    ios.UIKit.set_delegate(text, me)
+    ios.UIKit.set_text_drag_delegate(text, me)
+    ios.UIKit.set_text_drop_delegate(text, me)
+    ios.UIKit.set_background_color(text, ios.UIKit.clear_color(ios.UIColor()))
+    ios.UIKit.set_link_text_attributes(text, objc.make(apple.NSDictionary()))
+    ios.UIKit.set_content_inset_adjustment_behavior(text, ios.UIScrollViewContentInsetAdjustmentNever)
+    // What is predicted would lie in the text as if it was composed, and keep back what was typed.
+    ios.UIKit.set_inline_prediction_type(text, ios.UITextInlinePredictionTypeNo)
+    if objc.since(18, 0) { ios.UIKit.set_allowed_writing_tools_result_options(text, ios.UIWritingToolsResultPlainText) }
+    ios.UIKit.add_subview(me, text)
+    // Over the text and not in it, so that touches on what lies here are not the text's as well.
+    let over = objc.own(ios.UIKit.init_with_frame(objc.alloc(host.shared.rich.OVER.find()), ios.UIKit.bounds(me)))
+    ios.UIKit.add_subview(me, over)
+    let check = objc.own(ios.UIKit.init_with_target_action(objc.alloc(ios.UITapGestureRecognizer()), me, objc.sel(c"checked:")))
+    ios.UIKit.set_delegate(check, me)
+    ios.UIKit.add_gesture_recognizer(text, check)
+    // Hears presses beside the text view's own gestures, and takes none from them.
+    let tap = objc.own(ios.UIKit.init_with_target_action(objc.alloc(ios.UITapGestureRecognizer()), me, objc.sel(c"tapped:")))
+    ios.UIKit.set_cancels_touches_in_view(tap, false)
+    ios.UIKit.set_delays_touches_ended(tap, false)
+    ios.UIKit.set_delegate(tap, me)
+    ios.UIKit.add_gesture_recognizer(text, tap)
+    let (a, b, d, e, f) = (objc.strong(c), objc.strong(text), objc.strong(over), objc.strong(check), objc.strong(tap))
+    RICH.edit(me, { mut x => x.core = a; x.text = b; x.over = d; x.check = e; x.tap = f })
+    me
+}
+fn framed(me: Option<objc.Id>, r: objc.Rect) needs { host.ios.All, std.Unsafe } {
+    let f = ios.UIKit.frame(me)
+    let same = r.w == f.w && r.h == f.h
+    ios.UIKit.super_set_frame(me, RICH.cls(), r)
+    if same || RICH.state(me).text.get() is .None { return }
+    ios.UIKit.set_frame(RICH.state(me).text.get(), ios.UIKit.bounds(me))
+    fit(me)
+}
+fn fit(me: Option<objc.Id>) needs { host.ios.All, std.Unsafe } {
+    let c = RICH.state(me).core.get()
+    let l = host.shared.rich.look(c)
+    apple.Kit.set_size(host.shared.rich.box(c), objc.Size { w: (ios.UIKit.bounds(me).w - l.l.to_f64() - l.r.to_f64()).max(0.0), h: 1e7 })
+    host.shared.rich.resized(c)
+}
+
+// What host/shared/rich.blood asks of the view, through host.side.rich
+
+fn text_of(v: Option<objc.Id>) -> Option<objc.Id> needs { host.ios.All, std.Unsafe } { RICH.state(v).text.get() }
+pub fn rich_over(v: Option<objc.Id>) -> Option<objc.Id> needs { host.ios.All, std.Unsafe } { if RICH.has(v) { RICH.state(v).over.get() } else { .None } }
+pub fn selection(v: Option<objc.Id>) -> objc.Range needs { host.ios.All, std.Unsafe } { ios.UIKit.selected_range(text_of(v)) }
+pub fn select(v: Option<objc.Id>, r: objc.Range) needs { host.ios.All, std.Unsafe } {
+    let t = text_of(v)
+    ios.UIKit.set_selected_range(t, r)
+    if ios.UIKit.is_first_responder(t) { reveal(t) }
+}
+pub fn origin(v: Option<objc.Id>) -> objc.Point needs { host.ios.All, std.Unsafe } { let i = ios.UIKit.text_container_inset(text_of(v)); objc.Point { x: i.left, y: i.top } }
+pub fn composing(v: Option<objc.Id>) -> bool needs { host.ios.All, std.Unsafe } { !(ios.UIKit.marked_text_range(text_of(v)) is .None) }
+pub fn focused(v: Option<objc.Id>) -> bool needs { host.ios.All, std.Unsafe } { ios.UIKit.is_first_responder(text_of(v)) }
+pub fn focus(v: Option<objc.Id>) needs { host.ios.All, std.Unsafe } {
+    let t = objc.weak(text_of(v))
+    // Another editor of the document may have it by then.
+    objc.on_main(objc.Once.v({ => focus_later(t.get()) }))
+}
+fn focus_later(t: Option<objc.Id>) needs { host.ios.All, std.Unsafe } {
+    if t is .None || ios.UIKit.window(t) is .None || !host.shared.rich.has(core(t), host.shared.rich.RICH_WANTS) { return }
+    if ios.UIKit.become_first_responder(t) { host.ios.C.VeinTakeKeyboard(ios.UIKit.window(t)) }
+}
+pub fn leave(v: Option<objc.Id>) needs { host.ios.All, std.Unsafe } {
+    let t = objc.weak(text_of(v))
+    objc.on_main(objc.Once.v({ => leave_later(t.get()) }))
+}
+fn leave_later(t: Option<objc.Id>) needs { host.ios.All, std.Unsafe } {
+    if !(t is .None) && host.shared.rich.has(core(t), host.shared.rich.RICH_LEAVES) { let _ = ios.UIKit.resign_first_responder(t) }
+}
+pub fn writes(v: Option<objc.Id>, now: bool) needs { host.ios.All, std.Unsafe } {
+    let t = text_of(v)
+    let d = ios.UIKit.input_delegate(t)
+    if now { ios.UIKit.text_will_change(d, t) } else { ios.UIKit.text_did_change(d, t) }
+}
+const KEYBOARDS: [i64; 8] = [0, 7, 3, 4, 8, 2, 5, 1]
+const CAPITALS: [i64; 4] = [2, 0, 1, 3]
+pub fn look(v: Option<objc.Id>) needs { host.ios.All, std.Unsafe } {
+    let x = RICH.state(v)
+    let (c, t) = (x.core.get(), x.text.get())
+    let l = host.shared.rich.look(c)
+    let corrects = l.flags & host.shared.rich.RICH_UNCORRECTED == 0
+    let edits = l.flags & host.shared.rich.RICH_READ_ONLY == 0
+    let scrolls = l.flags & host.shared.rich.RICH_SCROLLS != 0
+    let pad = objc.Insets { top: l.t.to_f64(), left: l.l.to_f64(), bottom: l.b.to_f64(), right: l.r.to_f64() }
+    let kind = KEYBOARDS[(if l.keyboard < 7 { l.keyboard } else { 7 }).to_u64()]
+    let capital = CAPITALS[(if l.capitals < 3 { l.capitals } else { 3 }).to_u64()]
+    let appearance: i64 = if l.key_look == 1 { 2 } else if l.key_look == 2 { 1 } else { 0 }
+    let correction: i64 = if corrects { 0 } else { ios.UITextAutocorrectionTypeNo }
+    // Asking for the keyboard again ends what it is in the middle of, so only when it changes.
+    let fresh = kind != ios.UIKit.keyboard_type(t) || capital != ios.UIKit.autocapitalization_type(t) || appearance != ios.UIKit.keyboard_appearance(t) || correction != ios.UIKit.autocorrection_type(t) || edits != ios.UIKit.is_editable(t)
+    ios.UIKit.set_keyboard_type(t, kind)
+    ios.UIKit.set_autocapitalization_type(t, capital)
+    ios.UIKit.set_keyboard_appearance(t, appearance)
+    ios.UIKit.set_autocorrection_type(t, correction)
+    ios.UIKit.set_spell_checking_type(t, if corrects { 0 } else { ios.UITextSpellCheckingTypeNo })
+    ios.UIKit.set_smart_quotes_type(t, if corrects { 0 } else { ios.UITextSmartQuotesTypeNo })
+    ios.UIKit.set_smart_dashes_type(t, if corrects { 0 } else { ios.UITextSmartDashesTypeNo })
+    if ios.UIKit.is_editable(t) != edits { ios.UIKit.set_editable(t, edits) }
+    if ios.UIKit.is_scroll_enabled(t) != scrolls { ios.UIKit.set_scroll_enabled(t, scrolls) }
+    // Drags on what lies over the text scroll it too.
+    let pan = ios.UIKit.pan_gesture_recognizer(t)
+    if scrolls && ios.UIKit.view_(pan) != v { ios.UIKit.add_gesture_recognizer(v, pan) }
+    ios.UIKit.set_clips_to_bounds(v, scrolls)
+    let tint = host.C.VeinResolve(l.caret)
+    ios.UIKit.set_tint_color(t, if tint is .None { host.C.VeinResolve(l.selection) } else { tint })
+    ios.UIKit.set_accessibility_label(t, host.shared.rich.label(c))
+    if l.flags & host.shared.rich.RICH_CELL != 0 && x.reach.get() is .None {
+        let reach = objc.make(REACH.find())
+        let w = objc.weak(t)
+        REACH.edit(reach, { mut y => y.text = w })
+        ios.UIKit.add_gesture_recognizer(v, reach)
+        RICH.edit(v, { mut y => y.reach = objc.strong(reach) })
+    }
+    if pad != ios.UIKit.text_container_inset(t) { ios.UIKit.set_text_container_inset(t, pad); fit(v) }
+    let undoes = l.flags & (host.shared.rich.RICH_UNDOES | host.shared.rich.RICH_REDOES)
+    if undoes != x.undoes {
+        RICH.edit(v, { mut y => y.undoes = undoes })
+        apple.Foundation.post_notification_name_object(apple.Foundation.default_center(apple.NSNotificationCenter()), apple.NSUndoManagerCheckpointNotification(), ios.UIKit.undo_manager(t))
+    }
+    if fresh && ios.UIKit.is_first_responder(t) { ios.UIKit.reload_input_views(t) }
+}
+pub fn type_(v: Option<objc.Id>, a: Option<objc.Id>) needs { host.ios.All, std.Unsafe } {
+    let t = text_of(v)
+    if ios.UIKit.marked_text_range(t) is .None { ios.UIKit.set_typing_attributes(t, a) }
+}
+pub fn shown(v: Option<objc.Id>, redraw: Option<objc.Id>) needs { host.ios.All, std.Unsafe } {
+    let x = RICH.state(v)
+    let (c, t) = (x.core.get(), x.text.get())
+    let set = host.shared.rich.setter(c)
+    let used = apple.Kit.used_rect_for_text_container(set, host.shared.rich.box(c))
+    let extra = apple.Kit.extra_line_fragment_used_rect(set)
+    let l = host.shared.rich.look(c)
+    let tall = (used.y + used.h).max(extra.y + extra.h) + l.t.to_f64() + l.b.to_f64()
+    let offset = ios.UIKit.content_offset(t)
+    if !host.shared.rich.has(c, host.shared.rich.RICH_SCROLLS) && (offset.x != 0.0 || offset.y != 0.0) { ios.UIKit.set_content_offset(t, objc.Point { x: 0.0, y: 0.0 }) }
+    let b = ios.UIKit.bounds(v)
+    ios.UIKit.set_bounds(x.over.get(), objc.Rect { x: 0.0, y: 0.0, w: b.w, h: tall.ceil().max(b.h) })
+    slide(v)
+    // Across all of the width, and the room above and below that boxes and code draw in: a highlight at either end of a
+    // line reaches past it, where the system draws nothing again.
+    let in_ = ios.UIKit.text_input_view(t)
+    if redraw is .None {
+        apple.Kit.invalidate_display_for_character_range(set, objc.Range { at: 0, len: apple.Foundation.length(host.shared.rich.storage(c)) })
+        ios.UIKit.set_needs_display(in_)
+    } else {
+        let (kc, kt) = (objc.strong(c), objc.strong(t))
+        apple.Foundation.enumerate_ranges_using_block(redraw, objc.many(objc.Many.vnc({ move r, _stop => redraw_range(kc.get(), kt.get(), r) })))
+    }
+    hold(v)
+}
+fn redraw_range(c: Option<objc.Id>, t: Option<objc.Id>, r: objc.Range) needs { host.ios.All, std.Unsafe } {
+    let set = host.shared.rich.setter(c)
+    apple.Kit.invalidate_display_for_character_range(set, r)
+    let n = apple.Foundation.length(host.shared.rich.storage(c))
+    let y = ios.UIKit.text_container_inset(t).top
+    let h = ios.UIKit.content_size(t).h.max(ios.UIKit.bounds(t).h)
+    let e = objc.Range { at: 0, len: 0 }
+    let b = apple.Kit.bounding_rect_for_glyph_range_in_text_container(set, apple.Kit.glyph_range_for_character_range_actual_character_range(set, r, mut e), host.shared.rich.box(c))
+    let top = if r.at > 0 { y + b.y - 16.0 } else { 0.0 }
+    let bottom = if r.at + r.len < n { y + b.y + b.h + 16.0 } else { h }
+    let in_ = ios.UIKit.text_input_view(t)
+    ios.UIKit.set_needs_display_in_rect(in_, ios.UIKit.convert_rect_to_view(t, objc.Rect { x: 0.0, y: top, w: ios.UIKit.bounds(t).w, h: bottom - top }, in_))
+}
+fn slide(me: Option<objc.Id>) needs { host.ios.All, std.Unsafe } {
+    let x = RICH.state(me)
+    if x.over.get() is .None { return }
+    let b = ios.UIKit.bounds(x.over.get())
+    let o = ios.UIKit.content_offset(x.text.get())
+    ios.UIKit.set_center(x.over.get(), objc.Point { x: b.w / 2.0 - o.x, y: b.h / 2.0 - o.y })
+}
+/// Puts the handle beside the first line of the caret's block, before what marks it.
+fn hold(me: Option<objc.Id>) needs { host.ios.All, std.Unsafe } {
+    let x = RICH.state(me)
+    let (c, t) = (x.core.get(), x.text.get())
+    let shows = host.shared.rich.has(c, host.shared.rich.RICH_GRIPS) && ios.UIKit.is_first_responder(t)
+    let grip = x.grip.get()
+    if shows && grip is .None {
+        grip = objc.own(ios.UIKit.init_with_frame(objc.alloc(GRIP.find()), objc.Rect { x: 0.0, y: 0.0, w: 16.0, h: 20.0 }))
+        let w = objc.weak(t)
+        GRIP.edit(grip, { mut g => g.text = w })
+        ios.UIKit.add_subview(x.over.get(), grip)
+        let kept = objc.strong(grip)
+        RICH.edit(me, { mut y => y.grip = kept })
+    }
+    ios.UIKit.set_hidden(grip, !shows)
+    if !shows { return }
+    let storage = host.shared.rich.storage(c)
+    let n = apple.Foundation.length(storage)
+    let sel = ios.UIKit.selected_range(t).at
+    let p = apple.Foundation.paragraph_range_for_range(apple.Foundation.string(storage), objc.Range { at: if sel < n { sel } else { n }, len: 0 })
+    GRIP.edit(grip, { mut g => g.at = p.at })
+    let wide = ios.UIKit.bounds(t).w
+    let l = host.shared.rich.look(c)
+    let r = host.shared.rich.rect_for(c, objc.Range { at: p.at, len: 0 })
+    let cx = if host.shared.rich.has(c, host.shared.rich.RICH_FROM_RIGHT) { (wide - l.r.to_f64() + 12.0).min(wide - 8.0) } else { (l.l.to_f64() - 12.0).max(8.0) }
+    ios.UIKit.set_center(grip, objc.Point { x: cx, y: (r.y + r.h / 2.0).round() })
+}
+
+// What the text view asks
+
+fn should_change(me: Option<objc.Id>, t: Option<objc.Id>, r: objc.Range, s: Option<objc.Id>) -> bool needs { host.ios.All, std.Unsafe } {
+    let c = RICH.state(me).core.get()
+    if apple.Foundation.is_equal(s, objc.lit(c"\n")) && ios.UIKit.marked_text_range(t) is .None && r == ios.UIKit.selected_range(t) && ios.UIKit.is_editable(t) {
+        host.shared.rich.key(c, objc.lit(c"return"))
+        reveal(RICH.state(me).text.get())
+        return false
+    }
+    host.shared.rich.allows(c, s, r)
+}
+fn primary(me: Option<objc.Id>, item: Option<objc.Id>) -> Option<objc.Id> needs { host.ios.All, std.Unsafe } {
+    if ios.UIKit.content_type(item) != ios.UITextItemContentTypeLink { return .None }
+    let kept = objc.strong(RICH.state(me).core.get())
+    let at = ios.UIKit.range(item).at
+    ios.UIKit.action_with_handler(ios.UIAction(), objc.many(objc.Many.vo({ _a => follow_from(kept, at) })))
+}
+fn follow_from(core: objc.Strong, at: u64) needs { host.ios.All, std.Unsafe } { host.shared.rich.follow(core.get(), at) }
+/// A press on a link places the caret while the text is edited, so opening it is in the menu.
+fn edit_menu(me: Option<objc.Id>, t: Option<objc.Id>, r: objc.Range, all: Option<objc.Id>) -> Option<objc.Id> needs { host.ios.All, std.Unsafe } {
+    let c = RICH.state(me).core.get()
+    let at = r.at
+    let storage = host.shared.rich.storage(c)
+    let e = objc.Range { at: 0, len: 0 }
+    if !ios.UIKit.is_editable(t) || at >= apple.Foundation.length(storage) || apple.Foundation.attribute_at_index_effective_range(storage, host.shared.rich.link_key(), at, mut e) is .None { return .None }
+    let kept = objc.strong(c)
+    let open = ios.UIKit.action_with_title_image_identifier_handler(ios.UIAction(), host.C.VeinWord(objc.lit(c"Open Link")), .None, .None, objc.many(objc.Many.vo({ _a => follow_from(kept, at) })))
+    ios.UIKit.menu_with_children(ios.UIMenu(), apple.Foundation.array_by_adding_object(all, open))
+}
+
+// Check boxes
+
+fn receives(me: Option<objc.Id>, g: Option<objc.Id>, touch: Option<objc.Id>) -> bool needs { host.ios.All, std.Unsafe } {
+    let x = RICH.state(me)
+    if g == x.tap.get() { let n = ios.UIKit.tap_count(touch); RICH.edit(me, { mut y => y.taps = n }); return true }
+    ios.UIKit.is_editable(x.text.get()) && host.shared.rich.task_at(x.core.get(), ios.UIKit.location_in_view(touch, x.text.get())) != objc.NOWHERE
+}
+fn tapped(me: Option<objc.Id>, g: Option<objc.Id>) needs { host.ios.All, std.Unsafe } {
+    let x = RICH.state(me)
+    let at = host.shared.rich.character_at(x.core.get(), ios.UIKit.location_in_view(g, x.text.get()))
+    let m = ios.UIKit.modifier_flags(g)
+    let keys: u32 = (if m & ios.UIKeyModifierCommand != 0 { 1 } else { 0 }) | (if m & ios.UIKeyModifierShift != 0 { 2 } else { 0 }) | (if m & ios.UIKeyModifierAlternate != 0 { 4 } else { 0 })
+    host.shared.rich.click(x.core.get(), if at == objc.NOWHERE { ios.UIKit.selected_range(x.text.get()).at } else { at }, if x.taps > 1 { x.taps } else { 1 }, keys)
+}
+fn checked(me: Option<objc.Id>, g: Option<objc.Id>) needs { host.ios.All, std.Unsafe } {
+    let x = RICH.state(me)
+    let at = host.shared.rich.task_at(x.core.get(), ios.UIKit.location_in_view(g, x.text.get()))
+    if at != objc.NOWHERE { host.shared.rich.check(x.core.get(), at) }
+}
+
+// Dragging text
+
+fn range_of(t: Option<objc.Id>, r: Option<objc.Id>) -> objc.Range needs { host.ios.All, std.Unsafe } {
+    if r is .None { return objc.Range { at: 0, len: 0 } }
+    let start = ios.UIKit.start(r)
+    let a = ios.UIKit.offset_from_position_to_position(t, ios.UIKit.beginning_of_document(t), start)
+    let n = ios.UIKit.offset_from_position_to_position(t, start, ios.UIKit.end(r))
+    objc.Range { at: a.to_u64(), len: n.to_u64() }
+}
+fn drag_items(me: Option<objc.Id>, drag: Option<objc.Id>) -> Option<objc.Id> needs { host.ios.All, std.Unsafe } {
+    let r = range_of(RICH.state(me).text.get(), ios.UIKit.drag_range(drag))
+    RICH.edit(me, { mut x => x.dragged = r })
+    ios.UIKit.suggested_items(drag)
+}
+fn proposal(me: Option<objc.Id>, drop: Option<objc.Id>) -> Option<objc.Id> needs { host.ios.All, std.Unsafe } {
+    let session = ios.UIKit.drop_session(drop)
+    let same = ios.UIKit.is_same_view(drop)
+    if !ios.UIKit.is_editable(RICH.state(me).text.get()) || !(same || ios.UIKit.has_items_conforming_to_type_identifiers(session, apple.Foundation.array_by_adding_object(taken(), apple.UniformTypeIdentifiers.identifier(apple.UTTypeItem())))) {
+        return objc.own(ios.UIKit.init_with_drop_operation(objc.alloc(ios.UITextDropProposal()), ios.UIDropOperationForbidden))
+    }
+    let moves = same && ios.UIKit.allows_move_operation(session)
+    let p = objc.own(ios.UIKit.init_with_drop_operation(objc.alloc(ios.UITextDropProposal()), if moves { ios.UIDropOperationMove } else { ios.UIDropOperationCopy }))
+    ios.UIKit.set_drop_action(p, ios.UITextDropActionInsert)
+    ios.UIKit.set_drop_performer(p, ios.UITextDropPerformerDelegate)
+    p
+}
+const OWN: u32 = 0
+const HTML: u32 = 1
+const RTF: u32 = 2
+fn will_drop(me: Option<objc.Id>, drop: Option<objc.Id>) needs { host.ios.All, std.Unsafe } {
+    let x = RICH.state(me)
+    let t = x.text.get()
+    if !ios.UIKit.is_editable(t) { return }
+    let at = ios.UIKit.offset_from_position_to_position(t, ios.UIKit.beginning_of_document(t), ios.UIKit.drop_position(drop)).to_u64()
+    let session = ios.UIKit.drop_session(drop)
+    if ios.UIKit.is_same_view(drop) {
+        if x.dragged.at + x.dragged.len <= apple.Foundation.length(host.shared.rich.storage(x.core.get())) { host.shared.rich.carry(x.core.get(), x.dragged, at, !ios.UIKit.allows_move_operation(session)) }
+        return
+    }
+    let d = DROP.make()
+    let (lines, paths, text) = (objc.strong(objc.make(apple.NSMutableArray())), objc.strong(objc.make(apple.NSMutableArray())), objc.strong(t))
+    DROP.edit(d, { mut y => y.lines = lines; y.paths = paths; y.text = text; y.at = at })
+    let all = objc.own(apple.Dispatch.dispatch_group_create())
+    let (kd, kg) = (objc.strong(d), objc.strong(all))
+    let items = ios.UIKit.items(session)
+    let rich_type = objc.lit(host.shared.rich.TYPE)
+    let html_type = apple.UniformTypeIdentifiers.identifier(apple.UTTypeHTML())
+    let rtf_type = apple.UniformTypeIdentifiers.identifier(apple.UTTypeRTF())
+    for i in 0..apple.Foundation.count(items) {
+        let provider = ios.UIKit.item_provider(apple.Foundation.object_at_index(items, i))
+        let told = true
+        if apple.Foundation.has_item_conforming_to_type_identifier(provider, rich_type) { read(kd, kg, provider, rich_type, OWN) }
+        else if apple.Foundation.has_item_conforming_to_type_identifier(provider, html_type) { read(kd, kg, provider, html_type, HTML) }
+        else if apple.Foundation.has_item_conforming_to_type_identifier(provider, rtf_type) { read(kd, kg, provider, rtf_type, RTF) }
+        else { told = false }
+        let image = apple.Foundation.has_item_conforming_to_type_identifier(provider, apple.UniformTypeIdentifiers.identifier(apple.UTTypeImage()))
+        let strings = apple.Foundation.can_load_object_of_class(provider, apple.NSString())
+        let file: Option<objc.Id> = if image || !strings { apple.Foundation.first_object(apple.Foundation.registered_type_identifiers(provider)) } else { .None }
+        if !(file is .None) && !told {
+            apple.Dispatch.dispatch_group_enter(all)
+            let _ = apple.Foundation.load_file_representation_for_type_identifier_completion_handler(provider, file, objc.once(objc.Once.voo({ u, _e => file_came(kd, kg, u) })))
+        } else if strings {
+            apple.Dispatch.dispatch_group_enter(all)
+            let _ = apple.Foundation.load_object_of_class_completion_handler(provider, apple.NSString(), objc.once(objc.Once.voo({ s, _e => line_came(kd, kg, s) })))
+        }
+    }
+    apple.Dispatch.dispatch_group_notify(all, objc.main_queue(), objc.once(objc.Once.v({ => dropped(kd.get()) })))
+}
+fn read(d: objc.Strong, g: objc.Strong, provider: Option<objc.Id>, kind: Option<objc.Id>, which: u32) needs { host.ios.All, std.Unsafe } {
+    apple.Dispatch.dispatch_group_enter(g.get())
+    let _ = apple.Foundation.load_data_representation_for_type_identifier_completion_handler(provider, kind, objc.once(objc.Once.voo({ data, _e => data_came(d, g, which, data) })))
+}
+/// On a queue of the system's: back to the main one with what came.
+fn data_came(d: objc.Strong, g: objc.Strong, which: u32, data: Option<objc.Id>) needs { host.ios.All, std.Unsafe } {
+    let kept = objc.strong(data)
+    objc.on_main(objc.Once.v({ => data_kept(d, g, which, kept) }))
+}
+fn data_kept(d: objc.Strong, g: objc.Strong, which: u32, data: objc.Strong) needs { host.ios.All, std.Unsafe } {
+    let drop = d.get()
+    if which == OWN { let w = objc.strong(words(data.get())); DROP.edit(drop, { mut x => x.own = w }) }
+    else if which == HTML {
+        let had = DROP.state(drop).html.get()
+        let more = words(data.get())
+        let joined = objc.strong(apple.Foundation.string_by_appending_string(if had is .None { objc.lit(c"") } else { had }, if more is .None { objc.lit(c"") } else { more }))
+        DROP.edit(drop, { mut x => x.html = joined })
+    } else { let h = objc.strong(html_of(data.get())); DROP.edit(drop, { mut x => x.rtf = h }) }
+    apple.Dispatch.dispatch_group_leave(g.get())
+}
+/// The file is only there during the system's block, which runs on a queue of its own.
+fn file_came(d: objc.Strong, g: objc.Strong, u: Option<objc.Id>) needs { host.ios.All, std.Unsafe } {
+    let manager = apple.Foundation.default_manager(apple.NSFileManager())
+    let dir = apple.Foundation.file_url_with_path(apple.NSURL(), apple.Foundation.string_by_appending_path_component(apple.Foundation.NSTemporaryDirectory(), apple.Foundation.uuid_string(objc.make(apple.NSUUID()))))
+    let name = apple.Foundation.last_path_component(u)
+    let to = apple.Foundation.url_by_appending_path_component(dir, if name is .None { objc.lit(c"file") } else { name })
+    let e: Option<objc.Id> = .None
+    let _ = apple.Foundation.create_directory_at_url_with_intermediate_directories_attributes_error(manager, dir, true, .None, mut e)
+    let ok = !(u is .None) && apple.Foundation.copy_item_at_url_to_url_error(manager, u, to, mut e)
+    let path = objc.strong(if ok { apple.Foundation.path(to) } else { .None })
+    objc.on_main(objc.Once.v({ => path_kept(d, g, path) }))
+}
+fn path_kept(d: objc.Strong, g: objc.Strong, path: objc.Strong) needs { host.ios.All, std.Unsafe } {
+    if !(path.get() is .None) { apple.Foundation.add_object(DROP.state(d.get()).paths.get(), path.get()) }
+    apple.Dispatch.dispatch_group_leave(g.get())
+}
+fn line_came(d: objc.Strong, g: objc.Strong, s: Option<objc.Id>) needs { host.ios.All, std.Unsafe } {
+    let kept = objc.strong(s)
+    objc.on_main(objc.Once.v({ => line_kept(d, g, kept) }))
+}
+fn line_kept(d: objc.Strong, g: objc.Strong, s: objc.Strong) needs { host.ios.All, std.Unsafe } {
+    if !(s.get() is .None) { apple.Foundation.add_object(DROP.state(d.get()).lines.get(), s.get()) }
+    apple.Dispatch.dispatch_group_leave(g.get())
+}
+fn dropped(d: Option<objc.Id>) needs { host.ios.All, std.Unsafe } {
+    let x = DROP.state(d)
+    let text = x.text.get()
+    if text is .None || ios.UIKit.window(text) is .None || !ios.UIKit.is_editable(text) { return }
+    let _ = ios.UIKit.become_first_responder(text)
+    let n = apple.Foundation.length(ios.UIKit.text_storage(text))
+    ios.UIKit.set_selected_range(text, objc.Range { at: if x.at < n { x.at } else { n }, len: 0 })
+    let html = if x.html.get() is .None { x.rtf.get() } else { x.html.get() }
+    host.shared.rich.paste(core(text), false, x.own.get(), html, apple.Foundation.components_joined_by_string(x.lines.get(), objc.lit(c"\n")), x.paths.get())
+    reveal(text)
+}
+
+fn board(args: host.Reader) needs { host.ios.All, std.Unsafe } {
+    let r = args
+    let (own, html, text) = (host.C.VrStr(mut r), host.C.VrStr(mut r), host.C.VrStr(mut r))
+    let item = objc.make(apple.NSMutableDictionary())
+    apple.Foundation.set_object_for_key(item, apple.Foundation.data_using_encoding(own, 4), objc.lit(host.shared.rich.TYPE))
+    apple.Foundation.set_object_for_key(item, apple.Foundation.data_using_encoding(apple.Foundation.string_by_appending_string(objc.lit(c"<meta charset=\"utf-8\">"), html), 4), apple.UniformTypeIdentifiers.identifier(apple.UTTypeHTML()))
+    apple.Foundation.set_object_for_key(item, text, apple.UniformTypeIdentifiers.identifier(apple.UTTypeUTF8PlainText()))
+    ios.UIKit.set_items(board_now(), apple.Foundation.array_with_object(apple.NSArray(), item))
+}

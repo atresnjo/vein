@@ -1,0 +1,894 @@
+/// The marks of a chart (plot/pen.blood), drawn with Core Graphics. A chart sends all its marks each time one changes;
+/// this view knows them again by their keys and moves them from where they are drawn: marks that glide from their old
+/// numbers to the new ones, marks on a scale along with it, new ones in and old ones out. It runs a display link only
+/// while something moves. It also measures the labels of the axes, for the chart to leave them their room.
+namespace host.shared.plot
+
+const MAP_X: u32 = 1
+const MAP_Y: u32 = 2
+const MAP_Z: u32 = 4
+const GLIDE: u32 = 8
+const UNCOVER: u32 = 16
+const CLIP: u32 = 32
+const TICKS: u32 = 64
+const STILL: u32 = 128
+const AT_LEFT: u32 = 256
+const AT_RIGHT: u32 = 512
+const AT_TOP: u32 = 1024
+const AT_BOTTOM: u32 = 2048
+const P_BEGIN: u32 = 16
+const P_MOVE: u32 = 17
+const P_LINE: u32 = 18
+const P_CUBIC: u32 = 20
+const P_ARC: u32 = 21
+const P_CLOSE: u32 = 22
+const P_ELLIPSE: u32 = 25
+const P_FILL: u32 = 201
+const P_FADE: u32 = 202
+const P_STROKE: u32 = 203
+const P_BOX: u32 = 204
+const P_SLICE: u32 = 205
+const P_TEXT: u32 = 206
+const P_STOPS: u32 = 207
+const P_HATCH: u32 = 208
+const P_STROKE_FADE: u32 = 209
+const STOPS: u64 = 6
+const ON_LABELS: u32 = 6000
+const PI: f64 = host.shared.short.PI
+
+@derive(Copy) struct Move { kind: u32, a: f32, b: f32, c: f32, d: f32, secs: f32, delay: f32 }
+@derive(Copy) struct Scale { on: u32, lo: f64, hi: f64, a: f32, b: f32 } // on: 1 for numbers, 2 for places in order
+@derive(Copy) struct Way_ { k: f64, t: f64 } // drawn = k * x + t
+const SAME: Way_ = Way_ { k: 1.0, t: 0.0 }
+@derive(Copy) struct Span { at: u64, length: u64 }
+/// Something on its way: how, since when, and the part of the time it takes, for marks that start one after another.
+@derive(Copy) struct Way { on: bool, how: Move, since: f64, start: f32, run: f32 }
+const NO_MOVE: Move = Move { kind: 0, a: 0.0, b: 0.0, c: 0.0, d: 0.0, secs: 0.0, delay: 0.0 }
+const NO_WAY: Way = Way { on: false, how: NO_MOVE, since: 0.0, start: 0.0, run: 0.0 }
+@derive(Copy) struct Item {
+    key: u64,
+    flags: u32,
+    in_: u64, in_length: u64, ops: u64, length: u64, // in the arguments: how it comes in, how it looks
+    come: Way, go: Way,                              // it is fading in or being uncovered; its look is changing
+    from_: u64, from_length: u64,                    // in `Plot.from_`: the look it changes from, unless `grows`
+    grows: bool, appears: bool,
+}
+
+// ---- Time
+
+fn bezier(x: f32, m: Move) -> f32 {
+    let (lo, hi, t): (f32, f32, f32) = (0.0, 1.0, x)
+    for _ in 0..24u32 {
+        let u = 1.0 - t
+        let at = 3.0 * u * u * t * m.a + 3.0 * u * t * t * m.c + t * t * t
+        if (at - x).abs() < 0.00001 { break }
+        if at < x { lo = t } else { hi = t }
+        t = (lo + hi) / 2.0
+    }
+    let u = 1.0 - t
+    3.0 * u * u * t * m.b + 3.0 * u * t * t * m.d + t * t * t
+}
+/// How far a spring of a duration and a bounce has come after `s` seconds.
+fn spring(s: f64, m: Move) -> f64 needs { host.side.All } {
+    let (w, z) = (2.0 * PI / m.a.to_f64().max(0.01), (1.0 - m.b.to_f64()).max(0.05))
+    if z >= 1.0 { return 1.0 - apple.C.exp(-w * s) * (1.0 + w * s) }
+    let d = w * (1.0 - z * z).sqrt()
+    1.0 - apple.C.exp(-z * w * s) * (apple.C.cos(d * s) + z * w / d * apple.C.sin(d * s))
+}
+fn lasts(m: Move) -> f64 { if m.kind == 2 { m.a.to_f64().max(0.01) * 1.6 / (1.0 - m.b.to_f64()).max(0.2) } else { m.secs.to_f64() } }
+/// How far along it is, 1 once it is there.
+fn progress(w: Way, now: f64) -> f32 needs { host.side.All } {
+    if !w.on { return 1.0 }
+    let (all, s) = (lasts(w.how), now - w.since - w.how.delay.to_f64())
+    if all <= 0.0 { return 1.0 }
+    let part = (s / all - w.start.to_f64()) / w.run.to_f64().max(0.01)
+    if part <= 0.0 { 0.0 } else if part >= 1.0 { 1.0 } else if w.how.kind == 2 { spring(part * all, w.how).to_f32() } else if w.how.kind == 1 { bezier(part.to_f32(), w.how) } else { part.to_f32() }
+}
+fn over(w: Way, now: f64) -> bool { !w.on || now - w.since - w.how.delay.to_f64() >= lasts(w.how) * (w.start + w.run).to_f64() }
+fn way(how: Move, now: f64) -> Way { Way { on: true, how, since: now, start: 0.0, run: 1.0 } }
+
+// ---- Colors
+
+fn unit(n: f64) -> f64 { n.max(0.0).min(1.0) }
+/// Red, green, blue and alpha of a color as it is now, in light or dark; nothing at all for nil.
+fn parts(c: Option<objc.Id>) -> [f64; 4] needs { host.side.All } {
+    if c is .None { return [0.0; 4] }
+    let v = host.side.plot.parts(c)
+    [unit(v[0]), unit(v[1]), unit(v[2]), unit(v[3])]
+}
+fn linear(n: f64) -> f64 needs { host.side.All } { if n <= 0.04045 { n / 12.92 } else { apple.C.pow((n + 0.055) / 1.055, 2.4) } }
+fn lab_of(c: [f64; 4]) -> [f64; 3] needs { host.side.All } {
+    let (r, g, b) = (linear(c[0]), linear(c[1]), linear(c[2]))
+    let l = apple.C.cbrt(0.4122214708 * r + 0.5363325363 * g + 0.0514459929 * b)
+    let m = apple.C.cbrt(0.2119034982 * r + 0.6806995451 * g + 0.1073969566 * b)
+    let s = apple.C.cbrt(0.0883024619 * r + 0.2817188376 * g + 0.6299787005 * b)
+    [0.2104542553 * l + 0.7936177850 * m - 0.0040720468 * s, 1.9779984951 * l - 2.4285922050 * m + 0.4505937099 * s, 0.0259040371 * l + 0.7827717662 * m - 0.8086757660 * s]
+}
+fn gamma(n: f64) -> f64 needs { host.side.All } { unit(if n <= 0.0031308 { n * 12.92 } else { 1.055 * apple.C.pow(n, 1.0 / 2.4) - 0.055 }) }
+/// `t` of the way from one color to another, or for `ink` black or white, whichever reads on that.
+@derive(Copy) pub struct Mix { a: host.Color, b: host.Color, t: f64, ink: bool }
+/// The color of a mix as things look now. host.side.plot asks for it when it paints.
+pub fn mixture(x: Mix) -> Option<objc.Id> needs { host.side.All, std.Unsafe } {
+    let (one, two) = (host.shared.text.resolve(x.a), host.shared.text.resolve(x.b))
+    let (a, b) = (parts(one), parts(two))
+    if one is .None { a = [b[0], b[1], b[2], a[3]] } // clear has no color of its own
+    if two is .None { b = [a[0], a[1], a[2], b[3]] }
+    let (p, q) = (lab_of(a), lab_of(b))
+    let c = [p[0] + (q[0] - p[0]) * x.t, p[1] + (q[1] - p[1]) * x.t, p[2] + (q[2] - p[2]) * x.t]
+    let class = host.side.kinds.color()
+    if x.ink { return if c[0] < 0.65 { apple.Kit.color_with_white_alpha(class, 1.0, 1.0) } else { apple.Kit.color_with_white_alpha(class, 0.0, 0.9) } }
+    let l = c[0] + 0.3963377774 * c[1] + 0.2158037573 * c[2]
+    let m = c[0] - 0.1055613458 * c[1] - 0.0638541728 * c[2]
+    let s = c[0] - 0.0894841775 * c[1] - 1.2914855480 * c[2]
+    l = l * l * l; m = m * m * m; s = s * s * s
+    apple.Kit.color_with_red_green_blue_alpha(class, gamma(4.0767416621 * l - 3.3077115913 * m + 0.2309699292 * s), gamma(-1.2684380046 * l + 2.6097574011 * m - 0.3413193965 * s),
+        gamma(-0.0041960863 * l - 0.7034186147 * m + 1.7076147010 * s), a[3] + (b[3] - a[3]) * x.t)
+}
+fn fives(n: u64) -> u32 {
+    let (r, g, b) = ((n >> 10 & 31).to_u32(), (n >> 5 & 31).to_u32(), (n & 31).to_u32())
+    0xFF000000 | (r * 255 / 31) << 16 | (g * 255 / 31) << 8 | b * 255 / 31
+}
+
+const MIXED: objc.Fixed<objc.Strong> = objc.fixed("shared.plot.mixed")
+@export("VeinMixed") pub fn mixed_c(move c: host.Color) -> Option<objc.Id> { provide { std.Unsafe } { provide { host.side.All } { mixed(c) } } }
+/// As `host.shared.text.ready`, for the colors kept here.
+pub fn ready() needs { host.side.All, std.Unsafe } { if MIXED.get().get() is .None { MIXED.set(objc.strong(host.shared.short.dict())) } }
+/// What plot/color.blood wrote where a color goes: a system color mixed with another one, or black or white on it.
+pub fn mixed(c: host.Color) -> Option<objc.Id> needs { host.side.All, std.Unsafe } {
+    let w = (c.light & 0xFFFFFF).to_u64() << 24 | (c.dark & 0xFFFFFF).to_u64()
+    let (other, kind, all) = (w >> 18, w >> 4 & 3, 0u64)
+    for i in 0..12u64 { all = all ^ (w >> (i * 4) & 15) }
+    if all != 10 || kind == 0 { return .None }
+    ready()
+    let (cache, key) = (MIXED.get().get(), apple.Foundation.number_with_unsigned_long_long(apple.NSNumber(), w))
+    let got = host.shared.short.get(cache, key)
+    if !(got is .None) { return got }
+    let (name, two) = ((w >> 7 & 15).to_u32(), (other & 15).to_u32())
+    let rgb = (other >> 6).to_u32() | ((other & 63).to_u32() * 255 / 63) << 24
+    let b = if kind == 1 { host.Color { light: two, dark: two } } else if kind == 2 { host.Color { light: rgb, dark: rgb } } else { host.Color { light: fives(other >> 15), dark: fives(other & 0x7FFF) } }
+    got = host.side.plot.mixed(Mix { a: host.Color { light: name, dark: name }, b, t: (w >> 11 & 127).to_f64() / 127.0, ink: w >> 6 & 1 != 0 })
+    host.shared.short.put(cache, key, got)
+    got
+}
+
+// ---- Operations
+
+/// The fields of an operation: x y w h are places and sizes on the scales, f other numbers, c a color, u a whole
+/// number, s words. nil for no operation of these.
+fn fields(op: u32) -> Option<str> {
+    if op == P_BEGIN || op == P_CLOSE { return .Some("") }
+    if op == P_MOVE || op == P_LINE { return .Some("xy") }
+    if op == P_CUBIC { return .Some("xyxyxy") }
+    if op == P_ARC { return .Some("xyfffu") }
+    if op == P_ELLIPSE { return .Some("xyff") }
+    if op == P_FILL { return .Some("cf") }
+    if op == P_FADE { return .Some("cfcfxyxy") }
+    if op == P_STROKE { return .Some("cffuff") }
+    if op == P_BOX { return .Some("xywhffff") }
+    if op == P_SLICE { return .Some("xyffffff") }
+    if op == P_TEXT { return .Some("cfxyffffffffufuucffffs") }
+    if op == P_STOPS { return .Some("ufxyxyfcffcffcffcffcffcf") } // the way, its angle, two points, and STOPS times where, color, alpha
+    if op == P_HATCH { return .Some("cffff") }                    // alpha, from line to line, width, angle
+    if op == P_STROKE_FADE { return .Some("cfcffffffuff") }       // two colors and alphas, the way across the plot, width, round, dash, gap
+    .None
+}
+// The letters of `fields`.
+const X_: u8 = 120
+const Y_: u8 = 121
+const W_: u8 = 119
+const H_: u8 = 104
+const C_: u8 = 99
+const U_: u8 = 117
+const S_: u8 = 115
+fn lerp(a: u32, b: u32, t: f32) -> u32 {
+    let out: u32 = 0
+    for i in 0..4u32 {
+        let s = i * 8
+        let (x, y) = ((a >> s & 255).to_f32(), (b >> s & 255).to_f32())
+        out = out | ((x + (y - x) * t).max(0.0).min(255.0) + 0.5).to_u32() << s
+    }
+    out
+}
+fn named(c: host.Color) -> bool { c.light >> 24 == 0 && c.dark >> 24 == 0 } // the system's, or mixed with one
+/// A color that `lerp` can work with: what a system color is now.
+fn plain(c: host.Color) -> host.Color needs { host.side.All, std.Unsafe } {
+    if !named(c) { return c }
+    let v = parts(host.shared.text.resolve(c))
+    let n: u32 = if v[3] <= 0.0 { 0 } else { eight(v[3]) << 24 | eight(v[0]) << 16 | eight(v[1]) << 8 | eight(v[2]) }
+    host.Color { light: n, dark: n }
+}
+fn eight(n: f64) -> u32 { (n * 255.0 + 0.5).to_u32() }
+
+/// Fields written one after another, to an address that has the room.
+struct Pen { at: u64 }
+@inline fn Pen.int(mut p: Pen, n: u32) needs { std.Unsafe } { std.ffi.MutPtr.from_raw<u32>(p.at).write(n); p.at += 4 }
+@inline fn Pen.float(mut p: Pen, n: f32) needs { std.Unsafe } { p.int(n.to_bits()) }
+/// Takes a text over from `r`: its length, its bytes and padding.
+fn Pen.words(mut p: Pen, mut r: host.Reader) needs { std.Unsafe } {
+    let n = host.shared.plug.int(mut r)
+    p.int(n)
+    let left = whole(n, r)
+    while left >= 4 { p.int(host.shared.plug.int(mut r)); left -= 4 }
+}
+fn whole(n: u32, r: host.Reader) -> u64 { let (want, have) = ((n.to_u64() + 3) & ~3, r.end - r.at); if want < have { want } else { have } }
+fn reader(a: Span) -> host.Reader { host.Reader { at: a.at, end: a.at + a.length } }
+
+/// The look `t` of the way from `a` to `b`, written to `out`, which has room for as much as `b`; false when they are not
+/// of the same shape.
+fn blend(a: Span, b: Span, t: f32, out: u64) -> bool needs { host.side.All, std.Unsafe } {
+    let (p, q, to) = (reader(a), reader(b), Pen { at: out })
+    while q.at < q.end {
+        let op = host.shared.plug.int(mut q)
+        if p.at >= p.end || host.shared.plug.int(mut p) != op { return false }
+        let .Some(spec) = fields(op) else { return false }
+        to.int(op)
+        for f in std.bytes.of_str(spec) {
+            if f == C_ {
+                let (x, y) = (host.shared.plug.color(mut p), host.shared.plug.color(mut q))
+                if !(x == y) { x = plain(x); y = plain(y); y = host.Color { light: lerp(x.light, y.light, t), dark: lerp(x.dark, y.dark, t) } }
+                to.int(y.light)
+                to.int(y.dark)
+            } else if f == U_ { let _ = host.shared.plug.int(mut p); to.int(host.shared.plug.int(mut q)) }
+            else if f == S_ { let n = host.shared.plug.int(mut p); p.at += whole(n, p); to.words(mut q) }
+            else { let (x, y) = (host.shared.plug.float(mut p), host.shared.plug.float(mut q)); to.float(x + (y - x) * t) }
+        }
+    }
+    p.at >= p.end
+}
+/// Appends a look with its places moved: those that `x` and `y` would draw where these are.
+fn moved(a: Span, x: Way_, y: Way_, out: Option<objc.Id>) needs { host.side.All, std.Unsafe } {
+    if is_same(x) && is_same(y) { apple.Foundation.append_bytes_length(out, a.at, a.length); return }
+    let (r, to) = (reader(a), Pen { at: room(out, a.length) })
+    while r.at < r.end {
+        let op = host.shared.plug.int(mut r)
+        to.int(op)
+        for f in std.bytes.of_str(fields(op) ?? "") {
+            if f == X_ { to.float(((host.shared.plug.float(mut r).to_f64() - x.t) / x.k).to_f32()) }
+            else if f == Y_ { to.float(((host.shared.plug.float(mut r).to_f64() - y.t) / y.k).to_f32()) }
+            else if f == W_ { to.float((host.shared.plug.float(mut r).to_f64() / x.k).to_f32()) }
+            else if f == H_ { to.float((host.shared.plug.float(mut r).to_f64() / y.k).to_f32()) }
+            else if f == C_ { to.int(host.shared.plug.int(mut r)); to.int(host.shared.plug.int(mut r)) }
+            else if f == S_ { to.words(mut r) }
+            else { to.int(host.shared.plug.int(mut r)) }
+        }
+    }
+}
+fn is_same(m: Way_) -> bool { m.k == 1.0 && m.t == 0.0 }
+
+fn data() -> Option<objc.Id> needs { host.side.All } { objc.make(apple.NSMutableData()) }
+fn length(d: Option<objc.Id>) -> u64 needs { host.side.All } { apple.Foundation.length(d) }
+/// Makes data longer, and answers the address of what it got.
+fn room(d: Option<objc.Id>, more: u64) -> u64 needs { host.side.All } {
+    let n = length(d)
+    apple.Foundation.set_length(d, n + more)
+    apple.Foundation.mutable_bytes(d) + n
+}
+/// Lists of `Item`s in data.
+const EACH: u64 = std.mem.size_of<Item>()
+fn many(d: Option<objc.Id>) -> u64 needs { host.side.All } { length(d) / EACH }
+@inline fn item(at: u64, i: u64) -> Item needs { std.Unsafe } { std.ffi.Ptr.from_raw<Item>(at + i * EACH).read() }
+@inline fn set_item(at: u64, i: u64, m: Item) needs { std.Unsafe } { std.ffi.MutPtr.from_raw<Item>(at + i * EACH).write(m) }
+fn add(d: Option<objc.Id>, m: Item) needs { host.side.All, std.Unsafe } { set_item(room(d, EACH), 0, m) }
+
+// ---- Shapes
+
+fn box(p: Option<objc.Id>, r: objc.Rect, c: [f32; 4]) needs { host.side.All } {
+    let (x0, y0) = (r.x.min(r.x + r.w), r.y.min(r.y + r.h))
+    let (w, h) = (r.w.abs(), r.h.abs())
+    let (x1, y1, most) = (x0 + w, y0 + h, w.min(h) / 2.0)
+    let (tl, tr, br, bl) = (c[0].to_f64().max(0.0).min(most), c[1].to_f64().max(0.0).min(most), c[2].to_f64().max(0.0).min(most), c[3].to_f64().max(0.0).min(most))
+    if tl + tr + br + bl <= 0.0 { apple.CoreGraphics.CGPathAddRect(p, .None, objc.Rect { x: x0, y: y0, w, h }); return }
+    apple.CoreGraphics.CGPathMoveToPoint(p, .None, x0 + tl, y0)
+    apple.CoreGraphics.CGPathAddArcToPoint(p, .None, x1, y0, x1, y1, tr)
+    apple.CoreGraphics.CGPathAddArcToPoint(p, .None, x1, y1, x0, y1, br)
+    apple.CoreGraphics.CGPathAddArcToPoint(p, .None, x0, y1, x0, y0, bl)
+    apple.CoreGraphics.CGPathAddArcToPoint(p, .None, x0, y0, x1, y0, tl)
+    apple.CoreGraphics.CGPathCloseSubpath(p)
+}
+fn new_path() -> Option<objc.Id> needs { host.side.All } { objc.own(apple.CoreGraphics.CGPathCreateMutable()) }
+fn arc(p: Option<objc.Id>, x: f64, y: f64, r: f64, from_: f64, to: f64, back: bool) needs { host.side.All } { apple.CoreGraphics.CGPathAddArc(p, .None, x, y, r, from_, to, back) }
+/// A line to there, or where the path starts.
+fn on_to(p: Option<objc.Id>, x: f64, y: f64) needs { host.side.All } {
+    if apple.CoreGraphics.CGPathIsEmpty(p) { apple.CoreGraphics.CGPathMoveToPoint(p, .None, x, y) } else { apple.CoreGraphics.CGPathAddLineToPoint(p, .None, x, y) }
+}
+/// An arc around a point `far` out at `at` from the middle; angles are from 12 o'clock, clockwise.
+fn corner(p: Option<objc.Id>, cx: f64, cy: f64, far: f64, at: f64, r: f64, from_: f64, sweep: f64) needs { host.side.All } {
+    let (x, y) = (cx + apple.C.sin(at) * far, cy - apple.C.cos(at) * far)
+    if r > 0.0 { arc(p, x, y, r, from_ - PI / 2.0, from_ + sweep - PI / 2.0, sweep < 0.0) } else { on_to(p, x, y) }
+}
+/// A slice as d3's `arc` has it: gaps as wide at the hole as at the rim, and corners that fit.
+fn slice(p: Option<objc.Id>, given: [f32; 20]) needs { host.side.All } {
+    let f = [given[0].to_f64(), given[1].to_f64(), given[2].to_f64(), given[3].to_f64(), given[4].to_f64(), given[5].to_f64(), given[6].to_f64(), given[7].to_f64()]
+    let (cx, cy, quarter) = (f[0], f[1], PI / 2.0)
+    let (r0, r1, lo, hi) = (f[2].min(f[3]).max(0.0), f[2].max(f[3]), f[4].min(f[5]), f[4].max(f[5]))
+    let span = hi - lo
+    if r1 <= 0.001 || span < 0.0001 { return }
+    if span >= 2.0 * PI - 0.0001 {
+        apple.CoreGraphics.CGPathMoveToPoint(p, .None, cx + r1, cy)
+        arc(p, cx, cy, r1, 0.0, 2.0 * PI, false)
+        apple.CoreGraphics.CGPathCloseSubpath(p)
+        if r0 > 0.0 {
+            apple.CoreGraphics.CGPathMoveToPoint(p, .None, cx + r0, cy)
+            arc(p, cx, cy, r0, 0.0, -2.0 * PI, true)
+            apple.CoreGraphics.CGPathCloseSubpath(p)
+        }
+        return
+    }
+    let (half, h, narrow) = (apple.C.sin(span / 2.0), r1 * apple.C.sin(f[6].max(0.0).min(PI) / 2.0), span < PI)
+    if narrow && r1 * half <= h { return }
+    let rc = f[7].min(((r1 - r0) / 2.0).min((r1 - h) / 2.0)).max(0.0)
+    let rc1 = if narrow { rc.min((r1 * half - h) / (1.0 + half)).max(0.0) } else { rc }
+    let d1 = r1 - rc1
+    let oa = if d1 > 0.0 { apple.C.asin(((h + rc1) / d1).min(1.0)).min(span / 2.0) } else { 0.0 }
+    let (r, ia, rc0) = (r0, 0.0f64, 0.0f64)
+    if h > 0.0 {
+        let meet = if narrow { h / half } else { 0.0 }
+        if meet >= r1 { r = r1; ia = span / 2.0 } else if narrow && meet > r0 { r = meet; ia = span / 2.0 } else { r = r0.max(h); ia = apple.C.asin((h / r).min(1.0)) }
+    }
+    let d0 = r
+    if rc > 0.0 && r0 > h && r == r0 {
+        rc0 = if narrow && half < 1.0 { rc.min((r0 * half - h) / (1.0 - half)).max(0.0) } else { rc }
+        d0 = r0 + rc0
+        ia = apple.C.asin(((h + rc0) / d0).min(1.0)).min(span / 2.0)
+    }
+    let one = new_path()
+    corner(one, cx, cy, d1, lo + oa, rc1, lo - quarter, quarter + oa)
+    if span > 2.0 * oa { arc(one, cx, cy, r1, lo + oa - quarter, hi - oa - quarter, false) }
+    corner(one, cx, cy, d1, hi - oa, rc1, hi - oa, quarter + oa)
+    corner(one, cx, cy, d0, hi - ia, rc0, hi + quarter, quarter - ia)
+    if d0 - rc0 > 0.0 && span > 2.0 * ia { arc(one, cx, cy, d0 - rc0, hi - ia - quarter, lo + ia - quarter, true) }
+    corner(one, cx, cy, d0, lo + ia, rc0, lo + ia + PI, quarter - ia)
+    apple.CoreGraphics.CGPathCloseSubpath(one)
+    apple.CoreGraphics.CGPathAddPath(p, .None, one)
+}
+
+// ---- Drawing
+
+/// How marks are drawn now; `measures` when only to find out how far the words go.
+@derive(Copy) struct Pose { x: Way_, y: Way_, flags: u32, plot: objc.Rect, alpha: f32, dark: bool, measures: bool }
+const NOWHERE: objc.Rect = objc.Rect { x: f64.INFINITY, y: f64.INFINITY, w: 0.0, h: 0.0 } // `CGRectNull`
+fn is_nowhere(r: objc.Rect) -> bool { r.x == f64.INFINITY || r.y == f64.INFINITY }
+
+fn tone(c: host.Color, alpha: f32, dark: bool) -> Option<objc.Id> needs { host.side.All, std.Unsafe } {
+    if named(c) {
+        let own = host.shared.text.resolve(c)
+        let flat = if own is .None { objc.own(apple.CoreGraphics.CGColorCreateSRGB(0.0, 0.0, 0.0, 0.0)) } else { apple.Kit.cg_color(own) }
+        if alpha >= 1.0 { return flat }
+        return objc.own(apple.CoreGraphics.CGColorCreateCopyWithAlpha(flat, apple.CoreGraphics.CGColorGetAlpha(flat) * alpha.max(0.0).to_f64()))
+    }
+    let n = if dark { c.dark } else { c.light }
+    objc.own(apple.CoreGraphics.CGColorCreateSRGB((n >> 16 & 255).to_f64() / 255.0, (n >> 8 & 255).to_f64() / 255.0, (n & 255).to_f64() / 255.0, (n >> 24).to_f64() / 255.0 * alpha.max(0.0).min(1.0).to_f64()))
+}
+
+/// Draws words, or for a pose that measures answers where they would be.
+fn words(ctx: Option<objc.Id>, mut r: host.Reader, pose: Pose, hidden: bool) -> objc.Rect needs { host.side.All, std.Unsafe } {
+    let color = host.shared.plug.color(mut r)
+    let alpha = host.shared.plug.float(mut r) * pose.alpha
+    let (x, y) = (on(pose.x, host.shared.plug.float(mut r)), on(pose.y, host.shared.plug.float(mut r)))
+    let (ax, ay, x_low, x_high) = (num(mut r), num(mut r), num(mut r), num(mut r))
+    let (y_low, y_high, max_w, max_h) = (num(mut r), num(mut r), num(mut r), num(mut r))
+    let fits = host.shared.plug.flag(mut r)
+    let size = host.shared.plug.float(mut r)
+    let weight = host.shared.plug.int(mut r)
+    let mono = host.shared.plug.flag(mut r)
+    let back = host.shared.plug.color(mut r)
+    let back_alpha = host.shared.plug.float(mut r) * pose.alpha
+    let radius = host.shared.plug.float(mut r)
+    let (pad_x, pad_y) = (num(mut r), num(mut r))
+    let s = host.shared.plug.text(mut r)
+    if hidden || apple.Foundation.length(s) == 0 || (alpha <= 0.003 && !pose.measures) { return NOWHERE }
+    let look = host.shared.short.dict()
+    host.shared.short.put(look, apple.kCTFontAttributeName(), host.shared.text.font(size, weight, mono))
+    host.shared.short.put(look, apple.kCTForegroundColorAttributeName(), tone(color, alpha, pose.dark))
+    let line = line_of(s, look)
+    let (up, down, lead) = (0.0f64, 0.0f64, 0.0f64)
+    let w = apple.CoreText.CTLineGetTypographicBounds(line, mut up, mut down, mut lead)
+    if (max_h > 0.0 && up + down > max_h + 0.5) || (fits && max_w > 0.0 && w > max_w + 0.5) { return NOWHERE }
+    if max_w > 0.0 && w > max_w {
+        line = objc.own(apple.CoreText.CTLineCreateTruncatedLine(line, max_w, apple.kCTLineTruncationEnd, line_of(objc.lit(c"…"), look)))
+        if line is .None { return NOWHERE }
+        w = apple.CoreText.CTLineGetTypographicBounds(line, mut up, mut down, mut lead)
+    }
+    let (wide, tall) = (w + 2.0 * pad_x, up + down + 2.0 * pad_y)
+    let (left, top) = (x - ax * wide, y - ay * tall)
+    if x_high > x_low { left = left.min(x_high - wide).max(x_low) }
+    if y_high > y_low { top = top.min(y_high - tall).max(y_low) }
+    let place = objc.Rect { x: left, y: top, w: wide, h: tall }
+    if pose.measures { return place }
+    if back_alpha > 0.0 {
+        let p = new_path()
+        box(p, place, [radius; 4])
+        fill(ctx, p, tone(back, back_alpha, pose.dark))
+    }
+    apple.CoreGraphics.CGContextSetTextMatrix(ctx, objc.Affine { a: 1.0, b: 0.0, c: 0.0, d: -1.0, tx: 0.0, ty: 0.0 })
+    apple.CoreGraphics.CGContextSetTextPosition(ctx, left + pad_x, top + pad_y + up)
+    apple.CoreText.CTLineDraw(line, ctx)
+    place
+}
+fn line_of(s: Option<objc.Id>, look: Option<objc.Id>) -> Option<objc.Id> needs { host.side.All } {
+    objc.own(apple.CoreText.CTLineCreateWithAttributedString(objc.own(apple.Foundation.init_with_string_attributes(objc.alloc(apple.NSAttributedString()), s, look))))
+}
+@inline fn num(mut r: host.Reader) -> f64 needs { std.Unsafe } { host.shared.plug.float(mut r).to_f64() }
+/// Where a number is drawn.
+@inline fn on(m: Way_, n: f32) -> f64 { (m.k * n.to_f64() + m.t).to_f32().to_f64() }
+
+fn fill(ctx: Option<objc.Id>, path: Option<objc.Id>, ink: Option<objc.Id>) needs { host.side.All } {
+    apple.CoreGraphics.CGContextAddPath(ctx, path)
+    apple.CoreGraphics.CGContextSetFillColorWithColor(ctx, ink)
+    apple.CoreGraphics.CGContextFillPath(ctx)
+}
+fn pen(ctx: Option<objc.Id>, width: f32, round: bool, dash: f32, gap: f32) needs { host.side.All } {
+    apple.CoreGraphics.CGContextSetLineWidth(ctx, width.to_f64())
+    apple.CoreGraphics.CGContextSetLineCap(ctx, if round { apple.kCGLineCapRound } else { apple.kCGLineCapButt })
+    apple.CoreGraphics.CGContextSetLineJoin(ctx, if round { apple.kCGLineJoinRound } else { apple.kCGLineJoinMiter })
+    if dash > 0.0 { apple.CoreGraphics.CGContextSetLineDash(ctx, 0.0, .Some([dash.to_f64(), if gap > 0.0 { gap.to_f64() } else { dash.to_f64() }]), 2) }
+    else { apple.CoreGraphics.CGContextSetLineDash(ctx, 0.0, .None, 0) }
+}
+@derive(Copy) struct Ramp { colors: [host.Color; 6], alphas: [f32; 6], at: [f64; 6], n: u64 }
+/// Fills `path`, or the context's own, with colors along a way: 0 from the point f[1], f[2] to f[3], f[4], 1 at the
+/// angle f[0] across the shape as CSS has it, 2 out from the point halfway between the two to them, 3 out from the
+/// shape's middle to its corners.
+fn shade(ctx: Option<objc.Id>, path: Option<objc.Id>, way: u32, f: [f32; 5], ramp: Ramp, dark: bool) needs { host.side.All, std.Unsafe } {
+    let in_ = if path is .None { objc.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 } } else { apple.CoreGraphics.CGPathGetPathBoundingBox(path) }
+    if !(path is .None) { apple.CoreGraphics.CGContextAddPath(ctx, path) }
+    if apple.CoreGraphics.CGContextIsPathEmpty(ctx) { return }
+    apple.CoreGraphics.CGContextClip(ctx)
+    let inks = host.shared.short.array()
+    for i in 0..ramp.n { host.shared.short.push(inks, tone(ramp.colors[i], ramp.alphas[i], dark)) }
+    let g = objc.own(apple.CoreGraphics.CGGradientCreateWithColors(.None, inks, .Some(ramp.at[0..ramp.n])))
+    if g is .None { return }
+    let (a, b) = (objc.Point { x: f[1].to_f64(), y: f[2].to_f64() }, objc.Point { x: f[3].to_f64(), y: f[4].to_f64() })
+    let mid = objc.Point { x: host.shared.short.mid_x(in_), y: host.shared.short.mid_y(in_) }
+    let past = apple.kCGGradientDrawsBeforeStartLocation | apple.kCGGradientDrawsAfterEndLocation
+    if way >= 2 {
+        let from_ = if way == 2 { objc.Point { x: (a.x + b.x) / 2.0, y: (a.y + b.y) / 2.0 } } else { mid }
+        let far = if way == 2 { apple.C.hypot(b.x - a.x, b.y - a.y) } else { apple.C.hypot(in_.w, in_.h) }
+        apple.CoreGraphics.CGContextDrawRadialGradient(ctx, g, from_, 0.0, from_, (far / 2.0).max(0.01), past)
+        return
+    }
+    if way == 1 {
+        let turn = f[0].to_f64() * PI / 180.0
+        let (dx, dy) = (apple.C.sin(turn), -apple.C.cos(turn))
+        let far = ((in_.w * dx).abs() + (in_.h * dy).abs()) / 2.0
+        a = objc.Point { x: mid.x - dx * far, y: mid.y - dy * far }
+        b = objc.Point { x: mid.x + dx * far, y: mid.y + dy * far }
+    }
+    apple.CoreGraphics.CGContextDrawLinearGradient(ctx, g, a, b, past)
+}
+/// Whether a tick is outside the plot.
+fn outside(pose: Pose, x: f64, y: f64) -> bool {
+    let p = pose.plot
+    pose.flags & TICKS != 0 && ((pose.flags & MAP_X != 0 && (x < p.x - 3.0 || x > p.x + p.w + 3.0)) || (pose.flags & (MAP_Y | MAP_Z) != 0 && (y < p.y - 3.0 || y > p.y + p.h + 3.0)))
+}
+
+fn draw(ctx: Option<objc.Id>, ops: Span, pose: Pose) needs { host.side.All, std.Unsafe } {
+    let (r, path, hidden) = (reader(ops), new_path(), false)
+    while r.at < r.end {
+        let op = host.shared.plug.int(mut r)
+        if op == P_TEXT {
+            let ahead = r
+            ahead.at = if r.at + 12 < r.end { r.at + 12 } else { r.end }
+            let (x, y) = (on(pose.x, host.shared.plug.float(mut ahead)), on(pose.y, host.shared.plug.float(mut ahead)))
+            let _ = words(ctx, mut r, pose, outside(pose, x, y))
+            continue
+        }
+        let .Some(spec) = fields(op) else { break }
+        let (f, c, u, n, m): ([f32; 20], [host.Color; 6], u32, u64, u64) = ([0.0; 20], [host.Color { light: 0, dark: 0 }; 6], 0, 0, 0)
+        for k in std.bytes.of_str(spec) {
+            if k == C_ { c[m] = host.shared.plug.color(mut r); m += 1; continue }
+            if k == U_ { u = host.shared.plug.int(mut r); continue }
+            let v = host.shared.plug.float(mut r)
+            f[n] = if k == X_ { on(pose.x, v).to_f32() } else if k == Y_ { on(pose.y, v).to_f32() } else if k == W_ { (pose.x.k * v.to_f64()).to_f32() } else if k == H_ { (pose.y.k * v.to_f64()).to_f32() } else { v }
+            n += 1
+        }
+        let (x, y) = (f[0].to_f64(), f[1].to_f64())
+        if op == P_BEGIN { path = new_path(); continue }
+        if op == P_MOVE { hidden = outside(pose, x, y); if !hidden { apple.CoreGraphics.CGPathMoveToPoint(path, .None, x, y) }; continue }
+        if op == P_LINE { if !hidden { on_to(path, x, y) }; continue }
+        if op == P_CUBIC {
+            if apple.CoreGraphics.CGPathIsEmpty(path) { apple.CoreGraphics.CGPathMoveToPoint(path, .None, x, y) }
+            apple.CoreGraphics.CGPathAddCurveToPoint(path, .None, x, y, f[2].to_f64(), f[3].to_f64(), f[4].to_f64(), f[5].to_f64())
+            continue
+        }
+        if op == P_ARC { if f[2] > 0.0 { arc(path, x, y, f[2].to_f64(), f[3].to_f64(), f[4].to_f64(), u != 0) }; continue }
+        if op == P_ELLIPSE {
+            let (a, b) = (f[2].to_f64(), f[3].to_f64())
+            if a > 0.0 && b > 0.0 { apple.CoreGraphics.CGPathAddEllipseInRect(path, .None, objc.Rect { x: x - a, y: y - b, w: a * 2.0, h: b * 2.0 }) }
+            continue
+        }
+        if op == P_BOX {
+            if f[2].abs() > 0.01 && f[3].abs() > 0.01 { box(path, objc.Rect { x, y, w: f[2].to_f64(), h: f[3].to_f64() }, [f[4], f[5], f[6], f[7]]) }
+            continue
+        }
+        if op == P_SLICE { slice(path, f); continue }
+        if apple.CoreGraphics.CGPathIsEmpty(path) { continue }
+        if op == P_CLOSE { apple.CoreGraphics.CGPathCloseSubpath(path) }
+        else if op == P_FILL { if f[0] * pose.alpha > 0.0 { fill(ctx, path, tone(c[0], f[0] * pose.alpha, pose.dark)) } }
+        else if op == P_STROKE {
+            if f[1] <= 0.0 { continue }
+            apple.CoreGraphics.CGContextAddPath(ctx, path)
+            apple.CoreGraphics.CGContextSetStrokeColorWithColor(ctx, tone(c[0], f[0] * pose.alpha, pose.dark))
+            pen(ctx, f[1], u != 0, f[2], f[3])
+            apple.CoreGraphics.CGContextStrokePath(ctx)
+        } else if op == P_HATCH { hatch(ctx, path, tone(c[0], f[0] * pose.alpha, pose.dark), f[1].to_f64(), f[2].to_f64(), f[3].to_f64()) }
+        else if op == P_STOPS {
+            let ramp = Ramp { colors: c, alphas: [0.0; 6], at: [0.0; 6], n: STOPS }
+            for i in 0..STOPS { ramp.at[i] = unit(f[5 + 2 * i].to_f64()); ramp.alphas[i] = f[6 + 2 * i] * pose.alpha }
+            apple.CoreGraphics.CGContextSaveGState(ctx)
+            shade(ctx, path, u, [f[0], f[1], f[2], f[3], f[4]], ramp, pose.dark)
+            apple.CoreGraphics.CGContextRestoreGState(ctx)
+        } else { // P_FADE and P_STROKE_FADE
+            if op == P_STROKE_FADE && f[6] <= 0.0 { continue }
+            let ramp = Ramp { colors: c, alphas: [f[0] * pose.alpha, f[1] * pose.alpha, 0.0, 0.0, 0.0, 0.0], at: [0.0, 1.0, 0.0, 0.0, 0.0, 0.0], n: 2 }
+            apple.CoreGraphics.CGContextSaveGState(ctx)
+            if op == P_STROKE_FADE {
+                apple.CoreGraphics.CGContextAddPath(ctx, path)
+                pen(ctx, f[6], u != 0, f[7], f[8])
+                apple.CoreGraphics.CGContextReplacePathWithStrokedPath(ctx)
+            }
+            shade(ctx, if op == P_FADE { path } else { .None }, 0, [0.0, f[2], f[3], f[4], f[5]], ramp, pose.dark)
+            apple.CoreGraphics.CGContextRestoreGState(ctx)
+        }
+    }
+}
+/// Lines across, on a page that is turned; they lie the same way under every mark.
+fn hatch(ctx: Option<objc.Id>, path: Option<objc.Id>, ink: Option<objc.Id>, step: f64, width: f64, angle: f64) needs { host.side.All } {
+    if step < 0.5 || width <= 0.0 { return }
+    apple.CoreGraphics.CGContextSaveGState(ctx)
+    apple.CoreGraphics.CGContextAddPath(ctx, path)
+    apple.CoreGraphics.CGContextClip(ctx)
+    let turn = apple.CoreGraphics.CGAffineTransformMakeRotation(angle * PI / 180.0)
+    let shows = apple.CoreGraphics.CGRectIntersection(apple.CoreGraphics.CGPathGetPathBoundingBox(path), apple.CoreGraphics.CGContextGetClipBoundingBox(ctx))
+    let in_ = apple.CoreGraphics.CGRectApplyAffineTransform(shows, apple.CoreGraphics.CGAffineTransformInvert(turn))
+    apple.CoreGraphics.CGContextConcatCTM(ctx, turn)
+    if !is_nowhere(in_) {
+        let y = (in_.y / step).floor() * step
+        while y <= in_.y + in_.h + step {
+            apple.CoreGraphics.CGContextMoveToPoint(ctx, in_.x - 1.0, y)
+            apple.CoreGraphics.CGContextAddLineToPoint(ctx, in_.x + in_.w + 1.0, y)
+            y += step
+        }
+    }
+    apple.CoreGraphics.CGContextSetStrokeColorWithColor(ctx, ink)
+    apple.CoreGraphics.CGContextSetLineWidth(ctx, width)
+    apple.CoreGraphics.CGContextSetLineCap(ctx, apple.kCGLineCapButt)
+    apple.CoreGraphics.CGContextSetLineDash(ctx, 0.0, .None, 0)
+    apple.CoreGraphics.CGContextStrokePath(ctx)
+    apple.CoreGraphics.CGContextRestoreGState(ctx)
+}
+
+/// Around the words and lines of a look, without drawing them, and how tall the tallest word is.
+fn reached(ops: Span) -> (objc.Rect, f64) needs { host.side.All, std.Unsafe } {
+    let (r, all, tall) = (reader(ops), NOWHERE, 0.0f64)
+    while r.at < r.end {
+        let op = host.shared.plug.int(mut r)
+        let .Some(spec) = fields(op) else { break }
+        if op == P_TEXT {
+            let one = words(.None, mut r, Pose { x: SAME, y: SAME, flags: 0, plot: objc.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }, alpha: 1.0, dark: false, measures: true }, false)
+            if !is_nowhere(one) { tall = tall.max(one.h); all = apple.CoreGraphics.CGRectUnion(all, one) }
+        } else if op == P_MOVE || op == P_LINE { // its tick
+            all = apple.CoreGraphics.CGRectUnion(all, objc.Rect { x: num(mut r), y: num(mut r), w: 0.0, h: 0.0 })
+        } else { for f in std.bytes.of_str(spec) { r.at += if f == C_ { 8 } else { 4 } } }
+    }
+    (all, tall)
+}
+
+// ---- The view
+
+/// The display link's target, so that the link does not keep the view alive.
+@derive(Copy) struct Ticker { plot: objc.Weak }
+const TICKER: objc.Kind<Ticker> = objc.kind("VeinPlotTicker")
+
+@derive(Copy) struct Plot {
+    args: objc.Strong, left: objc.Strong,   // what came last, and the bytes marks that leave are drawn from
+    items: objc.Strong, from_: objc.Strong, // `Item`s; looks that marks move from
+    leaving: objc.Strong,                   // `Item`s, whose bytes are in `left`
+    scratch: objc.Strong,
+    size: objc.Size, plot: objc.Rect,
+    chart: u64, turn: u32, hovered: u32, asked: u32,
+    shown: bool,
+    scale: [Scale; 3],
+    lo: [f64; 3], hi: [f64; 3], // the ends the scales glide from
+    glide: Way,
+    link: objc.Strong,
+}
+const PLOT: objc.Kind<Plot> = objc.kind("VeinPlot")
+/// Which charts came in before, and at which turn, for those that do it once.
+const CAME: objc.Fixed<objc.Strong> = objc.fixed("shared.plot.came")
+pub fn cls() -> objc.Id needs { host.side.All, std.Unsafe } { PLOT.cls() }
+
+pub fn load() needs { host.side.All, std.Unsafe } {
+    let t = TICKER.begin(c"VeinPlotTicker", objc.NSObject())
+    objc.Add.vo(t, c"tick:", { me, _, link => tick(TICKER.state(me).plot.get(), link) })
+    TICKER.done(t)
+    let c = PLOT.begin(c"VeinPlot", host.side.plot.base())
+    objc.adopt(c, c"VeinNative")
+    host.Add.vd(c, c"veinSet:", { me, _, move r => set(me, r) })
+    objc.Add.v(c, c"veinGone", { me, _ => gone(me) })
+    objc.Add.vo(c, c"tell:", { me, _, what => tell(me, what) })
+    host.side.plot.add(c)
+    PLOT.done(c)
+    host.C.VeinOnNative(objc.lit(c"plot"), PLOT.find())
+}
+
+fn move_of(mut r: host.Reader) -> Move needs { std.Unsafe } {
+    let kind = host.shared.plug.int(mut r)
+    Move { kind, a: host.shared.plug.float(mut r), b: host.shared.plug.float(mut r), c: host.shared.plug.float(mut r), d: host.shared.plug.float(mut r), secs: host.shared.plug.float(mut r), delay: host.shared.plug.float(mut r) }
+}
+fn long(mut r: host.Reader) -> u64 needs { std.Unsafe } { let low = host.shared.plug.int(mut r).to_u64(); low | host.shared.plug.int(mut r).to_u64() << 32 }
+fn scale_of(mut r: host.Reader) -> Scale needs { std.Unsafe } {
+    let on = host.shared.plug.int(mut r)
+    Scale { on, lo: f64.from_bits(long(mut r)), hi: f64.from_bits(long(mut r)), a: host.shared.plug.float(mut r), b: host.shared.plug.float(mut r) }
+}
+
+/// The ends a scale shows now: a glide moves them, as d3 does, so ticks and marks go to their places along it.
+fn ends(p: Plot, i: u64, now: f64) -> (f64, f64) needs { host.side.All } {
+    let s = p.scale[i]
+    let left = if p.glide.on && s.on == 1 { 1.0 - progress(p.glide, now).to_f64() } else { 0.0 }
+    (s.lo + (p.lo[i] - s.lo) * left, s.hi + (p.hi[i] - s.hi) * left)
+}
+/// From where the marks were sent for to where they show.
+fn map(p: Plot, i: u64, now: f64) -> Way_ needs { host.side.All } {
+    let (s, (lo, hi)) = (p.scale[i], ends(p, i, now))
+    if s.on != 1 || (lo == s.lo && hi == s.hi) || !(hi > lo) { return SAME }
+    let (k, a, b) = ((s.hi - s.lo) / (hi - lo), s.a.to_f64(), s.b.to_f64())
+    Way_ { k, t: a + (s.lo - lo) / (hi - lo) * (b - a) - a * k }
+}
+/// How an item looks now, in `scratch` when it is on its way.
+fn look(i: Item, args: u64, from_: u64, scratch: Option<objc.Id>, now: f64) -> Span needs { host.side.All, std.Unsafe } {
+    let to = Span { at: args + i.ops, length: i.length }
+    if !i.go.on { return to }
+    let was = if i.grows { Span { at: args + i.in_, length: i.in_length } } else { Span { at: from_ + i.from_, length: i.from_length } }
+    if length(scratch) < i.length { apple.Foundation.set_length(scratch, i.length) }
+    let out = apple.Foundation.mutable_bytes(scratch)
+    if blend(was, to, progress(i.go, now), out) { Span { at: out, length: i.length } } else { to }
+}
+
+fn tell(me: Option<objc.Id>, what: Option<objc.Id>) needs { host.side.All, std.Unsafe } {
+    let slot = host.shared.plug.slot_of(me)
+    if apple.Foundation.unsigned_long_long_value(host.shared.short.at(what, 1)) == PLOT.state(me).chart && slot != 0 { host.shared.plug.emit(slot, ON_LABELS, 0.0, host.shared.short.at(what, 0)) }
+}
+/// Tells the chart how far the labels of its axes reach past the plot, and how tall they are.
+fn measure(me: Option<objc.Id>, ask: u32) needs { host.side.All, std.Unsafe } {
+    let p = PLOT.state(me)
+    let (most, tall, list) = ([0.0f64; 4], 0.0f64, apple.Foundation.bytes(p.items.get()))
+    for n in 0..many(p.items.get()) {
+        let i = item(list, n)
+        if i.flags & (AT_LEFT | AT_TOP | AT_RIGHT | AT_BOTTOM) == 0 { continue }
+        let (r, high) = reached(Span { at: apple.Foundation.bytes(p.args.get()) + i.ops, length: i.length })
+        tall = tall.max(high)
+        if is_nowhere(r) { continue }
+        if i.flags & AT_LEFT != 0 { most[0] = most[0].max(p.plot.x - r.x) }
+        if i.flags & AT_TOP != 0 { most[1] = most[1].max(p.plot.y - r.y) }
+        if i.flags & AT_RIGHT != 0 { most[2] = most[2].max(r.x + r.w - p.plot.x - p.plot.w) }
+        if i.flags & AT_BOTTOM != 0 { most[3] = most[3].max(r.y + r.h - p.plot.y - p.plot.h) }
+    }
+    let d = host.shared.plug.bytes()
+    host.shared.plug.put_int(d, ask)
+    for m in most { host.shared.plug.put_float(d, m.to_f32()) }
+    host.shared.plug.put_float(d, tall.to_f32())
+    let what = host.shared.short.list(d, apple.Foundation.number_with_unsigned_long_long(apple.NSNumber(), p.chart))
+    apple.Foundation.perform_selector_with_object_after_delay_in_modes(me, objc.sel(c"tell:"), what, 0.0, host.shared.short.one(apple.NSRunLoopCommonModes())) // not while the views are being made
+}
+
+fn set(me: Option<objc.Id>, r: host.Reader) needs { host.side.All, std.Unsafe } {
+    let kept = objc.strong(me)
+    host.C.VeinDressed(me, objc.once(objc.Once.v({ => take(kept.get(), r) })))
+}
+/// From the places of the new scales to those of the old ones, for a mark.
+@derive(Copy) struct Back { x: Way_, y: Way_, z: Way_ }
+fn back_x(b: Back, flags: u32) -> Way_ { if flags & MAP_X != 0 { b.x } else { SAME } }
+fn back_y(b: Back, flags: u32) -> Way_ { if flags & MAP_Y != 0 { b.y } else if flags & MAP_Z != 0 { b.z } else { SAME } }
+
+fn take(me: Option<objc.Id>, given: host.Reader) needs { host.side.All, std.Unsafe } {
+    let args = apple.Foundation.data_with_bytes_length(apple.NSData(), given.at, given.end - given.at)
+    let begin = apple.Foundation.bytes(args)
+    let in_ = host.Reader { at: begin, end: begin + length(args) }
+    let (now, still, p) = (apple.QuartzCore.CACurrentMediaTime(), host.side.shader.reduced(), PLOT.state(me))
+    let chart = long(mut in_)
+    let turn = host.shared.plug.int(mut in_)
+    let how = host.shared.plug.int(mut in_)
+    let size = objc.Size { w: num(mut in_), h: num(mut in_) }
+    let plot = objc.Rect { x: num(mut in_), y: num(mut in_), w: num(mut in_), h: num(mut in_) }
+    let hovered = host.shared.plug.int(mut in_)
+    let (appear, update, hover) = (move_of(mut in_), move_of(mut in_), move_of(mut in_))
+    let scale = [scale_of(mut in_), scale_of(mut in_), scale_of(mut in_)]
+    let ask = host.shared.plug.int(mut in_)
+    if size.w <= 0.0 || size.h <= 0.0 { return }
+
+    // A list hands the view of a row that left to one that comes: that is another chart, not new numbers.
+    let first = !p.shown || chart != p.chart || turn != p.turn
+    let resized = p.shown && (size.w != p.size.w || size.h != p.size.h)
+    let comes = first && how & 2 != 0 && !still
+    if comes && how & 1 != 0 {
+        if CAME.get().get() is .None { CAME.set(objc.strong(host.shared.short.dict())) }
+        let (came, key) = (CAME.get().get(), apple.Foundation.number_with_unsigned_long_long(apple.NSNumber(), chart))
+        let at = host.shared.short.get(came, key)
+        comes = at is .None || apple.Foundation.unsigned_long_long_value(at) != turn.to_u64()
+        host.shared.short.put(came, key, apple.Foundation.number_with_unsigned_long_long(apple.NSNumber(), turn.to_u64()))
+    }
+    let moves = !first && !resized && !still
+
+    // The scales: what they show now is what they glide from, and `back` has where a point of the new ones was on
+    // the old ones, which looks to move from are put in the place of.
+    let (glides, lo, hi, maps) = (false, [0.0f64; 3], [0.0f64; 3], [SAME; 3])
+    for i in 0..3u64 {
+        let (s, o) = (scale[i], p.scale[i])
+        let (low, high) = ends(p, i, now)
+        lo[i] = low
+        hi[i] = high
+        if moves && s.on == o.on && s.lo == o.lo && s.hi == o.hi && s.a == o.a && s.b == o.b { continue } // on its way still, or at rest
+        if !moves || s.on == 0 || s.on != o.on || s.hi == s.lo || o.hi == o.lo || s.a == s.b || o.a == o.b { lo[i] = s.lo; hi[i] = s.hi; continue }
+        let (sa, sb, oa, ob) = (s.a.to_f64(), s.b.to_f64(), o.a.to_f64(), o.b.to_f64())
+        let k = (s.hi - s.lo) / (sb - sa) * (ob - oa) / (o.hi - o.lo)
+        maps[i] = Way_ { k, t: oa + (s.lo - o.lo) / (o.hi - o.lo) * (ob - oa) - sa * k }
+        if s.on != 1 || !(s.hi > s.lo) || !(high > low) { lo[i] = s.lo; hi[i] = s.hi } else if s.lo != o.lo || s.hi != o.hi { glides = true }
+    }
+    let back = Back { x: maps[0], y: maps[1], z: maps[2] }
+
+    let (items, from_, leaving, left) = (data(), data(), data(), data())
+    let scratch = p.scratch.get()
+    if scratch is .None { scratch = data(); let kept = objc.strong(scratch); PLOT.edit(me, { mut s => s.scratch = kept }) }
+    let (old, old_bytes, old_from, count) = (apple.Foundation.bytes(p.items.get()), apple.Foundation.bytes(p.args.get()), apple.Foundation.bytes(p.from_.get()), many(p.items.get()))
+    let (kept, places, at): (Vec<bool>, Map<u64, u64>, u64) = (Vec.filled(count, false), Map.new(), 0)
+    while in_.at + 28 <= in_.end {
+        let m = Item { key: long(mut in_), flags: 0, in_: 0, in_length: 0, ops: 0, length: 0, come: NO_WAY, go: NO_WAY, from_: 0, from_length: 0, grows: false, appears: false }
+        m.flags = host.shared.plug.int(mut in_)
+        let (start, run) = (host.shared.plug.float(mut in_), host.shared.plug.float(mut in_))
+        m.in_length = host.shared.plug.int(mut in_).to_u64()
+        m.length = host.shared.plug.int(mut in_).to_u64()
+        m.in_ = in_.at - begin
+        m.ops = m.in_ + m.in_length
+        if m.in_length + m.length > in_.end - in_.at { break }
+        in_.at += m.in_length + m.length
+        // Mostly the marks are in the order they were in.
+        let (k, found) = (at, false)
+        at += 1
+        if !first && k < count && item(old, k).key == m.key { found = true }
+        else if !first && count > 0 {
+            if places.len() == 0 { for j in 0..count { places.insert(item(old, j).key, j) } }
+            let j = places.get(m.key) ?? count
+            if j < count { k = j; found = true }
+        }
+        if found {
+            let was = item(old, k)
+            kept[k] = true
+            m.come = was.come
+            m.appears = was.appears
+            // The same points on another scale are other numbers.
+            let (x, y) = (back_x(back, was.flags), back_y(back, was.flags))
+            let same = was.length == m.length && is_same(x) && is_same(y) && apple.C.memcmp(old_bytes + was.ops, begin + m.ops, m.length) == 0
+            let going = !over(was.go, now) && !still
+            if going && was.grows && was.appears && m.in_length > 0 { m.go = was.go; m.grows = true } // still coming in, to another look
+            else if same && going && !resized {
+                m.go = was.go
+                m.grows = was.grows && m.in_length > 0
+                if !m.grows && was.from_length > 0 { m.from_ = length(from_); m.from_length = was.from_length; apple.Foundation.append_bytes_length(from_, old_from + was.from_, was.from_length) }
+                else if !m.grows { m.go.on = false }
+            } else if !same && moves && m.flags & GLIDE != 0 {
+                let seen = look(was, old_bytes, old_from, scratch, now)
+                m.from_ = length(from_)
+                m.from_length = seen.length
+                moved(seen, x, y, from_)
+                m.go = way(if hovered != p.hovered { hover } else { update }, now)
+            }
+        } else if (comes || moves) && m.flags & STILL == 0 {
+            let w = way(if comes { appear } else { update }, now)
+            if comes { w.start = start; w.run = run }
+            m.appears = comes
+            if m.in_length > 0 { m.go = w; m.grows = true } else { m.come = w }
+        }
+        if still { m.come.on = false; m.go.on = false }
+        add(items, m)
+    }
+    if moves {
+        // Marks that are gone go out the way they came in, those that already did go on.
+        for j in 0..count {
+            let m = item(old, j)
+            if kept[j] || m.flags & STILL != 0 { continue }
+            let (x, y, out) = (back_x(back, m.flags), back_y(back, m.flags), m)
+            let seen = look(m, old_bytes, old_from, scratch, now)
+            out.from_ = length(left)
+            out.from_length = seen.length
+            moved(seen, x, y, left)
+            out.ops = length(left)
+            let grown = m.in_length > 0
+            out.length = if grown { m.in_length } else { seen.length }
+            moved(if grown { Span { at: old_bytes + m.in_, length: m.in_length } } else { seen }, x, y, left)
+            out.grows = false
+            out.go = if grown { way(update, now) } else { NO_WAY }
+            out.come = if grown { NO_WAY } else { way(update, now) }
+            add(leaving, out)
+        }
+        let (gone, bytes) = (apple.Foundation.bytes(p.leaving.get()), apple.Foundation.bytes(p.left.get()))
+        for j in 0..many(p.leaving.get()) {
+            let m = item(gone, j)
+            if over(m.go, now) && over(m.come, now) { continue }
+            let (x, y, out) = (back_x(back, m.flags), back_y(back, m.flags), m)
+            out.from_ = length(left)
+            moved(Span { at: bytes + m.from_, length: m.from_length }, x, y, left)
+            out.ops = length(left)
+            moved(Span { at: bytes + m.ops, length: m.length }, x, y, left)
+            add(leaving, out)
+        }
+    }
+    let (a, b, c, d, e) = (objc.strong(args), objc.strong(items), objc.strong(from_), objc.strong(leaving), objc.strong(left))
+    PLOT.edit(me, { mut s =>
+        s.args = a; s.items = b; s.from_ = c; s.leaving = d; s.left = e
+        if glides || !moves { s.lo = lo; s.hi = hi; s.glide = if glides { way(update, now) } else { NO_WAY } }
+        s.scale = scale
+        s.size = size; s.plot = plot; s.chart = chart; s.turn = turn; s.hovered = hovered; s.asked = ask; s.shown = true
+    })
+    if ask != 0 && (ask != p.asked || chart != p.chart) { measure(me, ask) }
+    host.side.plot.again(me)
+    pace(me)
+}
+fn unlink(me: Option<objc.Id>) needs { host.side.All, std.Unsafe } {
+    apple.QuartzCore.invalidate(PLOT.state(me).link.get())
+    let none = objc.strong(.None)
+    PLOT.edit(me, { mut s => s.link = none })
+}
+fn gone(me: Option<objc.Id>) needs { host.side.All, std.Unsafe } { apple.Foundation.cancel_previous_perform_requests_with_target(objc.NSObject(), me); unlink(me) }
+
+fn moving(p: Plot) -> bool needs { host.side.All, std.Unsafe } {
+    let now = apple.QuartzCore.CACurrentMediaTime()
+    if !over(p.glide, now) { return true }
+    for list in [p.items.get(), p.leaving.get()] {
+        let at = apple.Foundation.bytes(list)
+        for n in 0..many(list) { let i = item(at, n); if !over(i.go, now) || !over(i.come, now) { return true } }
+    }
+    false
+}
+fn pace(me: Option<objc.Id>) needs { host.side.All, std.Unsafe } {
+    let p = PLOT.state(me)
+    if !moving(p) {
+        unlink(me)
+        // Forgets the ways that came to their end, so that nothing is mixed any more.
+        let at = apple.Foundation.mutable_bytes(p.items.get())
+        for n in 0..many(p.items.get()) { let i = item(at, n); if i.go.on || i.come.on { i.go.on = false; i.come.on = false; set_item(at, n, i) } }
+        apple.Foundation.set_length(p.leaving.get(), 0)
+        PLOT.edit(me, { mut s => s.glide.on = false })
+        return
+    }
+    if !(p.link.get() is .None) { return }
+    let (t, weak) = (TICKER.make(), objc.weak(me))
+    TICKER.edit(t, { mut s => s.plot = weak })
+    let link = host.side.shader.link(me, t)
+    let kept = objc.strong(link)
+    PLOT.edit(me, { mut s => s.link = kept })
+    apple.QuartzCore.add_to_run_loop_for_mode(link, apple.Foundation.main_run_loop(apple.NSRunLoop()), apple.NSRunLoopCommonModes())
+}
+/// One that is not seen, as far down a page, is drawn once its marks are at rest.
+fn tick(me: Option<objc.Id>, link: Option<objc.Id>) needs { host.side.All, std.Unsafe } {
+    if me is .None { apple.QuartzCore.invalidate(link); return }
+    pace(me)
+    if PLOT.state(me).link.get() is .None || host.side.plot.seen(me) { host.side.plot.again(me) }
+}
+
+/// Draws the marks as they are now. host.side.plot calls it.
+pub fn paint(me: Option<objc.Id>, ctx: Option<objc.Id>, dark: bool) needs { host.side.All, std.Unsafe } {
+    host.shared.draw.count()
+    let (p, now) = (PLOT.state(me), apple.QuartzCore.CACurrentMediaTime())
+    let (x, y, z) = (map(p, 0, now), map(p, 1, now), map(p, 2, now))
+    for stays in [false, true] {
+        let list = if stays { p.items.get() } else { p.leaving.get() }
+        let (at, bytes) = (apple.Foundation.bytes(list), apple.Foundation.bytes(if stays { p.args.get() } else { p.left.get() }))
+        let from_ = if stays { apple.Foundation.bytes(p.from_.get()) } else { bytes }
+        for n in 0..many(list) {
+            let i = item(at, n)
+            let (come, uncovers) = (progress(i.come, now), stays && i.flags & UNCOVER != 0 && i.appears)
+            let alpha: f32 = if !stays && i.come.on { 1.0 - come } else if !uncovers { come } else { 1.0 }
+            if alpha <= 0.003 || (uncovers && come <= 0.0) { continue }
+            apple.CoreGraphics.CGContextSaveGState(ctx)
+            // Room for what a line's ends and dots reach past the plot.
+            if uncovers && come < 1.0 {
+                let wide = (p.plot.w + 16.0) * come.to_f64()
+                apple.CoreGraphics.CGContextClipToRect(ctx, objc.Rect { x: if p.scale[0].a > p.scale[0].b { p.plot.x + p.plot.w + 8.0 - wide } else { p.plot.x - 8.0 }, y: -1000.0, w: wide, h: p.size.h + 2000.0 })
+            }
+            if i.flags & CLIP != 0 { apple.CoreGraphics.CGContextClipToRect(ctx, host.shared.short.inset(p.plot, -6.0, -6.0)) }
+            let pose = Pose { x: if i.flags & MAP_X != 0 { x } else { SAME }, y: if i.flags & MAP_Y != 0 { y } else if i.flags & MAP_Z != 0 { z } else { SAME }, flags: i.flags, plot: p.plot, alpha: alpha.min(1.0), dark, measures: false }
+            draw(ctx, look(i, bytes, from_, p.scratch.get(), now), pose)
+            apple.CoreGraphics.CGContextRestoreGState(ctx)
+        }
+    }
+}

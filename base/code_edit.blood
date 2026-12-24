@@ -1,0 +1,1034 @@
+// Adapted from other work and changed; see THIRD_PARTY.md.
+/// What changes the text of a `Code` and moves its carets, at every selection at once. A command plans its edits as
+/// places of the text as it is, each with where its caret goes, and applies them as one step to undo.
+namespace base
+
+/// A selection, from where it started to where the caret is; both the same is a caret alone.
+@derive(Copy)
+pub struct CodeSelection {
+    anchor: u64 = 0
+    head: u64 = 0
+    /// How far to the right the caret wants to be on the lines it moves through; below 0 is where it is.
+    goal: f32 = -1.0
+}
+pub fn CodeSelection.range(s: CodeSelection) -> CodeRange { CodeRange { at: std.num.min(s.anchor, s.head), to: std.num.max(s.anchor, s.head) } }
+pub fn CodeSelection.is_empty(s: CodeSelection) -> bool { s.anchor == s.head }
+fn CodeSelection.same(a: CodeSelection, b: CodeSelection) -> bool { a.anchor == b.anchor && a.head == b.head }
+fn code_caret(at: u64) -> CodeSelection { CodeSelection { anchor: at, head: at } }
+fn code_span(r: CodeRange, back: bool) -> CodeSelection { if back { CodeSelection { anchor: r.to, head: r.at } } else { CodeSelection { anchor: r.at, head: r.to } } }
+
+/// All selections, in order and apart, and which of them is the main one: the one added last.
+struct CodePick { all: Vec<CodeSelection>, main: u64 = 0 }
+fn CodePick.one(p: CodePick) -> CodeSelection { p.all[p.main] }
+fn CodePick.twin(p: CodePick) -> CodePick { CodePick { all: p.all.clone(), main: p.main } }
+fn CodePick.same(a: CodePick, b: CodePick) -> bool {
+    if a.all.len() != b.all.len() || a.main != b.main { return false }
+    for i in 0..a.all.len() { if !a.all[i].same(b.all[i]) { return false } }
+    true
+}
+fn CodePick.carets(p: CodePick) -> bool { for s in p.all { if !s.is_empty() { return false } }; true }
+/// Selections in any order, some over others.
+fn code_pick(move all: Vec<CodeSelection>, main: u64) -> CodePick {
+    if all.len() == 0 { all.push(CodeSelection {}) }
+    let main = std.num.min(main, all.len() - 1)
+    if all.len() == 1 { return CodePick { all: move all } }
+    let mark = all[main]
+    let sorted = true
+    for i in 1..all.len() { if all[i].range().at < all[i - 1].range().at { sorted = false } }
+    if !sorted { all.sort_by(|a: CodeSelection, b: CodeSelection| -> std.Ordering { code_order(a.range(), b.range()) }) }
+    let out: Vec<CodeSelection> = []
+    for s in all {
+        let r = s.range()
+        let n = out.len()
+        if n > 0 {
+            let last = out[n - 1].range()
+            if r.at < last.to || r == last {
+                out[n - 1] = code_span(CodeRange { at: last.at, to: std.num.max(last.to, r.to) }, out[n - 1].head < out[n - 1].anchor)
+                continue
+            }
+        }
+        out.push(s)
+    }
+    // Where the main one is now; it keeps its direction in what became one.
+    let r = mark.range()
+    let at: u64 = 0
+    while at + 1 < out.len() && (out[at].range().to < r.to || out[at].range().at > r.at || out[at + 1].range().at <= r.at && out[at + 1].range().to >= r.to) { at += 1 }
+    if !mark.is_empty() { out[at] = code_span(out[at].range(), mark.head < mark.anchor) }
+    CodePick { all: move out, main: at }
+}
+fn code_order(a: CodeRange, b: CodeRange) -> std.Ordering { if a.at != b.at { a.at.cmp(b.at) } else { a.to.cmp(b.to) } }
+
+/// What a step to undo is made of: typing goes on in the last one, and so does deleting.
+@derive(Copy, Eq)
+enum CodeEditKind { Typing, Deleting, Other }
+
+/// One step to undo: its changes in the order they were made, and the selections around it.
+struct CodeStep { changes: Vec<Vec<CodePart>>, before: CodePick, after: CodePick, kind: CodeEditKind }
+
+const CODE_STEPS: u64 = 1000
+
+/// Everything an editor does by name: `Code.run`. Those that move the caret grow the selection with `Code.extend`.
+@derive(Copy, Eq)
+pub enum CodeCommand {
+    Left, Right, Up, Down, WordLeft, WordRight
+    /// By the parts of a word: `fooBar`, `foo_bar`.
+    PartLeft, PartRight
+    /// To the first letter of the line, then to its start; and to its end.
+    LineStart, LineEnd, PageUp, PageDown, Start, End, ParagraphUp, ParagraphDown
+    /// To the bracket that belongs to the one at the caret.
+    Bracket
+    SelectAll, SelectLine, SelectWord
+    /// The next place, the one before and every place with the text that is selected, or the word at the caret.
+    SelectNext, SelectPrevious, SelectEvery, CaretAbove, CaretBelow
+    /// Only the main selection, then only its caret.
+    Single
+    /// A selection of several lines becomes one on each.
+    SplitLines
+    /// Back to the selections before the last move, and forward again.
+    SelectionBack, SelectionForward
+    /// From the word to the quotes, the brackets, the line and the text around it, and back.
+    Expand, Shrink
+    Backspace, Delete, DeleteWordLeft, DeleteWordRight, DeleteToStart, DeleteToEnd, DeleteLine
+    Newline, NewlineBelow, NewlineAbove, Indent, Outdent
+    Comment, BlockComment, LinesUp, LinesDown, CopyLinesUp, CopyLinesDown, JoinLines, Transpose
+    /// Of the selected lines, or of all.
+    SortLines, SortLinesBack
+    UpperCase, LowerCase, TitleCase, Trim
+    Undo, Redo
+    /// These two are for keys: an app uses `Code.copied` and `Code.cut`, whose text it puts on the clipboard.
+    Copy, Cut
+    Fold, Unfold, FoldAll, UnfoldAll
+    /// With the folds inside it.
+    FoldDeep, UnfoldDeep, FoldSelection
+    FindNext, FindPrevious
+    /// Asks the app to look for the selection: `CodeNews.Find`.
+    Find
+    /// Asks for what can be typed here, for the definition of what is at the caret and for what can be done about it.
+    Complete, Definition, Actions
+}
+
+/// The commands by number, as `host/shared/code.m` says them.
+const CODE_COMMANDS: [CodeCommand; 74] = [
+    .Left, .Right, .Up, .Down, .WordLeft, .WordRight, .PartLeft, .PartRight, .LineStart, .LineEnd, .PageUp, .PageDown
+    .Start, .End, .ParagraphUp, .ParagraphDown, .Bracket, .SelectAll, .SelectLine, .SelectWord, .SelectNext
+    .SelectPrevious, .SelectEvery, .CaretAbove, .CaretBelow, .Single, .SplitLines, .SelectionBack, .SelectionForward
+    .Expand, .Shrink, .Backspace, .Delete, .DeleteWordLeft, .DeleteWordRight, .DeleteToStart, .DeleteToEnd, .DeleteLine
+    .Newline, .NewlineBelow, .NewlineAbove, .Indent, .Outdent, .Comment, .BlockComment, .LinesUp, .LinesDown
+    .CopyLinesUp, .CopyLinesDown, .JoinLines, .Transpose, .SortLines, .SortLinesBack, .UpperCase, .LowerCase, .TitleCase
+    .Trim, .Undo, .Redo, .Copy, .Cut, .Fold, .Unfold, .FoldAll, .UnfoldAll, .FoldDeep, .UnfoldDeep, .FoldSelection
+    .FindNext, .FindPrevious, .Find, .Complete, .Definition, .Actions
+]
+
+// Plans.
+
+/// Where a caret goes: `at` of the text before, carried through the edits, or `at` bytes into what edit `edit` puts in.
+@derive(Copy)
+struct CodeSpot { at: u64, edit: u64 = CODE_OLD, right: bool = true }
+const CODE_OLD: u64 = 0xFFFF_FFFF_FFFF
+
+@derive(Copy)
+struct CodeSpots { anchor: CodeSpot, head: CodeSpot }
+
+struct CodePlan { cuts: Vec<CodeRange>, texts: Vec<Vec<u8>>, spots: Vec<CodeSpots> }
+fn CodePlan.new() -> CodePlan { CodePlan { cuts: [], texts: [], spots: [] } }
+fn CodePlan.put(mut p: CodePlan, at: u64, to: u64, move text: Vec<u8>) -> u64 { p.cuts.push(CodeRange { at, to }); p.texts.push(move text); p.cuts.len() - 1 }
+fn CodePlan.cut(mut p: CodePlan, at: u64, to: u64) -> u64 { p.put(at, to, []) }
+fn CodePlan.caret(mut p: CodePlan, edit: u64, at: u64) { let s = CodeSpot { at, edit }; p.spots.push(CodeSpots { anchor: s, head: s }) }
+/// The selection `len` bytes long at `at` in what `edit` puts in.
+fn CodePlan.inside(mut p: CodePlan, edit: u64, at: u64, len: u64, back: bool) {
+    let a = CodeSpot { at, edit }
+    let b = CodeSpot { at: at + len, edit }
+    p.spots.push(if back { CodeSpots { anchor: b, head: a } } else { CodeSpots { anchor: a, head: b } })
+}
+/// `s` stays on its text: a caret after what is put in at it, a selection around it.
+fn CodePlan.keep(mut p: CodePlan, s: CodeSelection) {
+    let r = s.range()
+    if r.is_empty() { let a = CodeSpot { at: r.at }; p.spots.push(CodeSpots { anchor: a, head: a }); return }
+    let a = CodeSpot { at: r.at, right: false }
+    let b = CodeSpot { at: r.to }
+    p.spots.push(if s.head < s.anchor { CodeSpots { anchor: b, head: a } } else { CodeSpots { anchor: a, head: b } })
+}
+
+/// Lines `first..=last` that selections `from..to` are on.
+@derive(Copy)
+struct CodeBlock { first: u64, last: u64, from: u64, to: u64 }
+
+/// Applies a plan as one step; without edits only its carets move.
+fn Code.commit(mut c: Code, move p: CodePlan, kind: CodeEditKind) {
+    let n = p.cuts.len()
+    let order: Vec<u64> = []
+    for i in 0..n { order.push(i) }
+    let cuts = move p.cuts
+    order.sort_by(|a: u64, b: u64| -> std.Ordering { if cuts[a] == cuts[b] { a.cmp(b) } else { code_order(cuts[a], cuts[b]) } })
+    // Edits over one another become one, and the same edit asked for twice counts once.
+    let parts: Vec<CodePart> = []
+    let ends: Vec<u64> = []
+    let homes: Vec<CodeRange> = []
+    for _ in 0..n { homes.push(CodeRange {}) }
+    for i in order {
+        let r = cuts[i]
+        let k = parts.len()
+        if k > 0 {
+            let at = parts[k - 1].at
+            let end = ends[k - 1]
+            if at == r.at && end == r.to && code_is(parts[k - 1].new, p.texts[i]) { homes[i] = CodeRange { at: k - 1, to: 0 }; continue }
+            if r.at < end || (at == end && r.at == at) {
+                homes[i] = CodeRange { at: k - 1, to: parts[k - 1].new.len() }
+                code_put(mut parts[k - 1].new, p.texts[i])
+                ends[k - 1] = std.num.max(end, r.to)
+                continue
+            }
+        }
+        homes[i] = CodeRange { at: k, to: 0 }
+        parts.push(CodePart { at: r.at, now: 0, old: [], new: std.mem.take(mut p.texts[i]) })
+        ends.push(r.to)
+    }
+    let more: u64 = 0
+    let less: u64 = 0
+    for k in 0..parts.len() {
+        parts[k].old = code_own(c.text.bytes.view_range(parts[k].at, ends[k]))
+        parts[k].now = parts[k].at + more - less
+        more += parts[k].new.len()
+        less += parts[k].old.len()
+    }
+    let all: Vec<CodeSelection> = []
+    for s in p.spots { all.push(CodeSelection { anchor: code_spot(parts, homes, s.anchor), head: code_spot(parts, homes, s.head) }) }
+    let after = code_pick(move all, c.pick.main)
+    let kept: Vec<CodePart> = []
+    for q in mut parts {
+        if !code_is(q.old, q.new) { kept.push(CodePart { at: q.at, now: q.now, old: std.mem.take(mut q.old), new: std.mem.take(mut q.new) }) }
+    }
+    if kept.len() == 0 { c.go(move after); return }
+    c.edit(move kept, move after, kind)
+}
+fn code_spot(parts: [CodePart], homes: [CodeRange], s: CodeSpot) -> u64 {
+    if s.edit == CODE_OLD { return code_map(parts, s.at, s.right) }
+    let home = homes[s.edit]
+    parts[home.at].now + home.to + s.at
+}
+
+/// Makes a change, with the selections after it, and remembers how to take it back.
+fn Code.edit(mut c: Code, move parts: Vec<CodePart>, move after: CodePick, kind: CodeEditKind) {
+    // A blank after a word starts a new step.
+    let fresh = kind == .Other || !c.joins
+    if kind == .Typing {
+        let b = c.text.view()
+        for p in parts { if p.new.len() > 0 && p.new[0] <= ' ' && p.at > 0 && code_alnum(code_char(b, code_back(b, p.at))) { fresh = true } }
+    }
+    c.apply(parts)
+    // The place after a block's last break may be past a text that ends without one.
+    for s in mut after.all { s.anchor = c.text.clip(s.anchor); s.head = c.text.clip(s.head) }
+    c.redo.clear()
+    let n = c.undo.len()
+    if !fresh && n > 0 && c.undo[n - 1].kind == kind && c.undo[n - 1].after.same(c.pick) {
+        let k = c.undo[n - 1].changes.len()
+        if !code_join(mut c.undo[n - 1].changes[k - 1], parts) { c.undo[n - 1].changes.push(move parts) }
+        c.undo[n - 1].after = after.twin()
+    } else {
+        if n >= CODE_STEPS { let _ = c.undo.try_remove(0) }
+        c.undo.push(CodeStep { changes: [move parts], before: c.pick.twin(), after: after.twin(), kind })
+    }
+    c.joins = kind != .Other
+    c.pick = move after
+    c.past.clear(); c.ahead.clear()
+    c.edited()
+}
+/// Adds to a change what typing or deleting went on with right where it ended.
+fn code_join(mut last: Vec<CodePart>, parts: [CodePart]) -> bool {
+    if last.len() != parts.len() { return false }
+    for i in 0..parts.len() {
+        let typed = parts[i].old.len() == 0 && parts[i].at == last[i].now + last[i].new.len()
+        let gone = parts[i].new.len() == 0 && last[i].new.len() == 0 && (parts[i].at == last[i].now || parts[i].at + parts[i].old.len() == last[i].now)
+        if !typed && !gone { return false }
+    }
+    for i in 0..parts.len() {
+        if parts[i].old.len() == 0 {
+            last[i].now = parts[i].now - last[i].new.len()
+            code_put(mut last[i].new, parts[i].new)
+        } else if parts[i].at == last[i].now {
+            code_put(mut last[i].old, parts[i].old)
+            last[i].now = parts[i].now
+        } else {
+            let old = parts[i].old.clone()
+            code_put(mut old, last[i].old)
+            last[i].at -= parts[i].old.len()
+            last[i].old = move old
+            last[i].now = parts[i].now
+        }
+    }
+    true
+}
+fn Code.step_back(mut c: Code) {
+    if c.undo.try_pop() is .Some(step) {
+        let i = step.changes.len()
+        while i > 0 { i -= 1; code_flip(mut step.changes[i]); c.apply(step.changes[i]); code_flip(mut step.changes[i]) }
+        c.pick = step.before.twin()
+        c.redo.push(move step)
+        c.stepped()
+    }
+}
+fn Code.step_on(mut c: Code) {
+    if c.redo.try_pop() is .Some(step) {
+        for change in step.changes { c.apply(change) }
+        c.pick = step.after.twin()
+        c.undo.push(move step)
+        c.stepped()
+    }
+}
+fn Code.stepped(mut c: Code) { c.joins = false; c.past.clear(); c.ahead.clear(); c.edited() }
+
+/// Moves the selections. Typing after it is a new step to undo.
+fn Code.go(mut c: Code, move to: CodePick) {
+    if c.pick.same(to) { c.pick = move to; return }
+    c.joins = false
+    c.past.push(std.mem.replace(mut c.pick, move to))
+    if c.past.len() > 100 { let _ = c.past.try_remove(0) }
+    c.ahead.clear()
+    c.moved()
+}
+
+// Typing.
+
+/// Puts `text` in at every selection as if it was typed.
+fn Code.typed(mut c: Code, given: [u8]) {
+    if c.set.read_only || given.len() == 0 { return }
+    let text = code_plain(given)
+    if text.len() == 1 && text[0] == '\n' { c.newline(); return }
+    let p = CodePlan.new()
+    for s in c.pick.all {
+        if text.len() == 1 && c.typed_mark(mut p, s, text[0]) { continue }
+        let r = s.range()
+        let i = p.put(r.at, r.to, code_own(text))
+        p.caret(i, text.len())
+    }
+    c.commit(move p, .Typing)
+}
+/// What typing `x` does besides putting it in: it passes the bracket that closes, closes one, goes around what is
+/// selected, or moves its line out.
+fn Code.typed_mark(c: Code, mut p: CodePlan, s: CodeSelection, x: u8) -> bool {
+    let l = c.lang()
+    let b = c.text.view()
+    let r = s.range()
+    if c.set.auto_close {
+        if r.is_empty() && code_opener(l.pairs, x) != 0 && r.at < b.len() && b[r.at] == x {
+            let a = CodeSpot { at: r.at + 1 }
+            p.spots.push(CodeSpots { anchor: a, head: a })
+            return true
+        }
+        let close = code_closer(l.pairs, x)
+        if close != 0 && !r.is_empty() {
+            let text: Vec<u8> = [x]
+            code_put(mut text, b[r.at..r.to])
+            text.push(close)
+            let i = p.put(r.at, r.to, move text)
+            p.inside(i, 1, r.len(), s.head < s.anchor)
+            return true
+        }
+        if close != 0 && l.closes(x, if r.at == 0 { 0 } else { code_char(b, code_back(b, r.at)) }, code_char(b, r.at)) {
+            let i = p.put(r.at, r.at, [x, close])
+            p.caret(i, 1)
+            return true
+        }
+    }
+    let open = code_opener(l.brackets, x)
+    if !c.set.auto_indent || !r.is_empty() || open == 0 { return false }
+    let start = c.text.start(c.text.line_of(r.at))
+    let before = b[start..r.at]
+    if before.len() == 0 || !code_empty(before) { return false }
+    let text: Vec<u8> = []
+    if code_find_open(b, start, open, x) is .Some(at) {
+        let line = c.text.line(c.text.line_of(at))
+        code_put(mut text, line[0..code_lead(line)])
+    } else { code_put(mut text, before[0..c.out_of(before)]) }
+    if code_is(text, before) { return false }
+    text.push(x)
+    let len = text.len()
+    let i = p.put(start, r.at, move text)
+    p.caret(i, len)
+    true
+}
+/// How much of an indentation is left one step out.
+fn Code.out_of(c: Code, lead: [u8]) -> u64 {
+    let n = lead.len()
+    if n > 0 && lead[n - 1] == '\t' { return n - 1 }
+    let spaces: u64 = 0
+    while spaces < n && lead[n - 1 - spaces] == ' ' { spaces += 1 }
+    if spaces == 0 { return n }
+    n - std.num.min(spaces, (code_column(lead, c.tab()) - 1) % c.tab() + 1)
+}
+/// Adds one step of indentation.
+fn Code.step_in(c: Code, mut out: Vec<u8>) { if c.hard() { out.push('\t') } else { code_spaces(mut out, c.tab()) } }
+
+fn Code.put_copy(mut c: Code, given: [u8]) {
+    if c.set.read_only || given.len() == 0 { return }
+    let text = code_plain(given)
+    let n = c.pick.all.len()
+    let p = CodePlan.new()
+    // What was copied from carets goes in as whole lines above theirs.
+    if c.whole.len() > 0 && code_is(c.whole, text) && c.pick.carets() {
+        let spread = n > 1 && code_lines_in(text) == n + 1
+        let from: u64 = 0
+        for s in c.pick.all {
+            let at = c.text.start(c.text.line_of(s.head))
+            let to = if spread { std.num.min(code_bytes(text).find_byte(from, text.len(), '\n') + 1, text.len()) } else { text.len() }
+            let _ = p.put(at, at, code_own(text[from..to]))
+            p.keep(s)
+            if spread { from = to }
+        }
+        c.commit(move p, .Other)
+        return
+    }
+    let end = if text[text.len() - 1] == '\n' { text.len() - 1 } else { text.len() }
+    let spread = n > 1 && code_lines_in(text[0..end]) == n
+    let from: u64 = 0
+    for s in c.pick.all {
+        let to = if spread { code_bytes(text).find_byte(from, end, '\n') } else { text.len() }
+        let r = s.range()
+        let i = p.put(r.at, r.to, code_own(text[from..to]))
+        p.caret(i, to - from)
+        if spread { from = std.num.min(to + 1, end) }
+    }
+    c.commit(move p, .Other)
+}
+fn code_lines_in(b: [u8]) -> u64 { let n: u64 = 1; for x in b { if x == '\n' { n += 1 } }; n }
+fn Code.take_copy(mut c: Code) -> str {
+    let out: Vec<u8> = []
+    c.whole.clear()
+    if c.pick.carets() {
+        for k in c.blocks() { code_put(mut out, c.text.bytes.view_range(c.text.start(k.first), c.text.end(k.last))); out.push('\n') }
+        c.whole = out.clone()
+    } else {
+        for s in c.pick.all {
+            if s.is_empty() { continue }
+            if out.len() > 0 { out.push('\n') }
+            code_put(mut out, c.selected(s))
+        }
+    }
+    code_text(out)
+}
+fn Code.cut_out(mut c: Code) {
+    if c.pick.carets() { c.delete_lines(); return }
+    let p = CodePlan.new()
+    for s in c.pick.all { let r = s.range(); if r.is_empty() { p.keep(s) } else { let i = p.cut(r.at, r.to); p.caret(i, 0) } }
+    c.commit(move p, .Other)
+}
+fn Code.selected(c: Code, s: CodeSelection) -> [u8] { let r = s.range(); c.text.bytes.view_range(r.at, r.to) }
+
+// Commands.
+
+/// Runs a command that moves carets, selects or edits; false for one of the others.
+fn Code.command(mut c: Code, cmd: CodeCommand, grow: bool) -> bool {
+    let read = c.set.read_only
+    match cmd {
+        .Left | .Right | .WordLeft | .WordRight | .PartLeft | .PartRight | .LineStart | .LineEnd | .Start | .End | .ParagraphUp | .ParagraphDown | .Bracket => c.move_by(cmd, grow)
+        .Up => c.move_rows(true, 1, grow)
+        .Down => c.move_rows(false, 1, grow)
+        .PageUp => c.move_rows(true, c.page(), grow)
+        .PageDown => c.move_rows(false, c.page(), grow)
+        .SelectAll => { let n = c.text.len(); c.go(code_pick([CodeSelection { anchor: 0, head: n }], 0)) }
+        .SelectLine | .SelectWord => c.select_around(cmd == .SelectLine)
+        .SelectNext => c.select_other(false)
+        .SelectPrevious => c.select_other(true)
+        .SelectEvery => c.select_every()
+        .CaretAbove => c.add_caret(true)
+        .CaretBelow => c.add_caret(false)
+        .Single => { let s = c.pick.one(); let one = if c.pick.all.len() > 1 { s } else { code_caret(s.head) }; c.go(code_pick([one], 0)) }
+        .SplitLines => c.split_lines()
+        .SelectionBack | .SelectionForward => c.select_again(cmd == .SelectionBack)
+        .Expand => c.expand()
+        .Shrink => c.shrink()
+        .Backspace | .Delete | .DeleteWordLeft | .DeleteWordRight | .DeleteToStart | .DeleteToEnd => if !read { c.delete(cmd) }
+        .DeleteLine => if !read { c.delete_lines() }
+        .Newline => if !read { c.newline() }
+        .NewlineBelow | .NewlineAbove => if !read { c.newline_beside(cmd == .NewlineAbove) }
+        .Indent => if !read { c.indent() }
+        .Outdent => if !read { c.outdent() }
+        .Comment | .BlockComment => if !read { c.comment(cmd == .BlockComment) }
+        .LinesUp | .LinesDown => if !read { c.move_lines(cmd == .LinesDown) }
+        .CopyLinesUp | .CopyLinesDown => if !read { c.copy_lines(cmd == .CopyLinesDown) }
+        .JoinLines => if !read { c.join_lines() }
+        .Transpose => if !read { c.transpose() }
+        .SortLines | .SortLinesBack => if !read { c.sort_lines(cmd == .SortLinesBack) }
+        .UpperCase | .LowerCase | .TitleCase => if !read { c.change_case(cmd) }
+        .Trim => if !read { c.trim() }
+        .Undo => if !read { c.step_back() }
+        .Redo => if !read { c.step_on() }
+        _ => return false
+    }
+    true
+}
+
+fn Code.move_by(mut c: Code, cmd: CodeCommand, grow: bool) {
+    let all: Vec<CodeSelection> = []
+    for s in c.pick.all {
+        let to = c.target(cmd, s, grow)
+        all.push(CodeSelection { anchor: if grow { s.anchor } else { to }, head: to })
+    }
+    c.go(code_pick(move all, c.pick.main))
+}
+/// Where a command moves the caret of `s`.
+fn Code.target(c: Code, cmd: CodeCommand, s: CodeSelection, grow: bool) -> u64 {
+    let b = c.text.view()
+    let word = c.lang().word
+    let head = s.head
+    match cmd {
+        .Left => if !grow && !s.is_empty() { s.range().at } else { code_prev(b, head) }
+        .Right => if !grow && !s.is_empty() { s.range().to } else { code_next(b, head) }
+        .WordLeft => c.text.word_start(head, word)
+        .WordRight => c.text.word_end(head, word)
+        .PartLeft => c.text.part_start(head, word)
+        .PartRight => c.text.part_end(head, word)
+        .ParagraphUp => c.text.paragraph_start(head)
+        .ParagraphDown => c.text.paragraph_end(head)
+        .Start => 0
+        .End => b.len()
+        .LineStart => {
+            let line = c.text.line_of(head)
+            let start = c.text.start(line)
+            let first = start + code_lead(c.text.line(line))
+            let row = c.row_start(head)
+            // On a row that goes on with a line, first to where the row starts.
+            if row > start && head != row { return row }
+            if head == first { start } else { first }
+        }
+        .LineEnd => { let row = c.row_end(head); if head == row { c.text.end(c.text.line_of(head)) } else { row } }
+        .Bracket => if code_brackets(b, head, c.lang().brackets) is .Some(r) { if head <= r.at + 1 { r.to } else { r.at } } else { head }
+        _ => head
+    }
+}
+fn Code.move_rows(mut c: Code, up: bool, by: u64, grow: bool) {
+    let all: Vec<CodeSelection> = []
+    for s in c.pick.all {
+        let to = c.down_from(s, up, by)
+        all.push(CodeSelection { anchor: if grow { s.anchor } else { to.head }, head: to.head, goal: to.goal })
+    }
+    c.go(code_pick(move all, c.pick.main))
+}
+fn Code.add_caret(mut c: Code, up: bool) {
+    let s = c.pick.one()
+    let to = c.down_from(s, up, 1)
+    if c.row_of(to.head) == c.row_of(s.head) { return }
+    let all = c.pick.all.clone()
+    all.push(to)
+    let last = all.len() - 1
+    c.go(code_pick(move all, last))
+}
+
+fn Code.select_around(mut c: Code, lines: bool) {
+    let all: Vec<CodeSelection> = []
+    for s in c.pick.all {
+        let r = s.range()
+        if lines { all.push(CodeSelection { anchor: c.text.start(c.text.line_of(r.at)), head: c.text.start(c.text.line_of(r.to) + 1) }) }
+        else { all.push(c.word_of(s)) }
+    }
+    c.go(code_pick(move all, c.pick.main))
+}
+/// The word at a caret, else the selection itself.
+fn Code.word_of(c: Code, s: CodeSelection) -> CodeSelection {
+    if !s.is_empty() { return s }
+    let r = c.text.word_at(s.head, c.lang().word)
+    if r.is_empty() { s } else { code_span(r, false) }
+}
+fn Code.select_other(mut c: Code, back: bool) {
+    let s = c.pick.one()
+    if s.is_empty() { let all = c.pick.all.clone(); all[c.pick.main] = c.word_of(s); c.go(code_pick(move all, c.pick.main)); return }
+    let b = c.text.view()
+    let r = s.range()
+    let n = r.len()
+    let what = b[r.at..r.to]
+    // Once around the text from the selection.
+    let at = if back { r.at } else { r.to }
+    let found = CODE_OLD
+    for turn in 0..2u64 {
+        while found == CODE_OLD {
+            let i = if back { code_seek_back(b, what, at) } else { code_seek(b, what, at) }
+            if i == CODE_OLD { break }
+            if !c.has_selection(CodeRange { at: i, to: i + n }) { found = i } else { at = if back { i } else { i + n } }
+        }
+        if found != CODE_OLD || turn == 1 { break }
+        at = if back { b.len() } else { 0 }
+    }
+    if found == CODE_OLD { return }
+    let all = c.pick.all.clone()
+    all.push(CodeSelection { anchor: found, head: found + n })
+    let last = all.len() - 1
+    c.go(code_pick(move all, last))
+}
+fn Code.has_selection(c: Code, r: CodeRange) -> bool { for s in c.pick.all { if s.range() == r { return true } }; false }
+fn Code.select_every(mut c: Code) {
+    let r = c.word_of(c.pick.one()).range()
+    if r.is_empty() { return }
+    let b = c.text.view()
+    let all: Vec<CodeSelection> = []
+    let main: u64 = 0
+    let i = code_seek(b, b[r.at..r.to], 0)
+    while i != CODE_OLD {
+        if i == r.at { main = all.len() }
+        all.push(CodeSelection { anchor: i, head: i + r.len() })
+        i = code_seek(b, b[r.at..r.to], i + r.len())
+    }
+    c.go(code_pick(move all, main))
+}
+/// Where `what` is next in `b`, from `at`, or `CODE_OLD`. Part of a character (👍 in 👍🏽) is no such place.
+fn code_seek(b: [u8], what: [u8], at: u64) -> u64 {
+    let n = what.len()
+    let i = at
+    while i + n <= b.len() {
+        i = b.find_byte(i, b.len() - n + 1, what[0])
+        if i + n > b.len() { break }
+        if code_is(b[i..i + n], what) && code_edge(b, i) && code_edge(b, i + n) { return i }
+        i += 1
+    }
+    CODE_OLD
+}
+/// Where it is last before `at`.
+fn code_seek_back(b: [u8], what: [u8], at: u64) -> u64 {
+    let n = what.len()
+    if at < n { return CODE_OLD }
+    let i = at - n + 1
+    while i > 0 { i -= 1; if b[i] == what[0] && code_is(b[i..i + n], what) && code_edge(b, i) && code_edge(b, i + n) { return i } }
+    CODE_OLD
+}
+fn Code.split_lines(mut c: Code) {
+    let all: Vec<CodeSelection> = []
+    let main: u64 = 0
+    for k in 0..c.pick.all.len() {
+        let s = c.pick.all[k]
+        let r = s.range()
+        let (first, last) = c.lines_of(s)
+        if first == last { all.push(s) } else {
+            for line in first..last + 1 { all.push(CodeSelection { anchor: std.num.max(r.at, c.text.start(line)), head: std.num.min(r.to, c.text.end(line)) }) }
+        }
+        if k == c.pick.main { main = all.len() - 1 }
+    }
+    c.go(code_pick(move all, main))
+}
+/// The first and last line of a selection, without one it only reaches the start of.
+fn Code.lines_of(c: Code, s: CodeSelection) -> (u64, u64) {
+    let r = s.range()
+    let first = c.text.line_of(r.at)
+    let last = c.text.line_of(r.to)
+    if last > first && r.to == c.text.start(last) { last -= 1 }
+    (first, last)
+}
+fn Code.select_again(mut c: Code, back: bool) {
+    let to = if back { c.past.try_pop() } else { c.ahead.try_pop() }
+    if to is .Some(pick) {
+        let was = std.mem.replace(mut c.pick, move pick)
+        if back { c.ahead.push(move was) } else { c.past.push(move was) }
+        c.joins = false
+        c.moved()
+    }
+}
+
+fn Code.expand(mut c: Code) {
+    let all: Vec<CodeSelection> = []
+    let grew = false
+    for s in c.pick.all {
+        let r = c.around(s.range())
+        if r == s.range() { all.push(s) } else { grew = true; all.push(code_span(r, false)) }
+    }
+    if !grew { return }
+    let to = code_pick(move all, c.pick.main)
+    let n = c.grown.len()
+    if n > 0 && !c.grown[n - 1].same(c.pick) { c.grown.clear() }
+    if c.grown.len() == 0 { c.grown.push(c.pick.twin()) }
+    c.grown.push(to.twin())
+    c.go(move to)
+}
+fn Code.shrink(mut c: Code) {
+    let n = c.grown.len()
+    if n < 2 || !c.grown[n - 1].same(c.pick) { c.grown.clear(); return }
+    let _ = c.grown.try_pop()
+    c.go(c.grown[n - 2].twin())
+}
+/// The smallest thing around `r` that is larger, else `r`.
+fn Code.around(c: Code, r: CodeRange) -> CodeRange {
+    let l = c.lang()
+    let b = c.text.view()
+    let first = c.text.line_of(r.at)
+    let last = c.text.line_of(r.to)
+    let best = r
+    if first == last {
+        best = code_least(best, r, c.text.word_at(r.at, l.word))
+        let start = c.text.start(first)
+        let line = c.text.line(first)
+        for q in code_bytes(l.quotes) { best = code_quoted(line, start, q, r, best) }
+        for q in code_bytes(l.long) { best = code_quoted(line, start, q, r, best) }
+    }
+    if code_around(b, r, l.brackets) is .Some(k) {
+        best = code_least(best, r, CodeRange { at: k.at + 1, to: k.to })
+        best = code_least(best, r, CodeRange { at: k.at, to: k.to + 1 })
+    }
+    let lead = c.text.start(first) + code_lead(c.text.line(first))
+    best = code_least(best, r, CodeRange { at: std.num.min(lead, c.text.end(last)), to: c.text.end(last) })
+    best = code_least(best, r, CodeRange { at: c.text.start(first), to: c.text.start(last + 1) })
+    code_least(best, r, CodeRange { at: 0, to: b.len() })
+}
+/// The smaller of `best` and `next` that is larger than `r` and around it.
+fn code_least(best: CodeRange, r: CodeRange, next: CodeRange) -> CodeRange {
+    if next.at <= r.at && r.to <= next.to && next.len() > r.len() && (best == r || next.len() < best.len()) { next } else { best }
+}
+fn code_quoted(line: [u8], start: u64, quote: u8, r: CodeRange, given: CodeRange) -> CodeRange {
+    let best = given
+    let open = CODE_OLD
+    let i: u64 = 0
+    while i < line.len() {
+        if line[i] == '\\' { i += 2; continue }
+        if line[i] == quote {
+            if open == CODE_OLD { open = i } else {
+                best = code_least(best, r, CodeRange { at: start + open + 1, to: start + i })
+                best = code_least(best, r, CodeRange { at: start + open, to: start + i + 1 })
+                open = CODE_OLD
+            }
+        }
+        i += 1
+    }
+    best
+}
+
+// Deleting and lines.
+
+fn Code.delete(mut c: Code, cmd: CodeCommand) {
+    let p = CodePlan.new()
+    for s in c.pick.all {
+        let r = if s.is_empty() { c.deleted(cmd, s.head) } else { s.range() }
+        if r.is_empty() { p.keep(s) } else { let i = p.cut(r.at, r.to); p.caret(i, 0) }
+    }
+    c.commit(move p, if cmd == .DeleteToStart || cmd == .DeleteToEnd { .Other } else { .Deleting })
+}
+fn Code.deleted(c: Code, cmd: CodeCommand, head: u64) -> CodeRange {
+    let b = c.text.view()
+    let word = c.lang().word
+    let line = c.text.line_of(head)
+    let start = c.text.start(line)
+    match cmd {
+        .Delete => CodeRange { at: head, to: code_next(b, head) }
+        .DeleteWordLeft => CodeRange { at: c.text.word_start(head, word), to: head }
+        .DeleteWordRight => CodeRange { at: head, to: c.text.word_end(head, word) }
+        .DeleteToStart => CodeRange { at: if head == start { code_prev(b, head) } else { start }, to: head }
+        .DeleteToEnd => { let end = c.text.end(line); CodeRange { at: head, to: if head == end { code_next(b, head) } else { end } } }
+        _ => {
+            if head == 0 { return CodeRange {} }
+            if c.set.auto_close && head < b.len() && code_closer(c.lang().pairs, b[head - 1]) == b[head] && b[head] != 0 { return CodeRange { at: head - 1, to: head + 1 } }
+            let before = b[start..head]
+            if before.len() > 0 && before.find_byte(0, before.len(), '\t') == before.len() && code_empty(before) {
+                return CodeRange { at: head - ((before.len() - 1) % c.tab() + 1), to: head }
+            }
+            CodeRange { at: code_prev(b, head), to: head }
+        }
+    }
+}
+/// The runs of lines that are selected or have a caret.
+fn Code.blocks(c: Code) -> Vec<CodeBlock> {
+    let out: Vec<CodeBlock> = []
+    for k in 0..c.pick.all.len() {
+        let (first, last) = c.lines_of(c.pick.all[k])
+        let n = out.len()
+        if n > 0 && first <= out[n - 1].last + 1 { out[n - 1].last = std.num.max(out[n - 1].last, last); out[n - 1].to = k + 1 }
+        else { out.push(CodeBlock { first, last, from: k, to: k + 1 }) }
+    }
+    out
+}
+fn Code.delete_lines(mut c: Code) {
+    let p = CodePlan.new()
+    let lines = c.text.lines()
+    for k in c.blocks() {
+        // The last line takes the break before it with it.
+        let whole = k.last + 1 >= lines && k.first > 0
+        let i = p.cut(if whole { c.text.end(k.first - 1) } else { c.text.start(k.first) }, c.text.start(k.last + 1))
+        for s in c.pick.all[k.from..k.to] {
+            // The caret keeps its column on the line that comes to its place.
+            let column = c.text.point(s.head).column
+            if k.last + 1 < lines { p.caret(i, c.text.place(CodePoint { line: k.last + 1, column }) - c.text.start(k.last + 1)) }
+            else if whole { let a = CodeSpot { at: c.text.place(CodePoint { line: k.first - 1, column }), right: false }; p.spots.push(CodeSpots { anchor: a, head: a }) }
+            else { p.caret(i, 0) }
+        }
+    }
+    c.commit(move p, .Other)
+}
+fn Code.newline(mut c: Code) {
+    let p = CodePlan.new()
+    let l = c.lang()
+    for s in c.pick.all {
+        let r = s.range()
+        let text: Vec<u8> = ['\n']
+        if !c.set.auto_indent { let i = p.put(r.at, r.to, move text); p.caret(i, 1); continue }
+        let b = c.text.view()
+        let before = b[c.text.start(c.text.line_of(r.at))..r.at]
+        let lead = code_lead(before)
+        let end = code_trail(before)
+        code_put(mut text, before[0..lead])
+        // `{|}`: the closing bracket gets a line of its own below.
+        let split = end > 0 && r.to < b.len() && code_closer(l.brackets, before[end - 1]) == b[r.to] && b[r.to] != 0
+        if split || l.indents(before[0..end]) { c.step_in(mut text) }
+        let at = text.len()
+        if split { text.push('\n'); code_put(mut text, before[0..lead]) }
+        let i = p.put(r.at, r.to, move text)
+        p.caret(i, at)
+    }
+    c.commit(move p, .Other)
+}
+fn Code.newline_beside(mut c: Code, above: bool) {
+    let p = CodePlan.new()
+    let l = c.lang()
+    for s in c.pick.all {
+        let n = c.text.line_of(s.head)
+        let line = c.text.line(n)
+        let lead: Vec<u8> = []
+        if c.set.auto_indent {
+            code_put(mut lead, line[0..code_lead(line)])
+            if if above { l.outdents(line) } else { l.indents(line) } { c.step_in(mut lead) }
+        }
+        let len = lead.len()
+        if above { lead.push('\n'); let i = p.put(c.text.start(n), c.text.start(n), move lead); p.caret(i, len); continue }
+        let text: Vec<u8> = ['\n']
+        code_put(mut text, lead)
+        let i = p.put(c.text.end(n), c.text.end(n), move text)
+        p.caret(i, len + 1)
+    }
+    c.commit(move p, .Other)
+}
+fn Code.indent(mut c: Code) {
+    let p = CodePlan.new()
+    let short = true
+    for s in c.pick.all { let r = s.range(); if c.text.line_of(r.at) != c.text.line_of(r.to) { short = false } }
+    if short {
+        for s in c.pick.all {
+            let r = s.range()
+            let text: Vec<u8> = []
+            if c.hard() { text.push('\t') } else {
+                let column = code_column(c.text.bytes.view_range(c.text.start(c.text.line_of(r.at)), r.at), c.tab())
+                code_spaces(mut text, c.tab() - column % c.tab())
+            }
+            let len = text.len()
+            let i = p.put(r.at, r.to, move text)
+            p.caret(i, len)
+        }
+        c.commit(move p, .Other)
+        return
+    }
+    for k in c.blocks() {
+        for line in k.first..k.last + 1 {
+            let at = c.text.start(line)
+            if c.text.end(line) == at { continue }
+            let text: Vec<u8> = []
+            c.step_in(mut text)
+            let _ = p.put(at, at, move text)
+        }
+        for s in c.pick.all[k.from..k.to] { p.keep(s) }
+    }
+    c.commit(move p, .Other)
+}
+fn Code.outdent(mut c: Code) {
+    let p = CodePlan.new()
+    for k in c.blocks() {
+        for i in k.first..k.last + 1 {
+            let line = c.text.line(i)
+            let n: u64 = 0
+            if line.len() > 0 && line[0] == '\t' { n = 1 } else { while n < line.len() && n < c.tab() && line[n] == ' ' { n += 1 } }
+            if n > 0 { let _ = p.cut(c.text.start(i), c.text.start(i) + n) }
+        }
+        for s in c.pick.all[k.from..k.to] { p.keep(s) }
+    }
+    c.commit(move p, .Other)
+}
+fn Code.comment(mut c: Code, block: bool) {
+    let l = c.lang()
+    let p = CodePlan.new()
+    if !block && !l.line.is_empty() {
+        for k in c.blocks() {
+            // At the indentation all lines have; blank lines stay unless there is nothing else.
+            let at = CODE_OLD
+            let filled = false
+            let done = true
+            for i in k.first..k.last + 1 {
+                let line = c.text.line(i)
+                if code_empty(line) { continue }
+                filled = true
+                at = std.num.min(at, code_lead(line))
+                if !syn_is(line, code_lead(line), l.line) { done = false }
+            }
+            for i in k.first..k.last + 1 {
+                let line = c.text.line(i)
+                if filled && code_empty(line) { continue }
+                let start = c.text.start(i)
+                if filled && done {
+                    let from = code_lead(line)
+                    let to = from + l.line.len()
+                    if to < line.len() && line[to] == ' ' { to += 1 }
+                    let _ = p.cut(start + from, start + to)
+                    continue
+                }
+                let text = code_own(l.line)
+                text.push(' ')
+                let put = start + std.num.min(at, line.len())
+                let _ = p.put(put, put, move text)
+            }
+            for s in c.pick.all[k.from..k.to] { p.keep(s) }
+        }
+    } else if !l.open.is_empty() {
+        for s in c.pick.all {
+            let r = s.range()
+            if r.is_empty() { let line = c.text.line_of(s.head); r = CodeRange { at: c.text.start(line) + code_lead(c.text.line(line)), to: c.text.end(line) } }
+            let b = c.text.bytes.view_range(r.at, r.to)
+            if b.len() >= l.open.len() + l.close.len() && syn_is(b, 0, l.open) && code_ends(b, l.close) {
+                let from = l.open.len()
+                let to = b.len() - l.close.len()
+                if from < to && b[from] == ' ' { from += 1 }
+                if from < to && b[to - 1] == ' ' { to -= 1 }
+                let _ = p.cut(r.at, r.at + from)
+                let _ = p.cut(r.at + to, r.to)
+            } else {
+                let open = code_own(l.open)
+                open.push(' ')
+                let close: Vec<u8> = [' ']
+                code_put(mut close, l.close)
+                let _ = p.put(r.at, r.at, move open)
+                let _ = p.put(r.to, r.to, move close)
+            }
+            p.keep(s)
+        }
+    } else { return }
+    c.commit(move p, .Other)
+}
+fn Code.move_lines(mut c: Code, down: bool) {
+    let p = CodePlan.new()
+    for k in c.blocks() {
+        let some = c.pick.all[k.from..k.to]
+        if if down { k.last + 1 >= c.text.lines() } else { k.first == 0 } { for s in some { p.keep(s) }; continue }
+        let start = c.text.start(k.first)
+        let lines = c.text.bytes.view_range(start, c.text.end(k.last))
+        let other = c.text.line(if down { k.last + 1 } else { k.first - 1 })
+        let text: Vec<u8> = []
+        code_put(mut text, if down { other } else { lines })
+        text.push('\n')
+        code_put(mut text, if down { lines } else { other })
+        let i = p.put(if down { start } else { c.text.start(k.first - 1) }, c.text.end(if down { k.last + 1 } else { k.last }), move text)
+        c.keep_lines(mut p, i, start, if down { other.len() + 1 } else { 0 }, k)
+    }
+    c.commit(move p, .Other)
+}
+/// The selections of a block stay where they are in its lines, which `edit` puts in `by` bytes further.
+fn Code.keep_lines(c: Code, mut p: CodePlan, edit: u64, start: u64, by: u64, k: CodeBlock) {
+    for s in c.pick.all[k.from..k.to] { p.spots.push(CodeSpots { anchor: CodeSpot { at: by + s.anchor - start, edit }, head: CodeSpot { at: by + s.head - start, edit } }) }
+}
+fn Code.copy_lines(mut c: Code, down: bool) {
+    let p = CodePlan.new()
+    for k in c.blocks() {
+        let start = c.text.start(k.first)
+        let end = c.text.end(k.last)
+        let text: Vec<u8> = []
+        if down { text.push('\n') }
+        code_put(mut text, c.text.bytes.view_range(start, end))
+        if !down { text.push('\n') }
+        let at = if down { end } else { start }
+        let i = p.put(at, at, move text)
+        c.keep_lines(mut p, i, start, if down { 1 } else { 0 }, k)
+    }
+    c.commit(move p, .Other)
+}
+fn Code.join_lines(mut c: Code) {
+    let p = CodePlan.new()
+    for k in c.blocks() {
+        let last = std.num.max(k.last, k.first + 1)
+        let some = c.pick.all[k.from..k.to]
+        if last >= c.text.lines() { for s in some { p.keep(s) }; continue }
+        let join: u64 = 0
+        for i in k.first..last {
+            let line = c.text.line(i)
+            let next = c.text.line(i + 1)
+            let kept = code_trail(line)
+            let lead = code_lead(next)
+            join = p.put(c.text.start(i) + kept, c.text.start(i + 1) + lead, if kept == 0 || lead == next.len() { [] } else { [' '] })
+        }
+        for s in some { if s.is_empty() && k.first == k.last { p.caret(join, 0) } else { p.keep(s) } }
+    }
+    c.commit(move p, .Other)
+}
+fn Code.transpose(mut c: Code) {
+    let p = CodePlan.new()
+    for s in c.pick.all {
+        let b = c.text.view()
+        let line = c.text.line_of(s.head)
+        let start = c.text.start(line)
+        // At the end of a line the two before the caret.
+        let mid = if s.head == c.text.end(line) && s.head > start { code_prev(b, s.head) } else { s.head }
+        if !s.is_empty() || mid == start { p.keep(s); continue }
+        let from = code_prev(b, mid)
+        let to = code_next(b, mid)
+        let text = code_own(b[mid..to])
+        code_put(mut text, b[from..mid])
+        let i = p.put(from, to, move text)
+        p.caret(i, to - from)
+    }
+    c.commit(move p, .Other)
+}
+
+// Rewriting.
+
+fn Code.sort_lines(mut c: Code, back: bool) {
+    let blocks = c.blocks()
+    if c.pick.all.len() == 1 && c.pick.one().is_empty() { blocks = [CodeBlock { first: 0, last: c.text.lines() - 1, from: 0, to: 1 }] }
+    let p = CodePlan.new()
+    for k in blocks {
+        let start = c.text.start(k.first)
+        let end = c.text.end(k.last)
+        let order: Vec<u64> = []
+        for i in k.first..k.last + 1 { order.push(i) }
+        order.sort_by(|a: u64, b: u64| -> std.Ordering { if back { code_compare(c.text.line(b), c.text.line(a)) } else { code_compare(c.text.line(a), c.text.line(b)) } })
+        let text: Vec<u8> = []
+        for i in order { if text.len() > 0 || i != order[0] { text.push('\n') }; code_put(mut text, c.text.line(i)) }
+        let some = c.pick.all[k.from..k.to]
+        if code_is(text, c.text.bytes.view_range(start, end)) { for s in some { p.keep(s) }; continue }
+        // The text is as long as before, so places in it stay, but never inside a character.
+        let spots: Vec<CodeSpots> = []
+        for s in some { spots.push(CodeSpots { anchor: code_floor(text, s.anchor, start, end), head: code_floor(text, s.head, start, end) }) }
+        let i = p.put(start, end, move text)
+        for s in mut spots { if s.anchor.edit != CODE_OLD { s.anchor.edit = i }; if s.head.edit != CODE_OLD { s.head.edit = i }; p.spots.push(s) }
+    }
+    c.commit(move p, .Other)
+}
+fn code_floor(text: [u8], at: u64, start: u64, end: u64) -> CodeSpot {
+    if at < start || at > end { return CodeSpot { at } }
+    let i = at - start
+    while i > 0 && i < text.len() && code_inside(text[i]) { i -= 1 }
+    CodeSpot { at: i, edit: 0 }
+}
+fn code_compare(a: [u8], b: [u8]) -> std.Ordering {
+    for i in 0..std.num.min(a.len(), b.len()) { if a[i] != b[i] { return a[i].cmp(b[i]) } }
+    a.len().cmp(b.len())
+}
+fn Code.change_case(mut c: Code, cmd: CodeCommand) {
+    let p = CodePlan.new()
+    for s in c.pick.all {
+        let r = c.word_of(s).range()
+        let was = c.text.bytes.view_range(r.at, r.to)
+        let text: Vec<u8> = []
+        let inside = false
+        let i: u64 = 0
+        while i < was.len() {
+            let x = code_char(was, i)
+            let upper = cmd == .UpperCase || (cmd == .TitleCase && !inside)
+            code_push(mut text, if upper { std.text.upper_char(std.text.Char(x)) } else { std.text.lower_char(std.text.Char(x)) })
+            inside = code_alnum(x) || (inside && x == '\'')
+            i += code_long(was[i])
+        }
+        if r.is_empty() || code_is(text, was) { p.keep(s); continue }
+        let len = text.len()
+        let at = if len == was.len() && s.is_empty() { s.head - r.at } else { len }
+        let k = p.put(r.at, r.to, move text)
+        if s.is_empty() { p.caret(k, at) } else { p.inside(k, 0, len, s.head < s.anchor) }
+    }
+    c.commit(move p, .Other)
+}
+fn Code.trim(mut c: Code) {
+    let p = CodePlan.new()
+    for i in 0..c.text.lines() {
+        let line = c.text.line(i)
+        let end = code_trail(line)
+        if end < line.len() { let _ = p.cut(c.text.start(i) + end, c.text.end(i)) }
+    }
+    for s in c.pick.all { p.keep(s) }
+    c.commit(move p, .Other)
+}

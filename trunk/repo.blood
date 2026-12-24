@@ -1,0 +1,342 @@
+/// What one repository asks Git, and what it does with the answers.
+namespace trunk
+
+/// Asks Git a question; the answer comes back as `what`.
+fn Repo.ask(r: Repo, mut c: Fx, args: [str], move what: Got) {
+    let all: Vec<str> = ["git", "-C", r.root.clone()]
+    for a in args { all.push(a.clone()) }
+    c.exec(move all, .Got { repo: r.id, what: move what })
+}
+fn Repo.cache(r: Repo, what: str) -> str { "$what-${std.hash.wyhash(r.root, 7)}" }
+
+fn Repo.open(r: Repo, mut c: Fx) {
+    c.out.push(.Load { name: r.cache("refs"), then: .Got { repo: r.id, what: .CachedRefs } })
+    c.out.push(.Load { name: r.cache("log"), then: .Got { repo: r.id, what: .CachedLog } })
+    r.ask(mut c, ["rev-parse", "--path-format=absolute", "--show-toplevel", "--git-common-dir"], .Found)
+}
+fn Repo.ask_status(r: Repo, mut c: Fx) { r.ask(mut c, ["status", "--porcelain=v2", "--branch", "-z", "--untracked-files=all"], .Status) }
+priv fn Repo.ask_refs(r: Repo, mut c: Fx) { r.ask(mut c, ["for-each-ref", REF_FORMAT, "refs/heads", "refs/remotes", "refs/tags"], .Refs) }
+fn Repo.refresh(r: Repo, mut c: Fx) {
+    if !r.found { return }
+    r.ask_refs(mut c)
+    r.ask(mut c, ["stash", "list", "--format=%H%x1f%gd%x1f%gs"], .Stashes)
+    r.ask(mut c, ["config", "--null", "--get-regexp", "^remote\\..*\\.url$"], .Remotes)
+    r.ask(mut c, ["worktree", "list", "--porcelain", "-z"], .Trees)
+    r.ask_status(mut c)
+}
+
+/// The newest commits first, so that a large repository shows at once; the rest once it is on screen.
+pub const FIRST: u64 = 1500
+fn Repo.ask_log(r: Repo, mut c: Fx) {
+    let n = if r.whole { "1000000" } else { "$FIRST" }
+    r.ask(mut c, ["log", "--branches", "--remotes", "--tags", "HEAD", "--date-order", "-n", n, LOG_FORMAT], .Log)
+}
+fn Repo.ask_rest(mut r: Repo, mut c: Fx) { if r.more && !r.whole { r.whole = true; r.ask_log(mut c) } }
+
+/// Loads the selected commit. While one is on its way the next request waits for it, so holding an
+/// arrow key never queues more than one `git show`.
+fn Repo.ask_detail(mut r: Repo, mut c: Fx) {
+    if r.asking || r.at >= r.history.commits.len() || r.detail.key == r.at_key { return }
+    r.asking = true
+    let sha = r.history.commits[r.at].sha.text(r.history.bytes.view_of())
+    r.ask(mut c, ["show", "--format=%cn%x00%ce%x00%ct%x00%B%x00", "--patch", "--first-parent", "-m", "-M", "--no-color", "--no-ext-diff", "--no-textconv", sha], .Detail(r.at_key))
+}
+
+fn Repo.ask_work(mut r: Repo, mut c: Fx) {
+    if r.asking_work { return }
+    let status: u8 = 0
+    let from = ""
+    for f in r.changes { if f.path == r.file && f.staged == r.file_staged { status = f.status; from = f.from.clone() } }
+    if status == 0 { r.work = Diff.new(); r.find_again(); return }
+    r.asking_work = true
+    let args: Vec<str> = ["--literal-pathspecs", "diff", "--no-color", "--no-ext-diff"]
+    if status == '?' { args.push("--no-index"); args.push("--"); args.push("/dev/null") }
+    else {
+        if r.file_staged { args.push("--cached") }
+        args.push("-M"); args.push("--")
+        if from != "" { args.push(move from) }
+    }
+    args.push(r.file.clone())
+    r.ask(mut c, args, .Work)
+}
+
+fn Repo.select(mut r: Repo, i: u64, mut c: Fx) {
+    if i >= r.history.commits.len() { return }
+    r.at = i
+    r.at_key = r.history.commits[i].key
+    r.ask_detail(mut c)
+}
+fn Repo.go_to(mut r: Repo, key: u64, mut c: Fx) {
+    if r.history.index.lookup(key) is .Some(i) {
+        let row = i.to_u64()
+        r.page = .Commits
+        r.select(row, mut c)
+        c.reveal(r.list("history"), row.to_f32() * ROW_H + ROW_H / 2.0)
+    }
+}
+
+fn Repo.build_files(mut r: Repo) {
+    r.unstaged = file_rows(r.closed, r.changes, false)
+    r.staged = file_rows(r.closed, r.changes, true)
+}
+
+// Finding text in the difference on screen
+
+fn Repo.find_again(mut r: Repo) {
+    r.hits = if r.finding { r.diff().find(r.find) } else { [] }
+    if r.hit >= r.hits.len() { r.hit = 0 }
+}
+fn Repo.show_hit(r: Repo, mut c: Fx) {
+    if r.hit < r.hits.len() { c.reveal("diff", r.hits[r.hit].line.to_f32() * LINE_H + LINE_H / 2.0) }
+}
+
+// The selection among changed files
+
+fn Repo.row_at(r: Repo, staged: bool, key: str) -> u64 {
+    let rows = r.rows(staged)
+    for i in 0..rows.len() { if rows[i].key == key { return i } }
+    NONE
+}
+/// Shows the file under the cursor; a folder shows nothing.
+fn Repo.show_cursor(mut r: Repo, mut c: Fx) {
+    let at = r.row_at(r.on_staged, r.cursor)
+    let file = ""
+    if at != NONE { let rows = r.rows(r.on_staged); if rows[at].kind == .File { file = r.changes[rows[at].item].path.clone() } }
+    if file == r.file && r.file_staged == r.on_staged { return }
+    r.file = move file
+    r.file_staged = r.on_staged
+    r.ask_work(mut c)
+    c.scroll_to("diff", 0.0)
+}
+/// Selects row `i` alone, adds or removes it, or extends the selection to it.
+fn Repo.pick(mut r: Repo, staged: bool, i: u64, how: RowAct, mut c: Fx) {
+    if i >= r.rows(staged).len() { return }
+    let key = r.rows(staged)[i].key.clone()
+    let same = staged == r.on_staged
+    if how == .Toggle && same {
+        if r.sel.remove(key.clone()) is .None { r.sel.insert(key.clone(), true) }
+        r.anchor = key.clone()
+    } else if how == .Range && same && r.row_at(staged, r.anchor) != NONE {
+        let from = r.row_at(staged, r.anchor)
+        r.sel.clear()
+        for k in std.num.min<u64>(from, i)..std.num.max<u64>(from, i) + 1 { let one = r.rows(staged)[k].key.clone(); r.sel.insert(move one, true) }
+    } else {
+        r.sel.clear()
+        r.sel.insert(key.clone(), true)
+        r.anchor = key.clone()
+    }
+    r.on_staged = staged
+    r.cursor = move key
+    r.show_cursor(mut c)
+}
+/// The first selected row, which is where the selection stays when its rows go away.
+fn Repo.first_picked(r: Repo) -> u64 {
+    let rows = r.rows(r.on_staged)
+    for i in 0..rows.len() { if r.sel.contains_str(rows[i].key) { return i } }
+    0
+}
+/// After the files changed: keeps what is still there, else selects the row now in its place, else
+/// the first file on the other side.
+fn Repo.settle(mut r: Repo, was: u64, mut c: Fx) {
+    let kept: Map<str, bool> = Map.new()
+    for row in r.rows(r.on_staged) { if r.sel.contains_str(row.key) { kept.insert(row.key.clone(), true) } }
+    if kept.len() > 0 {
+        r.sel = move kept
+        if !r.sel.contains_str(r.cursor) { let at = r.first_picked(); let key = r.rows(r.on_staged)[at].key.clone(); r.cursor = key.clone(); r.anchor = move key }
+        let again = r.file != "" && r.file == r.cursor && r.file_staged == r.on_staged
+        if again { r.ask_work(mut c) } else { r.show_cursor(mut c) }
+        return
+    }
+    let side = if r.rows(r.on_staged).len() > 0 { r.on_staged } else { !r.on_staged }
+    let at = if side == r.on_staged { std.num.min<u64>(was, std.num.max<u64>(r.rows(side).len(), 1) - 1) } else { 0 }
+    let n = r.rows(side).len()
+    if n == 0 { r.sel.clear(); r.cursor = ""; r.anchor = ""; r.show_cursor(mut c); if r.file == "" { r.work = Diff.new() }; return }
+    let pick = at
+    while pick < n && r.rows(side)[pick].kind != .File { pick += 1 }
+    if pick == n { pick = at; while pick > 0 && r.rows(side)[pick].kind != .File { pick -= 1 } }
+    r.pick(side, pick, .Only, mut c)
+}
+/// The changes the selection covers: selected files and everything under selected folders.
+pub fn Repo.picked(r: Repo) -> Vec<u64> {
+    let dirs: Vec<str> = []
+    for row in r.rows(r.on_staged) { if row.kind == .Folder && r.sel.contains_str(row.key) { dirs.push(row.key.clone()) } }
+    let out: Vec<u64> = []
+    let scope = side_scope(r.on_staged)
+    for i in 0..r.changes.len() {
+        if r.changes[i].staged != r.on_staged { continue }
+        let hit = r.sel.contains_str(r.changes[i].path)
+        if !hit && dirs.len() > 0 { let full = "$scope${r.changes[i].path}"; for d in dirs { if full.starts_with(d) { hit = true; break } } }
+        if hit { out.push(i) }
+    }
+    out
+}
+
+// Jobs
+
+/// Paths as `--pathspec-from-file=- --pathspec-file-nul` reads them.
+priv fn nul(paths: Vec<str>) -> str { let s = ""; for p in paths { s.push(p); s.push("\0") }; s }
+
+fn Repo.git(r: Repo, args: [str]) -> Work {
+    let all: Vec<str> = ["git", "-C", r.root.clone(), "--literal-pathspecs"]
+    for a in args { all.push(a.clone()) }
+    Work { args: move all }
+}
+priv fn Repo.git_paths(r: Repo, args: [str], paths: Vec<str>) -> Work {
+    let w = r.git(args)
+    w.args.push("--pathspec-from-file=-"); w.args.push("--pathspec-file-nul")
+    w.input = nul(paths)
+    w
+}
+priv fn Repo.paths(r: Repo, files: Vec<u64>, origins: bool) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in files { out.push(r.changes[i].path.clone()); if origins && r.changes[i].from != "" { out.push(r.changes[i].from.clone()) } }
+    out
+}
+
+fn job(doing: str, done: str, move steps: Vec<Work>) -> Job { Job { doing: doing.clone(), done: done.clone(), steps: move steps } }
+
+pub fn Repo.stage_job(r: Repo, files: Vec<u64>) -> Job { job("Staging", "", [r.git_paths(["add", "-A"], r.paths(files, true))]) }
+pub fn Repo.unstage_job(r: Repo, files: Vec<u64>) -> Job {
+    let paths = r.paths(files, true)
+    if r.head.key == 0 { return job("Unstaging", "", [r.git_paths(["rm", "--cached", "-r", "-q"], paths)]) }
+    job("Unstaging", "", [r.git_paths(["reset", "-q", "HEAD"], paths)])
+}
+pub fn Repo.stash_job(r: Repo, files: Vec<u64>) -> Job {
+    let what = if files.len() == 1 { r.changes[files[0]].path.clone() } else { "${files.len()} files" }
+    job("Stashing", "Stashed $what", [r.git_paths(["stash", "push", "-u", "-q", "-m", "Selected: $what"], r.paths(files, true))])
+}
+
+/// Copies each path given on standard input into a folder, keeping its place below the root.
+const KEEP: str = "for p do [ -e \"$$p\" ] || [ -L \"$$p\" ] || continue; mkdir -p \"$$0/$$(dirname \"$$p\")\" && cp -RPp \"$$p\" \"$$0/$$p\" || exit 255; done"
+
+/// Throws local changes away after keeping a copy of every file in the trash folder.
+pub fn Repo.revert_job(r: Repo, files: Vec<u64>, trash: str) -> Job {
+    let new: Vec<str> = []
+    let old: Vec<str> = []
+    for i in files {
+        let f: view Change = r.changes[i]
+        let made = if f.staged { f.status == 'A' || f.status == 'R' || f.status == 'C' } else { f.status == '?' }
+        if made { new.push(f.path.clone()) } else { old.push(f.path.clone()) }
+        if f.staged && f.from != "" && f.status == 'R' { old.push(f.from.clone()) }
+    }
+    let steps: Vec<Work> = [Work { args: ["sh", "-c", "cd \"$$1\" && exec xargs -0 sh -c \"$$2\" \"$$3\"", "sh", r.root.clone(), KEEP, trash.clone()], input: nul(r.paths(files, false)) }]
+    let staged = files.len() > 0 && r.changes[files[0]].staged
+    if new.len() > 0 {
+        if staged { steps.push(r.git_paths(["rm", "-f", "-q", "-r"], new)) }
+        else { steps.push(Work { args: ["xargs", "-0", "git", "-C", r.root.clone(), "--literal-pathspecs", "clean", "-f", "-q", "--"], input: nul(new) }) }
+    }
+    if old.len() > 0 { steps.push(if staged { r.git_paths(["restore", "--source=HEAD", "--staged", "--worktree"], old) } else { r.git_paths(["restore", "--worktree"], old) }) }
+    job("Reverting", "Reverted ${plural(files.len(), "file")}. A copy is in the trash folder.", move steps)
+}
+
+/// Runs a program with one GitHub account's token, which only ever lives in its environment.
+const AS_ACCOUNT: str = "l=$$1; shift; t=$$(gh auth token --hostname github.com --user \"$$l\") || exit 1; b=$$(printf '%s:%s' \"$$l\" \"$$t\" | base64 | tr -d '\\n'); export GIT_CONFIG_COUNT=3 GIT_CONFIG_KEY_0=http.https://github.com/.extraheader GIT_CONFIG_VALUE_0=\"Authorization: Basic $$b\" GIT_CONFIG_KEY_1=url.https://github.com/.insteadOf GIT_CONFIG_VALUE_1=git@github.com: GIT_CONFIG_KEY_2=url.https://github.com/.insteadOf GIT_CONFIG_VALUE_2=ssh://git@github.com/; unset t; exec \"$$@\""
+
+/// The same work, signed in as `account` when there is one.
+fn signed(move w: Work, account: str) -> Work {
+    if account == "" { return w }
+    let args: Vec<str> = ["sh", "-c", AS_ACCOUNT, "sh", account.clone()]
+    for a in w.args { args.push(a.clone()) }
+    w.args = move args
+    w
+}
+fn as_who(text: str, account: str) -> str { if account == "" { text.clone() } else { "$text as $account" } }
+
+pub fn Repo.fetch_job(r: Repo, remote: str, account: str) -> Job {
+    let w = if remote == "" { r.git(["fetch", "--all", "--prune", "--tags"]) } else { r.git(["fetch", "--prune", "--tags", remote.clone()]) }
+    job("Fetching", as_who("Fetched", account), [signed(move w, account)])
+}
+/// Pushes to the upstream, or makes one on `origin` or the only remote. `Err` says why it cannot.
+pub fn Repo.push_job(r: Repo, account: str) -> Result<Job, str> {
+    if r.head.name == "" || r.head.name == "(detached)" { return .Err("Check out a branch before pushing.") }
+    let w = r.git(["push"])
+    if r.head.upstream == "" {
+        let to = ""
+        for m in r.remotes { if m.name == "origin" { to = "origin" } }
+        if to == "" && r.remotes.len() == 1 { to = r.remotes[0].name.clone() }
+        if to == "" { return .Err(if r.remotes.len() == 0 { "Add a remote before pushing." } else { "Set an upstream for ${r.head.name} before pushing." }) }
+        w.args.push("-u"); w.args.push(move to); w.args.push(r.head.name.clone())
+    }
+    let j = job("Pushing", as_who("Pushed", account), [signed(move w, account)])
+    j.kind = .Push
+    .Ok(move j)
+}
+
+/// Checks a ref out. A remote branch checks out as the local branch of that name, made when there is none.
+pub fn Repo.checkout_job(r: Repo, name: str, kind: RefKind) -> Job {
+    let done = "Checked out $name"
+    match kind {
+        .Local => job("Checking out", done, [r.git(["switch", name.clone()])])
+        .Tag => job("Checking out", done, [r.git(["switch", "--detach", name.clone()])])
+        .Remote => {
+            let short = name[r.remote_of(name).len() + 1..name.len()].clone()
+            for b in r.refs { if b.kind == .Local && b.name == short { return job("Checking out", "Checked out $short", [r.git(["switch", short])]) } }
+            job("Checking out", "Checked out $short", [r.git(["switch", "-c", short, "--track", "refs/remotes/$name"])])
+        }
+    }
+}
+/// The longest remote name a remote branch starts with; remote names may hold slashes.
+pub fn Repo.remote_of(r: Repo, name: str) -> str {
+    let best = ""
+    for m in r.remotes { if name.starts_with("${m.name}/") && m.name.len() > best.len() { best = m.name.clone() } }
+    if best == "" { best = name[0..std.bytes.find_byte(name, 0, name.len(), '/')].clone() }
+    best
+}
+
+/// Moves a worktree out of the way at once, forgets it, and deletes its files in the background.
+const DROP_TREE: str = "root=$$1; tree=$$2; branch=$$3; aside=\"$$(dirname \"$$tree\")/.trunk-trash-$$$$-$$(basename \"$$tree\")\"; if mv \"$$tree\" \"$$aside\"; then git -C \"$$root\" worktree prune || { mv \"$$aside\" \"$$tree\"; exit 1; }; (nohup nice -n 15 rm -rf \"$$aside\" >/dev/null 2>&1 &); else git -C \"$$root\" worktree remove --force --force \"$$tree\" || exit 1; fi; [ -z \"$$branch\" ] || git -C \"$$root\" branch -D \"$$branch\""
+/// Deletes a worktree's folder and, when `branch` is not empty, its branch.
+pub fn Repo.drop_tree_job(r: Repo, path: str, branch: str) -> Job {
+    // Run from the main worktree, which is never the one being deleted.
+    let main = r.trees[0].path.clone()
+    let unlock = Work { args: ["git", "-C", main.clone(), "worktree", "unlock", path.clone()], soft: true }
+    job("Deleting worktree", "Deleted ${last_part(path)}", [move unlock, Work { args: ["sh", "-c", DROP_TREE, "sh", move main, path.clone(), branch.clone()] }])
+}
+
+/// Whether the output of a failed command says a Git hook stopped it.
+pub fn hook_failed(text: str) -> bool {
+    for w in ["hook", "husky", "lefthook", "pre-commit", "pre-push", "commit-msg", "lint-staged", "nano-staged"] { if find_text(text, 0, w) != NONE { return true } }
+    false
+}
+/// The same job without hooks, starting at the step that failed.
+fn without_hooks(move j: Job) -> Job {
+    let verb = if j.kind == .Push { "push" } else { "commit" }
+    let args: Vec<str> = []
+    let done = false
+    for a in j.steps[j.at].args { args.push(a.clone()); if !done && a == verb { args.push("--no-verify"); done = true } }
+    j.steps[j.at].args = move args
+    j
+}
+
+/// Why a name cannot be a remote's, or nothing.
+pub fn Repo.bad_remote(r: Repo, name: str, old: str) -> str {
+    if name == "" { return "Enter a name." }
+    if name.starts_with("-") || name.starts_with(".") || name.starts_with("/") || name.ends_with("/") || name.ends_with(".") || name.ends_with(".lock") || name.contains("..") || name.contains("//") || name.contains("@{") { return "That is not a valid remote name." }
+    for i in 0..name.len() { let b = std.text.byte(name, i); if b <= ' ' || b == 0x7f || b == '~' || b == '^' || b == ':' || b == '?' || b == '*' || b == '[' || b == '\\' { return "That is not a valid remote name." } }
+    for m in r.remotes { if m.name == name && name != old { return "There is already a remote called $name." } }
+    ""
+}
+
+pub fn by_commit(refs: Vec<Ref>) -> Map<u64, Vec<u64>> {
+    let out: Map<u64, Vec<u64>> = Map.new()
+    for i in 0..refs.len() {
+        let had: Vec<u64> = match out.remove(refs[i].key) { .Some(v) => v, .None => [] }
+        had.push(i)
+        out.insert(refs[i].key, move had)
+    }
+    out
+}
+
+pub fn read_detail(key: u64, b: [u8]) -> Detail {
+    let n = b.len()
+    let a = std.bytes.find_byte(b, 0, n, 0)
+    let e = std.bytes.find_byte(b, std.num.min<u64>(a + 1, n), n, 0)
+    let t = std.bytes.find_byte(b, std.num.min<u64>(e + 1, n), n, 0)
+    let m = std.bytes.find_byte(b, std.num.min<u64>(t + 1, n), n, 0)
+    if m >= n { return Detail { key, diff: Diff.new() } }
+    let message = std.text.from_utf8_lossy(b[t + 1..m])
+    Detail {
+        key, committer: std.text.from_utf8_lossy(b[0..a]), email: std.text.from_utf8_lossy(b[a + 1..e]), time: number(b[e + 1..t])
+        message: message.trim(), diff: read_diff(b[m + 1..n])
+    }
+}

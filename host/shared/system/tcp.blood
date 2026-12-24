@@ -1,0 +1,184 @@
+/// TCP connections. Each lives as long as its source.
+namespace host.shared.system.tcp
+
+const ON_OPEN: u32 = 6900
+const ON_DATA: u32 = 6901
+const ON_END: u32 = 6902
+const ON_CLOSED: u32 = 6903
+const ON_LOST: u32 = 6904
+const ONCE: u64 = 1048576
+const WAIT: u64 = 4194304
+const MOST: u32 = 32
+const PATIENCE: u32 = 30
+
+/// `waiting` counts the bytes on their way out. What came while it was held: `late`, with `late_data`, `late_end` and
+/// `late_error`.
+@derive(Copy) struct Tcp {
+    priv slot: u32, priv open: bool, priv over: bool, priv asking: bool, priv held: bool, priv heard_end: bool, priv said_end: bool, priv finished: bool, priv denied: bool,
+    priv late: bool, priv late_end: bool, priv waiting: u64, priv connection: objc.Strong, priv late_data: objc.Strong, priv late_error: objc.Strong
+}
+const TCP: objc.Kind<Tcp> = objc.kind("VeinTcp")
+@derive(Copy) struct All { priv open: u32, priv named: objc.Strong }
+const ALL: objc.Fixed<All> = objc.fixed("shared.system.tcp")
+
+pub fn load() needs { host.side.All, std.Unsafe } {
+    TCP.done(TCP.begin(c"VeinTcp", objc.NSObject()))
+    let named = apple.Foundation.strong_to_weak_objects_map_table(apple.NSMapTable())
+    ALL.edit({ mut a => a.named = objc.strong(named) })
+    host.C.VeinOnSource(objc.lit(c"tcp"), objc.many(host.Make.okd({ slot, move a => source(slot, a) })))
+    host.C.VeinOnCall(objc.lit(c"tcp.send"), objc.many(host.Make.vkd({ request, move a => send(request, a) })))
+    host.C.VeinOnCall(objc.lit(c"tcp.end"), objc.many(host.Make.vkd({ _request, move a => finish(a) })))
+    host.C.VeinOnCall(objc.lit(c"tcp.hold"), objc.many(host.Make.vkd({ _request, move a => hold(a) })))
+    host.C.VeinOnCall(objc.lit(c"tcp.close"), objc.many(host.Make.vkd({ _request, move a => close_named(a) })))
+}
+fn named(mut a: host.Reader) -> Option<objc.Id> needs { host.side.All, std.Unsafe } { apple.Foundation.object_for_key(ALL.get().named.get(), host.C.VrStr(mut a)) }
+
+fn posix(e: Option<objc.Id>) -> bool needs { host.side.All } { !(e is .None) && apple.Network.nw_error_get_error_domain(e) == apple.nw_error_domain_posix }
+fn outcome(e: Option<objc.Id>, path: Option<objc.Id>) -> i32 needs { host.side.All } {
+    match if posix(e) { apple.Network.nw_error_get_error_code(e) } else { 0 } {
+        60 => return host.TIMED_OUT, // ETIMEDOUT
+        89 => return host.CANCELLED, // ECANCELED
+        1 | 13 => return host.DENIED, // EPERM, EACCES
+        50 | 51 => return host.OFFLINE, // ENETDOWN, ENETUNREACH
+        61 | 54 | 32 => return host.FAILED, // ECONNREFUSED, ECONNRESET, EPIPE
+        _ => {},
+    }
+    if !(path is .None) && apple.Network.nw_path_get_status(path) == apple.nw_path_status_unsatisfied { host.OFFLINE } else { host.FAILED }
+}
+fn words(e: Option<objc.Id>) -> str needs { host.side.All } {
+    if e is .None { return "the connection ended" }
+    let code = apple.Network.nw_error_get_error_code(e)
+    if apple.Network.nw_error_get_error_domain(e) == apple.nw_error_domain_dns { "the name was not found (${code})" } else { apple.C.strerror(code) ?? "" }
+}
+
+fn source(slot: u32, args: host.Reader) -> Option<objc.Id> needs { host.side.All, std.Unsafe } {
+    let a = args
+    let (key, address, me) = (host.C.VrStr(mut a), objc.words(host.C.VrStr(mut a)), TCP.make())
+    apple.Foundation.set_object_for_key(ALL.get().named.get(), me, key)
+    start(me, address, host.C.VrU32(mut a), slot)
+    let kept = objc.strong(me)
+    objc.object(objc.many(objc.Many.v({ => stop(kept.get()) })))
+}
+fn start(me: Option<objc.Id>, address: str, port: u32, slot: u32) needs { host.side.All, std.Unsafe } {
+    TCP.edit(me, { mut s => s.slot = slot })
+    ALL.edit({ mut a => a.open += 1 })
+    let name = if address.starts_with("[") && address.ends_with("]") { "${address[1..address.len() - 1]}" } else { address.clone() }
+    if name.len() == 0 || port == 0 || port > 65535 { lost(me, host.FAILED, "not an address: ${name}:${port}"); return }
+    if ALL.get().open > MOST { lost(me, host.FAILED, "${MOST} connections are open already"); return }
+    let how = objc.own(apple.Network.nw_parameters_create_secure_tcp(apple._nw_parameters_configure_protocol_disable(), objc.once(objc.Once.vo({ o => patient(o) }))))
+    let place = objc.own(apple.Network.nw_endpoint_create_host(apple.Foundation.utf8_string_with(objc.ns(name)), apple.Foundation.utf8_string_with(objc.ns("${port}"))))
+    let connection = objc.own(apple.Network.nw_connection_create(place, how))
+    TCP.edit(me, { mut s => s.connection = objc.strong(connection) })
+    apple.Network.nw_connection_set_queue(connection, objc.main_queue())
+    let weak = objc.weak(me)
+    apple.Network.nw_connection_set_state_changed_handler(connection, objc.many(objc.Many.vko({ s, e => changed(weak.get(), s, e) })))
+    apple.Network.nw_connection_start(connection)
+    objc.after(PATIENCE.to_f64(), objc.Once.v({ => unanswered(weak.get()) }))
+}
+/// How long the other side may leave what was sent unanswered, or its door closed.
+fn patient(o: Option<objc.Id>) needs { host.side.All } {
+    apple.Network.nw_tcp_options_set_retransmit_connection_drop_time(o, PATIENCE)
+    apple.Network.nw_tcp_options_set_persist_timeout(o, PATIENCE)
+}
+fn unanswered(me: Option<objc.Id>) needs { host.side.All, std.Unsafe } {
+    if me is .None || TCP.state(me).open { return }
+    if TCP.state(me).denied { lost(me, host.DENIED, "the user does not allow the local network") } else { lost(me, host.TIMED_OUT, "the server did not answer") }
+}
+fn changed(me: Option<objc.Id>, s: u32, e: Option<objc.Id>) needs { host.side.All, std.Unsafe } {
+    if me is .None || TCP.state(me).over { return }
+    if s == apple.nw_connection_state_ready { TCP.edit(me, { mut t => t.open = true }); host.C.VeinEmit(TCP.state(me).slot, ON_OPEN, 0.0, .None); listen(me); return }
+    if s != apple.nw_connection_state_failed && s != apple.nw_connection_state_waiting { return }
+    let path = objc.own(apple.Network.nw_connection_copy_current_path(TCP.state(me).connection.get()))
+    // While iOS asks the user about the local network, it waits.
+    if s == apple.nw_connection_state_waiting && !(path is .None) && apple.Network.nw_path_get_unsatisfied_reason(path) == apple.nw_path_unsatisfied_reason_local_network_denied { TCP.edit(me, { mut t => t.denied = true }); return }
+    lost(me, outcome(e, path), words(e))
+}
+fn listen(me: Option<objc.Id>) needs { host.side.All, std.Unsafe } {
+    let s = TCP.state(me)
+    if !s.open || s.over || s.asking || s.held || s.late || s.heard_end { return }
+    TCP.edit(me, { mut t => t.asking = true })
+    let weak = objc.weak(me)
+    apple.Network.nw_connection_receive(s.connection.get(), 1, ONCE.to_u32(), objc.once(objc.Once.voobo({ d, _context, end, e => came(weak.get(), d, end, e) })))
+}
+fn came(me: Option<objc.Id>, d: Option<objc.Id>, end: bool, e: Option<objc.Id>) needs { host.side.All, std.Unsafe } { if !(me is .None) { TCP.edit(me, { mut t => t.asking = false }); got(me, d, end, e) } }
+fn got(me: Option<objc.Id>, d: Option<objc.Id>, end: bool, e: Option<objc.Id>) needs { host.side.All, std.Unsafe } {
+    let s = TCP.state(me)
+    if s.over { return }
+    if s.held { TCP.edit(me, { mut t => t.late = true; t.late_end = end; t.late_data = objc.strong(d); t.late_error = objc.strong(e) }); return }
+    if apple.Foundation.length(d) > 0 { host.C.VeinEmit(s.slot, ON_DATA, 0.0, d) }
+    if TCP.state(me).over { return }
+    if !(e is .None) { lost(me, outcome(e, .None), words(e)); return }
+    if !end { listen(me); return }
+    TCP.edit(me, { mut t => t.heard_end = true })
+    host.C.VeinEmit(s.slot, ON_END, 0.0, .None)
+    done(me)
+}
+fn hold(args: host.Reader) needs { host.side.All, std.Unsafe } {
+    let a = args
+    let me = named(mut a)
+    if me is .None { return }
+    let held = host.C.VrBool(mut a)
+    TCP.edit(me, { mut t => t.held = held })
+    let s = TCP.state(me)
+    if held || s.over { return }
+    if !s.late { listen(me); return }
+    forget(me)
+    got(me, s.late_data.get(), s.late_end, s.late_error.get())
+}
+fn forget(me: Option<objc.Id>) needs { host.side.All, std.Unsafe } { TCP.edit(me, { mut t => t.late = false; t.late_data = objc.strong(.None); t.late_error = objc.strong(.None) }) }
+
+fn send(request: u32, args: host.Reader) needs { host.side.All, std.Unsafe } {
+    let a = args
+    let me = named(mut a)
+    if me is .None { host.C.VeinAnswerWords(request, host.FAILED, objc.lit(c"there is no such connection")); return }
+    let (d, s) = (host.C.VrData(mut a), TCP.state(me))
+    let n = apple.Foundation.length(d)
+    let no = if s.over { "the connection is closed" } else if s.said_end { "nothing can be sent after the end" } else if n > ONCE { "more than 1 MB at once" } else if s.waiting + n > WAIT { "more than 4 MB wait to be sent" } else { "" }
+    if no.len() > 0 { host.C.VeinAnswerWords(request, host.FAILED, objc.ns(no)); return }
+    if n == 0 { host.C.VeinAnswer(request, host.DONE, .None); return }
+    TCP.edit(me, { mut t => t.waiting += n })
+    let (bytes, kept) = (objc.own(apple.Dispatch.dispatch_data_create(apple.Foundation.bytes(d), n, .None, .None)), objc.strong(me))
+    apple.Network.nw_connection_send(s.connection.get(), bytes, apple._nw_content_context_default_message(), false, objc.once(objc.Once.vo({ e => sent(kept.get(), request, n, e) })))
+}
+fn sent(me: Option<objc.Id>, request: u32, n: u64, e: Option<objc.Id>) needs { host.side.All, std.Unsafe } {
+    TCP.edit(me, { mut t => t.waiting -= n })
+    if e is .None { host.C.VeinReply(request, host.DONE, .None) } else { host.C.VeinAnswerWords(request, if TCP.state(me).over { host.CANCELLED } else { outcome(e, .None) }, objc.ns(words(e))) }
+}
+fn finish(args: host.Reader) needs { host.side.All, std.Unsafe } {
+    let a = args
+    let me = named(mut a)
+    if me is .None || TCP.state(me).over || TCP.state(me).said_end { return }
+    TCP.edit(me, { mut t => t.said_end = true })
+    let weak = objc.weak(me)
+    apple.Network.nw_connection_send(TCP.state(me).connection.get(), .None, apple._nw_content_context_final_send(), true, objc.once(objc.Once.vo({ e => said(weak.get(), e) })))
+}
+fn said(me: Option<objc.Id>, e: Option<objc.Id>) needs { host.side.All, std.Unsafe } {
+    if me is .None || TCP.state(me).over { return }
+    if !(e is .None) { lost(me, outcome(e, .None), words(e)); return }
+    TCP.edit(me, { mut t => t.finished = true })
+    done(me)
+}
+/// Closes once both sides said all they had.
+fn done(me: Option<objc.Id>) needs { host.side.All, std.Unsafe } { let s = TCP.state(me); if s.heard_end && s.finished { close(me) } }
+fn close_named(args: host.Reader) needs { host.side.All, std.Unsafe } { let a = args; let me = named(mut a); if !(me is .None) { close(me) } }
+fn close(me: Option<objc.Id>) needs { host.side.All, std.Unsafe } {
+    if TCP.state(me).over { return }
+    stop(me)
+    host.C.VeinEmit(TCP.state(me).slot, ON_CLOSED, 0.0, .None)
+}
+fn lost(me: Option<objc.Id>, why: i32, said: str) needs { host.side.All, std.Unsafe } {
+    if TCP.state(me).over { return }
+    stop(me)
+    let d = host.C.VeinBytes()
+    host.C.VwU32(d, why.to_u32())
+    host.C.VwStr(d, objc.ns(said))
+    host.C.VeinEmit(TCP.state(me).slot, ON_LOST, 0.0, d)
+}
+fn stop(me: Option<objc.Id>) needs { host.side.All, std.Unsafe } {
+    if TCP.state(me).over { return }
+    TCP.edit(me, { mut t => t.over = true })
+    forget(me)
+    ALL.edit({ mut a => a.open -= 1 })
+    let connection = TCP.state(me).connection.get()
+    if !(connection is .None) { apple.Network.nw_connection_cancel(connection) }
+}

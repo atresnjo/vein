@@ -1,0 +1,399 @@
+/// The terminal on the Mac: keys, the pointer, input methods, menus and assistive technology. Its rows are drawn in
+/// host/shared/term.blood. Keys a program knows go to it as such; all others go through AppKit's text input, so input
+/// methods, dictation and the character palette work as in any text.
+namespace host.mac.term
+
+@derive(Copy) struct Term {
+    sheet: objc.Strong, scroll: objc.Strong,
+    watching: objc.Strong, // nil when the view is gone
+    pulling: objc.Strong,  // a drag past an edge scrolls on
+    drag: objc.Strong,
+    placing: bool,         // it is not the user who scrolls
+    spoken: objc.Strong, spoken_at: u64,
+}
+const TERM: objc.Kind<Term> = objc.kind("VeinTermView")
+@derive(Copy) struct Nothing { unused: u64 }
+const SCROLL: objc.Kind<Nothing> = objc.kind("VeinTermScroll")
+
+pub fn load() needs { host.mac.All, std.Unsafe } {
+    let s = SCROLL.begin(c"VeinTermScroll", mac.NSScrollView())
+    objc.Add.vo(s, c"scrollWheel:", { me, _, e => wheel(me, e) })
+    SCROLL.done(s)
+    let c = TERM.begin(c"VeinTermView", mac.NSView())
+    objc.adopt(c, c"VeinNative")
+    objc.adopt(c, c"VeinTerminal")
+    objc.adopt(c, c"NSTextInputClient")
+    objc.adopt(c, c"NSServicesMenuRequestor")
+    objc.adopt(c, c"NSUserInterfaceValidations")
+    objc.Add.or(c, c"initWithFrame:", { me, _, move r => made(me, r) })
+    objc.Add.v(c, c"veinGone", { me, _ => gone(me) })
+    objc.Add.b(c, c"isFlipped", { _, _ => true })
+    objc.Add.b(c, c"acceptsFirstResponder", { _, _ => true })
+    objc.Add.b(c, c"mouseDownCanMoveWindow", { _, _ => false })
+    host.Add.vd(c, c"veinSet:", { me, _, move r => set(me, r) })
+    objc.Add.vz(c, c"setFrameSize:", { me, _, move s => sized(me, s) })
+    objc.Add.v(c, c"viewDidChangeBackingProperties", { me, _ => backed(me) })
+    objc.Add.b(c, c"becomeFirstResponder", { me, _ => activity_soon(me); true })
+    objc.Add.b(c, c"resignFirstResponder", { me, _ => resigned(me) })
+    keys(c)
+    menus(c)
+    input(c)
+    pointer(c)
+    assistive(c)
+    TERM.done(c)
+    host.C.VeinOnNative(objc.lit(c"term"), TERM.find())
+}
+
+/// With nothing to scroll the wheel is for what is around the terminal.
+fn wheel(me: Option<objc.Id>, e: Option<objc.Id>) needs { host.mac.All, std.Unsafe } {
+    if mac.AppKit.frame(mac.AppKit.document_view(me)).h <= mac.AppKit.bounds(mac.AppKit.content_view(me)).h + 0.5 { mac.AppKit.scroll_wheel(mac.AppKit.next_responder(mac.AppKit.superview(me)), e) } else { mac.AppKit.super_scroll_wheel(me, SCROLL.cls(), e) }
+}
+
+pub fn is_terminal(v: Option<objc.Id>) -> bool needs { host.mac.All, std.Unsafe } { TERM.has(v) }
+pub fn sheet(me: Option<objc.Id>) -> Option<objc.Id> needs { host.mac.All, std.Unsafe } { TERM.state(me).sheet.get() }
+fn state(me: Option<objc.Id>) -> host.shared.term.Sheet needs { host.mac.All, std.Unsafe } { host.shared.term.at(sheet(me)) }
+fn text(me: Option<objc.Id>) -> Option<objc.Id> needs { host.mac.All, std.Unsafe } { host.shared.term.text(sheet(me)) }
+fn cursor(me: Option<objc.Id>) -> u64 needs { host.mac.All, std.Unsafe } { host.shared.term.cursor(sheet(me)) }
+fn shows(me: Option<objc.Id>) -> Option<objc.Id> needs { host.mac.All, std.Unsafe } { mac.AppKit.content_view(TERM.state(me).scroll.get()) }
+fn focused(me: Option<objc.Id>) -> bool needs { host.mac.All, std.Unsafe } { mac.AppKit.first_responder(mac.AppKit.window(me)) == me }
+
+fn made(it: Option<objc.Id>, r: objc.Rect) -> Option<objc.Id> needs { host.mac.All, std.Unsafe } {
+    let me = mac.AppKit.super_init_with_frame(it, TERM.cls(), r)
+    if me is .None { return me }
+    let rows = host.shared.term.make(me, false)
+    let s = objc.own(mac.AppKit.init_with_frame(objc.alloc(SCROLL.find()), mac.AppKit.bounds(me)))
+    mac.AppKit.set_draws_background(s, false)
+    mac.AppKit.set_has_vertical_scroller(s, true)
+    mac.AppKit.set_autohides_scrollers(s, true)
+    mac.AppKit.set_scroller_style(s, mac.NSScrollerStyleOverlay) // the others would take columns away
+    mac.AppKit.set_automatically_adjusts_content_insets(s, false)
+    mac.AppKit.set_vertical_scroll_elasticity(s, mac.NSScrollElasticityNone)
+    mac.AppKit.set_document_view(s, rows)
+    mac.AppKit.add_subview(me, s)
+    mac.AppKit.set_posts_bounds_changed_notifications(mac.AppKit.content_view(s), true)
+    let (kept_rows, kept, watching, weak) = (objc.strong(rows), objc.strong(s), objc.strong(objc.make(apple.NSMutableArray())), objc.weak(me))
+    TERM.edit(me, { mut t => t.sheet = kept_rows; t.scroll = kept; t.watching = watching })
+    watch(watching, mac.NSViewBoundsDidChangeNotification(), mac.AppKit.content_view(s), objc.many(objc.Many.vo({ _n => scrolled(weak.get()) })))
+    watch(watching, mac.NSWindowDidBecomeKeyNotification(), .None, objc.many(objc.Many.vo({ n => window_changed(weak.get(), n) })))
+    watch(watching, mac.NSWindowDidResignKeyNotification(), .None, objc.many(objc.Many.vo({ n => window_changed(weak.get(), n) })))
+    watch(watching, mac.NSPreferredScrollerStyleDidChangeNotification(), .None, objc.many(objc.Many.vo({ _n => overlay_soon(weak.get()) })))
+    me
+}
+fn center() -> Option<objc.Id> needs { host.mac.All } { apple.Foundation.default_center(apple.NSNotificationCenter()) }
+fn watch(all: objc.Strong, name: Option<objc.Id>, of: Option<objc.Id>, then: Option<objc.Block<fn(Option<objc.Id>) -> ()>>) needs { host.mac.All } {
+    apple.Foundation.add_object(all.get(), apple.Foundation.add_observer_for_name_object_queue_using_block(center(), name, of, .None, then))
+}
+fn window_changed(me: Option<objc.Id>, n: Option<objc.Id>) needs { host.mac.All, std.Unsafe } { if !(me is .None) && apple.Foundation.object(n) == mac.AppKit.window(me) { activity(me) } }
+fn overlay_soon(me: Option<objc.Id>) needs { host.mac.All, std.Unsafe } {
+    if me is .None { return }
+    let weak = objc.weak(TERM.state(me).scroll.get())
+    objc.on_main(objc.Once.v({ => mac.AppKit.set_scroller_style(weak.get(), mac.NSScrollerStyleOverlay) }))
+}
+fn gone(me: Option<objc.Id>) needs { host.mac.All, std.Unsafe } {
+    let all = TERM.state(me).watching.get()
+    for i in 0..apple.Foundation.count(all) { apple.Foundation.remove_observer(center(), apple.Foundation.object_at_index(all, i)) }
+    TERM.edit(me, { mut t => t.watching = objc.strong(.None) })
+    stop_pulling(me)
+}
+
+// What comes
+
+fn set(me: Option<objc.Id>, r: host.Reader) needs { host.mac.All, std.Unsafe } {
+    host.shared.term.set(sheet(me), r)
+    let weak = objc.weak(me)
+    host.C.VeinAfterCommit(objc.once(objc.Once.v({ => settle(weak.get()) })))
+}
+pub fn settle(me: Option<objc.Id>) needs { host.mac.All, std.Unsafe } {
+    if me is .None || TERM.state(me).watching.get() is .None { return }
+    let picked = host.shared.term.settle(sheet(me))
+    fit(me)
+    mac.AppKit.invalidate_character_coordinates(mac.AppKit.input_context(me))
+    if picked { mac.AppKit.NSAccessibilityPostNotification(me, mac.NSAccessibilitySelectedTextChangedNotification()) }
+    if !focused(me) || !mac.AppKit.is_voice_over_enabled(mac.AppKit.shared_workspace(mac.NSWorkspace())) { TERM.edit(me, { mut t => t.spoken = objc.strong(.None) }); return }
+    let (words, at, was) = (objc.strong(text(me)), cursor(me), TERM.state(me))
+    if !apple.Foundation.is_equal(words.get(), was.spoken.get()) { mac.AppKit.NSAccessibilityPostNotification(me, mac.NSAccessibilityValueChangedNotification()) }
+    if at != was.spoken_at && !picked { mac.AppKit.NSAccessibilityPostNotification(me, mac.NSAccessibilitySelectedTextChangedNotification()) }
+    TERM.edit(me, { mut t => t.spoken = words; t.spoken_at = at })
+}
+/// Whole rows only, so that a full screen has no piece of another line above it. What is left over is at the top.
+fn fit(me: Option<objc.Id>) needs { host.mac.All, std.Unsafe } {
+    let (b, rows, scroll) = (mac.AppKit.bounds(me), sheet(me), TERM.state(me).scroll.get())
+    let high = host.shared.term.fit(rows, objc.Size { w: b.w, h: b.h })
+    if high <= 0.0 { return }
+    TERM.edit(me, { mut t => t.placing = true })
+    let r = objc.Rect { x: 0.0, y: std.num.max(b.h - state(me).bottom - high, 0.0), w: b.w, h: high }
+    if r != mac.AppKit.frame(scroll) { mac.AppKit.set_frame(scroll, r) }
+    let (s, f) = (objc.Size { w: mac.AppKit.bounds(shows(me)).w, h: std.num.max(state(me).height(), high) }, mac.AppKit.frame(rows))
+    if s.w != f.w || s.h != f.h { mac.AppKit.set_frame_size(rows, s) }
+    let y = host.shared.term.wants(rows, high)
+    if y != mac.AppKit.bounds(shows(me)).y {
+        mac.AppKit.scroll_to_point(shows(me), objc.Point { x: 0.0, y })
+        mac.AppKit.reflect_scrolled_clip_view(scroll, shows(me))
+    }
+    TERM.edit(me, { mut t => t.placing = false })
+    host.shared.term.see(rows, mac.AppKit.bounds(shows(me)), false) // may bring the next batch
+}
+fn sized(me: Option<objc.Id>, s: objc.Size) needs { host.mac.All, std.Unsafe } { mac.AppKit.super_set_frame_size(me, TERM.cls(), s); if !(sheet(me) is .None) { fit(me) } }
+fn backed(me: Option<objc.Id>) needs { host.mac.All, std.Unsafe } { mac.AppKit.super_view_did_change_backing_properties(me, TERM.cls()); host.shared.term.redraw(sheet(me)) }
+fn scrolled(me: Option<objc.Id>) needs { host.mac.All, std.Unsafe } {
+    if me is .None || TERM.state(me).placing { return }
+    host.shared.term.see(sheet(me), mac.AppKit.bounds(shows(me)), true)
+    mac.AppKit.invalidate_character_coordinates(mac.AppKit.input_context(me))
+}
+
+fn activity(me: Option<objc.Id>) needs { host.mac.All, std.Unsafe } { if !(me is .None) { host.shared.term.set_active(sheet(me), mac.AppKit.is_key_window(mac.AppKit.window(me)) && focused(me)) } }
+fn activity_soon(me: Option<objc.Id>) needs { host.mac.All, std.Unsafe } { let weak = objc.weak(me); objc.on_main(objc.Once.v({ => activity(weak.get()) })) }
+fn resigned(me: Option<objc.Id>) -> bool needs { host.mac.All, std.Unsafe } {
+    if composes(me) { mac.AppKit.discard_marked_text(mac.AppKit.input_context(me)); host.shared.term.compose(sheet(me), objc.lit(c""), objc.Range { at: 0, len: 0 }) }
+    activity_soon(me)
+    true
+}
+
+// Keys
+
+fn keys(c: Option<objc.Id>) needs { host.mac.All, std.Unsafe } {
+    objc.Add.bo(c, c"veinNeeds:", { me, _, e => wanted(me, e) })
+    objc.Add.vo(c, c"keyDown:", { me, _, e => pressed(me, e) })
+    objc.Add.bo(c, c"performKeyEquivalent:", { me, _, e => equivalent(me, e) })
+    // The keys of text editing are the program's, which had them already.
+    objc.Add.vs(c, c"doCommandBySelector:", { _, _, _s => })
+}
+fn chord(e: Option<objc.Id>) -> Option<objc.Id> needs { host.mac.All } {
+    let (f, key) = (mac.AppKit.modifier_flags(e), mac.AppKit.characters_ignoring_modifiers(e))
+    let down = (if f & mac.NSEventModifierFlagShift != 0 { host.shared.term.SHIFT } else { 0 }) | (if f & mac.NSEventModifierFlagControl != 0 { host.shared.term.CONTROL } else { 0 })
+        | (if f & mac.NSEventModifierFlagOption != 0 { host.shared.term.OPTION } else { 0 }) | (if f & mac.NSEventModifierFlagCommand != 0 { host.shared.term.COMMAND } else { 0 })
+    let c = if apple.Foundation.length(key) > 0 { apple.Foundation.character_at_index(key, 0).to_u32() } else { 0 }
+    let name = named(c)
+    if name.len() > 0 { key = objc.ns(name) }
+    // Letters of another script stand for the Latin ones on their keys.
+    else if c > 0x7f && down & host.shared.term.CONTROL != 0 { key = mac.AppKit.characters_by_applying_modifiers(e, mac.NSEventModifierFlagCommand) }
+    host.shared.term.chord(down, key)
+}
+fn named(c: u32) -> str {
+    if c >= mac.NSF1FunctionKey && c <= mac.NSF12FunctionKey { return "f${c - mac.NSF1FunctionKey + 1}" }
+    match c {
+        0xF700 => "up", 0xF701 => "down", 0xF702 => "left", 0xF703 => "right",
+        0xF729 => "home", 0xF72B => "end", 0xF72C => "pageup", 0xF72D => "pagedown", 0xF728 => "forward",
+        0x7F => "delete", 13 | 3 => "return", 9 | 0x19 => "tab", 0x1B => "esc",
+        _ => "",
+    }
+}
+/// For `VeinKey` in keys.m: whether the terminal has something to do with a key, which nothing around it then gets.
+fn wanted(me: Option<objc.Id>, e: Option<objc.Id>) -> bool needs { host.mac.All, std.Unsafe } {
+    if !(chord(e) is .None) { return true }
+    let (s, f) = (mac.AppKit.characters_ignoring_modifiers(e), mac.AppKit.modifier_flags(e))
+    let c = if apple.Foundation.length(s) == 1 { apple.Foundation.character_at_index(apple.Foundation.lowercase_string(s), 0).to_u32() } else { 0 }
+    if f & mac.NSEventModifierFlagCommand != 0 { return c == 118 || c == 97 || (c == 99 && state(me).selects()) } // v, a and c
+    f & mac.NSEventModifierFlagControl == 0 && c >= 32 && c < mac.NSUpArrowFunctionKey
+}
+fn pressed(me: Option<objc.Id>, e: Option<objc.Id>) needs { host.mac.All, std.Unsafe } {
+    mac.AppKit.set_hidden_until_mouse_moves(mac.NSCursor(), true)
+    let k: Option<objc.Id> = if composes(me) { .None } else { chord(e) }
+    if k is .None { mac.AppKit.interpret_key_events(me, host.shared.system.small.one(e)) } else { host.shared.term.key(sheet(me), k) }
+}
+fn equivalent(me: Option<objc.Id>, e: Option<objc.Id>) -> bool needs { host.mac.All, std.Unsafe } {
+    let ours = focused(me) && !composes(me) && mac.AppKit.modifier_flags(e) & (mac.NSEventModifierFlagCommand | mac.NSEventModifierFlagControl) != 0
+    let k: Option<objc.Id> = if ours { chord(e) } else { .None }
+    if k is .None { return mac.AppKit.super_perform_key_equivalent(me, TERM.cls(), e) }
+    host.shared.term.key(sheet(me), k)
+    true
+}
+
+// The Edit menu and services
+
+fn menus(c: Option<objc.Id>) needs { host.mac.All, std.Unsafe } {
+    objc.Add.vo(c, c"copy:", { me, _, _s => host.shared.term.copy_selection(sheet(me)) })
+    objc.Add.vo(c, c"paste:", { me, _, _s => paste(me) })
+    objc.Add.vo(c, c"pasteAsPlainText:", { me, _, _s => paste(me) })
+    objc.Add.vo(c, c"selectAll:", { me, _, _s => host.shared.term.select_all(sheet(me)) })
+    objc.Add.bo(c, c"validateUserInterfaceItem:", { me, _, i => valid(me, i) })
+    objc.Add.oo(c, c"menuForEvent:", { me, _, e => menu(me, e) })
+    objc.Add.ooo(c, c"validRequestorForSendType:returnType:", { me, _, send, back => requestor(me, send, back) })
+    objc.Add.boo(c, c"writeSelectionToPasteboard:types:", { me, _, p, _types => write(me, p) })
+    objc.Add.bo(c, c"readSelectionFromPasteboard:", { me, _, p => read(me, p) })
+}
+fn board() -> Option<objc.Id> needs { host.mac.All } { mac.AppKit.general_pasteboard(mac.NSPasteboard()) }
+fn paste(me: Option<objc.Id>) needs { host.mac.All, std.Unsafe } { let _ = read(me, board()) }
+fn valid(me: Option<objc.Id>, i: Option<objc.Id>) -> bool needs { host.mac.All, std.Unsafe } {
+    let a = mac.AppKit.action(i)
+    if a == objc.sel(c"copy:") { return state(me).selects() }
+    if a == objc.sel(c"paste:") || a == objc.sel(c"pasteAsPlainText:") { return !(mac.AppKit.available_type_from_array(board(), host.shared.system.small.one(mac.NSPasteboardTypeString())) is .None) }
+    true
+}
+fn menu(me: Option<objc.Id>, e: Option<objc.Id>) -> Option<objc.Id> needs { host.mac.All, std.Unsafe } {
+    let _ = mac.AppKit.make_first_responder(mac.AppKit.window(me), me)
+    if !state(me).selects() { press(me, host.shared.term.DOWN, e, 2); press(me, host.shared.term.UP, e, 2) }
+    // AppKit's own words for them.
+    let (m, all) = (objc.make(mac.NSMenu()), mac.AppKit.item_array(mac.AppKit.default_menu(mac.NSTextView())))
+    for i in 0..apple.Foundation.count(all) {
+        let one = apple.Foundation.object_at_index(all, i)
+        let a = mac.AppKit.action(one)
+        if a == objc.sel(c"copy:") || a == objc.sel(c"paste:") { mac.AppKit.add_item(m, objc.own(apple.Foundation.copy(one))) }
+    }
+    m
+}
+fn requestor(me: Option<objc.Id>, send: Option<objc.Id>, back: Option<objc.Id>) -> Option<objc.Id> needs { host.mac.All, std.Unsafe } {
+    let plain = mac.NSPasteboardTypeString()
+    let sends = send is .None || (apple.Foundation.is_equal(send, plain) && state(me).selects())
+    let takes = back is .None || apple.Foundation.is_equal(back, plain)
+    if sends && takes && !(send is .None && back is .None) { me } else { mac.AppKit.super_valid_requestor_for_send_type_return_type(me, TERM.cls(), send, back) }
+}
+fn write(me: Option<objc.Id>, p: Option<objc.Id>) -> bool needs { host.mac.All, std.Unsafe } {
+    let _ = mac.AppKit.clear_contents(p)
+    mac.AppKit.set_string_for_type(p, part(me, host.shared.term.selection(sheet(me))), mac.NSPasteboardTypeString())
+}
+fn read(me: Option<objc.Id>, p: Option<objc.Id>) -> bool needs { host.mac.All, std.Unsafe } {
+    let s = mac.AppKit.string_for_type(p, mac.NSPasteboardTypeString())
+    host.shared.term.paste(sheet(me), s)
+    !(s is .None)
+}
+
+// Input methods. What is composed stays here, over the rows at the cursor, until it is typed.
+
+fn input(c: Option<objc.Id>) needs { host.mac.All, std.Unsafe } {
+    objc.Add.von(c, c"insertText:replacementRange:", { me, _, s, move _r => host.shared.term.typed(sheet(me), plain(s)) })
+    objc.Add.vonn(c, c"setMarkedText:selectedRange:replacementRange:", { me, _, s, move selected, move _r => mark(me, s, selected) })
+    objc.Add.v(c, c"unmarkText", { me, _ => unmark(me) })
+    objc.Add.b(c, c"hasMarkedText", { me, _ => composes(me) })
+    objc.Add.n(c, c"markedRange", { me, _ => marked(me) })
+    objc.Add.n(c, c"selectedRange", { me, _ => selected(me) })
+    objc.Add.o(c, c"validAttributesForMarkedText", { _, _ => apple.Foundation.array(apple.NSArray()) })
+    objc.Add.onc(c, c"attributedSubstringForProposedRange:actualRange:", { me, _, move r, actual => proposed(me, r, actual) })
+    objc.Add.up(c, c"characterIndexForPoint:", { me, _, move p => index_at(me, p) })
+    objc.Add.rnc(c, c"firstRectForCharacterRange:actualRange:", { me, _, move r, actual => first_rect(me, r, actual) })
+}
+fn plain(s: Option<objc.Id>) -> Option<objc.Id> needs { host.mac.All } { if objc.is_kind(s, apple.NSAttributedString()) { apple.Foundation.string(s) } else { s } }
+fn composes(me: Option<objc.Id>) -> bool needs { host.mac.All, std.Unsafe } { state(me).composes() }
+fn composed(me: Option<objc.Id>) -> Option<objc.Id> needs { host.mac.All, std.Unsafe } { state(me).composed.get() }
+fn mark(me: Option<objc.Id>, s: Option<objc.Id>, selected: objc.Range) needs { host.mac.All, std.Unsafe } {
+    host.shared.term.compose(sheet(me), plain(s), selected)
+    mac.AppKit.invalidate_character_coordinates(mac.AppKit.input_context(me))
+}
+fn unmark(me: Option<objc.Id>) needs { host.mac.All, std.Unsafe } { if composes(me) { host.shared.term.typed(sheet(me), composed(me)) } }
+fn marked(me: Option<objc.Id>) -> objc.Range needs { host.mac.All, std.Unsafe } { if composes(me) { objc.Range { at: cursor(me), len: apple.Foundation.length(composed(me)) } } else { objc.Range { at: objc.NOWHERE, len: 0 } } }
+fn selected(me: Option<objc.Id>) -> objc.Range needs { host.mac.All, std.Unsafe } {
+    if !composes(me) { return host.shared.term.selection(sheet(me)) }
+    let r = state(me).composed_at
+    objc.Range { at: cursor(me) + r.at, len: r.len }
+}
+fn tell_range(actual: u64, r: objc.Range) needs { std.Unsafe } { if actual != 0 { std.ffi.MutPtr.from_raw<objc.Range>(actual).write(r) } }
+/// In the text with what is composed in it.
+fn proposed(me: Option<objc.Id>, r: objc.Range, actual: u64) -> Option<objc.Id> needs { host.mac.All, std.Unsafe } {
+    let s = text(me)
+    if composes(me) { s = apple.Foundation.string_by_replacing_characters_in_range_with_string(s, objc.Range { at: cursor(me), len: 0 }, composed(me)) }
+    let n = apple.Foundation.length(s)
+    if r.at == objc.NOWHERE || r.at >= n { return .None }
+    let got = apple.Foundation.range_of_composed_character_sequences_for_range(s, objc.Range { at: r.at, len: std.num.min(r.len, n - r.at) })
+    tell_range(actual, got)
+    if got.len == 0 { .None } else { attributed(apple.Foundation.substring_with_range(s, got)) }
+}
+fn attributed(s: Option<objc.Id>) -> Option<objc.Id> needs { host.mac.All } { objc.own(apple.Foundation.init_with_string(objc.alloc(apple.NSAttributedString()), s)) }
+fn index_at(me: Option<objc.Id>, p: objc.Point) -> u64 needs { host.mac.All, std.Unsafe } {
+    host.shared.term.place_at(sheet(me), mac.AppKit.convert_point_from_view(sheet(me), mac.AppKit.convert_point_from_screen(mac.AppKit.window(me), p), .None))
+}
+fn on_screen(me: Option<objc.Id>, r: objc.Rect) -> objc.Rect needs { host.mac.All, std.Unsafe } { mac.AppKit.convert_rect_to_screen(mac.AppKit.window(me), mac.AppKit.convert_rect_to_view(sheet(me), r, .None)) }
+fn first_rect(me: Option<objc.Id>, r: objc.Range, actual: u64) -> objc.Rect needs { host.mac.All, std.Unsafe } {
+    tell_range(actual, r)
+    let c = cursor(me)
+    let at = if r.at == objc.NOWHERE { c } else { r.at }
+    let box = objc.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+    if at == c || composes(me) { box = host.shared.term.cursor_box(sheet(me), at - std.num.min(at, c)) }
+    else { let all = host.shared.term.boxes(sheet(me), r); if all.len() > 0 { box = all[0] } }
+    if box.w <= 0.0 || box.h <= 0.0 { box = host.shared.term.cursor_box(sheet(me), 0) }
+    on_screen(me, box)
+}
+
+// The pointer
+
+fn pointer(c: Option<objc.Id>) needs { host.mac.All, std.Unsafe } {
+    objc.Add.op(c, c"hitTest:", { me, _, move p => hit(me, p) })
+    objc.Add.vo(c, c"scrollWheel:", { me, _, e => mac.AppKit.scroll_wheel(TERM.state(me).scroll.get(), e) })
+    objc.Add.vo(c, c"mouseDown:", { me, _, e => down(me, e) })
+    objc.Add.vo(c, c"mouseDragged:", { me, _, e => dragged(me, e) })
+    objc.Add.vo(c, c"mouseUp:", { me, _, e => up(me, e) })
+}
+fn hit(me: Option<objc.Id>, p: objc.Point) -> Option<objc.Id> needs { host.mac.All, std.Unsafe } {
+    let v = mac.AppKit.super_hit_test(me, TERM.cls(), p)
+    if v is .None || objc.is_kind(v, mac.NSScroller()) { v } else { me }
+}
+fn press(me: Option<objc.Id>, phase: u32, e: Option<objc.Id>, clicks: i64) needs { host.mac.All, std.Unsafe } {
+    host.shared.term.press(sheet(me), phase, mac.AppKit.convert_point_from_view(sheet(me), mac.AppKit.location_in_window(e), .None), std.num.max(clicks, 1).to_u32(), mac.AppKit.modifier_flags(e) & mac.NSEventModifierFlagShift != 0)
+}
+fn down(me: Option<objc.Id>, e: Option<objc.Id>) needs { host.mac.All, std.Unsafe } {
+    if mac.AppKit.modifier_flags(e) & mac.NSEventModifierFlagControl != 0 { return } // AppKit asked for the menu
+    if composes(me) && mac.AppKit.handle_event(mac.AppKit.input_context(me), e) { return }
+    if !focused(me) { let _ = mac.AppKit.make_first_responder(mac.AppKit.window(me), me) }
+    press(me, host.shared.term.DOWN, e, mac.AppKit.click_count(e))
+}
+fn stop_pulling(me: Option<objc.Id>) needs { host.mac.All, std.Unsafe } {
+    apple.Foundation.invalidate(TERM.state(me).pulling.get())
+    TERM.edit(me, { mut t => t.pulling = objc.strong(.None) })
+}
+fn dragged(me: Option<objc.Id>, e: Option<objc.Id>) needs { host.mac.All, std.Unsafe } {
+    let kept = objc.strong(e)
+    TERM.edit(me, { mut t => t.drag = kept })
+    press(me, host.shared.term.MOVED, e, 1)
+    let t = TERM.state(me)
+    let y = mac.AppKit.convert_point_from_view(t.scroll.get(), mac.AppKit.location_in_window(e), .None).y
+    let out = y < 0.0 || y > mac.AppKit.bounds(t.scroll.get()).h
+    if out == !(t.pulling.get() is .None) { return }
+    stop_pulling(me)
+    if !out { return }
+    let weak = objc.weak(me)
+    let timer = apple.Foundation.timer_with_time_interval_repeats_block(apple.NSTimer(), 0.04, true, objc.many(objc.Many.vo({ _t => pull(weak.get()) })))
+    let held = objc.strong(timer)
+    TERM.edit(me, { mut t => t.pulling = held })
+    apple.Foundation.add_timer_for_mode(apple.Foundation.main_run_loop(apple.NSRunLoop()), timer, apple.NSRunLoopCommonModes())
+}
+fn pull(me: Option<objc.Id>) needs { host.mac.All, std.Unsafe } {
+    if me is .None { return }
+    if mac.AppKit.pressed_mouse_buttons(mac.NSEvent()) & 1 == 0 { stop_pulling(me); return }
+    let e = TERM.state(me).drag.get()
+    if mac.AppKit.autoscroll(sheet(me), e) { press(me, host.shared.term.MOVED, e, 1) }
+}
+fn up(me: Option<objc.Id>, e: Option<objc.Id>) needs { host.mac.All, std.Unsafe } {
+    stop_pulling(me)
+    TERM.edit(me, { mut t => t.drag = objc.strong(.None) })
+    press(me, host.shared.term.UP, e, 1)
+}
+
+// Assistive technology
+
+fn assistive(c: Option<objc.Id>) needs { host.mac.All, std.Unsafe } {
+    objc.Add.b(c, c"isAccessibilityElement", { _, _ => true })
+    objc.Add.o(c, c"accessibilityRole", { _, _ => mac.NSAccessibilityTextAreaRole() })
+    objc.Add.o(c, c"accessibilityChildren", { _, _ => apple.Foundation.array(apple.NSArray()) })
+    objc.Add.b(c, c"isAccessibilityFocused", { me, _ => focused(me) })
+    objc.Add.vb(c, c"setAccessibilityFocused:", { me, _, on => if on { host.mac.C.VeinFocusOn(me) } })
+    objc.Add.o(c, c"accessibilityValue", { me, _ => text(me) })
+    objc.Add.i(c, c"accessibilityNumberOfCharacters", { me, _ => apple.Foundation.length(text(me)).to_i64() })
+    objc.Add.o(c, c"accessibilitySelectedText", { me, _ => part(me, host.shared.term.selection(sheet(me))) })
+    objc.Add.vo(c, c"setAccessibilitySelectedText:", { me, _, s => host.shared.term.typed(sheet(me), s) })
+    objc.Add.n(c, c"accessibilitySelectedTextRange", { me, _ => host.shared.term.selection(sheet(me)) })
+    objc.Add.vn(c, c"setAccessibilitySelectedTextRange:", { me, _, move r => host.shared.term.select(sheet(me), within(me, r)) })
+    objc.Add.i(c, c"accessibilityInsertionPointLineNumber", { me, _ => line_at(me, cursor(me)) })
+    objc.Add.n(c, c"accessibilityVisibleCharacterRange", { me, _ => visible(me) })
+    objc.Add.ii(c, c"accessibilityLineForIndex:", { me, _, i => line_at(me, std.num.max(i, 0).to_u64()) })
+    objc.Add.ni(c, c"accessibilityRangeForLine:", { me, _, line => host.shared.term.range_of_line(sheet(me), std.num.max(line, 0).to_u64()) })
+    objc.Add.on(c, c"accessibilityStringForRange:", { me, _, move r => part(me, r) })
+    objc.Add.on(c, c"accessibilityAttributedStringForRange:", { me, _, move r => attributed(part(me, r)) })
+    objc.Add.np(c, c"accessibilityRangeForPosition:", { me, _, move p => objc.Range { at: index_at(me, p), len: 0 } })
+    objc.Add.ni(c, c"accessibilityRangeForIndex:", { me, _, i => within(me, objc.Range { at: std.num.max(i, 0).to_u64(), len: 1 }) })
+    objc.Add.rn(c, c"accessibilityFrameForRange:", { me, _, move r => frame_of(me, r) })
+}
+fn line_at(me: Option<objc.Id>, place: u64) -> i64 needs { host.mac.All, std.Unsafe } { host.shared.term.line_at(sheet(me), place).to_i64() }
+fn within(me: Option<objc.Id>, r: objc.Range) -> objc.Range needs { host.mac.All, std.Unsafe } {
+    let all = apple.Foundation.length(text(me))
+    let from = std.num.min(r.at, all)
+    objc.Range { at: from, len: std.num.min(r.len, all - from) }
+}
+fn part(me: Option<objc.Id>, r: objc.Range) -> Option<objc.Id> needs { host.mac.All, std.Unsafe } { apple.Foundation.substring_with_range(text(me), within(me, r)) }
+fn visible(me: Option<objc.Id>) -> objc.Range needs { host.mac.All, std.Unsafe } {
+    let s = state(me).seen
+    let from = host.shared.term.place_at(sheet(me), objc.Point { x: 0.0, y: s.y + 1.0 })
+    objc.Range { at: from, len: std.num.max(host.shared.term.place_at(sheet(me), objc.Point { x: 1e6, y: s.y + s.h - 1.0 }), from) - from }
+}
+fn frame_of(me: Option<objc.Id>, r: objc.Range) -> objc.Rect needs { host.mac.All, std.Unsafe } {
+    let all = host.shared.term.boxes(sheet(me), within(me, r))
+    if all.len() == 0 { objc.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 } } else { on_screen(me, host.shared.term.around(all)) }
+}

@@ -1,0 +1,283 @@
+/// WebSockets and server-sent events. Both live as long as their source.
+namespace host.shared.system.socket
+
+const ON_OPEN: u32 = 3210
+const ON_WORDS: u32 = 3211
+const ON_BYTES: u32 = 3212
+const ON_CLOSED: u32 = 3213
+const ON_BROKEN: u32 = 3214
+const ON_STREAM: u32 = 3220
+const ON_EVENT: u32 = 3221
+const ON_STREAM_LOST: u32 = 3222
+
+/// `every` and `answer` are the milliseconds between pings, and until one counts as unanswered; `heard` counts what came.
+@derive(Copy) struct Socket { priv slot: u32, priv every: u32, priv answer: u32, priv open: bool, priv over: bool, priv heard: u64, priv session: objc.Strong, priv task: objc.Strong }
+const SOCKET: objc.Kind<Socket> = objc.kind("VeinSocket")
+const SOCKETS: objc.Fixed<objc.Strong> = objc.fixed("shared.system.socket.all")
+
+/// The line that is being read and the event it belongs to.
+@derive(Copy) struct Events {
+    priv slot: u32, priv retry: u32, priv over: bool, priv cr: bool, priv begun: bool, priv request: objc.Strong, priv fetch: objc.Strong,
+    priv line: objc.Strong, priv data: objc.Strong, priv name: objc.Strong, priv last: objc.Strong
+}
+const EVENTS: objc.Kind<Events> = objc.kind("VeinEvents")
+
+pub fn load() needs { host.side.All, std.Unsafe } {
+    let c = SOCKET.begin(c"VeinSocket", objc.NSObject())
+    objc.adopt(c, c"NSURLSessionWebSocketDelegate")
+    objc.Add.vooo(c, c"URLSession:webSocketTask:didOpenWithProtocol: v@:@@@", { me, _, _s, _t, _p => opened(me) })
+    objc.Add.vooio(c, c"URLSession:webSocketTask:didCloseWithCode:reason: v@:@@q@", { me, _, _s, _t, code, reason => closed(me, code, reason) })
+    objc.Add.vooo(c, c"URLSession:task:didCompleteWithError: v@:@@@", { me, _, _s, _t, e => lost(me, e) })
+    SOCKET.done(c)
+    EVENTS.done(EVENTS.begin(c"VeinEvents", objc.NSObject()))
+    SOCKETS.set(objc.strong(apple.Foundation.strong_to_weak_objects_map_table(apple.NSMapTable())))
+    host.C.VeinOnSource(objc.lit(c"socket"), objc.many(host.Make.okd({ slot, move a => socket(slot, a) })))
+    host.C.VeinOnCall(objc.lit(c"socket.send"), objc.many(host.Make.vkd({ _request, move a => send(a) })))
+    host.C.VeinOnCall(objc.lit(c"socket.close"), objc.many(host.Make.vkd({ _request, move a => close(a) })))
+    host.C.VeinOnSource(objc.lit(c"events"), objc.many(host.Make.okd({ slot, move a => events(slot, a) })))
+}
+
+// WebSocket
+
+fn socket(slot: u32, args: host.Reader) -> Option<objc.Id> needs { host.side.All, std.Unsafe } {
+    let a = args
+    let (key, url) = (host.C.VrStr(mut a), host.C.VrStr(mut a))
+    let q = host.shared.system.http.request(url, host.C.VrPairs(mut a), host.shared.system.small.both(host.shared.system.small.one(objc.lit(c"ws")), objc.lit(c"wss")))
+    let _ = host.C.VrU32(mut a) // `again`
+    let (every, answer, me) = (host.C.VrU32(mut a), host.C.VrU32(mut a), SOCKET.make())
+    SOCKET.edit(me, { mut s => s.slot = slot; s.every = every; s.answer = if answer == 0 { 10000 } else { answer } })
+    if q is .None { lost(me, host.shared.system.small.wrong(objc.lit(c"vein"), 1, host.shared.system.small.join(objc.lit(c"not a socket's address: "), url))); return .None }
+    apple.Foundation.set_object_for_key(SOCKETS.get().get(), me, key)
+    start(me, q)
+    let kept = objc.strong(me)
+    objc.object(objc.many(objc.Many.v({ => leave(kept.get()) })))
+}
+fn leave(me: Option<objc.Id>) needs { host.side.All, std.Unsafe } {
+    let s = SOCKET.state(me)
+    if s.over { return }
+    SOCKET.edit(me, { mut s => s.over = true })
+    apple.Foundation.cancel_with_close_code_reason(s.task.get(), apple.NSURLSessionWebSocketCloseCodeNormalClosure, .None)
+    apple.Foundation.finish_tasks_and_invalidate(s.session.get())
+}
+fn start(me: Option<objc.Id>, q: Option<objc.Id>) needs { host.side.All, std.Unsafe } {
+    let session = apple.Foundation.session_with_configuration_delegate_delegate_queue(apple.NSURLSession(), apple.Foundation.default_session_configuration(apple.NSURLSessionConfiguration()), me, apple.Foundation.main_queue(apple.NSOperationQueue()))
+    let task = apple.Foundation.web_socket_task_with_request(session, q)
+    SOCKET.edit(me, { mut s => s.session = objc.strong(session); s.task = objc.strong(task) })
+    apple.Foundation.set_maximum_message_size(task, 8388608)
+    apple.Foundation.resume(task)
+    listen(me)
+    let weak = objc.weak(me)
+    objc.after(30.0, objc.Once.v({ => late(weak.get()) }))
+}
+fn late(me: Option<objc.Id>) needs { host.side.All, std.Unsafe } { if !(me is .None) && !SOCKET.state(me).open { lost(me, silent(c"the server did not answer")) } }
+fn silent(words: std.ffi.CStr) -> Option<objc.Id> needs { host.side.All, std.Unsafe } { host.shared.system.small.wrong(apple.NSURLErrorDomain(), apple.NSURLErrorTimedOut, objc.lit(words)) }
+fn listen(me: Option<objc.Id>) needs { host.side.All, std.Unsafe } {
+    let weak = objc.weak(me)
+    apple.Foundation.receive_message_with_completion_handler(SOCKET.state(me).task.get(), objc.once(objc.Once.voo({ m, _e => came(weak, m) })))
+}
+/// On a queue of the session's.
+fn came(weak: objc.Weak, m: Option<objc.Id>) needs { host.side.All, std.Unsafe } { let kept = objc.strong(m); objc.on_main(objc.Once.v({ => got(weak.get(), kept.get()) })) }
+fn got(me: Option<objc.Id>, m: Option<objc.Id>) needs { host.side.All, std.Unsafe } {
+    if me is .None || m is .None || SOCKET.state(me).over { return } // the delegate hears why
+    SOCKET.edit(me, { mut s => s.heard += 1 })
+    let slot = SOCKET.state(me).slot
+    if apple.Foundation.type_(m) == apple.NSURLSessionWebSocketMessageTypeString { host.C.VeinEmit(slot, ON_WORDS, 0.0, host.shared.system.small.utf8(apple.Foundation.string(m))) }
+    else { host.C.VeinEmit(slot, ON_BYTES, 0.0, apple.Foundation.data(m)) }
+    if !SOCKET.state(me).over { listen(me) }
+}
+
+/// Pings once `every` has passed. Its blocks know this socket alone, so what they find out never reaches one that took
+/// its place.
+fn ping_later(me: Option<objc.Id>) needs { host.side.All, std.Unsafe } {
+    let every = SOCKET.state(me).every
+    if every == 0 { return }
+    let weak = objc.weak(me)
+    objc.after(every.to_f64() / 1000.0, objc.Once.v({ => ping(weak.get()) }))
+}
+fn clock() -> u64 needs { host.side.All } { apple.C.clock_gettime_nsec_np(apple._CLOCK_MONOTONIC_RAW) }
+fn ping(me: Option<objc.Id>) needs { host.side.All, std.Unsafe } {
+    if me is .None || SOCKET.state(me).over { return }
+    let s = SOCKET.state(me)
+    let (before, due, weak) = (s.heard, clock() + s.answer.to_u64() * 1000000, objc.weak(me))
+    // Why a ping could not be sent, the delegate hears.
+    apple.Foundation.send_ping_with_pong_receive_handler(s.task.get(), objc.many(objc.Many.vo({ e => ponged(weak, e) })))
+    objc.after(s.answer.to_f64() / 1000.0, objc.Once.v({ => pinged(weak.get(), before, due) }))
+}
+fn ponged(weak: objc.Weak, e: Option<objc.Id>) needs { host.side.All, std.Unsafe } { if e is .None { objc.on_main(objc.Once.v({ => count(weak.get()) })) } }
+fn count(me: Option<objc.Id>) needs { host.side.All, std.Unsafe } { if !(me is .None) { SOCKET.edit(me, { mut s => s.heard += 1 }) } }
+fn pinged(me: Option<objc.Id>, before: u64, due: u64) needs { host.side.All, std.Unsafe } {
+    if me is .None || SOCKET.state(me).over { return }
+    if SOCKET.state(me).heard != before { ping_later(me); return }
+    // The device or the app slept meanwhile: the answer may be waiting to be read.
+    if clock() > due + 1000000000 { ping(me); return }
+    lost(me, silent(c"the other side does not answer"))
+}
+
+fn lost(me: Option<objc.Id>, e: Option<objc.Id>) needs { host.side.All, std.Unsafe } {
+    if me is .None || SOCKET.state(me).over { return }
+    end(me)
+    let (d, words) = (host.C.VeinBytes(), apple.Foundation.localized_description(e))
+    host.C.VwU32(d, host.C.VeinOutcome(e).to_u32())
+    host.C.VwStr(d, if words is .None { objc.lit(c"the connection ended") } else { words })
+    host.C.VeinEmit(SOCKET.state(me).slot, ON_BROKEN, 0.0, d)
+}
+fn end(me: Option<objc.Id>) needs { host.side.All, std.Unsafe } {
+    SOCKET.edit(me, { mut s => s.over = true })
+    apple.Foundation.invalidate_and_cancel(SOCKET.state(me).session.get()) // it holds its delegate until then
+}
+fn opened(me: Option<objc.Id>) needs { host.side.All, std.Unsafe } {
+    if SOCKET.state(me).over { return }
+    SOCKET.edit(me, { mut s => s.open = true })
+    ping_later(me)
+    host.C.VeinEmit(SOCKET.state(me).slot, ON_OPEN, 0.0, .None)
+}
+fn closed(me: Option<objc.Id>, code: i64, reason: Option<objc.Id>) needs { host.side.All, std.Unsafe } {
+    if SOCKET.state(me).over { return }
+    end(me)
+    let d = host.C.VeinBytes()
+    host.C.VwU32(d, if code != 0 { code.to_u32() } else { 1005 })
+    host.C.VwData(d, reason)
+    host.C.VeinEmit(SOCKET.state(me).slot, ON_CLOSED, 0.0, d)
+}
+
+fn send(args: host.Reader) needs { host.side.All, std.Unsafe } {
+    let a = args
+    let me = apple.Foundation.object_for_key(SOCKETS.get().get(), host.C.VrStr(mut a))
+    let new = objc.alloc(apple.NSURLSessionWebSocketMessage())
+    let m = objc.own(if host.C.VrBool(mut a) { apple.Foundation.init_with_data(new, host.C.VrData(mut a)) } else { apple.Foundation.init_with_string(new, host.C.VrStr(mut a)) })
+    if me is .None || SOCKET.state(me).over { return }
+    let kept = objc.strong(me)
+    apple.Foundation.send_message_completion_handler(SOCKET.state(me).task.get(), m, objc.once(objc.Once.vo({ e => sent(kept, e) })))
+}
+fn sent(me: objc.Strong, e: Option<objc.Id>) needs { host.side.All, std.Unsafe } {
+    if e is .None { return }
+    let why = objc.strong(e)
+    objc.on_main(objc.Once.v({ => lost(me.get(), why.get()) }))
+}
+fn close(args: host.Reader) needs { host.side.All, std.Unsafe } {
+    let a = args
+    let me = apple.Foundation.object_for_key(SOCKETS.get().get(), host.C.VrStr(mut a))
+    let code = host.C.VrU32(mut a)
+    if me is .None || SOCKET.state(me).over { return }
+    apple.Foundation.cancel_with_close_code_reason(SOCKET.state(me).task.get(), code.to_i64(), host.shared.system.small.utf8(host.C.VrStr(mut a)))
+}
+
+// Server-sent events
+
+fn events(slot: u32, args: host.Reader) -> Option<objc.Id> needs { host.side.All, std.Unsafe } {
+    let a = args
+    let (me, url) = (EVENTS.make(), host.C.VrStr(mut a))
+    let q = host.shared.system.http.request(url, host.C.VrPairs(mut a), host.shared.system.http.web())
+    EVENTS.edit(me, { mut s => s.slot = slot; s.request = objc.strong(q) })
+    if q is .None { stream_lost(me, host.FAILED, host.shared.system.small.join(objc.lit(c"not a web address: "), url), false); return .None }
+    stream(me)
+    let kept = objc.strong(me)
+    objc.object(objc.many(objc.Many.v({ => stream_leave(kept.get()) })))
+}
+fn stream_leave(me: Option<objc.Id>) needs { host.side.All, std.Unsafe } { EVENTS.edit(me, { mut s => s.over = true }); host.shared.system.http.drop(EVENTS.state(me).fetch.get()) }
+fn stream(me: Option<objc.Id>) needs { host.side.All, std.Unsafe } {
+    let s = EVENTS.state(me)
+    let q = objc.own(apple.Foundation.mutable_copy(s.request.get()))
+    apple.Foundation.set_timeout_interval(q, 86400.0) // a quiet stream is not a dead one
+    apple.Foundation.set_cache_policy(q, apple.NSURLRequestReloadIgnoringLocalCacheData)
+    apple.Foundation.set_value_for_http_header_field(q, objc.lit(c"text/event-stream"), objc.lit(c"Accept"))
+    if apple.Foundation.length(s.last.get()) > 0 { apple.Foundation.set_value_for_http_header_field(q, s.last.get(), objc.lit(c"Last-Event-ID")) }
+    let (f, line, data) = (host.shared.system.http.make(q, false), objc.make(apple.NSMutableData()), objc.make(apple.NSMutableData()))
+    EVENTS.edit(me, { mut s =>
+        s.line = objc.strong(line); s.data = objc.strong(data); s.name = objc.strong(.None); s.cr = false; s.begun = false; s.fetch = objc.strong(f)
+        if s.retry == 0 { s.retry = 3000 }
+    })
+    let (weak, of) = (objc.weak(me), objc.weak(f))
+    host.shared.system.http.hear(f, objc.many(objc.Many.v({ => stream_head(weak.get(), of.get()) })), objc.many(objc.Many.vouu({ bytes, _got, _all => read(weak.get(), bytes) })), objc.once(objc.Once.vo({ e => stream_end(weak.get(), e) })))
+    host.shared.system.http.start(f)
+}
+fn stream_head(me: Option<objc.Id>, f: Option<objc.Id>) needs { host.side.All, std.Unsafe } {
+    if me is .None { return }
+    let r = host.shared.system.http.response(f)
+    let status = apple.Foundation.status_code(r)
+    // Any other answer ends the stream for good.
+    if status != 200 || objc.words(apple.Foundation.lowercase_string(apple.Foundation.mime_type(r))) != "text/event-stream" { stream_lost(me, host.FAILED, objc.ns("no event stream, but status ${status}"), false) }
+    else { host.C.VeinEmit(EVENTS.state(me).slot, ON_STREAM, 0.0, .None) }
+}
+fn stream_end(me: Option<objc.Id>, e: Option<objc.Id>) needs { host.side.All, std.Unsafe } {
+    let words = apple.Foundation.localized_description(e)
+    stream_lost(me, if e is .None { host.FAILED } else { host.C.VeinOutcome(e) }, if words is .None { objc.lit(c"the server ended the stream") } else { words }, true)
+}
+fn stream_lost(me: Option<objc.Id>, why: i32, words: Option<objc.Id>, again: bool) needs { host.side.All, std.Unsafe } {
+    if me is .None || EVENTS.state(me).over { return }
+    host.shared.system.http.drop(EVENTS.state(me).fetch.get())
+    EVENTS.edit(me, { mut s => s.over = !again })
+    let s = EVENTS.state(me)
+    if again {
+        let weak = objc.weak(me)
+        objc.after(s.retry.to_f64() / 1000.0, objc.Once.v({ => stream_again(weak.get()) }))
+    }
+    let d = host.C.VeinBytes()
+    host.C.VwU32(d, why.to_u32())
+    host.C.VwU32(d, if again { s.retry } else { 0 })
+    host.C.VwStr(d, words)
+    host.C.VeinEmit(s.slot, ON_STREAM_LOST, 0.0, d)
+}
+fn stream_again(me: Option<objc.Id>) needs { host.side.All, std.Unsafe } { if !(me is .None) && !EVENTS.state(me).over { stream(me) } }
+
+fn read(me: Option<objc.Id>, bytes: Option<objc.Id>) needs { host.side.All, std.Unsafe } {
+    if me is .None { return }
+    let (b, at, from) = (objc.bytes(bytes), apple.Foundation.bytes(bytes), 0u64)
+    for i in 0..=b.len() {
+        let end = i < b.len() && (b[i] == '\n' || b[i] == '\r')
+        if !end && i < b.len() { continue }
+        let line = EVENTS.state(me).line.get()
+        apple.Foundation.append_bytes_length(line, at + from, i - from)
+        from = i + 1
+        if !end { return }
+        let half = b[i] == '\n' && EVENTS.state(me).cr && apple.Foundation.length(line) == 0 // the second half of "\r\n"
+        let cr = b[i] == '\r'
+        EVENTS.edit(me, { mut s => s.cr = cr })
+        if !half { read_line(me) }
+        if EVENTS.state(me).over { return }
+    }
+}
+/// The text of a part of the line.
+fn part(line: Option<objc.Id>, at: u64, n: u64) -> Option<objc.Id> needs { host.side.All } { host.C.VeinString(apple.Foundation.bytes(line) + at, n.to_u32()) }
+fn read_line(me: Option<objc.Id>) needs { host.side.All, std.Unsafe } {
+    let (s, fresh) = (EVENTS.state(me), objc.make(apple.NSMutableData()))
+    let line = s.line.get()
+    EVENTS.edit(me, { mut s => s.line = objc.strong(fresh); s.begun = true })
+    let b = objc.bytes(line)
+    if !s.begun && b.len() >= 3 && b[0] == 0xef && b[1] == 0xbb && b[2] == 0xbf {
+        line = apple.Foundation.subdata_with_range(line, objc.Range { at: 3, len: b.len() - 3 })
+        b = objc.bytes(line)
+    }
+    if b.len() == 0 { event(me); return }
+    let n: u64 = 0
+    while n < b.len() && b[n] != ':' { n += 1 }
+    let at = if n < b.len() { n + 1 } else { n }
+    if at < b.len() && b[at] == ' ' { at += 1 }
+    let field = objc.words(part(line, 0, n))
+    if field == "data" {
+        apple.Foundation.append_bytes_length(s.data.get(), apple.Foundation.bytes(line) + at, b.len() - at)
+        apple.Foundation.append_data(s.data.get(), objc.data(b"\n"))
+        return
+    }
+    let value = part(line, at, b.len() - at)
+    if field == "event" { EVENTS.edit(me, { mut s => s.name = objc.strong(value) }) }
+    else if field == "id" { EVENTS.edit(me, { mut s => s.last = objc.strong(value) }) }
+    else if field == "retry" {
+        let ms = apple.Foundation.int_value(value)
+        if ms > 0 { EVENTS.edit(me, { mut s => s.retry = ms.to_u32() }) }
+    }
+}
+/// An empty line ends an event.
+fn event(me: Option<objc.Id>) needs { host.side.All, std.Unsafe } {
+    let (s, fresh) = (EVENTS.state(me), objc.make(apple.NSMutableData()))
+    let data = s.data.get()
+    EVENTS.edit(me, { mut s => s.data = objc.strong(fresh); s.name = objc.strong(.None) })
+    let n = apple.Foundation.length(data)
+    if n == 0 { return }
+    apple.Foundation.set_length(data, n - 1) // the last line's end
+    let d = host.C.VeinBytes()
+    host.C.VwStr(d, if apple.Foundation.length(s.name.get()) > 0 { s.name.get() } else { objc.lit(c"message") })
+    host.C.VwStr(d, if s.last.get() is .None { objc.lit(c"") } else { s.last.get() })
+    host.C.VwData(d, data)
+    host.C.VeinEmit(s.slot, ON_EVENT, 0.0, d)
+}

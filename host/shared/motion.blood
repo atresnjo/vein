@@ -1,0 +1,1500 @@
+/// Motion of a node: how its frame, colors and opacity get from one value to the next, its transform, how it comes and
+/// goes, and what a clock, a scroll view or a drag drives. host/mac/motion.blood, host/ios/motion.blood
+namespace host.shared.motion
+
+// What a motion is for.
+const FRAME: u32 = 1
+const COLOR: u32 = 2
+const OPACITY: u32 = 4
+const TRANSFORM: u32 = 8
+/// How a motion runs: 1 along a curve, 2 as a spring.
+const CURVE: u32 = 1
+const SPRING: u32 = 2
+
+@derive(Copy) @repr(C) pub struct Motion { pub what: u32, pub kind: u32, pub a: f64, pub b: f64, pub c: f64, pub d: f64, pub secs: f64, pub delay: f64 }
+/// `back` is of a node that hides it.
+@derive(Copy) @repr(C) struct Pose { x: f64, y: f64, sx: f64, sy: f64, turn: f64, ox: f64, oy: f64, rx: f64, ry: f64, kx: f64, ky: f64, back: bool }
+const REST: Pose = Pose { x: 0.0, y: 0.0, sx: 1.0, sy: 1.0, turn: 0.0, ox: 0.5, oy: 0.5, rx: 0.0, ry: 0.0, kx: 0.0, ky: 0.0, back: false }
+const STILL: Motion = Motion { what: 0, kind: 0, a: 0.0, b: 0.0, c: 0.0, d: 0.0, secs: 0.0, delay: 0.0 }
+const SPRINGY: Motion = Motion { what: 15, kind: SPRING, a: 0.35, b: 0.0, c: 0.0, d: 0.0, secs: 0.0, delay: 0.0 }
+const FADE: Motion = Motion { what: 15, kind: CURVE, a: 0.42, b: 0.0, c: 0.58, d: 1.0, secs: 0.16, delay: 0.0 }
+
+// The properties of a layer that move, and the keys of their animations.
+@derive(Copy, Eq) enum Path { X, Y, W, H, Transform, Opacity, Fill, Edge, Text }
+
+fn name(p: Path) -> Option<objc.Id> needs { host.side.All, std.Unsafe } {
+    match p {
+        .X => objc.lit(c"position.x"), .Y => objc.lit(c"position.y"), .W => objc.lit(c"bounds.size.width"), .H => objc.lit(c"bounds.size.height"),
+        .Transform => objc.lit(c"transform"), .Opacity => objc.lit(c"opacity"), .Fill => objc.lit(c"backgroundColor"), .Edge => objc.lit(c"borderColor"), .Text => objc.lit(c"text"),
+    }
+}
+/// The node's own motion.
+fn moving(p: Path) -> Option<objc.Id> needs { host.side.All, std.Unsafe } {
+    match p {
+        .X => objc.lit(c"vein.position.x"), .Y => objc.lit(c"vein.position.y"), .W => objc.lit(c"vein.bounds.size.width"), .H => objc.lit(c"vein.bounds.size.height"),
+        .Transform => objc.lit(c"vein.transform"), .Opacity => objc.lit(c"vein.opacity"), .Fill => objc.lit(c"vein.backgroundColor"), .Edge => objc.lit(c"vein.borderColor"), .Text => objc.lit(c"vein.text"),
+    }
+}
+/// What a drive makes of it.
+fn driven(p: Path) -> Option<objc.Id> needs { host.side.All, std.Unsafe } {
+    match p { .Transform => objc.lit(c"drive.transform"), .Opacity => objc.lit(c"drive.opacity"), .Fill => objc.lit(c"drive.backgroundColor"), _ => objc.lit(c"drive.borderColor") }
+}
+/// What still moves by itself under or in a drive.
+fn riding(p: Path) -> Option<objc.Id> needs { host.side.All, std.Unsafe } {
+    match p { .Transform => objc.lit(c"ride.transform"), .Opacity => objc.lit(c"ride.opacity"), .Fill => objc.lit(c"ride.backgroundColor"), _ => objc.lit(c"ride.borderColor") }
+}
+const FRAMES: [Path; 4] = [.X, .Y, .W, .H]
+const ALL: [Path; 9] = [.X, .Y, .W, .H, .Transform, .Opacity, .Fill, .Edge, .Text]
+/// What a drive can move, and the bit of its mask that says so.
+const DRIVEN: [Path; 4] = [.Transform, .Opacity, .Fill, .Edge]
+fn bit(p: Path) -> u32 { match p { .Transform => TRANSFORM, .Opacity => OPACITY, .Fill | .Edge => COLOR, _ => FRAME } }
+
+fn float(mut r: host.Reader) -> f64 needs { host.side.All, std.Unsafe } { host.shared.plug.float(mut r).to_f64() }
+fn motion(mut r: host.Reader) -> Motion needs { host.side.All, std.Unsafe } {
+    let what = host.shared.plug.int(mut r)
+    let kind = host.shared.plug.int(mut r)
+    let (a, b, c, d) = (float(mut r), float(mut r), float(mut r), float(mut r))
+    let (secs, delay) = (float(mut r), float(mut r))
+    Motion { what, kind, a, b, c, d, secs, delay }
+}
+fn pose(mut r: host.Reader) -> Pose needs { host.side.All, std.Unsafe } {
+    if r.at == 0 { return REST }
+    let (x, y, sx, sy) = (float(mut r), float(mut r), float(mut r), float(mut r))
+    let (turn, ox, oy, rx, ry) = (float(mut r), float(mut r), float(mut r), float(mut r), float(mut r))
+    Pose { x, y, sx, sy, turn, ox, oy, rx, ry, kx: 0.0, ky: 0.0, back: false }
+}
+/// Two words, the low one first.
+fn long(mut r: host.Reader) -> u64 needs { host.side.All, std.Unsafe } { let low = host.shared.plug.int(mut r).to_u64(); low | host.shared.plug.int(mut r).to_u64() << 32 }
+
+fn radians(degrees: f64) -> f64 { degrees * host.shared.short.PI / 180.0 }
+fn matrix(l: Option<objc.Id>, p: Pose) -> objc.Matrix needs { host.side.All, std.Unsafe } {
+    let (a, b) = (apple.QuartzCore.anchor_point(l), apple.QuartzCore.bounds(l))
+    let (x, y) = ((p.ox - a.x) * b.w, (p.oy - a.y) * b.h)
+    let t = apple.QuartzCore.CATransform3DMakeTranslation(p.x + x, p.y + y, 0.0)
+    t = apple.QuartzCore.CATransform3DRotate(t, radians(p.turn), 0.0, 0.0, 1.0)
+    if p.rx != 0.0 || p.ry != 0.0 {
+        t = apple.QuartzCore.CATransform3DRotate(t, radians(p.rx), 1.0, 0.0, 0.0)
+        t = apple.QuartzCore.CATransform3DRotate(t, radians(p.ry), 0.0, 1.0, 0.0)
+        // Flat, or half of it would sink behind its siblings.
+        t.m[2] = 0.0
+        t.m[6] = 0.0
+        t.m[8] = 0.0
+        t.m[9] = 0.0
+        t.m[14] = 0.0
+        // What is left of the depth is which way it faces, which is all that hiding the back goes by.
+        t.m[10] = if p.back && apple.C.cos(radians(p.rx)) * apple.C.cos(radians(p.ry)) < 0.0 { -1.0 } else { 1.0 }
+    }
+    t = apple.QuartzCore.CATransform3DScale(t, p.sx, p.sy, 1.0)
+    if p.kx != 0.0 || p.ky != 0.0 {
+        let k = apple.CATransform3DIdentity()
+        k.m[4] = apple.C.tan(radians(p.kx))
+        k.m[1] = apple.C.tan(radians(p.ky))
+        t = apple.QuartzCore.CATransform3DConcat(k, t)
+    }
+    apple.QuartzCore.CATransform3DTranslate(t, -x, -y, 0.0)
+}
+fn boxed(m: objc.Matrix) -> Option<objc.Id> needs { host.side.All } { apple.QuartzCore.value_with_ca_transform3_d(apple.NSValue(), m) }
+fn transform_of(v: Option<objc.Id>) -> objc.Matrix needs { host.side.All } { apple.QuartzCore.ca_transform3_d_value(v) }
+fn concat(a: objc.Matrix, b: objc.Matrix) -> objc.Matrix needs { host.side.All } { apple.QuartzCore.CATransform3DConcat(a, b) }
+fn same(a: objc.Matrix, b: objc.Matrix) -> bool needs { host.side.All } { apple.QuartzCore.CATransform3DEqualToTransform(a, b) }
+fn num(n: f64) -> Option<objc.Id> needs { host.side.All } { host.shared.short.num(n) }
+
+/// A color for an animation: clear when there is none.
+fn ink(color: Option<objc.Id>) -> Option<objc.Id> needs { host.side.All } { if color is .None { apple.Kit.cg_color(apple.Kit.clear_color(host.side.kinds.color())) } else { color } }
+fn rgba(color: Option<objc.Id>) -> [f64; 4] needs { host.side.All, std.Unsafe } {
+    let out: [f64; 4] = [0.0; 4]
+    let space = SPACE.get().get()
+    if space is .None {
+        space = objc.own(apple.CoreGraphics.CGColorSpaceCreateWithName(apple.kCGColorSpaceExtendedSRGB()))
+        SPACE.set(objc.strong(space))
+    }
+    let c = objc.own(apple.CoreGraphics.CGColorCreateCopyByMatchingToColorSpace(space, 0, color, .None))
+    if !(c is .None) { out = std.ffi.Ptr.from_raw<[f64; 4]>(apple.CoreGraphics.CGColorGetComponents(c)).read() }
+    out
+}
+const SPACE: objc.Fixed<objc.Strong> = objc.fixed("shared.motion.space")
+
+// ---- Timing
+
+fn cubic(a: f64, b: f64, t: f64) -> f64 {
+    let u = 1.0 - t
+    3.0 * u * u * t * a + 3.0 * u * t * t * b + t * t * t
+}
+fn ease(a: f64, b: f64, c: f64, d: f64, x: f64) -> f64 {
+    let (low, high): (f64, f64) = (0.0, 1.0)
+    for i in 0..18 {
+        let mid = (low + high) * 0.5
+        if cubic(a, c, mid) < x { low = mid } else { high = mid }
+    }
+    cubic(b, d, (low + high) * 0.5)
+}
+
+/// What an animation goes by: a spring's angular speed, damping and initial speed, or the points of a curve.
+@derive(Copy) @repr(C) pub struct Clock { spring: bool, w: f64, z: f64, v: f64, a: f64, b: f64, c: f64, d: f64, pub secs: f64 }
+
+fn clock_of(a: Option<objc.Id>) -> Clock needs { host.side.All, std.Unsafe } {
+    let secs = apple.QuartzCore.duration(a)
+    if objc.is_kind(a, apple.CASpringAnimation()) {
+        let mass = apple.QuartzCore.mass(a)
+        return Clock { spring: true, w: (apple.QuartzCore.stiffness(a) / mass).sqrt(), z: apple.QuartzCore.damping(a) / (2.0 * mass), v: apple.QuartzCore.initial_velocity(a), a: 0.0, b: 0.0, c: 0.0, d: 0.0, secs }
+    }
+    let f = apple.QuartzCore.timing_function(a)
+    let (p, q): ([f32; 2], [f32; 2]) = ([0.0; 2], [1.0; 2])
+    if !(f is .None) {
+        let to = Vec.filled(2, 0.0f32)
+        apple.QuartzCore.get_control_point_at_index_values(f, 1, mut to)
+        p = [to[0], to[1]]
+        apple.QuartzCore.get_control_point_at_index_values(f, 2, mut to)
+        q = [to[0], to[1]]
+    }
+    Clock { spring: false, w: 0.0, z: 0.0, v: 0.0, a: p[0].to_f64(), b: p[1].to_f64(), c: q[0].to_f64(), d: q[1].to_f64(), secs }
+}
+/// How far it is, `t` seconds after it began: for a spring the response of the one Core Animation plays, including its
+/// initial speed.
+fn progress(k: Clock, t: f64) -> f64 needs { host.side.All } {
+    if !k.spring { return ease(k.a, k.b, k.c, k.d, t / k.secs) }
+    let b = k.z - k.v
+    let f = (k.w * k.w - k.z * k.z).abs().sqrt()
+    if f < 0.00001 { return 1.0 - apple.C.exp(-k.z * t) * (1.0 + b * t) }
+    if k.z < k.w { return 1.0 - apple.C.exp(-k.z * t) * (apple.C.cos(f * t) + b * apple.C.sin(f * t) / f) }
+    1.0 - 0.5 * ((1.0 + b / f) * apple.C.exp((f - k.z) * t) + (1.0 - b / f) * apple.C.exp((-f - k.z) * t))
+}
+fn oscillator(m: Motion) -> Option<objc.Id> needs { host.side.All } {
+    objc.own(apple.QuartzCore.init_with_perceptual_duration_bounce(objc.alloc(apple.CASpringAnimation()), m.a.max(0.001), m.b.max(-1.0).min(0.99)))
+}
+
+fn components(value: Option<objc.Id>) -> [f64; 6] needs { host.side.All, std.Unsafe } {
+    let out: [f64; 6] = [0.0; 6]
+    if objc.is_kind(value, apple.NSNumber()) { out[0] = host.shared.short.double(value) }
+    else if objc.is_kind(value, apple.NSValue()) {
+        let t = transform_of(value)
+        out = [t.m[0], t.m[1], t.m[4], t.m[5], t.m[12], t.m[13]]
+    } else { let c = rgba(value); for i in 0..4 { out[i] = c[i] } }
+    out
+}
+/// How far the step from x to y goes along the path between two values, as a share of that path.
+fn along(x: Option<objc.Id>, y: Option<objc.Id>, from_: Option<objc.Id>, to: Option<objc.Id>) -> f64 needs { host.side.All, std.Unsafe } {
+    let (a, b, u, v) = (components(x), components(y), components(from_), components(to))
+    let (dot, length): (f64, f64) = (0.0, 0.0)
+    for i in 0..6 {
+        dot += (b[i] - a[i]) * (v[i] - u[i])
+        length += (v[i] - u[i]) * (v[i] - u[i])
+    }
+    if length < 1e-10 { 0.0 } else { dot / length }
+}
+/// Projects the outgoing velocity onto the new path. Frame axes travel independently.
+fn velocity(a: Option<objc.Id>, now: f64, from_: Option<objc.Id>, to: Option<objc.Id>) -> f64 needs { host.side.All, std.Unsafe } {
+    let begin = apple.QuartzCore.begin_time(a)
+    let t = now - begin
+    let (was, goal) = (apple.QuartzCore.from_value(a), apple.QuartzCore.to_value(a))
+    if was is .None || goal is .None || begin == 0.0 || t <= 0.0 || t >= apple.QuartzCore.duration(a) { return 0.0 }
+    let k = clock_of(a)
+    let dt = t.min(0.0005)
+    along(was, goal, from_, to) * (progress(k, t) - progress(k, t - dt)) / dt
+}
+fn moment(l: Option<objc.Id>) -> f64 needs { host.side.All } { apple.QuartzCore.convert_time_from_layer(l, apple.QuartzCore.CACurrentMediaTime(), .None) }
+fn lasts(m: Motion) -> bool { if m.kind == SPRING { m.a > 0.0 } else { m.secs > 0.0 } }
+
+fn curve(m: Motion) -> Option<objc.Id> needs { host.side.All } { apple.QuartzCore.function_with_control_points(apple.CAMediaTimingFunction(), m.a.to_f32(), m.b.to_f32(), m.c.to_f32(), m.d.to_f32()) }
+/// The clock of a motion that starts with a speed, in paths per second.
+fn pace(way: Motion, speed: f64) -> Option<objc.Id> needs { host.side.All } {
+    let m = way
+    if m.kind == SPRING {
+        let s = oscillator(m)
+        apple.QuartzCore.set_initial_velocity(s, speed)
+        apple.QuartzCore.set_duration(s, apple.QuartzCore.settling_duration(s))
+        return s
+    }
+    let a = apple.QuartzCore.animation(apple.CABasicAnimation())
+    apple.QuartzCore.set_duration(a, m.secs)
+    if speed != 0.0 {
+        if !(m.a > 0.0) { m.a = 0.2 }
+        m.b = speed * m.a * m.secs
+    }
+    apple.QuartzCore.set_timing_function(a, curve(m))
+    a
+}
+
+/// For what is not a layer's property, such as the progress of a shader: a motion as `put_motion` wrote it, with its delay
+/// as its `beginTime`; nil when it takes no time.
+pub fn read_pace(mut r: host.Reader) -> Option<objc.Id> needs { host.side.All, std.Unsafe } {
+    let m = motion(mut r)
+    if !lasts(m) { return .None }
+    let a = pace(m, 0.0)
+    apple.QuartzCore.set_begin_time(a, m.delay.max(0.0))
+    a
+}
+/// How far a motion is along `t` seconds after it began.
+pub fn far(a: Option<objc.Id>, t: f64) -> f64 needs { host.side.All, std.Unsafe } { if t <= 0.0 { 0.0 } else if a is .None || t >= apple.QuartzCore.duration(a) { 1.0 } else { progress(clock_of(a), t) } }
+
+/// Answers whether there was a way to go, even when the motion takes no time.
+fn travel(l: Option<objc.Id>, path: Path, from_: Option<objc.Id>, to: Option<objc.Id>, m: Motion) -> bool needs { host.side.All, std.Unsafe } {
+    let key = moving(path)
+    let old = apple.QuartzCore.animation_for_key(l, key)
+    let there = host.shared.short.is_equal(from_, to)
+    if there || !lasts(m) { apple.QuartzCore.remove_animation_for_key(l, key); return !there }
+    let keeps = m.delay <= 0.0 && objc.is_kind(old, apple.CABasicAnimation())
+    let a = pace(m, if keeps { velocity(old, moment(l), from_, to) } else { 0.0 })
+    apple.QuartzCore.set_key_path(a, name(path))
+    apple.QuartzCore.set_from_value(a, from_)
+    apple.QuartzCore.set_to_value(a, to)
+    apple.QuartzCore.set_begin_time(a, moment(l) + m.delay.max(0.0))
+    apple.QuartzCore.set_fill_mode(a, apple.kCAFillModeBackwards())
+    apple.QuartzCore.add_animation_for_key(l, a, key)
+    true
+}
+
+/// The motion of the node's own that still goes on under a drive. Press and hover looks share the key, but say
+/// nothing of where they go.
+fn running(l: Option<objc.Id>, path: Path) -> Option<objc.Id> needs { host.side.All, std.Unsafe } {
+    let a = apple.QuartzCore.animation_for_key(l, moving(path))
+    if objc.is_kind(a, apple.CABasicAnimation()) && !(apple.QuartzCore.to_value(a) is .None) && moment(l) < apple.QuartzCore.begin_time(a) + apple.QuartzCore.duration(a) { a } else { .None }
+}
+fn mix(a: f64, b: f64, t: f64) -> f64 { a + (b - a) * t }
+
+/// The way an animation of a number or a transform goes, to ask for places on it.
+@derive(Copy) struct Way { clock: Clock, begin: f64, number: bool, a: f64, b: f64, u: apple.CGAffineTransformComponents, v: apple.CGAffineTransformComponents }
+fn way_of(a: Option<objc.Id>) -> Way needs { host.side.All, std.Unsafe } {
+    let (from_, to) = (apple.QuartzCore.from_value(a), apple.QuartzCore.to_value(a))
+    let number = objc.is_kind(from_, apple.NSNumber())
+    let flat = if number { apple.CATransform3DIdentity() } else { transform_of(from_) }
+    let goal = if number { flat } else { transform_of(to) }
+    Way {
+        clock: clock_of(a), begin: apple.QuartzCore.begin_time(a), number,
+        a: if number { host.shared.short.double(from_) } else { 0.0 }, b: if number { host.shared.short.double(to) } else { 0.0 },
+        u: apple.CoreGraphics.CGAffineTransformDecompose(apple.QuartzCore.CATransform3DGetAffineTransform(flat)),
+        v: apple.CoreGraphics.CGAffineTransformDecompose(apple.QuartzCore.CATransform3DGetAffineTransform(goal)),
+    }
+}
+fn between(w: Way, now: f64) -> Option<objc.Id> needs { host.side.All } {
+    let t = now - w.begin
+    let p = if t <= 0.0 { 0.0 } else if t >= w.clock.secs { 1.0 } else { progress(w.clock, t) }
+    if w.number { return num(mix(w.a, w.b, p)) }
+    let (u, v) = (w.u, w.v)
+    u.rotation += apple.C.remainder(v.rotation - u.rotation, 2.0 * host.shared.short.PI) * p
+    u.scale = objc.Size { w: mix(u.scale.w, v.scale.w, p), h: mix(u.scale.h, v.scale.h, p) }
+    u.horizontal_shear = mix(u.horizontal_shear, v.horizontal_shear, p)
+    u.translation = apple.CGVector { dx: mix(u.translation.dx, v.translation.dx, p), dy: mix(u.translation.dy, v.translation.dy, p) }
+    boxed(apple.QuartzCore.CATransform3DMakeAffineTransform(apple.CoreGraphics.CGAffineTransformMakeWithComponents(u)))
+}
+
+// ---- Scroll views by the id of their node
+
+/// `NSMapTable` from an id to its scroll view.
+const SCROLLS: objc.Fixed<objc.Strong> = objc.fixed("shared.motion.scrolls")
+/// Of a scroll view: its slot and id.
+@derive(Copy) struct Named { slot: u32, id: u64 }
+const NAMED: objc.Side<Named> = objc.side("shared.motion.named")
+
+fn key_of(id: u64) -> Option<objc.Id> needs { host.side.All } { apple.Foundation.number_with_unsigned_long_long(apple.NSNumber(), id) }
+/// The scroll view with this id (`View.scroll_id`).
+pub fn scroll_named(id: u64) -> Option<objc.Id> needs { host.side.All, std.Unsafe } {
+    let v = apple.Foundation.object_for_key(SCROLLS.get().get(), key_of(id))
+    if v is .None { return .None }
+    // One that is gone may live on for a while, and one in a list goes by another id with another item.
+    if NAMED.find(v) is .Some(n) { if host.shared.plug.view_at(n.slot) == v && n.id == id { return v } }
+    .None
+}
+
+// ---- The state of a view
+
+@derive(Copy) struct State {
+    move_: Motion, enter: Motion, leave: Motion, resizing: Motion,
+    base: Pose, start: Pose, end: Pose,
+    initial: f64, final: f64,
+    kx: f64, ky: f64,
+    back: bool,       // hidden while it is turned away
+    posed: Pose, turned_from: Pose, // the pose shown last, and where a turn to it began
+    clocked: bool, clock: Clock,    // of that turn
+    turned_at: f64,
+    laid: objc.Matrix, // the base transform as last applied; press looks may scale on top of it
+    present: bool, fresh: bool, pending: bool, named: bool, faded: bool,
+    carried: objc.Point, // how far a drag that came to rest has taken the frame from its place in the layout
+    // Who wants to hear that it settled. Any change starts a new round, and only the last one is reported.
+    asks: bool, went: bool, stale: bool, dragged: bool,
+    veils: bool, // a drive fades the overlay's backdrop, from one input to another
+    full: f64, clear: f64,
+    slot: u32, round: u32,
+    at: f64,
+    name: objc.Strong,
+    drive: objc.Strong,
+    foreground: host.Color,
+}
+const MOTION: objc.Side<State> = objc.side("shared.motion.state")
+
+fn layer_(v: Option<objc.Id>) -> Option<objc.Id> needs { host.side.All } { apple.Kit.layer_(v) }
+fn shown(l: Option<objc.Id>) -> Option<objc.Id> needs { host.side.All } { apple.QuartzCore.presentation_layer(l) }
+/// Its motion went somewhere, when `did`.
+fn went(v: Option<objc.Id>, did: bool) needs { host.side.All, std.Unsafe } { if did { MOTION.edit(v, { mut s => s.went = true }) } }
+fn drive_of(v: Option<objc.Id>) -> Option<objc.Id> needs { host.side.All, std.Unsafe } { if MOTION.find(v) is .Some(s) { s.drive.get() } else { .None } }
+
+/// Gives the view a state, and has it settle after the batch. Answers whether `v` is a view.
+fn prepare(v: Option<objc.Id>) -> bool needs { host.side.All, std.Unsafe } {
+    if !objc.is_kind(v, host.side.kinds.view_()) { return false }
+    let has = MOTION.find(v)
+    if has is .None {
+        host.side.motion.layered(v)
+        let fresh = shown(layer_(v)) is .None
+        let laid = apple.CATransform3DIdentity()
+        MOTION.edit(v, { mut s => s.base = REST; s.posed = REST; s.laid = laid; s.fresh = fresh })
+    }
+    if has is .Some(s) { if s.pending { return true } }
+    MOTION.edit(v, { mut s => s.pending = true })
+    let kept = objc.strong(v)
+    host.C.VeinAfterCommit(objc.once(objc.Once.v({ => committed(kept.get()) })))
+    true
+}
+fn committed(v: Option<objc.Id>) needs { host.side.All, std.Unsafe } {
+    finish(v)
+    MOTION.edit(v, { mut s => s.pending = false; s.fresh = false; s.named = false; s.faded = false })
+}
+
+fn begin() needs { host.side.All } {
+    apple.QuartzCore.begin(apple.CATransaction())
+    apple.QuartzCore.set_disable_actions(apple.CATransaction(), true)
+}
+fn commit() needs { host.side.All } { apple.QuartzCore.commit(apple.CATransaction()) }
+
+/// A copy of what is on screen, just above the view. One that keeps moving takes over the view's animations.
+fn picture(v: Option<objc.Id>, moves: bool) -> Option<objc.Id> needs { host.side.All, std.Unsafe } {
+    let l = layer_(v)
+    let now = shown(l)
+    if now is .None || host.shared.short.is_empty(apple.Kit.bounds(v)) || apple.QuartzCore.superlayer(l) is .None { return .None }
+    // A picture of something as large as this takes gigabytes, and the app hangs while it is drawn.
+    let size = apple.Kit.bounds(v)
+    if size.w.max(size.h) > 8192.0 { return .None }
+    let image = host.C.VeinPicture(v)
+    if image is .None { return .None }
+    let copy = apple.QuartzCore.layer_(apple.CALayer())
+    let place_ = if moves { l } else { now }
+    begin()
+    apple.QuartzCore.set_contents_with(copy, image)
+    apple.QuartzCore.set_bounds(copy, apple.QuartzCore.bounds(place_))
+    apple.QuartzCore.set_position(copy, apple.QuartzCore.position(place_))
+    apple.QuartzCore.set_anchor_point(copy, apple.QuartzCore.anchor_point(l))
+    apple.QuartzCore.set_transform(copy, apple.QuartzCore.transform(now))
+    apple.QuartzCore.set_opacity(copy, apple.QuartzCore.opacity(now))
+    apple.QuartzCore.insert_sublayer_above(apple.QuartzCore.superlayer(l), copy, l)
+    if moves {
+        let keys = apple.QuartzCore.animation_keys(l)
+        for i in 0..host.shared.short.count(keys) {
+            let key = host.shared.short.at(keys, i)
+            let a = apple.QuartzCore.animation_for_key(l, key)
+            if apple.Foundation.has_prefix(key, objc.lit(c"vein.")) && objc.is_kind(a, apple.CABasicAnimation()) && !apple.QuartzCore.is_additive(a) { apple.QuartzCore.add_animation_for_key(copy, a, key) }
+        }
+    }
+    commit()
+    copy
+}
+fn disappear(l: Option<objc.Id>, m: Motion, to: objc.Matrix, opacity: f32, gone: Option<objc.Block<fn() -> ()>>) needs { host.side.All, std.Unsafe } {
+    begin()
+    apple.QuartzCore.set_completion_block(apple.CATransaction(), gone)
+    let was = float_num(apple.QuartzCore.opacity(l))
+    let from_ = boxed(apple.QuartzCore.transform(l))
+    apple.QuartzCore.set_opacity(l, opacity)
+    apple.QuartzCore.set_transform(l, to)
+    let _ = travel(l, .Opacity, was, float_num(apple.QuartzCore.opacity(l)), m)
+    let _ = travel(l, .Transform, from_, boxed(to), m)
+    commit()
+}
+fn float_num(n: f32) -> Option<objc.Id> needs { host.side.All } { apple.Foundation.number_with_float(apple.NSNumber(), n) }
+
+/// Once per commit, whatever moved.
+fn dissolve(v: Option<objc.Id>) needs { host.side.All, std.Unsafe } {
+    if MOTION.find(v) is .Some(s) { if s.faded { return } }
+    MOTION.edit(v, { mut s => s.faded = true })
+    let copy = picture(v, false)
+    if !(copy is .None) {
+        let kept = objc.strong(copy)
+        disappear(copy, FADE, apple.QuartzCore.transform(copy), 0.0, objc.once(objc.Once.v({ => apple.QuartzCore.remove_from_superlayer(kept.get()) })))
+    }
+    let l = layer_(v)
+    went(v, travel(l, .Opacity, num(0.0), float_num(apple.QuartzCore.opacity(l)), FADE))
+}
+
+/// Sets the frame as if the view had no transform.
+fn place(v: Option<objc.Id>, to: (objc.Rect) -> objc.Rect) needs { host.side.All } {
+    let l = layer_(v)
+    let t = apple.QuartzCore.transform(l)
+    let plain = apple.QuartzCore.CATransform3DIsIdentity(t)
+    if !plain { apple.QuartzCore.set_transform(l, objc.Matrix { m: [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0] }) }
+    apple.Kit.set_frame(v, to(apple.Kit.frame(v)))
+    if !plain { apple.QuartzCore.set_transform(l, t) }
+}
+/// A motion of the frame that is under way goes on from where the frame was carried.
+fn shift(l: Option<objc.Id>, path: Path, by: f64) needs { host.side.All, std.Unsafe } {
+    if by == 0.0 { return }
+    let now = running(l, path)
+    if now is .None { return }
+    let a = objc.own(apple.Foundation.copy(now))
+    apple.QuartzCore.set_from_value(a, num(host.shared.short.double(apple.QuartzCore.from_value(a)) + by))
+    apple.QuartzCore.set_to_value(a, num(host.shared.short.double(apple.QuartzCore.to_value(a)) + by))
+    apple.QuartzCore.add_animation_for_key(l, a, moving(path))
+}
+fn carry(v: Option<objc.Id>, x: f64, y: f64) needs { host.side.All, std.Unsafe } {
+    let .Some(s) = MOTION.find(v) else { return }
+    let (dx, dy) = (x - s.carried.x, y - s.carried.y)
+    if dx == 0.0 && dy == 0.0 { return }
+    MOTION.edit(v, { mut s => s.carried = objc.Point { x, y } })
+    place(v, { r => host.shared.short.offset(r, dx, dy) })
+    let l = layer_(v)
+    shift(l, .X, dx)
+    shift(l, .Y, dy)
+}
+/// Where a look of the node's own is now, without what a drive makes of it.
+fn standing(l: Option<objc.Id>, drive: Option<objc.Id>, path: Path, model: Option<objc.Id>, now: Option<objc.Id>) -> Option<objc.Id> needs { host.side.All, std.Unsafe } {
+    if drive is .None { return now }
+    if DRIVE.state(drive).mask & bit(path) == 0 { return now }
+    let a = running(l, path)
+    if a is .None { model } else { between(way_of(a), moment(l)) }
+}
+
+/// Reports once, when the last of the view's motion is over. Whatever interrupts it begins a new round.
+fn watch(v: Option<objc.Id>) needs { host.side.All, std.Unsafe } {
+    let .Some(s) = MOTION.find(v) else { return }
+    if !s.went && !s.stale { return }
+    let round = if s.round == 0xffff_ffff { 0 } else { s.round + 1 }
+    MOTION.edit(v, { mut s => s.went = false; s.stale = false; s.round = round })
+    if !s.asks { return }
+    let l = layer_(v)
+    let now = moment(l)
+    let left = drive_left(s.drive.get())
+    for path in ALL {
+        let a = apple.QuartzCore.animation_for_key(l, moving(path))
+        // Press and hover looks share the keys, but are not the node's own.
+        if a is .None || !(apple.Foundation.value_for_key(a, objc.lit(c"veinLook")) is .None) { continue }
+        if objc.is_kind(a, apple.CABasicAnimation()) && apple.QuartzCore.to_value(a) is .None { continue }
+        left = left.max(apple.QuartzCore.begin_time(a) + apple.QuartzCore.duration(a) - now)
+    }
+    if !s.went && left <= 0.0 { return }
+    let weak = objc.weak(v)
+    objc.after(left, objc.Once.v({ => settled(weak.get(), round) }))
+}
+fn settled(v: Option<objc.Id>, round: u32) needs { host.side.All, std.Unsafe } {
+    let .Some(s) = MOTION.find(v) else { return }
+    if !s.asks || s.round != round || host.shared.plug.view_at(s.slot) != v { return }
+    let body = host.shared.plug.bytes()
+    host.shared.plug.put_int(body, if s.dragged { 1 } else { 0 })
+    MOTION.edit(v, { mut s => s.dragged = false })
+    host.shared.plug.emit(s.slot, 2300, if s.dragged { s.at.to_f32() } else { 0.0 }, body)
+    if s.dragged { heard(drive_of(v)) }
+}
+
+/// The platform calls it for every view; it answers NO when the view has no motion, and the platform then does the
+/// plain thing.
+@export("VeinMoveTo") pub fn move_to_c(v: Option<objc.Id>, move r: objc.Rect) -> bool { provide { std.Unsafe } { provide { host.side.All } { move_to(v, r) } } }
+pub fn move_to(v: Option<objc.Id>, to: objc.Rect) -> bool needs { host.side.All, std.Unsafe } {
+    let mine = MOTION.find(v)
+    let m = STILL
+    if MOTION.find(apple.Kit.superview(v)) is .Some(p) { m = p.resizing }
+    if m.what == 0 { if mine is .Some(s) { if s.move_.what & FRAME != 0 { m = s.move_ } } }
+    if mine is .None && m.what == 0 { return false }
+    let l = layer_(v)
+    let now = shown(l)
+    let from_ = if now is .None { l } else { now }
+    let p = apple.QuartzCore.position(from_)
+    let size = apple.QuartzCore.bounds(from_)
+    let was = apple.Kit.bounds(v)
+    let resize = to.w != was.w || to.h != was.h
+    let fresh = if mine is .Some(s) { s.fresh } else { false }
+    let play = m.what != 0 && !(now is .None) && !fresh
+    let _ = prepare(v)
+    if play && host.side.shader.reduced() { dissolve(v); play = false }
+    if play && resize { MOTION.edit(v, { mut s => s.resizing = m }) }
+    let r = to
+    if MOTION.find(v) is .Some(s) { r = host.shared.short.offset(to, s.carried.x, s.carried.y) }
+    place(v, { _old => r })
+    if play {
+        let (q, b) = (apple.QuartzCore.position(l), apple.QuartzCore.bounds(l))
+        let x = travel(l, .X, num(p.x), num(q.x), m)
+        let y = travel(l, .Y, num(p.y), num(q.y), m)
+        let w = travel(l, .W, num(size.w), num(b.w), m)
+        let h = travel(l, .H, num(size.h), num(b.h), m)
+        went(v, x || y || w || h)
+    } else {
+        for path in FRAMES { apple.QuartzCore.remove_animation_for_key(l, moving(path)) }
+        MOTION.edit(v, { mut s => s.stale = true })
+    }
+    true
+}
+
+/// What a view looked like before its paint changed.
+@derive(Copy) struct Before { v: objc.Strong, what: u32, bg: objc.Strong, border: objc.Strong, opacity: objc.Strong, was_bg: objc.Strong, was_border: objc.Strong, was_opacity: f32 }
+
+/// Paint can change without a new frame. Captures the old look before the change is applied.
+pub fn will_paint(v: Option<objc.Id>) needs { host.side.All, std.Unsafe } {
+    let .Some(s) = MOTION.find(v) else { return }
+    if s.fresh || s.move_.what & (COLOR | OPACITY) == 0 && s.drive.get() is .None { return }
+    let l = layer_(v)
+    let old = shown(l)
+    let own = apple.QuartzCore.opacity(l)
+    let before = Before {
+        v: objc.strong(v), what: if old is .None { 0 } else { s.move_.what }, // nothing to travel from before it was seen
+        bg: objc.strong(ink(apple.QuartzCore.background_color(old))), border: objc.strong(ink(apple.QuartzCore.border_color(old))),
+        opacity: objc.strong(standing(l, s.drive.get(), .Opacity, float_num(own), float_num(apple.QuartzCore.opacity(old)))),
+        was_bg: objc.strong(ink(apple.QuartzCore.background_color(l))), was_border: objc.strong(ink(apple.QuartzCore.border_color(l))), was_opacity: own,
+    }
+    host.C.VeinAfterCommit(objc.once(objc.Once.v({ => painted(before) })))
+}
+fn painted(b: Before) needs { host.side.All, std.Unsafe } {
+    let v = b.v.get()
+    let l = layer_(v)
+    host.side.motion.display(v)
+    let .Some(s) = MOTION.find(v) else { return }
+    let m = if host.side.shader.reduced() { FADE } else { s.move_ }
+    if b.what & COLOR != 0 {
+        let (to_bg, to_border) = (ink(apple.QuartzCore.background_color(l)), ink(apple.QuartzCore.border_color(l)))
+        if !host.shared.short.is_equal(b.was_bg.get(), to_bg) { went(v, travel(l, .Fill, host.C.VeinFaded(b.bg.get(), to_bg), host.C.VeinFaded(to_bg, b.bg.get()), m)) }
+        if !host.shared.short.is_equal(b.was_border.get(), to_border) { went(v, travel(l, .Edge, host.C.VeinFaded(b.border.get(), to_border), host.C.VeinFaded(to_border, b.border.get()), m)) }
+    }
+    if b.what & OPACITY != 0 && b.was_opacity != apple.QuartzCore.opacity(l) { went(v, travel(l, .Opacity, b.opacity.get(), float_num(apple.QuartzCore.opacity(l)), m)) }
+    bind(drive_of(v), v)
+    watch(v)
+}
+/// Text can change without a new frame.
+pub fn will_text(v: Option<objc.Id>, fg: host.Color) needs { host.side.All, std.Unsafe } {
+    let .Some(s) = MOTION.find(v) else { return }
+    if fg == s.foreground { return }
+    MOTION.edit(v, { mut s => s.foreground = fg })
+    let l = layer_(v)
+    if s.fresh || shown(l) is .None || s.move_.what & COLOR == 0 { return }
+    let m = if host.side.shader.reduced() { FADE } else { s.move_ }
+    let a = apple.QuartzCore.animation(apple.CATransition())
+    apple.QuartzCore.set_type(a, apple.kCATransitionFade())
+    apple.QuartzCore.set_duration(a, if m.kind == SPRING { m.a } else { m.secs })
+    apple.QuartzCore.set_timing_function(a, if m.kind == SPRING { apple.QuartzCore.function_with_name(apple.CAMediaTimingFunction(), apple.kCAMediaTimingFunctionEaseOut()) } else { curve(m) })
+    apple.QuartzCore.set_begin_time(a, moment(l) + m.delay)
+    apple.QuartzCore.set_fill_mode(a, apple.kCAFillModeBackwards())
+    apple.QuartzCore.add_animation_for_key(l, a, moving(.Text))
+    let _ = prepare(v)
+    went(v, true)
+}
+
+// ---- Driven values
+
+/// One place of a drive's timeline. `clock` is of the way to the next: its `secs` is the whole of it.
+@derive(Copy) @repr(C) struct Stop { at: f64, opacity: f64, fill: [f64; 4], edge: [f64; 4], bg: host.Color, border: host.Color, pose: Pose, curve: Motion, clock: Clock }
+/// A place to stop at, and how far or how fast a drag has to go to be let on to it.
+@derive(Copy) @repr(C) struct Snap { at: f64, share: f64, speed: f64 }
+
+fn stop_place(d: Drive, i: u64) -> u64 { d.stops_at + i * std.mem.size_of<Stop>() }
+fn stop_of(d: Drive, i: u64) -> Stop needs { std.Unsafe } { std.ffi.Ptr.from_raw<Stop>(stop_place(d, i)).read() }
+fn snap_of(d: Drive, i: u64) -> Snap needs { std.Unsafe } { std.ffi.Ptr.from_raw<Snap>(d.snaps_at + i * std.mem.size_of<Snap>()).read() }
+fn data(size: u64) -> Option<objc.Id> needs { host.side.All } { apple.Foundation.data_with_length(apple.NSMutableData(), size) }
+
+fn clock_for(m: Motion) -> Clock needs { host.side.All, std.Unsafe } {
+    if m.kind == SPRING {
+        let s = oscillator(m)
+        let k = clock_of(s)
+        k.secs = apple.QuartzCore.settling_duration(s)
+        return k
+    }
+    Clock { spring: false, w: 0.0, z: 0.0, v: 0.0, a: m.a, b: m.b, c: m.c, d: m.d, secs: 1.0 }
+}
+fn shape(s: Stop, t: f64) -> f64 needs { host.side.All } { if s.curve.kind == 0 || t <= 0.0 || t >= 1.0 { t } else { progress(s.clock, s.clock.secs * t) } }
+fn tint(a: [f64; 4], b: [f64; 4], t: f64) -> Option<objc.Id> needs { host.side.All } {
+    // Clear has no color of its own.
+    let x = if a[3] > 0.0 { a } else { b }
+    let y = if b[3] > 0.0 { b } else { a }
+    ink(apple.Kit.cg_color(apple.Kit.color_with_red_green_blue_alpha(host.side.kinds.color(), mix(x[0], y[0], t), mix(x[1], y[1], t), mix(x[2], y[2], t), mix(a[3], b[3], t).max(0.0).min(1.0))))
+}
+fn blend(a: Pose, b: Pose, t: f64) -> Pose {
+    Pose {
+        x: mix(a.x, b.x, t), y: mix(a.y, b.y, t), sx: mix(a.sx, b.sx, t), sy: mix(a.sy, b.sy, t), turn: mix(a.turn, b.turn, t), ox: mix(a.ox, b.ox, t), oy: mix(a.oy, b.oy, t),
+        rx: mix(a.rx, b.rx, t), ry: mix(a.ry, b.ry, t), kx: mix(a.kx, b.kx, t), ky: mix(a.ky, b.ky, t), back: b.back,
+    }
+}
+
+/// Where something with a speed is after `t` seconds of friction, bouncing between two walls; and when it stops.
+@derive(Copy) struct Glide { from_: f64, speed: f64, rate: f64, low: f64, high: f64, bounce: f64 }
+fn glide(g: Glide, t: f64) -> (f64, f64) needs { host.side.All } {
+    let (x, v, past) = (g.from_, g.speed, 0.0f64)
+    for i in 0..16 {
+        if !(v.abs() >= 0.5) { break }
+        let stop = x + v / g.rate
+        let wall = stop.max(g.low).min(g.high)
+        let left = t - past
+        let secs = if wall == stop { apple.C.log(v.abs() / 0.5) / g.rate } else { -apple.C.log(1.0 - (wall - x) * g.rate / v) / g.rate }
+        if left < secs { return (x + v / g.rate * (1.0 - apple.C.exp(-g.rate * left)), past) }
+        past += secs
+        v = if wall == stop { 0.0 } else { -(v - (wall - x) * g.rate) * g.bounce }
+        x = wall
+    }
+    (x, past)
+}
+
+fn unveil(back: Option<objc.Id>, share: f64) needs { host.side.All } { if (host.side.motion.alpha(back) - share).abs() > 0.001 { host.side.motion.set_alpha(back, share) } }
+
+/// What a clock, a scroll view or a drag moves: one timeline, compiled for the compositor.
+@derive(Copy) struct Drive {
+    view_: objc.Weak,
+    on: objc.Weak, // what it follows
+    cancel: objc.Strong, settings: objc.Strong, timer: objc.Strong,
+    from_: u64, // the id of the scroll view it names
+    source: u32, mask: u32, passes: u32, way: u32,
+    secs: f64, delay: f64, tick: f64, begin: f64,
+    haptic: bool, glides: bool, dragging: bool,
+    mirrored: bool, // points across count from the right
+    rest: f64, keep: f64, low: f64, high: f64, bounce: f64, every: f64, // what the app says about letting go
+    stops: objc.Strong, stops_at: u64, count: u64,
+    snaps: objc.Strong, snaps_at: u64, snap_count: u64,
+    asked: f64, // the rest it was last sent to by the app
+    at: f64,    // the input shown, or where it is going
+    base: f64, when_: f64, speed: f64, // where the finger took hold; the finger
+    ride: objc.Strong, ride_at: u64, ride_count: u64, // the way there, evenly spaced over so many seconds
+    start: f64, ride_secs: f64,
+    tracks: [objc.Strong; 4], // by the places of DRIVEN
+}
+const DRIVE: objc.Kind<Drive> = objc.kind("VeinDrive")
+const NONE: objc.Strong = objc.strong(.None)
+
+fn time() -> f64 needs { host.side.All } { apple.QuartzCore.CACurrentMediaTime() }
+fn drags(d: Drive) -> bool { d.source >= 3 }
+
+fn new_drive(r: host.Reader) -> Option<objc.Id> needs { host.side.All, std.Unsafe } {
+    let first = r
+    let by = host.shared.plug.int(mut first)
+    let me = DRIVE.make()
+    let nan = 0.0 / zero()
+    DRIVE.edit(me, { mut d => d.source = by & 15; d.mirrored = by & 16 != 0; d.at = nan })
+    if take(me, r) { me } else { .None }
+}
+fn zero() -> f64 { 0.0 }
+/// Takes what the app says now. Answers false when that is of another kind.
+fn take(me: Option<objc.Id>, from_: host.Reader) -> bool needs { host.side.All, std.Unsafe } {
+    if me is .None { return false }
+    let r = from_
+    let n = DRIVE.state(me)
+    if host.shared.plug.int(mut r) != (n.source | if n.mirrored { 16 } else { 0 }) { return false }
+    n.mask = host.shared.plug.int(mut r)
+    n.secs = float(mut r)
+    n.delay = float(mut r)
+    n.passes = host.shared.plug.int(mut r)
+    n.way = host.shared.plug.int(mut r)
+    let _ = host.shared.plug.int(mut r)
+    n.from_ = long(mut r)
+    n.haptic = host.shared.plug.flag(mut r)
+    n.tick = float(mut r)
+    n.rest = float(mut r)
+    n.glides = host.shared.plug.flag(mut r)
+    n.keep = float(mut r)
+    let low = float(mut r)
+    let high = float(mut r)
+    n.low = low.min(high)
+    n.high = low.max(high)
+    n.bounce = float(mut r).max(0.0).min(1.0)
+    n.every = float(mut r)
+    n.snap_count = host.shared.plug.int(mut r).to_u64()
+    let fit = if r.at < r.end { (r.end - r.at) / 12 } else { 0 }
+    if n.snap_count > fit { n.snap_count = fit }
+    let held = data((n.snap_count + 1) * std.mem.size_of<Snap>())
+    n.snaps = objc.strong(held)
+    n.snaps_at = apple.Foundation.mutable_bytes(held)
+    for i in 0..n.snap_count {
+        let s = Snap { at: float(mut r), share: float(mut r), speed: float(mut r) }
+        std.ffi.MutPtr.from_raw<Snap>(n.snaps_at + i * std.mem.size_of<Snap>()).write(s)
+    }
+    let count = host.shared.plug.int(mut r).to_u64()
+    if count < 2 || r.at > r.end || count > (r.end - r.at) / 92 { return false }
+    let list = data(count * std.mem.size_of<Stop>())
+    n.stops = objc.strong(list)
+    n.stops_at = apple.Foundation.mutable_bytes(list)
+    n.count = count
+    for i in 0..count {
+        let at = float(mut r)
+        let p = pose(mut r)
+        let opacity = float(mut r)
+        let bg = host.shared.plug.color(mut r)
+        let border = host.shared.plug.color(mut r)
+        let curve = motion(mut r)
+        let s = Stop { at, opacity, fill: [0.0; 4], edge: [0.0; 4], bg, border, pose: p, curve, clock: clock_for(curve) }
+        std.ffi.MutPtr.from_raw<Stop>(stop_place(n, i)).write(s)
+    }
+    DRIVE.edit(me, { mut d => d = n })
+    true
+}
+fn halt(me: Option<objc.Id>) needs { host.side.All, std.Unsafe } {
+    if me is .None { return }
+    let d = DRIVE.state(me)
+    objc.call_v(d.cancel.get())
+    objc.call_v(d.settings.get())
+    apple.Foundation.invalidate(d.timer.get())
+    clear(me)
+    let nobody = objc.weak(.None)
+    DRIVE.edit(me, { mut d => d.cancel = NONE; d.settings = NONE; d.timer = NONE; d.view_ = nobody })
+}
+/// Stops it, and leaves the view as it is drawn.
+fn leave_be(me: Option<objc.Id>) needs { host.side.All, std.Unsafe } {
+    if me is .None { return }
+    DRIVE.edit(me, { mut d => d.tracks = [NONE; 4] })
+    halt(me)
+}
+fn clear(me: Option<objc.Id>) needs { host.side.All, std.Unsafe } {
+    let d = DRIVE.state(me)
+    let l = layer_(d.view_.get())
+    for i in 0..4 {
+        if d.tracks[i].get() is .None { continue }
+        apple.QuartzCore.remove_animation_for_key(l, driven(DRIVEN[i]))
+        apple.QuartzCore.remove_animation_for_key(l, riding(DRIVEN[i]))
+    }
+    DRIVE.edit(me, { mut d => d.tracks = [NONE; 4] })
+}
+fn drive_left(me: Option<objc.Id>) -> f64 needs { host.side.All, std.Unsafe } {
+    if me is .None { return 0.0 }
+    let d = DRIVE.state(me)
+    if d.ride_count > 0 { return ride_left(d).max(0.0) }
+    if d.source != 0 || d.passes == 0 { return 0.0 }
+    let lands = host.side.shader.reduced() && d.mask == TRANSFORM
+    (d.begin + (if lands { 0.0 } else { d.secs * d.passes.to_f64() }) - time()).max(0.0)
+}
+fn ride_left(d: Drive) -> f64 needs { host.side.All } { if d.ride_count > 0 { d.start + d.ride_secs - time() } else { 0.0 } }
+
+/// Compiles one timeline for the compositor. Gestures scrub the very same timeline.
+fn track(me: Option<objc.Id>, i: u64, times: Option<objc.Id>, values: Option<objc.Id>) needs { host.side.All, std.Unsafe } {
+    let d = DRIVE.state(me)
+    let l = layer_(d.view_.get())
+    let a = apple.QuartzCore.animation_with_key_path(apple.CAKeyframeAnimation(), name(DRIVEN[i]))
+    apple.QuartzCore.set_values(a, values)
+    apple.QuartzCore.set_key_times(a, times)
+    apple.QuartzCore.set_fill_mode(a, apple.kCAFillModeBoth())
+    apple.QuartzCore.set_removed_on_completion(a, false)
+    let secs = if d.source != 0 { 1.0 } else { d.secs.max(0.001) }
+    apple.QuartzCore.set_duration(a, secs)
+    if d.source == 0 {
+        apple.QuartzCore.set_begin_time(a, apple.QuartzCore.convert_time_from_layer(l, d.begin, .None))
+        apple.QuartzCore.set_autoreverses(a, d.way >= 2)
+        apple.QuartzCore.set_repeat_duration(a, if d.passes != 0 { secs * d.passes.to_f64() } else { 1.0 / zero() })
+        apple.QuartzCore.add_animation_for_key(l, a, driven(DRIVEN[i]))
+    }
+    let kept = objc.strong(a)
+    DRIVE.edit(me, { mut d => d.tracks[i] = kept })
+}
+fn around(d: Drive, x: f64) -> (Stop, Stop, f64) needs { host.side.All, std.Unsafe } {
+    let i: u64 = 1
+    let b = stop_of(d, 1)
+    while i < d.count - 1 && x > b.at { i += 1; b = stop_of(d, i) }
+    let a = stop_of(d, i - 1)
+    (a, b, shape(a, ((x - a.at) / (b.at - a.at)).max(0.0).min(1.0)))
+}
+/// What it makes of a look of the node, at a place of its input.
+fn value(d: Drive, s: State, l: Option<objc.Id>, path: Path, x: f64, base: Option<objc.Id>) -> Option<objc.Id> needs { host.side.All, std.Unsafe } {
+    let (a, b, t) = around(d, x)
+    match path {
+        .Transform => {
+            // It turns and scales the node under the node's own look, and moves it on from there. What the frame already
+            // carries is not drawn again.
+            let p = blend(a.pose, b.pose, t)
+            p.back = s.back
+            let by = apple.QuartzCore.CATransform3DMakeTranslation(p.x - s.carried.x, p.y - s.carried.y, 0.0)
+            p.x = 0.0
+            p.y = 0.0
+            boxed(concat(concat(matrix(l, p), transform_of(base)), by))
+        }
+        .Opacity => num(host.shared.short.double(base) * mix(a.opacity, b.opacity, t)),
+        .Fill => tint(a.fill, b.fill, t),
+        _ => tint(a.edge, b.edge, t),
+    }
+}
+/// The node's own look under it.
+fn own(l: Option<objc.Id>, path: Path) -> Option<objc.Id> needs { host.side.All, std.Unsafe } {
+    match path { .Transform => boxed(apple.QuartzCore.transform(l)), .Opacity => float_num(apple.QuartzCore.opacity(l)), _ => .None }
+}
+fn drawn(me: Option<objc.Id>, path: Path, base: Option<objc.Id>) -> Option<objc.Id> needs { host.side.All, std.Unsafe } {
+    let d = DRIVE.state(me)
+    let v = d.view_.get()
+    let x = if d.source != 0 { d.at } else { input_at(d, time()).0 }
+    if v is .None || !host.shared.short.is_finite(x) || d.mask & bit(path) == 0 { return base }
+    let .Some(s) = MOTION.find(v) else { return base }
+    value(d, s, layer_(v), path, x, base)
+}
+fn inked(me: Option<objc.Id>) needs { host.side.All, std.Unsafe } {
+    let d = DRIVE.state(me)
+    for i in 0..d.count {
+        let s = stop_of(d, i)
+        s.fill = rgba(ink(apple.Kit.cg_color(host.shared.text.resolve(s.bg))))
+        s.edge = rgba(ink(apple.Kit.cg_color(host.shared.text.resolve(s.border))))
+        std.ffi.MutPtr.from_raw<Stop>(stop_place(d, i)).write(s)
+    }
+}
+fn compile(me: Option<objc.Id>) needs { host.side.All, std.Unsafe } {
+    clear(me)
+    let d = DRIVE.state(me)
+    let v = d.view_.get()
+    let .Some(s) = MOTION.find(v) else { return }
+    let kept = objc.strong(me)
+    if d.mask & COLOR != 0 { host.C.VeinDressed(v, objc.many(objc.Many.v({ => inked(kept.get()) }))) }
+    let reverse = d.source == 0 && d.way & 1 != 0
+    let low = stop_of(d, 0).at
+    let span = stop_of(d, d.count - 1).at - low
+    let inputs: Vec<f64> = [low]
+    for i in 1..d.count {
+        let (a, b) = (stop_of(d, i - 1), stop_of(d, i))
+        let steps: f64 = if a.curve.kind == SPRING { 80.0 } else if a.curve.kind != 0 { 40.0 } else { 1.0 }
+        let n = apple.C.ceil((b.pose.turn - a.pose.turn).abs() / 30.0).min(720.0).max(steps).to_u64()
+        for j in 1..n + 1 { inputs.push(mix(a.at, b.at, j.to_f64() / n.to_f64())) }
+    }
+    let total = inputs.len()
+    let times = host.shared.short.array()
+    for i in 0..total {
+        let t = ((inputs[if reverse { total - 1 - i } else { i }] - low) / span).min(1.0)
+        host.shared.short.push(times, num(if reverse { 1.0 - t } else { t }))
+    }
+    // With Reduce Motion a drag still follows the finger. The clock goes to its last pose at once; loops and scrolling do not move.
+    let still = host.side.shader.reduced() && d.source < 3
+    let l = layer_(v)
+    for k in 0..4 {
+        let path = DRIVEN[k]
+        if d.mask & bit(path) == 0 { continue }
+        let held = still && path == .Transform
+        if held && (d.source != 0 || d.passes == 0) { continue }
+        let values = host.shared.short.array()
+        let base = own(l, path)
+        for i in 0..total { host.shared.short.push(values, value(d, s, l, path, inputs[if reverse { total - 1 - i } else { i }], base)) }
+        if held {
+            let end = host.shared.short.at(values, if d.way >= 2 && d.passes % 2 == 0 { 0 } else { total - 1 })
+            track(me, k, host.shared.short.list(num(0.0), num(1.0)), host.shared.short.list(end, end))
+        } else { track(me, k, times, values) }
+    }
+}
+fn show(me: Option<objc.Id>, x: f64) needs { host.side.All, std.Unsafe } {
+    let d = DRIVE.state(me)
+    let l = layer_(d.view_.get())
+    let low = stop_of(d, 0).at
+    // Held at its very end it would count as over and not be drawn.
+    let at = ((x - low) / (stop_of(d, d.count - 1).at - low)).max(0.0).min(1.0 - 0.00001)
+    for i in 0..4 {
+        let a = d.tracks[i].get()
+        if a is .None { continue }
+        apple.QuartzCore.set_speed(a, 0.0)
+        apple.QuartzCore.set_time_offset(a, at)
+        apple.QuartzCore.add_animation_for_key(l, a, driven(DRIVEN[i]))
+    }
+    join(me)
+    veil(me)
+}
+fn play(l: Option<objc.Id>, path: Path, secs: f64, value_: (f64) -> Option<objc.Id>) needs { host.side.All, std.Unsafe } {
+    let key = riding(path)
+    apple.QuartzCore.remove_animation_for_key(l, key)
+    if !(secs > 0.0) { return }
+    let a = apple.QuartzCore.animation_with_key_path(apple.CAKeyframeAnimation(), name(path))
+    let values = host.shared.short.array()
+    let n = samples(secs)
+    for i in 0..n + 1 { host.shared.short.push(values, value_(secs * i.to_f64() / n.to_f64())) }
+    apple.QuartzCore.set_values(a, values)
+    apple.QuartzCore.set_duration(a, secs)
+    // It has no time to begin at, like the pose that `show` holds: what begins later is drawn on top, and that pose begins
+    // when all of this is committed.
+    apple.QuartzCore.set_fill_mode(a, apple.kCAFillModeBackwards())
+    apple.QuartzCore.add_animation_for_key(l, a, key)
+}
+/// Sixty a second.
+fn samples(secs: f64) -> u64 needs { host.side.All } { apple.C.ceil(secs * 60.0).max(2.0).min(600.0).to_u64() }
+/// What still moves by itself, drawn as one: the way a drag glides, and under any drive the node's own motion, such
+/// as its entrance.
+fn join(me: Option<objc.Id>) needs { host.side.All, std.Unsafe } {
+    let d = DRIVE.state(me)
+    let v = d.view_.get()
+    let .Some(s) = MOTION.find(v) else { return }
+    let l = layer_(v)
+    let (now, local, ride) = (time(), moment(l), ride_left(d))
+    for i in 0..4 {
+        if d.tracks[i].get() is .None { continue }
+        let path = DRIVEN[i]
+        let base = own(l, path)
+        let under = if base is .None { base } else { running(l, path) }
+        if under is .None {
+            play(l, path, ride, { t => value(d, s, l, path, input_at(d, now + t).0, base) })
+        } else {
+            let left = apple.QuartzCore.begin_time(under) + apple.QuartzCore.duration(under) - local
+            let way = way_of(under)
+            play(l, path, left.max(ride), { t => value(d, s, l, path, input_at(d, now + t).0, if t < left { between(way, local + t) } else { base }) })
+        }
+    }
+}
+/// The backdrop of the overlay fades along, without the app hearing of it.
+fn veil(me: Option<objc.Id>) needs { host.side.All, std.Unsafe } {
+    let d = DRIVE.state(me)
+    let v = d.view_.get()
+    let .Some(s) = MOTION.find(v) else { return }
+    if !s.veils { return }
+    let back = host.C.VeinBackdrop(v)
+    if back is .None { return }
+    let now = time()
+    unveil(back, left_of(s, d.at))
+    play(layer_(back), .Opacity, ride_left(d), { t => num(left_of(s, input_at(d, now + t).0)) })
+}
+fn left_of(s: State, x: f64) -> f64 { if s.clear == s.full { 1.0 } else { 1.0 - ((x - s.full) / (s.clear - s.full)).max(0.0).min(1.0) } }
+/// Its input at a moment, and how fast that changes: the clock's, where the finger has it, or a place on the way it glides.
+fn input_at(d: Drive, now: f64) -> (f64, f64) needs { host.side.All, std.Unsafe } {
+    if d.source == 0 {
+        let n = ((now - d.begin) / d.secs.max(0.001)).max(0.0)
+        let pass = apple.C.floor(n)
+        let t = n - pass
+        if d.passes != 0 && n >= d.passes.to_f64() { pass = d.passes.to_f64() - 1.0; t = 1.0 }
+        if d.way >= 2 && apple.C.fmod(pass, 2.0) != 0.0 { t = 1.0 - t }
+        return (mix(stop_of(d, 0).at, stop_of(d, d.count - 1).at, if d.way & 1 != 0 { 1.0 - t } else { t }), 0.0)
+    }
+    if d.ride_count == 0 { return (d.at, 0.0) }
+    let whole = (d.ride_count - 1).to_f64()
+    let t = (now - d.start) / d.ride_secs * whole
+    if t >= whole { return (d.at, 0.0) }
+    t = t.max(0.0)
+    let i = t.to_u64()
+    let a = std.ffi.Ptr.from_raw<f64>(d.ride_at + i * 8).read()
+    let b = std.ffi.Ptr.from_raw<f64>(d.ride_at + (i + 1) * 8).read()
+    (mix(a, b, t - i.to_f64()), (b - a) / d.ride_secs * whole)
+}
+/// The view belongs to where it ends as soon as it leaves, so that it can be pressed there; the way is drawn on top.
+fn go(me: Option<objc.Id>, to: f64, secs: f64, way: (f64) -> f64) needs { host.side.All, std.Unsafe } {
+    let d = DRIVE.state(me)
+    let v = d.view_.get()
+    if MOTION.find(v) is .None { return }
+    begin()
+    let (ride, ride_at, n) = (NONE, 0u64, 0u64)
+    if host.side.shader.reduced() && (to - d.at).abs() > 0.01 {
+        MOTION.edit(v, { mut s => s.faded = false })
+        dissolve(v)
+        MOTION.edit(v, { mut s => s.faded = s.pending })
+    } else if secs > 0.0 {
+        let steps = samples(secs)
+        let held = data((steps + 1) * 8)
+        ride = objc.strong(held)
+        ride_at = apple.Foundation.mutable_bytes(held)
+        for i in 0..steps { std.ffi.MutPtr.from_raw<f64>(ride_at + i * 8).write(way(secs * i.to_f64() / steps.to_f64())) }
+        std.ffi.MutPtr.from_raw<f64>(ride_at + steps * 8).write(to)
+        n = steps + 1
+    }
+    let start = time()
+    DRIVE.edit(me, { mut d =>
+        d.ride = ride
+        d.ride_at = ride_at
+        d.ride_count = n
+        if n > 0 { d.ride_secs = secs; d.start = start }
+        d.at = to
+    })
+    settle(me)
+    commit()
+    MOTION.edit(v, { mut s => s.went = true; s.dragged = true; s.at = to })
+    watch(v)
+}
+fn unride(me: Option<objc.Id>) needs { host.side.All, std.Unsafe } { DRIVE.edit(me, { mut d => d.ride = NONE; d.ride_at = 0; d.ride_count = 0 }) }
+fn settle(me: Option<objc.Id>) needs { host.side.All, std.Unsafe } {
+    let d = DRIVE.state(me)
+    let (a, b, t) = around(d, d.at)
+    let p = blend(a.pose, b.pose, t)
+    let carries = d.mask & TRANSFORM != 0
+    carry(d.view_.get(), if carries { p.x } else { 0.0 }, if carries { p.y } else { 0.0 })
+    compile(me)
+    show(me, d.at)
+}
+fn spring(me: Option<objc.Id>, to: f64, speed: f64, low: f64, high: f64) needs { host.side.All, std.Unsafe } {
+    let d = DRIVE.state(me)
+    let .Some(s) = MOTION.find(d.view_.get()) else { return }
+    let m = if s.move_.what != 0 { s.move_ } else { SPRINGY }
+    let from_ = d.at
+    let way = to - from_
+    if !lasts(m) || way.abs() < 0.01 && speed.abs() < 1.0 { go(me, to, 0.0, { _t => to }); return }
+    if way.abs() < 0.01 { way = apple.C.copysign(0.01, speed) }
+    let clock = clock_of(pace(m, speed / way))
+    go(me, to, clock.secs.min(10.0), { t => (from_ + way * progress(clock, t)).max(low).min(high) })
+}
+/// Where a drag let go at `x` with some speed stops, when friction would take it to `far`.
+fn rest_for(d: Drive, x: f64, speed: f64, far: f64) -> f64 needs { host.side.All, std.Unsafe } {
+    let wanted = far.max(d.low).min(d.high)
+    let (best, least) = (wanted, 1.0 / zero())
+    for i in 0..d.snap_count {
+        let s = snap_of(d, i)
+        if s.share > 0.0 {
+            // It says itself when a drag is let on to it from the stop beside it, on the side the drag is on.
+            let (found, beside) = (false, 0.0f64)
+            for k in 0..d.snap_count {
+                let other = snap_of(d, k).at
+                if (other - s.at) * (x - s.at) > 0.0 && !(found && (beside - s.at).abs() <= (other - s.at).abs()) { found = true; beside = other }
+            }
+            if found {
+                let way = (x - beside) / (s.at - beside)
+                if way >= s.share || way > 0.0 && s.speed > 0.0 && speed * (s.at - beside) > 0.0 && speed.abs() >= s.speed { return s.at.max(d.low).min(d.high) }
+                continue
+            }
+        }
+        let at = s.at.max(d.low).min(d.high)
+        if (at - wanted).abs() < least { least = (at - wanted).abs(); best = at }
+    }
+    if d.every > 0.0 {
+        let at = (apple.C.round(wanted / d.every) * d.every).max(d.low).min(d.high)
+        if (at - wanted).abs() < least { best = at }
+    }
+    best
+}
+fn let_go(me: Option<objc.Id>) needs { host.side.All, std.Unsafe } {
+    let d = DRIVE.state(me)
+    if d.view_.get() is .None || !d.dragging { return }
+    DRIVE.edit(me, { mut d => d.dragging = false })
+    let speed = if time() - d.when_ < 0.1 { d.speed } else { 0.0 }
+    let (from_, far) = (d.at, 1.0 / zero())
+    if !d.glides { spring(me, d.rest, speed, -far, far); return }
+    let rate = -apple.C.log(d.keep.max(0.5).min(0.9999)) * 1000.0
+    if d.snap_count > 0 || d.every > 0.0 || from_ < d.low || from_ > d.high {
+        // Never past the limits, unless it was dragged there.
+        spring(me, rest_for(d, from_, speed, from_ + speed / rate), speed, d.low.min(from_), d.high.max(from_))
+        return
+    }
+    let g = Glide { from_, speed, rate, low: d.low, high: d.high, bounce: d.bounce }
+    let (to, secs) = glide(g, far)
+    go(me, to, secs, { t => glide(g, t).0 })
+}
+fn input(me: Option<objc.Id>, x: f64, released: bool) needs { host.side.All, std.Unsafe } {
+    if me is .None { return }
+    let d = DRIVE.state(me)
+    let v = d.view_.get()
+    if v is .None { return }
+    if released { let_go(me); return }
+    let to = x
+    if drags(d) {
+        if !d.dragging {
+            // Caught on its way: go on from there.
+            let (base, _speed) = input_at(d, time())
+            let rode = d.ride_count > 0
+            DRIVE.edit(me, { mut d => d.base = base; d.dragging = true; d.speed = 0.0; d.at = base })
+            MOTION.edit(v, { mut s => s.dragged = false; s.stale = true })
+            if rode { unride(me); compile(me) }
+            watch(v)
+            d = DRIVE.state(me)
+        }
+        to = d.base + if d.mirrored && d.source == 3 { -x } else { x }
+        let now = time()
+        let gap = now - d.when_
+        let speed = if gap > 0.0 { if gap < 0.1 { mix(d.speed, (to - d.at) / gap, 0.7) } else { 0.0 } } else { d.speed }
+        DRIVE.edit(me, { mut d => d.speed = speed; d.when_ = now })
+    }
+    if d.haptic && (d.at < d.tick && to >= d.tick || d.at > d.tick && to <= d.tick) { host.side.main.haptic(1) }
+    DRIVE.edit(me, { mut d => d.at = to })
+    show(me, to)
+}
+/// Schedules only threshold crossings. The clock animation runs entirely on the render server.
+fn schedule(me: Option<objc.Id>, i: u64) needs { host.side.All, std.Unsafe } {
+    if me is .None { return }
+    let d = DRIVE.state(me)
+    if !d.haptic || d.passes != 0 && i >= d.passes.to_u64() || d.secs <= 0.0 { return }
+    let low = stop_of(d, 0).at
+    let t = (d.tick - low) / (stop_of(d, d.count - 1).at - low)
+    if t < 0.0 || t > 1.0 { return }
+    if (d.way & 1 != 0) != (d.way >= 2 && i & 1 != 0) { t = 1.0 - t }
+    let weak = objc.weak(me)
+    let timer = apple.Foundation.timer_with_time_interval_repeats_block(apple.NSTimer(), (d.begin + (i.to_f64() + t) * d.secs - time()).max(0.001), false, objc.many(objc.Many.vo({ _timer => ticked(weak.get(), i) })))
+    let kept = objc.strong(timer)
+    DRIVE.edit(me, { mut d => d.timer = kept })
+    apple.Foundation.add_timer_for_mode(apple.Foundation.main_run_loop(apple.NSRunLoop()), timer, apple.NSRunLoopCommonModes())
+}
+fn ticked(me: Option<objc.Id>, i: u64) needs { host.side.All, std.Unsafe } {
+    host.side.main.haptic(1)
+    if me is .None { return }
+    let d = DRIVE.state(me)
+    schedule(me, apple.C.floor((time() - d.begin) / d.secs).max((i + 1).to_f64()).to_u64())
+}
+
+/// The drives that follow a scroll view by its id.
+const FOLLOWERS: objc.Fixed<objc.Strong> = objc.fixed("shared.motion.followers")
+const LOOKING: objc.Fixed<bool> = objc.fixed("shared.motion.looking")
+fn look_again() needs { host.side.All, std.Unsafe } {
+    LOOKING.set(false)
+    let all = apple.Foundation.all_objects(FOLLOWERS.get().get())
+    for i in 0..host.shared.short.count(all) { attach(host.shared.short.at(all, i)) }
+}
+/// What moves it: the finger on it, the scroll view it is in, or the one that has the name it follows, which may come
+/// later, change and go. So it looks again after every update.
+fn attach(me: Option<objc.Id>) needs { host.side.All, std.Unsafe } {
+    let d = DRIVE.state(me)
+    let v = d.view_.get()
+    if v is .None { return }
+    let named = d.from_ != 0 && !drags(d)
+    if named {
+        if FOLLOWERS.get().get() is .None { FOLLOWERS.set(objc.strong(apple.Foundation.weak_objects_hash_table(apple.NSHashTable()))) }
+        apple.Foundation.add_object(FOLLOWERS.get().get(), me)
+        if !LOOKING.get() { host.C.VeinAfterCommit(objc.once(objc.Once.v({ => look_again() }))) }
+        LOOKING.set(true)
+    }
+    let to = if named { scroll_named(d.from_) } else { v }
+    if to == d.on.get() && (!(to is .None) || d.cancel.get() is .None) { return }
+    objc.call_v(d.cancel.get())
+    let on = objc.weak(to)
+    DRIVE.edit(me, { mut d => d.cancel = NONE; d.on = on })
+    if to is .None {
+        let nan = 0.0 / zero()
+        DRIVE.edit(me, { mut d => d.at = nan })
+        compile(me)
+        return
+    }
+    let weak = objc.weak(me)
+    let cancel = objc.strong(objc.object(host.C.VeinFollow(to, d.source, objc.many(objc.Many.vfb({ x, released => input(weak.get(), x, released) })))))
+    DRIVE.edit(me, { mut d => d.cancel = cancel })
+}
+fn bind(me: Option<objc.Id>, v: Option<objc.Id>) needs { host.side.All, std.Unsafe } {
+    if me is .None { return }
+    let first = DRIVE.state(me).view_.get() is .None
+    if first {
+        let (seen, weak) = (objc.weak(v), objc.weak(me))
+        let set = objc.strong(objc.object(host.C.VeinOnSettings(v, objc.many(objc.Many.v({ => again(weak.get()) })))))
+        let now = time()
+        DRIVE.edit(me, { mut d => d.view_ = seen; d.settings = set; d.begin = now + d.delay.max(0.0) })
+        let d = DRIVE.state(me)
+        if d.source == 0 && d.passes != 0 { MOTION.edit(v, { mut s => s.went = true }) }
+        if drags(d) {
+            DRIVE.edit(me, { mut d => d.at = d.rest; d.asked = d.rest })
+            settle(me)
+        } else { compile(me); join(me) }
+        if d.source != 0 { attach(me) } else if host.side.motion.ticks() { schedule(me, 0) }
+        return
+    }
+    let d = DRIVE.state(me)
+    if drags(d) && !d.dragging {
+        let (now, speed) = input_at(d, time())
+        if time() >= d.start + d.ride_secs { unride(me) }
+        // The app kept where it came to rest, or sends it elsewhere.
+        if d.rest != d.asked {
+            DRIVE.edit(me, { mut d => d.asked = d.rest })
+            if (d.rest - d.at).abs() > 0.01 {
+                DRIVE.edit(me, { mut d => d.at = now })
+                spring(me, d.rest, speed, -1.0 / zero(), 1.0 / zero())
+                return
+            }
+        }
+        settle(me)
+        return
+    }
+    compile(me)
+    if d.source == 0 { join(me); return }
+    attach(me)
+    let at = DRIVE.state(me).at
+    if host.shared.short.is_finite(at) { show(me, at) }
+}
+/// An app that listens says where the node is: kept elsewhere than it came to rest, it goes back.
+fn heard(me: Option<objc.Id>) needs { host.side.All, std.Unsafe } {
+    if me is .None { return }
+    let d = DRIVE.state(me)
+    if d.view_.get() is .None || !drags(d) || d.dragging || (d.rest - d.at).abs() <= 0.01 { return }
+    DRIVE.edit(me, { mut d => d.asked = d.rest })
+    spring(me, d.rest, 0.0, -1.0 / zero(), 1.0 / zero())
+}
+fn again(me: Option<objc.Id>) needs { host.side.All, std.Unsafe } {
+    if me is .None { return }
+    let v = DRIVE.state(me).view_.get()
+    if !(v is .None) { bind(me, v) }
+}
+
+// ---- Named moves and presence
+
+/// A diff may add the destination before removing the source, or drop an entire ancestor. By name: x, y, width, height, window.
+const ORIGINS: objc.Fixed<objc.Strong> = objc.fixed("shared.motion.origins")
+fn root(l: Option<objc.Id>) -> Option<objc.Id> needs { host.side.All } {
+    let top = l
+    while !(apple.QuartzCore.superlayer(top) is .None) { top = apple.QuartzCore.superlayer(top) }
+    top
+}
+/// Whether a point of a layer is on the view where it is drawn right now, not only where it belongs.
+pub fn shown_at(v: Option<objc.Id>, in_: Option<objc.Id>, at: objc.Point) -> bool needs { host.side.All } {
+    let l = shown(layer_(v))
+    if l is .None { return false }
+    let p = apple.QuartzCore.convert_point_to_layer(in_, at, .None)
+    let up = l
+    while !(up is .None) {
+        if apple.QuartzCore.is_hidden(up) || apple.QuartzCore.opacity(up) < 0.01 { return false }
+        if (up == l || apple.QuartzCore.masks_to_bounds(up)) && !apple.QuartzCore.contains_point(up, apple.QuartzCore.convert_point_from_layer(up, p, .None)) { return false }
+        up = apple.QuartzCore.superlayer(up)
+    }
+    true
+}
+/// Whether any node ever hid its back.
+const BACKS: objc.Fixed<bool> = objc.fixed("shared.motion.backs")
+/// Whether `v` hides its back and shows it right now.
+pub fn turned_away(v: Option<objc.Id>) -> bool needs { host.side.All, std.Unsafe } {
+    if !BACKS.get() { return false }
+    let .Some(s) = MOTION.find(v) else { return false }
+    if !s.back { return false }
+    let l = layer_(v)
+    let now = shown(l)
+    apple.QuartzCore.transform(if now is .None { l } else { now }).m[10] < 0.0
+}
+/// Lets a shape of `v`'s own layers go on from `from_` the way its frame moves.
+pub fn carry_path(v: Option<objc.Id>, l: Option<objc.Id>, from_: Option<objc.Id>) needs { host.side.All, std.Unsafe } {
+    let .Some(s) = MOTION.find(v) else { return }
+    if s.move_.what & FRAME == 0 || !lasts(s.move_) || host.side.shader.reduced() { return }
+    let a = pace(s.move_, 0.0)
+    apple.QuartzCore.set_key_path(a, objc.lit(c"path"))
+    apple.QuartzCore.set_from_value(a, from_)
+    apple.QuartzCore.set_begin_time(a, moment(l) + s.move_.delay.max(0.0))
+    apple.QuartzCore.set_fill_mode(a, apple.kCAFillModeBackwards())
+    apple.QuartzCore.add_animation_for_key(l, a, objc.lit(c"vein.clip"))
+}
+fn give_up(v: Option<objc.Id>, name: Option<objc.Id>) needs { host.side.All, std.Unsafe } {
+    let w = apple.Kit.window(v)
+    if w is .None { return }
+    let l = layer_(v)
+    let now = shown(l)
+    if !(now is .None) { l = now }
+    let r = apple.QuartzCore.convert_rect_to_layer(l, apple.QuartzCore.bounds(l), root(l))
+    if ORIGINS.get().get() is .None { ORIGINS.set(objc.strong(host.shared.short.dict())) }
+    let place_ = host.shared.short.array()
+    for n in [r.x, r.y, r.w, r.h] { host.shared.short.push(place_, num(n)) }
+    host.shared.short.push(place_, w)
+    host.shared.short.put(ORIGINS.get().get(), name, place_)
+    // Clear after every destination's finish block, even if a name changed early in the diff.
+    let kept = objc.strong(name)
+    objc.on_main(objc.Once.v({ => apple.Foundation.remove_object_for_key(ORIGINS.get().get(), kept.get()) }))
+}
+fn arrive(v: Option<objc.Id>, s: State) -> bool needs { host.side.All, std.Unsafe } {
+    let old = host.shared.short.get(ORIGINS.get().get(), s.name.get())
+    if old is .None || host.shared.short.at(old, 4) != apple.Kit.window(v) { return false }
+    let n: [f64; 4] = [0.0; 4]
+    for i in 0..4 { n[i] = host.shared.short.double(host.shared.short.at(old, i)) }
+    apple.Foundation.remove_object_for_key(ORIGINS.get().get(), s.name.get())
+    let l = layer_(v)
+    let r = apple.QuartzCore.convert_rect_from_layer(apple.QuartzCore.superlayer(l), objc.Rect { x: n[0], y: n[1], w: n[2], h: n[3] }, root(l))
+    let b = apple.QuartzCore.bounds(l)
+    if host.shared.short.is_empty(r) || host.shared.short.is_empty(b) { return false }
+    if host.side.shader.reduced() { went(v, travel(l, .Opacity, num(0.0), float_num(apple.QuartzCore.opacity(l)), FADE)); return true }
+    let (a, p) = (apple.QuartzCore.anchor_point(l), apple.QuartzCore.position(l))
+    let t = apple.QuartzCore.CATransform3DMakeTranslation(r.x + a.x * r.w - p.x, r.y + a.y * r.h - p.y, 0.0)
+    t = apple.QuartzCore.CATransform3DScale(t, r.w / b.w, r.h / b.h, 1.0)
+    went(v, travel(l, .Transform, boxed(t), boxed(apple.QuartzCore.transform(l)), if s.move_.what != 0 { s.move_ } else { SPRINGY }))
+    true
+}
+/// A turn of a node that hides its back goes through every angle, so that it is gone from the moment it is on edge.
+fn turn_to(v: Option<objc.Id>, to: Pose) needs { host.side.All, std.Unsafe } {
+    let l = layer_(v)
+    let .Some(s) = MOTION.find(v) else { return }
+    let now = moment(l)
+    let t = now - s.turned_at
+    let from_ = if s.clocked && t < s.clock.secs { blend(s.turned_from, s.posed, progress(s.clock, t.max(0.0))) } else { s.posed }
+    from_.back = true
+    if !lasts(s.move_) {
+        MOTION.edit(v, { mut s => s.clocked = false; s.went = true })
+        apple.QuartzCore.remove_animation_for_key(l, moving(.Transform))
+        return
+    }
+    let clock = clock_of(pace(s.move_, 0.0))
+    let begins = now + s.move_.delay.max(0.0)
+    MOTION.edit(v, { mut s => s.clocked = true; s.clock = clock; s.went = true; s.turned_from = from_; s.turned_at = begins })
+    let n = (clock.secs * 60.0).max(2.0).min(240.0).to_u64()
+    let values = host.shared.short.array()
+    for i in 0..n + 1 { host.shared.short.push(values, boxed(matrix(l, blend(from_, to, if i == n { 1.0 } else { progress(clock, clock.secs * i.to_f64() / n.to_f64()) })))) }
+    let a = apple.QuartzCore.animation_with_key_path(apple.CAKeyframeAnimation(), name(.Transform))
+    apple.QuartzCore.set_values(a, values)
+    apple.QuartzCore.set_duration(a, clock.secs)
+    apple.QuartzCore.set_begin_time(a, begins)
+    apple.QuartzCore.set_fill_mode(a, apple.kCAFillModeBackwards())
+    apple.QuartzCore.add_animation_for_key(l, a, moving(.Transform))
+}
+fn finish(v: Option<objc.Id>) needs { host.side.All, std.Unsafe } {
+    host.side.motion.made(v)
+    let l = layer_(v)
+    let .Some(s) = MOTION.find(v) else { return }
+    let posed = s.base
+    posed.kx = s.kx
+    posed.ky = s.ky
+    posed.back = s.back
+    let t = matrix(l, posed)
+    let was = apple.QuartzCore.transform(l)
+    let to = t
+    if !apple.QuartzCore.CATransform3DIsIdentity(was) && !same(was, s.laid) { to = if same(t, s.laid) { was } else { concat(concat(was, apple.QuartzCore.CATransform3DInvert(s.laid)), t) } }
+    MOTION.edit(v, { mut s => s.resizing = STILL; s.laid = t })
+    let reduced = host.side.shader.reduced()
+    if !same(to, was) {
+        let now = shown(l)
+        let animate = !(now is .None) && !s.fresh && s.move_.what & TRANSFORM != 0
+        let model = boxed(was)
+        let from_ = if now is .None { model } else { standing(l, s.drive.get(), .Transform, model, boxed(apple.QuartzCore.transform(now))) }
+        if animate && reduced { dissolve(v) }
+        apple.QuartzCore.set_transform(l, to)
+        let turns = posed.back && (posed.rx != s.posed.rx || posed.ry != s.posed.ry) && same(to, t)
+        if animate && !reduced && turns { turn_to(v, posed) }
+        else if animate && !reduced { went(v, travel(l, .Transform, from_, boxed(to), s.move_)) }
+        else { apple.QuartzCore.remove_animation_for_key(l, moving(.Transform)); MOTION.edit(v, { mut s => s.stale = true }) }
+        if !turns { MOTION.edit(v, { mut s => s.clocked = false }) }
+    }
+    MOTION.edit(v, { mut s => s.posed = posed })
+    let shared = s.named && !(s.name.get() is .None) && arrive(v, s)
+    if !shared && s.fresh && s.present && !host.shared.effect.passes(v) {
+        let m = apple.QuartzCore.transform(l)
+        if !reduced { went(v, travel(l, .Transform, boxed(concat(matrix(l, s.start), m)), boxed(m), s.enter)) }
+        let full = apple.QuartzCore.opacity(l)
+        went(v, travel(l, .Opacity, num(if reduced { 0.0 } else { s.initial * full.to_f64() }), float_num(full), if reduced { FADE } else { s.enter }))
+    }
+    bind(s.drive.get(), v)
+    watch(v)
+}
+fn detach(v: Option<objc.Id>, stays: bool) needs { host.side.All, std.Unsafe } {
+    if MOTION.find(v) is .Some(s) {
+        if !(s.name.get() is .None) { give_up(v, s.name.get()) }
+        let drive = s.drive.get()
+        if stays { leave_be(drive) } else { halt(drive) }
+        MOTION.edit(v, { mut s => s.name = NONE; s.drive = NONE })
+    }
+    let all = apple.Kit.subviews(v)
+    for i in 0..host.shared.short.count(all) { detach(host.shared.short.at(all, i), stays) }
+}
+fn exits(v: Option<objc.Id>) -> bool needs { host.side.All, std.Unsafe } { if MOTION.find(v) is .Some(s) { s.present && lasts(s.leave) } else { false } }
+/// `live` moves the view itself, with whatever a picture cannot show.
+fn leave(v: Option<objc.Id>, live: bool, gone: Option<objc.Id>) -> bool needs { host.side.All, std.Unsafe } {
+    let reduced = host.side.shader.reduced()
+    let l = layer_(v)
+    let now = shown(l)
+    let copy: Option<objc.Id> = .None
+    if exits(v) {
+        if !live { copy = picture(v, !reduced) }
+        else if !(now is .None) && !(apple.QuartzCore.superlayer(l) is .None) && !host.shared.short.is_empty(apple.Kit.bounds(v)) { copy = l }
+    }
+    let found = MOTION.find(v)
+    if copy is .None || found is .None { detach(v, false); objc.call_v(gone); return false }
+    let .Some(s) = found else { return false }
+    let to = concat(matrix(l, s.end), apple.QuartzCore.transform(l))
+    let opacity = apple.QuartzCore.opacity(l).to_f64() * s.final
+    let drive = s.drive.get()
+    if !(drive is .None) {
+        to = transform_of(drawn(drive, .Transform, boxed(to)))
+        opacity = host.shared.short.double(drawn(drive, .Opacity, num(opacity)))
+    }
+    halt(drive)
+    detach(v, live)
+    if live {
+        begin()
+        apple.QuartzCore.set_transform(l, apple.QuartzCore.transform(now))
+        apple.QuartzCore.set_opacity(l, apple.QuartzCore.opacity(now))
+        apple.QuartzCore.remove_animation_for_key(l, objc.lit(c"vein.scale"))
+        commit()
+    }
+    let (kept, shown_, after) = (objc.strong(if live { v } else { .None }), objc.strong(copy), objc.strong(gone))
+    disappear(copy, if reduced { FADE } else { s.leave }, if reduced { apple.QuartzCore.transform(copy) } else { to }, if reduced { 0.0 } else { opacity.to_f32() }, objc.once(objc.Once.v({ => left(kept.get(), shown_.get(), after.get()) })))
+    if !live { apple.Kit.remove_from_superview(v) }
+    true
+}
+fn left(v: Option<objc.Id>, copy: Option<objc.Id>, gone: Option<objc.Id>) needs { host.side.All, std.Unsafe } {
+    if v is .None { apple.QuartzCore.remove_from_superlayer(copy) } else { apple.Kit.remove_from_superview(v) }
+    objc.call_v(gone)
+}
+@export("VeinLeaveThen") pub fn leave_then_c(v: Option<objc.Id>, gone: Option<objc.Id>) -> bool { provide { std.Unsafe } { provide { host.side.All } { leave(v, false, gone) } } }
+/// `VeinLeaveThen` for an overlay nobody can reach any more: it leaves itself, and not a picture of it. The exit is its
+/// own, or that of the boxes it holds: components dress one inside it.
+@export("VeinLeaveLive") pub fn leave_live_c(v: Option<objc.Id>, gone: Option<objc.Id>) -> bool { provide { std.Unsafe } { provide { host.side.All } { leave_live(v, gone) } } }
+pub fn leave_live(v: Option<objc.Id>, gone: Option<objc.Id>) -> bool needs { host.side.All, std.Unsafe } {
+    if host.shared.effect.passes(v) { detach(v, false); objc.call_v(gone); return false }
+    if exits(v) { return leave(v, true, gone) }
+    let inner = objc.own(apple.Foundation.copy(apple.Kit.subviews(v)))
+    let n = host.shared.short.count(inner)
+    // As many as have to be done before it is gone.
+    let waits = host.shared.short.array()
+    for i in 0..n + 1 { host.shared.short.push(waits, num(0.0)) }
+    let (open, after) = (objc.strong(waits), objc.strong(gone))
+    let done = objc.object(objc.many(objc.Many.v({ => one_less(open.get(), after.get()) })))
+    let leaves = false
+    for i in 0..n { if leave(host.shared.short.at(inner, i), true, done) { leaves = true } }
+    detach(v, false)
+    objc.call_v(done)
+    leaves
+}
+fn one_less(waits: Option<objc.Id>, gone: Option<objc.Id>) needs { host.side.All, std.Unsafe } {
+    apple.Foundation.remove_last_object(waits)
+    if host.shared.short.count(waits) == 0 { objc.call_v(gone) }
+}
+
+// ---- What the app says
+
+fn posed(v: Option<objc.Id>, args: host.Reader) needs { host.side.All, std.Unsafe } {
+    if !prepare(v) { return }
+    let r = args
+    let p = pose(mut r)
+    MOTION.edit(v, { mut s => s.base = p })
+}
+fn moves(v: Option<objc.Id>, args: host.Reader) needs { host.side.All, std.Unsafe } {
+    if !prepare(v) { return }
+    let r = args
+    let m = motion(mut r)
+    MOTION.edit(v, { mut s => s.move_ = m })
+}
+fn skewed(v: Option<objc.Id>, args: host.Reader) needs { host.side.All, std.Unsafe } {
+    if !prepare(v) { return }
+    let r = args
+    let kx = float(mut r).max(-89.0).min(89.0)
+    let ky = float(mut r).max(-89.0).min(89.0)
+    MOTION.edit(v, { mut s => s.kx = kx; s.ky = ky })
+}
+fn hides_back(v: Option<objc.Id>, args: host.Reader) needs { host.side.All, std.Unsafe } {
+    if !prepare(v) { return }
+    let r = args
+    let back = host.shared.plug.flag(mut r)
+    MOTION.edit(v, { mut s => s.back = back })
+    apple.QuartzCore.set_double_sided(layer_(v), !back)
+    if back { BACKS.set(true) }
+}
+fn presence(v: Option<objc.Id>, args: host.Reader) needs { host.side.All, std.Unsafe } {
+    if !prepare(v) { return }
+    let r = args
+    let present = r.at != 0
+    let start = pose(mut r)
+    let initial = float(mut r)
+    let end = pose(mut r)
+    let final = float(mut r)
+    let enter = motion(mut r)
+    let exit = motion(mut r)
+    MOTION.edit(v, { mut s => s.present = present; s.start = start; s.initial = initial; s.end = end; s.final = final; s.enter = enter; s.leave = exit })
+}
+fn drives(v: Option<objc.Id>, r: host.Reader) needs { host.side.All, std.Unsafe } {
+    if !prepare(v) { return }
+    let old = drive_of(v)
+    if r.at != 0 && !(old is .None) { if DRIVE.state(old).source != 0 && take(old, r) { return } }
+    halt(old)
+    carry(v, 0.0, 0.0)
+    let next = objc.strong(if r.at != 0 { new_drive(r) } else { .None })
+    MOTION.edit(v, { mut s => s.drive = next; s.stale = true })
+}
+/// `base.fades_backdrop`: the inputs of the node's drive at which the backdrop is whole, and gone.
+fn fades_backdrop(v: Option<objc.Id>, args: host.Reader) needs { host.side.All, std.Unsafe } {
+    if !prepare(v) { return }
+    let r = args
+    if r.at == 0 {
+        MOTION.edit(v, { mut s => s.veils = false })
+        let back = host.C.VeinBackdrop(v)
+        if !(back is .None) { unveil(back, 1.0) }
+        return
+    }
+    let full = float(mut r)
+    let none = float(mut r)
+    MOTION.edit(v, { mut s => s.veils = true; s.full = full; s.clear = none })
+}
+fn scroll_id(slot: u32, args: host.Reader) needs { host.side.All, std.Unsafe } {
+    let v = host.shared.plug.view_at(slot)
+    if v is .None || args.at == 0 { return }
+    let r = args
+    let id = long(mut r)
+    if SCROLLS.get().get() is .None { SCROLLS.set(objc.strong(apple.Foundation.strong_to_weak_objects_map_table(apple.NSMapTable()))) }
+    apple.Foundation.set_object_for_key(SCROLLS.get().get(), v, key_of(id))
+    NAMED.edit(v, { mut n => n.slot = slot; n.id = id })
+}
+fn named(v: Option<objc.Id>, args: host.Reader) needs { host.side.All, std.Unsafe } {
+    if !prepare(v) { return }
+    if MOTION.find(v) is .Some(s) { if !(s.name.get() is .None) { give_up(v, s.name.get()) } }
+    let r = args
+    let name = objc.strong(if r.at != 0 { host.shared.plug.text(mut r) } else { .None })
+    MOTION.edit(v, { mut s => s.name = name; s.named = true })
+}
+fn asks(slot: u32, args: host.Reader) needs { host.side.All, std.Unsafe } {
+    let v = host.shared.plug.view_at(slot)
+    let on = args.at != 0
+    if prepare(v) { MOTION.edit(v, { mut s => s.asks = on; s.slot = slot }) }
+}
+
+pub fn load() needs { host.side.All, std.Unsafe } {
+    let c = DRIVE.begin(c"VeinDrive", objc.NSObject())
+    objc.Add.v(c, c"veinDealloc", { me, _ => halt(me) })
+    DRIVE.done(c)
+    host.C.VeinOnFacet(6, objc.many(host.Make.vkod({ slot, _v, move r => moves(host.shared.plug.view_at(slot), r) })))
+    host.C.VeinOnFacet(7, objc.many(host.Make.vkod({ slot, _v, move r => posed(host.shared.plug.view_at(slot), r) })))
+    host.C.VeinOnFacet(11, objc.many(host.Make.vkod({ slot, _v, move r => presence(host.shared.plug.view_at(slot), r) })))
+    host.C.VeinOnFacet(15, objc.many(host.Make.vkod({ slot, _v, move r => drives(host.shared.plug.view_at(slot), r) })))
+    host.C.VeinOnFacet(130, objc.many(host.Make.vkod({ slot, _v, move r => named(host.shared.plug.view_at(slot), r) })))
+    host.C.VeinOnFacet(131, objc.many(host.Make.vkod({ slot, _v, move r => asks(slot, r) })))
+    host.C.VeinOnFacet(412, objc.many(host.Make.vkod({ slot, _v, move r => fades_backdrop(host.shared.plug.view_at(slot), r) })))
+    host.C.VeinOnFacet(413, objc.many(host.Make.vkod({ slot, _v, move r => scroll_id(slot, r) })))
+    host.C.VeinOnFacet(613, objc.many(host.Make.vkod({ slot, _v, move r => skewed(host.shared.plug.view_at(slot), r) })))
+    host.C.VeinOnFacet(614, objc.many(host.Make.vkod({ slot, _v, move r => hides_back(host.shared.plug.view_at(slot), r) })))
+}

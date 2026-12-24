@@ -1,0 +1,371 @@
+/// What `ui` has no words for yet: the menu bar, context menus, the folder dialog, watching folders, and a text box with
+/// several lines. Everything that happens here is queued as an event; one byte in a pipe wakes the app's loop, which
+/// takes the events with `next`.
+///
+/// This app is a program by itself, so it has no exports for `objc.Add` and `objc.Function` to go through: the class
+/// gets its methods from the runtime directly. bin/vein has the linker make
+/// the zeros that `objc` keeps its values in.
+namespace marrowui.shim
+
+pub const MENU: u32 = 2
+pub const CHOSE: u32 = 3
+pub const RIGHT: u32 = 4
+pub const PICKED: u32 = 5
+pub const CHANGED: u32 = 6
+pub const FRONT: u32 = 7
+pub const RELEASED: u32 = 8
+pub const BODY: u32 = 9
+pub const THEME: u32 = 10
+
+/// Tells the loop that there is something to take; safe from any thread.
+pub shareable extern service Bell { fn write(fd: i32, what: [u8]) -> i64 = "write" }
+pub fn wake(bell: i32) needs { Bell } { if bell >= 0 { let _ = Bell.write(bell, [1]) } }
+
+pub extern service Own {
+    fn method(c: Option<objc.Id>, name: Option<objc.Sel>, f: (Option<objc.Id>, Option<objc.Sel>, Option<objc.Id>) -> (), types: std.ffi.CStr) -> bool = "class_addMethod"
+    fn observer(c: Option<objc.Id>, name: Option<objc.Sel>, f: (Option<objc.Id>, Option<objc.Sel>, Option<objc.Id>, Option<objc.Id>, Option<objc.Id>, u64) -> (), types: std.ffi.CStr) -> bool = "class_addMethod"
+    fn read(fd: i32, mut into: [u8]) -> i64 = "read"
+    /// The function gets the stream, the info, how many, the paths, their flags and ids.
+    fn stream(allocator: u64, f: (u64, u64, u64, Option<objc.Id>, u64, u64) -> (), context: u64, paths: Option<objc.Id>, since: u64, latency: f64, flags: u32) -> u64 = "FSEventStreamCreate"
+}
+pub bundle All = { Bell, Own, objc.Rt, objc.Queue, objc.Once, objc.Many, apple.C, apple.Foundation, mac.AppKit, mac.Carbon }
+
+@derive(Copy) struct Shim {
+    priv ready: i32
+    priv bell: i32
+    /// The last press: shift 1, cmd 2, opt 4, and its click count from bit 8.
+    priv click: u32
+    /// Control or Option is held.
+    priv down: bool
+    priv stream: u64
+    priv events: objc.Strong
+    priv target: objc.Strong
+    priv press: objc.Strong
+    priv window: objc.Strong
+    priv body: objc.Strong
+    priv scroller: objc.Strong
+    priv roots: objc.Strong
+}
+const SHIM: objc.Fixed<Shim> = objc.fixed("marrowui.shim")
+
+fn say(kind: u32, a: i32, x: f32, y: f32, text: Option<objc.Id>) needs { All, std.Unsafe } {
+    let s = SHIM.get()
+    objc.pool({ =>
+        let d: Vec<u8> = []
+        for w in [kind, a.to_u32(), x.to_bits(), y.to_bits()] { for i in 0..4u32 { d.push((w >> (i * 8) & 0xFF).to_u8()) } }
+        if text is .Some(_) { for b in objc.bytes(apple.Foundation.data_using_encoding(text, 4)) { d.push(b) } }
+        apple.Foundation.add_object(s.events.get(), objc.data(d))
+    })
+    wake(s.bell)
+}
+fn plain(kind: u32, a: i32) needs { All, std.Unsafe } { say(kind, a, 0.0, 0.0, .None) }
+
+/// The next event, empty when none is left.
+pub fn next() -> Vec<u8> needs { All, std.Unsafe } {
+    let s = SHIM.get()
+    let junk: Vec<u8> = [0u8 for _ in 0..64u64]
+    while Own.read(s.ready, mut junk) > 0 {}
+    objc.pool({ =>
+        if apple.Foundation.count(s.events.get()) == 0 { [] } else {
+            let d = objc.bytes(apple.Foundation.object_at_index(s.events.get(), 0))
+            apple.Foundation.remove_object_at_index(s.events.get(), 0)
+            d
+        }
+    })
+}
+
+/// Before the window opens. The end of the pipe to watch, and the one for `wake`.
+pub fn open() -> (i32, i32) needs { All, std.Unsafe } {
+    let ends: Vec<i32> = [-1, -1]
+    if apple.C.pipe(mut ends) != 0 { return (-1, -1) }
+    // Not blocking (F_SETFL, O_NONBLOCK), and not for programs that start (F_SETFD, FD_CLOEXEC).
+    for e in ends { let _ = apple.C.fcntl(e, 4, 4); let _ = apple.C.fcntl(e, 2, 1) }
+    let c = objc.Rt.objc_allocateClassPair(objc.NSObject(), c"ShimTarget", 0)
+    objc.adopt(c, c"NSTextViewDelegate")
+    let _ = Own.method(c, objc.sel(c"menu:"), { _, _, i => plain(MENU, mac.AppKit.tag(i).to_i32()) }, c"v@:@")
+    let _ = Own.method(c, objc.sel(c"chose:"), { _, _, i => plain(CHOSE, mac.AppKit.tag(i).to_i32()) }, c"v@:@")
+    let _ = Own.method(c, objc.sel(c"textDidChange:"), { _, _, _ => say(BODY, 0, 0.0, 0.0, mac.AppKit.string(SHIM.get().body.get())) }, c"v@:@")
+    let _ = Own.method(c, objc.sel(c"front:"), { _, _, _ => plain(FRONT, 0) }, c"v@:@")
+    let _ = Own.observer(c, objc.sel(c"observeValueForKeyPath:ofObject:change:context:"), { _, _, _, _, _, _ => plain(THEME, 0) }, c"v@:@@@^v")
+    objc.Rt.objc_registerClassPair(c)
+    objc.pool({ => keep(c, ends[0], ends[1]) })
+    (ends[0], ends[1])
+}
+fn keep(c: Option<objc.Id>, ready: i32, bell: i32) needs { All, std.Unsafe } {
+    let (events, target) = (objc.make(apple.NSMutableArray()), objc.make(c))
+    SHIM.edit({ mut s => s.ready = ready; s.bell = bell; s.events = objc.strong(events); s.target = objc.strong(target) })
+}
+
+/// `line` is a title, or a picture's name and a title with `|` between them.
+fn item(line: str, action: std.ffi.CStr, tag: u64) -> Option<objc.Id> needs { All, std.Unsafe } {
+    let p = line.split("|")
+    let m = objc.own(mac.AppKit.init_with_title_action_key_equivalent(objc.alloc(mac.NSMenuItem()), objc.ns(p[p.len() - 1]), objc.sel(action), objc.ns("")))
+    mac.AppKit.set_target(m, SHIM.get().target.get())
+    mac.AppKit.set_tag(m, tag.to_i64())
+    if p.len() > 1 { mac.AppKit.set_image(m, mac.AppKit.image_with_system_symbol_name_accessibility_description(mac.NSImage(), objc.ns(p[0]), .None)) }
+    m
+}
+/// The key of a shortcut as a menu wants it, and its modifiers: `cmd+shift+left`.
+fn chord(text: str) -> (str, u64) {
+    let (key, mods) = ("", 0u64)
+    for w in text.split("+") {
+        match w {
+            "cmd" => mods |= mac.NSEventModifierFlagCommand
+            "shift" => mods |= mac.NSEventModifierFlagShift
+            "alt" => mods |= mac.NSEventModifierFlagOption
+            "ctrl" => mods |= mac.NSEventModifierFlagControl
+            "return" => key = "\r"
+            "space" => key = " "
+            "delete" => key = "\u{8}"
+            "tab" => key = "\t"
+            "left" => key = "\u{F702}"
+            "right" => key = "\u{F703}"
+            _ => key = w.clone()
+        }
+    }
+    (key, mods)
+}
+/// Takes a shortcut away from the items of a menu.
+fn give_up(menu: Option<objc.Id>, key: Option<objc.Id>, mods: u64) needs { All, std.Unsafe } {
+    let all = mac.AppKit.item_array(menu)
+    for i in 0..apple.Foundation.count(all) {
+        let w = apple.Foundation.object_at_index(all, i)
+        if apple.Foundation.is_equal(mac.AppKit.key_equivalent(w), key) && mac.AppKit.key_equivalent_modifier_mask(w) == mods { mac.AppKit.set_key_equivalent(w, objc.ns("")) }
+    }
+}
+/// The items of the menu bar whose menu has this title.
+fn titled(title: Option<objc.Id>) -> Vec<Option<objc.Id>> needs { All, std.Unsafe } {
+    let all = mac.AppKit.item_array(mac.AppKit.main_menu(mac.NSApp()))
+    let found: Vec<Option<objc.Id>> = []
+    for i in 0..apple.Foundation.count(all) {
+        let t = apple.Foundation.object_at_index(all, i)
+        if apple.Foundation.is_equal(mac.AppKit.title(mac.AppKit.submenu(t)), title) { found.push(t) }
+    }
+    found
+}
+
+/// After the window opened. Each line of `menus` is `menu<tab>title<tab>shortcut`; without a menu it is only a shortcut.
+pub fn start(menus: str) needs { All, std.Unsafe } { objc.pool({ => started(menus) }) }
+fn started(menus: str) needs { All, std.Unsafe } {
+    let app = mac.NSApp()
+    let window = apple.Foundation.first_object(mac.AppKit.windows(app))
+    SHIM.edit({ mut s => s.window = objc.strong(window) })
+    mac.AppKit.set_min_size(window, objc.Size { w: 900.0, h: 560.0 })
+    // Else the title bar takes every press on the toolbar's upper half; `grab` moves the window.
+    mac.AppKit.set_movable(window, false)
+    let target = SHIM.get().target.get()
+    apple.Foundation.add_observer_for_key_path_options_context(app, target, objc.ns("effectiveAppearance"), 0, 0)
+    apple.Foundation.add_observer_selector_name_object(apple.Foundation.default_center(apple.NSNotificationCenter()), target, objc.sel(c"front:"), mac.NSApplicationDidBecomeActiveNotification(), .None)
+    let _ = mac.AppKit.add_local_monitor_for_events_matching_mask_handler(mac.NSEvent(), mac.NSEventMaskLeftMouseDown | mac.NSEventMaskRightMouseDown | mac.NSEventMaskFlagsChanged, objc.many(objc.Many.oo({ e => pressed(e); e })))
+    fill(menus)
+}
+fn pressed(e: Option<objc.Id>) needs { All, std.Unsafe } {
+    let f = mac.AppKit.modifier_flags(e)
+    let kind = mac.AppKit.type_(e)
+    let s = SHIM.get()
+    if kind == mac.NSEventTypeFlagsChanged {
+        let now = f & (mac.NSEventModifierFlagControl | mac.NSEventModifierFlagOption) != 0
+        if s.down && !now { plain(RELEASED, 0) }
+        SHIM.edit({ mut s => s.down = now })
+        return
+    }
+    let window = s.window.get()
+    if objc.raw(mac.AppKit.window(e)) != objc.raw(window) { return }
+    if kind == mac.NSEventTypeLeftMouseDown {
+        let held = (if f & mac.NSEventModifierFlagShift != 0 { 1u32 } else { 0 }) | (if f & mac.NSEventModifierFlagCommand != 0 { 2 } else { 0 }) | (if f & mac.NSEventModifierFlagOption != 0 { 4 } else { 0 })
+        let click = held | mac.AppKit.click_count(e).to_u32() << 8
+        SHIM.edit({ mut s => s.press = objc.strong(e); s.click = click })
+    }
+    if kind == mac.NSEventTypeRightMouseDown || f & mac.NSEventModifierFlagControl != 0 {
+        let at = mac.AppKit.location_in_window(e)
+        say(RIGHT, 0, at.x.to_f32(), (mac.AppKit.bounds(mac.AppKit.content_view(window)).h - at.y).to_f32(), .None)
+    }
+}
+fn fill(menus: str) needs { All, std.Unsafe } {
+    let bar = mac.AppKit.main_menu(mac.NSApp())
+    let hidden = mac.AppKit.submenu(mac.AppKit.item_at_index(bar, 0))
+    let place: i64 = 1
+    let i: u64 = 0
+    for line in menus.split("\n") {
+        let tag = i
+        i += 1
+        let p = line.split("\t")
+        if p.len() < 3 { continue }
+        let m = item(p[1], c"menu:", tag)
+        let (key, mods) = chord(p[2])
+        // A key without Command must not steal from typing, so the app handles it; the menu only shows it.
+        if mods & ~mac.NSEventModifierFlagShift != 0 {
+            let k = objc.ns(key)
+            give_up(mac.AppKit.windows_menu(mac.NSApp()), k, mods)
+            for t in titled(objc.ns("Window")) { give_up(mac.AppKit.submenu(t), k, mods) }
+            mac.AppKit.set_key_equivalent(m, k)
+            mac.AppKit.set_key_equivalent_modifier_mask(m, mods)
+        }
+        if p[0] == "" { mac.AppKit.set_hidden(m, true); mac.AppKit.set_allows_key_equivalent_when_hidden(m, true); mac.AppKit.add_item(hidden, m); continue }
+        let name = objc.ns(p[0])
+        let top = mac.AppKit.item_with_title(bar, name)
+        for t in titled(name) { top = t }
+        if top is .None {
+            top = objc.own(mac.AppKit.init_with_title_action_key_equivalent(objc.alloc(mac.NSMenuItem()), name, .None, objc.ns("")))
+            mac.AppKit.set_submenu(top, objc.own(mac.AppKit.init_with_title(objc.alloc(mac.NSMenu()), name)))
+            mac.AppKit.insert_item_at_index(bar, top, place)
+            place += 1
+        }
+        mac.AppKit.add_item(mac.AppKit.submenu(top), m)
+    }
+}
+
+pub fn click() -> u32 needs { All, std.Unsafe } { SHIM.get().click }
+/// Moves the window along with the pointer, or zooms it.
+pub fn grab(zoom: bool) needs { All, std.Unsafe } {
+    let s = SHIM.get()
+    let (window, press) = (s.window.get(), s.press.get())
+    objc.pool({ =>
+        if zoom { mac.AppKit.perform_zoom(window, .None) } else if press is .Some(_) {
+            let _ = objc.hold(press)
+            mac.AppKit.perform_window_drag_with_event(window, press)
+            // The system takes the rest of the gesture, so `ui` never sees its end.
+            let now = apple.Foundation.system_uptime(apple.Foundation.process_info(apple.NSProcessInfo()))
+            let end = mac.AppKit.mouse_event_with_type_location_modifier_flags_timestamp_window_number_context(mac.NSEvent(), mac.NSEventTypeLeftMouseUp, mac.AppKit.location_in_window(press), 0, now, mac.AppKit.window_number(window), .None, 0, 1, 0.0)
+            mac.AppKit.post_event_at_start(mac.NSApp(), end, false)
+        }
+    })
+}
+/// Whether the system is dark. The window's appearance is set by `ui`; the app's own follows the system.
+pub fn dark() -> bool needs { All, std.Unsafe } {
+    objc.pool({ =>
+        let both = apple.Foundation.array_by_adding_object(apple.Foundation.array_with_object(apple.NSArray(), mac.NSAppearanceNameAqua()), mac.NSAppearanceNameDarkAqua())
+        apple.Foundation.is_equal(mac.AppKit.best_match_from_appearances_with_names(mac.AppKit.effective_appearance(mac.NSApp()), both), mac.NSAppearanceNameDarkAqua())
+    })
+}
+/// Minutes from Greenwich.
+pub fn tz() -> i32 needs { All } { objc.pool({ => (apple.Foundation.seconds_from_gmt(apple.Foundation.local_time_zone(apple.NSTimeZone())) / 60).to_i32() }) }
+
+/// Shows a context menu, one entry a line, once the loop is idle again.
+pub fn menu(lines: str, x: f32, y: f32) needs { All, std.Unsafe } {
+    objc.pool({ =>
+        let m = objc.make(mac.NSMenu())
+        let i: u64 = 0
+        for l in lines.split("\n") {
+            mac.AppKit.add_item(m, if l == "-" { mac.AppKit.separator_item(mac.NSMenuItem()) } else { item(l, c"chose:", i) })
+            i += 1
+        }
+        let kept = objc.strong(m)
+        objc.on_main(objc.Once.v({ => pop_up(kept.get(), x.to_f64(), y.to_f64()) }))
+    })
+}
+fn pop_up(m: Option<objc.Id>, x: f64, y: f64) needs { All, std.Unsafe } {
+    let v = mac.AppKit.content_view(SHIM.get().window.get())
+    let _ = mac.AppKit.pop_up_menu_positioning_item_at_location_in_view(m, .None, objc.Point { x, y: if mac.AppKit.is_flipped(v) { y } else { mac.AppKit.bounds(v).h - y } }, v)
+}
+
+pub fn pick_folder() needs { All, std.Unsafe } { objc.pool({ => objc.on_main(objc.Once.v({ => ask_folder() })) }) }
+fn ask_folder() needs { All, std.Unsafe } {
+    let p = mac.AppKit.open_panel(mac.NSOpenPanel())
+    mac.AppKit.set_can_choose_directories(p, true)
+    mac.AppKit.set_can_choose_files(p, false)
+    mac.AppKit.set_prompt(p, objc.ns("Open"))
+    let kept = objc.strong(p)
+    mac.AppKit.begin_sheet_modal_for_window_completion_handler(p, SHIM.get().window.get(), objc.once(objc.Once.vi({ r => if r == 1 { say(PICKED, 0, 0.0, 0.0, apple.Foundation.path(mac.AppKit.url(kept.get()))) } })))
+}
+
+/// What a change of the file `within` a folder means: 1 the files, 2 Git's own bookkeeping, 0 nothing, as for lock files
+/// and loose objects.
+fn means(within: Option<objc.Id>, own: bool) -> u32 needs { All, std.Unsafe } {
+    let git = apple.Foundation.range_of_string(within, objc.lit(c"/.git/"))
+    if git.at == objc.NOWHERE && !own { return 1 }
+    let name = apple.Foundation.substring_from_index(within, if own { std.num.min(apple.Foundation.length(within), 1) } else { git.at + git.len })
+    if apple.Foundation.has_suffix(name, objc.lit(c".lock")) || apple.Foundation.has_prefix(name, objc.lit(c"objects/")) || apple.Foundation.has_prefix(name, objc.lit(c"logs/")) { return 0 }
+    if apple.Foundation.is_equal(name, objc.lit(c"index")) { 1 } else { 2 }
+}
+fn changed(paths: Option<objc.Id>) needs { All, std.Unsafe } {
+    let roots = objc.hold(SHIM.get().roots.get())
+    let n = apple.Foundation.count(roots)
+    let what: Vec<u32> = [0u32 for _ in 0..n]
+    for k in 0..apple.Foundation.count(paths) {
+        let p = apple.Foundation.object_at_index(paths, k)
+        // The deepest folder that holds the file.
+        let (at, longest): (Option<u64>, u64) = (.None, 0)
+        for i in 0..n {
+            let r = apple.Foundation.object_at_index(roots, i)
+            let len = apple.Foundation.length(r)
+            if apple.Foundation.has_prefix(p, r) && (at is .None || len > longest) { at = .Some(i); longest = len }
+        }
+        if at is .Some(i) { what[i] |= means(apple.Foundation.substring_from_index(p, longest), apple.Foundation.has_suffix(apple.Foundation.object_at_index(roots, i), objc.lit(c"/.git"))) }
+    }
+    for i in 0..n { if what[i] != 0 { say(CHANGED, i.to_i32(), what[i].to_f32(), 0.0, .None) } }
+}
+/// The system names files by their real path, which a link such as /tmp hides.
+fn real(path: Option<objc.Id>) -> Option<objc.Id> needs { All, std.Unsafe } {
+    let room = apple.C.malloc(1025) // PATH_MAX and its end
+    let n = if apple.C.realpath_with(apple.Foundation.file_system_representation_with(path), room) == 0 { 0 } else { apple.C.strnlen(room, 1024) }
+    let found: Option<objc.Id> = if n == 0 { path } else { objc.own(apple.Foundation.init_with_data_encoding(objc.alloc(apple.NSString()), objc.data(objc.copied(room, n)), 4)) }
+    apple.C.free(room)
+    if found is .None { path } else { found }
+}
+/// Watches these folders, one a line, and no others.
+pub fn watch(lines: str) needs { All, std.Unsafe } { objc.pool({ => watching(lines) }) }
+fn watching(lines: str) needs { All, std.Unsafe } {
+    let old = SHIM.get().stream
+    if old != 0 {
+        mac.Carbon.FSEventStreamStop(old)
+        mac.Carbon.FSEventStreamInvalidate(old)
+        mac.Carbon.FSEventStreamRelease(old)
+    }
+    let all = objc.make(apple.NSMutableArray())
+    for l in lines.split("\n") { if l != "" { apple.Foundation.add_object(all, real(objc.ns(l))) } }
+    SHIM.edit({ mut s => s.stream = 0; s.roots = objc.strong(all) })
+    if apple.Foundation.count(all) > 0 {
+        let s = Own.stream(0, { _, _, _, paths, _, _ => changed(paths) }, 0, all, mac.kFSEventStreamEventIdSinceNow, 0.4, mac.kFSEventStreamCreateFlagUseCFTypes | mac.kFSEventStreamCreateFlagFileEvents)
+        SHIM.edit({ mut v => v.stream = s })
+        mac.Carbon.FSEventStreamSetDispatchQueue(s, objc.main_queue())
+        let _ = mac.Carbon.FSEventStreamStart(s)
+    }
+}
+
+/// Places the description's text box over the window, or hides it when `w` is 0.
+pub fn body(x: f32, y: f32, w: f32, h: f32) needs { All, std.Unsafe } { objc.pool({ => place(x.to_f64(), y.to_f64(), w.to_f64(), h.to_f64()) }) }
+fn place(x: f64, y: f64, w: f64, h: f64) needs { All, std.Unsafe } {
+    let s = SHIM.get()
+    let (window, scroller) = (s.window.get(), s.scroller.get())
+    if w <= 0.0 {
+        if scroller is .Some(_) && !mac.AppKit.is_hidden(scroller) {
+            if body_focused() { let _ = mac.AppKit.make_first_responder(window, .None) }
+            mac.AppKit.set_hidden(scroller, true)
+        }
+        return
+    }
+    let within = mac.AppKit.content_view(window)
+    if scroller is .None { scroller = make_body(within, w, h) }
+    mac.AppKit.set_hidden(scroller, false)
+    let r = objc.Rect { x, y: if mac.AppKit.is_flipped(within) { y } else { mac.AppKit.bounds(within).h - y - h }, w, h }
+    if mac.AppKit.frame(scroller) != r { mac.AppKit.set_frame(scroller, r) }
+}
+fn make_body(within: Option<objc.Id>, w: f64, h: f64) -> Option<objc.Id> needs { All, std.Unsafe } {
+    let t = objc.own(mac.AppKit.init_with_frame(objc.alloc(mac.NSTextView()), objc.Rect { x: 0.0, y: 0.0, w, h }))
+    mac.AppKit.set_font(t, mac.AppKit.system_font_of_size(mac.NSFont(), 13.0))
+    mac.AppKit.set_rich_text(t, false)
+    mac.AppKit.set_allows_undo(t, true)
+    mac.AppKit.set_delegate(t, SHIM.get().target.get())
+    mac.AppKit.set_draws_background(t, false)
+    mac.AppKit.set_autoresizing_mask(t, mac.NSViewWidthSizable)
+    mac.AppKit.set_text_container_inset(t, objc.Size { w: 3.0, h: 6.0 })
+    mac.AppKit.set_accessibility_label(t, objc.ns("Description"))
+    let b = objc.make(mac.NSScrollView())
+    mac.AppKit.set_document_view(b, t)
+    mac.AppKit.set_has_vertical_scroller(b, true)
+    mac.AppKit.set_autohides_scrollers(b, true)
+    mac.AppKit.set_draws_background(b, false)
+    mac.AppKit.set_scroller_style(b, mac.NSScrollerStyleOverlay)
+    mac.AppKit.add_subview(within, b)
+    SHIM.edit({ mut s => s.body = objc.strong(t); s.scroller = objc.strong(b) })
+    b
+}
+pub fn body_set(text: str) needs { All, std.Unsafe } {
+    let body = SHIM.get().body.get()
+    if body is .Some(_) { objc.pool({ => let t = objc.ns(text); if !apple.Foundation.is_equal(mac.AppKit.string(body), t) { mac.AppKit.set_string(body, t) } }) }
+}
+pub fn body_focused() -> bool needs { All, std.Unsafe } {
+    let s = SHIM.get()
+    s.body.get() is .Some(_) && objc.raw(mac.AppKit.first_responder(s.window.get())) == objc.raw(s.body.get())
+}

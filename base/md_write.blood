@@ -1,0 +1,561 @@
+/// A document, or part of it, written out again: as text, as Markdown or as HTML. What a selection copies, and how
+/// search matches are found.
+namespace base.md
+
+/// The form text is written in.
+@derive(Copy, Eq)
+pub enum Format {
+    /// The text without markup, as a copy gives it.
+    Plain
+    /// The nodes as Markdown: the source as written when all of a Markdown document is taken.
+    Markdown
+    /// The nodes as HTML: the source as written when all of an HTML document is taken.
+    Html
+}
+
+/// A place in a document: a byte of the words of a block.
+@derive(Copy, Eq)
+pub struct Place { block: u32 = 0, at: u32 = 0 }
+
+/// Part of a document, from one place to another.
+@derive(Copy, Eq)
+pub struct Range { from: Place = Place {}, to: Place = Place {} }
+
+/// What is selected in a text view, and whether a drag is still choosing it. Nothing is selected when `from` and
+/// `to` are the same.
+@derive(Copy, Eq)
+pub struct Selection { range: Range = Range {}, dragging: bool = false }
+
+pub fn Place.before(a: Place, b: Place) -> bool { a.block < b.block || (a.block == b.block && a.at < b.at) }
+pub fn Range.empty(r: Range) -> bool { r.from == r.to }
+
+/// The whole document.
+pub fn Doc.all(d: Doc) -> Range {
+    let n = d.blocks.len()
+    if n == 0 { return Range {} }
+    Range { to: Place { block: (n - 1).to_u32(), at: d.blocks[n - 1].len } }
+}
+
+/// The document written out.
+pub fn Doc.write(d: Doc, f: Format) -> str { d.selected(d.all(), f) }
+
+/// The part of the document in `r`, written out. All of it gives the source as written when `f` is its own form.
+pub fn Doc.selected(d: Doc, r: Range, f: Format) -> str {
+    if r.empty() || d.blocks.len() == 0 { return "" }
+    if whole(d, r) && ((f == .Markdown && !d.html) || (f == .Html && d.html)) { return own(d.src) }
+    let out = ""
+    let i: u64 = 0
+    let first = true
+    while i < d.blocks.len() {
+        if overlaps(d, i, r) && d.blocks[i].kind != .Footnote {
+            if !first { out.push(if f == .Html { "" } else { "\n\n" }) }
+            first = false
+            match f {
+                .Plain => plain_of(d, i, r, mut out)
+                .Markdown => md_of(d, i, r, "", mut out)
+                .Html => html_of(d, i, r, mut out)
+            }
+        }
+        i = d.blocks[i].end.to_u64()
+    }
+    // The footnotes the part refers to come after it.
+    if f != .Plain && r.to.block.to_u64() + 1 >= d.blocks.len() && whole(d, r) {
+        for t in d.tops {
+            let k = t.to_u64()
+            if d.blocks[k].kind != .Footnote || d.note_number(own(d.info(k))) == 0 { continue }
+            if f == .Markdown {
+                out.push("\n\n[^"); out.push(d.info(k)); out.push("]: ")
+                let j = k + 1
+                let one = true
+                while j < d.blocks[k].end.to_u64() { if !one { out.push("\n\n    ") }; one = false; md_of(d, j, d.all(), "    ", mut out); j = d.blocks[j].end.to_u64() }
+            } else {
+                out.push("<section class=\"footnotes\"><p id=\"footnote-"); escape_html(d.info(k), mut out); out.push("\">")
+                let j = k + 1
+                while j < d.blocks[k].end.to_u64() { html_of(d, j, d.all(), mut out); j = d.blocks[j].end.to_u64() }
+                out.push("</p></section>")
+            }
+        }
+    }
+    out
+}
+
+/// Whether `r` takes all of the document's words.
+fn whole(d: Doc, r: Range) -> bool {
+    let first = first_text(d)
+    let last = last_text(d)
+    first < d.blocks.len() && r.from.block.to_u64() <= first && (r.from.block.to_u64() < first || r.from.at == 0)
+        && r.to.block.to_u64() >= last && (r.to.block.to_u64() > last || r.to.at >= d.blocks[last].len)
+}
+
+fn has_words(k: Kind) -> bool { match k { .Paragraph | .Heading | .Code | .Math | .Cell | .Summary | .Custom => true, _ => false } }
+
+fn first_text(d: Doc) -> u64 { for i in 0..d.blocks.len() { if has_words(d.blocks[i].kind) { return i } }; d.blocks.len() }
+fn last_text(d: Doc) -> u64 { let i = d.blocks.len(); while i > 0 { i -= 1; if has_words(d.blocks[i].kind) { return i } }; 0 }
+
+/// Whether block `i` or a block inside it has words in `r`.
+fn overlaps(d: Doc, i: u64, r: Range) -> bool {
+    let a = r.from.block.to_u64()
+    let z = r.to.block.to_u64()
+    let end = d.blocks[i].end.to_u64()
+    if end <= a || i > z { return false }
+    // Inside: past its words where the part starts, or before them where it ends.
+    if end == i + 1 && has_words(d.blocks[i].kind) {
+        if i == a && r.from.at >= d.blocks[i].len && d.blocks[i].len > 0 { return false }
+        if i == z && r.to.at == 0 { return false }
+    }
+    true
+}
+
+/// The bytes of block `i`'s words that `r` takes.
+/// A range kept from another text may end inside a character, past the words, or before its start: each end goes
+/// back to a character's start within them, in order.
+fn clip(d: Doc, i: u64, r: Range) -> (u64, u64) {
+    let w = d.words(i)
+    let len = w.len()
+    let a = if i == r.from.block.to_u64() { w.floor_char_boundary(std.num.min(r.from.at.to_u64(), len)) } else { 0 }
+    let z = if i == r.to.block.to_u64() { w.floor_char_boundary(std.num.min(r.to.at.to_u64(), len)) } else { len }
+    (a, std.num.max(a, z))
+}
+
+
+// Plain text
+
+fn plain_of(d: Doc, i: u64, r: Range, mut out: str) {
+    let b = d.blocks[i]
+    if has_words(b.kind) && b.end.to_u64() == i + 1 { let (a, z) = clip(d, i, r); plain_words(d, i, a, z, mut out); return }
+    if b.kind == .Table {
+        let first = true
+        let row = i + 1
+        while row < b.end.to_u64() {
+            if overlaps(d, row, r) {
+                if !first { out.push_byte('\n') }
+                first = false
+                let c = row + 1
+                let any = false
+                while c < d.blocks[row].end.to_u64() { if overlaps(d, c, r) { if any { out.push_byte('\t') }; any = true; let (a, z) = clip(d, c, r); plain_words(d, c, a, z, mut out) }; c += 1 }
+            }
+            row = d.blocks[row].end.to_u64()
+        }
+        return
+    }
+    let first = true
+    let j = i + 1
+    while j < b.end.to_u64() {
+        if overlaps(d, j, r) {
+            if !first { out.push(if b.kind == .List { "\n" } else { "\n\n" }) }
+            first = false
+            plain_of(d, j, r, mut out)
+        }
+        j = d.blocks[j].end.to_u64()
+    }
+}
+
+/// Words of block `i` from `a` to `z`, an image without alt text and a custom node without words left out.
+fn plain_words(d: Doc, i: u64, a: u64, z: u64, mut out: str) {
+    let base = d.blocks[i].at.to_u64()
+    let t: view str = d.text[base + a..base + z]
+    if !t.contains("\u{A0}") { out.push(t); return }
+    let b = d.blocks[i]
+    let at = a
+    for k in b.first.to_u64()..(b.first + b.spans).to_u64() {
+        let sp = d.spans[k]
+        if sp.marks & (IMAGE | CUSTOM) == 0 || d.text[base + sp.at.to_u64()..base + (sp.at + sp.len).to_u64()] != NO_WORDS { continue }
+        let s0 = sp.at.to_u64()
+        let s1 = (sp.at + sp.len).to_u64()
+        if s1 <= at || s0 >= z { continue }
+        if s0 > at { out.push(d.text[base + at..base + s0]) }
+        at = s1
+    }
+    if at < z { out.push(d.text[base + at..base + z]) }
+}
+
+// Markdown
+
+fn md_escape(t: str, mut out: str) {
+    let run: u64 = 0
+    for i in 0..t.len() {
+        let c = t.byte(i)
+        if c == '\\' || c == '`' || c == '*' || c == '_' || c == '[' || c == ']' || c == '<' || c == '>' || c == '#' || c == '~' || c == '|' || c == '$' {
+            if run < i { out.push(t[run..i]) }
+            out.push_byte('\\'); out.push_byte(c)
+            run = i + 1
+        }
+    }
+    if run < t.len() { out.push(t[run..t.len()]) }
+}
+
+/// A paragraph written from `from` must not read as a list item: `2. place`, `- a`.
+fn md_block_start(mut out: str, from: u64) {
+    let i = from
+    while i < out.len() && out.byte(i) >= '0' && out.byte(i) <= '9' { i += 1 }
+    let digits = i - from
+    let c = byte_at(out, i)
+    let at = if (c == '.' || c == ')') && digits >= 1 && digits <= 9 { i } else if (c == '-' || c == '+') && digits == 0 { i } else { return }
+    let next = byte_at(out, at + 1)
+    if next != 0 && next != ' ' && next != '\t' { return }
+    let rest = own(out[at..out.len()])
+    let head = own(out[0..at])
+    out = head
+    out.push_byte('\\')
+    out.push(rest)
+}
+
+fn md_url(url: str, mut out: str) { if url.contains(" ") || url.contains("(") || url.contains(")") { out.push("<"); out.push(url); out.push(">") } else { out.push(url) } }
+
+/// Marks written as Markdown's own delimiters, and those as HTML tags.
+const MD_MARKS: [u32; 9] = [STRONG, EMPHASIS, STRUCK, UNDERLINE, HIGHLIGHT, SUPERSCRIPT, SUBSCRIPT, SMALL, COLORED]
+
+fn md_open(m: u32, sp: Span, html: bool, mut out: str) {
+    if m == COLORED { out.push("<span style=\"color: "); color_hex(sp.color, mut out); out.push("\">"); return }
+    if !html && m == STRONG { out.push("**"); return }
+    if !html && m == EMPHASIS { out.push("*"); return }
+    if !html && m == STRUCK { out.push("~~"); return }
+    out.push("<"); out.push(tag_of(m)); out.push(">")
+}
+fn md_close(m: u32, html: bool, mut out: str) {
+    if m == COLORED { out.push("</span>"); return }
+    if !html && m == STRONG { out.push("**"); return }
+    if !html && m == EMPHASIS { out.push("*"); return }
+    if !html && m == STRUCK { out.push("~~"); return }
+    out.push("</"); out.push(tag_of(m)); out.push(">")
+}
+fn tag_of(m: u32) -> str {
+    if m == STRONG { "strong" } else if m == EMPHASIS { "em" } else if m == STRUCK { "del" } else if m == UNDERLINE { "u" } else if m == HIGHLIGHT { "mark" }
+    else if m == SUPERSCRIPT { "sup" } else if m == SUBSCRIPT { "sub" } else if m == SMALL { "small" } else { "span" }
+}
+
+fn color_hex(c: vein.Color, mut out: str) {
+    let hex = "0123456789abcdef"
+    out.push("#")
+    for k in 0..6 { let n = (c.light >> (20 - 4 * k).to_u32()) & 0xF; out.push(hex[n.to_u64()..n.to_u64() + 1]) }
+}
+
+/// The words of block `i` from `a` to `z` with their marks, as Markdown or HTML.
+fn inline_of(d: Doc, i: u64, a: u64, z: u64, html: bool, indent: str, mut out: str) {
+    let b = d.blocks[i]
+    let base = b.at.to_u64()
+    // The marks open, in the order they opened.
+    let open: [u32; 9] = [0u32; 9]
+    let n_open: u64 = 0
+    let link: u32 = 0
+    let at = a
+    let k = b.first.to_u64()
+    let end = (b.first + b.spans).to_u64()
+    while at < z {
+        // The next part: a gap before a span, or the span.
+        while k < end && (d.spans[k].at + d.spans[k].len).to_u64() <= at { k += 1 }
+        let sp = if k < end && d.spans[k].at.to_u64() <= at { d.spans[k] } else { Span { at: at.to_u32(), len: 0, marks: 0 } }
+        let stop = if sp.len > 0 { std.num.min((sp.at + sp.len).to_u64(), z) } else if k < end { std.num.min(d.spans[k].at.to_u64(), z) } else { z }
+        let marks = sp.marks
+        let want_link = if marks & LINK != 0 { sp.link } else if marks & IMAGE != 0 { sp.around } else { 0 }
+        // Marks that end, and a link that ends, close first.
+        let keep: u64 = 0
+        while keep < n_open && marks & open[keep] != 0 { keep += 1 }
+        let c = n_open
+        while c > keep { c -= 1; md_close(open[c], html, mut out) }
+        n_open = keep
+        if link != want_link && link != 0 { link_close(d, link, html, mut out); link = 0 }
+        if want_link != 0 && link == 0 { if html { out.push("<a href=\""); escape_html(d.url(want_link), mut out); out.push("\">") } else { out.push("[") }; link = want_link }
+        for m in MD_MARKS {
+            if marks & m == 0 { continue }
+            let on = false
+            for j in 0..n_open { if open[j] == m { on = true } }
+            if !on { md_open(m, sp, html, mut out); open[n_open] = m; n_open += 1 }
+        }
+        let t: view str = d.text[base + at..base + stop]
+        atom(d, sp, t, html, indent, mut out)
+        at = stop
+    }
+    let c = n_open
+    while c > 0 { c -= 1; md_close(open[c], html, mut out) }
+    if link != 0 { link_close(d, link, html, mut out) }
+}
+
+fn link_close(d: Doc, link: u32, html: bool, mut out: str) {
+    if html { out.push("</a>"); return }
+    out.push("](")
+    md_url(d.url(link), mut out)
+    let title = d.title(link)
+    if title.len() > 0 { out.push(" \""); out.push(own(title).replace("\"", "\\\"")); out.push("\"") }
+    out.push(")")
+}
+
+/// Text of one span: code, a key, a formula, an image or a footnote reference whole, else escaped text.
+fn atom(d: Doc, sp: Span, t: str, html: bool, indent: str, mut out: str) {
+    let m = sp.marks
+    if m & IMAGE != 0 {
+        let alt: view str = if t == NO_WORDS { t[0..0] } else { t }
+        if html { out.push("<img src=\""); escape_html(d.url(sp.link), mut out); out.push("\" alt=\""); escape_html(alt, mut out); out.push("\">") }
+        else { out.push("!["); md_escape(alt, mut out); out.push("]("); md_url(d.url(sp.link), mut out); out.push(")") }
+        return
+    }
+    if m & CUSTOM != 0 && t == NO_WORDS { return }
+    if m & NOTE != 0 {
+        let url = d.url(sp.link)
+        let label: view str = if url.starts_with("#footnote-") { url[10..url.len()] } else { url }
+        if html { out.push("<sup><a href=\""); escape_html(url, mut out); out.push("\">"); escape_html(t, mut out); out.push("</a></sup>") }
+        else { out.push("[^"); out.push(label); out.push("]") }
+        return
+    }
+    if m & CODE != 0 {
+        if html { out.push("<code>"); escape_html(t, mut out); out.push("</code>"); return }
+        // Longer than any run of backticks inside, with a space where the code meets one.
+        let longest: u64 = 0
+        let run: u64 = 0
+        for k in 0..t.len() { if t.byte(k) == '`' { run += 1; longest = std.num.max(longest, run) } else { run = 0 } }
+        let pad = t.starts_with("`") || t.ends_with("`") || (t.starts_with(" ") && t.ends_with(" ") && t.trim().len() > 0)
+        for _ in 0..longest + 1 { out.push_byte('`') }
+        if pad { out.push_byte(' ') }
+        out.push(t)
+        if pad { out.push_byte(' ') }
+        for _ in 0..longest + 1 { out.push_byte('`') }
+        return
+    }
+    if m & KEYBOARD != 0 { out.push("<kbd>"); escape_html(t, mut out); out.push("</kbd>"); return }
+    if m & MATH != 0 {
+        let dollars = if m & WIDE != 0 { "$$$$" } else { "$$" }
+        if html { out.push("<span class=\"math\">"); out.push(dollars); escape_html(t, mut out); out.push(dollars); out.push("</span>") } else { out.push(dollars); out.push(t); out.push(dollars) }
+        return
+    }
+    // Line breaks that stay.
+    let from: u64 = 0
+    for k in 0..t.len() {
+        if t.byte(k) != '\n' { continue }
+        if html { escape_html(t[from..k], mut out); out.push("<br>") } else { md_escape(t[from..k], mut out); out.push("\\\n"); out.push(indent) }
+        from = k + 1
+    }
+    if html { escape_html(t[from..t.len()], mut out) } else { md_escape(t[from..t.len()], mut out) }
+}
+
+fn alert_name(a: u32) -> str { match a { 1 => "NOTE", 2 => "TIP", 3 => "IMPORTANT", 4 => "WARNING", _ => "CAUTION" } }
+
+/// Block `i` as Markdown; every line after the first starts with `indent`.
+fn md_of(d: Doc, i: u64, r: Range, indent: str, mut out: str) {
+    let b = d.blocks[i]
+    match b.kind {
+        .Paragraph | .Summary | .Cell => { let (a, z) = clip(d, i, r); let from = out.len(); inline_of(d, i, a, z, false, indent, mut out); md_block_start(mut out, from) }
+        .Heading => {
+            for _ in 0..std.num.clamp(b.n, 1, 6) { out.push_byte('#') }
+            out.push_byte(' ')
+            let (a, z) = clip(d, i, r)
+            inline_of(d, i, a, z, false, indent, mut out)
+        }
+        .Code => {
+            let (a, z) = clip(d, i, r)
+            let code: view str = d.text[b.at.to_u64() + a..b.at.to_u64() + z]
+            let fence = if code.contains("```") { "````" } else { "```" }
+            out.push(fence); out.push(d.info(i))
+            for line in code.trim_end().split("\n") { out.push_byte('\n'); out.push(indent); out.push(line) }
+            out.push_byte('\n'); out.push(indent); out.push(fence)
+        }
+        .Math => {
+            let (a, z) = clip(d, i, r)
+            out.push("$$$$\n"); out.push(indent); out.push(d.text[b.at.to_u64() + a..b.at.to_u64() + z]); out.push_byte('\n'); out.push(indent); out.push("$$$$")
+        }
+        .Rule => out.push("---")
+        .Custom => {
+            if b.end.to_u64() > i + 1 { md_children(d, i, r, indent, "\n$indent\n$indent", mut out) }
+            else { let (a, z) = clip(d, i, r); md_escape(d.text[b.at.to_u64() + a..b.at.to_u64() + z], mut out) }
+        }
+        .Quote => {
+            let inner = "$indent> "
+            if b.flags > 0 { out.push("> [!"); out.push(alert_name(b.flags)); out.push("]\n"); out.push(inner) } else { out.push("> ") }
+            md_children(d, i, r, inner, "\n$inner\n$inner", mut out)
+        }
+        .List => {
+            let n: u64 = 0
+            let k = i + 1
+            let first = true
+            while k < b.end.to_u64() {
+                if overlaps(d, k, r) {
+                    if !first { out.push_byte('\n'); if b.flags & LOOSE != 0 { out.push_byte('\n') }; out.push(indent) }
+                    first = false
+                    let marker = if b.flags & ORDERED != 0 { "${b.n.to_u64() + n}. " } else { "- " }
+                    out.push(marker)
+                    let it = d.blocks[k]
+                    if it.flags & TASK != 0 { out.push(if it.flags & DONE != 0 { "[x] " } else { "[ ] " }) }
+                    let inner = own(indent)
+                    for _ in 0..marker.len() { inner.push_byte(' ') }
+                    md_children(d, k, r, inner, "\n$inner\n$inner", mut out)
+                }
+                n += 1
+                k = d.blocks[k].end.to_u64()
+            }
+        }
+        .Table => {
+            let cols = b.n.to_u64()
+            let row = i + 1
+            let first = true
+            while row < b.end.to_u64() {
+                if !first { out.push_byte('\n'); out.push(indent) }
+                out.push("|")
+                let c = row + 1
+                while c < d.blocks[row].end.to_u64() {
+                    out.push(" ")
+                    let cell = ""
+                    let (a, z) = clip(d, c, r)
+                    if overlaps(d, c, r) { inline_of(d, c, a, z, false, "", mut cell) }
+                    out.push(cell.replace("|", "\\|").replace("\n", " "))
+                    out.push(" |")
+                    c += 1
+                }
+                if first {
+                    out.push_byte('\n'); out.push(indent); out.push("|")
+                    let c2 = row + 1
+                    for _ in 0..cols {
+                        let al = if c2 < d.blocks[row].end.to_u64() { d.blocks[c2].flags } else { 0 }
+                        out.push(match al { 1 => " :-- |", 2 => " :-: |", 3 => " --: |", _ => " --- |" })
+                        c2 += 1
+                    }
+                }
+                first = false
+                row = d.blocks[row].end.to_u64()
+            }
+        }
+        .Details => {
+            out.push(if b.flags & OPEN != 0 { "<details open>" } else { "<details>" })
+            out.push("<summary>")
+            let k = i + 1
+            if k < b.end.to_u64() && d.blocks[k].kind == .Summary { inline_of(d, k, 0, d.blocks[k].len.to_u64(), true, "", mut out); k += 1 }
+            out.push("</summary>\n"); out.push(indent); out.push_byte('\n'); out.push(indent)
+            let first = true
+            while k < b.end.to_u64() {
+                if overlaps(d, k, r) { if !first { out.push_byte('\n'); out.push(indent); out.push_byte('\n'); out.push(indent) }; first = false; md_of(d, k, r, indent, mut out) }
+                k = d.blocks[k].end.to_u64()
+            }
+            out.push_byte('\n'); out.push(indent); out.push_byte('\n'); out.push(indent); out.push("</details>")
+        }
+        _ => md_children(d, i, r, indent, "\n$indent\n$indent", mut out)
+    }
+}
+
+fn md_children(d: Doc, i: u64, r: Range, indent: str, gap: str, mut out: str) {
+    let k = i + 1
+    let first = true
+    while k < d.blocks[i].end.to_u64() {
+        if overlaps(d, k, r) { if !first { out.push(gap) }; first = false; md_of(d, k, r, indent, mut out) }
+        k = d.blocks[k].end.to_u64()
+    }
+}
+
+// HTML
+
+fn escape_html(t: str, mut out: str) {
+    let run: u64 = 0
+    for i in 0..t.len() {
+        let c = t.byte(i)
+        let rep = if c == '&' { "&amp;" } else if c == '<' { "&lt;" } else if c == '>' { "&gt;" } else if c == '"' { "&quot;" } else { "" }
+        if rep.len() == 0 { continue }
+        if run < i { out.push(t[run..i]) }
+        out.push(rep)
+        run = i + 1
+    }
+    if run < t.len() { out.push(t[run..t.len()]) }
+}
+
+fn html_of(d: Doc, i: u64, r: Range, mut out: str) {
+    let b = d.blocks[i]
+    let (a, z) = if has_words(b.kind) { clip(d, i, r) } else { (0u64, 0u64) }
+    match b.kind {
+        .Paragraph => { out.push("<p>"); inline_of(d, i, a, z, true, "", mut out); out.push("</p>") }
+        .Heading => { let n = std.num.clamp(b.n, 1, 6); out.push("<h$n>"); inline_of(d, i, a, z, true, "", mut out); out.push("</h$n>") }
+        .Code => {
+            out.push("<pre><code")
+            if b.info_len > 0 { out.push(" class=\"language-"); escape_html(d.info(i), mut out); out.push("\"") }
+            out.push(">")
+            escape_html(d.text[b.at.to_u64() + a..b.at.to_u64() + z], mut out)
+            out.push("</code></pre>")
+        }
+        .Math => { out.push("<div class=\"math\">$$$$"); escape_html(d.text[b.at.to_u64() + a..b.at.to_u64() + z], mut out); out.push("$$$$</div>") }
+        .Rule => out.push("<hr>")
+        .Quote => { out.push("<blockquote>"); html_children(d, i, r, mut out); out.push("</blockquote>") }
+        .List => {
+            let ordered = b.flags & ORDERED != 0
+            if ordered { if b.n == 1 { out.push("<ol>") } else { out.push("<ol start=\"${b.n}\">") } } else { out.push("<ul>") }
+            let k = i + 1
+            while k < b.end.to_u64() {
+                if overlaps(d, k, r) {
+                    out.push("<li>")
+                    let it = d.blocks[k]
+                    if it.flags & TASK != 0 { out.push(if it.flags & DONE != 0 { "<input type=\"checkbox\" checked disabled> " } else { "<input type=\"checkbox\" disabled> " }) }
+                    // A tight item's paragraph is its text.
+                    if it.end.to_u64() == k + 2 && d.blocks[k + 1].kind == .Paragraph && b.flags & LOOSE == 0 {
+                        let (pa, pz) = clip(d, k + 1, r)
+                        inline_of(d, k + 1, pa, pz, true, "", mut out)
+                    } else { html_children(d, k, r, mut out) }
+                    out.push("</li>")
+                }
+                k = d.blocks[k].end.to_u64()
+            }
+            out.push(if ordered { "</ol>" } else { "</ul>" })
+        }
+        .Table => {
+            out.push("<table>")
+            let row = i + 1
+            while row < b.end.to_u64() {
+                if overlaps(d, row, r) {
+                    let head = d.blocks[row].flags & HEAD != 0
+                    out.push(if head { "<thead><tr>" } else { "<tr>" })
+                    let c = row + 1
+                    while c < d.blocks[row].end.to_u64() {
+                        let al = d.blocks[c].flags
+                        out.push(if head { "<th" } else { "<td" })
+                        out.push(match al { 1 => " align=\"left\"", 2 => " align=\"center\"", 3 => " align=\"right\"", _ => "" })
+                        out.push(">")
+                        if overlaps(d, c, r) { let (ca, cz) = clip(d, c, r); inline_of(d, c, ca, cz, true, "", mut out) }
+                        out.push(if head { "</th>" } else { "</td>" })
+                        c += 1
+                    }
+                    out.push(if head { "</tr></thead>" } else { "</tr>" })
+                }
+                row = d.blocks[row].end.to_u64()
+            }
+            out.push("</table>")
+        }
+        .Details => {
+            out.push(if b.flags & OPEN != 0 { "<details open>" } else { "<details>" })
+            let k = i + 1
+            if k < b.end.to_u64() && d.blocks[k].kind == .Summary { out.push("<summary>"); inline_of(d, k, 0, d.blocks[k].len.to_u64(), true, "", mut out); out.push("</summary>"); k += 1 }
+            while k < b.end.to_u64() { if overlaps(d, k, r) { html_of(d, k, r, mut out) }; k = d.blocks[k].end.to_u64() }
+            out.push("</details>")
+        }
+        .Summary | .Cell => inline_of(d, i, a, z, true, "", mut out)
+        .Custom => { if b.end.to_u64() > i + 1 { html_children(d, i, r, mut out) } else { out.push("<p>"); escape_html(d.text[b.at.to_u64() + a..b.at.to_u64() + z], mut out); out.push("</p>") } }
+        _ => html_children(d, i, r, mut out)
+    }
+}
+
+fn html_children(d: Doc, i: u64, r: Range, mut out: str) {
+    let k = i + 1
+    while k < d.blocks[i].end.to_u64() { if overlaps(d, k, r) { html_of(d, k, r, mut out) }; k = d.blocks[k].end.to_u64() }
+}
+
+// Finding text
+
+/// Where `query` stands in the words of the document's blocks, in any case of its letters; code and formulas too.
+pub fn Doc.find(d: Doc, query: str) -> Vec<Range> {
+    let out: Vec<Range> = []
+    if query.len() == 0 { return out }
+    let q = query.lower()
+    for i in 0..d.blocks.len() {
+        if !has_words(d.blocks[i].kind) { continue }
+        let w = d.words(i)
+        let k: u64 = 0
+        while k + q.len() <= w.len() {
+            if folded_at(w, k, q) && w.is_char_boundary(k) && w.is_char_boundary(k + q.len()) {
+                let p = Place { block: i.to_u32(), at: k.to_u32() }
+                out.push(Range { from: p, to: Place { block: i.to_u32(), at: (k + q.len()).to_u32() } })
+                k += q.len()
+            } else { k += 1 }
+        }
+    }
+    out
+}
+
+/// Draws the places of `query` as search matches, the first of them current, and answers how many there are. An
+/// empty query draws none.
+pub fn Doc.search(mut d: Doc, query: str) -> u64 {
+    d.found = d.find(query)
+    d.current = if d.found.len() > 0 { 0 } else { 0xFFFF_FFFF_FFFF_FFFF }
+    d.found.len()
+}

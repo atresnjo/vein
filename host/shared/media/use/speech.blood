@@ -1,0 +1,133 @@
+/// Speech recognition with the Speech framework fed by the microphone: mobile's `listen_speech` and `allow.speech`.
+namespace host.shared.media.use.speech
+
+pub fn load() needs { host.side.All, std.Unsafe } {
+    let c = HEARING.begin(c"VeinMediaHearing", objc.NSObject())
+    HEARING.done(c)
+    host.C.VeinOnCall(objc.lit(c"allow.speech"), objc.many(host.Make.vkd({ request, move a => allow(request, a) })))
+    host.C.VeinOnCall(objc.lit(c"mobile.speech.stop"), objc.many(host.Make.vkd({ _request, move _a => halt(CURRENT.get().get()) })))
+    host.C.VeinOnSource(objc.lit(c"mobile.speech"), objc.many(host.Make.okd({ slot, move a => listen(slot, a) })))
+}
+
+fn allowed_now() -> u32 needs { host.side.All } {
+    let s = apple.Speech.authorization_status(apple.SFSpeechRecognizer())
+    if s == apple.SFSpeechRecognizerAuthorizationStatusNotDetermined { host.ALLOW_NOT_ASKED }
+    else if s == apple.SFSpeechRecognizerAuthorizationStatusRestricted { host.ALLOW_RESTRICTED }
+    else if s == apple.SFSpeechRecognizerAuthorizationStatusDenied { host.ALLOW_DENIED }
+    else { host.ALLOW_GRANTED }
+}
+
+fn allow(request: u32, args: host.Reader) needs { host.side.All, std.Unsafe } {
+    let a = args
+    if !host.C.VrBool(mut a) || allowed_now() != host.ALLOW_NOT_ASKED { host.C.VeinMediaAllowed(request, allowed_now()); return }
+    apple.Speech.request_authorization(apple.SFSpeechRecognizer(), objc.once(objc.Once.vi({ _s => host.C.VeinMediaAllowed(request, allowed_now()) })))
+}
+
+/// One session: the microphone is one, so a new one ends the one before.
+@derive(Copy) struct Hearing { priv slot: u32, priv over: bool, priv engine: objc.Strong, priv recognizer: objc.Strong, priv request: objc.Strong, priv task: objc.Strong }
+const HEARING: objc.Kind<Hearing> = objc.kind("VeinMediaHearing")
+const CURRENT: objc.Fixed<objc.Strong> = objc.fixed("shared.media.speech.current")
+
+fn emit(me: Option<objc.Id>, code: u32, d: Option<objc.Id>) needs { host.side.All, std.Unsafe } {
+    let slot = HEARING.state(me).slot
+    if slot == 0 { return }
+    let body = objc.strong(d)
+    objc.on_main(objc.Once.v({ => host.C.VeinEmit(slot, code, 0.0, body.get()) }))
+}
+
+fn end(me: Option<objc.Id>, error: Option<objc.Id>) needs { host.side.All, std.Unsafe } {
+    if me is .None || HEARING.state(me).over { return }
+    HEARING.edit(me, { mut s => s.over = true })
+    halt(me)
+    apple.Speech.cancel(HEARING.state(me).task.get())
+    HEARING.edit(me, { mut s => s.task = objc.strong(.None) })
+    emit(me, host.ON_HEARD_END, apple.Foundation.data_using_encoding(if error is .None { objc.lit(c"") } else { error }, apple.NSUTF8StringEncoding))
+    if CURRENT.get().get() == me { CURRENT.set(objc.strong(.None)) }
+}
+
+fn halt(me: Option<objc.Id>) needs { host.side.All, std.Unsafe } {
+    if me is .None { return }
+    let s = HEARING.state(me)
+    let engine = s.engine.get()
+    if apple.AVFoundation.is_running(engine) {
+        apple.AVFoundation.stop(engine)
+        apple.AVFoundation.remove_tap_on_bus(apple.AVFoundation.input_node(engine), 0)
+    }
+    apple.Speech.end_audio(s.request.get())
+    host.side.speech.session_off()
+}
+
+fn start(me: Option<objc.Id>, lang: Option<objc.Id>, interim: bool) needs { host.side.All, std.Unsafe } {
+    let recognizer = if apple.Foundation.length(lang) > 0 { objc.own(apple.Speech.init_with_locale(objc.alloc(apple.SFSpeechRecognizer()), apple.Foundation.locale_with_locale_identifier(apple.NSLocale(), lang))) } else { objc.make(apple.SFSpeechRecognizer()) }
+    let held = objc.strong(recognizer)
+    HEARING.edit(me, { mut s => s.recognizer = held })
+    if !apple.Speech.is_available(recognizer) { end(me, objc.lit(c"speech recognition is not available")); return }
+    let wrong = host.side.speech.session_on()
+    if !(wrong is .None) { end(me, wrong); return }
+    let request = objc.make(apple.SFSpeechAudioBufferRecognitionRequest())
+    apple.Speech.set_should_report_partial_results(request, interim)
+    let engine = objc.make(apple.AVAudioEngine())
+    let (r, e) = (objc.strong(request), objc.strong(engine))
+    HEARING.edit(me, { mut s => s.request = r; s.engine = e })
+    let input = apple.AVFoundation.input_node(engine)
+    let format = apple.AVFoundation.output_format_for_bus(input, 0)
+    // Without a microphone there is no format, and listening would throw.
+    if apple.AVFoundation.sample_rate(format) <= 0.0 || apple.AVFoundation.channel_count(format) == 0 { end(me, objc.lit(c"there is no microphone")); return }
+    apple.AVFoundation.install_tap_on_bus_buffer_size_format_block(input, 0, 1024, format, objc.many(objc.Many.voo({ b, _t => apple.Speech.append_audio_pcm_buffer(r.get(), b) })))
+    let weak = objc.weak(me)
+    let task = apple.Speech.recognition_task_with_request_result_handler(recognizer, request, objc.many(objc.Many.voo({ result, error => heard(weak, result, error) })))
+    let t = objc.strong(task)
+    HEARING.edit(me, { mut s => s.task = t })
+    apple.AVFoundation.prepare(engine)
+    let failed: Option<objc.Id> = .None
+    if !apple.AVFoundation.start_and_return_error(engine, mut failed) { end(me, apple.Foundation.localized_description(failed)); return }
+    emit(me, host.ON_HEARD_START, .None)
+}
+
+/// On a queue of the recognizer's: the rest on the main thread, where the session's state is kept.
+fn heard(me: objc.Weak, r: Option<objc.Id>, e: Option<objc.Id>) needs { host.side.All, std.Unsafe } {
+    let (result, error) = (objc.strong(r), objc.strong(e))
+    objc.on_main(objc.Once.v({ => took(me.get(), result.get(), error.get()) }))
+}
+fn took(me: Option<objc.Id>, r: Option<objc.Id>, e: Option<objc.Id>) needs { host.side.All, std.Unsafe } {
+    if me is .None || HEARING.state(me).over { return }
+    if !(r is .None) {
+        let d = host.C.VeinBytes()
+        host.C.VwU32(d, if apple.Speech.is_final(r) { 1 } else { 0 })
+        host.C.VwStr(d, apple.Speech.formatted_string(apple.Speech.best_transcription(r)))
+        emit(me, host.ON_HEARD, d)
+    }
+    // 1110: nothing was said.
+    if apple.Speech.is_final(r) { end(me, .None) }
+    else if !(e is .None) { end(me, if apple.Foundation.code(e) == 1110 { .None } else { apple.Foundation.localized_description(e) }) }
+}
+
+fn listen(slot: u32, args: host.Reader) -> Option<objc.Id> needs { host.side.All, std.Unsafe } {
+    let a = args
+    let lang = objc.strong(host.C.VrStr(mut a))
+    let interim = host.C.VrBool(mut a)
+    end(CURRENT.get().get(), .None)
+    let h = HEARING.make()
+    HEARING.edit(h, { mut s => s.slot = slot })
+    CURRENT.set(objc.strong(h))
+    let held = objc.strong(h)
+    apple.Speech.request_authorization(apple.SFSpeechRecognizer(), objc.once(objc.Once.vi({ s => authorized(held, s, lang, interim) })))
+    objc.object(objc.many(objc.Many.v({ => stopped(held.get()) })))
+}
+fn stopped(h: Option<objc.Id>) needs { host.side.All, std.Unsafe } {
+    HEARING.edit(h, { mut s => s.slot = 0 })
+    end(h, .None)
+}
+/// On a queue of the system's.
+fn authorized(h: objc.Strong, status: i64, lang: objc.Strong, interim: bool) needs { host.side.All, std.Unsafe } {
+    host.side.speech.ask_microphone(objc.once(objc.Once.vb({ granted => decided(h, status, granted, lang, interim) })))
+}
+fn decided(h: objc.Strong, status: i64, granted: bool, lang: objc.Strong, interim: bool) needs { host.side.All, std.Unsafe } {
+    objc.on_main(objc.Once.v({ => begin(h.get(), status, granted, lang.get(), interim) }))
+}
+fn begin(h: Option<objc.Id>, status: i64, granted: bool, lang: Option<objc.Id>, interim: bool) needs { host.side.All, std.Unsafe } {
+    if HEARING.state(h).over { return }
+    if status != apple.SFSpeechRecognizerAuthorizationStatusAuthorized { end(h, objc.lit(c"speech recognition is not allowed")) }
+    else if !granted { end(h, objc.lit(c"the microphone is not allowed")) }
+    else { start(h, lang, interim) }
+}

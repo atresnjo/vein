@@ -1,0 +1,171 @@
+/// What a `Term` shows: the bytes the host draws from, made anew after each change so that a frame only copies them, and
+/// `term`, the component.
+namespace base
+
+@derive(Copy, Eq)
+pub enum TermShape { Box, Line, Bar }
+
+/// The colors of a terminal, and the shape of its cursor until the program asks for another.
+@derive(Copy)
+pub struct TermLook {
+    /// All of it. Without a size of its own it fills the room there is; as many rows as fit end at the bottom.
+    style: vein.Style = vein.Style { w: .Fill, h: .Fill }
+    /// Text without a color, and what is behind it: text in reverse is drawn with it.
+    text: vein.Color = vein.LABEL
+    back: vein.Color = vein.WINDOW
+    /// Drawn over the cell it is at; an outline while the terminal has no focus.
+    cursor: vein.Color = vein.argb(0x80000000, 0x99FFFFFF)
+    shape: TermShape = .Box
+    selection: vein.Color = vein.argb(0x4D3B82F6, 0x66417CD6)
+    /// The 16 colors programs name by number: black, red, green, yellow, blue, magenta, cyan and white, then bright.
+    ansi: [vein.Color; 16] = TERM_ANSI
+}
+/// Those of VS Code's terminal, which read well on light and dark.
+pub const TERM_ANSI: [vein.Color; 16] = [
+    term_same(0xFF000000), term_same(0xFFCD3131), term_same(0xFF0DBC79), term_same(0xFFE5E510), term_same(0xFF2472C8), term_same(0xFFBC3FBC), term_same(0xFF11A8CD), term_same(0xFFE5E5E5)
+    term_same(0xFF666666), term_same(0xFFF14C4C), term_same(0xFF23D18B), term_same(0xFFF5F543), term_same(0xFF3B8EEA), term_same(0xFFD670D6), term_same(0xFF29B8DB), term_same(0xFFFFFFFF)
+]
+fn term_same(c: u32) -> vein.Color { vein.Color { light: c, dark: c } }
+
+/// The host's view, "term". Its facet: the font and the colors.
+const FACET_TERM_LOOK: u32 = 570
+
+/// Writes the text of cells `from..to` of line `i`, with `trims` without the blanks at its end.
+fn TermScreen.write_text(s: TermScreen, i: u64, from: u64, to: u64, trims: bool, mut out: std.bytes.Bytes) {
+    let cells: [TermCell] = s.ring[s.at(i)].cells
+    let start = out.len()
+    let x = from
+    while x < std.num.min(to, cells.len()) {
+        let c = cells[x].ch
+        if c & TERM_TAIL == 0 { let _ = s.marks.write(c, mut out) }
+        x += 1
+    }
+    if trims { while out.len() > start && out.byte(out.len() - 1) == ' ' { let n = out.len() - 1; out.truncate(n) } }
+}
+
+/// A row, the same wherever it is. Bytes: how many runs of one look, and for each its first column, how many it has, the
+/// colors of its text and behind it, and its style; then the text without the blanks at its end, whether each cell is one
+/// ASCII character, and if not for each character twice its UTF-16 units, and one more when it is wide.
+fn TermRow.write(r: TermRow, marks: TermMarks, mut out: std.bytes.Bytes) {
+    let cells: [TermCell] = r.cells
+    let end = cells.len()
+    while end > 0 && cells[end - 1].bg == 0 && (cells[end - 1].ch == 0 || cells[end - 1].ch == 0x20) { end -= 1 }
+    let plain = true
+    let head = out.len()
+    let runs: u32 = 0
+    vein.put_u32(mut out, 0)
+    let x: u64 = 0
+    while x < end {
+        let c = cells[x]
+        let from = x
+        while x < end && cells[x].fg == c.fg && cells[x].bg == c.bg && (cells[x].ch ^ c.ch) & TERM_STYLE == 0 { if cells[x].ch & TERM_BASE >= 0x80 { plain = false }; x += 1 }
+        vein.put_u32(mut out, from.to_u32())
+        vein.put_u32(mut out, (x - from).to_u32())
+        vein.put_u32(mut out, c.fg)
+        vein.put_u32(mut out, c.bg)
+        vein.put_u32(mut out, (c.ch & TERM_STYLE) >> 24)
+        runs += 1
+    }
+    out.put_u32_le(head, runs)
+    let at = out.len()
+    vein.put_u32(mut out, 0)
+    if plain {
+        for i in 0..end { let c = cells[i].ch & TERM_BASE; out.push_byte(if c == 0 { ' ' } else { c.to_u8() }) }
+    } else { for i in 0..end { if cells[i].ch & TERM_TAIL == 0 { let _ = marks.write(cells[i].ch, mut out) } } }
+    out.put_u32_le(at, (out.len() - at - 4).to_u32())
+    while out.len() % 4 != 0 { out.push_byte(0) }
+    vein.put_bool(mut out, plain)
+    if plain { return }
+    let units = out.len()
+    vein.put_u32(mut out, 0)
+    for i in 0..end {
+        let c = cells[i].ch
+        if c & TERM_TAIL == 0 { out.push_byte((marks.units(c) * 2 + (if c & TERM_WIDE != 0 { 1 } else { 0 })).to_u8()) }
+    }
+    out.put_u32_le(units, (out.len() - units - 4).to_u32())
+    while out.len() % 4 != 0 { out.push_byte(0) }
+}
+fn TermMarks.units(m: TermMarks, ch: u32) -> u32 {
+    let base = ch & TERM_BASE
+    if base & TERM_MARKED != 0 { let k = m.all[(base & (TERM_MARKED - 1)).to_u64()]; return m.units(k.before) + (if k.mark >= 0x10000 { 2 } else { 1 }) }
+    if base >= 0x10000 { 2 } else { 1 }
+}
+
+/// Describes what shows, and as much above and below it. Bytes: how many lines had gone (the lower 32 bits), how many
+/// there are, columns, rows; 1 for the cursor to show, 2 to follow the end; the cursor's shape, line and column; what is
+/// selected, by line and column, from and to; the turn and the line to scroll to; then the first line that follows, how
+/// many do, and each as `TermRow.write` has it.
+fn Term.draw(mut t: Term) {
+    std.mem.swap(mut t.frame, mut t.was)
+    std.mem.swap(mut t.drawn, mut t.was_drawn)
+    t.frame.clear()
+    t.drawn.clear()
+    let lines = t.screen.lines()
+    let gone = t.screen.gone
+    let high = std.num.max(t.high, t.screen.rows)
+    let top = if t.follows { lines - std.num.min(high, lines) } else { std.num.min(t.seen - std.num.min(t.seen, gone), lines - 1) }
+    let from = top - std.num.min(top, high)
+    let to = std.num.min(top + high * 2, lines)
+    vein.put_u32(mut t.frame, (gone & 0xFFFF_FFFF).to_u32())
+    vein.put_u32(mut t.frame, lines.to_u32())
+    vein.put_u32(mut t.frame, t.screen.cols.to_u32())
+    vein.put_u32(mut t.frame, t.screen.rows.to_u32())
+    vein.put_u32(mut t.frame, (if t.screen.shows { 1 } else { 0 }) | (if t.follows { 2 } else { 0 }))
+    vein.put_u32(mut t.frame, t.screen.shape)
+    vein.put_u32(mut t.frame, (t.screen.kept() + t.screen.y).to_u32())
+    vein.put_u32(mut t.frame, t.screen.x.to_u32())
+    let r = t.picked
+    let on = r.from != r.to
+    vein.put_u32(mut t.frame, if on { (r.from.line - gone).to_u32() } else { 0 })
+    vein.put_u32(mut t.frame, if on { r.from.x.to_u32() } else { 0 })
+    vein.put_u32(mut t.frame, if on { (r.to.line - gone).to_u32() } else { 0 })
+    vein.put_u32(mut t.frame, if on { r.to.x.to_u32() } else { 0 })
+    vein.put_u32(mut t.frame, t.reveal)
+    vein.put_u32(mut t.frame, top.to_u32())
+    vein.put_u32(mut t.frame, from.to_u32())
+    vein.put_u32(mut t.frame, (to - from).to_u32())
+    let first = gone + from
+    for i in from..to {
+        let k = t.screen.at(i)
+        let head = t.frame.len()
+        vein.put_u32(mut t.frame, 0)
+        let old = t.drawn_before(gone + i, t.screen.ring[k].stamp)
+        if old is .Some(d) { t.frame.push_bytes(t.was.view_range(d.from, d.to)) } else {
+            t.stamp += 1
+            t.screen.ring[k].stamp = t.stamp
+            t.screen.ring[k].write(t.screen.marks, mut t.frame)
+        }
+        t.frame.put_u32_le(head, (t.frame.len() - head - 4).to_u32())
+        t.drawn.push(TermDrawn { stamp: t.screen.ring[k].stamp, from: head + 4, to: t.frame.len() })
+    }
+    t.first = first
+}
+/// The bytes of a line that is as it was: most often where it was, or where others moved it to.
+fn Term.drawn_before(t: Term, line: u64, stamp: u64) -> Option<TermDrawn> {
+    if stamp == 0 { return .None }
+    if line >= t.first && line - t.first < t.was_drawn.len() && t.was_drawn[line - t.first].stamp == stamp { return .Some(t.was_drawn[line - t.first]) }
+    for d in t.was_drawn { if d.stamp == stamp { return .Some(d) } }
+    .None
+}
+
+/// Shows a `Term` and takes what the user types into it. `to` makes the message for `Term.on`. `Cmds.focus` with `key`
+/// gives it the keyboard.
+pub fn term<Msg>(mut v: vein.View<Msg>, key: str, label: str, t: Term, look: TermLook, to: (move TermEvent) -> Msg) {
+    v.native(key, "term", v.ltr(look.style)) { mut o => o.push_bytes(t.frame.view_of()) }
+    v.on_last { mut v =>
+        if look.style.radius > 0.0 { v.clip(true) }
+        v.focusable(vein.Focus {})
+        v.cursor(.Text)
+        v.access(label, vein.Access { role: .TextField })
+        v.facet(vein.here(v), FACET_TERM_LOOK) { mut o =>
+            vein.put_str(mut o, t.set.font); vein.put_f32(mut o, t.set.size); vein.put_f32(mut o, t.set.line)
+            vein.put_insets(mut o, look.style.pad)
+            vein.put_u32(mut o, match look.shape { .Box => 0, .Line => 1, .Bar => 2 })
+            for c in [look.text, look.back, look.cursor, look.selection] { vein.put_color(mut o, c) }
+            for c in look.ansi { vein.put_color(mut o, c) }
+        }
+        if v.ev == .Custom && v.target == v.id() && v.ev_code >= TERM_SIZE && v.ev_code <= TERM_COPY {
+            v.send(to(TermEvent { code: v.ev_code, b: v.ev_b, body: code_own(v.ev_body.view_of()) }))
+        }
+    }
+}

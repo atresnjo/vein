@@ -1,0 +1,253 @@
+/// The app's files: where they are, and what `files.blood` of the system package does with them.
+namespace host.shared.system.files
+
+pub fn load() needs { host.side.All, std.Unsafe } {
+    let how = apple.Dispatch.dispatch_queue_attr_make_with_qos_class(.None, apple.QOS_CLASS_USER_INITIATED, 0)
+    DISK.set(objc.strong(objc.own(apple.Dispatch.dispatch_queue_create(c"vein.disk", how))))
+    WATCH.done(WATCH.begin(c"VeinWatch", objc.NSObject()))
+    host.C.VeinOnCall(objc.lit(c"file.read"), objc.many(host.Make.vkd({ request, move a => read(request, a) })))
+    host.C.VeinOnCall(objc.lit(c"file.write"), objc.many(host.Make.vkd({ request, move a => write(request, a) })))
+    host.C.VeinOnCall(objc.lit(c"file.delete"), objc.many(host.Make.vkd({ request, move a => plain(request, .Delete, a) })))
+    host.C.VeinOnCall(objc.lit(c"file.folder"), objc.many(host.Make.vkd({ request, move a => plain(request, .Folder, a) })))
+    host.C.VeinOnCall(objc.lit(c"file.move"), objc.many(host.Make.vkd({ request, move a => move_(request, a) })))
+    host.C.VeinOnCall(objc.lit(c"file.list"), objc.many(host.Make.vkd({ request, move a => list(request, a) })))
+    host.C.VeinOnSource(objc.lit(c"file.watch"), objc.many(host.Make.okd({ slot, move a => watch(slot, a) })))
+}
+
+// Places
+
+const FOLDER: objc.Fixed<objc.Strong> = objc.fixed("shared.system.files.folder")
+pub fn folder() -> Option<objc.Id> needs { host.side.All, std.Unsafe } {
+    let url = FOLDER.get().get()
+    if !(url is .None) { return url }
+    // Where vein.m keeps what `Cmds.save` writes.
+    let dir = apple.Foundation.object_for_key(apple.Foundation.environment(apple.Foundation.process_info(apple.NSProcessInfo())), objc.lit(c"VEIN_DATA"))
+    url = if dir is .None { apple.Foundation.url_by_appending_path_component_is_directory(known(apple.NSApplicationSupportDirectory), host.C.VeinOwnName(), true) }
+        else { apple.Foundation.file_url_with_path_is_directory(apple.NSURL(), dir, true) }
+    let e: Option<objc.Id> = .None
+    let _ = apple.Foundation.create_directory_at_url_with_intermediate_directories_attributes_error(files(), url, true, .None, mut e)
+    FOLDER.set(objc.strong(url))
+    url
+}
+fn files() -> Option<objc.Id> needs { host.side.All } { apple.Foundation.default_manager(apple.NSFileManager()) }
+fn known(which: u64) -> Option<objc.Id> needs { host.side.All } { apple.Foundation.first_object(apple.Foundation.ur_ls_for_directory_in_domains(files(), which, apple.NSUserDomainMask)) }
+
+@export("VeinFile") pub fn file_c(path: Option<objc.Id>) -> Option<objc.Id> { provide { std.Unsafe } { provide { host.side.All } { file(path) } } }
+pub fn file(named: Option<objc.Id>) -> Option<objc.Id> needs { host.side.All, std.Unsafe } {
+    let path = named
+    if apple.Foundation.is_absolute_path(path) { return apple.Foundation.file_url_with_path(apple.NSURL(), path) }
+    let place = folder()
+    let colon = apple.Foundation.range_of_string(path, objc.lit(c":"))
+    if !(path is .None) && colon.at != objc.NOWHERE {
+        let at: Option<objc.Id> = match objc.words(apple.Foundation.substring_to_index(path, colon.at)) {
+            "temp" => apple.Foundation.file_url_with_path_is_directory(apple.NSURL(), apple.Foundation.NSTemporaryDirectory(), true),
+            "documents" => known(apple.NSDocumentDirectory),
+            "app" => apple.Foundation.resource_url(host.C.VeinHome()),
+            "cache" => apple.Foundation.url_by_appending_path_component_is_directory(known(apple.NSCachesDirectory), host.C.VeinOwnName(), true),
+            _ => .None,
+        }
+        if !(at is .None) { place = at; path = apple.Foundation.substring_from_index(path, colon.at + colon.len) }
+    }
+    let (parts, deep) = (apple.Foundation.path_components(path), 0i64)
+    for i in 0..apple.Foundation.count(parts) {
+        deep += match objc.words(apple.Foundation.object_at_index(parts, i)) { ".." => -1, "." => 0, _ => 1 }
+        if deep < 0 { return .None }
+    }
+    if apple.Foundation.length(path) > 0 { apple.Foundation.url_by_appending_path_component(place, path) } else { place }
+}
+
+const DISK: objc.Fixed<objc.Strong> = objc.fixed("shared.system.files.disk")
+@export("VeinDisk") pub fn disk_c() -> Option<objc.Id> { provide { std.Unsafe } { provide { host.side.All } { disk() } } }
+pub fn disk() -> Option<objc.Id> needs { host.side.All, std.Unsafe } { DISK.get().get() }
+
+// Work on the disk's queue
+
+@derive(Copy, Eq) enum What { Read, Write, Delete, Folder, Move, List }
+/// What to do with the file that `path` names.
+@derive(Copy) struct Job { priv what: What, priv request: u32, priv flag: bool, priv path: objc.Strong, priv file: objc.Strong, priv to: objc.Strong, priv body: objc.Strong }
+
+fn job(request: u32, what: What, path: Option<objc.Id>, flag: bool) -> Job { Job { what, request, flag, path: objc.strong(path), file: objc.strong(.None), to: objc.strong(.None), body: objc.strong(.None) } }
+
+fn outside(path: Option<objc.Id>) -> Option<objc.Id> needs { host.side.All, std.Unsafe } { apple.Foundation.string_by_appending_string(objc.lit(c"outside the app's folders: "), path) }
+
+fn begin(what: Job) needs { host.side.All, std.Unsafe } {
+    let work = what
+    let at = file(work.path.get())
+    if at is .None { host.C.VeinAnswerWords(work.request, host.DENIED, outside(work.path.get())); return }
+    work.file = objc.strong(at)
+    objc.on(disk(), objc.Once.v({ => run(work) }))
+}
+fn run(work: Job) needs { host.side.All, std.Unsafe } {
+    let e: Option<objc.Id> = .None
+    let (at, d): (Option<objc.Id>, Option<objc.Id>) = (work.file.get(), .None)
+    match work.what {
+        .Read => { d = contents(work, at, mut e) },
+        .Write => { d = put(work, at, mut e) },
+        .Delete => { let _ = apple.Foundation.remove_item_at_url_error(files(), at, mut e) },
+        .Folder => { let _ = apple.Foundation.create_directory_at_url_with_intermediate_directories_attributes_error(files(), at, true, .None, mut e) },
+        .Move => place(work, at, mut e),
+        .List => { d = entries(work, at, mut e) },
+    }
+    if e is .None { host.C.VeinAnswer(work.request, host.DONE, d) } else { host.C.VeinEnd(work.request, e) }
+}
+
+fn plain(request: u32, what: What, args: host.Reader) needs { host.side.All, std.Unsafe } { let a = args; begin(job(request, what, host.C.VrStr(mut a), false)) }
+fn read(request: u32, args: host.Reader) needs { host.side.All, std.Unsafe } { plain(request, .Read, args) }
+fn write(request: u32, args: host.Reader) needs { host.side.All, std.Unsafe } {
+    let a = args
+    let path = host.C.VrStr(mut a)
+    let work = job(request, .Write, path, host.C.VrBool(mut a))
+    work.body = objc.strong(host.C.VrData(mut a))
+    begin(work)
+}
+fn move_(request: u32, args: host.Reader) needs { host.side.All, std.Unsafe } {
+    let a = args
+    let (path, name) = (host.C.VrStr(mut a), host.C.VrStr(mut a))
+    let work = job(request, .Move, path, host.C.VrBool(mut a))
+    let to = file(name)
+    if to is .None { host.C.VeinAnswerWords(request, host.DENIED, outside(name)); return }
+    work.to = objc.strong(to)
+    begin(work)
+}
+fn list(request: u32, args: host.Reader) needs { host.side.All, std.Unsafe } {
+    let a = args
+    let path = host.C.VrStr(mut a)
+    begin(job(request, .List, path, host.C.VrBool(mut a)))
+}
+
+fn missing(path: Option<objc.Id>) -> Option<objc.Id> needs { host.side.All, std.Unsafe } {
+    let words = apple.Foundation.string_by_appending_string(objc.lit(c"no such file: "), path)
+    apple.Foundation.error_with_domain_code_user_info(apple.NSError(), apple.NSCocoaErrorDomain(), apple.NSFileNoSuchFileError, apple.Foundation.dictionary_with_object_for_key(apple.NSDictionary(), words, apple.NSLocalizedDescriptionKey()))
+}
+fn up(url: Option<objc.Id>) -> Option<objc.Id> needs { host.side.All } { apple.Foundation.url_by_deleting_last_path_component(url) }
+fn parent(url: Option<objc.Id>, mut e: Option<objc.Id>) -> bool needs { host.side.All } { apple.Foundation.create_directory_at_url_with_intermediate_directories_attributes_error(files(), up(url), true, .None, mut e) }
+fn spelled(url: Option<objc.Id>) -> std.ffi.CStr needs { host.side.All } { apple.Foundation.file_system_representation_with(url) }
+/// Whether there is anything, and what the system says of it.
+fn there(url: Option<objc.Id>, mut into: apple.Stat) -> bool needs { host.side.All } { apple.C.lstat(spelled(url), mut into) == 0 }
+fn nothing() -> apple.Stat {
+    let never = apple.Timespec { tv_sec: 0, tv_nsec: 0 }
+    apple.Stat { st_dev: 0, st_mode: 0, st_nlink: 0, st_ino: 0, st_uid: 0, st_gid: 0, st_rdev: 0, st_atimespec: never, st_mtimespec: never, st_ctimespec: never, st_birthtimespec: never, st_size: 0, st_blocks: 0, st_blksize: 0, st_flags: 0, st_gen: 0, st_lspare: 0, st_qspare: [0i64; 2] }
+}
+
+fn contents(work: Job, at: Option<objc.Id>, mut e: Option<objc.Id>) -> Option<objc.Id> needs { host.side.All, std.Unsafe } {
+    if !apple.Foundation.is_absolute_path(work.path.get()) { return apple.Foundation.data_with_contents_of_url_options_error(apple.NSData(), at, 0, mut e) }
+    // What the user picked may still lie in the cloud: the coordinator fetches it.
+    let found = objc.make(apple.NSMutableDictionary())
+    let kept = objc.strong(found)
+    apple.Foundation.coordinate_reading_item_at_url_options_error_by_accessor(objc.make(apple.NSFileCoordinator()), at, 0, mut e, objc.many(objc.Many.vo({ now => fetched(now, kept.get()) })))
+    let failed = apple.Foundation.object_for_key(found, objc.lit(c"error"))
+    if !(failed is .None) { e = failed }
+    apple.Foundation.object_for_key(found, objc.lit(c"data"))
+}
+fn fetched(now: Option<objc.Id>, found: Option<objc.Id>) needs { host.side.All, std.Unsafe } {
+    let e: Option<objc.Id> = .None
+    let d = apple.Foundation.data_with_contents_of_url_options_error(apple.NSData(), now, 0, mut e)
+    if !(d is .None) { apple.Foundation.set_object_for_key(found, d, objc.lit(c"data")) }
+    if !(e is .None) { apple.Foundation.set_object_for_key(found, e, objc.lit(c"error")) }
+}
+
+fn put(work: Job, at: Option<objc.Id>, mut e: Option<objc.Id>) -> Option<objc.Id> needs { host.side.All, std.Unsafe } {
+    if !parent(at, mut e) { return .None }
+    let whole = objc.data(std.bytes.of_str(objc.words(apple.Foundation.path(at)))[..])
+    let s = nothing()
+    if !work.flag || !there(at, mut s) { let _ = apple.Foundation.write_to_url_options_error(work.body.get(), at, apple.NSDataWritingAtomic, mut e); return whole }
+    let h = apple.Foundation.file_handle_for_writing_to_url_error(apple.NSFileHandle(), at, mut e)
+    let (end, unread): (u64, Option<objc.Id>) = (0, .None)
+    if !(h is .None) && apple.Foundation.seek_to_end_returning_offset_error(h, mut end, mut e) { let _ = apple.Foundation.write_data_error(h, work.body.get(), mut e) }
+    let _ = apple.Foundation.close_and_return_error(h, mut unread)
+    whole
+}
+
+fn place(work: Job, at: Option<objc.Id>, mut e: Option<objc.Id>) needs { host.side.All, std.Unsafe } {
+    let (m, to, s, unread): (Option<objc.Id>, Option<objc.Id>, apple.Stat, Option<objc.Id>) = (files(), work.to.get(), nothing(), .None)
+    if !there(at, mut s) { e = missing(work.path.get()); return }
+    if !parent(to, mut e) { return }
+    if !work.flag && apple.C.rename(spelled(at), spelled(to)) == 0 { return }
+    if apple.Foundation.is_equal(apple.Foundation.path(at), apple.Foundation.path(to)) { return }
+    // Beside its place first, so that a copy that fails leaves what was there.
+    let beside = apple.Foundation.url_by_appending_path_component(up(to), apple.Foundation.uuid_string(apple.Foundation.uuid(apple.NSUUID())))
+    let ok = if work.flag { apple.Foundation.copy_item_at_url_to_url_error(m, at, beside, mut e) } else { apple.Foundation.move_item_at_url_to_url_error(m, at, beside, mut e) }
+    if !ok { return }
+    if there(to, mut s) { let _ = apple.Foundation.remove_item_at_url_error(m, to, mut unread) }
+    let _ = apple.Foundation.move_item_at_url_to_url_error(m, beside, to, mut e)
+}
+
+fn entries(work: Job, at: Option<objc.Id>, mut e: Option<objc.Id>) -> Option<objc.Id> needs { host.side.All, std.Unsafe } {
+    let (d, s) = (host.C.VeinBytes(), nothing())
+    if !work.flag {
+        if there(at, mut s) { entry(d, at) } else { e = missing(work.path.get()) }
+        return d
+    }
+    let names = apple.Foundation.contents_of_directory_at_path_error(files(), apple.Foundation.path(at), mut e)
+    let all = apple.Foundation.sorted_array_using_selector(names, objc.sel(c"localizedStandardCompare:"))
+    for i in 0..apple.Foundation.count(all) { objc.pool({ => entry(d, apple.Foundation.url_by_appending_path_component(at, apple.Foundation.object_at_index(all, i))) }) }
+    d
+}
+fn entry(d: Option<objc.Id>, at: Option<objc.Id>) needs { host.side.All, std.Unsafe } {
+    let s = nothing()
+    if !there(at, mut s) { return }
+    host.C.VwU32(d, match s.st_mode & 0xf000 { 0x4000 => 1, 0xa000 => 2, _ => 0 })
+    host.C.VwU64(d, s.st_size.to_u64())
+    host.C.VwU64(d, std.num.max(s.st_mtimespec.tv_sec * 1000 + s.st_mtimespec.tv_nsec / 1000000, 0).to_u64())
+    host.C.VwStr(d, apple.Foundation.last_path_component(at))
+}
+
+// Watching
+
+/// A file is watched with the folder it lies in, since most programs replace a file instead of writing in it.
+@derive(Copy) struct Watch { priv slot: u32, priv due: bool, priv file: objc.Strong, priv sources: objc.Strong, priv was: apple.Stat }
+const WATCH: objc.Kind<Watch> = objc.kind("VeinWatch")
+const EVENTS: i32 = 0x8000 // O_EVTONLY
+const CHANGES: u64 = 0x1 | 0x2 | 0x4 | 0x20 | 0x40 // DISPATCH_VNODE_DELETE, WRITE, EXTEND, RENAME, REVOKE
+
+fn watch(slot: u32, args: host.Reader) -> Option<objc.Id> needs { host.side.All, std.Unsafe } {
+    let a = args
+    let at = file(host.C.VrStr(mut a))
+    if at is .None { return .None }
+    let w = WATCH.make()
+    WATCH.edit(w, { mut s => s.slot = slot; s.file = objc.strong(at) })
+    start(w)
+    let kept = objc.strong(w)
+    objc.object(objc.many(objc.Many.v({ => stop(kept.get()) })))
+}
+fn hear(w: Option<objc.Id>, sources: Option<objc.Id>, url: Option<objc.Id>) needs { host.side.All, std.Unsafe } {
+    let fd = apple.C.open(spelled(url), EVENTS, 0)
+    if fd < 0 { return }
+    let s = objc.own(apple.Dispatch.dispatch_source_create(objc.at(apple._dispatch_source_type_vnode()), fd.to_u64(), CHANGES, objc.main_queue()))
+    let weak = objc.weak(w)
+    apple.Dispatch.dispatch_source_set_event_handler(s, objc.many(objc.Many.v({ => soon(weak.get()) })))
+    apple.Dispatch.dispatch_source_set_cancel_handler(s, objc.once(objc.Once.v({ => closed(fd) })))
+    apple.Dispatch.dispatch_resume(s)
+    apple.Foundation.add_object(sources, s)
+}
+fn closed(fd: i32) needs { host.side.All } { let _ = apple.C.close(fd) }
+fn start(w: Option<objc.Id>) needs { host.side.All, std.Unsafe } {
+    let (sources, at, was, s) = (objc.make(apple.NSMutableArray()), WATCH.state(w).file.get(), nothing(), nothing())
+    if !there(at, mut was) { was = nothing() }
+    WATCH.edit(w, { mut s => s.sources = objc.strong(sources); s.was = was })
+    hear(w, sources, at)
+    // The nearest folder that exists, to hear when what is missing comes.
+    let near = up(at)
+    while apple.Foundation.count(apple.Foundation.path_components(near)) > 1 && !there(near, mut s) { near = up(near) }
+    hear(w, sources, near)
+}
+fn stop(w: Option<objc.Id>) needs { host.side.All, std.Unsafe } {
+    let all = WATCH.state(w).sources.get()
+    for i in 0..apple.Foundation.count(all) { apple.Dispatch.dispatch_source_cancel(apple.Foundation.object_at_index(all, i)) }
+    WATCH.edit(w, { mut s => s.sources = objc.strong(.None) })
+}
+fn soon(w: Option<objc.Id>) needs { host.side.All, std.Unsafe } {
+    if w is .None || WATCH.state(w).due || WATCH.state(w).sources.get() is .None { return }
+    WATCH.edit(w, { mut s => s.due = true })
+    let kept = objc.strong(w)
+    objc.after(0.1, objc.Once.v({ => look(kept.get()) }))
+}
+fn look(w: Option<objc.Id>) needs { host.side.All, std.Unsafe } {
+    WATCH.edit(w, { mut s => s.due = false })
+    if WATCH.state(w).sources.get() is .None { return }
+    let was = WATCH.state(w).was
+    stop(w)
+    start(w) // what was opened may be gone, and another in its place
+    let now = WATCH.state(w).was
+    if was.st_ino != now.st_ino || was.st_size != now.st_size || was.st_mtimespec.tv_sec != now.st_mtimespec.tv_sec || was.st_mtimespec.tv_nsec != now.st_mtimespec.tv_nsec { host.C.VeinEmit(WATCH.state(w).slot, 0, 0.0, .None) }
+}

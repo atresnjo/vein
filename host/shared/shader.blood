@@ -1,0 +1,460 @@
+/// Metal shaders as a node's fill (`View.shader`): the app's Metal source, compiled once per source off the main
+/// thread, drawn into a layer that decoration keeps at the node's size and shape. A shader that reads the time draws
+/// every frame while it is on screen and the user allows motion; others draw when something they read changes.
+namespace host.shared.shader
+
+// ---- The text around an app's source. One that reads pictures gets a `Vein` that holds them; any other the plain one.
+
+const PRELUDE: str = """
+    #include <metal_stdlib>
+    using namespace metal;
+    struct Vein { float2 size; float time; float scale; float2 pointer; float pressed; float progress; float overflow; float spare; };
+
+    """
+const PICTURED: str = """
+    #include <metal_stdlib>
+    using namespace metal;
+    struct VeinBuilt { float2 size; float time; float scale; float2 pointer; float pressed; float progress; float overflow; float spare; };
+    struct Vein { float2 size; float time; float scale; float2 pointer; float pressed; float progress; float overflow; float spare;
+      texture2d<float> content, backdrop, from, to;
+      float4 sample(texture2d<float> t, float2 uv) const {
+        float2 p = (uv * size + overflow) / (size + 2 * overflow);
+        if (any(p < 0) || any(p > 1)) return float4(0);
+        constexpr sampler s(filter::linear, address::clamp_to_edge);
+        float4 c = t.sample(s, p, level(0));
+        return c.a > 0 ? float4(c.rgb / c.a, c.a) : float4(0);
+      }
+    };
+    #define sample_content(uv) vein.sample(vein.content, uv)
+    #define sample_backdrop(uv) vein.sample(vein.backdrop, uv)
+    #define sample_from(uv) vein.sample(vein.from, uv)
+    #define sample_to(uv) vein.sample(vein.to, uv)
+
+    """
+const VERTEX: str = """
+
+    struct VeinOut { float4 position [[position]]; float2 uv; };
+    vertex VeinOut vein_vertex(uint id [[vertex_id]]) {
+      float2 p = float2((id << 1) & 2, id & 2);
+      VeinOut o; o.position = float4(p * 2 - 1, 0, 1); o.uv = float2(p.x, 1 - p.y); return o;
+    }
+    """
+const PLAIN: str = """
+    fragment float4 vein_fragment(VeinOut in [[stage_in]], constant Vein &vein [[buffer(0)]], constant float *u [[buffer(1)]]) {
+    """
+const READING: str = """
+    fragment float4 vein_fragment(VeinOut in [[stage_in]], constant VeinBuilt &b [[buffer(0)]], constant float *u [[buffer(1)]],
+        texture2d<float> content [[texture(0)]], texture2d<float> backdrop [[texture(1)]], texture2d<float> from [[texture(2)]], texture2d<float> to [[texture(3)]]) {
+      Vein vein = { b.size, b.time, b.scale, b.pointer, b.pressed, b.progress, b.overflow, b.spare, content, backdrop, from, to };
+    """
+const ENDS: str = """
+      float2 uv = (in.uv * (vein.size + 2 * vein.overflow) - vein.overflow) / vein.size;
+      float4 c = saturate(shade(uv, vein, u)); return float4(c.rgb * c.a, c.a);
+    }
+    """
+
+fn has(text: Option<objc.Id>, part: Option<objc.Id>) -> bool needs { host.side.All } { apple.Foundation.contains_string(text, part) }
+fn entire(source: Option<objc.Id>) -> Option<objc.Id> needs { host.side.All, std.Unsafe } {
+    let reads = has(source, objc.lit(c"sample_"))
+    let parts = host.shared.short.list(objc.ns(if reads { PICTURED } else { PRELUDE }), source)
+    host.shared.short.push(parts, objc.ns(VERTEX))
+    host.shared.short.push(parts, objc.ns(if reads { READING } else { PLAIN }))
+    host.shared.short.push(parts, objc.ns(ENDS))
+    apple.Foundation.components_joined_by_string(parts, objc.lit(c"\n"))
+}
+
+// ---- The GPU
+
+const GPU: objc.Fixed<objc.Strong> = objc.fixed("shared.shader.gpu")
+const QUEUE: objc.Fixed<objc.Strong> = objc.fixed("shared.shader.queue")
+/// nil on a machine without one. Only for the main thread: the first time makes it.
+pub fn gpu() -> Option<objc.Id> needs { host.side.All, std.Unsafe } {
+    if objc.first("shared.shader.gpu asked") { GPU.set(objc.strong(objc.own(apple.Metal.MTLCreateSystemDefaultDevice()))) }
+    GPU.get().get()
+}
+fn queue() -> Option<objc.Id> needs { host.side.All, std.Unsafe } {
+    if QUEUE.get().get() is .None { QUEUE.set(objc.strong(objc.own(apple.Metal.new_command_queue(gpu())))) }
+    QUEUE.get().get()
+}
+
+/// Pipelines by source, shared by every node that shows it; NSNull for one that does not compile.
+const PIPES: objc.Fixed<objc.Strong> = objc.fixed("shared.shader.pipes")
+/// One that compiles, and who waits for it.
+@derive(Copy) struct Compiling { later: objc.Strong, work: objc.Strong, wait: Option<objc.Block<fn() -> ()>>, pipe: objc.Strong }
+const COMPILING: objc.Kind<Compiling> = objc.kind("VeinCompiling")
+const RUNNING: objc.Fixed<objc.Strong> = objc.fixed("shared.shader.running")
+
+/// On any thread, once the main one has asked for `gpu()`.
+fn compile(source: Option<objc.Id>) -> Option<objc.Id> needs { host.side.All, std.Unsafe } {
+    let gpu = GPU.get().get()
+    let error: Option<objc.Id> = .None
+    let library = objc.own(apple.Metal.new_library_with_source_options_error(gpu, entire(source), .None, mut error))
+    let pipe: Option<objc.Id> = .None
+    if !(library is .None) {
+        let d = objc.make(apple.MTLRenderPipelineDescriptor())
+        apple.Metal.set_vertex_function(d, objc.own(apple.Metal.new_function_with_name(library, objc.lit(c"vein_vertex"))))
+        apple.Metal.set_fragment_function(d, objc.own(apple.Metal.new_function_with_name(library, objc.lit(c"vein_fragment"))))
+        apple.Metal.set_pixel_format(color_at(d), apple.MTLPixelFormatBGRA8Unorm)
+        pipe = objc.own(apple.Metal.new_render_pipeline_state_with_descriptor_error(gpu, d, mut error))
+    }
+    if pipe is .None { host.log("a shader did not compile: ${objc.words(apple.Foundation.localized_description(error))}") }
+    host.shared.short.some(pipe)
+}
+fn color_at(d: Option<objc.Id>) -> Option<objc.Id> needs { host.side.All } { apple.Metal.object_at_indexed_subscript(apple.Metal.color_attachments(d), 0) }
+
+fn told(pipe: Option<objc.Id>) -> Option<objc.Id> needs { host.side.All } { if pipe == host.shared.short.null() { .None } else { pipe } }
+fn settled(source: Option<objc.Id>, made: Option<objc.Id>) -> Option<objc.Id> needs { host.side.All, std.Unsafe } {
+    let pipes = PIPES.get().get()
+    if host.shared.short.get(pipes, source) is .None { host.shared.short.put(pipes, source, made) }
+    let pipe = told(host.shared.short.get(pipes, source))
+    let c = objc.hold(host.shared.short.get(RUNNING.get().get(), source))
+    apple.Foundation.remove_object_for_key(RUNNING.get().get(), source)
+    if c is .None { return pipe }
+    let all = objc.hold(COMPILING.state(c).later.get())
+    for i in 0..host.shared.short.count(all) { objc.call_vo(host.shared.short.at(all, i), pipe) }
+    pipe
+}
+/// The pipeline of an app's source, compiled once. While it compiles the answer is nil and the block `later` hears of
+/// it, with nil when the source does not compile; without `later` it is waited for.
+pub fn pipe_of(source: Option<objc.Id>, later: Option<objc.Id>) -> Option<objc.Id> needs { host.side.All, std.Unsafe } {
+    if PIPES.get().get() is .None { PIPES.set(objc.strong(host.shared.short.dict())); RUNNING.set(objc.strong(host.shared.short.dict())) }
+    let got: Option<objc.Id> = .None
+    if !(source is .None) { got = host.shared.short.get(PIPES.get().get(), source) }
+    if !(got is .None) || apple.Foundation.length(source) == 0 || gpu() is .None {
+        got = told(got)
+        if got is .None { objc.call_vo(later, .None) }
+        return got
+    }
+    let c = objc.hold(host.shared.short.get(RUNNING.get().get(), source))
+    if later is .None {
+        if c is .None { return settled(source, compile(source)) }
+        let _ = apple.Dispatch.dispatch_block_wait(COMPILING.state(c).wait, 0xffffffffffffffff)
+        return settled(source, COMPILING.state(c).pipe.get())
+    }
+    let hears = objc.keep(later)
+    if !(c is .None) { host.shared.short.push(COMPILING.state(c).later.get(), hears); return .None }
+    c = COMPILING.make()
+    host.shared.short.put(RUNNING.get().get(), source, c)
+    // On a thread of its own: Metal's completion handlers run where Metal itself waits for the compiler, and one that
+    // compiles more there stops for good when the main thread compiles too.
+    let (text, weak, one) = (objc.strong(objc.own(apple.Foundation.copy(source))), objc.weak(c), objc.strong(c))
+    let work = apple.Dispatch.dispatch_block_create(0, objc.once(objc.Once.v({ => work_on(text.get(), weak) })))
+    let kept = objc.strong(objc.own(objc.object(work)))
+    let all = objc.strong(host.shared.short.array())
+    host.shared.short.push(all.get(), hears)
+    COMPILING.edit(c, { mut s => s.later = all; s.work = kept; s.wait = work })
+    apple.Dispatch.dispatch_block_notify(work, objc.main_queue(), objc.once(objc.Once.v({ => worked(text.get(), one.get()) })))
+    apple.Dispatch.dispatch_async(apple.Dispatch.dispatch_get_global_queue(apple.QOS_CLASS_USER_INITIATED.to_i64(), 0), work)
+    .None
+}
+fn work_on(source: Option<objc.Id>, weak: objc.Weak) needs { host.side.All, std.Unsafe } {
+    let pipe = objc.strong(compile(source))
+    let c = weak.get()
+    if !(c is .None) { COMPILING.edit(c, { mut s => s.pipe = pipe }) }
+}
+fn worked(source: Option<objc.Id>, c: Option<objc.Id>) needs { host.side.All, std.Unsafe } {
+    if host.shared.short.get(RUNNING.get().get(), source) == c { let _ = settled(source, COMPILING.state(c).pipe.get()) }
+}
+
+/// The fields of `Vein` in a shader, as the GPU reads them.
+@derive(Copy) @repr(C) pub struct Built {
+    pub w: f32, pub h: f32, pub time: f32, pub scale: f32, pub x: f32, pub y: f32, pub pressed: f32, pub progress: f32, pub overflow: f32, pub spare: f32,
+}
+/// The pictures a shader reads.
+pub const CONTENT: u64 = 0
+pub const BACKDROP: u64 = 1
+pub const FROM: u64 = 2
+pub const TO: u64 = 3
+const CLEAR: objc.Fixed<objc.Strong> = objc.fixed("shared.shader.clear")
+
+/// Encodes one frame of a shader into `into`. Pictures that are missing read as clear.
+pub fn shade(into: Option<objc.Id>, pipe: Option<objc.Id>, b: Built, uniforms: Option<objc.Id>, pictures: [Option<objc.Id>; 4]) -> Option<objc.Id> needs { host.side.All, std.Unsafe } {
+    let pass = apple.Metal.render_pass_descriptor(apple.MTLRenderPassDescriptor())
+    let color = color_at(pass)
+    apple.Metal.set_texture(color, into)
+    apple.Metal.set_load_action(color, apple.MTLLoadActionClear)
+    apple.Metal.set_clear_color(color, apple.MTLClearColor { red: 0.0, green: 0.0, blue: 0.0, alpha: 0.0 })
+    apple.Metal.set_store_action(color, apple.MTLStoreActionStore)
+    let buffer = apple.Metal.command_buffer(queue())
+    let e = apple.Metal.render_command_encoder_with_descriptor(buffer, pass)
+    apple.Metal.set_render_pipeline_state(e, pipe)
+    apple.Metal.set_fragment_bytes_length_at_index_with(e, .Some([b.w, b.h, b.time, b.scale, b.x, b.y, b.pressed, b.progress, b.overflow, b.spare]), 40, 0)
+    let n = apple.Foundation.length(uniforms)
+    if n > 0 { apple.Metal.set_fragment_bytes_length_at_index(e, apple.Foundation.bytes(uniforms), if n < 4096 { n } else { 4096 }, 1) }
+    else { apple.Metal.set_fragment_bytes_length_at_index_with(e, .Some([0.0]), 4, 1) }
+    if CLEAR.get().get() is .None {
+        let clear = blank(1, 1)
+        let zeros = apple.Foundation.data_with_length(apple.NSMutableData(), 4)
+        apple.Metal.replace_region_mipmap_level_with_bytes_bytes_per_row(clear, region_of(1, 1), 0, apple.Foundation.bytes(zeros), 4)
+        CLEAR.set(objc.strong(clear))
+    }
+    let clear = CLEAR.get().get()
+    for i in 0..4u64 { apple.Metal.set_fragment_texture_at_index(e, if pictures[i] is .None { clear } else { pictures[i] }, i) }
+    apple.Metal.draw_primitives_vertex_start_vertex_count(e, apple.MTLPrimitiveTypeTriangle, 0, 3)
+    apple.Metal.end_encoding(e)
+    buffer
+}
+/// What a texture is to be: of the screen's format, for reading.
+pub fn plan(w: u64, h: u64) -> Option<objc.Id> needs { host.side.All } { apple.Metal.texture2_d_descriptor_with_pixel_format_width_height_mipmapped(apple.MTLTextureDescriptor(), apple.MTLPixelFormatBGRA8Unorm, w, h, false) }
+/// A texture to fill with pixels.
+pub fn blank(w: u64, h: u64) -> Option<objc.Id> needs { host.side.All, std.Unsafe } { objc.own(apple.Metal.new_texture_with_descriptor(gpu(), plan(w, h))) }
+pub fn region_of(w: u64, h: u64) -> apple.MTLRegion { apple.MTLRegion { origin: apple.MTLOrigin { x: 0, y: 0, z: 0 }, size: apple.MTLSize { width: w, height: h, depth: 1 } } }
+/// Somewhere to draw `w` by `h` pixels in the screen's color space.
+pub fn paper(w: u64, h: u64) -> Option<objc.Id> needs { host.side.All, std.Unsafe } {
+    let space = objc.own(apple.CoreGraphics.CGColorSpaceCreateWithName(apple.kCGColorSpaceSRGB()))
+    objc.own(apple.CoreGraphics.CGBitmapContextCreate(0, w, h, 8, 0, space, apple.kCGImageAlphaPremultipliedFirst | apple.kCGBitmapByteOrder32Little))
+}
+
+/// The pixels of a texture that is drawn, and not only for the GPU.
+pub fn pixels(t: Option<objc.Id>) -> Option<objc.Id> needs { host.side.All, std.Unsafe } {
+    let (w, h) = (apple.Metal.width(t), apple.Metal.height(t))
+    let c = paper(w, h)
+    if c is .None { return .None }
+    apple.Metal.get_bytes_bytes_per_row_from_region_mipmap_level(t, apple.CoreGraphics.CGBitmapContextGetData(c), apple.CoreGraphics.CGBitmapContextGetBytesPerRow(c), region_of(w, h), 0)
+    objc.own(apple.CoreGraphics.CGBitmapContextCreateImage(c))
+}
+
+/// Whether some of `v` shows on a screen.
+pub fn in_sight(v: Option<objc.Id>) -> bool needs { host.side.All } { !(apple.Kit.window(v) is .None) && host.side.shader.in_sight(v) }
+
+// ---- One node's shader
+
+/// The display link's target, so that the link does not keep the shader alive.
+@derive(Copy) struct Ticker { shader: objc.Weak }
+const TICKER: objc.Kind<Ticker> = objc.kind("VeinShadeTicker")
+/// Its drawable follows its size. While a picture of layers is taken, which leaves out what the GPU draws, it holds a
+/// still of its frame.
+@derive(Copy) struct Layer { shader: objc.Weak, still: objc.Strong, of: u64 }
+const LAYER: objc.Kind<Layer> = objc.kind("VeinShadeLayer")
+@derive(Copy) struct Shader {
+    view_: objc.Weak, layer_: objc.Strong, drawn: u64,
+    source: objc.Strong, pipe: objc.Strong, uniforms: objc.Strong,
+    paused: bool, timed: bool, fps: f32, scale: f64,
+    start: f64, held: f64,
+    x: f64, y: f64, pressed: bool,
+    link: objc.Strong,
+    ears: [objc.Strong; 2], // what hears of the pointer
+}
+const SHADER: objc.Kind<Shader> = objc.kind("VeinShader")
+const OF: objc.Side<objc.Strong> = objc.side("shared.shader.of")
+
+pub fn load() needs { host.side.All, std.Unsafe } {
+    let g = COMPILING.begin(c"VeinCompiling", objc.NSObject())
+    COMPILING.done(g)
+    let t = TICKER.begin(c"VeinShadeTicker", objc.NSObject())
+    objc.Add.vo(t, c"tick:", { me, _, _link => tick(TICKER.state(me).shader.get()) })
+    TICKER.done(t)
+    let l = LAYER.begin(c"VeinShadeLayer", apple.CAMetalLayer())
+    objc.Add.vr(l, c"setBounds:", { me, _, move b => set_bounds(me, b) })
+    LAYER.done(l)
+    let s = SHADER.begin(c"VeinShader", objc.NSObject())
+    host.side.shader.add(s)
+    objc.Add.v(s, c"veinDealloc", { me, _ => stop(me) })
+    SHADER.done(s)
+    host.C.VeinOnFacet(207, objc.many(host.Make.vkod({ _slot, v, move r => shaded(v, r) })))
+}
+
+/// Whether it is a layer that shows what the GPU draws.
+pub fn is_layer(l: Option<objc.Id>) -> bool needs { host.side.All, std.Unsafe } { LAYER.has(l) }
+/// How many frames it has drawn.
+pub fn frames_of(l: Option<objc.Id>) -> u64 needs { host.side.All, std.Unsafe } { drawn(LAYER.state(l).shader.get()) }
+fn drawn(me: Option<objc.Id>) -> u64 needs { host.side.All, std.Unsafe } { if me is .None { 0 } else { SHADER.state(me).drawn } }
+/// Has it hold a still of its frame, for a picture of layers.
+pub fn hold_still(me: Option<objc.Id>, on: bool) needs { host.side.All, std.Unsafe } {
+    let s = LAYER.state(me)
+    if !on { apple.QuartzCore.remove_from_superlayer(s.still.get()); return }
+    let still = s.still.get()
+    if still is .None {
+        still = apple.QuartzCore.layer_(apple.CALayer())
+        host.shared.decor.quiet(still)
+        let kept = objc.strong(still)
+        LAYER.edit(me, { mut s => s.still = kept })
+    }
+    let shader = s.shader.get()
+    let n = drawn(shader)
+    if s.of != n {
+        apple.QuartzCore.set_contents_with(still, if shader is .None { .None } else { still_of(shader) })
+        LAYER.edit(me, { mut s => s.of = n })
+    }
+    apple.QuartzCore.set_frame(still, apple.QuartzCore.bounds(me))
+    apple.QuartzCore.add_sublayer(me, still)
+}
+fn set_bounds(me: Option<objc.Id>, b: objc.Rect) needs { host.side.All, std.Unsafe } {
+    let was = apple.QuartzCore.bounds(me)
+    apple.QuartzCore.super_set_bounds(me, LAYER.cls(), b)
+    if was.w != b.w || was.h != b.h { let s = LAYER.state(me).shader.get(); if !(s is .None) { sized(s) } }
+}
+
+fn made(v: Option<objc.Id>) -> Option<objc.Id> needs { host.side.All, std.Unsafe } {
+    let me = SHADER.make()
+    let l = apple.QuartzCore.layer_(LAYER.find())
+    let (view_, layer_, back, start) = (objc.weak(v), objc.strong(l), objc.weak(me), apple.QuartzCore.CACurrentMediaTime())
+    SHADER.edit(me, { mut s => s.view_ = view_; s.layer_ = layer_; s.x = -1.0; s.y = -1.0; s.start = start; s.scale = 1.0 })
+    LAYER.edit(l, { mut s => s.shader = back })
+    apple.QuartzCore.set_device(l, gpu())
+    apple.QuartzCore.set_pixel_format(l, apple.MTLPixelFormatBGRA8Unorm)
+    apple.QuartzCore.set_opaque(l, false)
+    host.shared.decor.quiet(l)
+    let (a, b) = host.side.shader.listen(me, v)
+    let ears = [objc.strong(a), objc.strong(b)]
+    SHADER.edit(me, { mut s => s.ears = ears })
+    me
+}
+fn stop(me: Option<objc.Id>) needs { host.side.All, std.Unsafe } {
+    let s = SHADER.state(me)
+    apple.QuartzCore.invalidate(s.link.get())
+    host.side.shader.unlisten(s.view_.get(), s.ears[0].get(), s.ears[1].get())
+    let none = objc.strong(.None)
+    SHADER.edit(me, { mut s => s.link = none; s.ears = [none; 2] })
+}
+
+@derive(Copy) struct Said { source: Option<objc.Id>, uniforms: Option<objc.Id>, paused: bool, fps: f32, scale: f32 }
+fn set(me: Option<objc.Id>, a: Said) needs { host.side.All, std.Unsafe } {
+    let now = apple.QuartzCore.CACurrentMediaTime()
+    let was = SHADER.state(me)
+    let (uniforms, timed) = (objc.strong(a.uniforms), has(a.source, objc.lit(c"vein.time")))
+    SHADER.edit(me, { mut s =>
+        if a.paused && !s.paused { s.held = now - s.start }
+        if !a.paused && s.paused { s.start = now - s.held }
+        s.paused = a.paused; s.fps = a.fps; s.uniforms = uniforms; s.timed = timed
+        s.scale = if a.scale > 0.0 { a.scale.min(1.0).to_f64() } else { 1.0 }
+    })
+    if !host.shared.short.is_equal(was.source.get(), a.source) {
+        let (source, none, weak) = (objc.strong(objc.own(apple.Foundation.copy(a.source))), objc.strong(.None), objc.weak(me))
+        SHADER.edit(me, { mut s => s.source = source; s.pipe = none })
+        let pipe = objc.strong(pipe_of(a.source, objc.object(objc.many(objc.Many.vo({ p => compiled(weak.get(), source.get(), p) })))))
+        SHADER.edit(me, { mut s => s.pipe = pipe })
+    }
+    sized(me)
+    run(me)
+}
+fn compiled(me: Option<objc.Id>, source: Option<objc.Id>, pipe: Option<objc.Id>) needs { host.side.All, std.Unsafe } {
+    if pipe is .None || me is .None || !host.shared.short.is_equal(SHADER.state(me).source.get(), source) { return }
+    let kept = objc.strong(pipe)
+    SHADER.edit(me, { mut s => s.pipe = kept })
+    draw(me)
+}
+
+fn sized(me: Option<objc.Id>) needs { host.side.All, std.Unsafe } {
+    let s = SHADER.state(me)
+    let (l, k) = (s.layer_.get(), host.side.shader.scale(s.view_.get()))
+    let b = apple.QuartzCore.bounds(l)
+    apple.QuartzCore.set_contents_scale(l, k)
+    apple.QuartzCore.set_drawable_size(l, objc.Size { w: (b.w * (k * s.scale)).round().max(1.0), h: (b.h * (k * s.scale)).round().max(1.0) })
+    draw(me)
+}
+
+/// Keeps a display link while the clock runs: at the rate asked for while on screen, and slowly otherwise, only to see when it is back.
+fn run(me: Option<objc.Id>) needs { host.side.All, std.Unsafe } {
+    let s = SHADER.state(me)
+    if !s.timed || s.paused || host.side.shader.reduced() {
+        apple.QuartzCore.invalidate(s.link.get())
+        let none = objc.strong(.None)
+        SHADER.edit(me, { mut s => s.link = none })
+        return
+    }
+    let v = s.view_.get()
+    if s.link.get() is .None {
+        let (t, weak) = (TICKER.make(), objc.weak(me))
+        TICKER.edit(t, { mut s => s.shader = weak })
+        let link = host.side.shader.link(v, t)
+        let kept = objc.strong(link)
+        SHADER.edit(me, { mut s => s.link = kept })
+        apple.QuartzCore.add_to_run_loop_for_mode(link, apple.Foundation.main_run_loop(apple.NSRunLoop()), apple.NSRunLoopCommonModes())
+    }
+    pace(me, in_sight(v))
+}
+fn pace(me: Option<objc.Id>, shown: bool) needs { host.side.All, std.Unsafe } {
+    let s = SHADER.state(me)
+    let fps = if shown { s.fps } else { 4.0f32 }
+    apple.QuartzCore.set_preferred_frame_rate_range(s.link.get(), if fps > 0.0 { apple.QuartzCore.CAFrameRateRangeMake(fps, fps, fps) } else { apple.CAFrameRateRangeDefault() })
+}
+fn tick(me: Option<objc.Id>) needs { host.side.All, std.Unsafe } {
+    if me is .None { return }
+    let shown = in_sight(SHADER.state(me).view_.get())
+    pace(me, shown)
+    if shown { draw(me) }
+    if host.side.shader.reduced() { run(me) }
+}
+
+fn draw(me: Option<objc.Id>) needs { host.side.All, std.Unsafe } {
+    let s = SHADER.state(me)
+    if s.pipe.get() is .None || !in_sight(s.view_.get()) { return }
+    let drawable = apple.QuartzCore.next_drawable(s.layer_.get())
+    if drawable is .None { return }
+    let buffer = encoded(s, apple.Metal.texture(drawable))
+    apple.Metal.present_drawable(buffer, drawable)
+    apple.Metal.commit(buffer)
+    SHADER.edit(me, { mut s => s.drawn += 1 })
+    host.shared.draw.count()
+}
+fn encoded(s: Shader, into: Option<objc.Id>) -> Option<objc.Id> needs { host.side.All, std.Unsafe } {
+    let b = apple.QuartzCore.bounds(s.layer_.get())
+    let time = if s.paused || host.side.shader.reduced() { s.held } else { apple.QuartzCore.CACurrentMediaTime() - s.start }
+    let built = Built {
+        w: b.w.to_f32(), h: b.h.to_f32(), time: time.to_f32(), scale: (host.side.shader.scale(s.view_.get()) * s.scale).to_f32(),
+        x: s.x.to_f32(), y: s.y.to_f32(), pressed: if s.pressed { 1.0 } else { 0.0 }, progress: 0.0, overflow: 0.0, spare: 0.0,
+    }
+    shade(into, s.pipe.get(), built, s.uniforms.get(), [.None; 4])
+}
+fn still_of(me: Option<objc.Id>) -> Option<objc.Id> needs { host.side.All, std.Unsafe } {
+    let s = SHADER.state(me)
+    let size = apple.QuartzCore.drawable_size(s.layer_.get())
+    if s.pipe.get() is .None || size.w < 1.0 || size.h < 1.0 { return .None }
+    let d = plan(size.w.to_u64(), size.h.to_u64())
+    apple.Metal.set_usage(d, apple.MTLTextureUsageRenderTarget)
+    apple.Metal.set_storage_mode(d, apple.MTLStorageModeShared)
+    let into = objc.own(apple.Metal.new_texture_with_descriptor(gpu(), d))
+    if into is .None { return .None }
+    let buffer = encoded(s, into)
+    apple.Metal.commit(buffer)
+    apple.Metal.wait_until_completed(buffer)
+    pixels(into)
+}
+
+// ---- The pointer, in uv. host.side.shader hears of it.
+
+pub fn view_of(me: Option<objc.Id>) -> Option<objc.Id> needs { host.side.All, std.Unsafe } { SHADER.state(me).view_.get() }
+pub fn is_pressed(me: Option<objc.Id>) -> bool needs { host.side.All, std.Unsafe } { SHADER.state(me).pressed }
+pub fn press(me: Option<objc.Id>, on: bool) needs { host.side.All, std.Unsafe } { SHADER.edit(me, { mut s => s.pressed = on }) }
+pub fn point(me: Option<objc.Id>, p: objc.Point) needs { host.side.All, std.Unsafe } {
+    let b = apple.Kit.bounds(view_of(me))
+    let some = b.w > 0.0 && b.h > 0.0
+    SHADER.edit(me, { mut s => s.x = if some { p.x / b.w } else { -1.0 }; s.y = if some { p.y / b.h } else { -1.0 } })
+    if SHADER.state(me).link.get() is .None { draw(me) }
+}
+pub fn away(me: Option<objc.Id>) needs { host.side.All, std.Unsafe } {
+    SHADER.edit(me, { mut s => s.x = -1.0; s.y = -1.0; s.pressed = false })
+    if SHADER.state(me).link.get() is .None { draw(me) }
+}
+
+/// Numbers an app gives its shader: how many, and each.
+pub fn uniforms(mut r: host.Reader) -> Option<objc.Id> needs { host.side.All, std.Unsafe } {
+    let n = host.shared.plug.int(mut r)
+    if n > 1024 { n = 1024 }
+    let u = apple.Foundation.data_with_length(apple.NSMutableData(), n.to_u64() * 4)
+    let to = apple.Foundation.mutable_bytes(u)
+    for i in 0..n { std.ffi.MutPtr.from_raw<f32>(to + i.to_u64() * 4).write(host.shared.plug.float(mut r)) }
+    u
+}
+fn shaded(view_: Option<objc.Id>, args: host.Reader) needs { host.side.All, std.Unsafe } {
+    let r = args
+    let v = if objc.is_kind(view_, host.side.kinds.view_()) { view_ } else { host.shared.plug.view_at(host.shared.plug.slot_of(view_)) }
+    if v is .None { return }
+    let s = (OF.find(v) ?? objc.strong(.None)).get()
+    if r.at == 0 {
+        if s is .None { return }
+        stop(s)
+        host.shared.decor.set_shading(host.shared.decor.decor_of(v, false), .None)
+        OF.drop(v)
+        return
+    }
+    if s is .None { s = made(v); let kept = objc.strong(s); OF.edit(v, { mut o => o = kept }) }
+    let source = host.shared.plug.text(mut r)
+    let paused = host.shared.plug.flag(mut r)
+    let fps = host.shared.plug.float(mut r)
+    let scale = host.shared.plug.float(mut r)
+    let u = uniforms(mut r)
+    host.shared.decor.set_shading(host.shared.decor.decor_of(v, true), SHADER.state(s).layer_.get())
+    set(s, Said { source, uniforms: u, paused, fps, scale })
+}

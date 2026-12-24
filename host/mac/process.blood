@@ -1,0 +1,663 @@
+/// Programs that run beside the app and what they write, for `system.spawn` (system/process.blood). Each has a session of
+/// its own, so that all it starts can be found and ended with it, and a guard that ends it when the app is gone.
+///
+/// `posix_spawn` starts them, so nothing of Blood ever runs in a forked copy of the app, where no lock and no memory is safe.
+namespace host.mac.process
+
+const ON_STARTED: u32 = 6750
+const ON_OUTPUT: u32 = 6751
+const ON_ERRORS: u32 = 6752
+const ON_ENDED: u32 = 6753
+const ON_LOST: u32 = 6754
+const ON_BEHIND: u32 = 6755
+const MOST: u64 = 32
+const PIECE: u64 = 262144
+const LINE: u64 = 8388608
+const WAITING: u64 = 1048576
+const GRACE: i64 = 250
+
+const EPERM: i32 = 1
+const ENOENT: i32 = 2
+const EINTR: i32 = 4
+const EACCES: i32 = 13
+const ENOTDIR: i32 = 20
+const EAGAIN: i32 = 35
+const SIGHUP: i32 = 1
+const SIGKILL: i32 = 9
+const SIGTERM: i32 = 15
+const SIGCONT: i32 = 19
+const F_SETFD: i32 = 2
+const F_GETFL: i32 = 3
+const F_SETFL: i32 = 4
+const F_DUPFD_CLOEXEC: i32 = 67
+const F_SETNOSIGPIPE: i32 = 73
+const FD_CLOEXEC: i32 = 1
+const O_NONBLOCK: i32 = 4
+
+/// What the main thread knows of a program. Its queue reads what does not change.
+@derive(Copy) struct Program {
+    slot: u32,
+    gone: bool,         // nobody listens any more
+    same: objc.Strong,  // all of its arguments but the size of its terminal
+    size: apple.Winsize,
+    queue: objc.Strong, run: objc.Strong,
+}
+const PROGRAM: objc.Kind<Program> = objc.kind("VeinProgram")
+/// The program itself, which belongs to its queue from `start` on.
+@derive(Copy) struct Run {
+    program: objc.Weak, queue: objc.Strong,
+    command: objc.Strong, cwd: objc.Strong, args: objc.Strong, env: objc.Strong,
+    tty: bool, lines: bool, takes: bool, size: apple.Winsize, timeout: u32,
+    pid: i32, guard: i32,
+    into: i32, leash: i32, // what is written to, and what the guard waits at
+    flows: objc.Strong, watch: objc.Strong, writer: objc.Strong, waiting: objc.Strong,
+    writes: bool, ends: bool, dead: bool, ending: bool, done: bool,
+    last: bool,            // whatever still writes is no longer waited for
+    why: u32, words: objc.Strong,
+}
+const RUN: objc.Kind<Run> = objc.kind("VeinProgramRun")
+/// One of the two things a program writes to.
+@derive(Copy) struct Flow {
+    fd: i32, code: u32, source: objc.Strong,
+    rest: objc.Strong,      // a line that has not ended
+    busy: bool, over: bool, // a piece is on its way to the app; there is no more
+}
+const FLOW: objc.Kind<Flow> = objc.kind("VeinFlow")
+/// By slot those that are stopped, or only of another size; all until they are reaped; and by name.
+@derive(Copy) struct All { parked: objc.Strong, running: objc.Strong, named: objc.Strong }
+const ALL: objc.Fixed<All> = objc.fixed("mac.process")
+
+pub fn load() needs { host.mac.All, std.Unsafe } {
+    PROGRAM.done(PROGRAM.begin(c"VeinProgram", objc.NSObject()))
+    RUN.done(RUN.begin(c"VeinProgramRun", objc.NSObject()))
+    FLOW.done(FLOW.begin(c"VeinFlow", objc.NSObject()))
+    let (parked, running, named) = (objc.strong(objc.make(apple.NSMutableDictionary())), objc.strong(objc.make(apple.NSMutableSet())), objc.strong(apple.Foundation.strong_to_weak_objects_map_table(apple.NSMapTable())))
+    ALL.edit({ mut a => a.parked = parked; a.running = running; a.named = named })
+    host.C.VeinOnSource(objc.lit(c"program"), objc.many(host.Make.okd({ slot, move a => source(slot, a) })))
+    host.C.VeinOnCall(objc.lit(c"program.write"), objc.many(host.Make.vkd({ _request, move a => ask_write(a) })))
+    host.C.VeinOnCall(objc.lit(c"program.end"), objc.many(host.Make.vkd({ _request, move a => ask_end(a) })))
+    host.C.VeinOnCall(objc.lit(c"program.signal"), objc.many(host.Make.vkd({ _request, move a => ask_signal(a) })))
+    host.C.VeinOnCall(objc.lit(c"program.stop"), objc.many(host.Make.vkd({ _request, move a => ask_stop(a) })))
+    let _ = apple.Foundation.add_observer_for_name_object_queue_using_block(apple.Foundation.default_center(apple.NSNotificationCenter()), mac.NSApplicationWillTerminateNotification(), .None, .None, objc.many(objc.Many.vo({ _n => quit() })))
+}
+
+// On the main thread
+
+fn clamped(n: u32) -> u16 { std.num.min(std.num.max(n, 1), 65535).to_u16() }
+fn source(slot: u32, args: host.Reader) -> Option<objc.Id> needs { host.mac.All, std.Unsafe } {
+    let a = args
+    let (cols, rows) = (clamped(host.C.VrU32(mut a)), clamped(host.C.VrU32(mut a)))
+    let size = apple.Winsize { ws_row: rows, ws_col: cols, ws_xpixel: 0, ws_ypixel: 0 }
+    let same = objc.strong(apple.Foundation.data_with_bytes_length(apple.NSData(), a.at, if a.at < a.end { a.end - a.at } else { 0 }))
+    let (parked, key) = (ALL.get().parked.get(), apple.Foundation.number_with_unsigned_int(apple.NSNumber(), slot))
+    let before = objc.hold(apple.Foundation.object_for_key(parked, key))
+    if !(before is .None) {
+        apple.Foundation.remove_object_for_key(parked, key)
+        let b = PROGRAM.state(before)
+        if apple.Foundation.is_equal(b.same.get(), same.get()) {
+            objc.on(b.queue.get(), objc.Once.v({ => resize(b.run.get(), size) }))
+            return parking(before)
+        }
+        stop(before)
+    }
+    let (me, run) = (PROGRAM.make(), RUN.make())
+    let how = apple.Dispatch.dispatch_queue_attr_make_with_qos_class(.None, apple.QOS_CLASS_USER_INITIATED, 0)
+    let (queue, kept) = (objc.strong(objc.own(apple.Dispatch.dispatch_queue_create(c"vein.program", how))), objc.strong(run))
+    PROGRAM.edit(me, { mut p => p.slot = slot; p.size = size; p.same = same; p.queue = queue; p.run = kept })
+    let tty = host.C.VrBool(mut a)
+    let name = host.C.VrStr(mut a)
+    let command = objc.strong(host.C.VrStr(mut a))
+    let list = objc.strong(host.C.VrList(mut a))
+    let cwd = objc.strong(host.C.VrStr(mut a))
+    let env = objc.strong(host.C.VrPairs(mut a))
+    let (lines, takes) = (host.C.VrBool(mut a), host.C.VrBool(mut a))
+    let timeout = host.C.VrU32(mut a)
+    let (whose, flows, waiting) = (objc.weak(me), objc.strong(objc.make(apple.NSMutableArray())), objc.strong(objc.make(apple.NSMutableData())))
+    RUN.edit(run, { mut r =>
+        r.program = whose; r.queue = queue; r.size = size; r.tty = tty; r.command = command; r.args = list; r.cwd = cwd; r.env = env
+        r.lines = lines; r.takes = takes; r.timeout = timeout; r.into = -1; r.leash = -1; r.flows = flows; r.waiting = waiting
+    })
+    apple.Foundation.set_object_for_key(ALL.get().named.get(), me, name)
+    let running = ALL.get().running.get()
+    let full = apple.Foundation.count(running) >= MOST
+    if !full { apple.Foundation.add_object(running, me) }
+    let held = objc.strong(me)
+    objc.on(queue.get(), objc.Once.v({ => begin(held.get(), full) }))
+    parking(me)
+}
+/// Stops it, unless the same is started again in this batch: then only the size of its terminal changed.
+fn parking(me: Option<objc.Id>) -> Option<objc.Id> needs { host.mac.All, std.Unsafe } { let p = objc.strong(me); objc.object(objc.many(objc.Many.v({ => park(p.get()) }))) }
+fn park(me: Option<objc.Id>) needs { host.mac.All, std.Unsafe } {
+    apple.Foundation.set_object_for_key(ALL.get().parked.get(), me, slot_of(me))
+    let p = objc.strong(me)
+    host.C.VeinAfterCommit(objc.once(objc.Once.v({ => leave(p.get()) })))
+}
+fn slot_of(me: Option<objc.Id>) -> Option<objc.Id> needs { host.mac.All, std.Unsafe } { apple.Foundation.number_with_unsigned_int(apple.NSNumber(), PROGRAM.state(me).slot) }
+fn leave(me: Option<objc.Id>) needs { host.mac.All, std.Unsafe } {
+    let (parked, slot) = (ALL.get().parked.get(), slot_of(me))
+    if apple.Foundation.object_for_key(parked, slot) != me { return }
+    apple.Foundation.remove_object_for_key(parked, slot)
+    stop(me)
+}
+fn stop(me: Option<objc.Id>) needs { host.mac.All, std.Unsafe } {
+    PROGRAM.edit(me, { mut p => p.gone = true })
+    let p = PROGRAM.state(me)
+    objc.on(p.queue.get(), objc.Once.v({ => end(p.run.get(), host.CANCELLED, "") }))
+}
+/// The one a call is for; nil when nobody listens to it any more.
+fn named(mut a: host.Reader) -> Option<objc.Id> needs { host.mac.All, std.Unsafe } {
+    let me = apple.Foundation.object_for_key(ALL.get().named.get(), host.C.VrStr(mut a))
+    if me is .None || PROGRAM.state(me).gone { .None } else { me }
+}
+fn ask_write(args: host.Reader) needs { host.mac.All, std.Unsafe } {
+    let a = args
+    let me = named(mut a)
+    if me is .None { return }
+    let (p, d) = (PROGRAM.state(me), objc.strong(host.C.VrData(mut a)))
+    objc.on(p.queue.get(), objc.Once.v({ => put(p.run.get(), d.get()) }))
+}
+fn ask_end(args: host.Reader) needs { host.mac.All, std.Unsafe } {
+    let a = args
+    let me = named(mut a)
+    if me is .None { return }
+    let p = PROGRAM.state(me)
+    objc.on(p.queue.get(), objc.Once.v({ => end_input(p.run.get()) }))
+}
+fn ask_signal(args: host.Reader) needs { host.mac.All, std.Unsafe } {
+    let a = args
+    let me = named(mut a)
+    if me is .None { return }
+    let (p, sig) = (PROGRAM.state(me), host.C.VrU32(mut a).to_i32())
+    objc.on(p.queue.get(), objc.Once.v({ => signal(p.run.get(), sig) }))
+}
+fn ask_stop(args: host.Reader) needs { host.mac.All, std.Unsafe } {
+    let a = args
+    let me = named(mut a)
+    if me is .None { return }
+    let p = PROGRAM.state(me)
+    objc.on(p.queue.get(), objc.Once.v({ => end(p.run.get(), host.DONE, "") }))
+}
+/// The app quits: nothing waits any more.
+fn quit() needs { host.mac.All, std.Unsafe } {
+    let all = apple.Foundation.all_objects(ALL.get().running.get())
+    for i in 0..apple.Foundation.count(all) {
+        let p = PROGRAM.state(apple.Foundation.object_at_index(all, i))
+        apple.Dispatch.dispatch_sync(p.queue.get(), objc.once(objc.Once.v({ => end_now(p.run.get()) })))
+    }
+}
+fn end_now(me: Option<objc.Id>) needs { host.mac.All, std.Unsafe } { let r = RUN.state(me); if r.pid != 0 && !r.done { session_end(r.pid) } }
+fn said(program: Option<objc.Id>, code: u32, d: Option<objc.Id>) needs { host.mac.All, std.Unsafe } {
+    if program is .None { return }
+    let p = PROGRAM.state(program)
+    if !p.gone { host.C.VeinEmit(p.slot, code, 0.0, d) }
+}
+fn reaped(program: Option<objc.Id>) needs { host.mac.All, std.Unsafe } { apple.Foundation.remove_object(ALL.get().running.get(), program) }
+
+// From here on: on the program's queue
+
+fn tell(me: Option<objc.Id>, code: u32, d: Option<objc.Id>) needs { host.mac.All, std.Unsafe } {
+    let (program, body) = (objc.strong(RUN.state(me).program.get()), objc.strong(d))
+    objc.on_main(objc.Once.v({ => said(program.get(), code, body.get()) }))
+}
+fn over(me: Option<objc.Id>) needs { host.mac.All, std.Unsafe } {
+    let program = objc.strong(RUN.state(me).program.get())
+    objc.on_main(objc.Once.v({ => reaped(program.get()) }))
+}
+fn lost(me: Option<objc.Id>, why: i32, words: Option<objc.Id>) needs { host.mac.All, std.Unsafe } {
+    let d = host.C.VeinBytes()
+    host.C.VwU32(d, why.to_u32())
+    host.C.VwStr(d, words)
+    tell(me, ON_LOST, d)
+    RUN.edit(me, { mut r => r.done = true })
+    over(me)
+}
+fn lost_to(me: Option<objc.Id>, error: i32, what: Option<objc.Id>) needs { host.mac.All, std.Unsafe } {
+    let why = if error == ENOENT || error == ENOTDIR { host.NOTHING } else if error == EACCES || error == EPERM { host.DENIED } else { host.FAILED }
+    lost(me, why, apple.Foundation.string_by_appending_string(what, objc.ns(": ${apple.C.strerror(error) ?? ""}")))
+}
+fn errno() -> i32 needs { host.mac.All, std.Unsafe } { std.ffi.Ptr.from_raw<i32>(apple.C.__error()).read() }
+fn number(at: u64) -> i32 needs { std.Unsafe } { std.ffi.Ptr.from_raw<i32>(at).read() }
+
+/// Sends a signal to every process of a session. Answers how many there were.
+fn session_kill(session: i32, sig: i32) -> u32 needs { host.mac.All, std.Unsafe } {
+    let (all, size, n) = ([1i32, 14, 0], 0u64, 0u32) // CTL_KERN, KERN_PROC, KERN_PROC_ALL
+    if apple.C.sysctl(all, 3, 0, mut size, 0, 0) != 0 { return 0 }
+    size += size / 8
+    let d = apple.Foundation.data_with_length(apple.NSMutableData(), size)
+    let from = apple.Foundation.mutable_bytes(d)
+    if apple.C.sysctl(all, 3, from, mut size, 0, 0) != 0 { return 0 }
+    // `struct kinfo_proc` has 648 bytes, the state (5 for one that is dead) at 36 and the number at 40.
+    for i in 0..size / 648 {
+        let (stat, pid) = (std.ffi.Ptr.from_raw<u8>(from + i * 648 + 36).read(), number(from + i * 648 + 40))
+        if pid > 1 && stat != 5 && apple.C.getsid(pid) == session && apple.C.kill(pid, sig) == 0 { n += 1 }
+    }
+    n
+}
+/// Ends a session at once, also what it started in the meantime.
+fn session_end(session: i32) needs { host.mac.All, std.Unsafe } { for _ in 0..10 { if session_kill(session, SIGKILL) == 0 { return } } }
+
+// Starting
+
+fn begin(program: Option<objc.Id>, full: bool) needs { host.mac.All, std.Unsafe } {
+    let me = PROGRAM.state(program).run.get()
+    if full { lost(me, host.FAILED, objc.lit(c"32 programs run already")) } else { start(me) }
+}
+fn surroundings(me: Option<objc.Id>) -> Option<objc.Id> needs { host.mac.All, std.Unsafe } {
+    let r = RUN.state(me)
+    let all = objc.own(apple.Foundation.mutable_copy(apple.Foundation.environment(apple.Foundation.process_info(apple.NSProcessInfo()))))
+    // An app that is not started from a shell has only the system's own.
+    let path = apple.Foundation.object_for_key(all, objc.lit(c"PATH"))
+    if path is .None { path = objc.lit(c"/usr/bin:/bin:/usr/sbin:/sbin") }
+    if !apple.Foundation.contains_string(path, objc.lit(c"/usr/local/bin")) { apple.Foundation.set_object_for_key(all, apple.Foundation.string_by_appending_string(objc.lit(c"/opt/homebrew/bin:/usr/local/bin:"), path), objc.lit(c"PATH")) }
+    if r.tty {
+        apple.Foundation.set_object_for_key(all, objc.lit(c"xterm-256color"), objc.lit(c"TERM"))
+        apple.Foundation.set_object_for_key(all, objc.lit(c"truecolor"), objc.lit(c"COLORTERM"))
+        if apple.Foundation.object_for_key(all, objc.lit(c"LANG")) is .None { apple.Foundation.set_object_for_key(all, objc.lit(c"en_US.UTF-8"), objc.lit(c"LANG")) }
+        for name in ["COLUMNS", "LINES", "TERM_PROGRAM", "TERM_PROGRAM_VERSION"] { apple.Foundation.remove_object_for_key(all, objc.ns(name)) }
+    }
+    let env = r.env.get()
+    for i in 0..apple.Foundation.count(env) {
+        let pair = apple.Foundation.object_at_index(env, i)
+        let name = apple.Foundation.object_at_index(pair, 0)
+        if apple.Foundation.length(name) > 0 && !apple.Foundation.contains_string(name, objc.lit(c"=")) { apple.Foundation.set_object_for_key(all, apple.Foundation.object_at_index(pair, 1), name) }
+    }
+    all
+}
+/// The file of a command, and why there is none.
+fn find(command: Option<objc.Id>, path: Option<objc.Id>) -> (Option<objc.Id>, i32) needs { host.mac.All, std.Unsafe } {
+    if apple.Foundation.contains_string(command, objc.lit(c"/")) { return (command, if apple.Foundation.is_absolute_path(command) { 0 } else { ENOENT }) }
+    let (error, folders) = (ENOENT, apple.Foundation.components_separated_by_string(path, objc.lit(c":")))
+    for i in 0..apple.Foundation.count(folders) {
+        let folder = apple.Foundation.object_at_index(folders, i)
+        if !apple.Foundation.is_absolute_path(folder) { continue }
+        let file = apple.Foundation.string_by_appending_path_component(folder, command)
+        if kind_of(c_string(file)) != 0o100000 { continue }
+        if apple.C.access(apple.Foundation.file_system_representation_with(file), 1) == 0 { return (file, 0) }
+        error = EACCES
+    }
+    (command, error)
+}
+/// The address of some zeros, which live until what the queue does now is over.
+fn zeros(n: u64) -> u64 needs { host.mac.All, std.Unsafe } { apple.Foundation.mutable_bytes(apple.Foundation.data_with_length(apple.NSMutableData(), n)) }
+/// What is at a path, as `S_IFMT` of its mode; 0 for nothing.
+fn kind_of(path: u64) -> u32 needs { host.mac.All, std.Unsafe } {
+    let s = std.ffi.Ptr.from_raw<apple.Stat>(zeros(256)).read()
+    if apple.C.stat_with(path, mut s) == 0 { s.st_mode.to_u32() & 0o170000 } else { 0 }
+}
+/// The address of a text for C, which lives until what the queue does now is over.
+fn c_string(s: Option<objc.Id>) -> u64 needs { host.mac.All, std.Unsafe } {
+    let d = objc.own(apple.Foundation.mutable_copy(apple.Foundation.data_using_encoding_allow_lossy_conversion(s, 4, true)))
+    apple.Foundation.set_length(d, apple.Foundation.length(d) + 1)
+    apple.Foundation.mutable_bytes(d)
+}
+/// Addresses with a 0 after them, for `argv` and `envp`.
+fn c_list(all: [u64]) -> u64 needs { host.mac.All, std.Unsafe } {
+    let list = apple.Foundation.mutable_bytes(apple.Foundation.data_with_length(apple.NSMutableData(), (all.len() + 1) * 8))
+    for i in 0..all.len() { std.ffi.MutPtr.from_raw<u64>(list + i * 8).write(all[i]) }
+    list
+}
+fn shut(fd: i32) needs { host.mac.All } { if fd >= 0 { let _ = apple.C.close(fd) } }
+/// The two ends of a pipe that no program gets by itself; -1 for none.
+fn joined() -> (i32, i32) needs { host.mac.All, std.Unsafe } {
+    let ends = Vec.filled(2, -1i32)
+    if apple.C.pipe(mut ends) != 0 { return (-1, -1) }
+    let _ = apple.C.fcntl(ends[0], F_SETFD, FD_CLOEXEC)
+    let _ = apple.C.fcntl(ends[1], F_SETFD, FD_CLOEXEC)
+    (ends[0], ends[1])
+}
+/// How `posix_spawn` starts something: what to do with its files, and its attributes.
+@derive(Copy) struct How { files: u64, attributes: u64 }
+fn how(flags: i16) -> How needs { host.mac.All, std.Unsafe } {
+    let at = zeros(24)
+    let h = How { files: at, attributes: at + 8 }
+    let _ = apple.C.posix_spawn_file_actions_init(h.files)
+    let _ = apple.C.posix_spawnattr_init(h.attributes)
+    // No signal is held back, and all do what they do by default.
+    std.ffi.MutPtr.from_raw<u32>(at + 16).write(0xffffffff)
+    let _ = apple.C.posix_spawnattr_setsigdefault(h.attributes, at + 16)
+    let _ = apple.C.posix_spawnattr_setsigmask(h.attributes, at + 20)
+    let _ = apple.C.posix_spawnattr_setflags(h.attributes, flags)
+    h
+}
+fn How.done(h: How) needs { host.mac.All } {
+    let _ = apple.C.posix_spawn_file_actions_destroy(h.files)
+    let _ = apple.C.posix_spawnattr_destroy(h.attributes)
+}
+const NEW_SESSION: i16 = 0x4400       // POSIX_SPAWN_SETSID, and POSIX_SPAWN_CLOEXEC_DEFAULT: only the files it is given
+const DEFAULT_SIGNALS: i16 = 0x000c   // POSIX_SPAWN_SETSIGDEF, POSIX_SPAWN_SETSIGMASK
+
+fn start(me: Option<objc.Id>) needs { host.mac.All, std.Unsafe } {
+    let (r, names) = (RUN.state(me), surroundings(me))
+    let (first, file) = (r.command.get(), r.command.get())
+    if apple.Foundation.length(first) > 0 {
+        let (found, error) = find(first, apple.Foundation.object_for_key(names, objc.lit(c"PATH")))
+        if error != 0 { lost_to(me, error, first); return }
+        file = found
+    } else {
+        file = shell()
+        first = apple.Foundation.string_by_appending_string(objc.lit(c"-"), apple.Foundation.last_path_component(file)) // a login shell
+    }
+    let (argv, args) = ([c_string(first)].to_vec(), r.args.get())
+    for i in 0..apple.Foundation.count(args) { argv.push(c_string(apple.Foundation.object_at_index(args, i))) }
+    let (envp, keys): (Vec<u64>, Option<objc.Id>) = ([], apple.Foundation.all_keys(names))
+    for i in 0..apple.Foundation.count(keys) {
+        let name = apple.Foundation.object_at_index(keys, i)
+        let pair = apple.Foundation.string_by_appending_string(apple.Foundation.string_by_appending_string(name, objc.lit(c"=")), apple.Foundation.object_for_key(names, name))
+        envp.push(c_string(pair))
+    }
+    let named_folder = apple.Foundation.length(r.cwd.get()) > 0
+    let (path, folder) = (c_string(file), c_string(if named_folder { r.cwd.get() } else { apple.Foundation.NSHomeDirectory() }))
+
+    // What the program has of each, and what stays here.
+    let (in_, in_here, out, out_here, err, err_here) = (-1i32, -1i32, -1i32, -1i32, -1i32, -1i32)
+    let (ok, h) = (false, how(NEW_SESSION | DEFAULT_SIGNALS))
+    if r.tty {
+        let (size, name) = (r.size, zeros(1024))
+        ok = apple.C.openpty_with(mut out_here, mut out, name, 0, mut size) == 0
+        if ok {
+            let _ = apple.C.fcntl(out_here, F_SETFD, FD_CLOEXEC)
+            let _ = apple.C.fcntl(out, F_SETFD, FD_CLOEXEC)
+            let t = std.ffi.Ptr.from_raw<apple.Termios>(zeros(128)).read()
+            if apple.C.tcgetattr(out, mut t) == 0 { t.c_iflag |= 0x4000; let _ = apple.C.tcsetattr(out, 0, .Some([t])) } // IUTF8
+            in_here = apple.C.fcntl(out_here, F_DUPFD_CLOEXEC, 0)
+            ok = in_here >= 0
+            // The first terminal that a new session opens is its own.
+            let _ = apple.C.posix_spawn_file_actions_addopen(h.files, 0, name, 2, 0)
+            let _ = apple.C.posix_spawn_file_actions_adddup2(h.files, 0, 1)
+            let _ = apple.C.posix_spawn_file_actions_adddup2(h.files, 0, 2)
+        } else { out = -1; out_here = -1 }
+    } else {
+        let (a, b) = joined()
+        out_here = a
+        out = b
+        ok = a >= 0
+        if ok { let (c, d) = joined(); err_here = c; err = d; ok = c >= 0 }
+        if ok && r.takes { let (e, f) = joined(); in_ = e; in_here = f; ok = e >= 0 }
+        else if ok { in_ = apple.C.open(c"/dev/null", 0x1000000, 0); ok = in_ >= 0 } // O_RDONLY | O_CLOEXEC
+        if ok {
+            let _ = apple.C.posix_spawn_file_actions_adddup2(h.files, in_, 0)
+            let _ = apple.C.posix_spawn_file_actions_adddup2(h.files, out, 1)
+            let _ = apple.C.posix_spawn_file_actions_adddup2(h.files, err, 2)
+        }
+    }
+    let (why, pid) = (if ok { 0 } else { errno() }, 0i32)
+    if ok {
+        let _ = apple.C.posix_spawn_file_actions_addchdir_np(h.files, folder)
+        why = apple.C.posix_spawn_with(mut pid, path, h.files, h.attributes, c_list(argv), c_list(envp))
+    }
+    h.done()
+    shut(in_)
+    shut(out)
+    shut(err)
+    if !ok || why != 0 {
+        shut(in_here)
+        shut(out_here)
+        shut(err_here)
+        lost_to(me, why, if named_folder && kind_of(folder) != 0o040000 { r.cwd.get() } else { file })
+        return
+    }
+    RUN.edit(me, { mut s => s.pid = pid; s.into = in_here })
+    guard(me)
+    let d = host.C.VeinBytes()
+    host.C.VwU32(d, pid.to_u32())
+    tell(me, ON_STARTED, d)
+    listen(me, out_here, err_here)
+}
+fn listen(me: Option<objc.Id>, out: i32, err: i32) needs { host.mac.All, std.Unsafe } {
+    let (r, weak) = (RUN.state(me), objc.weak(me))
+    let watch = objc.own(apple.Dispatch.dispatch_source_create(objc.at(apple._dispatch_source_type_proc()), r.pid.to_u64(), 0x80000000, r.queue.get())) // DISPATCH_PROC_EXIT
+    let kept = objc.strong(watch)
+    RUN.edit(me, { mut s => s.watch = kept })
+    apple.Dispatch.dispatch_source_set_event_handler(watch, objc.many(objc.Many.v({ => exited(weak.get()) })))
+    apple.Dispatch.dispatch_resume(watch)
+    if r.into >= 0 {
+        let fd = r.into
+        let _ = apple.C.fcntl(fd, F_SETNOSIGPIPE, 1)
+        let _ = apple.C.fcntl(fd, F_SETFL, apple.C.fcntl(fd, F_GETFL, 0) | O_NONBLOCK)
+        let writer = objc.own(apple.Dispatch.dispatch_source_create(objc.at(apple._dispatch_source_type_write()), fd.to_u64(), 0, r.queue.get()))
+        let w = objc.strong(writer)
+        RUN.edit(me, { mut s => s.writer = w })
+        apple.Dispatch.dispatch_source_set_event_handler(writer, objc.many(objc.Many.v({ => flush(weak.get()) })))
+        apple.Dispatch.dispatch_source_set_cancel_handler(writer, objc.once(objc.Once.v({ => shut(fd) })))
+    }
+    follow(me, out, ON_OUTPUT)
+    if !r.tty { follow(me, err, ON_ERRORS) }
+    if r.timeout != 0 { apple.Dispatch.dispatch_after(apple.Dispatch.dispatch_time(0, r.timeout.to_i64() * 1000000), r.queue.get(), objc.once(objc.Once.v({ => end(weak.get(), host.TIMED_OUT, "its time was over") }))) }
+    // It may have ended before it was watched.
+    let info = zeros(104) // siginfo_t, the number at 12
+    if apple.C.waitid(apple.P_PID, r.pid.to_u32(), info, 0x25) == 0 && number(info + 12) == r.pid { exited(me) } // WEXITED | WNOHANG | WNOWAIT
+}
+/// The user's.
+fn shell() -> Option<objc.Id> needs { host.mac.All, std.Unsafe } {
+    let me = apple.C.getpwuid(apple.C.getuid())
+    if me != 0 {
+        let at = std.ffi.Ptr.from_raw<apple.Passwd>(me).read().pw_shell
+        if at != 0 && std.ffi.Ptr.from_raw<u8>(at).read() != 0 { return objc.ns(std.bytes.to_str(objc.copied(at, apple.C.strnlen(at, 4096))[..]) ?? "/bin/zsh") }
+    }
+    objc.lit(c"/bin/zsh")
+}
+/// When the app dies its end of the pipe closes, and the guard ends the program; "x" lets it go. It holds the terminal open
+/// until then, by which it finds what a shell runs in groups of their own.
+fn guard(me: Option<objc.Id>) needs { host.mac.All, std.Unsafe } {
+    let (r, (theirs, ours)) = (RUN.state(me), joined())
+    if theirs < 0 { return }
+    let (h, name) = (how(NEW_SESSION), zeros(128))
+    let _ = apple.C.posix_spawn_file_actions_adddup2(h.files, theirs, 0)
+    if r.tty && apple.C.ptsname_r_with(r.into, name, 128) == 0 { let _ = apple.C.posix_spawn_file_actions_addinherit_np(h.files, r.into) }
+    let script = objc.ns("read -r x; [ \"$$x\" ] && exit; [ \"$$2\" ] && /usr/bin/pkill -9 -t \"$${2#/dev/}\"; kill -9 -- \"-$$1\"")
+    let argv = [c_string(objc.lit(c"sh")), c_string(objc.lit(c"-c")), c_string(script), c_string(objc.lit(c"sh")), c_string(objc.ns("${r.pid}")), name]
+    let (pid, nothing): (i32, [u64; 0]) = (0, [])
+    if apple.C.posix_spawn_with(mut pid, c_string(objc.lit(c"/bin/sh")), h.files, h.attributes, c_list(argv), c_list(nothing)) != 0 { shut(ours) }
+    else {
+        RUN.edit(me, { mut s => s.guard = pid; s.leash = ours })
+        let _ = apple.C.fcntl(ours, F_SETNOSIGPIPE, 1)
+    }
+    shut(theirs)
+    h.done()
+}
+
+// What it writes
+
+fn follow(me: Option<objc.Id>, fd: i32, code: u32) needs { host.mac.All, std.Unsafe } {
+    let _ = apple.C.fcntl(fd, F_SETFL, apple.C.fcntl(fd, F_GETFL, 0) | O_NONBLOCK)
+    let (f, r) = (FLOW.make(), RUN.state(me))
+    let source = objc.own(apple.Dispatch.dispatch_source_create(objc.at(apple._dispatch_source_type_read()), fd.to_u64(), 0, r.queue.get()))
+    let (s, rest, weak, flow) = (objc.strong(source), objc.strong(objc.make(apple.NSMutableData())), objc.weak(me), objc.weak(f))
+    FLOW.edit(f, { mut n => n.fd = fd; n.code = code; n.source = s; n.rest = rest })
+    apple.Dispatch.dispatch_source_set_event_handler(source, objc.many(objc.Many.v({ => read(weak.get(), flow.get()) })))
+    apple.Dispatch.dispatch_source_set_cancel_handler(source, objc.once(objc.Once.v({ => shut(fd) })))
+    apple.Foundation.add_object(r.flows.get(), f)
+    apple.Dispatch.dispatch_resume(source)
+}
+/// Takes a piece and waits until the app had it before it takes another, so that what a program writes too fast waits there.
+fn read(me: Option<objc.Id>, f: Option<objc.Id>) needs { host.mac.All, std.Unsafe } { objc.pool({ => take(me, f) }) }
+fn take(me: Option<objc.Id>, f: Option<objc.Id>) needs { host.mac.All, std.Unsafe } {
+    if me is .None || f is .None || FLOW.state(f).busy || FLOW.state(f).over { return }
+    let (r, flow, d) = (RUN.state(me), FLOW.state(f), apple.Foundation.data_with_length(apple.NSMutableData(), PIECE))
+    let (at, n, ends) = (apple.Foundation.mutable_bytes(d), 0u64, false)
+    while n < PIECE {
+        let got = apple.C.read(flow.fd, at + n, PIECE - n)
+        if got > 0 { n += got.to_u64(); continue }
+        let e = if got < 0 { errno() } else { 0 }
+        if e == EINTR { continue }
+        // A terminal nobody writes to any more fails. After the program's end only what is there already counts.
+        ends = got == 0 || e != EAGAIN || (r.dead && r.last)
+        break
+    }
+    apple.Foundation.set_length(d, n)
+    let body = objc.strong(if r.lines { split(me, f, d, ends) } else { d })
+    FLOW.edit(f, { mut s => s.busy = true })
+    apple.Dispatch.dispatch_suspend(flow.source.get())
+    let (weak, whose, program, queue) = (objc.weak(me), objc.weak(f), objc.strong(r.program.get()), r.queue)
+    if apple.Foundation.length(body.get()) > 0 { objc.on_main(objc.Once.v({ => hand(program.get(), flow.code, body.get(), queue.get(), weak, whose, ends) })) }
+    else { objc.on(queue.get(), objc.Once.v({ => had(weak.get(), whose.get(), ends) })) }
+}
+/// On the main thread: the app has the piece, and then the next may come.
+fn hand(program: Option<objc.Id>, code: u32, body: Option<objc.Id>, queue: Option<objc.Id>, me: objc.Weak, f: objc.Weak, ends: bool) needs { host.mac.All, std.Unsafe } {
+    said(program, code, body)
+    objc.on(queue, objc.Once.v({ => had(me.get(), f.get(), ends) }))
+}
+fn had(me: Option<objc.Id>, f: Option<objc.Id>, ends: bool) needs { host.mac.All, std.Unsafe } {
+    if me is .None || f is .None || FLOW.state(f).over { return }
+    FLOW.edit(f, { mut s => s.busy = false })
+    apple.Dispatch.dispatch_resume(FLOW.state(f).source.get())
+    if !ends { if RUN.state(me).dead && RUN.state(me).last { read(me, f) }; return }
+    FLOW.edit(f, { mut s => s.over = true })
+    apple.Dispatch.dispatch_source_cancel(FLOW.state(f).source.get())
+    settle(me)
+}
+/// The lines that are whole now, each with its length.
+fn split(me: Option<objc.Id>, f: Option<objc.Id>, d: Option<objc.Id>, ends: bool) -> Option<objc.Id> needs { host.mac.All, std.Unsafe } {
+    let (body, rest, p, all, from) = (host.C.VeinBytes(), FLOW.state(f).rest.get(), apple.Foundation.mutable_bytes(d), apple.Foundation.length(d), 0u64)
+    while from < all {
+        let stop = apple.C.memchr(p + from, 10, all - from)
+        let to = if stop != 0 { stop - p } else { all }
+        if apple.Foundation.length(rest) + to - from > LINE { apple.Foundation.set_length(rest, 0); end(me, host.FAILED, "a line is longer than 8 MiB"); return body }
+        apple.Foundation.append_bytes_length(rest, p + from, to - from)
+        from = to + 1
+        if stop != 0 { line(rest, body) }
+    }
+    if ends && apple.Foundation.length(rest) > 0 { line(rest, body) }
+    body
+}
+fn line(rest: Option<objc.Id>, body: Option<objc.Id>) needs { host.mac.All, std.Unsafe } {
+    let n = apple.Foundation.length(rest)
+    if n > 0 && std.ffi.Ptr.from_raw<u8>(apple.Foundation.mutable_bytes(rest) + n - 1).read() == '\r' { apple.Foundation.set_length(rest, n - 1) }
+    host.C.VwData(body, rest)
+    apple.Foundation.set_length(rest, 0)
+}
+
+// What it reads
+
+fn put(me: Option<objc.Id>, d: Option<objc.Id>) needs { host.mac.All, std.Unsafe } {
+    let r = RUN.state(me)
+    if r.into < 0 || r.ends || r.dead { return }
+    if apple.Foundation.length(r.waiting.get()) + apple.Foundation.length(d) > WAITING { tell(me, ON_BEHIND, .None); return }
+    apple.Foundation.append_data(r.waiting.get(), d)
+    flush(me)
+}
+fn end_input(me: Option<objc.Id>) needs { host.mac.All, std.Unsafe } {
+    let r = RUN.state(me)
+    if r.into < 0 || r.ends { return }
+    if r.tty { let end_of_text: [u8; 1] = [4]; put(me, objc.data(end_of_text)); return }
+    RUN.edit(me, { mut s => s.ends = true })
+    flush(me)
+}
+fn flush(me: Option<objc.Id>) needs { host.mac.All, std.Unsafe } {
+    if me is .None || RUN.state(me).into < 0 { return }
+    let r = RUN.state(me)
+    let waiting = r.waiting.get()
+    let (at, all, n, broken) = (apple.Foundation.mutable_bytes(waiting), apple.Foundation.length(waiting), 0u64, false)
+    while n < all {
+        let done = apple.C.write(r.into, at + n, all - n)
+        if done > 0 { n += done.to_u64(); continue }
+        let e = if done < 0 { errno() } else { 0 }
+        if e == EINTR { continue }
+        broken = e != EAGAIN
+        break
+    }
+    apple.Foundation.replace_bytes_in_range_with_bytes_length(waiting, objc.Range { at: 0, len: n }, 0, 0)
+    let more = n < all
+    if broken || (r.ends && !more) { close_input(me); return }
+    if more == r.writes { return }
+    RUN.edit(me, { mut s => s.writes = more })
+    if more { apple.Dispatch.dispatch_resume(r.writer.get()) } else { apple.Dispatch.dispatch_suspend(r.writer.get()) }
+}
+fn close_input(me: Option<objc.Id>) needs { host.mac.All, std.Unsafe } {
+    let r = RUN.state(me)
+    if r.into < 0 { return }
+    RUN.edit(me, { mut s => s.into = -1; s.writes = false })
+    apple.Foundation.set_length(r.waiting.get(), 0)
+    if !r.writes { apple.Dispatch.dispatch_resume(r.writer.get()) }
+    apple.Dispatch.dispatch_source_cancel(r.writer.get()) // closes it
+}
+fn resize(me: Option<objc.Id>, to: apple.Winsize) needs { host.mac.All, std.Unsafe } {
+    let r = RUN.state(me)
+    if r.into < 0 || !r.tty { return }
+    let at = zeros(8)
+    std.ffi.MutPtr.from_raw<apple.Winsize>(at).write(to)
+    let _ = apple.C.ioctl(r.into, 0x80087467, at) // TIOCSWINSZ
+}
+
+// Ending
+
+fn signal(me: Option<objc.Id>, sig: i32) needs { host.mac.All, std.Unsafe } {
+    let r = RUN.state(me)
+    if r.pid == 0 || r.dead { return }
+    // In a terminal the keys reach what runs in front, and so does this.
+    let front = if r.tty && r.into >= 0 { apple.C.tcgetpgrp(r.into) } else { 0 }
+    let _ = apple.C.kill(0 - (if front > 1 { front } else { r.pid }), sig)
+}
+/// Asks all it started to end, and makes them after a while.
+fn end(me: Option<objc.Id>, why: i32, words: str) needs { host.mac.All, std.Unsafe } {
+    if me is .None || RUN.state(me).done || RUN.state(me).ending { return }
+    if !RUN.state(me).dead { let (n, w) = (why.to_u32(), objc.strong(objc.ns(words))); RUN.edit(me, { mut r => r.why = n; r.words = w }) }
+    wind(me)
+}
+fn wind(me: Option<objc.Id>) needs { host.mac.All, std.Unsafe } {
+    let r = RUN.state(me)
+    if r.ending || r.pid == 0 { return }
+    RUN.edit(me, { mut s => s.ending = true })
+    let _ = session_kill(r.pid, SIGTERM)
+    if r.tty { let _ = session_kill(r.pid, SIGHUP) } // shells do not listen to the other
+    let _ = session_kill(r.pid, SIGCONT)
+    let weak = objc.weak(me)
+    apple.Dispatch.dispatch_after(apple.Dispatch.dispatch_time(0, GRACE * 1000000), r.queue.get(), objc.once(objc.Once.v({ => force(weak.get()) })))
+}
+fn force(me: Option<objc.Id>) needs { host.mac.All, std.Unsafe } {
+    if me is .None || RUN.state(me).done { return }
+    session_end(RUN.state(me).pid)
+    RUN.edit(me, { mut r => r.last = true })
+    if RUN.state(me).dead { read_all(me) } // else `exited` comes
+}
+fn read_all(me: Option<objc.Id>) needs { host.mac.All, std.Unsafe } {
+    let flows = RUN.state(me).flows.get()
+    for i in 0..apple.Foundation.count(flows) { read(me, apple.Foundation.object_at_index(flows, i)) }
+}
+/// It is not reaped before all is over, so that its number stays its own.
+fn exited(me: Option<objc.Id>) needs { host.mac.All, std.Unsafe } {
+    if me is .None || RUN.state(me).dead { return }
+    RUN.edit(me, { mut r => r.dead = true })
+    apple.Dispatch.dispatch_source_cancel(RUN.state(me).watch.get())
+    wind(me)
+    if RUN.state(me).last { read_all(me) }
+    settle(me)
+}
+fn reap(pid: i32) -> i32 needs { host.mac.All, std.Unsafe } {
+    let status = 0i32
+    while apple.C.waitpid(pid, mut status, 0) < 0 && errno() == EINTR {}
+    status
+}
+fn settle(me: Option<objc.Id>) needs { host.mac.All, std.Unsafe } {
+    let r = RUN.state(me)
+    if !r.dead || r.done { return }
+    let flows = r.flows.get()
+    for i in 0..apple.Foundation.count(flows) { if !FLOW.state(apple.Foundation.object_at_index(flows, i)).over { return } }
+    RUN.edit(me, { mut s => s.done = true })
+    close_input(me)
+    session_end(r.pid)
+    let status = reap(r.pid)
+    if r.leash >= 0 {
+        let let_go: [u8; 2] = ['x', '\n']
+        let _ = apple.C.write(r.leash, apple.Foundation.bytes(objc.data(let_go)), 2)
+        shut(r.leash)
+        RUN.edit(me, { mut s => s.leash = -1 })
+    }
+    if r.guard != 0 { let _ = reap(r.guard) }
+    let low = status & 0x7f
+    let sig = if low != 0 && low != 0x7f { low } else { 0 }
+    let d = host.C.VeinBytes()
+    host.C.VwU32(d, if sig == 0 { 1 } else { 0 })
+    host.C.VwU32(d, if sig == 0 { ((status >> 8) & 0xff).to_u32() } else { 0 })
+    host.C.VwStr(d, if sig > 0 && sig < 32 { name_of(sig.to_u64()) } else { objc.lit(c"") })
+    host.C.VwU32(d, r.why)
+    host.C.VwStr(d, if r.words.get() is .None { objc.lit(c"") } else { r.words.get() })
+    tell(me, ON_ENDED, d)
+    over(me)
+}
+/// `SIGTERM` for 15.
+fn name_of(sig: u64) -> Option<objc.Id> needs { host.mac.All, std.Unsafe } {
+    let at = std.ffi.Ptr.from_raw<u64>(apple.sys_signame() + sig * 8).read()
+    let short = objc.ns(std.bytes.to_str(objc.copied(at, apple.C.strnlen(at, 32))[..]) ?? "")
+    apple.Foundation.string_by_appending_string(objc.lit(c"SIG"), apple.Foundation.uppercase_string(short))
+}

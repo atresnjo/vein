@@ -1,0 +1,1406 @@
+/// The engine of decoration (vein/decor.blood): layers beside a node's own for shapes, gradients, borders, shadows,
+/// outlines, clipping and masks, and canvases whose shapes are layers. host/mac/decor.blood and host/ios/decor.blood
+/// make what is behind a node.
+namespace host.shared.decor
+
+@derive(Copy) struct Ramp { kind: u32, count: u32, a: f64, b: f64, c: f64, colors: [host.Color; 16], at: [f64; 16] }
+@derive(Copy) struct Shade { x: f64, y: f64, blur: f64, spread: f64, color: host.Color, inset: bool }
+const NO_COLOR: host.Color = host.Color { light: 0, dark: 0 }
+const NO_RAMP: Ramp = Ramp { kind: 0, count: 0, a: 0.0, b: 0.0, c: 0.0, colors: [NO_COLOR; 16], at: [0.0; 16] }
+const NO_RING: host.Ring = host.Ring { width: 0.0, color: NO_COLOR, line: 0, gap: 0.0 }
+const NONE: objc.Strong = objc.strong(.None)
+
+/// One per decorated view. Its layer becomes a subclass that lets decoration win over what box.m sets for corners,
+/// clipping, fill, border and the layer's own shadow, and keeps the outer shadows, which sit beside the layer in its
+/// superlayer, where it is.
+@derive(Copy) struct Decor {
+    view_: objc.Weak,
+    behind: objc.Strong,  // a material or glass under everything, kept at the node's size and shape
+    shading: objc.Strong, // a shader's layer
+    veil: objc.Strong,    // over everything, on iOS for brightness
+    // A shadow that follows what is drawn: the layer's own.
+    drop: bool, drop_color: host.Color, drop_x: f64, drop_y: f64, drop_blur: f64,
+    shaped: bool, // has corners of its own
+    corners: [f64; 4],
+    widths: [f64; 4],       // left, top, right, bottom
+    smooth: bool,
+    sides: [host.Color; 4], // top, right, bottom, left
+    line: u32, dash: f64, gap: f64,
+    fills: bool, edges: bool, // whether there is a gradient in it
+    shades: u32,
+    clip: i32,      // -1 leaves it to the box
+    mask_kind: u32, // 0 none, 1 gradient, 2 image, 3 drawing
+    morph: f64,     // < 0 without
+    // What box.m and others asked of the layer.
+    asked_bg: objc.Strong, asked_border: objc.Strong, asked_shadow_color: objc.Strong,
+    asked_radius: f64, asked_width: f64, asked_shadow_opacity: f32, asked_shadow_radius: f64, asked_shadow_offset: objc.Size,
+    asked_masks: bool,
+    // Layers.
+    fill: objc.Strong, clip_shape: objc.Strong, gradient: objc.Strong, edge: objc.Strong, border: objc.Strong,
+    outer: objc.Strong, inner: objc.Strong, mask_layer: objc.Strong, shapes: objc.Strong,
+    asked_layers: objc.Strong, // those of the border that have the color box.m asked for
+    own_ring: host.Ring, look_ring: host.Ring, shown_ring: host.Ring,
+    ring: objc.Strong, // beside the layer, over it, as the outer shadows are under it
+    insets: bool, inset: [f64; 9], // points off the left, top, right and bottom, shares of the size, radius
+    inset_shape: objc.Strong,
+    shape: objc.Strong, // the node's outline in its layer's coordinates
+    radius: f64,        // when every corner has the same, else -1
+    was_uniform: bool, laying: bool,
+    settings: objc.Strong,
+}
+const DECOR: objc.Kind<Decor> = objc.kind("VeinDecor")
+/// What is only looked at when it is painted.
+@derive(Copy) struct Looks { fill: Ramp, edge: Ramp, mask: Ramp, mask_image: objc.Strong, mask_ops: objc.Strong, shades: [Shade; 16] }
+const LOOKS: objc.Side<Looks> = objc.side("shared.decor.looks")
+/// Of a layer: its decoration.
+const OF: objc.Side<objc.Strong> = objc.side("shared.decor.of")
+
+fn looks(d: Option<objc.Id>) -> Looks needs { host.side.All, std.Unsafe } { LOOKS.find(d) ?? Looks { fill: NO_RAMP, edge: NO_RAMP, mask: NO_RAMP, mask_image: NONE, mask_ops: NONE, shades: [Shade { x: 0.0, y: 0.0, blur: 0.0, spread: 0.0, color: NO_COLOR, inset: false }; 16] } }
+fn has(c: host.Color) -> bool { c.light | c.dark != 0 }
+fn layer_(d: Decor) -> Option<objc.Id> needs { host.side.All, std.Unsafe } { apple.Kit.layer_(d.view_.get()) }
+
+pub fn load() needs { host.side.All, std.Unsafe } {
+    let c = DECOR.begin(c"VeinDecor", objc.NSObject())
+    objc.adopt(c, c"CALayerDelegate")
+    objc.Add.v(c, c"veinDealloc", { me, _ => gone(me) })
+    objc.Add.voo(c, c"drawLayer:inContext:", { me, _, _l, ctx => paint_mask(me, ctx) })
+    objc.Add.ooo(c, c"actionForLayer:forKey:", { _me, _, _l, _key => host.shared.short.null() })
+    objc.Add.voooc(c, c"observeValueForKeyPath:ofObject:change:context:", { me, _, key, o, change, context => observed(me, key, o, change, context) })
+    DECOR.done(c)
+    host.C.VeinOnFacet(8, objc.many(host.Make.vkod({ _slot, v, move r => box(v, r) })))
+    host.C.VeinOnFacet(200, objc.many(host.Make.vkod({ _slot, v, move r => fill_gradient(v, r) })))
+    host.C.VeinOnFacet(201, objc.many(host.Make.vkod({ _slot, v, move r => edge_gradient(v, r) })))
+    host.C.VeinOnFacet(202, objc.many(host.Make.vkod({ _slot, v, move r => shadows(v, r) })))
+    host.C.VeinOnFacet(205, objc.many(host.Make.vkod({ _slot, v, move r => masked(v, r) })))
+    host.C.VeinOnFacet(206, objc.many(host.Make.vkod({ _slot, v, move r => clipped(v, r) })))
+    host.C.VeinOnFacet(208, objc.many(host.Make.vkod({ _slot, v, move r => morphs(v, r) })))
+    host.C.VeinOnFacet(610, objc.many(host.Make.vkod({ _slot, v, move r => outline(v, r) })))
+    host.C.VeinOnFacet(612, objc.many(host.Make.vkod({ _slot, v, move r => inset_to(v, r) })))
+    host.C.VeinOnFacet(615, objc.many(host.Make.vkod({ _slot, v, move r => hides(v, r) })))
+}
+
+fn made_for(v: Option<objc.Id>) -> Option<objc.Id> needs { host.side.All, std.Unsafe } {
+    let d = DECOR.make()
+    let l = apple.Kit.layer_(v)
+    let (seen, weak) = (objc.weak(v), objc.weak(d))
+    let (bg, border, shadow) = (objc.strong(apple.QuartzCore.background_color(l)), objc.strong(apple.QuartzCore.border_color(l)), objc.strong(apple.QuartzCore.shadow_color(l)))
+    let (radius, width, masks) = (apple.QuartzCore.corner_radius(l), apple.QuartzCore.border_width(l), apple.QuartzCore.masks_to_bounds(l))
+    let (opacity, blur, offset) = (apple.QuartzCore.shadow_opacity(l), apple.QuartzCore.shadow_radius(l), apple.QuartzCore.shadow_offset(l))
+    let settings = objc.strong(objc.object(host.C.VeinOnSettings(v, objc.many(objc.Many.v({ => again(weak.get()) })))))
+    DECOR.edit(d, { mut s =>
+        s.view_ = seen
+        s.smooth = true
+        s.clip = -1
+        s.morph = -1.0
+        s.was_uniform = true
+        s.asked_bg = bg
+        s.asked_border = border
+        s.asked_shadow_color = shadow
+        s.asked_radius = radius
+        s.asked_width = width
+        s.asked_masks = masks
+        s.asked_shadow_opacity = opacity
+        s.asked_shadow_radius = blur
+        s.asked_shadow_offset = offset
+        s.settings = settings
+    })
+    d
+}
+fn again(d: Option<objc.Id>) needs { host.side.All, std.Unsafe } { if !(d is .None) { changed(d) } }
+fn gone(d: Option<objc.Id>) needs { host.side.All, std.Unsafe } {
+    let s = DECOR.state(d)
+    objc.call_v(s.settings.get())
+    apple.QuartzCore.remove_from_superlayer(s.outer.get())
+    apple.QuartzCore.remove_from_superlayer(s.ring.get())
+}
+
+// ---- For the files that make what is behind and over a node
+
+pub fn view_of(d: Option<objc.Id>) -> Option<objc.Id> needs { host.side.All, std.Unsafe } { DECOR.state(d).view_.get() }
+pub fn behind(d: Option<objc.Id>) -> Option<objc.Id> needs { host.side.All, std.Unsafe } { DECOR.state(d).behind.get() }
+pub fn veil(d: Option<objc.Id>) -> Option<objc.Id> needs { host.side.All, std.Unsafe } { DECOR.state(d).veil.get() }
+/// The node's outline in its layer's coordinates.
+pub fn shape(d: Option<objc.Id>) -> Option<objc.Id> needs { host.side.All, std.Unsafe } { DECOR.state(d).shape.get() }
+/// The node's radius when every corner has the same, else -1.
+pub fn radius(d: Option<objc.Id>) -> f64 needs { host.side.All, std.Unsafe } { DECOR.state(d).radius }
+pub fn set_behind(d: Option<objc.Id>, v: Option<objc.Id>) needs { host.side.All, std.Unsafe } {
+    let old = behind(d)
+    if old != v { apple.Kit.remove_from_superview(old) }
+    DECOR.edit(d, { mut s => s.behind = objc.strong(v) })
+    changed(d)
+}
+pub fn set_shading(d: Option<objc.Id>, l: Option<objc.Id>) needs { host.side.All, std.Unsafe } {
+    if d is .None { return }
+    let old = DECOR.state(d).shading.get()
+    if old != l { apple.QuartzCore.remove_from_superlayer(old) }
+    DECOR.edit(d, { mut s => s.shading = objc.strong(l) })
+    layout(d)
+}
+pub fn set_veil(d: Option<objc.Id>, l: Option<objc.Id>) needs { host.side.All, std.Unsafe } {
+    let old = veil(d)
+    if old != l { apple.QuartzCore.remove_from_superlayer(old) }
+    DECOR.edit(d, { mut s => s.veil = objc.strong(l) })
+    layout(d)
+}
+/// A shadow that follows what is drawn, none without a color.
+pub fn set_drop(d: Option<objc.Id>, color: host.Color, x: f64, y: f64, blur: f64) needs { host.side.All, std.Unsafe } {
+    DECOR.edit(d, { mut s => s.drop = has(color); s.drop_color = color; s.drop_x = x; s.drop_y = y; s.drop_blur = blur })
+}
+
+// ---- Geometry
+
+fn rect(x: f64, y: f64, w: f64, h: f64) -> objc.Rect { objc.Rect { x, y, w, h } }
+fn point(x: f64, y: f64) -> objc.Point { objc.Point { x, y } }
+fn alike(c: [f64; 4]) -> bool { c[0] == c[1] && c[1] == c[2] && c[2] == c[3] }
+
+/// A rounded rectangle with a radius per corner (top left, top right, bottom right, bottom left), drawn clockwise, or
+/// the other way when `back`, for holes.
+fn rounded(r: objc.Rect, c: [f64; 4], back: bool) -> Option<objc.Id> needs { host.side.All } {
+    let p = objc.own(apple.CoreGraphics.CGPathCreateMutable())
+    if r.w <= 0.0 || r.h <= 0.0 { return p }
+    let (x0, y0, x1, y1) = (r.x, r.y, r.x + r.w, r.y + r.h)
+    let (tl, tr, br, bl) = (c[0].max(0.0), c[1].max(0.0), c[2].max(0.0), c[3].max(0.0))
+    let half = host.shared.short.PI
+    let quarter = half / 2.0
+    apple.CoreGraphics.CGPathMoveToPoint(p, .None, x0 + tl, y0)
+    if !back {
+        apple.CoreGraphics.CGPathAddArc(p, .None, x1 - tr, y0 + tr, tr, -quarter, 0.0, false)
+        apple.CoreGraphics.CGPathAddArc(p, .None, x1 - br, y1 - br, br, 0.0, quarter, false)
+        apple.CoreGraphics.CGPathAddArc(p, .None, x0 + bl, y1 - bl, bl, quarter, half, false)
+        apple.CoreGraphics.CGPathAddArc(p, .None, x0 + tl, y0 + tl, tl, half, half * 1.5, false)
+    } else {
+        apple.CoreGraphics.CGPathAddArc(p, .None, x0 + tl, y0 + tl, tl, half * 1.5, half, true)
+        apple.CoreGraphics.CGPathAddArc(p, .None, x0 + bl, y1 - bl, bl, half, quarter, true)
+        apple.CoreGraphics.CGPathAddArc(p, .None, x1 - br, y1 - br, br, quarter, 0.0, true)
+        apple.CoreGraphics.CGPathAddArc(p, .None, x1 - tr, y0 + tr, tr, 0.0, -quarter, true)
+    }
+    apple.CoreGraphics.CGPathCloseSubpath(p)
+    p
+}
+/// Radii cut down together, as CSS does, so that none overlaps its neighbour.
+fn fit(c: [f64; 4], w: f64, h: f64) -> [f64; 4] {
+    let k: f64 = 1.0
+    if c[0] + c[1] > w { k = k.min(w / (c[0] + c[1])) }
+    if c[3] + c[2] > w { k = k.min(w / (c[3] + c[2])) }
+    if c[0] + c[3] > h { k = k.min(h / (c[0] + c[3])) }
+    if c[1] + c[2] > h { k = k.min(h / (c[1] + c[2])) }
+    [(c[0] * k).max(0.0), (c[1] * k).max(0.0), (c[2] * k).max(0.0), (c[3] * k).max(0.0)]
+}
+fn grow(c: [f64; 4], by: f64) -> [f64; 4] {
+    let out: [f64; 4] = [0.0; 4]
+    for i in 0..4 { if c[i] > 0.0 { out[i] = (c[i] + by).max(0.0) } }
+    out
+}
+
+const QUIET: objc.Fixed<objc.Strong> = objc.fixed("shared.decor.quiet")
+/// Silences the implicit animations of a layer of our own.
+pub fn quiet(l: Option<objc.Id>) needs { host.side.All, std.Unsafe } {
+    let none = QUIET.get().get()
+    if none is .None {
+        none = host.shared.short.dict()
+        for k in ["position", "bounds", "frame", "path", "fillColor", "strokeColor", "colors", "locations", "startPoint", "endPoint", "contents", "hidden", "opacity", "transform",
+            "shadowPath", "shadowColor", "shadowRadius", "shadowOpacity", "mask", "sublayers", "lineWidth", "lineDashPattern", "cornerRadius", "zPosition", "anchorPoint",
+            "backgroundColor", "onOrderIn", "onOrderOut", "type"] { host.shared.short.put(none, objc.ns(k), host.shared.short.null()) }
+        QUIET.set(objc.strong(none))
+    }
+    apple.QuartzCore.set_actions(l, none)
+}
+fn quieted(c: Option<objc.Id>) -> Option<objc.Id> needs { host.side.All, std.Unsafe } { let l = apple.QuartzCore.layer_(c); quiet(l); l }
+fn shape_layer() -> Option<objc.Id> needs { host.side.All, std.Unsafe } { quieted(apple.CAShapeLayer()) }
+fn gradient_layer() -> Option<objc.Id> needs { host.side.All, std.Unsafe } { quieted(apple.CAGradientLayer()) }
+fn plain_layer() -> Option<objc.Id> needs { host.side.All, std.Unsafe } { quieted(apple.CALayer()) }
+fn is_shape(l: Option<objc.Id>) -> bool needs { host.side.All } { objc.is_kind(l, apple.CAShapeLayer()) }
+fn fitted(l: Option<objc.Id>, b: objc.Rect) needs { host.side.All } { apple.QuartzCore.set_frame(l, b); apple.QuartzCore.set_bounds(l, b) }
+fn begin() needs { host.side.All } { apple.QuartzCore.begin(apple.CATransaction()); apple.QuartzCore.set_disable_actions(apple.CATransaction(), true) }
+fn commit() needs { host.side.All } { apple.QuartzCore.commit(apple.CATransaction()) }
+
+// ---- What the layer is really given
+
+/// Corners in the node's own size: the decor's, or the box's one radius.
+fn radii(s: Decor, w: f64, h: f64) -> [f64; 4] { fit(if s.shaped { s.corners } else { [s.asked_radius; 4] }, w, h) }
+fn radii_now(s: Decor) -> [f64; 4] needs { host.side.All, std.Unsafe } { let b = apple.QuartzCore.bounds(layer_(s)); radii(s, b.w, b.h) }
+fn wide(w: [f64; 4]) -> bool { w[0] > 0.0 || w[1] > 0.0 || w[2] > 0.0 || w[3] > 0.0 }
+fn draws_border(s: Decor) -> bool needs { host.side.All, std.Unsafe } {
+    wide(s.widths) || s.line != 0 || s.edges || has(s.sides[0]) || has(s.sides[1]) || has(s.sides[2]) || has(s.sides[3]) || s.asked_width > 0.0 && !alike(radii_now(s))
+}
+fn uses_fill(s: Decor) -> bool needs { host.side.All, std.Unsafe } { !(s.behind.get() is .None) || !alike(radii_now(s)) }
+fn clips(s: Decor) -> bool { if s.clip >= 0 { s.clip != 0 } else { s.asked_masks } }
+
+fn real_radius(d: Option<objc.Id>, asked: f64) -> f64 needs { host.side.All, std.Unsafe } {
+    if asked != DECOR.state(d).asked_radius { DECOR.edit(d, { mut s => s.asked_radius = asked }); changed(d) }
+    let c = radii_now(DECOR.state(d))
+    if alike(c) { c[0] } else { 0.0 }
+}
+fn real_masks(d: Option<objc.Id>, asked: bool) -> bool needs { host.side.All, std.Unsafe } {
+    if asked != DECOR.state(d).asked_masks { DECOR.edit(d, { mut s => s.asked_masks = asked }); layout(d) }
+    clips(DECOR.state(d))
+}
+fn real_bg(d: Option<objc.Id>, asked: Option<objc.Id>) -> Option<objc.Id> needs { host.side.All, std.Unsafe } {
+    DECOR.edit(d, { mut s => s.asked_bg = objc.strong(asked) })
+    let s = DECOR.state(d)
+    if !uses_fill(s) { return asked }
+    let fill = s.fill.get()
+    if fill is .None {
+        fill = shape_layer()
+        DECOR.edit(d, { mut s => s.fill = objc.strong(fill) })
+        apple.QuartzCore.set_z_position(fill, host.shared.layers.FILL)
+        apple.QuartzCore.add_sublayer(layer_(s), fill)
+        layout(d)
+    }
+    apple.QuartzCore.set_fill_color(fill, asked)
+    .None
+}
+fn real_width(d: Option<objc.Id>, asked: f64) -> f64 needs { host.side.All, std.Unsafe } {
+    let s = DECOR.state(d)
+    if asked != s.asked_width {
+        let was = draws_border(s)
+        DECOR.edit(d, { mut s => s.asked_width = asked })
+        if was || draws_border(DECOR.state(d)) {
+            rebuild_border(d)
+            layout(d)
+            fade_width(d, s.asked_width)
+        }
+    }
+    if draws_border(DECOR.state(d)) { 0.0 } else { asked }
+}
+/// A border its layers draw goes from the width `from_` by the clock of the layer's own width, when a fade of it was
+/// just asked for: the layer's own width stays 0 then.
+fn fade_width(d: Option<objc.Id>, from_: f64) needs { host.side.All, std.Unsafe } {
+    let s = DECOR.state(d)
+    let l = layer_(s)
+    let a = apple.QuartzCore.animation_for_key(l, objc.lit(c"vein.borderWidth"))
+    if s.border.get() is .None || !objc.is_kind(a, apple.CABasicAnimation()) || apple.QuartzCore.begin_time(a) != 0.0 { return } // one of an earlier frame
+    let all: Vec<Option<objc.Id>> = []
+    let edge = apple.QuartzCore.mask(s.edge.get())
+    if is_shape(edge) { all.push(edge) }
+    let subs = apple.QuartzCore.sublayers(s.border.get())
+    for i in 0..host.shared.short.count(subs) {
+        let k = host.shared.short.at(subs, i)
+        if is_shape(k) { all.push(k) }
+        let m = apple.QuartzCore.mask(k)
+        if is_shape(m) { all.push(m) }
+    }
+    if all.len() == 0 { return }
+    let b = apple.QuartzCore.bounds(l)
+    let c = radii(s, b.w, b.h)
+    begin()
+    let old = s
+    old.asked_width = from_
+    layout_border(old, d, b, c)
+    let paths: Vec<Option<objc.Id>> = []
+    let widths: Vec<f64> = []
+    for i in 0..all.len() { paths.push(objc.hold(apple.QuartzCore.path(all[i]))); widths.push(apple.QuartzCore.line_width(all[i])) }
+    layout_border(s, d, b, c)
+    commit()
+    for i in 0..all.len() {
+        let now = apple.QuartzCore.path(all[i])
+        if !(paths[i] is .None) && !(now is .None) { goes(all[i], a, objc.lit(c"path"), paths[i], now, objc.lit(c"vein.borderWidth.path")) }
+        let width = apple.QuartzCore.line_width(all[i])
+        if widths[i] != width { goes(all[i], a, objc.lit(c"lineWidth"), host.shared.short.num(widths[i]), host.shared.short.num(width), objc.lit(c"vein.borderWidth.line")) }
+    }
+}
+/// Has another property of a layer go by the clock of `a`.
+fn goes(l: Option<objc.Id>, a: Option<objc.Id>, path: Option<objc.Id>, from_: Option<objc.Id>, to: Option<objc.Id>, key: Option<objc.Id>) needs { host.side.All } {
+    let go = objc.own(apple.Foundation.copy(a))
+    apple.QuartzCore.set_key_path(go, path)
+    apple.QuartzCore.set_from_value(go, from_)
+    apple.QuartzCore.set_to_value(go, to)
+    apple.QuartzCore.add_animation_for_key(l, go, key)
+}
+fn stroked(l: Option<objc.Id>) -> bool needs { host.side.All, std.Unsafe } { host.shared.short.is_equal(apple.QuartzCore.name(l), objc.lit(c"stroke")) }
+fn real_border(d: Option<objc.Id>, asked: Option<objc.Id>) -> Option<objc.Id> needs { host.side.All, std.Unsafe } {
+    DECOR.edit(d, { mut s => s.asked_border = objc.strong(asked) })
+    let s = DECOR.state(d)
+    if !draws_border(s) { return asked }
+    let all = s.asked_layers.get()
+    for i in 0..host.shared.short.count(all) {
+        let l = host.shared.short.at(all, i)
+        if stroked(l) { apple.QuartzCore.set_stroke_color(l, asked) } else { apple.QuartzCore.set_fill_color(l, asked) }
+    }
+    .None
+}
+fn real_shadow_opacity(d: Option<objc.Id>, asked: f32) -> f32 needs { host.side.All, std.Unsafe } { DECOR.edit(d, { mut s => s.asked_shadow_opacity = asked; if s.drop { 1.0 } else { asked } }) }
+fn real_shadow_radius(d: Option<objc.Id>, asked: f64) -> f64 needs { host.side.All, std.Unsafe } { DECOR.edit(d, { mut s => s.asked_shadow_radius = asked; if s.drop { s.drop_blur / 2.0 } else { asked } }) }
+fn real_shadow_offset(d: Option<objc.Id>, asked: objc.Size) -> objc.Size needs { host.side.All, std.Unsafe } { DECOR.edit(d, { mut s => s.asked_shadow_offset = asked; if s.drop { objc.Size { w: s.drop_x, h: s.drop_y } } else { asked } }) }
+fn real_shadow_color(d: Option<objc.Id>, asked: Option<objc.Id>) -> Option<objc.Id> needs { host.side.All, std.Unsafe } {
+    DECOR.edit(d, { mut s => s.asked_shadow_color = objc.strong(asked) })
+    let s = DECOR.state(d)
+    if s.drop { shade(s, s.drop_color) } else { asked }
+}
+
+const RESOLVED: objc.Fixed<objc.Strong> = objc.fixed("shared.decor.resolved")
+fn resolve(c: host.Color) needs { host.side.All, std.Unsafe } {
+    let v = host.shared.text.resolve(c)
+    RESOLVED.set(objc.strong(if v is .None { .None } else { apple.Kit.cg_color(v) }))
+}
+/// A color as the view shows it.
+fn color(s: Decor, c: host.Color) -> Option<objc.Id> needs { host.side.All, std.Unsafe } {
+    host.C.VeinDressed(s.view_.get(), objc.many(objc.Many.v({ => resolve(c) })))
+    objc.hold(RESOLVED.get().get())
+}
+fn clear() -> Option<objc.Id> needs { host.side.All } { apple.Kit.cg_color(apple.Kit.clear_color(host.side.kinds.color())) }
+/// A shadow without a color would be black.
+fn shade(s: Decor, c: host.Color) -> Option<objc.Id> needs { host.side.All, std.Unsafe } { let k = color(s, c); if k is .None { clear() } else { k } }
+
+// ---- Building
+
+/// Sets everything the facets decide, then lays it out.
+pub fn changed(d: Option<objc.Id>) needs { host.side.All, std.Unsafe } {
+    let s = DECOR.state(d)
+    let l = layer_(s)
+    if l is .None { return }
+    if !(s.fill.get() is .None) && !uses_fill(s) { apple.QuartzCore.remove_from_superlayer(s.fill.get()); DECOR.edit(d, { mut s => s.fill = NONE }) }
+    layout(d) // radius and shape first: what follows depends on them
+    apple.QuartzCore.set_background_color(l, DECOR.state(d).asked_bg.get())
+    apple.QuartzCore.set_corner_radius(l, DECOR.state(d).asked_radius)
+    apple.QuartzCore.set_masks_to_bounds(l, DECOR.state(d).asked_masks)
+    apple.QuartzCore.set_border_width(l, DECOR.state(d).asked_width)
+    apple.QuartzCore.set_border_color(l, DECOR.state(d).asked_border.get())
+    s = DECOR.state(d)
+    apple.QuartzCore.set_shadow_opacity(l, s.asked_shadow_opacity)
+    apple.QuartzCore.set_shadow_radius(l, s.asked_shadow_radius)
+    apple.QuartzCore.set_shadow_offset(l, s.asked_shadow_offset)
+    apple.QuartzCore.set_shadow_color(l, s.asked_shadow_color.get())
+    if s.drop { apple.QuartzCore.set_shadow_path(l, .None) }
+    if s.shaped || s.asked_radius > 0.0 { apple.QuartzCore.set_corner_curve(l, curve_of(s)) }
+    rebuild_gradient(d)
+    rebuild_border(d)
+    rebuild_shadows(d)
+    rebuild_mask(d)
+    if !(DECOR.state(d).ring.get() is .None) { ink_ring(d) }
+    layout(d)
+}
+fn curve_of(s: Decor) -> Option<objc.Id> needs { host.side.All, std.Unsafe } { if s.smooth { apple.kCACornerCurveContinuous() } else { apple.kCACornerCurveCircular() } }
+
+fn paint_ramp(s: Decor, g: Ramp, l: Option<objc.Id>) needs { host.side.All, std.Unsafe } {
+    let (colors, at) = (host.shared.short.array(), host.shared.short.array())
+    let c: Vec<Option<objc.Id>> = []
+    let n = g.count.to_u64()
+    for i in 0..n { c.push(color(s, g.colors[i])) }
+    for i in 0..n {
+        // A clear stop has the color of its neighbour, on each side, so that the gradient only fades there.
+        let before: Option<objc.Id> = if i > 0 { c[i - 1] } else { .None }
+        let after: Option<objc.Id> = if i + 1 < n { c[i + 1] } else { .None }
+        let none = c[i] is .None
+        if !none { none = apple.CoreGraphics.CGColorGetAlpha(c[i]) <= 0.0 }
+        if none && !(before is .None) && !(after is .None) {
+            host.shared.short.push(colors, host.C.VeinFaded(c[i], before))
+            host.shared.short.push(at, host.shared.short.num(g.at[i]))
+        }
+        host.shared.short.push(colors, host.C.VeinFaded(c[i], if after is .None { before } else { after }))
+        host.shared.short.push(at, host.shared.short.num(g.at[i]))
+    }
+    if n == 1 { host.shared.short.push(colors, host.shared.short.at(colors, 0)); host.shared.short.push(at, host.shared.short.num(1.0)) }
+    apple.QuartzCore.set_colors(l, colors)
+    apple.QuartzCore.set_locations(l, at)
+    apple.QuartzCore.set_type(l, if g.kind == 0 { apple.kCAGradientLayerAxial() } else if g.kind == 1 { apple.kCAGradientLayerRadial() } else { apple.kCAGradientLayerConic() })
+}
+/// Points of a gradient in the unit space of a layer of a size.
+fn place_ramp(g: Ramp, l: Option<objc.Id>, w: f64, h: f64) needs { host.side.All } {
+    if w <= 0.0 || h <= 0.0 { return }
+    let (from_, to) = (point(g.a, g.b), point(0.0, 0.0))
+    if g.kind == 0 {
+        let a = g.a * host.shared.short.PI / 180.0
+        let (dx, dy) = (apple.C.sin(a), -apple.C.cos(a))
+        let half = ((w * dx).abs() + (h * dy).abs()) / 2.0
+        from_ = point(0.5 - dx * half / w, 0.5 - dy * half / h)
+        to = point(0.5 + dx * half / w, 0.5 + dy * half / h)
+    } else if g.kind == 1 {
+        let (cx, cy, r) = (g.a * w, g.b * h, g.c)
+        if r <= 0.0 { r = apple.C.hypot(cx, cy).max(apple.C.hypot(w - cx, cy)).max(apple.C.hypot(cx, h - cy)).max(apple.C.hypot(w - cx, h - cy)) }
+        to = point(g.a + r / w, g.b + r / h)
+    } else {
+        let (a, r) = (g.c * host.shared.short.PI / 180.0, w.max(h))
+        to = point(g.a + apple.C.sin(a) * r / w, g.b - apple.C.cos(a) * r / h)
+    }
+    apple.QuartzCore.set_start_point(l, from_)
+    apple.QuartzCore.set_end_point(l, to)
+}
+
+fn rebuild_gradient(d: Option<objc.Id>) needs { host.side.All, std.Unsafe } {
+    let s = DECOR.state(d)
+    let g = s.gradient.get()
+    if !s.fills {
+        if !(g is .None) { apple.QuartzCore.remove_from_superlayer(g); DECOR.edit(d, { mut s => s.gradient = NONE }) }
+        return
+    }
+    if g is .None {
+        g = gradient_layer()
+        apple.QuartzCore.set_z_position(g, host.shared.layers.GRADIENT)
+        apple.QuartzCore.add_sublayer(layer_(s), g)
+        DECOR.edit(d, { mut s => s.gradient = objc.strong(g) })
+    }
+    paint_ramp(s, looks(d).fill, g)
+}
+
+fn side_color(s: Decor, i: u64) -> Option<objc.Id> needs { host.side.All, std.Unsafe } { if has(s.sides[i]) { color(s, s.sides[i]) } else { s.asked_border.get() } }
+fn widths_of(s: Decor) -> [f64; 4] { if wide(s.widths) { s.widths } else { [s.asked_width; 4] } }
+
+fn rebuild_border(d: Option<objc.Id>) needs { host.side.All, std.Unsafe } {
+    let s = DECOR.state(d)
+    apple.QuartzCore.remove_from_superlayer(s.border.get())
+    let asked = host.shared.short.array()
+    DECOR.edit(d, { mut s => s.border = NONE; s.edge = NONE; s.asked_layers = objc.strong(asked) })
+    if !draws_border(s) { return }
+    let border = plain_layer()
+    apple.QuartzCore.add_sublayer(layer_(s), border)
+    let w = widths_of(s)
+    let edge: Option<objc.Id> = .None
+    if s.edges {
+        edge = gradient_layer()
+        paint_ramp(s, looks(d).edge, edge)
+        apple.QuartzCore.set_mask(edge, shape_layer())
+        apple.QuartzCore.add_sublayer(border, edge)
+    } else if s.line != 0 {
+        let k = shape_layer()
+        apple.QuartzCore.set_fill_color(k, .None)
+        apple.QuartzCore.set_stroke_color(k, side_color(s, 0))
+        apple.QuartzCore.set_name(k, objc.lit(c"stroke"))
+        if !has(s.sides[0]) { host.shared.short.push(asked, k) }
+        apple.QuartzCore.add_sublayer(border, k)
+    } else {
+        let one = true
+        let first = side_color(s, 0)
+        for i in 1..4 { if s.sides[i] != s.sides[0] { if !apple.CoreGraphics.CGColorEqualToColor(side_color(s, i), first) { one = false } } }
+        let many: u64 = if one { 1 } else { 4 }
+        for i in 0..many {
+            if !one && w[(i + 1) % 4] <= 0.0 { apple.QuartzCore.add_sublayer(border, plain_layer()); continue }
+            let k = shape_layer()
+            apple.QuartzCore.set_fill_rule(k, apple.kCAFillRuleEvenOdd())
+            apple.QuartzCore.set_fill_color(k, side_color(s, i))
+            if !has(s.sides[i]) { host.shared.short.push(asked, k) }
+            if !one { apple.QuartzCore.set_mask(k, shape_layer()) }
+            apple.QuartzCore.add_sublayer(border, k)
+        }
+    }
+    DECOR.edit(d, { mut s => s.border = objc.strong(border); s.edge = objc.strong(edge) })
+}
+
+fn rebuild_shadows(d: Option<objc.Id>) needs { host.side.All, std.Unsafe } {
+    let s = DECOR.state(d)
+    apple.QuartzCore.remove_from_superlayer(s.outer.get())
+    apple.QuartzCore.remove_from_superlayer(s.inner.get())
+    let (outer, inner): (Option<objc.Id>, Option<objc.Id>) = (.None, .None)
+    if s.shades > 0 {
+        let all = looks(d).shades
+        for i in 0..s.shades.to_u64() {
+            let one = plain_layer()
+            apple.QuartzCore.set_shadow_color(one, shade(s, all[i].color))
+            apple.QuartzCore.set_shadow_opacity(one, 1.0)
+            apple.QuartzCore.set_shadow_radius(one, all[i].blur / 2.0)
+            apple.QuartzCore.set_shadow_offset(one, objc.Size { w: 0.0, h: 0.0 })
+            if all[i].inset {
+                if inner is .None {
+                    inner = plain_layer()
+                    apple.QuartzCore.set_z_position(inner, host.shared.layers.INNER)
+                    apple.QuartzCore.set_mask(inner, shape_layer())
+                    apple.QuartzCore.add_sublayer(layer_(s), inner)
+                }
+                apple.QuartzCore.insert_sublayer_at_index(inner, one, 0)
+            } else {
+                if outer is .None { outer = plain_layer(); apple.QuartzCore.set_mask(outer, shape_layer()) }
+                apple.QuartzCore.insert_sublayer_at_index(outer, one, 0)
+            }
+        }
+    }
+    DECOR.edit(d, { mut s => s.outer = objc.strong(outer); s.inner = objc.strong(inner) })
+    follow(d)
+    if !(outer is .None) { take_along(d) }
+}
+/// Gives the layers beside the node's own the motion it is in.
+fn take_along(d: Option<objc.Id>) needs { host.side.All, std.Unsafe } {
+    let s = DECOR.state(d)
+    let l = layer_(s)
+    let keys = apple.QuartzCore.animation_keys(l)
+    for i in 0..host.shared.short.count(keys) { let key = host.shared.short.at(keys, i); move_beside(s, apple.QuartzCore.animation_for_key(l, key), key) }
+}
+
+// ---- Outlines
+
+fn same_ring(a: host.Ring, b: host.Ring) -> bool { a.width == b.width && a.color == b.color && a.line == b.line && a.gap == b.gap }
+/// Shows the outline of a look instead of the node's own; one without a width leaves it to that.
+pub fn set_ring(d: Option<objc.Id>, r: host.Ring, secs: f64) needs { host.side.All, std.Unsafe } {
+    if d is .None { return }
+    DECOR.edit(d, { mut s => s.look_ring = r })
+    show_ring(d, secs)
+}
+fn ring_shape(s: Decor) -> Option<objc.Id> needs { host.side.All } { host.shared.short.first(apple.QuartzCore.sublayers(s.ring.get())) }
+fn two(a: f64, b: f64) -> Option<objc.Id> needs { host.side.All } { host.shared.short.list(host.shared.short.num(a), host.shared.short.num(b)) }
+fn ink_ring(d: Option<objc.Id>) needs { host.side.All, std.Unsafe } {
+    let s = DECOR.state(d)
+    let (r, k) = (s.shown_ring, ring_shape(s))
+    let w = r.width.to_f64()
+    apple.QuartzCore.set_stroke_color(k, color(s, if has(r.color) { r.color } else { host.Color { light: 1, dark: 1 } }))
+    apple.QuartzCore.set_line_width(k, w)
+    apple.QuartzCore.set_line_cap(k, if r.line == 2 { apple.kCALineCapRound() } else { apple.kCALineCapButt() })
+    apple.QuartzCore.set_line_dash_pattern(k, if r.line == 2 { two(0.001, w * 2.0) } else if r.line != 0 { two(w * 3.0, w * 3.0) } else { .None })
+}
+fn fades(l: Option<objc.Id>, path: Option<objc.Id>, from_: Option<objc.Id>, to: Option<objc.Id>, secs: f64, key: Option<objc.Id>) needs { host.side.All } {
+    let a = apple.QuartzCore.animation_with_key_path(apple.CABasicAnimation(), path)
+    apple.QuartzCore.set_from_value(a, from_)
+    if !(to is .None) { apple.QuartzCore.set_to_value(a, to) }
+    apple.QuartzCore.set_duration(a, secs)
+    apple.QuartzCore.add_animation_for_key(l, a, key)
+}
+fn show_ring(d: Option<objc.Id>, secs: f64) needs { host.side.All, std.Unsafe } {
+    let s = DECOR.state(d)
+    let r = if s.look_ring.width > 0.0 { s.look_ring } else { s.own_ring }
+    if r.width <= 0.0 { r = NO_RING }
+    if same_ring(r, s.shown_ring) { return }
+    DECOR.edit(d, { mut s => s.shown_ring = r })
+    let ring = s.ring.get()
+    let k = ring_shape(s)
+    if r.width == 0.0 {
+        DECOR.edit(d, { mut s => s.ring = NONE })
+        if secs <= 0.0 { apple.QuartzCore.remove_from_superlayer(ring); return }
+        let kept = objc.strong(ring)
+        apple.QuartzCore.begin(apple.CATransaction())
+        apple.QuartzCore.set_completion_block(apple.CATransaction(), objc.once(objc.Once.v({ => apple.QuartzCore.remove_from_superlayer(kept.get()) })))
+        apple.QuartzCore.set_opacity(k, 0.0)
+        fades(k, objc.lit(c"opacity"), host.shared.short.num(1.0), .None, secs, objc.lit(c"vein.ring"))
+        commit()
+        return
+    }
+    if ring is .None {
+        ring = plain_layer()
+        k = shape_layer()
+        apple.QuartzCore.set_fill_color(k, .None)
+        apple.QuartzCore.add_sublayer(ring, k)
+        DECOR.edit(d, { mut s => s.ring = objc.strong(ring) })
+        ink_ring(d)
+        layout(d)
+        take_along(d)
+        if secs > 0.0 { fades(k, objc.lit(c"opacity"), host.shared.short.num(0.0), .None, secs, objc.lit(c"vein.ring")) }
+        return
+    }
+    let old = apple.QuartzCore.presentation_layer(k)
+    if old is .None { old = k }
+    let (path, from_, width) = (objc.hold(apple.QuartzCore.path(old)), objc.hold(apple.QuartzCore.stroke_color(old)), apple.QuartzCore.line_width(old))
+    ink_ring(d)
+    layout(d)
+    if secs <= 0.0 { return }
+    if !(path is .None) { fades(k, objc.lit(c"path"), path, .None, secs, objc.lit(c"vein.ring.path")) }
+    let to = apple.QuartzCore.stroke_color(k)
+    fades(k, objc.lit(c"strokeColor"), host.C.VeinFaded(from_, to), host.C.VeinFaded(to, from_), secs, objc.lit(c"vein.ring.color"))
+    fades(k, objc.lit(c"lineWidth"), host.shared.short.num(width), .None, secs, objc.lit(c"vein.ring.width"))
+}
+fn layout_ring(s: Decor, b: objc.Rect, c: [f64; 4]) needs { host.side.All } {
+    if s.ring.get() is .None { return }
+    let k = ring_shape(s)
+    let by = s.shown_ring.gap.to_f64() + s.shown_ring.width.to_f64() / 2.0
+    fitted(k, b)
+    apple.QuartzCore.set_path(k, rounded(host.shared.short.inset(b, -by, -by), grow(c, by), false))
+}
+
+// ---- Clipping to an inset
+
+/// The box that is left of `b`. Always made of the same elements, so that one goes over into another.
+fn inset_in(b: objc.Rect, n: [f64; 9]) -> Option<objc.Id> needs { host.side.All } {
+    let (x0, y0) = (n[0] + n[4] * b.w, n[1] + n[5] * b.h)
+    let (x1, y1) = ((b.w - n[2] - n[6] * b.w).max(x0), (b.h - n[3] - n[7] * b.h).max(y0))
+    let r = n[8].max(0.0).min((x1 - x0).min(y1 - y0) / 2.0)
+    let k = r * 0.4477
+    x0 += b.x
+    x1 += b.x
+    y0 += b.y
+    y1 += b.y
+    let p = objc.own(apple.CoreGraphics.CGPathCreateMutable())
+    apple.CoreGraphics.CGPathMoveToPoint(p, .None, x0 + r, y0)
+    apple.CoreGraphics.CGPathAddLineToPoint(p, .None, x1 - r, y0)
+    apple.CoreGraphics.CGPathAddCurveToPoint(p, .None, x1 - k, y0, x1, y0 + k, x1, y0 + r)
+    apple.CoreGraphics.CGPathAddLineToPoint(p, .None, x1, y1 - r)
+    apple.CoreGraphics.CGPathAddCurveToPoint(p, .None, x1, y1 - k, x1 - k, y1, x1 - r, y1)
+    apple.CoreGraphics.CGPathAddLineToPoint(p, .None, x0 + r, y1)
+    apple.CoreGraphics.CGPathAddCurveToPoint(p, .None, x0 + k, y1, x0, y1 - k, x0, y1 - r)
+    apple.CoreGraphics.CGPathAddLineToPoint(p, .None, x0, y0 + r)
+    apple.CoreGraphics.CGPathAddCurveToPoint(p, .None, x0, y0 + k, x0 + k, y0, x0 + r, y0)
+    apple.CoreGraphics.CGPathCloseSubpath(p)
+    p
+}
+fn clip_to(d: Option<objc.Id>, on: bool, inset: [f64; 9]) needs { host.side.All, std.Unsafe } {
+    let s = DECOR.state(d)
+    let l = layer_(s)
+    let seen = !(apple.QuartzCore.presentation_layer(l) is .None)
+    let before: Option<objc.Id> = .None
+    if s.insets {
+        let now = apple.QuartzCore.presentation_layer(s.inset_shape.get())
+        before = objc.hold(apple.QuartzCore.path(if now is .None { s.inset_shape.get() } else { now }))
+    }
+    if before is .None { before = inset_in(apple.QuartzCore.bounds(l), [0.0; 9]) }
+    DECOR.edit(d, { mut s => s.insets = on; if on { s.inset = inset } })
+    layout(d)
+    if on && seen {
+        let (kept, from_) = (objc.strong(d), objc.strong(before))
+        host.C.VeinAfterCommit(objc.once(objc.Once.v({ => carry_inset(kept.get(), from_.get()) })))
+    }
+}
+fn carry_inset(d: Option<objc.Id>, from_: Option<objc.Id>) needs { host.side.All, std.Unsafe } {
+    let s = DECOR.state(d)
+    let v = s.view_.get()
+    if !(s.inset_shape.get() is .None) && !(v is .None) { host.shared.motion.carry_path(v, s.inset_shape.get(), from_) }
+}
+
+fn rebuild_mask(d: Option<objc.Id>) needs { host.side.All, std.Unsafe } {
+    let s = DECOR.state(d)
+    let m: Option<objc.Id> = .None
+    if s.mask_kind == 1 { m = gradient_layer(); paint_ramp(s, looks(d).mask, m) }
+    else if s.mask_kind == 2 {
+        m = plain_layer()
+        apple.QuartzCore.set_contents_with(m, host.side.decor.contents(host.shared.draw.image_named(looks(d).mask_image.get())))
+        apple.QuartzCore.set_contents_gravity(m, apple.kCAGravityResize())
+    } else if s.mask_kind == 3 {
+        m = plain_layer()
+        apple.QuartzCore.set_delegate(m, d)
+        let scale = apple.QuartzCore.contents_scale(layer_(s))
+        apple.QuartzCore.set_contents_scale(m, if scale == 0.0 { 2.0 } else { scale })
+        apple.QuartzCore.set_needs_display(m)
+    }
+    DECOR.edit(d, { mut s => s.mask_layer = objc.strong(m) })
+}
+fn paint_mask(d: Option<objc.Id>, ctx: Option<objc.Id>) needs { host.side.All, std.Unsafe } {
+    let ops = looks(d).mask_ops.get()
+    if !(ops is .None) { host.shared.draw.draw(ctx, ops) }
+}
+
+// ---- Layout
+
+/// Puts every layer at the node's size and shape. Runs when the layer's bounds change.
+fn layout(d: Option<objc.Id>) needs { host.side.All, std.Unsafe } {
+    let l = layer_(DECOR.state(d))
+    if l is .None { return }
+    let b = apple.QuartzCore.bounds(l)
+    let uniform = arrange(d, b)
+    let s = DECOR.state(d)
+    begin()
+    apple.QuartzCore.set_frame(s.shapes.get(), b)
+    if !(s.behind.get() is .None) { host.side.decor.shape_behind(d) }
+    commit()
+    follow(d)
+    // Clamping to a new size can make the corners alike or not: the layer's own radius and fill follow.
+    DECOR.edit(d, { mut s => s.was_uniform = uniform })
+    if s.was_uniform != uniform && !s.laying {
+        DECOR.edit(d, { mut s => s.laying = true })
+        changed(d)
+        DECOR.edit(d, { mut s => s.laying = false })
+    } else { apple.QuartzCore.set_corner_radius(l, DECOR.state(d).asked_radius) }
+}
+/// Puts the layers as they are when the node is as large as `b`. Answers whether its corners are alike then.
+fn arrange(d: Option<objc.Id>, b: objc.Rect) -> bool needs { host.side.All, std.Unsafe } {
+    let c = radii(DECOR.state(d), b.w, b.h)
+    let uniform = alike(c)
+    let shape = rounded(b, c, false)
+    DECOR.edit(d, { mut s => s.radius = if uniform { c[0] } else { -1.0 }; s.shape = objc.strong(shape) })
+    let s = DECOR.state(d)
+    let l = layer_(s)
+    begin()
+    let fill = s.fill.get()
+    if !(fill is .None) { fitted(fill, b); apple.QuartzCore.set_path(fill, shape) }
+    let (gradient, shading, veil) = (s.gradient.get(), s.shading.get(), s.veil.get())
+    if !(gradient is .None) { apple.QuartzCore.set_frame(gradient, b); shape_of(s, gradient, uniform); place_ramp(looks(d).fill, gradient, b.w, b.h) }
+    if !(shading is .None) { apple.QuartzCore.set_frame(shading, b); shape_of(s, shading, uniform); over(l, shading, host.shared.layers.SHADER) }
+    if !(veil is .None) { apple.QuartzCore.set_frame(veil, b); shape_of(s, veil, uniform); over(l, veil, host.shared.layers.FRONT + 1.0) }
+    layout_border(s, d, b, c)
+    layout_shadows(s, d, b, c)
+    layout_ring(s, b, c)
+    layout_mask(d, b, uniform)
+    commit()
+    uniform
+}
+fn over(l: Option<objc.Id>, k: Option<objc.Id>, z: f64) needs { host.side.All } {
+    apple.QuartzCore.set_z_position(k, z)
+    if apple.QuartzCore.superlayer(k) != l { apple.QuartzCore.add_sublayer(l, k) }
+}
+
+// A size that animates takes the layers along: they are put as they were at its start, and go from there to where they
+// are now by the same clock.
+
+fn gather(k: Option<objc.Id>, deep: bool, mut all: Vec<Option<objc.Id>>) needs { host.side.All } {
+    if k is .None { return }
+    all.push(k)
+    gather(apple.QuartzCore.mask(k), true, mut all)
+    if deep { gather_in(k, mut all) }
+}
+fn gather_in(k: Option<objc.Id>, mut all: Vec<Option<objc.Id>>) needs { host.side.All } {
+    let subs = apple.QuartzCore.sublayers(k)
+    for i in 0..host.shared.short.count(subs) { gather(host.shared.short.at(subs, i), true, mut all) }
+}
+fn sized(s: Decor) -> Vec<Option<objc.Id>> needs { host.side.All } {
+    let all: Vec<Option<objc.Id>> = []
+    gather(s.fill.get(), false, mut all)
+    gather(s.gradient.get(), false, mut all)
+    gather(s.shading.get(), false, mut all)
+    gather(s.veil.get(), false, mut all)
+    gather(s.border.get(), true, mut all)
+    gather(s.inner.get(), true, mut all)
+    // The outer shadows' own layer takes the node's animations as they are.
+    gather(apple.QuartzCore.mask(s.outer.get()), false, mut all)
+    gather_in(s.outer.get(), mut all)
+    gather(ring_shape(s), false, mut all)
+    gather(if !(s.mask_layer.get() is .None) { s.mask_layer.get() } else if !(s.inset_shape.get() is .None) { s.inset_shape.get() } else { s.clip_shape.get() }, false, mut all)
+    all
+}
+fn sized_keys(k: Option<objc.Id>) -> Option<objc.Id> needs { host.side.All, std.Unsafe } {
+    let keys = host.shared.short.list(objc.lit(c"position"), objc.lit(c"bounds"))
+    if is_shape(k) { host.shared.short.push(keys, objc.lit(c"path")) }
+    else if objc.is_kind(k, apple.CAGradientLayer()) { host.shared.short.push(keys, objc.lit(c"startPoint")); host.shared.short.push(keys, objc.lit(c"endPoint")) }
+    else if !(apple.QuartzCore.shadow_path(k) is .None) { host.shared.short.push(keys, objc.lit(c"shadowPath")) }
+    keys
+}
+fn size_key(key: Option<objc.Id>) -> Option<objc.Id> needs { host.side.All, std.Unsafe } { apple.Foundation.string_by_appending_string(objc.lit(c"vein.size."), key) }
+fn resize(d: Option<objc.Id>, a: Option<objc.Id>, across: bool) needs { host.side.All, std.Unsafe } {
+    if !objc.is_kind(a, apple.CABasicAnimation()) || apple.QuartzCore.is_additive(a) || !objc.is_kind(apple.QuartzCore.from_value(a), apple.NSNumber()) || apple.QuartzCore.to_value(a) is .None { return }
+    let s = DECOR.state(d)
+    let l = layer_(s)
+    if l is .None || sized(s).len() == 0 { return }
+    let b = apple.QuartzCore.bounds(l)
+    let now = apple.QuartzCore.presentation_layer(l)
+    let shown = apple.QuartzCore.bounds(if now is .None { l } else { now })
+    let from_ = b
+    for w in [true, false] {
+        let own = if w == across { a } else { apple.QuartzCore.animation_for_key(l, if w { objc.lit(c"vein.bounds.size.width") } else { objc.lit(c"vein.bounds.size.height") }) }
+        if !objc.is_kind(own, apple.CABasicAnimation()) || apple.QuartzCore.to_value(own) is .None { continue }
+        // The other side may have been under way before this one started.
+        let starts = w == across || (apple.QuartzCore.begin_time(own) - apple.QuartzCore.begin_time(a)).abs() < 0.005
+        let at = if starts { host.shared.short.double(apple.QuartzCore.from_value(own)) } else if w { shown.w } else { shown.h }
+        if w { from_.w = at } else { from_.h = at }
+    }
+    if from_.w <= 0.0 || from_.h <= 0.0 || from_ == b { return }
+    let _ = arrange(d, from_)
+    let all = sized(DECOR.state(d))
+    let were: Vec<Option<objc.Id>> = []
+    for i in 0..all.len() { were.push(apple.Foundation.dictionary_with_values_for_keys(all[i], sized_keys(all[i]))) }
+    let _ = arrange(d, b)
+    for i in 0..all.len() {
+        let keys = apple.Foundation.all_keys(were[i])
+        for j in 0..host.shared.short.count(keys) {
+            let key = host.shared.short.at(keys, j)
+            let (was, to) = (host.shared.short.get(were[i], key), apple.Foundation.value_for_key(all[i], key))
+            if to is .None || was == host.shared.short.null() || host.shared.short.is_equal(was, to) { continue }
+            goes(all[i], a, key, was, to, size_key(key))
+        }
+    }
+}
+/// When neither side moves any more.
+fn resized(d: Option<objc.Id>) needs { host.side.All, std.Unsafe } {
+    let s = DECOR.state(d)
+    let l = layer_(s)
+    if !(apple.QuartzCore.animation_for_key(l, objc.lit(c"vein.bounds.size.width")) is .None) || !(apple.QuartzCore.animation_for_key(l, objc.lit(c"vein.bounds.size.height")) is .None) { return }
+    let all = sized(s)
+    for i in 0..all.len() {
+        let keys = sized_keys(all[i])
+        for j in 0..host.shared.short.count(keys) { apple.QuartzCore.remove_animation_for_key(all[i], size_key(host.shared.short.at(keys, j))) }
+    }
+}
+/// Rounds a layer of ours as the node is: by its corner radius when every corner is the same, else by a mask.
+fn shape_of(s: Decor, k: Option<objc.Id>, uniform: bool) needs { host.side.All, std.Unsafe } {
+    if uniform {
+        apple.QuartzCore.set_mask(k, .None)
+        apple.QuartzCore.set_corner_radius(k, s.radius)
+        apple.QuartzCore.set_corner_curve(k, curve_of(s))
+        apple.QuartzCore.set_masks_to_bounds(k, s.radius > 0.0)
+        return
+    }
+    apple.QuartzCore.set_corner_radius(k, 0.0)
+    apple.QuartzCore.set_masks_to_bounds(k, false)
+    let m = apple.QuartzCore.mask(k)
+    if !is_shape(m) { m = shape_layer() }
+    let (b, own) = (apple.QuartzCore.bounds(k), apple.QuartzCore.bounds(layer_(s)))
+    apple.QuartzCore.set_frame(m, b)
+    apple.QuartzCore.set_path(m, shifted(s.shape.get(), b.x - own.x, b.y - own.y))
+    apple.QuartzCore.set_mask(k, m)
+}
+fn shifted(p: Option<objc.Id>, x: f64, y: f64) -> Option<objc.Id> needs { host.side.All } {
+    let by: [objc.Affine; 1] = [objc.Affine { a: 1.0, b: 0.0, c: 0.0, d: 1.0, tx: x, ty: y }]
+    objc.own(apple.CoreGraphics.CGPathCreateCopyByTransformingPath(p, .Some(by[0..1])))
+}
+
+fn layout_border(s: Decor, d: Option<objc.Id>, b: objc.Rect, c: [f64; 4]) needs { host.side.All, std.Unsafe } {
+    let border = s.border.get()
+    if border is .None { return }
+    fitted(border, b)
+    apple.QuartzCore.set_z_position(border, if clips(s) { host.shared.layers.FRONT } else { host.shared.layers.BORDER })
+    let w = widths_of(s)
+    if !(s.edge.get() is .None) {
+        let edge = s.edge.get()
+        apple.QuartzCore.set_frame(edge, b)
+        place_ramp(looks(d).edge, edge, b.w, b.h)
+        let m = apple.QuartzCore.mask(edge)
+        apple.QuartzCore.set_frame(m, rect(0.0, 0.0, b.w, b.h))
+        apple.QuartzCore.set_fill_rule(m, apple.kCAFillRuleEvenOdd())
+        apple.QuartzCore.set_path(m, shifted(frame_path(s, b, c, w), -b.x, -b.y))
+    } else if s.line != 0 {
+        let k = host.shared.short.first(apple.QuartzCore.sublayers(border))
+        let lw = w[0].max(w[1]).max(w[2].max(w[3]))
+        let half = lw / 2.0
+        fitted(k, b)
+        apple.QuartzCore.set_path(k, rounded(host.shared.short.inset(b, half, half), [(c[0] - half).max(0.0), (c[1] - half).max(0.0), (c[2] - half).max(0.0), (c[3] - half).max(0.0)], false))
+        apple.QuartzCore.set_line_width(k, lw)
+        if s.line == 2 { apple.QuartzCore.set_line_cap(k, apple.kCALineCapRound()); apple.QuartzCore.set_line_dash_pattern(k, two(0.001, lw * 2.0)) }
+        else {
+            let dash = if s.dash > 0.0 { s.dash } else { lw * 3.0 }
+            apple.QuartzCore.set_line_cap(k, apple.kCALineCapButt())
+            apple.QuartzCore.set_line_dash_pattern(k, two(dash, if s.gap > 0.0 { s.gap } else { dash }))
+        }
+    } else {
+        // A side is the ring cut along the lines from each outer corner through the inner one, to the middle.
+        let ring = frame_path(s, b, c, w)
+        let (x0, y0, x1, y1) = (b.x, b.y, b.x + b.w, b.y + b.h)
+        let (mx, my) = (host.shared.short.mid_x(b), host.shared.short.mid_y(b))
+        let corner: [objc.Point; 4] = [point(x0, y0), point(x1, y0), point(x1, y1), point(x0, y1)]
+        let inner: [objc.Point; 4] = [point(x0 + w[0], y0 + w[1]), point(x1 - w[2], y0 + w[1]), point(x1 - w[2], y1 - w[3]), point(x0 + w[0], y1 - w[3])]
+        let reach = corner
+        for k in 0..4 {
+            let (dx, dy) = (inner[k].x - corner[k].x, inner[k].y - corner[k].y)
+            let t: f64 = 1e300
+            if dx != 0.0 { t = t.min((mx - corner[k].x) / dx) }
+            if dy != 0.0 { t = t.min((my - corner[k].y) / dy) }
+            if !(t >= 1.0) || t >= 1e300 { t = 1.0 }
+            reach[k] = point(corner[k].x + dx * t, corner[k].y + dy * t)
+        }
+        let sides = apple.QuartzCore.sublayers(border)
+        for i in 0..host.shared.short.count(sides) {
+            let k = host.shared.short.at(sides, i)
+            if !is_shape(k) { continue }
+            fitted(k, b)
+            apple.QuartzCore.set_path(k, ring)
+            let m = apple.QuartzCore.mask(k)
+            if m is .None { continue }
+            let z = (i + 1) % 4 // top: corners 0 and 1, right: 1 and 2, ...
+            let cut = objc.own(apple.CoreGraphics.CGPathCreateMutable())
+            apple.CoreGraphics.CGPathMoveToPoint(cut, .None, corner[i].x, corner[i].y)
+            apple.CoreGraphics.CGPathAddLineToPoint(cut, .None, corner[z].x, corner[z].y)
+            apple.CoreGraphics.CGPathAddLineToPoint(cut, .None, reach[z].x, reach[z].y)
+            apple.CoreGraphics.CGPathAddLineToPoint(cut, .None, reach[i].x, reach[i].y)
+            apple.CoreGraphics.CGPathCloseSubpath(cut)
+            fitted(m, b)
+            apple.QuartzCore.set_path(m, cut)
+        }
+    }
+}
+/// The node's outline with a hole that leaves the border.
+fn frame_path(s: Decor, b: objc.Rect, c: [f64; 4], w: [f64; 4]) -> Option<objc.Id> needs { host.side.All } {
+    let ring = objc.own(apple.CoreGraphics.CGPathCreateMutable())
+    apple.CoreGraphics.CGPathAddPath(ring, .None, s.shape.get())
+    let in_ = rect(b.x + w[0], b.y + w[1], b.w - w[0] - w[2], b.h - w[1] - w[3])
+    if in_.w > 0.0 && in_.h > 0.0 {
+        apple.CoreGraphics.CGPathAddPath(ring, .None, rounded(in_, [c[0] - w[0].max(w[1]), c[1] - w[2].max(w[1]), c[2] - w[2].max(w[3]), c[3] - w[0].max(w[3])], false))
+    }
+    ring
+}
+
+fn layout_shadows(s: Decor, d: Option<objc.Id>, b: objc.Rect, c: [f64; 4]) needs { host.side.All, std.Unsafe } {
+    let (outer, inner) = (s.outer.get(), s.inner.get())
+    if outer is .None && inner is .None { return }
+    let (outers, inners) = (apple.QuartzCore.sublayers(outer), apple.QuartzCore.sublayers(inner))
+    let (outer_at, inner_at) = (host.shared.short.count(outers), host.shared.short.count(inners))
+    let reach: f64 = 0.0
+    let all = looks(d).shades
+    for i in 0..s.shades.to_u64() {
+        let k = all[i]
+        // Until the layers are made anew, there may be more shadows than layers.
+        if if k.inset { inner_at } else { outer_at } == 0 { continue }
+        if k.inset {
+            inner_at -= 1
+            let one = host.shared.short.at(inners, inner_at)
+            fitted(one, b)
+            let far = k.blur + k.x.abs() + k.y.abs() + 50.0
+            let p = objc.own(apple.CoreGraphics.CGPathCreateMutable())
+            apple.CoreGraphics.CGPathAddRect(p, .None, host.shared.short.inset(b, -far, -far))
+            apple.CoreGraphics.CGPathAddPath(p, .None, rounded(host.shared.short.offset(host.shared.short.inset(b, k.spread, k.spread), k.x, k.y), grow(c, -k.spread), true))
+            apple.QuartzCore.set_shadow_path(one, p)
+        } else {
+            outer_at -= 1
+            let one = host.shared.short.at(outers, outer_at)
+            fitted(one, b)
+            apple.QuartzCore.set_shadow_path(one, rounded(host.shared.short.offset(host.shared.short.inset(b, -k.spread, -k.spread), k.x, k.y), grow(c, k.spread), false))
+            reach = reach.max(k.blur * 1.5 + k.x.abs() + k.y.abs() + k.spread.max(0.0))
+        }
+    }
+    if !(inner is .None) {
+        fitted(inner, b)
+        let m = apple.QuartzCore.mask(inner)
+        fitted(m, b)
+        apple.QuartzCore.set_path(m, s.shape.get())
+    }
+    if !(outer is .None) {
+        // Shadows show only outside the node, as in CSS.
+        let m = apple.QuartzCore.mask(outer)
+        let p = objc.own(apple.CoreGraphics.CGPathCreateMutable())
+        apple.CoreGraphics.CGPathAddRect(p, .None, host.shared.short.inset(b, -reach - 20.0, -reach - 20.0))
+        apple.CoreGraphics.CGPathAddPath(p, .None, s.shape.get())
+        apple.QuartzCore.set_fill_rule(m, apple.kCAFillRuleEvenOdd())
+        fitted(m, b)
+        apple.QuartzCore.set_path(m, p)
+    }
+}
+
+fn layout_mask(d: Option<objc.Id>, b: objc.Rect, uniform: bool) needs { host.side.All, std.Unsafe } {
+    let s = DECOR.state(d)
+    let l = layer_(s)
+    let (clip, inset, mask) = (s.clip_shape.get(), s.inset_shape.get(), s.mask_layer.get())
+    if clips(s) && !uniform {
+        if clip is .None { clip = shape_layer() }
+        fitted(clip, b)
+        apple.QuartzCore.set_path(clip, s.shape.get())
+    } else { clip = .None }
+    if s.insets {
+        if inset is .None { inset = shape_layer() }
+        fitted(inset, b)
+        apple.QuartzCore.set_path(inset, inset_in(b, s.inset))
+        // One layer is the mask of one other.
+        if !(clip is .None) && apple.QuartzCore.mask(l) == clip { apple.QuartzCore.set_mask(l, .None) }
+        if !(clip is .None) && apple.QuartzCore.mask(mask) == clip { apple.QuartzCore.set_mask(mask, .None) }
+        apple.QuartzCore.set_mask(inset, clip)
+    } else { apple.QuartzCore.set_mask(inset, .None); inset = .None }
+    DECOR.edit(d, { mut s => s.clip_shape = objc.strong(clip); s.inset_shape = objc.strong(inset) })
+    let shape = if inset is .None { clip } else { inset }
+    if mask is .None { apple.QuartzCore.set_mask(l, shape); return }
+    apple.QuartzCore.set_frame(mask, b)
+    if s.mask_kind == 1 { place_ramp(looks(d).mask, mask, b.w, b.h) }
+    if s.mask_kind == 3 { apple.QuartzCore.set_needs_display(mask) }
+    if !(shape is .None) { apple.QuartzCore.set_frame(shape, rect(0.0, 0.0, b.w, b.h)); apple.QuartzCore.set_bounds(shape, b) }
+    apple.QuartzCore.set_mask(mask, shape)
+    apple.QuartzCore.set_mask(l, mask)
+}
+
+/// Keeps the outer shadows beside the layer, in its superlayer, just under it and over the siblings before it, and the
+/// outline just over it.
+fn follow(d: Option<objc.Id>) needs { host.side.All, std.Unsafe } {
+    let s = DECOR.state(d)
+    let (outer, ring) = (s.outer.get(), s.ring.get())
+    if outer is .None && ring is .None { return }
+    let l = layer_(s)
+    let up = apple.QuartzCore.superlayer(l)
+    if !(outer is .None) && apple.QuartzCore.superlayer(outer) != up { apple.QuartzCore.remove_from_superlayer(outer); if !(up is .None) { apple.QuartzCore.insert_sublayer_below(up, outer, l) } }
+    if !(ring is .None) && apple.QuartzCore.superlayer(ring) != up { apple.QuartzCore.remove_from_superlayer(ring); if !(up is .None) { apple.QuartzCore.insert_sublayer_above(up, ring, l) } }
+    begin()
+    beside(l, outer)
+    beside(l, ring)
+    commit()
+}
+fn beside(l: Option<objc.Id>, k: Option<objc.Id>) needs { host.side.All } {
+    if k is .None { return }
+    apple.QuartzCore.set_anchor_point(k, apple.QuartzCore.anchor_point(l))
+    apple.QuartzCore.set_bounds(k, apple.QuartzCore.bounds(l))
+    apple.QuartzCore.set_position(k, apple.QuartzCore.position(l))
+    apple.QuartzCore.set_transform(k, apple.QuartzCore.transform(l))
+    apple.QuartzCore.set_opacity(k, apple.QuartzCore.opacity(l))
+    apple.QuartzCore.set_hidden(k, apple.QuartzCore.is_hidden(l))
+    apple.QuartzCore.set_z_position(k, apple.QuartzCore.z_position(l))
+    apple.QuartzCore.set_double_sided(k, apple.QuartzCore.is_double_sided(l))
+}
+fn begins(path: Option<objc.Id>, with: std.ffi.CStr) -> bool needs { host.side.All, std.Unsafe } { apple.Foundation.has_prefix(path, objc.lit(with)) }
+fn move_beside(s: Decor, a: Option<objc.Id>, key: Option<objc.Id>) needs { host.side.All, std.Unsafe } {
+    if s.outer.get() is .None && s.ring.get() is .None || !objc.is_kind(a, apple.CAPropertyAnimation()) { return }
+    let root = host.shared.short.first(apple.Foundation.components_separated_by_string(apple.QuartzCore.key_path(a), objc.lit(c".")))
+    let name = objc.words(root)
+    if name == "position" || name == "bounds" || name == "transform" || name == "opacity" || name == "hidden" || name == "anchorPoint" {
+        apple.QuartzCore.add_animation_for_key(s.outer.get(), a, key)
+        apple.QuartzCore.add_animation_for_key(s.ring.get(), a, key)
+    }
+}
+/// An animation that is taken off the layer before its end, or never ends by itself, goes from its copies too.
+fn unmirror(d: Option<objc.Id>, key: Option<objc.Id>) needs { host.side.All, std.Unsafe } {
+    let s = DECOR.state(d)
+    apple.QuartzCore.remove_animation_for_key(s.outer.get(), key)
+    apple.QuartzCore.remove_animation_for_key(s.ring.get(), key)
+    apple.QuartzCore.remove_animation_for_key(s.fill.get(), key)
+    if begins(key, c"vein.bounds.size.") { resized(d) }
+    let all = s.asked_layers.get()
+    for i in 0..host.shared.short.count(all) { apple.QuartzCore.remove_animation_for_key(host.shared.short.at(all, i), key) }
+}
+fn mirror(d: Option<objc.Id>, a: Option<objc.Id>, key: Option<objc.Id>) needs { host.side.All, std.Unsafe } {
+    if !objc.is_kind(a, apple.CAPropertyAnimation()) { return }
+    let s = DECOR.state(d)
+    move_beside(s, a, key)
+    let path = objc.words(apple.QuartzCore.key_path(a))
+    if path == "bounds.size.width" { resize(d, a, true) }
+    else if path == "bounds.size.height" { resize(d, a, false) }
+    else if path == "backgroundColor" { if !(s.fill.get() is .None) { same_on(s.fill.get(), a, objc.lit(c"fillColor"), key) } }
+    else if path == "borderColor" {
+        let all = s.asked_layers.get()
+        for i in 0..host.shared.short.count(all) { let k = host.shared.short.at(all, i); same_on(k, a, if stroked(k) { objc.lit(c"strokeColor") } else { objc.lit(c"fillColor") }, key) }
+    }
+}
+fn same_on(l: Option<objc.Id>, a: Option<objc.Id>, path: Option<objc.Id>, key: Option<objc.Id>) needs { host.side.All } {
+    let b = objc.own(apple.Foundation.copy(a))
+    apple.QuartzCore.set_key_path(b, path)
+    apple.QuartzCore.add_animation_for_key(l, b, key)
+}
+
+// ---- Canvases whose shapes are kept
+
+const WATCHES: u64 = 0x7665_696e // the context of the observation
+fn set_morph(d: Option<objc.Id>, secs: f64) needs { host.side.All, std.Unsafe } {
+    let s = DECOR.state(d)
+    let v = s.view_.get()
+    let was = s.morph >= 0.0
+    DECOR.edit(d, { mut s => s.morph = secs })
+    if was == (secs >= 0.0) || !objc.responds(v, c"ops") { return }
+    if !was { apple.Foundation.add_observer_for_key_path_options_context(v, d, objc.lit(c"ops"), apple.NSKeyValueObservingOptionInitial, WATCHES); return }
+    apple.Foundation.remove_observer_for_key_path_context(v, d, objc.lit(c"ops"), WATCHES)
+    keep(d, .None)
+}
+fn observed(d: Option<objc.Id>, key: Option<objc.Id>, o: Option<objc.Id>, change: Option<objc.Id>, context: u64) needs { host.side.All, std.Unsafe } {
+    if context != WATCHES { apple.Foundation.super_observe_value_for_key_path_of_object_change_context(d, DECOR.cls(), key, o, change, context); return }
+    keep(d, apple.Foundation.value_for_key(DECOR.state(d).view_.get(), objc.lit(c"ops")))
+}
+/// Shows `ops` as shape layers when they are simple enough, carrying the old shapes into the new.
+fn keep(d: Option<objc.Id>, ops: Option<objc.Id>) needs { host.side.All, std.Unsafe } {
+    let s = DECOR.state(d)
+    let v = s.view_.get()
+    let found: Option<Vec<host.shared.draw.Shape>> = if ops is .None { .None } else { host.shared.draw.simple_shapes(ops) }
+    let .Some(list) = found else {
+        apple.QuartzCore.remove_from_superlayer(s.shapes.get())
+        DECOR.edit(d, { mut s => s.shapes = NONE })
+        if !(ops is .None) { host.shared.draw.KEPT.drop(ops) }
+        host.side.decor.redraw(v)
+        return
+    }
+    host.shared.draw.KEPT.edit(ops, { mut k => k = true })
+    let shapes = s.shapes.get()
+    if shapes is .None {
+        shapes = plain_layer()
+        apple.QuartzCore.set_frame(shapes, apple.QuartzCore.bounds(layer_(s)))
+        apple.QuartzCore.add_sublayer(layer_(s), shapes)
+        DECOR.edit(d, { mut s => s.shapes = objc.strong(shapes) })
+    }
+    let (had, n) = (host.shared.short.count(apple.QuartzCore.sublayers(shapes)), list.len())
+    let travel = s.morph > 0.0 && had == n && !host.side.shader.reduced()
+    while had > n { had -= 1; apple.QuartzCore.remove_from_superlayer(apple.Foundation.last_object(apple.QuartzCore.sublayers(shapes))) }
+    while had < n { had += 1; apple.QuartzCore.add_sublayer(shapes, shape_layer()) }
+    let all = apple.QuartzCore.sublayers(shapes)
+    let b = apple.QuartzCore.bounds(shapes)
+    for i in 0..n {
+        let k = host.shared.short.at(all, i)
+        let old = apple.QuartzCore.path(k)
+        if travel && !(old is .None) {
+            if host.shared.short.is_equal(elements(old), elements(list[i].path)) {
+                let shown = apple.QuartzCore.path(apple.QuartzCore.presentation_layer(k))
+                let a = apple.QuartzCore.animation_with_key_path(apple.CABasicAnimation(), objc.lit(c"path"))
+                apple.QuartzCore.set_from_value(a, if shown is .None { old } else { shown })
+                apple.QuartzCore.set_to_value(a, list[i].path)
+                apple.QuartzCore.set_duration(a, s.morph)
+                apple.QuartzCore.set_timing_function(a, apple.QuartzCore.function_with_name(apple.CAMediaTimingFunction(), apple.kCAMediaTimingFunctionEaseInEaseOut()))
+                apple.QuartzCore.add_animation_for_key(k, a, objc.lit(c"vein.morph"))
+            }
+        }
+        apple.QuartzCore.set_frame(k, b)
+        apple.QuartzCore.set_path(k, list[i].path)
+        let c = color(s, list[i].color)
+        apple.QuartzCore.set_fill_color(k, if list[i].fill { c } else { .None })
+        apple.QuartzCore.set_stroke_color(k, if list[i].fill { .None } else { c })
+        apple.QuartzCore.set_fill_rule(k, if list[i].even { apple.kCAFillRuleEvenOdd() } else { apple.kCAFillRuleNonZero() })
+        apple.QuartzCore.set_line_width(k, if list[i].fill { 0.0 } else { list[i].width })
+        apple.QuartzCore.set_line_cap(k, list[i].cap)
+        apple.QuartzCore.set_line_join(k, list[i].join)
+        apple.QuartzCore.set_miter_limit(k, list[i].miter)
+        apple.QuartzCore.set_line_dash_pattern(k, list[i].dash)
+        apple.QuartzCore.set_line_dash_phase(k, list[i].phase)
+    }
+}
+/// The kinds of a path's elements in order. Core Animation can carry a path into one that has the same.
+fn elements(p: Option<objc.Id>) -> Option<objc.Id> needs { host.side.All, std.Unsafe } {
+    let out = apple.Foundation.string(apple.NSMutableString())
+    let kept = objc.strong(out)
+    apple.CoreGraphics.CGPathApplyWithBlock(p, objc.many(objc.Many.vc({ e => note_element(kept.get(), e) })))
+    out
+}
+fn note_element(out: Option<objc.Id>, e: u64) needs { host.side.All, std.Unsafe } {
+    let kind = std.ffi.Ptr.from_raw<i32>(e).read()
+    apple.Foundation.append_string(out, if kind == 0 { objc.lit(c"m") } else if kind == 1 { objc.lit(c"l") } else if kind == 2 { objc.lit(c"q") } else if kind == 3 { objc.lit(c"c") } else { objc.lit(c"z") })
+}
+
+// ---- The layer of a decorated view
+
+// A subclass made at run time for each class of layer that gets decoration, as KVO makes its own: its setters ask the
+// decoration what the layer should really have, and its geometry carries the outer shadows.
+
+const MADE: objc.Fixed<objc.Strong> = objc.fixed("shared.decor.made")
+fn is_made(c: Option<objc.Id>) -> bool needs { host.side.All, std.Unsafe } { apple.Foundation.contains_object(MADE.get().get(), c) }
+/// Our own class among those of a layer, which KVO may have put another on.
+fn ours(l: Option<objc.Id>) -> objc.Id needs { host.side.All, std.Unsafe } {
+    let c = objc.Rt.object_getClass(l)
+    while !(c is .None) && !is_made(c) { c = objc.Rt.class_getSuperclass(c) }
+    c ?? DECOR.cls()
+}
+fn of(l: Option<objc.Id>) -> Option<objc.Id> needs { host.side.All, std.Unsafe } { if OF.find(l) is .Some(d) { d.get() } else { .None } }
+
+fn bounds_set(l: Option<objc.Id>, r: objc.Rect) needs { host.side.All, std.Unsafe } {
+    let was = apple.QuartzCore.bounds(l)
+    apple.QuartzCore.super_set_bounds(l, ours(l), r)
+    let d = of(l)
+    if d is .None { return }
+    if r.w != was.w || r.h != was.h { layout(d) } else { follow(d) }
+}
+fn followed(l: Option<objc.Id>) needs { host.side.All, std.Unsafe } { let d = of(l); if !(d is .None) { follow(d) } }
+fn animated(l: Option<objc.Id>, a: Option<objc.Id>, key: Option<objc.Id>) needs { host.side.All, std.Unsafe } {
+    apple.QuartzCore.super_add_animation_for_key(l, ours(l), a, key)
+    let d = of(l)
+    if !(d is .None) { mirror(d, a, key) }
+}
+fn unanimated(l: Option<objc.Id>, key: Option<objc.Id>) needs { host.side.All, std.Unsafe } {
+    apple.QuartzCore.super_remove_animation_for_key(l, ours(l), key)
+    let d = of(l)
+    if !(d is .None) { unmirror(d, key) }
+}
+fn taken_off(l: Option<objc.Id>) needs { host.side.All, std.Unsafe } {
+    let d = of(l)
+    if !(d is .None) {
+        let s = DECOR.state(d)
+        apple.QuartzCore.remove_from_superlayer(s.outer.get())
+        apple.QuartzCore.remove_from_superlayer(s.ring.get())
+    }
+    apple.QuartzCore.super_remove_from_superlayer(l, ours(l))
+}
+
+fn decorated(base: Option<objc.Id>) -> Option<objc.Id> needs { host.side.All, std.Unsafe } {
+    if MADE.get().get() is .None { MADE.set(objc.strong(objc.make(apple.NSMutableSet()))) }
+    let name = "VeinDecorated_${objc.words(apple.Foundation.NSStringFromClass(base))}"
+    let c = apple.Foundation.NSClassFromString(objc.ns(name))
+    if !(c is .None) { return c }
+    c = provide { std.mem.Arena } { objc.Rt.objc_allocateClassPair(base, std.ffi.CStr.from_str(name) catch { _ => c"VeinDecorated" }, 0) }
+    objc.Add.vf(c, c"setCornerRadius:", { l, _, n => let d = of(l); apple.QuartzCore.super_set_corner_radius(l, ours(l), if d is .None { n } else { real_radius(d, n) }) })
+    objc.Add.vb(c, c"setMasksToBounds:", { l, _, on => let d = of(l); apple.QuartzCore.super_set_masks_to_bounds(l, ours(l), if d is .None { on } else { real_masks(d, on) }) })
+    objc.Add.vo(c, c"setBackgroundColor:", { l, _, k => let d = of(l); apple.QuartzCore.super_set_background_color(l, ours(l), if d is .None { k } else { real_bg(d, k) }) })
+    objc.Add.vf(c, c"setBorderWidth:", { l, _, n => let d = of(l); apple.QuartzCore.super_set_border_width(l, ours(l), if d is .None { n } else { real_width(d, n) }) })
+    objc.Add.vo(c, c"setBorderColor:", { l, _, k => let d = of(l); apple.QuartzCore.super_set_border_color(l, ours(l), if d is .None { k } else { real_border(d, k) }) })
+    objc.Add.vg(c, c"setShadowOpacity:", { l, _, n => let d = of(l); apple.QuartzCore.super_set_shadow_opacity(l, ours(l), if d is .None { n } else { real_shadow_opacity(d, n) }) })
+    objc.Add.vf(c, c"setShadowRadius:", { l, _, n => let d = of(l); apple.QuartzCore.super_set_shadow_radius(l, ours(l), if d is .None { n } else { real_shadow_radius(d, n) }) })
+    objc.Add.vz(c, c"setShadowOffset:", { l, _, move z => let d = of(l); apple.QuartzCore.super_set_shadow_offset(l, ours(l), if d is .None { z } else { real_shadow_offset(d, z) }) })
+    objc.Add.vo(c, c"setShadowColor:", { l, _, k => let d = of(l); apple.QuartzCore.super_set_shadow_color(l, ours(l), if d is .None { k } else { real_shadow_color(d, k) }) })
+    objc.Add.vp(c, c"setPosition:", { l, _, move p => apple.QuartzCore.super_set_position(l, ours(l), p); followed(l) })
+    objc.Add.vp(c, c"setAnchorPoint:", { l, _, move p => apple.QuartzCore.super_set_anchor_point(l, ours(l), p); followed(l) })
+    objc.Add.vm(c, c"setTransform:", { l, _, move m => apple.QuartzCore.super_set_transform(l, ours(l), m); followed(l) })
+    objc.Add.vg(c, c"setOpacity:", { l, _, n => apple.QuartzCore.super_set_opacity(l, ours(l), n); followed(l) })
+    objc.Add.vb(c, c"setHidden:", { l, _, on => apple.QuartzCore.super_set_hidden(l, ours(l), on); followed(l) })
+    objc.Add.vf(c, c"setZPosition:", { l, _, n => apple.QuartzCore.super_set_z_position(l, ours(l), n); followed(l) })
+    objc.Add.vr(c, c"setBounds:", { l, _, move r => bounds_set(l, r) })
+    objc.Add.voo(c, c"addAnimation:forKey:", { l, _, a, key => animated(l, a, key) })
+    objc.Add.vo(c, c"removeAnimationForKey:", { l, _, key => unanimated(l, key) })
+    objc.Add.v(c, c"removeFromSuperlayer", { l, _ => taken_off(l) })
+    objc.Rt.objc_registerClassPair(c)
+    apple.Foundation.add_object(MADE.get().get(), c)
+    c
+}
+
+pub fn decor_of(v: Option<objc.Id>, make: bool) -> Option<objc.Id> needs { host.side.All, std.Unsafe } {
+    host.side.motion.layered(v)
+    let l = apple.Kit.layer_(v)
+    if l is .None { return .None }
+    let d = of(l)
+    if !(d is .None) || !make { return d }
+    d = made_for(v)
+    OF.edit(l, { mut s => s = objc.strong(d) })
+    let c = objc.Rt.object_getClass(l)
+    if MADE.get().get() is .None || !is_made(c) { let _ = objc.Rt.object_setClass(l, decorated(c)) }
+    d
+}
+
+/// The layers that draw a view's fill or border.
+fn colored(v: Option<objc.Id>, border: bool) -> Vec<Option<objc.Id>> needs { host.side.All, std.Unsafe } {
+    let out: Vec<Option<objc.Id>> = []
+    let l = apple.Kit.layer_(v)
+    if l is .None { return out }
+    let d = of(l)
+    if !(d is .None) {
+        let s = DECOR.state(d)
+        if border {
+            let all = s.asked_layers.get()
+            for i in 0..host.shared.short.count(all) { out.push(host.shared.short.at(all, i)) }
+        } else if !(s.fill.get() is .None) { out.push(s.fill.get()) }
+    }
+    if out.len() == 0 { out.push(l) }
+    out
+}
+/// What the color of one of them is called.
+fn color_path(l: Option<objc.Id>, v: Option<objc.Id>, border: bool) -> Option<objc.Id> needs { host.side.All, std.Unsafe } {
+    if l == apple.Kit.layer_(v) { return if border { objc.lit(c"borderColor") } else { objc.lit(c"backgroundColor") } }
+    if stroked(l) { objc.lit(c"strokeColor") } else { objc.lit(c"fillColor") }
+}
+pub fn shown_color(v: Option<objc.Id>, border: bool) -> Option<objc.Id> needs { host.side.All, std.Unsafe } {
+    let all = colored(v, border)
+    if all.len() == 0 { return .None }
+    let now = apple.QuartzCore.presentation_layer(all[0])
+    apple.Foundation.value_for_key(if now is .None { all[0] } else { now }, color_path(all[0], v, border))
+}
+pub fn fade_color(v: Option<objc.Id>, border: bool, from_: Option<objc.Id>, secs: f64) needs { host.side.All, std.Unsafe } {
+    let all = colored(v, border)
+    for i in 0..all.len() {
+        let path = color_path(all[i], v, border)
+        let to = apple.Foundation.value_for_key(all[i], path)
+        let a = apple.QuartzCore.animation_with_key_path(apple.CABasicAnimation(), path)
+        apple.QuartzCore.set_from_value(a, host.C.VeinFaded(from_, to))
+        apple.QuartzCore.set_to_value(a, host.C.VeinFaded(to, from_))
+        apple.QuartzCore.set_duration(a, secs)
+        apple.Foundation.set_value_for_key(a, host.shared.short.yes(true), objc.lit(c"veinLook")) // host.shared.motion tells it from the node's own by this
+        apple.QuartzCore.add_animation_for_key(all[i], a, if border { objc.lit(c"vein.borderColor") } else { objc.lit(c"vein.backgroundColor") })
+    }
+}
+
+/// Its siblings were put in another order.
+pub fn ordered(v: Option<objc.Id>) needs { host.side.All, std.Unsafe } {
+    let l = apple.Kit.layer_(v)
+    let d = of(l)
+    if d is .None { return }
+    let s = DECOR.state(d)
+    let up = apple.QuartzCore.superlayer(l)
+    if up is .None || s.outer.get() is .None && s.ring.get() is .None { return }
+    if !(s.outer.get() is .None) { apple.QuartzCore.insert_sublayer_below(up, s.outer.get(), l) }
+    if !(s.ring.get() is .None) { apple.QuartzCore.insert_sublayer_above(up, s.ring.get(), l) }
+    follow(d)
+}
+
+/// Whether any node was ever clipped to an inset.
+const INSETS: objc.Fixed<bool> = objc.fixed("shared.decor.insets")
+@export("VeinReaches") pub fn reaches_c(v: Option<objc.Id>, move p: objc.Point) -> bool { provide { std.Unsafe } { provide { host.side.All } { reaches(v, p) } } }
+/// Whether the pointer at `p`, in the coordinates of `v`, meets it at all: not outside the inset it is clipped to
+/// (`View.clip_to`), and not while it is turned away (`View.back_hidden`).
+pub fn reaches(v: Option<objc.Id>, p: objc.Point) -> bool needs { host.side.All, std.Unsafe } {
+    if host.shared.motion.turned_away(v) { return false }
+    if !INSETS.get() { return true }
+    let d = decor_of(v, false)
+    if d is .None { return true }
+    let shape = DECOR.state(d).inset_shape.get()
+    shape is .None || apple.CoreGraphics.CGPathContainsPoint(apple.QuartzCore.path(shape), .None, p, false)
+}
+
+// ---- What the app says
+
+/// The decoration of the view a facet is for, made when there is something to say.
+fn told(v: Option<objc.Id>, r: host.Reader) -> Option<objc.Id> needs { host.side.All, std.Unsafe } { decor_of(view_for(v), r.at != 0) }
+fn view_for(v: Option<objc.Id>) -> Option<objc.Id> needs { host.side.All, std.Unsafe } { if objc.is_kind(v, host.side.kinds.view_()) { v } else { host.shared.plug.view_at(host.shared.plug.slot_of(v)) } }
+fn num(mut r: host.Reader) -> f64 needs { host.side.All, std.Unsafe } { host.shared.plug.float(mut r).to_f64() }
+fn ramp(mut r: host.Reader) -> Ramp needs { host.side.All, std.Unsafe } {
+    let g = NO_RAMP
+    if r.at == 0 { return g }
+    g.kind = host.shared.plug.int(mut r)
+    g.a = num(mut r)
+    g.b = num(mut r)
+    g.c = num(mut r)
+    let n = host.shared.plug.int(mut r)
+    for i in 0..n {
+        let c = host.shared.plug.color(mut r)
+        let at = num(mut r)
+        if g.count < 16 { let k = g.count.to_u64(); g.colors[k] = c; g.at[k] = at; g.count += 1 }
+    }
+    g
+}
+
+fn box(v: Option<objc.Id>, args: host.Reader) needs { host.side.All, std.Unsafe } {
+    let d = told(v, args)
+    if d is .None { return }
+    let r = args
+    let (corners, widths): ([f64; 4], [f64; 4]) = ([0.0; 4], [0.0; 4])
+    let sides: [host.Color; 4] = [NO_COLOR; 4]
+    let (smooth, line, dash, gap) = (true, 0u32, 0.0f64, 0.0f64)
+    if r.at != 0 {
+        for i in 0..4 { corners[i] = num(mut r) }
+        smooth = host.shared.plug.flag(mut r)
+        for i in 0..4 { widths[i] = num(mut r).max(0.0) }
+        for i in 0..4 { sides[i] = host.shared.plug.color(mut r) }
+        line = host.shared.plug.int(mut r)
+        if line > 2 { line = 2 }
+        dash = num(mut r)
+        gap = num(mut r)
+    }
+    DECOR.edit(d, { mut s =>
+        s.shaped = wide(corners)
+        s.corners = corners
+        s.smooth = smooth
+        s.widths = widths
+        s.sides = sides
+        s.line = line
+        s.dash = dash
+        s.gap = gap
+    })
+    changed(d)
+}
+fn fill_gradient(v: Option<objc.Id>, args: host.Reader) needs { host.side.All, std.Unsafe } {
+    let d = told(v, args)
+    if d is .None { return }
+    let r = args
+    let g = ramp(mut r)
+    LOOKS.edit(d, { mut s => s.fill = g })
+    DECOR.edit(d, { mut s => s.fills = g.count > 0 })
+    changed(d)
+}
+fn edge_gradient(v: Option<objc.Id>, args: host.Reader) needs { host.side.All, std.Unsafe } {
+    let d = told(v, args)
+    if d is .None { return }
+    let r = args
+    let g = ramp(mut r)
+    LOOKS.edit(d, { mut s => s.edge = g })
+    DECOR.edit(d, { mut s => s.edges = g.count > 0 })
+    changed(d)
+}
+fn shadows(v: Option<objc.Id>, args: host.Reader) needs { host.side.All, std.Unsafe } {
+    let d = told(v, args)
+    if d is .None { return }
+    let r = args
+    let all = looks(d).shades
+    let count: u32 = 0
+    let n: u32 = if r.at != 0 { host.shared.plug.int(mut r) } else { 0 }
+    for i in 0..n {
+        let (x, y, blur, spread) = (num(mut r), num(mut r), num(mut r).max(0.0), num(mut r))
+        let c = host.shared.plug.color(mut r)
+        let inset = host.shared.plug.flag(mut r)
+        if count < 16 { all[count.to_u64()] = Shade { x, y, blur, spread, color: c, inset }; count += 1 }
+    }
+    LOOKS.edit(d, { mut s => s.shades = all })
+    DECOR.edit(d, { mut s => s.shades = count })
+    changed(d)
+}
+fn masked(v: Option<objc.Id>, args: host.Reader) needs { host.side.All, std.Unsafe } {
+    let d = told(v, args)
+    if d is .None { return }
+    let r = args
+    let kind: u32 = 0
+    let (g, image, ops): (Ramp, Option<objc.Id>, Option<objc.Id>) = (NO_RAMP, .None, .None)
+    if r.at != 0 {
+        let said = host.shared.plug.int(mut r)
+        if said == 0 { g = ramp(mut r); kind = 1 }
+        else if said == 1 { image = host.shared.plug.text(mut r); kind = 2 }
+        else { ops = apple.Foundation.data_with_bytes_length(apple.NSData(), r.at, r.end - r.at); kind = 3 }
+    }
+    LOOKS.edit(d, { mut s => s.mask = g; s.mask_image = objc.strong(image); s.mask_ops = objc.strong(ops) })
+    DECOR.edit(d, { mut s => s.mask_kind = kind })
+    changed(d)
+}
+fn clipped(v: Option<objc.Id>, args: host.Reader) needs { host.side.All, std.Unsafe } {
+    let d = told(v, args)
+    if d is .None { return }
+    let r = args
+    let clip: i32 = if r.at == 0 { -1 } else if host.shared.plug.flag(mut r) { 1 } else { 0 }
+    DECOR.edit(d, { mut s => s.clip = clip })
+    changed(d)
+}
+fn morphs(v: Option<objc.Id>, args: host.Reader) needs { host.side.All, std.Unsafe } {
+    let d = told(v, args)
+    if d is .None { return }
+    let r = args
+    set_morph(d, if r.at != 0 { num(mut r).max(0.0) } else { -1.0 })
+}
+fn outline(v: Option<objc.Id>, args: host.Reader) needs { host.side.All, std.Unsafe } {
+    let d = told(v, args)
+    if d is .None { return }
+    let r = args
+    let ring = host.shared.rings.read_ring(mut r)
+    DECOR.edit(d, { mut s => s.own_ring = ring })
+    show_ring(d, 0.0)
+}
+fn inset_to(v: Option<objc.Id>, args: host.Reader) needs { host.side.All, std.Unsafe } {
+    let d = told(v, args)
+    if d is .None { return }
+    let r = args
+    let to: [f64; 9] = [0.0; 9]
+    if r.at != 0 { INSETS.set(true); for i in 0..9 { to[i] = num(mut r) } }
+    clip_to(d, r.at != 0, to)
+}
+fn hides(v: Option<objc.Id>, args: host.Reader) needs { host.side.All, std.Unsafe } {
+    let r = args
+    let off = host.shared.plug.flag(mut r)
+    let to = view_for(v)
+    if off { host.side.decor.unfocus(to) }
+    apple.Kit.set_hidden(to, off)
+}

@@ -1,0 +1,684 @@
+/// A scroll view or list: paging, snapping, zooming, pull to refresh, swipe actions, dragging items, right to left. What
+/// it does like the Mac's is in host/shared/scroll.blood.
+namespace host.ios.scroll
+
+const GLIDE: f64 = 0.35
+
+/// The content of a scroll view that zooms, at its own size: what the system scales.
+@derive(Copy) struct Zoomed {
+    whole: objc.Size,     // as Blood laid it out
+    wide: f64,            // how much of that width is content
+    asked: f64, due: f64, // the scale the app set, and one not gone to yet
+    flags: u32,
+    settling: bool, animates: bool,
+}
+const ZOOMED: objc.Kind<Zoomed> = objc.kind("VeinZoomed")
+
+@derive(Copy) pub struct Scroll {
+    flags: u32, align: u32, snap: f64,
+    side: bool, handing: bool, swiping: bool,
+    began: objc.Point, drag_at: objc.Point,
+    swipe: objc.Strong, drag: objc.Strong, edge: objc.Strong,
+    by: f64,
+    rtl: bool,             // it starts at its right end, and Blood's x counts from there
+    start: f64, span: f64, // right to left: how far it is from its right end, and how far it can be
+    zoom: objc.Strong,     // nil when it does not zoom
+    scaling: bool, is_due: bool,
+    due: f64,              // where it was sent before it was on screen, whose bars it does not know yet
+    glide: objc.Strong,    // while it scrolls to `to` from code, from `from_`
+    from_: objc.Point, to: objc.Point,
+    inset: objc.Insets,    // the app's
+    left: f64,
+}
+pub const SCROLL: objc.Kind<Scroll> = objc.kind("VeinScroll")
+
+fn point(x: f64, y: f64) -> objc.Point { objc.Point { x, y } }
+fn state(me: Option<objc.Id>) -> Scroll needs { host.ios.All, std.Unsafe } { SCROLL.state(me) }
+fn see(me: Option<objc.Id>) -> objc.Rect needs { host.ios.All } { ios.UIKit.bounds(me) }
+fn size(me: Option<objc.Id>) -> objc.Size needs { host.ios.All } { ios.UIKit.content_size(me) }
+fn offset(me: Option<objc.Id>) -> objc.Point needs { host.ios.All } { ios.UIKit.content_offset(me) }
+fn insets(me: Option<objc.Id>) -> objc.Insets needs { host.ios.All } { ios.UIKit.adjusted_content_inset(me) }
+fn put(me: Option<objc.Id>, p: objc.Point) needs { host.ios.All } { ios.UIKit.set_content_offset(me, p) }
+/// The nearest place to `p` it can scroll to.
+fn clamped(me: Option<objc.Id>, p: objc.Point) -> objc.Point needs { host.ios.All } {
+    let (c, b, in_) = (size(me), see(me), insets(me))
+    point(p.x.min(c.w - b.w + in_.right).max(-in_.left), p.y.min(c.h - b.h + in_.bottom).max(-in_.top))
+}
+/// Whether it scrolls sideways only.
+fn sideways(me: Option<objc.Id>) -> bool needs { host.ios.All } { let (c, b) = (size(me), see(me)); c.w > b.w + 0.5 && c.h <= b.h + 0.5 }
+fn pages(s: Scroll) -> bool { s.zoom.get() is .None && s.flags & host.shared.scroll.PAGING != 0 }
+
+fn made(it: Option<objc.Id>, r: objc.Rect) -> Option<objc.Id> needs { host.ios.All, std.Unsafe } {
+    let me = ios.UIKit.super_init_with_frame(it, SCROLL.cls(), r)
+    if me is .None { return me }
+    ios.UIKit.set_delegate(me, me)
+    ios.UIKit.set_content_inset_adjustment_behavior(me, ios.UIScrollViewContentInsetAdjustmentNever)
+    ios.UIKit.set_always_bounce_vertical(me, true)
+    ios.UIKit.set_keyboard_dismiss_mode(me, ios.UIScrollViewKeyboardDismissModeInteractive)
+    ios.UIKit.set_allows_keyboard_scrolling(me, false) // host/ios/keyscroll.blood does
+    let swipe = objc.strong(objc.own(ios.UIKit.init_with_target_action(objc.alloc(ios.UIPanGestureRecognizer()), me, objc.sel(c"swiped:"))))
+    ios.UIKit.set_delegate(swipe.get(), me)
+    SCROLL.edit(me, { mut s => s.swipe = swipe })
+    ios.UIKit.add_gesture_recognizer(me, swipe.get())
+    me
+}
+
+fn sized(me: Option<objc.Id>, to: objc.Size) needs { host.ios.All, std.Unsafe } {
+    ios.UIKit.super_set_content_size(me, SCROLL.cls(), to)
+    let (s, b) = (state(me), see(me))
+    let (bounce, wide, tall) = (s.flags & host.shared.scroll.STIFF == 0, to.w > b.w + 0.5, to.h > b.h + 0.5)
+    ios.UIKit.set_always_bounce_horizontal(me, bounce && wide && !tall)
+    ios.UIKit.set_always_bounce_vertical(me, bounce && !(wide && !tall))
+    if s.rtl { hold(me) }
+}
+/// Its content has this size.
+pub fn fit(me: Option<objc.Id>, to: objc.Size) needs { host.ios.All, std.Unsafe } {
+    let z = state(me).zoom.get()
+    if z is .None { ios.UIKit.set_content_size(me, to); return }
+    ZOOMED.edit(z, { mut s => s.whole = to })
+    resize(me)
+}
+
+// --- Zooming
+
+fn zooming(me: Option<objc.Id>, r: host.Reader) needs { host.ios.All, std.Unsafe } {
+    let .Some(z) = host.shared.scroll.read_zooming(r) else { unzoom(me); return }
+    let fresh = state(me).zoom.get() is .None
+    if fresh {
+        let v = objc.strong(ZOOMED.make())
+        let whole = size(me)
+        ZOOMED.edit(v.get(), { mut s => s.whole = whole })
+        let all = objc.own(apple.Foundation.copy(ios.UIKit.subviews(me)))
+        for i in 0..apple.Foundation.count(all) {
+            let k = apple.Foundation.object_at_index(all, i)
+            if ios.UIKit.tag(k) > 0 { ios.UIKit.add_subview(v.get(), k) }
+        }
+        ios.UIKit.insert_subview_at_index(me, v.get(), 0)
+        SCROLL.edit(me, { mut s => s.zoom = v })
+        ios.UIKit.set_paging_enabled(me, false)
+    }
+    ios.UIKit.set_minimum_zoom_scale(me, z.low)
+    ios.UIKit.set_maximum_zoom_scale(me, z.high)
+    ios.UIKit.set_bounces_zoom(me, z.flags & host.shared.scroll.BOUNCES != 0)
+    ios.UIKit.set_enabled(ios.UIKit.pinch_gesture_recognizer(me), z.flags & host.shared.scroll.USER != 0)
+    ZOOMED.edit(state(me).zoom.get(), { mut s =>
+        s.wide = z.wide
+        s.flags = z.flags
+        if z.to > 0.0 && z.to != s.asked { s.due = z.to; s.animates = !fresh && z.flags & host.shared.scroll.GLIDES != 0 }
+        s.asked = z.to
+    })
+    settle_later(me)
+}
+fn unzoom(me: Option<objc.Id>) needs { host.ios.All, std.Unsafe } {
+    let z = objc.hold(state(me).zoom.get())
+    if z is .None { return }
+    let (at, was) = (offset(me), ios.UIKit.zoom_scale(me))
+    ios.UIKit.set_minimum_zoom_scale(me, 1.0)
+    ios.UIKit.set_maximum_zoom_scale(me, 1.0)
+    ios.UIKit.set_zoom_scale(me, 1.0)
+    SCROLL.edit(me, { mut s => s.zoom = objc.strong(.None) })
+    let all = objc.own(apple.Foundation.copy(ios.UIKit.subviews(z)))
+    for i in 0..apple.Foundation.count(all) { ios.UIKit.insert_subview_below_subview(me, apple.Foundation.object_at_index(all, i), z) }
+    ios.UIKit.remove_from_superview(z)
+    ios.UIKit.set_paging_enabled(me, pages(state(me)))
+    ios.UIKit.set_content_size(me, ZOOMED.state(z).whole)
+    go(me, point(at.x / was, at.y / was), false)
+}
+/// Once its content is in place: its size, the scale the app asked for, and sharp text in what came.
+fn settle_later(me: Option<objc.Id>) needs { host.ios.All, std.Unsafe } {
+    let z = state(me).zoom.get()
+    if z is .None || ZOOMED.state(z).settling { return }
+    ZOOMED.edit(z, { mut s => s.settling = true })
+    let weak = objc.weak(me)
+    host.C.VeinAfterCommit(objc.once(objc.Once.v({ => settle(weak.get()) })))
+}
+fn settle(me: Option<objc.Id>) needs { host.ios.All, std.Unsafe } {
+    if me is .None { return }
+    let z = state(me).zoom.get()
+    if z is .None { return }
+    ZOOMED.edit(z, { mut s => s.settling = false })
+    resize(me)
+    let (s, now) = (ZOOMED.state(z), ios.UIKit.zoom_scale(me))
+    ZOOMED.edit(z, { mut t => t.due = 0.0; t.animates = false })
+    if s.due > 0.0 { zoom(me, s.due, .None, s.animates) }
+    else if !scaling(me) && now != limited(me, now) { zoom(me, now, .None, false) }
+    else if now != 1.0 && !scaling(me) { sharpen(me) }
+    if ios.UIKit.zoom_scale(me) != 1.0 { settle_later(me) } // what the next frames bring is sharp, too
+}
+fn scaling(me: Option<objc.Id>) -> bool needs { host.ios.All, std.Unsafe } { state(me).scaling || ios.UIKit.is_zooming(me) || ios.UIKit.is_zoom_bouncing(me) }
+fn limited(me: Option<objc.Id>, to: f64) -> f64 needs { host.ios.All } { to.min(ios.UIKit.maximum_zoom_scale(me)).max(ios.UIKit.minimum_zoom_scale(me)) }
+
+fn resize(me: Option<objc.Id>) needs { host.ios.All, std.Unsafe } {
+    let s = state(me)
+    let v = s.zoom.get()
+    if v is .None || scaling(me) { return } // at its end
+    let (z, k) = (ZOOMED.state(v), ios.UIKit.zoom_scale(me))
+    let w = if z.flags & host.shared.scroll.CENTERS != 0 && z.wide > 0.0 { z.wide } else { z.whole.w }
+    ios.UIKit.set_bounds(v, objc.Rect { x: if s.rtl { z.whole.w - w } else { 0.0 }, y: 0.0, w, h: z.whole.h })
+    let (to, has) = (objc.Size { w: w * k, h: z.whole.h * k }, size(me))
+    if to.w != has.w || to.h != has.h { ios.UIKit.set_content_size(me, to) }
+    seat(me)
+}
+/// Content smaller than the view is in its middle, or where it starts.
+fn seat(me: Option<objc.Id>) needs { host.ios.All, std.Unsafe } {
+    let s = state(me)
+    let z = s.zoom.get()
+    if z is .None { return }
+    let (b, in_, c) = (see(me), insets(me), size(me))
+    let (x, y) = ((b.w - in_.left - in_.right - c.w).max(0.0), (b.h - in_.top - in_.bottom - c.h).max(0.0))
+    let middle = ZOOMED.state(z).flags & host.shared.scroll.CENTERS != 0
+    let at = point(c.w / 2.0 + (if middle { x / 2.0 } else if s.rtl { x } else { 0.0 }), c.h / 2.0 + (if middle { y / 2.0 } else { 0.0 }))
+    let has = ios.UIKit.center(z)
+    if at.x != has.x || at.y != has.y { ios.UIKit.set_center(z, at) }
+}
+/// When the phone turns or the room above the keyboard changes, what is typed in it stays in sight, once laid out.
+fn sized_from(me: Option<objc.Id>, was: objc.Rect) needs { host.ios.All, std.Unsafe } {
+    let b = see(me)
+    if was.w == b.w && was.h == b.h { return }
+    let weak = objc.weak(me)
+    objc.on_main(objc.Once.v({ =>
+        let (s, f) = (weak.get(), host.ios.C.VeinFirstResponder())
+        if !(s is .None) && objc.is_kind(f, ios.UIView()) && ios.UIKit.is_descendant_of_view(f, s) { host.ios.C.VeinRevealTyping() }
+    }))
+}
+
+/// Zooms to `to` with the content's point `p` in the middle of the view, or what is there now.
+fn zoom(me: Option<objc.Id>, to: f64, p: Option<objc.Point>, animated: bool) needs { host.ios.All, std.Unsafe } {
+    let z = state(me).zoom.get()
+    if z is .None { return }
+    let (goal, b) = (limited(me, to), see(me))
+    let at = p ?? ios.UIKit.convert_point_from_view(z, point(b.x + b.w / 2.0, b.y + b.h / 2.0), me)
+    if !animated || ios.UIKit.window(me) is .None || ios.UIKit.UIAccessibilityIsReduceMotionEnabled() { rescale(me, goal, at, b); sharpen(me); return }
+    let (it, weak) = (objc.strong(me), objc.weak(me))
+    ios.UIKit.animate_with_duration_delay_options_animations_completion(ios.UIView(), 0.3, 0.0, ios.UIViewAnimationOptionBeginFromCurrentState | ios.UIViewAnimationOptionAllowUserInteraction,
+        objc.once(objc.Once.v({ => rescale(it.get(), goal, at, b) })), objc.once(objc.Once.vb({ _ => let s = weak.get(); if !(s is .None) { sharpen(s) } })))
+}
+fn rescale(me: Option<objc.Id>, to: f64, p: objc.Point, b: objc.Rect) needs { host.ios.All, std.Unsafe } {
+    SCROLL.edit(me, { mut s => s.scaling = true })
+    ios.UIKit.set_zoom_scale(me, to)
+    seat(me)
+    let at = ios.UIKit.convert_point_from_view(me, p, state(me).zoom.get())
+    let span = mirrored(me, 0.0)
+    SCROLL.edit(me, { mut s => s.scaling = false; s.span = span })
+    go(me, point(at.x - b.w / 2.0, at.y - b.h / 2.0), false)
+    scrolled(me)
+}
+/// The `zoom` service.
+fn zoom_to(me: Option<objc.Id>, c: host.shared.scroll.Zoom) needs { host.ios.All, std.Unsafe } {
+    let z = state(me).zoom.get()
+    if z is .None { return }
+    ZOOMED.edit(z, { mut s => s.due = 0.0 })
+    resize(me)
+    let x = if state(me).rtl { ZOOMED.state(z).whole.w - c.x - c.w } else { c.x }
+    let (b, to) = (see(me), c.scale)
+    if c.kind == 2 {
+        if c.w <= 0.0 || c.h <= 0.0 { return }
+        to = (b.w / c.w).min(b.h / c.h)
+    }
+    zoom(me, to, if c.kind != 0 { .Some(point(x + c.w / 2.0, c.y + c.h / 2.0)) } else { .None }, c.animated)
+    if ios.UIKit.zoom_scale(me) != 1.0 { settle_later(me) }
+}
+fn did_zoom(me: Option<objc.Id>) needs { host.ios.All, std.Unsafe } {
+    let s = state(me)
+    if s.zoom.get() is .None || s.scaling { return }
+    seat(me)
+    let span = mirrored(me, 0.0)
+    SCROLL.edit(me, { mut t => t.span = span })
+    scrolled(me)
+}
+fn end_zoom(me: Option<objc.Id>, to: f64) needs { host.ios.All, std.Unsafe } {
+    if state(me).zoom.get() is .None { return }
+    resize(me)
+    sharpen(me)
+    if to != 1.0 { settle_later(me) }
+}
+
+/// Text and canvases are drawn again for the scale they are seen at.
+fn sharpen(me: Option<objc.Id>) needs { host.ios.All, std.Unsafe } {
+    let (z, screen) = (state(me).zoom.get(), ios.UIKit.display_scale(ios.UIKit.trait_collection(me)))
+    if !(z is .None) && screen > 0.0 { sharp(z, screen, ios.UIKit.zoom_scale(me).max(1.0)) }
+}
+fn sharp(v: Option<objc.Id>, screen: f64, to: f64) needs { host.ios.All, std.Unsafe } {
+    let (all, canvas) = (ios.UIKit.subviews(v), objc.cls(c"VeinCanvas"))
+    for i in 0..apple.Foundation.count(all) {
+        let k = apple.Foundation.object_at_index(all, i)
+        if !objc.is_kind(k, ios.UILabel()) && !objc.is_kind(k, canvas) { sharp(k, screen, to); continue }
+        let b = see(k)
+        dense(k, (screen * to).min(4096.0 / b.w.max(b.h).max(1.0)).max(screen))
+    }
+}
+fn dense(v: Option<objc.Id>, to: f64) needs { host.ios.All } {
+    if ios.UIKit.content_scale_factor(v) != to { ios.UIKit.set_content_scale_factor(v, to); ios.UIKit.set_needs_display(v) }
+    let all = ios.UIKit.subviews(v)
+    for i in 0..apple.Foundation.count(all) { dense(apple.Foundation.object_at_index(all, i), to) }
+}
+
+// --- Right to left
+
+/// An x of its bounds from left to right as Blood has it, and back.
+pub fn mirrored(me: Option<objc.Id>, x: f64) -> f64 needs { host.ios.All, std.Unsafe } {
+    if !state(me).rtl { return x }
+    let b = see(me)
+    size(me).w.max(b.w) - b.w - x
+}
+
+/// It stays as far from its right end as it was when the content or the view gets another width.
+fn hold(me: Option<objc.Id>) needs { host.ios.All, std.Unsafe } {
+    let s = state(me)
+    if !(s.zoom.get() is .None) && scaling(me) { return }
+    let (w, span) = (see(me).w, mirrored(me, 0.0))
+    SCROLL.edit(me, { mut t => t.span = span })
+    // The system counts pages from the left: with a part of one over, `will_end` does it.
+    ios.UIKit.set_paging_enabled(me, pages(s) && (w <= 0.0 || (span / w - apple.C.round(span / w)).abs() < 0.01))
+    let in_ = insets(me)
+    let x = (span - state(me).start).min(span + in_.right).max(-in_.left)
+    SCROLL.edit(me, { mut t => t.start = span - x })
+    let at = offset(me)
+    if (x - at.x).abs() >= 0.01 { put(me, point(x, at.y)) }
+}
+fn set_rtl(me: Option<objc.Id>, rtl: bool) needs { host.ios.All, std.Unsafe } {
+    let s = state(me)
+    if rtl == s.rtl { return }
+    let (at, in_) = (offset(me), insets(me))
+    // At its start it stays there, before the inset of the side it starts from now.
+    let x = if s.rtl { s.start } else { at.x }
+    if size(me).w <= 0.0 || x < 0.01 - (if s.rtl { in_.right } else { in_.left }) { x = if rtl { -in_.right } else { -in_.left } }
+    SCROLL.edit(me, { mut t => t.rtl = rtl })
+    ios.UIKit.set_semantic_content_attribute(me, if rtl { ios.UISemanticContentAttributeForceRightToLeft } else { ios.UISemanticContentAttributeUnspecified }) // the indicator's side
+    SCROLL.edit(me, { mut t => t.start = x })
+    if !(s.zoom.get() is .None) { resize(me) }
+    if rtl { hold(me) } else { ios.UIKit.set_paging_enabled(me, pages(state(me))); go(me, point(x, at.y), false) }
+}
+
+fn scrolled(me: Option<objc.Id>) needs { host.ios.All, std.Unsafe } {
+    hand_on(me)
+    host.shared.scroll.pin(me)
+    if !state(me).swiping { host.shared.scroll.scrolled() }
+    if state(me).scaling { return }
+    let (s, at, b) = (state(me), offset(me), see(me))
+    let zooms = !(s.zoom.get() is .None)
+    let x = at.x
+    if s.rtl {
+        let span = mirrored(me, 0.0)
+        if zooms && scaling(me) { SCROLL.edit(me, { mut t => t.span = span }) }
+        // A width that changed, or content yet to come, moves it before `hold` puts it back: that is no scroll.
+        let real = size(me).w > 0.0
+        x = SCROLL.edit(me, { mut t => if real && (span - t.span).abs() < 0.01 { t.start = t.span - at.x }; t.start })
+    }
+    let d = host.shared.plug.bytes()
+    host.shared.plug.put_float(d, x.to_f32())
+    host.shared.plug.put_float(d, b.w.to_f32())
+    if zooms { host.shared.plug.put_float(d, ios.UIKit.zoom_scale(me).to_f32()) }
+    host.Own.event_slot_a_b_body(host.C.VeinLoop(), host.EV_SCROLL, slot(me), at.y.to_f32(), b.h.to_f32(), d)
+}
+fn slot(me: Option<objc.Id>) -> u32 needs { host.ios.All } { ios.UIKit.tag(me).to_u32() }
+
+/// A drag past this view's edge moves the scroll view around it that scrolls the same way, as far as it goes.
+fn hand_on(me: Option<objc.Id>) needs { host.ios.All, std.Unsafe } {
+    if state(me).handing || !ios.UIKit.is_dragging(me) { return }
+    let outer = ios.UIKit.superview(me)
+    while !(outer is .None) && !objc.is_kind(outer, ios.UIScrollView()) { outer = ios.UIKit.superview(outer) }
+    if outer is .None { return }
+    let (side, at, o) = (sideways(me), offset(me), offset(outer))
+    let (lo, hi) = ends(me, side)
+    let p = if side { at.x } else { at.y }
+    let over = if p < lo { p - lo } else if p > hi { p - hi } else { 0.0 }
+    if over == 0.0 || (over < 0.0 && !side && !(ios.UIKit.refresh_control(me) is .None)) { return }
+    let (first, last) = ends(outer, side)
+    let q = if side { o.x } else { o.y }
+    let to = (q + over).min(last).max(first)
+    if to == q { return }
+    SCROLL.edit(me, { mut s => s.handing = true })
+    let stay = if over < 0.0 { lo } else { hi }
+    if side { o.x = to; put(me, point(stay, at.y)) } else { o.y = to; put(me, point(at.x, stay)) }
+    put(outer, o)
+    SCROLL.edit(me, { mut s => s.handing = false })
+}
+/// The first and the last place of a scroll view along an axis.
+fn ends(v: Option<objc.Id>, side: bool) -> (f64, f64) needs { host.ios.All } {
+    let (c, b, in_) = (size(v), see(v), insets(v))
+    let lo = if side { -in_.left } else { -in_.top }
+    (lo, (if side { c.w - b.w + in_.right } else { c.h - b.h + in_.bottom }).max(lo))
+}
+
+/// The step from one place it rests at to the next, 0 when it rests anywhere, where they start, and along which axis.
+fn stops(me: Option<objc.Id>) -> (f64, f64, bool) needs { host.ios.All, std.Unsafe } {
+    let (s, b, side) = (state(me), see(me), sideways(me))
+    if !(s.zoom.get() is .None) { return (0.0, 0.0, side) }
+    let all = if side { b.w } else { b.h }
+    if s.flags & host.shared.scroll.PAGING != 0 { return (all, 0.0, side) }
+    (s.snap, if s.align == 1 { (all - s.snap) / 2.0 } else if s.align == 2 { all - s.snap } else { 0.0 }, side)
+}
+/// Which stop it rests at. At either end that is the one past it, which the end keeps it from.
+fn stop_at(me: Option<objc.Id>, p: f64, step: f64, lead: f64, side: bool) -> f64 needs { host.ios.All } {
+    let (k, c, b) = ((p + lead) / step, size(me), see(me))
+    if p <= 0.5 { (k + 0.01).floor() } else if p >= (if side { c.w - b.w } else { c.h - b.h }) - 0.5 { (k - 0.01).ceil() } else { apple.C.round(k) }
+}
+fn will_drag(me: Option<objc.Id>) needs { host.ios.All, std.Unsafe } {
+    let at = offset(me)
+    SCROLL.edit(me, { mut s => s.began = at; s.is_due = false })
+    let _ = stop_glide(me)
+}
+/// Snapping: where a fling would end, the nearest stop instead.
+fn will_end(me: Option<objc.Id>, target: std.ffi.MutPtr<objc.Point>) needs { host.ios.All, std.Unsafe } {
+    if ios.UIKit.is_paging_enabled(me) { return }
+    let (step, lead, side) = stops(me)
+    if step <= 0.0 { return }
+    let (s, t) = (state(me), target.read())
+    let k = stop_at(me, if side { mirrored(me, t.x) } else { t.y }, step, lead, side)
+    if s.flags & (host.shared.scroll.ONE_STOP | host.shared.scroll.PAGING) != 0 {
+        let from_ = stop_at(me, if side { mirrored(me, s.began.x) } else { s.began.y }, step, lead, side)
+        k = k.min(from_ + 1.0).max(from_ - 1.0)
+    }
+    let to = k * step - lead
+    target.write(if side { point(mirrored(me, to), t.y) } else { point(t.x, to) })
+}
+
+// --- Gestures
+
+fn begins(me: Option<objc.Id>, g: Option<objc.Id>) -> bool needs { host.ios.All, std.Unsafe } {
+    let s = state(me)
+    if g == s.swipe.get() { return swipes(me) }
+    if g == ios.UIKit.pan_gesture_recognizer(me) && (swipes(me) || pulls_inside(me, g)) { return false } // what swipes a row does not scroll the list as well
+    if g == s.drag.get() { return host.shared.scroll.lift(me, ios.UIKit.location_in_view(g, me), s.side) }
+    ios.UIKit.super_gesture_recognizer_should_begin(me, SCROLL.cls(), g)
+}
+fn swipes(me: Option<objc.Id>) -> bool needs { host.ios.All, std.Unsafe } {
+    let g = state(me).swipe.get()
+    let v = ios.UIKit.velocity_in_view(g, me)
+    v.x.abs() > v.y.abs() * 1.5 && !(host.shared.scroll.swipeable(me, ios.UIKit.location_in_view(g, me)) is .None) && !swipes_back(me, g)
+}
+/// Whether a swipe comes from the edge of a page that it goes back from: that comes before the actions of a row.
+fn swipes_back(me: Option<objc.Id>, g: Option<objc.Id>) -> bool needs { host.ios.All, std.Unsafe } {
+    let w = ios.UIKit.window(me)
+    let x = ios.UIKit.location_in_view(g, w).x - ios.UIKit.translation_in_view(g, w).x
+    if if state(me).rtl { x < ios.UIKit.bounds(w).w - 20.0 } else { x > 20.0 } { return false }
+    let r = me
+    while !(r is .None) {
+        if objc.is_kind(r, ios.UINavigationController()) && apple.Foundation.count(ios.UIKit.view_controllers(r)) > 1 { return true }
+        r = ios.UIKit.next_responder(r)
+    }
+    false
+}
+/// Whether a pull starts in a view inside this one that refreshes and is at its top. UIKit would give it to this one, as
+/// that cannot scroll that way.
+fn pulls_inside(me: Option<objc.Id>, g: Option<objc.Id>) -> bool needs { host.ios.All, std.Unsafe } {
+    let v = ios.UIKit.velocity_in_view(g, me)
+    if v.y <= v.x.abs() { return false }
+    let s = ios.UIKit.hit_test_with_event(me, ios.UIKit.location_in_view(g, me), .None)
+    while !(s is .None) && s != me {
+        if SCROLL.has(s) && !(ios.UIKit.refresh_control(s) is .None) && ios.UIKit.is_scroll_enabled(s) && offset(s).y <= -insets(s).top + 0.5 { return true }
+        s = ios.UIKit.superview(s)
+    }
+    false
+}
+
+fn swiped(me: Option<objc.Id>, g: Option<objc.Id>) needs { host.ios.All, std.Unsafe } {
+    let now = ios.UIKit.state(g)
+    if now == ios.UIGestureRecognizerStateBegan {
+        SCROLL.edit(me, { mut s => s.swiping = true })
+        host.shared.scroll.begin(host.shared.scroll.swipeable(me, ios.UIKit.location_in_view(g, me)))
+        ios.UIKit.set_translation_in_view(g, point(0.0, 0.0), me)
+    } else if now == ios.UIGestureRecognizerStateChanged {
+        host.shared.scroll.by(ios.UIKit.translation_in_view(g, me).x)
+        ios.UIKit.set_translation_in_view(g, point(0.0, 0.0), me)
+    } else {
+        SCROLL.edit(me, { mut s => s.swiping = false })
+        host.shared.scroll.end(ios.UIKit.velocity_in_view(g, me).x)
+    }
+}
+
+// --- Dragging items
+
+fn dragged(me: Option<objc.Id>, g: Option<objc.Id>) needs { host.ios.All, std.Unsafe } {
+    let at = ios.UIKit.location_in_view(g, me)
+    SCROLL.edit(me, { mut s => s.drag_at = at })
+    let now = ios.UIKit.state(g)
+    if now == ios.UIGestureRecognizerStateBegan { ios.UIKit.impact_occurred(objc.make(ios.UIImpactFeedbackGenerator())) }
+    else if now == ios.UIGestureRecognizerStateChanged { host.shared.scroll.lift_move(at); edge_check(me) }
+    else { stop_edge(me); host.shared.scroll.lift_end(now == ios.UIGestureRecognizerStateEnded) }
+}
+
+fn run_loop(link: Option<objc.Id>) needs { host.ios.All, std.Unsafe } { apple.QuartzCore.add_to_run_loop_for_mode(link, apple.Foundation.main_run_loop(apple.NSRunLoop()), apple.NSRunLoopCommonModes()) }
+
+/// Near an edge the list scrolls on by itself, and the item with it.
+fn edge_check(me: Option<objc.Id>) needs { host.ios.All, std.Unsafe } {
+    let (s, at, b) = (state(me), offset(me), see(me))
+    let p = if s.side { s.drag_at.x - at.x } else { s.drag_at.y - at.y }
+    let by = if p < 40.0 { -6.0 } else if p > (if s.side { b.w } else { b.h }) - 40.0 { 6.0 } else { 0.0 }
+    SCROLL.edit(me, { mut t => t.by = by })
+    if by == 0.0 { stop_edge(me); return }
+    if !(s.edge.get() is .None) { return }
+    let link = objc.strong(apple.QuartzCore.display_link_with_target_selector(apple.CADisplayLink(), me, objc.sel(c"edgeTick")))
+    SCROLL.edit(me, { mut t => t.edge = link })
+    run_loop(link.get())
+}
+fn stop_edge(me: Option<objc.Id>) needs { host.ios.All, std.Unsafe } {
+    let e = state(me).edge.get()
+    if e is .None { return }
+    apple.QuartzCore.invalidate(e)
+    SCROLL.edit(me, { mut s => s.edge = objc.strong(.None) })
+}
+fn edge_tick(me: Option<objc.Id>) needs { host.ios.All, std.Unsafe } {
+    let (s, at) = (state(me), offset(me))
+    let to = clamped(me, point(at.x + s.by, at.y + s.by))
+    let o = if s.side { point(to.x, at.y) } else { point(at.x, to.y) }
+    let d = if s.side { o.x - at.x } else { o.y - at.y }
+    if d == 0.0 { return }
+    put(me, o)
+    host.shared.scroll.lift_move(SCROLL.edit(me, { mut t => if t.side { t.drag_at.x += d } else { t.drag_at.y += d }; t.drag_at }))
+}
+
+// --- Facets
+
+fn scrolling(me: Option<objc.Id>, r: host.Reader) needs { host.ios.All, std.Unsafe } {
+    let a = r
+    let flags = host.shared.plug.int(mut a)
+    let snap = host.shared.scroll.float(mut a)
+    let align = host.shared.plug.int(mut a)
+    let (l, t, right, b) = (host.shared.scroll.float(mut a), host.shared.scroll.float(mut a), host.shared.scroll.float(mut a), host.shared.scroll.float(mut a))
+    let dismiss = host.shared.plug.int(mut a)
+    let rate = host.shared.scroll.float(mut a)
+    if r.at == 0 { dismiss = 2 }
+    let (s, in_) = (state(me), ios.UIKit.content_inset(me))
+    let was = s.inset
+    let starts = s.rtl && (s.start + in_.right).abs() < 0.01
+    SCROLL.edit(me, { mut u => u.flags = flags; u.snap = snap; u.align = align; u.inset = objc.Insets { top: t, left: l, bottom: b, right } })
+    // What a refresh in progress added to it stays: UIKit takes that away again itself.
+    if was.top != t || was.left != l || was.bottom != b || was.right != right {
+        ios.UIKit.set_content_inset(me, objc.Insets { top: in_.top + t - was.top, left: in_.left + l - was.left, bottom: in_.bottom + b - was.bottom, right: in_.right + right - was.right })
+    }
+    if starts { SCROLL.edit(me, { mut u => u.start = -right }) } // still at its start
+    ios.UIKit.set_paging_enabled(me, pages(state(me)))
+    ios.UIKit.set_bounces(me, flags & host.shared.scroll.STIFF == 0)
+    ios.UIKit.set_shows_vertical_scroll_indicator(me, flags & host.shared.scroll.BARE == 0)
+    ios.UIKit.set_shows_horizontal_scroll_indicator(me, flags & host.shared.scroll.BARE == 0)
+    ios.UIKit.set_scroll_enabled(me, flags & host.shared.scroll.LOCKED == 0)
+    ios.UIKit.set_deceleration_rate(me, if rate > 0.0 { rate.min(0.9999) } else if snap > 0.0 { ios.UIScrollViewDecelerationRateFast() } else { ios.UIScrollViewDecelerationRateNormal() })
+    ios.UIKit.set_keyboard_dismiss_mode(me, if dismiss == 0 { ios.UIScrollViewKeyboardDismissModeNone } else if dismiss == 1 { ios.UIScrollViewKeyboardDismissModeOnDrag } else { ios.UIScrollViewKeyboardDismissModeInteractive })
+    if flags & host.shared.scroll.REFRESH == 0 { ios.UIKit.set_refresh_control(me, .None) }
+    else {
+        if ios.UIKit.refresh_control(me) is .None {
+            let c = objc.make(ios.UIRefreshControl())
+            ios.UIKit.add_target_action_for_control_events(c, me, objc.sel(c"refreshed:"), ios.UIControlEventValueChanged)
+            ios.UIKit.set_refresh_control(me, c)
+        }
+        let c = ios.UIKit.refresh_control(me)
+        let (spin, spins) = (flags & host.shared.scroll.REFRESHING != 0, ios.UIKit.is_refreshing(c))
+        if spin && !spins { ios.UIKit.begin_refreshing(c) } else if !spin && spins { ios.UIKit.end_refreshing(c) }
+    }
+    if s.zoom.get() is .None { ios.UIKit.set_content_size(me, size(me)) }
+}
+
+fn list(me: Option<objc.Id>, r: host.Reader) needs { host.ios.All, std.Unsafe } {
+    let a = r
+    let flags = if r.at != 0 { host.shared.plug.int(mut a) } else { 0 }
+    let (drags, has) = (flags & 2 != 0, objc.hold(state(me).drag.get()))
+    SCROLL.edit(me, { mut s => s.side = flags & 1 != 0 })
+    if drags && has is .None {
+        let g = objc.strong(objc.own(ios.UIKit.init_with_target_action(objc.alloc(ios.UILongPressGestureRecognizer()), me, objc.sel(c"dragged:"))))
+        ios.UIKit.set_delegate(g.get(), me)
+        ios.UIKit.set_minimum_press_duration(g.get(), 0.4)
+        SCROLL.edit(me, { mut s => s.drag = g })
+        ios.UIKit.add_gesture_recognizer(me, g.get())
+    } else if !drags && !(has is .None) {
+        ios.UIKit.remove_gesture_recognizer(me, has)
+        SCROLL.edit(me, { mut s => s.drag = objc.strong(.None) })
+    }
+}
+
+// --- Scrolling from code
+// UIKit's own animated scroll ends when the content is moved under it, which a list does whenever it measures
+// items above what shows. This one goes on.
+
+pub fn go(me: Option<objc.Id>, to: objc.Point, animated: bool) needs { host.ios.All, std.Unsafe } {
+    let away = ios.UIKit.window(me) is .None
+    SCROLL.edit(me, { mut s => s.is_due = away; s.due = to.y })
+    let (p, at) = (clamped(me, to), offset(me))
+    let _ = stop_glide(me)
+    if !animated || away || ios.UIKit.UIAccessibilityIsReduceMotionEnabled() || (p.x == at.x && p.y == at.y) { ios.UIKit.set_content_offset_animated(me, p, false); return }
+    ios.UIKit.set_content_offset_animated(me, at, false) // a fling ends here
+    let from_ = offset(me)
+    let link = objc.strong(apple.QuartzCore.display_link_with_target_selector(apple.CADisplayLink(), me, objc.sel(c"glide:")))
+    SCROLL.edit(me, { mut s => s.from_ = from_; s.to = p; s.left = GLIDE; s.glide = link })
+    run_loop(link.get())
+}
+/// How much of the way is done.
+fn done(s: Scroll) -> f64 {
+    let t = 1.0 - s.left.max(0.0) / GLIDE
+    let u = 2.0 - 2.0 * t
+    if t < 0.5 { 4.0 * t * t * t } else { 1.0 - u * u * u / 2.0 }
+}
+fn glide(me: Option<objc.Id>, link: Option<objc.Id>) needs { host.ios.All, std.Unsafe } {
+    if ios.UIKit.is_tracking(me) { let _ = stop_glide(me); return } // a finger holds it
+    let by = (apple.QuartzCore.target_timestamp(link) - apple.QuartzCore.timestamp(link)).min(1.0 / 30.0)
+    let s = SCROLL.edit(me, { mut t => t.left -= by; t })
+    if s.left <= 0.0 { let _ = stop_glide(me); put(me, s.to); return }
+    let e = done(s)
+    put(me, point(s.from_.x + (s.to.x - s.from_.x) * e, s.from_.y + (s.to.y - s.from_.y) * e))
+}
+/// Answers whether it was on its way.
+fn stop_glide(me: Option<objc.Id>) -> bool needs { host.ios.All, std.Unsafe } {
+    let link = state(me).glide.get()
+    if link is .None { return false }
+    apple.QuartzCore.invalidate(link)
+    SCROLL.edit(me, { mut s => s.glide = objc.strong(.None) })
+    true
+}
+/// The glide goes on from `p`, to `to`, and takes no longer for it.
+fn glide_from(me: Option<objc.Id>, p: objc.Point, to: objc.Point) needs { host.ios.All, std.Unsafe } {
+    SCROLL.edit(me, { mut s =>
+        let e = done(s)
+        if e < 0.999 { s.from_ = point((p.x - to.x * e) / (1.0 - e), (p.y - to.y * e) / (1.0 - e)) }
+        s.to = to
+    })
+    let at = offset(me)
+    if p.x != at.x || p.y != at.y { put(me, p) }
+}
+/// UIKit moves what shows along with the bars above it. One that comes back goes to where it was, whatever they are.
+fn due(me: Option<objc.Id>) needs { host.ios.All, std.Unsafe } {
+    let s = state(me)
+    if !s.is_due { return }
+    let at = offset(me)
+    let y = clamped(me, point(0.0, s.due)).y
+    if (y - at.y).abs() > 0.01 { put(me, point(at.x, y)) }
+}
+fn arrived(me: Option<objc.Id>) needs { host.ios.All, std.Unsafe } {
+    if ios.UIKit.window(me) is .None || !state(me).is_due { return }
+    due(me)
+    let up = me
+    while !(up is .None) && !objc.is_kind(up, ios.UIViewController()) { up = ios.UIKit.next_responder(up) }
+    let (weak, c) = (objc.weak(me), ios.UIKit.transition_coordinator(up))
+    if c is .None || !ios.UIKit.animate_alongside_transition_completion(c, .None, objc.once(objc.Once.vo({ _ => over(weak.get()) }))) { objc.on_main(objc.Once.v({ => over(weak.get()) })) }
+}
+fn over(me: Option<objc.Id>) needs { host.ios.All, std.Unsafe } {
+    if me is .None || ios.UIKit.window(me) is .None { return }
+    due(me)
+    SCROLL.edit(me, { mut s => s.is_due = false })
+}
+
+// --- For others
+
+/// The width of a list's content when it runs from right to left, 0 otherwise. The content is the list.
+pub fn flip(c: Option<objc.Id>) -> f64 needs { host.ios.All, std.Unsafe } { if SCROLL.has(c) && state(c).rtl { size(c).w.max(see(c).w) } else { 0.0 } }
+/// Where what shows of `c` starts, sideways counted from where the list does.
+pub fn top(c: Option<objc.Id>) -> objc.Point needs { host.ios.All, std.Unsafe } {
+    if !objc.is_kind(c, ios.UIScrollView()) { return point(0.0, 0.0) }
+    let (at, in_, w) = (offset(c), insets(c), flip(c))
+    point(if w != 0.0 { w - at.x - see(c).w + in_.right } else { at.x + in_.left }, at.y + in_.top)
+}
+/// The keyboard scrolled a scroll view to its end (or its start): a list follows its real end from then on.
+@export("VeinScrollKeyed") pub fn keyed_c(s: Option<objc.Id>, end: bool) { provide { std.Unsafe } { provide { host.ios.All } { if SCROLL.has(s) { host.shared.plug.emit(slot(s), 3105, if end { 1.0 } else { 0.0 }, .None) } } } }
+
+/// The `scroll` service.
+fn scroll(me: Option<objc.Id>, c: host.shared.scroll.Scroll) needs { host.ios.All, std.Unsafe } {
+    let (o, s) = (offset(me), state(me))
+    let glides = !(s.glide.get() is .None)
+    if c.op == 4 { if glides { glide_from(me, o, clamped(me, point(mirrored(me, c.x), c.y))) }; return }
+    let by = point(o.x + (if s.rtl { -c.x } else { c.x }), o.y + c.y)
+    // At once, and a glide goes on to where it was going.
+    if c.op == 0 && !c.animated { if glides { glide_from(me, by, s.to) } else { go(me, by, false) }; return }
+    let (in_, z, b) = (insets(me), size(me), see(me))
+    go(me, if c.op == 0 { by }
+        else if c.op == 1 { point(mirrored(me, c.x), c.y) }
+        else if c.op == 2 { point(o.x, z.h - b.h + in_.bottom) }
+        else { point(if s.rtl { -in_.left } else { z.w - b.w + in_.right }, o.y) }, c.animated)
+}
+
+pub fn load() needs { host.ios.All, std.Unsafe } {
+    if !objc.first("ios.scroll.load") { return }
+    let z = ZOOMED.begin(c"VeinZoomed", ios.UIView())
+    ZOOMED.done(z)
+    let s = SCROLL.begin(c"VeinScroll", ios.UIScrollView())
+    for p in [c"UIScrollViewDelegate", c"UIGestureRecognizerDelegate", c"VeinDirected"] { objc.adopt(s, p) }
+    looks(s)
+    acts(s)
+    SCROLL.done(s)
+    host.C.VeinOnFacet(12, objc.many(host.Make.vkod({ _, v, move r => if SCROLL.has(v) { scrolling(v, r) } })))
+    host.C.VeinOnFacet(210, objc.many(host.Make.vkod({ _, v, move r => if SCROLL.has(v) { list(v, r) } })))
+    host.C.VeinOnFacet(600, objc.many(host.Make.vkod({ _, v, move r => if SCROLL.has(v) { zooming(v, r) } })))
+    host.C.VeinOnCall(objc.lit(c"zoom"), objc.many(host.Make.vkd({ _, move r => let a = r; let v = host.shared.plug.at(host.shared.plug.int(mut a)); if SCROLL.has(v) { zoom_to(v, host.shared.scroll.read_zoom(mut a)) } })))
+    host.C.VeinOnCall(objc.lit(c"scroll"), objc.many(host.Make.vkd({ _, move r => let a = r; let v = host.shared.plug.at(host.shared.plug.int(mut a)); if SCROLL.has(v) { scroll(v, host.shared.scroll.read_scroll(mut a)) } })))
+}
+/// What the platform and other files ask of it.
+fn looks(s: Option<objc.Id>) needs { host.ios.All, std.Unsafe } {
+    objc.Add.b(s, c"rtl B@:", { me, _ => state(me).rtl })
+    objc.Add.vb(s, c"setRtl: v@:B", { me, _, on => set_rtl(me, on) })
+    objc.Add.ff(s, c"mirrored:", { me, _, x => mirrored(me, x) })
+    objc.Add.vz(s, c"fit:", { me, _, move z => fit(me, z) })
+    objc.Add.fcc(s, c"stops:side:", { me, _, lead, side =>
+        let (step, at, across) = stops(me)
+        std.ffi.MutPtr.from_raw<f64>(lead).write(at)
+        std.ffi.MutPtr.from_raw<bool>(side).write(across)
+        step
+    })
+    objc.Add.vpb(s, c"go:animated:", { me, _, move p, animated => go(me, p, animated) })
+    // A finger comes down. Answers whether that stopped a scroll from code, and so is no press.
+    objc.Add.b(s, c"touched", { me, _ => stop_glide(me) })
+    objc.Add.vk(s, c"veinDirection:", { me, _, dir => set_rtl(me, dir == 2) })
+    objc.Add.o(s, c"veinInside", { me, _ => let z = state(me).zoom.get(); if z is .None { me } else { z } })
+    objc.Add.v(s, c"veinGone", { me, _ => stop_edge(me); let _ = stop_glide(me) })
+}
+/// What UIKit asks of it and tells it.
+fn acts(s: Option<objc.Id>) needs { host.ios.All, std.Unsafe } {
+    objc.Add.or(s, c"initWithFrame:", { me, _, move r => made(me, r) })
+    objc.Add.v(s, c"didMoveToSuperview", { me, _ => ios.UIKit.super_did_move_to_superview(me, SCROLL.cls()); host.ios.C.VeinPageScrolls(me) })
+    objc.Add.v(s, c"didMoveToWindow", { me, _ => ios.UIKit.super_did_move_to_window(me, SCROLL.cls()); arrived(me) })
+    objc.Add.v(s, c"adjustedContentInsetDidChange", { me, _ => ios.UIKit.super_adjusted_content_inset_did_change(me, SCROLL.cls()); due(me) })
+    objc.Add.v(s, c"layoutSubviews", { me, _ => ios.UIKit.super_layout_subviews(me, SCROLL.cls()); seat(me) })
+    objc.Add.vz(s, c"setContentSize:", { me, _, move z => sized(me, z) })
+    objc.Add.vr(s, c"setFrame:", { me, _, move r => let was = see(me); ios.UIKit.super_set_frame(me, SCROLL.cls(), r); sized_from(me, was) })
+    objc.Add.vr(s, c"setBounds:", { me, _, move r => let was = see(me); ios.UIKit.super_set_bounds(me, SCROLL.cls(), r); sized_from(me, was) })
+    objc.Add.bo(s, c"gestureRecognizerShouldBegin:", { me, _, g => begins(me, g) })
+    objc.Add.oo(s, c"viewForZoomingInScrollView:", { me, _, _ => state(me).zoom.get() })
+    objc.Add.vo(s, c"scrollViewDidZoom:", { me, _, _ => did_zoom(me) })
+    objc.Add.voof(s, c"scrollViewDidEndZooming:withView:atScale:", { me, _, _, _, to => end_zoom(me, to) })
+    objc.Add.vo(s, c"scrollViewDidScroll:", { me, _, _ => scrolled(me) })
+    objc.Add.vo(s, c"scrollViewWillBeginDragging:", { me, _, _ => will_drag(me) })
+    objc.Add.vopc(s, c"scrollViewWillEndDragging:withVelocity:targetContentOffset:", { me, _, _, move _, target => will_end(me, std.ffi.MutPtr.from_raw<objc.Point>(target)) })
+    objc.Add.vo(s, c"refreshed:", { me, _, _ => host.shared.plug.emit(slot(me), 3100, 0.0, .None) })
+    objc.Add.vo(s, c"swiped:", { me, _, g => swiped(me, g) })
+    objc.Add.vo(s, c"dragged:", { me, _, g => dragged(me, g) })
+    objc.Add.v(s, c"edgeTick", { me, _ => edge_tick(me) })
+    objc.Add.vo(s, c"glide:", { me, _, link => glide(me, link) })
+}

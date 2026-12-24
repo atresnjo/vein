@@ -1,0 +1,773 @@
+/// `View.overlay`: content above a window, in a layer of the window or in a panel that may leave it.
+namespace host.mac.overlay
+
+const FROM_HERE: u32 = 0
+const FROM_POINTER: u32 = 1
+const FROM_CENTER: u32 = 2
+const FROM_EDGE: u32 = 3
+
+const BOTTOM: u32 = 0
+const TOP: u32 = 1
+const RIGHT: u32 = 2
+const LEFT: u32 = 3
+const OVER: u32 = 4
+
+const FLIP: u32 = 1
+const MODAL: u32 = 4
+const DISMISS: u32 = 8
+const PASSIVE: u32 = 16
+const MATERIAL: u32 = 64
+const DETACH: u32 = 128
+
+const OUTSIDE: u32 = 1
+const ESCAPE: u32 = 2
+const BLUR: u32 = 4
+
+const ON_GONE: u32 = 4
+const ON_SIDE: u32 = 13
+
+/// Room around a panel's content for its shadow and for motion.
+const BLEED: f64 = 32.0
+
+/// Holds views without being one itself: what misses them goes on to what is under it.
+@derive(Copy) struct Pane { priv off: bool }
+const PANE: objc.Kind<Pane> = objc.kind("VeinPane")
+/// Between a modal overlay and what cannot be used under it. The pointer stops here.
+@derive(Copy) struct Cover { priv color: host.Color }
+const COVER: objc.Kind<Cover> = objc.kind("VeinCover")
+/// The system's material behind an overlay, which presses go through.
+@derive(Copy) struct Material { priv unused: u32 }
+const MATERIAL_VIEW: objc.Kind<Material> = objc.kind("VeinOverlayMaterial")
+/// The overlay's own node. It keeps the pointer from what is under it.
+@derive(Copy) struct Plate { priv overlay: objc.Weak }
+const PLATE: objc.Kind<Plate> = objc.kind("VeinPlate")
+
+@derive(Copy) struct Overlay {
+    priv slot: u32
+    priv flags: u32
+    priv from_: u32
+    priv side: u32
+    priv align: u32
+    /// The side reported last.
+    priv went: u32
+    priv gap: f64
+    priv margin: f64
+    /// Where the pointer was, in the owner's window, and whether it led to this.
+    priv point: objc.Point
+    priv pointed: bool
+    priv shown: bool
+    /// Its anchor is scrolled out of sight.
+    priv away: bool
+    priv size: objc.Size
+    priv paint: host.Paint
+    priv plate: objc.Strong
+    /// nil when it is in its window's layer.
+    priv panel: objc.Strong
+    priv box: objc.Strong
+    priv cover: objc.Strong
+    priv material: objc.Strong
+    priv anchor: objc.Weak
+    /// The anchor's window.
+    priv owner: objc.Weak
+    /// A node inside that takes the material along as it moves.
+    priv carrier: objc.Weak
+    /// Had the focus before.
+    priv back: objc.Weak
+    /// The window it belongs to, also once the panel it came from is gone.
+    priv host: objc.Weak
+}
+const OVERLAY: objc.Kind<Overlay> = objc.kind("VeinOverlay")
+
+pub fn load() needs { host.mac.All, std.Unsafe } {
+    let p = PANE.begin(c"VeinPane", mac.NSView())
+    objc.Add.b(p, c"off B@:", { me, _ => PANE.state(me).off })
+    objc.Add.vb(p, c"setOff: v@:B", { me, _, off => set_off(me, off) })
+    objc.Add.b(p, c"isFlipped", { _, _ => true })
+    objc.Add.b(p, c"acceptsFirstResponder", { _, _ => true }) // else AppKit picks a view when a panel first shows
+    objc.Add.op(p, c"hitTest:", { me, _, move at => pane_hit(me, at) })
+    PANE.done(p)
+
+    let c = COVER.begin(c"VeinCover", mac.NSView())
+    objc.Add.b(c, c"wantsUpdateLayer", { _, _ => true })
+    objc.Add.v(c, c"updateLayer", { me, _ => fill(me) })
+    objc.Add.vo(c, c"mouseDown:", { _, _, _ => {} })
+    objc.Add.vo(c, c"rightMouseDown:", { _, _, _ => {} })
+    objc.Add.vo(c, c"otherMouseDown:", { _, _, _ => {} })
+    objc.Add.vo(c, c"scrollWheel:", { _, _, _ => {} })
+    COVER.done(c)
+
+    let m = MATERIAL_VIEW.begin(c"VeinOverlayMaterial", host.C.VeinClass(c"VeinMaterial"))
+    objc.Add.op(m, c"hitTest:", { _, _, move _ => .None })
+    MATERIAL_VIEW.done(m)
+
+    let b = PLATE.begin(c"VeinPlate", host.C.VeinClass(c"VeinBox"))
+    objc.Add.op(b, c"hitTest:", { me, _, move at => plate_hit(me, at) })
+    objc.Add.b(b, c"accessibilityPerformCancel", { me, _ => cancel(me) })
+    PLATE.done(b)
+
+    let o = OVERLAY.begin(c"VeinOverlay", objc.NSObject())
+    objc.adopt(o, c"VeinHolder")
+    objc.Add.okk(o, c"initWithSlot:parent:", { me, _, slot, parent => made(me, slot, parent) })
+    objc.Add.o(o, c"veinInside", { me, _ => OVERLAY.state(me).plate.get() })
+    objc.Add.vc(o, c"veinPaint:", { me, _, paint => painted(me, paint) })
+    objc.Add.vr(o, c"veinFrame:", { me, _, move r => framed(me, r) })
+    objc.Add.v(o, c"veinGone", { me, _ => gone(me) })
+    OVERLAY.done(o)
+
+    host.C.VeinOnKind(host.K_OVERLAY, OVERLAY.find())
+    host.C.VeinOnFacet(9, objc.many(host.Make.vkod({ _, o, move r => if OVERLAY.has(o) { set(o, r) } })))
+    // `base.carries_material`: the node takes its overlay's material along.
+    host.C.VeinOnFacet(411, objc.many(host.Make.vkod({ slot, _, move r => carries(slot, r.at != 0) })))
+}
+
+fn count(l: Option<objc.Id>) -> u64 needs { host.mac.All } { apple.Foundation.count(l) }
+fn at(l: Option<objc.Id>, i: u64) -> Option<objc.Id> needs { host.mac.All } { apple.Foundation.object_at_index(l, i) }
+fn right(r: objc.Rect) -> f64 { r.x + r.w }
+fn bottom(r: objc.Rect) -> f64 { r.y + r.h }
+fn rect(x: f64, y: f64, w: f64, h: f64) -> objc.Rect { objc.Rect { x, y, w, h } }
+fn quiet() -> bool needs { host.mac.All, std.Unsafe } { host.mac.Own.quiet(host.mac.C.VeinTheMac()) }
+fn flag(o: Option<objc.Id>, f: u32) -> bool needs { host.mac.All, std.Unsafe } { OVERLAY.state(o).flags & f != 0 }
+
+// --- The views
+
+fn set_off(me: Option<objc.Id>, off: bool) needs { host.mac.All, std.Unsafe } { PANE.edit(me, { mut s => s.off = off }) }
+fn pane_hit(me: Option<objc.Id>, p: objc.Point) -> Option<objc.Id> needs { host.mac.All, std.Unsafe } {
+    if PANE.state(me).off { return .None }
+    let v = mac.AppKit.super_hit_test(me, PANE.cls(), p)
+    if v == me { .None } else { v }
+}
+fn fill(me: Option<objc.Id>) needs { host.mac.All, std.Unsafe } {
+    apple.QuartzCore.set_background_color(mac.AppKit.layer_(me), mac.AppKit.cg_color(host.C.VeinResolve(COVER.state(me).color)))
+}
+fn plate_hit(me: Option<objc.Id>, p: objc.Point) -> Option<objc.Id> needs { host.mac.All, std.Unsafe } {
+    let v = mac.AppKit.super_hit_test(me, PLATE.cls(), p)
+    if !(v is .None) { return v }
+    if apple.Foundation.NSPointInRect(mac.AppKit.convert_point_from_view(me, p, mac.AppKit.superview(me)), mac.AppKit.bounds(me)) { me } else { .None }
+}
+fn cancel(me: Option<objc.Id>) -> bool needs { host.mac.All, std.Unsafe } {
+    let o = of(me)
+    if o is .None || !flag(o, DISMISS) { return false }
+    leave(o, ESCAPE)
+    true
+}
+
+// --- Which is in which
+
+/// The open ones, the last on top; nil before the first.
+const OPEN: objc.Fixed<objc.Strong> = objc.fixed("mac.overlay.open")
+fn open_ones() -> Option<objc.Id> needs { host.mac.All, std.Unsafe } { OPEN.get().get() }
+/// The same as they are now, for what may close some of them.
+fn as_now() -> Option<objc.Id> needs { host.mac.All, std.Unsafe } { objc.own(apple.Foundation.copy(open_ones())) }
+fn is_open(o: Option<objc.Id>) -> bool needs { host.mac.All, std.Unsafe } { apple.Foundation.contains_object(open_ones(), o) }
+
+/// The overlay whose plate `v` is.
+fn of(v: Option<objc.Id>) -> Option<objc.Id> needs { host.mac.All, std.Unsafe } { if PLATE.has(v) { PLATE.state(v).overlay.get() } else { .None } }
+
+/// The window `w`'s overlays belong to: itself, or for an overlay's panel the one it came from.
+pub fn host_of(w: Option<objc.Id>) -> Option<objc.Id> needs { host.mac.All, std.Unsafe } {
+    if w is .None { return w }
+    let all = open_ones()
+    for i in 0..count(all) {
+        let s = OVERLAY.state(at(all, i))
+        if s.panel.get() == w { return host_of(s.owner.get()) }
+    }
+    w
+}
+@export("VeinHost") pub fn host_c(w: Option<objc.Id>) -> Option<objc.Id> { provide { std.Unsafe } { provide { host.mac.All } { host_of(w) } } }
+fn in_panel(w: Option<objc.Id>) -> bool needs { host.mac.All, std.Unsafe } { host_of(w) != w }
+fn family(w: Option<objc.Id>) -> Option<objc.Id> needs { host.mac.All, std.Unsafe } {
+    let own = host_of(w)
+    let over = mac.AppKit.sheet_parent(own)
+    if over is .None { own } else { family(over) }
+}
+
+/// Whether any overlay is open.
+@export("VeinOverlaid") pub fn overlaid_c() -> bool { provide { std.Unsafe } { provide { host.mac.All } { count(open_ones()) > 0 } } }
+
+/// What `v` is in: for an overlay's content the node it is described in.
+pub fn outward(v: Option<objc.Id>) -> Option<objc.Id> needs { host.mac.All, std.Unsafe } {
+    if !PLATE.has(v) { return mac.AppKit.superview(v) }
+    let o = of(v)
+    if o is .None { .None } else { OVERLAY.state(o).anchor.get() }
+}
+@export("VeinOutward") pub fn outward_c(v: Option<objc.Id>) -> Option<objc.Id> { provide { std.Unsafe } { provide { host.mac.All } { outward(v) } } }
+
+pub fn is_plate(v: Option<objc.Id>, modal: bool) -> bool needs { host.mac.All, std.Unsafe } {
+    if !PLATE.has(v) { return false }
+    if !modal { return true }
+    let o = of(v)
+    !(o is .None) && flag(o, MODAL)
+}
+@export("VeinIsPlate") pub fn is_plate_c(v: Option<objc.Id>, modal: bool) -> bool { provide { std.Unsafe } { provide { host.mac.All } { is_plate(v, modal) } } }
+
+/// The content of the overlay whose panel `w` is.
+pub fn plate_in(w: Option<objc.Id>) -> Option<objc.Id> needs { host.mac.All, std.Unsafe } {
+    if w is .None { return .None }
+    let all = open_ones()
+    for i in 0..count(all) {
+        let s = OVERLAY.state(at(all, i))
+        if s.panel.get() == w { return s.plate.get() }
+    }
+    .None
+}
+@export("VeinPlateIn") pub fn plate_in_c(w: Option<objc.Id>) -> Option<objc.Id> { provide { std.Unsafe } { provide { host.mac.All } { plate_in(w) } } }
+
+/// The overlays open on `anchor` that Tab goes into, in the order they opened.
+pub fn plates_on(anchor: Option<objc.Id>) -> Option<objc.Id> needs { host.mac.All, std.Unsafe } {
+    let found: Option<objc.Id> = .None
+    let all = open_ones()
+    for i in 0..count(all) {
+        let s = OVERLAY.state(at(all, i))
+        if s.anchor.get() != anchor || s.away || s.flags & (MODAL | PASSIVE) != 0 { continue }
+        if found is .None { found = objc.make(apple.NSMutableArray()) }
+        apple.Foundation.add_object(found, s.plate.get())
+    }
+    found
+}
+@export("VeinPlatesOn") pub fn plates_on_c(anchor: Option<objc.Id>) -> Option<objc.Id> { provide { std.Unsafe } { provide { host.mac.All } { plates_on(anchor) } } }
+
+/// The backdrop of the overlay `v` is in.
+pub fn backdrop(v: Option<objc.Id>) -> Option<objc.Id> needs { host.mac.All, std.Unsafe } {
+    let up = v
+    while !(up is .None) && !PLATE.has(up) { up = mac.AppKit.superview(up) }
+    let o = of(up)
+    if o is .None { .None } else { OVERLAY.state(o).cover.get() }
+}
+@export("VeinBackdrop") pub fn backdrop_c(v: Option<objc.Id>) -> Option<objc.Id> { provide { std.Unsafe } { provide { host.mac.All } { backdrop(v) } } }
+
+/// `v` and what it is in, going on from an overlay to the node it is described in.
+fn path(v: Option<objc.Id>) -> Option<objc.Id> needs { host.mac.All, std.Unsafe } {
+    let all = objc.make(apple.NSMutableArray())
+    let up = v
+    while !(up is .None) { apple.Foundation.add_object(all, up); up = outward(up) }
+    all
+}
+
+pub fn top_modal(w: Option<objc.Id>) -> Option<objc.Id> needs { host.mac.All, std.Unsafe } {
+    if w is .None { return .None }
+    let all = open_ones()
+    let n = count(all)
+    for i in 0..n {
+        let s = OVERLAY.state(at(all, n - 1 - i))
+        if s.flags & MODAL != 0 && host_of(s.owner.get()) == host_of(w) { return s.plate.get() }
+    }
+    .None
+}
+@export("VeinTopModal") pub fn top_modal_c(w: Option<objc.Id>) -> Option<objc.Id> { provide { std.Unsafe } { provide { host.mac.All } { top_modal(w) } } }
+
+/// The pane above a window's content. It is a view of the content, so it is in pictures of it.
+fn layer_of(w: Option<objc.Id>) -> Option<objc.Id> needs { host.mac.All, std.Unsafe } {
+    let within_ = host.mac.C.VeinStage(w)
+    let all = mac.AppKit.subviews(within_)
+    for i in 0..count(all) { if PANE.has(at(all, i)) { return at(all, i) } }
+    let p = objc.own(mac.AppKit.init_with_frame(objc.alloc(PANE.find()), mac.AppKit.bounds(within_)))
+    mac.AppKit.set_wants_layer(p, true)
+    mac.AppKit.set_autoresizing_mask(p, mac.NSViewWidthSizable | mac.NSViewHeightSizable)
+    mac.AppKit.add_subview(within_, p)
+    p
+}
+
+// --- Dismissal
+
+fn leave(o: Option<objc.Id>, why: u32) needs { host.mac.All, std.Unsafe } { host.C.VeinEmit(OVERLAY.state(o).slot, ON_GONE, why.to_f32(), .None) }
+
+/// The system's color panel and the like: a panel that is none of ours.
+fn foreign(w: Option<objc.Id>) -> bool needs { host.mac.All, std.Unsafe } { objc.is_kind(w, mac.NSPanel()) && !objc.is_kind(w, host.C.VeinClass(c"VeinPanel")) }
+
+/// A press is reported to every overlay it is outside of, from the top down to one it is in. The app closes them, or not:
+/// a press on what opened one is outside, too.
+fn pressed(e: Option<objc.Id>) -> Option<objc.Id> needs { host.mac.All, std.Unsafe } {
+    let w = mac.AppKit.window(e)
+    if w is .None || foreign(w) { return e }
+    let content = host.mac.C.VeinStage(w)
+    let hit = mac.AppKit.hit_test(mac.AppKit.superview(mac.AppKit.content_view(w)), mac.AppKit.location_in_window(e))
+    let chrome = !(hit is .None) && !in_panel(w) && !mac.AppKit.is_descendant_of(hit, content)
+    let above = false
+    let around = path(hit)
+    let all = as_now()
+    let n = count(all)
+    for i in 0..n {
+        let o = at(all, n - 1 - i)
+        if !is_open(o) { continue }
+        let s = OVERLAY.state(o)
+        let modal = s.flags & MODAL != 0
+        let inside = !(hit is .None) && mac.AppKit.is_descendant_of(hit, s.plate.get())
+        if apple.Foundation.contains_object(around, s.plate.get()) {
+            if modal { break }
+            above = above || inside
+            continue
+        }
+        if inside { above = true }
+        if modal {
+            if host_of(s.owner.get()) != host_of(w) { continue }
+            if above || chrome { break } // the title bar still moves the window
+            if s.flags & DISMISS != 0 { leave(o, OUTSIDE) }
+            return .None
+        }
+        if s.flags & DISMISS != 0 { leave(o, OUTSIDE) }
+    }
+    e
+}
+
+/// Escape is for the top one, unless what has the focus in it takes the key.
+fn escaped(e: Option<objc.Id>) -> Option<objc.Id> needs { host.mac.All, std.Unsafe } {
+    let mods = mac.NSEventModifierFlagCommand | mac.NSEventModifierFlagControl | mac.NSEventModifierFlagOption | mac.NSEventModifierFlagShift
+    if !apple.Foundation.is_equal(mac.AppKit.characters_ignoring_modifiers(e), objc.lit(c"\u{1b}")) || mac.AppKit.modifier_flags(e) & mods != 0 { return e }
+    let w = mac.AppKit.window(e)
+    let typing = mac.AppKit.first_responder(w)
+    if objc.responds(typing, c"hasMarkedText") && mac.AppKit.has_marked_text(typing) { return e }
+    let all = open_ones()
+    let n = count(all)
+    for i in 0..n {
+        let o = at(all, n - 1 - i)
+        let s = OVERLAY.state(o)
+        if host_of(s.owner.get()) != host_of(w) || s.flags & (DISMISS | MODAL) == 0 { continue }
+        let focused = host.mac.C.VeinFocused(w)
+        if !(focused is .None) && mac.AppKit.is_descendant_of(focused, s.plate.get()) {
+            let _ = objc.hold(o)
+            if host.mac.C.VeinKey(w, e) { return .None }
+        }
+        if s.flags & DISMISS != 0 { leave(o, ESCAPE) }
+        return .None
+    }
+    e
+}
+
+/// The keyboard went to `w`, or to another app when it is nil.
+fn blurred(w: Option<objc.Id>) needs { host.mac.All, std.Unsafe } {
+    if foreign(w) { return }
+    // The system's AutoFill window says so without getting it, when a field is first typed in.
+    if !(w is .None) && !mac.AppKit.is_key_window(w) { return }
+    let all = as_now()
+    let n = count(all)
+    for i in 0..n {
+        let o = at(all, n - 1 - i)
+        let s = OVERLAY.state(o)
+        if s.flags & (DISMISS | MODAL) == DISMISS && (w is .None || family(s.owner.get()) != family(w)) && is_open(o) { leave(o, BLUR) }
+    }
+}
+
+/// Under a modal overlay in a panel, the window it belongs to does not get the keyboard back.
+fn refocus(w: Option<objc.Id>) needs { host.mac.All, std.Unsafe } {
+    let all = open_ones()
+    let n = count(all)
+    for i in 0..n {
+        let o = at(all, n - 1 - i)
+        let s = OVERLAY.state(o)
+        let panel = s.panel.get()
+        if panel == w { return }
+        if s.flags & MODAL == 0 || host_of(s.owner.get()) != host_of(w) { continue }
+        if !(panel is .None) {
+            let (over, window) = (objc.strong(o), objc.strong(w))
+            objc.on_main(objc.Once.v({ => keep(over.get(), window.get()) }))
+        }
+        return
+    }
+}
+fn keep(o: Option<objc.Id>, w: Option<objc.Id>) needs { host.mac.All, std.Unsafe } {
+    if is_open(o) && mac.AppKit.is_key_window(w) { mac.AppKit.make_key_window(OVERLAY.state(o).panel.get()) }
+}
+
+pub fn place_all() needs { host.mac.All, std.Unsafe } {
+    let all = as_now()
+    for i in 0..count(all) { place(at(all, i)) }
+}
+
+pub fn watch() needs { host.mac.All, std.Unsafe } {
+    if !objc.first("mac.overlay.watch") { return }
+    OPEN.set(objc.strong(objc.make(apple.NSMutableArray())))
+    let mask = mac.NSEventMaskLeftMouseDown | mac.NSEventMaskRightMouseDown | mac.NSEventMaskOtherMouseDown | mac.NSEventMaskKeyDown
+    let _ = mac.AppKit.add_local_monitor_for_events_matching_mask_handler(mac.NSEvent(), mask, objc.many(objc.Many.oo({ e => if mac.AppKit.type_(e) == mac.NSEventTypeKeyDown { escaped(e) } else { pressed(e) } })))
+    moves(mac.NSViewBoundsDidChangeNotification())
+    moves(mac.NSWindowDidMoveNotification())
+    moves(mac.NSWindowDidResizeNotification())
+    let c = apple.Foundation.default_center(apple.NSNotificationCenter())
+    let _ = apple.Foundation.add_observer_for_name_object_queue_using_block(c, mac.NSWindowDidBecomeKeyNotification(), .None, .None, objc.many(objc.Many.vo({ n => keyed(apple.Foundation.object(n)) })))
+    let _ = apple.Foundation.add_observer_for_name_object_queue_using_block(c, mac.NSApplicationDidResignActiveNotification(), .None, .None, objc.many(objc.Many.vo({ _ => blurred(.None) })))
+}
+fn moves(name: Option<objc.Id>) needs { host.mac.All, std.Unsafe } {
+    let _ = apple.Foundation.add_observer_for_name_object_queue_using_block(apple.Foundation.default_center(apple.NSNotificationCenter()), name, .None, .None, objc.many(objc.Many.vo({ _ => place_all() })))
+}
+fn keyed(w: Option<objc.Id>) needs { host.mac.All, std.Unsafe } { blurred(w); refocus(w) }
+
+// --- Placing
+
+/// Screen coordinates with y down, and back.
+fn flipped(r: objc.Rect) -> objc.Rect needs { host.mac.All, std.Unsafe } {
+    let first = mac.AppKit.frame(apple.Foundation.first_object(mac.AppKit.screens(mac.NSScreen())))
+    rect(r.x, bottom(first) - bottom(r), r.w, r.h)
+}
+fn along(align: u32, lo: f64, hi: f64, size: f64) -> f64 { if align == 0 { lo } else if align == 2 { hi - size } else { (lo + hi - size) / 2.0 } }
+fn within(v: f64, lo: f64, hi: f64, size: f64) -> f64 { v.min(hi - size).max(lo) }
+
+fn scrolled_away(v: Option<objc.Id>) -> bool needs { host.mac.All, std.Unsafe } {
+    if mac.AppKit.is_hidden_or_has_hidden_ancestor(v) { return true }
+    let p = v
+    while !(p is .None) {
+        if PLATE.has(p) {
+            let o = of(p)
+            return !(o is .None) && OVERLAY.state(o).away
+        }
+        if objc.is_kind(p, mac.NSClipView()) && !apple.Foundation.NSIntersectsRect(apple.Foundation.NSInsetRect(mac.AppKit.convert_rect_to_view(v, mac.AppKit.bounds(v), p), -0.5, -0.5), mac.AppKit.bounds(p)) { return true }
+        p = mac.AppKit.superview(p)
+    }
+    false
+}
+
+fn rounded(r: f64) -> Option<objc.Id> needs { host.mac.All, std.Unsafe } {
+    let i = mac.AppKit.image_with_size_flipped_drawing_handler(mac.NSImage(), objc.Size { w: r * 2.0 + 1.0, h: r * 2.0 + 1.0 }, false, objc.many(objc.Many.br({ move b => blacken(b, r) })))
+    mac.AppKit.set_cap_insets(i, objc.Insets { top: r, left: r, bottom: r, right: r })
+    mac.AppKit.set_resizing_mode(i, mac.NSImageResizingModeStretch)
+    i
+}
+fn blacken(b: objc.Rect, r: f64) -> bool needs { host.mac.All, std.Unsafe } {
+    mac.AppKit.set(mac.AppKit.black_color(mac.NSColor()))
+    mac.AppKit.fill(mac.AppKit.bezier_path_with_rounded_rect_x_radius_y_radius(mac.NSBezierPath(), b, r, r))
+    true
+}
+
+fn fade(v: Option<objc.Id>, start: f64, end: f64, secs: f64) needs { host.mac.All, std.Unsafe } {
+    let a = apple.QuartzCore.animation_with_key_path(apple.CABasicAnimation(), objc.lit(c"opacity"))
+    apple.QuartzCore.set_from_value(a, apple.Foundation.number_with_double(apple.NSNumber(), start))
+    apple.QuartzCore.set_to_value(a, apple.Foundation.number_with_double(apple.NSNumber(), end))
+    apple.QuartzCore.set_duration(a, secs)
+    apple.QuartzCore.set_fill_mode(a, apple.kCAFillModeForwards())
+    apple.QuartzCore.set_removed_on_completion(a, end == 1.0)
+    apple.QuartzCore.add_animation_for_key(mac.AppKit.layer_(v), a, objc.lit(c"vein.fade"))
+}
+
+// --- One overlay
+
+fn made(it: Option<objc.Id>, slot: u32, parent: u32) -> Option<objc.Id> needs { host.mac.All, std.Unsafe } {
+    let me = apple.Foundation.super_init(it, OVERLAY.cls())
+    if me is .None { return me }
+    watch()
+    let anchor = host.C.VeinViewAt(parent)
+    if anchor is .None { anchor = host.Own.root(host.mac.C.VeinTheMac()) }
+    let owner = mac.AppKit.window(anchor)
+    let (to, window, whole, back) = (objc.weak(anchor), objc.weak(owner), objc.weak(host_of(owner)), objc.weak(host.mac.C.VeinFocused(owner)))
+    let pointed = !quiet() && !host.mac.C.VeinByAccess() && mac.AppKit.type_(mac.AppKit.current_event(mac.NSApp())) != mac.NSEventTypeKeyDown
+    let point = mac.AppKit.convert_point_from_screen(owner, mac.AppKit.mouse_location(mac.NSEvent()))
+    let plate = PLATE.make()
+    host.Own.set_slot(plate, slot)
+    let own = objc.weak(me)
+    PLATE.edit(plate, { mut s => s.overlay = own })
+    OVERLAY.edit(me, { mut s =>
+        s.slot = slot
+        s.paint.opacity = 1.0
+        s.anchor = to
+        s.owner = window
+        s.host = whole
+        s.back = back
+        s.pointed = pointed
+        s.point = point
+        s.plate = objc.strong(plate)
+    })
+    apple.Foundation.add_object(open_ones(), me)
+    me
+}
+
+fn open(me: Option<objc.Id>, detach: bool) needs { host.mac.All, std.Unsafe } {
+    let s = OVERLAY.state(me)
+    let owner = s.owner.get()
+    let box = PANE.make()
+    mac.AppKit.set_wants_layer(box, true)
+    mac.AppKit.add_subview(box, s.plate.get())
+    OVERLAY.edit(me, { mut s => s.box = objc.strong(box) })
+    if !detach { mac.AppKit.add_subview(layer_of(owner), box); return }
+    let panel = objc.own(mac.AppKit.init_with_content_rect_style_mask_backing_defer(objc.alloc(host.C.VeinClass(c"VeinPanel")), rect(0.0, 0.0, 1.0, 1.0), mac.NSWindowStyleMaskBorderless | mac.NSWindowStyleMaskNonactivatingPanel, mac.NSBackingStoreBuffered, true))
+    OVERLAY.edit(me, { mut s => s.panel = objc.strong(panel) })
+    mac.AppKit.set_opaque(panel, false)
+    mac.AppKit.set_background_color(panel, mac.AppKit.clear_color(mac.NSColor()))
+    mac.AppKit.set_has_shadow(panel, false)
+    mac.AppKit.set_level(panel, mac.AppKit.level(owner))
+    mac.AppKit.set_collection_behavior(panel, mac.NSWindowCollectionBehaviorTransient | mac.NSWindowCollectionBehaviorIgnoresCycle | mac.NSWindowCollectionBehaviorFullScreenAuxiliary)
+    mac.AppKit.set_hides_on_deactivate(panel, false)
+    mac.AppKit.set_animation_behavior(panel, mac.NSWindowAnimationBehaviorNone)
+    mac.AppKit.set_content_view(panel, box)
+    mac.AppKit.set_initial_first_responder(panel, box)
+}
+
+fn set(me: Option<objc.Id>, args: host.Reader) needs { host.mac.All, std.Unsafe } {
+    if args.at == 0 { return }
+    let r = args
+    let (from_, side, align) = (host.C.VrU32(mut r), host.C.VrU32(mut r), host.C.VrU32(mut r))
+    let (gap, margin, flags) = (host.C.VrF32(mut r), host.C.VrF32(mut r), host.C.VrU32(mut r))
+    let color = host.C.VrColor(mut r)
+    OVERLAY.edit(me, { mut s =>
+        s.from_ = from_
+        s.side = side
+        s.align = align
+        s.gap = gap.to_f64()
+        s.margin = margin.to_f64()
+        s.flags = flags
+    })
+    let opened = !(OVERLAY.state(me).box.get() is .None)
+    if !opened {
+        OVERLAY.edit(me, { mut s => s.went = side })
+        // What comes from a panel is above it only in a panel, too.
+        open(me, (flags & DETACH != 0 && from_ != FROM_EDGE) || in_panel(OVERLAY.state(me).owner.get()))
+    }
+    let s = OVERLAY.state(me)
+    let panel = s.panel.get()
+    host.mac.Own.set_passive(panel, flags & PASSIVE != 0)
+    let modal = flags & MODAL != 0
+    mac.AppKit.set_accessibility_modal(s.plate.get(), modal)
+    let cover = s.cover.get()
+    if modal && cover is .None {
+        let over = layer_of(host_of(s.owner.get()))
+        cover = objc.own(mac.AppKit.init_with_frame(objc.alloc(COVER.find()), mac.AppKit.bounds(over)))
+        mac.AppKit.set_wants_layer(cover, true)
+        mac.AppKit.set_autoresizing_mask(cover, mac.NSViewWidthSizable | mac.NSViewHeightSizable)
+        if panel is .None { mac.AppKit.add_subview_positioned_relative_to(over, cover, mac.NSWindowBelow, s.box.get()) }
+        else { mac.AppKit.add_subview_positioned_relative_to(over, cover, mac.NSWindowAbove, .None) }
+        if !quiet() { fade(cover, 0.0, 1.0, 0.16) }
+        OVERLAY.edit(me, { mut s => s.cover = objc.strong(cover) })
+    } else if !modal {
+        mac.AppKit.remove_from_superview(cover)
+        cover = .None
+        OVERLAY.edit(me, { mut s => s.cover = objc.strong(.None) })
+    }
+    if !(cover is .None) {
+        COVER.edit(cover, { mut s => s.color = color })
+        mac.AppKit.set_needs_display_with(cover, true)
+    }
+    let material = s.material.get()
+    if flags & MATERIAL != 0 && material is .None {
+        material = objc.own(mac.AppKit.init_with_frame(objc.alloc(MATERIAL_VIEW.find()), mac.AppKit.frame(s.plate.get())))
+        mac.AppKit.set_material(material, mac.NSVisualEffectMaterialPopover)
+        mac.AppKit.set_blending_mode(material, if panel is .None { mac.NSVisualEffectBlendingModeWithinWindow } else { mac.NSVisualEffectBlendingModeBehindWindow })
+        mac.AppKit.set_state(material, mac.NSVisualEffectStateActive)
+        OVERLAY.edit(me, { mut s => s.material = objc.strong(material) })
+        seat(me)
+    } else if flags & MATERIAL == 0 {
+        mac.AppKit.remove_from_superview(material)
+        OVERLAY.edit(me, { mut s => s.material = objc.strong(.None) })
+    }
+    look(me)
+}
+
+fn carries(slot: u32, on: bool) needs { host.mac.All, std.Unsafe } { host.C.VeinAfterCommit(objc.once(objc.Once.v({ => carried(slot, on) }))) }
+fn carried(slot: u32, on: bool) needs { host.mac.All, std.Unsafe } {
+    let v = host.C.VeinViewAt(slot)
+    let up = mac.AppKit.superview(v)
+    while !(up is .None) && !PLATE.has(up) { up = mac.AppKit.superview(up) }
+    let o = of(up)
+    if o is .None { return }
+    let by = objc.weak(if on { v } else { .None })
+    OVERLAY.edit(o, { mut s => s.carrier = by })
+    seat(o)
+    look(o)
+}
+/// The material is behind the node that carries it, or behind the plate.
+fn seat(me: Option<objc.Id>) needs { host.mac.All, std.Unsafe } {
+    let s = OVERLAY.state(me)
+    let (c, material, plate, box) = (s.carrier.get(), s.material.get(), s.plate.get(), s.box.get())
+    if material is .None { return }
+    if !(c is .None) {
+        mac.AppKit.set_autoresizing_mask(material, mac.NSViewWidthSizable | mac.NSViewHeightSizable)
+        mac.AppKit.set_frame(material, mac.AppKit.bounds(c))
+        if mac.AppKit.superview(material) != c { mac.AppKit.add_subview_positioned_relative_to(c, material, mac.NSWindowBelow, .None) }
+    } else {
+        mac.AppKit.set_autoresizing_mask(material, mac.NSViewNotSizable)
+        mac.AppKit.set_frame(material, mac.AppKit.frame(plate))
+        if mac.AppKit.superview(material) != box { mac.AppKit.add_subview_positioned_relative_to(box, material, mac.NSWindowBelow, plate) }
+    }
+}
+
+fn painted(me: Option<objc.Id>, at: u64) needs { host.mac.All, std.Unsafe } {
+    let p = std.ffi.Ptr.from_raw<host.Paint>(at).read()
+    OVERLAY.edit(me, { mut s => s.paint = p })
+    look(me)
+}
+fn look(me: Option<objc.Id>) needs { host.mac.All, std.Unsafe } {
+    let s = OVERLAY.state(me)
+    let p = s.paint
+    let (panel, material, c) = (s.panel.get(), s.material.get(), s.carrier.get())
+    // The material's own shape casts the shadow: a see-through plate has none.
+    if !(material is .None) && !(panel is .None) {
+        mac.AppKit.set_has_shadow(panel, p.flags & host.F_SHADOW != 0)
+        p.flags &= ~host.F_SHADOW
+    }
+    let radius = if objc.is_kind(c, host.C.VeinClass(c"VeinBox")) { host.Own.paint(c).radius } else { p.radius }
+    if !(material is .None) { mac.AppKit.set_mask_image(material, if radius > 0.0 { rounded(radius.to_f64()) } else { .None }) }
+    host.Own.set_paint(s.plate.get(), p)
+}
+
+fn framed(me: Option<objc.Id>, r: objc.Rect) needs { host.mac.All, std.Unsafe } {
+    OVERLAY.edit(me, { mut s => s.size = objc.Size { w: r.w, h: r.h } })
+    let s = OVERLAY.state(me)
+    let lead = if s.panel.get() is .None { 0.0 } else { BLEED }
+    let to = rect(lead, lead, r.w, r.h)
+    let plate = s.plate.get()
+    if !host.C.VeinMoveTo(plate, to) { mac.AppKit.set_frame(plate, to) }
+    if s.carrier.get() is .None { mac.AppKit.set_frame(s.material.get(), to) }
+}
+
+/// `r` of `v` in the pane, or for a panel on the screen with y down.
+fn there(v: Option<objc.Id>, r: objc.Rect, pane: Option<objc.Id>) -> objc.Rect needs { host.mac.All, std.Unsafe } {
+    if !(pane is .None) { return mac.AppKit.convert_rect_to_view(v, r, pane) }
+    flipped(mac.AppKit.convert_rect_to_screen(mac.AppKit.window(v), mac.AppKit.convert_rect_to_view(v, r, .None)))
+}
+
+fn place(me: Option<objc.Id>) needs { host.mac.All, std.Unsafe } {
+    let s = OVERLAY.state(me)
+    let (anchor, panel, box) = (s.anchor.get(), s.panel.get(), s.box.get())
+    let w = mac.AppKit.window(anchor)
+    if box is .None || w is .None { return }
+    let whole = host_of(w)
+    let content = host.mac.C.VeinStage(whole)
+    let pane: Option<objc.Id> = if panel is .None { layer_of(whole) } else { .None }
+    if host.shared.loop.guest() && !(panel is .None) {
+        let shown = mac.AppKit.effective_appearance(content)
+        if !apple.Foundation.is_equal(mac.AppKit.name(mac.AppKit.appearance(panel)), mac.AppKit.name(shown)) { mac.AppKit.set_appearance(panel, shown) }
+    }
+    if !(pane is .None) && apple.Foundation.last_object(mac.AppKit.subviews(content)) != pane {
+        // Views were added or ordered above it.
+        let first = mac.AppKit.first_responder(whole)
+        mac.AppKit.add_subview_positioned_relative_to(content, pane, mac.NSWindowAbove, .None)
+        if mac.AppKit.first_responder(whole) != first { let _ = mac.AppKit.make_first_responder(whole, first) }
+    }
+    let bounds = mac.AppKit.bounds(content)
+    let window = there(content, bounds, pane)
+    let from_ = there(anchor, mac.AppKit.bounds(anchor), pane)
+    let title = (bottom(mac.AppKit.convert_rect_to_view(content, bounds, .None)) - bottom(mac.AppKit.content_layout_rect(whole))).max(0.0)
+    let area = rect(window.x, window.y + title, window.w, window.h - title)
+    if s.from_ == FROM_POINTER && s.pointed {
+        let p = rect(s.point.x, s.point.y, 0.0, 0.0)
+        from_ = if pane is .None { flipped(mac.AppKit.convert_rect_to_screen(w, p)) } else { mac.AppKit.convert_rect_from_view(pane, p, .None) }
+    } else if s.from_ == FROM_POINTER {
+        // No pointer led to it: the middle of what is seen of its anchor.
+        let seen = mac.AppKit.visible_rect(anchor)
+        if apple.Foundation.NSIsEmptyRect(seen) { seen = from_ } else { seen = there(anchor, seen, pane) }
+        from_ = rect(seen.x + seen.w / 2.0, seen.y + seen.h / 2.0, 0.0, 0.0)
+    }
+    let room = area
+    if !(panel is .None) && !quiet() {
+        let screen = mac.AppKit.screen(whole)
+        if screen is .None { screen = mac.AppKit.main_screen(mac.NSScreen()) }
+        let middle = objc.Point { x: from_.x + from_.w / 2.0, y: from_.y + from_.h / 2.0 }
+        if s.from_ < FROM_CENTER {
+            let all = mac.AppKit.screens(mac.NSScreen())
+            for i in 0..count(all) { if apple.Foundation.NSPointInRect(middle, flipped(mac.AppKit.frame(at(all, i)))) { screen = at(all, i) } }
+        }
+        room = flipped(mac.AppKit.visible_frame(screen))
+    }
+    let (l, t, r, b) = (room.x + s.margin, room.y + s.margin, right(room) - s.margin, bottom(room) - s.margin)
+    let (width, height) = (s.size.w, s.size.h)
+    let (x, y) = (0.0f64, 0.0f64)
+    let side = s.side
+    let tall = (area.h - s.margin * 2.0).max(0.0)
+    if s.from_ == FROM_CENTER {
+        x = along(1, window.x, right(window), width)
+        y = if side == TOP { area.y + s.margin + (tall / 5.0).min((tall - 420.0).max(0.0)) } else { along(1, window.y, bottom(window), height) }
+    } else if s.from_ == FROM_EDGE {
+        let (el, et, er, eb) = (area.x + s.margin, area.y + s.margin, right(area) - s.margin, bottom(area) - s.margin)
+        x = if side == LEFT { el } else if side == RIGHT { er - width } else { along(s.align, el, er, width) }
+        y = if side == BOTTOM { eb - height } else if side == LEFT || side == RIGHT { along(s.align, et, eb, height) } else { et }
+    } else {
+        let space = [b - bottom(from_) - s.gap, from_.y - s.gap - t, r - right(from_) - s.gap, from_.x - s.gap - l]
+        if s.flags & FLIP != 0 && side < OVER {
+            let other = side ^ 1
+            let needs_ = if side < RIGHT { height } else { width }
+            let (has, there_) = (space[side.to_u64()], space[other.to_u64()])
+            if has < needs_ && (there_ >= needs_ || there_ > has) { side = other }
+        }
+        x = if side == RIGHT { right(from_) + s.gap } else if side == LEFT { from_.x - s.gap - width } else { along(s.align, from_.x, right(from_), width) }
+        y = if side == BOTTOM { bottom(from_) + s.gap } else if side == TOP { from_.y - s.gap - height } else if side == OVER { from_.y + s.gap } else { along(s.align, from_.y, bottom(from_), height) }
+    }
+    let to = rect(apple.C.round(within(x, l, r, width)), apple.C.round(within(y, t, b, height)), width, height)
+    if !(panel is .None) {
+        to = flipped(apple.Foundation.NSInsetRect(to, -BLEED, -BLEED))
+        if !apple.Foundation.NSEqualRects(to, mac.AppKit.frame(panel)) {
+            mac.AppKit.set_frame_display(panel, to, false)
+            mac.AppKit.invalidate_shadow(panel)
+        }
+    } else if !apple.Foundation.NSEqualRects(to, mac.AppKit.frame(box)) { mac.AppKit.set_frame(box, to) }
+    if side != OVERLAY.state(me).went {
+        OVERLAY.edit(me, { mut s => s.went = side })
+        host.C.VeinEmit(s.slot, ON_SIDE, side.to_f32(), .None)
+    }
+    let flags = OVERLAY.state(me).flags
+    let away = s.from_ == FROM_HERE && scrolled_away(anchor)
+    OVERLAY.edit(me, { mut s => s.away = away })
+    mac.AppKit.set_alpha_value(box, if away { 0.0 } else { 1.0 })
+    let passive = flags & PASSIVE != 0
+    set_off(box, away || passive)
+    // Left alone, the pointer goes through where the panel is clear: the room around its content, and all of one that is
+    // away. Once this is set, also to NO, it no longer does.
+    if mac.AppKit.ignores_mouse_events(panel) != passive { mac.AppKit.set_ignores_mouse_events(panel, passive) }
+    show(me)
+}
+
+fn passage(v: Option<objc.Id>) -> Option<objc.Id> needs { host.mac.All, std.Unsafe } { host.Own.of(host.C.VeinClass(c"VeinPassage"), v) }
+
+fn show(me: Option<objc.Id>) needs { host.mac.All, std.Unsafe } {
+    let s = OVERLAY.state(me)
+    let (owner, panel, plate, box, cover) = (s.owner.get(), s.panel.get(), s.plate.get(), s.box.get(), s.cover.get())
+    // Children leave the screen with their window, and come back with it here.
+    if !(panel is .None) && mac.AppKit.is_visible(owner) && mac.AppKit.parent_window(panel) != owner { mac.AppKit.add_child_window_ordered(owner, panel, mac.NSWindowAbove) }
+    if OVERLAY.state(me).shown { return }
+    OVERLAY.edit(me, { mut s => s.shown = true })
+    let through = passage(plate)
+    if !(through is .None) {
+        apple.QuartzCore.remove_animation_for_key(mac.AppKit.layer_(cover), objc.lit(c"vein.fade"))
+        let upper = apple.Foundation.array_with_object(apple.NSMutableArray(), box)
+        if !(cover is .None) { apple.Foundation.add_object(upper, cover) }
+        host.Own.cover_without_back(through, host.mac.C.VeinStage(owner), upper, false)
+        host.Own.go_with(through, .None)
+    }
+    if s.flags & MODAL == 0 || quiet() { return }
+    if !(panel is .None) {
+        let key = mac.AppKit.key_window(mac.NSApp())
+        if key is .None || family(key) == family(owner) { mac.AppKit.make_key_window(panel) }
+    } else {
+        let focused = host.mac.C.VeinFocused(owner)
+        if focused is .None || !mac.AppKit.is_descendant_of(focused, plate) { let _ = mac.AppKit.make_first_responder(owner, .None) }
+    }
+    mac.AppKit.NSAccessibilityPostNotificationWithUserInfo(if panel is .None { owner } else { panel }, mac.NSAccessibilityLayoutChangedNotification(),
+        apple.Foundation.dictionary_with_object_for_key(apple.NSDictionary(), apple.Foundation.array_with_object(apple.NSArray(), plate), mac.NSAccessibilityUIElementsKey()))
+}
+
+fn gone(me: Option<objc.Id>) needs { host.mac.All, std.Unsafe } {
+    let s = OVERLAY.state(me)
+    let (panel, box, cover, plate, owner) = (s.panel.get(), s.box.get(), s.cover.get(), s.plate.get(), s.owner.get())
+    let focused = host.mac.C.VeinFocused(owner)
+    let held = panel is .None && !(focused is .None) && mac.AppKit.is_descendant_of(focused, plate)
+    let before: Option<objc.Id> = if panel is .None { .None } else { host.Own.back(panel) }
+    // Nor to a panel that is on its way out: the keyboard would be outside of every overlay there.
+    if !mac.AppKit.is_visible(before) || !mac.AppKit.can_become_key_window(before) || (objc.is_kind(before, host.C.VeinClass(c"VeinPanel")) && !in_panel(before)) { before = s.host.get() }
+    let _ = objc.hold(me)
+    apple.Foundation.remove_object(open_ones(), me)
+    host.Own.forget_with(host.mac.C.VeinTheMac(), plate)
+    mac.AppKit.set_ignores_mouse_events(panel, true)
+    if !(box is .None) { set_off(box, true); mac.AppKit.set_accessibility_hidden(box, true) }
+    if mac.AppKit.is_key_window(panel) { mac.AppKit.make_key_window(before) }
+    if held {
+        let (window, view_, back) = (objc.strong(owner), objc.strong(plate), objc.strong(s.back.get()))
+        host.C.VeinAfterCommit(objc.once(objc.Once.v({ => give_back(window.get(), view_.get(), back.get()) })))
+    }
+    let through: Option<objc.Id> = if s.shown { passage(plate) } else { .None }
+    host.Own.cover_without_back(through, host.mac.C.VeinStage(owner), .None, true)
+    let (a, b) = (objc.strong(panel), objc.strong(box))
+    let left = host.C.VeinLeaveLive(plate, objc.many(objc.Many.v({ => close(a.get(), b.get()) })))
+    // A material that a node carries leaves with it.
+    if left && s.carrier.get() is .None && !(s.material.get() is .None) { fade(s.material.get(), 1.0, 0.0, 0.16) }
+    host.Own.go_with(through, .None)
+    if quiet() || cover is .None || !(through is .None) { mac.AppKit.remove_from_superview(cover); return }
+    let seen = apple.QuartzCore.presentation_layer(mac.AppKit.layer_(cover))
+    fade(cover, if seen is .None { 1.0 } else { apple.QuartzCore.opacity(seen).to_f64() }, 0.0, 0.16)
+    let last = objc.strong(cover)
+    objc.after(0.16, objc.Once.v({ => mac.AppKit.remove_from_superview(last.get()) }))
+}
+/// The focus goes back to what had it, unless it went somewhere else.
+fn give_back(owner: Option<objc.Id>, plate: Option<objc.Id>, back: Option<objc.Id>) needs { host.mac.All, std.Unsafe } {
+    let now = host.mac.C.VeinFocused(owner)
+    if !(now is .None) && !mac.AppKit.is_descendant_of(now, plate) { return }
+    let _ = mac.AppKit.make_first_responder(owner, if mac.AppKit.window(back) == owner && !mac.AppKit.is_hidden_or_has_hidden_ancestor(back) { back } else { .None })
+}
+fn close(panel: Option<objc.Id>, box: Option<objc.Id>) needs { host.mac.All, std.Unsafe } {
+    mac.AppKit.remove_child_window(mac.AppKit.parent_window(panel), panel)
+    mac.AppKit.order_out(panel, .None)
+    mac.AppKit.remove_from_superview(box)
+}

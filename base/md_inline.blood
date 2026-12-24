@@ -1,0 +1,496 @@
+/// Markdown's inline syntax: emphasis by CommonMark's delimiter runs (with the CJK-friendly amendment), code,
+/// links and images inline and by reference, autolinks and bare URLs, HTML tags, entities, breaks, formulas and
+/// footnote references, written as words and spans of a block.
+namespace base.md
+
+@derive(Copy, Eq)
+enum Tk { Text, Delim, Open, Close, Code, Esc, Entity, Break, Soft, Auto, Tag, Math, Note, Custom }
+
+@derive(Copy)
+struct Tok {
+    kind: Tk
+    at: u64
+    len: u64
+    ch: u8 = 0
+    /// Delimiters left, and how many the run had.
+    count: u64 = 0
+    orig: u64 = 0
+    opens: bool = false
+    closes: bool = false
+    /// A delimiter run no longer used, or a bracket that cannot open a link.
+    dead: bool = false
+    image: bool = false
+    /// A character of an entity; the link of an autolink or tag; a footnote's number.
+    n: u32 = 0
+}
+
+/// A mark turned on or off before or after a token's own text.
+@derive(Copy)
+struct Ev { tok: u64, close: bool, mark: u32, link: u32 = 0 }
+
+struct Inl { toks: Vec<Tok> = [], evs: Vec<Ev> = [], brackets: Vec<u64> = [] }
+
+/// Reads `s` as the inline content of block `i`.
+fn inline(mut d: Doc, s: str, i: u64) {
+    let p = Inl {}
+    tokens(mut d, mut p, s)
+    emphasis(mut p, 0, false)
+    p.evs.sort_by { (a: Ev, b: Ev) -> Ordering =>
+        if a.tok != b.tok { a.tok.cmp(b.tok) } else if a.close != b.close { if a.close { .Less } else { .Greater } } else { .Equal }
+    }
+    flatten(mut d, p, s, i)
+}
+
+fn push_text(mut p: Inl, at: u64, len: u64) {
+    let n = p.toks.len()
+    if n > 0 && p.toks[n - 1].kind == .Text && p.toks[n - 1].at + p.toks[n - 1].len == at { p.toks[n - 1].len += len; return }
+    p.toks.push(Tok { kind: .Text, at, len })
+}
+
+fn tokens(mut d: Doc, mut p: Inl, s: str) {
+    let o = d.options.clone()
+    let i: u64 = 0
+    // Where the element of the app's syntax being read ends.
+    let within: u64 = 0
+    while i < s.len() {
+        let c = s.byte(i)
+        if c == '\\' {
+            let next = byte_at(s, i + 1)
+            if next == '\n' { p.toks.push(Tok { kind: .Break, at: i, len: 2 }); i += 2; continue }
+            if next != 0 && is_ascii_punct(next.to_u32()) { p.toks.push(Tok { kind: .Esc, at: i + 1, len: 1 }); i += 2; continue }
+            push_text(mut p, i, 1); i += 1; continue
+        }
+        if c == '`' {
+            let n = run_of(s, i, '`')
+            let k = i + n
+            let found = false
+            while k < s.len() {
+                if s.byte(k) == '`' { let m = run_of(s, k, '`'); if m == n { found = true; break }; k += m } else { k += 1 }
+            }
+            if found { p.toks.push(Tok { kind: .Code, at: i + n, len: k - i - n }); i = k + n } else { push_text(mut p, i, n); i += n }
+            continue
+        }
+        if c == '*' || c == '_' || c == '~' {
+            let n = run_of(s, i, c)
+            if c == '~' && n != 2 { push_text(mut p, i, n); i += n; continue }
+            let before = char_before(s, i)
+            let after = if i + n < s.len() { char_at(s, i + n).0 } else { 0 }
+            let cjk = is_cjk(before) || is_cjk(after)
+            let left = !is_space(after) && (!is_punct(after) || is_space(before) || is_punct(before) || cjk)
+            let right = !is_space(before) && (!is_punct(before) || is_space(after) || is_punct(after) || cjk)
+            let opens = if c == '_' { left && (!right || is_punct(before)) } else { left }
+            let closes = if c == '_' { right && (!left || is_punct(after)) } else { right }
+            p.toks.push(Tok { kind: .Delim, at: i, len: n, ch: c, count: n, orig: n, opens, closes })
+            i += n
+            continue
+        }
+        if c == '!' && byte_at(s, i + 1) == '[' {
+            p.brackets.push(p.toks.len())
+            p.toks.push(Tok { kind: .Open, at: i, len: 2, image: true })
+            i += 2
+            continue
+        }
+        if c == '[' {
+            if byte_at(s, i + 1) == '^' {
+                let close = s.find_byte_from(i + 2) { b => b == ']' || b == '[' || b == ' ' || b == '\n' } ?? s.len()
+                if close < s.len() && s.byte(close) == ']' && close > i + 2 {
+                    let label = s[i + 2..close]
+                    if note_known(d, label) {
+                        let n = note_ref(mut d, label)
+                        p.toks.push(Tok { kind: .Note, at: i + 2, len: close - i - 2, n })
+                        i = close + 1
+                        continue
+                    }
+                }
+            }
+            p.brackets.push(p.toks.len())
+            p.toks.push(Tok { kind: .Open, at: i, len: 1 })
+            i += 1
+            continue
+        }
+        if c == ']' { i = close_bracket(mut d, mut p, s, i); continue }
+        if c == '<' {
+            let (ok, end, url, email) = autolink(s, i)
+            if ok && o.links {
+                let k = d.add_link(if email { "mailto:$url" } else { own(url) }, "")
+                p.toks.push(Tok { kind: .Auto, at: i + 1, len: end - i - 2, n: k })
+                i = end
+                continue
+            }
+            let own_end = if d.exts.len() > 0 && o.html { node_tag_end(d, s, i) } else { i }
+            if own_end > i {
+                // The start of an element that ends in this text, or its end; one that does not end is left out.
+                let (name, _) = tag_name(s, i + 1)
+                let k: u32 = 0
+                if name.len() > 0 && i >= within {
+                    let empty = s.byte(own_end - 2) == '/'
+                    let (from, _) = if empty { (own_end, own_end) } else { tag_close(s, own_end, name) }
+                    if empty || from < s.len() { k = d.add_node(tag_ext(d, name), s[own_end..from], tag_attrs(own(s[i..own_end]))); within = from }
+                }
+                p.toks.push(Tok { kind: .Tag, at: i, len: own_end - i, n: k })
+                i = own_end
+                continue
+            }
+            let t = html_tag_end(s, i)
+            if t > i && o.html {
+                let k: u32 = 0
+                let (name, _) = tag_name(s, i + 1)
+                if name == "a" { let href = tag_attr(s[i..t], "href"); if href.len() > 0 && o.links { k = d.add_link(d.resolved(move href), tag_attr(s[i..t], "title")) } }
+                if name == "img" { k = d.add_link(d.resolved(tag_attr(s[i..t], "src")), tag_attr(s[i..t], "title")) }
+                p.toks.push(Tok { kind: .Tag, at: i, len: t - i, n: k })
+                i = t
+                continue
+            }
+            push_text(mut p, i, 1); i += 1; continue
+        }
+        if c == '&' {
+            let (_, len) = entity(s, i)
+            if len > 0 { p.toks.push(Tok { kind: .Entity, at: i, len }); i += len; continue }
+            push_text(mut p, i, 1); i += 1; continue
+        }
+        if c == '\n' {
+            // Spaces before a line's end go; two or more make a break.
+            let n = p.toks.len()
+            let hard = false
+            if n > 0 && p.toks[n - 1].kind == .Text {
+                let e = p.toks[n - 1].at + p.toks[n - 1].len
+                let k = e
+                while k > p.toks[n - 1].at && s.byte(k - 1) == ' ' { k -= 1 }
+                hard = e - k >= 2
+                p.toks[n - 1].len = k - p.toks[n - 1].at
+            }
+            p.toks.push(Tok { kind: if hard { .Break } else { .Soft }, at: i, len: 1 })
+            i += 1
+            while i < s.len() && s.byte(i) == ' ' { i += 1 }
+            continue
+        }
+        if c == '$' && o.math {
+            let (ok, from, to, end) = math_span(s, i)
+            if ok { p.toks.push(Tok { kind: .Math, at: from, len: to - from, n: (from - i).to_u32() }); i = end; continue }
+            push_text(mut p, i, run_of(s, i, '$')); i += run_of(s, i, '$'); continue
+        }
+        if d.exts.len() > 0 && (i == 0 || !is_alnum(char_before(s, i))) {
+            let (name, end, word) = prefixed(d, s, i)
+            if end > i {
+                let k = d.add_node(name, s[i..end], word)
+                p.toks.push(Tok { kind: .Custom, at: i, len: end - i, n: k })
+                i = end
+                continue
+            }
+        }
+        if (c == 'h' || c == 'w' || c == 'H' || c == 'W') && o.links {
+            let before = char_before(s, i)
+            if before == 0 || is_space(before) || before == '(' || before == '*' || before == '_' || before == '~' || is_cjk(before) {
+                let end = bare_url(s, i)
+                if end > i {
+                    let raw = s[i..end]
+                    let url = if raw.byte(0) == 'w' || raw.byte(0) == 'W' { "http://$raw" } else { own(raw) }
+                    let k = d.add_link(url, "")
+                    p.toks.push(Tok { kind: .Auto, at: i, len: end - i, n: k })
+                    i = end
+                    continue
+                }
+            }
+        }
+        let (_, n) = char_at(s, i)
+        push_text(mut p, i, n)
+        i += n
+    }
+}
+
+// Links
+
+/// The procedure for `]` at `i`: a link or image when the brackets and what follows make one. Answers where reading
+/// goes on.
+fn close_bracket(mut d: Doc, mut p: Inl, s: str, i: u64) -> u64 {
+    if p.brackets.len() == 0 { push_text(mut p, i, 1); return i + 1 }
+    let top = p.brackets.len() - 1
+    let o = p.brackets[top]
+    if p.toks[o].dead { p.brackets.truncate(top); push_text(mut p, i, 1); return i + 1 }
+    let image = p.toks[o].image
+    let inner: view str = s[p.toks[o].at + p.toks[o].len..i]
+    let ok = false
+    let url = ""
+    let title = ""
+    let next = i + 1
+    // Inline: `(destination "title")`.
+    if byte_at(s, i + 1) == '(' {
+        let k = skip_ws(s, i + 2)
+        let (dok, dest, after) = destination(s, k)
+        if dok {
+            let e = skip_ws(s, after)
+            let t = ""
+            if e > after && byte_at(s, e) != ')' {
+                let (tok, tt, tend) = link_title(s, e)
+                if tok { t = tt; e = skip_ws(s, tend) }
+            }
+            if byte_at(s, e) == ')' { ok = true; url = dest; title = t; next = e + 1 }
+        }
+    }
+    // By reference: `[label]`, `[]`, or the text itself.
+    if !ok {
+        let label = own(inner)
+        let after = i + 1
+        if byte_at(s, i + 1) == '[' {
+            let close = s.find_byte_from(i + 2) { b => b == ']' } ?? s.len()
+            if close < s.len() {
+                if close > i + 2 { label = own(s[i + 2..close]) }
+                after = close + 1
+            }
+        }
+        let key = fold_label(label)
+        for def in d.defs {
+            if def.label == key && key.len() > 0 && key.byte(0) != '^' { ok = true; url = own(def.url); title = own(def.title); next = after; break }
+        }
+    }
+    p.brackets.truncate(top)
+    if !ok { push_text(mut p, i, 1); return i + 1 }
+    let shown = if image { d.options.images } else { d.options.links }
+    let close = p.toks.len()
+    p.toks.push(Tok { kind: .Close, at: i, len: 0 })
+    if shown {
+        let k = d.add_link(d.resolved(move url), title)
+        p.toks[o].len = 0
+        let mark = if image { IMAGE } else { LINK }
+        p.evs.push(Ev { tok: o, close: false, mark, link: k })
+        p.evs.push(Ev { tok: close, close: true, mark, link: k })
+    } else if image {
+        // Its alt text shows.
+        p.toks[o].len = 0
+    } else { p.toks[o].len = 0 }
+    emphasis(mut p, o, true)
+    // No link inside a link.
+    if !image { for b in p.brackets { if !p.toks[b].image { p.toks[b].dead = true } } }
+    next
+}
+
+/// An autolink at `i` (`<https://…>`, `<a@b.c>`): whether there is one, where it ends, its URL and whether it is an
+/// e-mail address.
+fn autolink(s: str, i: u64) -> (bool, u64, str, bool) {
+    let k = i + 1
+    while k < s.len() && s.byte(k) != '>' && s.byte(k) != '<' && s.byte(k) != ' ' && s.byte(k) != '\n' { k += 1 }
+    if byte_at(s, k) != '>' || k == i + 1 { return (false, i, "", false) }
+    let body: view str = s[i + 1..k]
+    let colon = body.find(":") ?? body.len()
+    if colon >= 2 && colon <= 32 && colon < body.len() {
+        let scheme = true
+        for j in 0..colon { let c = body.byte(j); if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (j > 0 && ((c >= '0' && c <= '9') || c == '+' || c == '.' || c == '-'))) { scheme = false } }
+        if scheme { return (true, k + 1, own(body), false) }
+    }
+    let at = body.find("@") ?? body.len()
+    if at > 0 && at + 1 < body.len() && body[at + 1..body.len()].contains(".") && !body.contains("\\") { return (true, k + 1, own(body), true) }
+    (false, i, "", false)
+}
+
+/// The end of a bare URL at `i` (`https://…`, `http://…`, `www.…`), or `i`. It ends at white space, `<`, CJK text or
+/// a curly quote; punctuation at its end and a `)` it did not open are not part of it.
+fn bare_url(s: str, i: u64) -> u64 {
+    let rest: view str = s[i..s.len()]
+    let start: u64 = if folded_at(rest, 0, "https://") { 8 } else if folded_at(rest, 0, "http://") { 7 } else if folded_at(rest, 0, "www.") { 4 } else { 0 }
+    if start == 0 { return i }
+    let k = i + start
+    while k < s.len() {
+        let (c, n) = char_at(s, k)
+        if is_space(c) || c == '<' || is_cjk(c) || c == 0x201C || c == 0x201D || c == 0x2018 || c == 0x2019 { break }
+        k += n
+    }
+    // Trailing punctuation, and closing parentheses beyond those opened.
+    loop {
+        if k <= i + start { break }
+        let c = s.byte(k - 1)
+        if c == '?' || c == '!' || c == '.' || c == ',' || c == ':' || c == '*' || c == '_' || c == '~' || c == '\'' || c == '"' || c == ';' { k -= 1; continue }
+        if c == ')' {
+            let opened: u64 = 0
+            let closed: u64 = 0
+            for j in i..k { if s.byte(j) == '(' { opened += 1 }; if s.byte(j) == ')' { closed += 1 } }
+            if closed > opened { k -= 1; continue }
+        }
+        break
+    }
+    // A host needs a dot or more after the scheme.
+    let host: view str = s[i + start..k]
+    if host.len() == 0 || (start == 4 && !host.contains(".")) { return i }
+    k
+}
+
+/// Inline math at `i`: `$…$` or `$$…$$`, not opened before a space or a digit nor closed after a space. Answers
+/// whether there is one, its TeX's start and end, and where it ends.
+fn math_span(s: str, i: u64) -> (bool, u64, u64, u64) {
+    let n = run_of(s, i, '$')
+    if n > 2 { return (false, 0, 0, i) }
+    let from = i + n
+    let first = byte_at(s, from)
+    if first == 0 || first == ' ' || first == '\n' || (n == 1 && first >= '0' && first <= '9') { return (false, 0, 0, i) }
+    let k = from
+    while k < s.len() {
+        let c = s.byte(k)
+        if c == '\\' { k += 2; continue }
+        if c == '$' {
+            let m = run_of(s, k, '$')
+            let after = byte_at(s, k + m)
+            if m == n && s.byte(k - 1) != ' ' && !(n == 1 && after >= '0' && after <= '9') { return (true, from, k, k + m) }
+            k += m
+            continue
+        }
+        k += 1
+    }
+    (false, 0, 0, i)
+}
+
+// Footnotes
+
+fn note_known(d: Doc, label: str) -> bool {
+    let key = "^${fold_label(label)}"
+    for def in d.defs { if def.label == key { return true } }
+    false
+}
+
+/// The number of the footnote `label`, given at its first reference.
+fn note_ref(mut d: Doc, label: str) -> u32 {
+    let key = fold_label(label)
+    for n in d.notes { if n.label == key { return n.n } }
+    let n = (d.notes.len() + 1).to_u32()
+    d.notes.push(Note { label: key, n })
+    n
+}
+
+// Emphasis
+
+/// Pairs the delimiter runs after token `bottom` (all with `!inside`), as CommonMark's "process emphasis" does.
+fn emphasis(mut p: Inl, bottom: u64, inside: bool) {
+    let from = if inside { bottom + 1 } else { 0 }
+    let c = from
+    while c < p.toks.len() {
+        let t = p.toks[c]
+        if t.kind != .Delim || t.dead || !t.closes || t.count == 0 { c += 1; continue }
+        // The nearest opener that fits.
+        let o = c
+        let found = false
+        while o > from {
+            o -= 1
+            let k = p.toks[o]
+            if k.kind != .Delim || k.dead || !k.opens || k.count == 0 || k.ch != t.ch { continue }
+            let odd = (k.closes || t.opens) && (k.orig + t.orig) % 3 == 0 && !(k.orig % 3 == 0 && t.orig % 3 == 0)
+            if odd && t.ch != '~' { continue }
+            found = true
+            break
+        }
+        if !found {
+            if !t.opens { p.toks[c].dead = true }
+            c += 1
+            continue
+        }
+        let n: u64 = if t.ch == '~' { 2 } else if p.toks[o].count >= 2 && t.count >= 2 { 2 } else { 1 }
+        let mark = if t.ch == '~' { STRUCK } else if n == 2 { STRONG } else { EMPHASIS }
+        p.toks[o].count -= n
+        p.toks[c].count -= n
+        p.evs.push(Ev { tok: o, close: false, mark })
+        p.evs.push(Ev { tok: c, close: true, mark })
+        for j in o + 1..c { if p.toks[j].kind == .Delim { p.toks[j].dead = true } }
+        if p.toks[c].count == 0 { c += 1 }
+    }
+    if inside { for j in from..p.toks.len() { if p.toks[j].kind == .Delim { p.toks[j].dead = true } } }
+}
+
+// Writing
+
+fn flatten(mut d: Doc, p: Inl, s: str, i: u64) {
+    let o = out_open(d, false)
+    let e: u64 = 0
+    let image: u64 = 0
+    for t in 0..p.toks.len() {
+        while e < p.evs.len() && p.evs[e].tok == t && p.evs[e].close { apply(mut d, mut o, p.evs[e], mut image); e += 1 }
+        literal(mut d, mut o, p.toks[t], s, image > 0)
+        while e < p.evs.len() && p.evs[e].tok == t { apply(mut d, mut o, p.evs[e], mut image); e += 1 }
+    }
+    out_close(mut d, mut o, i)
+}
+
+fn apply(mut d: Doc, mut o: Out, ev: Ev, mut image: u64) {
+    if ev.mark == IMAGE {
+        // One in another's alt text is part of it.
+        if ev.close { if image > 0 { image -= 1 }; if image == 0 { out_image(mut d, mut o, 0, false) } } else { image += 1; if image == 1 { out_image(mut d, mut o, ev.link, true) } }
+        return
+    }
+    if image > 0 { return }
+    // A link in a custom node is only its words.
+    if ev.mark == LINK && o.marks & CUSTOM != 0 { return }
+    if ev.mark == LINK { out_mark(mut d, mut o, LINK, !ev.close); out_link(mut d, mut o, if ev.close { 0 } else { ev.link }); return }
+    out_mark(mut d, mut o, ev.mark, !ev.close)
+}
+
+fn literal(mut d: Doc, mut o: Out, t: Tok, s: str, image: bool) {
+    match t.kind {
+        .Text | .Esc => out_text(mut d, mut o, s[t.at..t.at + t.len])
+        .Open => if t.len > 0 { out_text(mut d, mut o, s[t.at..t.at + t.len]) }
+        .Close => {}
+        .Delim => { if t.count > 0 { out_text(mut d, mut o, s[t.at..t.at + t.count]) } }
+        .Entity => out_text(mut d, mut o, entity(s, t.at).0)
+        .Break => if !image { out_break(mut d, mut o) } else { out_text(mut d, mut o, " ") }
+        .Soft => out_text(mut d, mut o, if d.options.breaks && !image { "\n" } else { " " })
+        .Code => {
+            if !image { out_mark(mut d, mut o, CODE, true) }
+            out_text(mut d, mut o, code_text(own(s[t.at..t.at + t.len])))
+            if !image { out_mark(mut d, mut o, CODE, false) }
+        }
+        .Math => {
+            if !image { out_mark(mut d, mut o, MATH, true); if t.n == 2 { out_mark(mut d, mut o, WIDE, true) } }
+            out_text(mut d, mut o, s[t.at..t.at + t.len])
+            if !image { out_mark(mut d, mut o, MATH, false); if t.n == 2 { out_mark(mut d, mut o, WIDE, false) } }
+        }
+        .Auto => {
+            let link = !image && o.marks & CUSTOM == 0
+            if link { out_mark(mut d, mut o, LINK, true); out_link(mut d, mut o, t.n) }
+            out_text(mut d, mut o, s[t.at..t.at + t.len])
+            if link { out_mark(mut d, mut o, LINK, false); out_link(mut d, mut o, 0) }
+        }
+        .Note => {
+            if image { return }
+            let label = fold_label(s[t.at..t.at + t.len])
+            let k = d.add_link("#footnote-$label", "")
+            out_mark(mut d, mut o, NOTE, true); out_link(mut d, mut o, k)
+            out_text(mut d, mut o, "${t.n}")
+            out_mark(mut d, mut o, NOTE, false); out_link(mut d, mut o, 0)
+        }
+        .Tag => if !image { inline_tag(mut d, mut o, s[t.at..t.at + t.len], t.n) }
+        .Custom => {
+            let node = !image && out_node(mut d, mut o, t.n)
+            out_text(mut d, mut o, own(s[t.at..t.at + t.len]).replace("\n", " "))
+            if node { out_node_end(mut d, mut o) }
+        }
+    }
+}
+
+/// A code span's text: line ends as spaces, one space at each end gone when both have one.
+fn code_text(s: str) -> str {
+    let t = s.replace("\n", " ")
+    if t.len() >= 2 && t.byte(0) == ' ' && t.byte(t.len() - 1) == ' ' && t.trim().len() > 0 { return own(t[1..t.len() - 1]) }
+    t
+}
+
+// Entities
+
+/// What the entity at `i` stands for (`&amp;`, `&#123;`, `&#x1F600;`, any of HTML's names) and its length, or a
+/// length of 0.
+fn entity(s: str, i: u64) -> (str, u64) {
+    let semi = s.find_byte_from(i + 1) { c => c == ';' || c == ' ' || c == '&' || c == '\n' } ?? s.len()
+    if semi >= s.len() || s.byte(semi) != ';' || semi == i + 1 || semi - i > 40 { return ("", 0) }
+    let body: view str = s[i + 1..semi]
+    if body.byte(0) == '#' {
+        let hex = body.len() > 1 && (body.byte(1) == 'x' || body.byte(1) == 'X')
+        let n: u64 = 0
+        let k: u64 = if hex { 2 } else { 1 }
+        if k >= body.len() || body.len() - k > 7 { return ("", 0) }
+        while k < body.len() {
+            let c = body.byte(k)
+            let v: u64 = if c >= '0' && c <= '9' { (c - '0').to_u64() } else if hex && c >= 'a' && c <= 'f' { (c - 'a').to_u64() + 10 } else if hex && c >= 'A' && c <= 'F' { (c - 'A').to_u64() + 10 } else { return ("", 0) }
+            n = n * (if hex { 16 } else { 10 }) + v
+            k += 1
+        }
+        let ch: u32 = if n == 0 || n > 0x10FFFF || (n >= 0xD800 && n <= 0xDFFF) { 0xFFFD } else { n.to_u32() }
+        return (std.text.from_scalar(ch), semi + 1 - i)
+    }
+    let t = entity_named(own(body))
+    if t.len() == 0 { return ("", 0) }
+    (t, semi + 1 - i)
+}

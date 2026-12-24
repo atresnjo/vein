@@ -1,0 +1,369 @@
+/// Writes base/math_font.blood, what Vein's formulas know of the system's STIX Two Math: its MATH table's constants,
+/// the boxes of the glyphs they use, and the bigger variants and pieces of those that grow. From the root of the
+/// repository: `blood run math_font.main`. Run it again after adding a character to base/math_tex.blood or
+/// base/math_box.blood.
+namespace math_font
+
+/// What of Core Text this reads the font with. References are addresses; it lets them go when it ends.
+extern service T {
+    fn CFStringCreateWithCString(allocator: u64, text: std.ffi.CStr, encoding: u32) -> u64 = "CFStringCreateWithCString";
+    fn CFStringGetLength(s: u64) -> i64 = "CFStringGetLength";
+    fn CFStringGetCString(s: u64, @ptr mut buffer: [u8], size: i64, encoding: u32) -> bool = "CFStringGetCString";
+    fn CFDataGetLength(d: u64) -> i64 = "CFDataGetLength";
+    fn CFDataGetBytes(d: u64, move range: Range, @ptr mut buffer: [u8]) = "CFDataGetBytes";
+    fn CTFontCreateWithName(name: u64, size: f64, matrix: u64) -> u64 = "CTFontCreateWithName";
+    fn CTFontCopyFamilyName(font: u64) -> u64 = "CTFontCopyFamilyName";
+    fn CTFontCopyGraphicsFont(font: u64, attributes: u64) -> u64 = "CTFontCopyGraphicsFont";
+    fn CTFontCopyName(font: u64, key: u64) -> u64 = "CTFontCopyName";
+    fn CTFontCopyTable(font: u64, tag: u32, options: u32) -> u64 = "CTFontCopyTable";
+    fn CTFontGetGlyphsForCharacters(font: u64, @ptr characters: Option<[u16]>, @ptr mut glyphs: [u16], count: i64) -> bool = "CTFontGetGlyphsForCharacters";
+    fn CTFontGetAdvancesForGlyphs(font: u64, orientation: u32, @ptr glyphs: Option<[u16]>, @ptr mut advances: [Size], count: i64) -> f64 = "CTFontGetAdvancesForGlyphs";
+    fn CTFontGetBoundingRectsForGlyphs(font: u64, orientation: u32, @ptr glyphs: Option<[u16]>, @ptr mut rects: [Rect], count: i64) -> Rect = "CTFontGetBoundingRectsForGlyphs";
+    fn CGFontCopyGlyphNameForGlyph(font: u64, glyph: u16) -> u64 = "CGFontCopyGlyphNameForGlyph";
+    fn CGRectIsNull(move r: Rect) -> bool = "CGRectIsNull";
+    fn CGRectIsInfinite(move r: Rect) -> bool = "CGRectIsInfinite";
+    fn CGRectGetMaxY(move r: Rect) -> f64 = "CGRectGetMaxY";
+    fn CGRectGetMinY(move r: Rect) -> f64 = "CGRectGetMinY";
+    fn CGRectGetMidX(move r: Rect) -> f64 = "CGRectGetMidX";
+    @c_symbol("kCTFontVersionNameKey") fn at_version_key() -> std.ffi.Ptr<u64>;
+}
+
+@derive(Copy) @repr(C) struct Range { at: i64, len: i64 }
+@derive(Copy) @repr(C) struct Size { w: f64, h: f64 }
+@derive(Copy) @repr(C) struct Rect { x: f64, y: f64, w: f64, h: f64 }
+
+const UTF8: u32 = 0x0800_0100
+const HORIZONTAL: u32 = 1
+const PATH: str = "base/math_font.blood"
+
+pub fn main() -> u8 {
+    provide { std.Unsafe } { provide { T } { provide { std.sys.Host } {
+        let said = run()
+        if said.starts_with("math_font: ") { std.sys.Stdio.eprintln(said); return 1 }
+        let line = std.bytes.Bytes.new()
+        line.push_str("$said\n")
+        try { std.sys.Stdio.write_out(line.view_of())? } catch { std.sys.IoError { .. } => {} }
+        0
+    } } }
+}
+
+/// A Core Foundation string as text; empty for none.
+fn text(s: u64) -> str needs { T, std.Unsafe } {
+    if s == 0 { return "" }
+    let size = T.CFStringGetLength(s) * 4 + 1
+    let buf: Vec<u8> = Vec.filled(size.to_u64(), 0u8)
+    if !T.CFStringGetCString(s, mut buf, size, UTF8) { return "" }
+    let n: u64 = 0
+    while n < buf.len() && buf[n] != 0 { n += 1 }
+    std.text.from_utf8_slice(buf.view_of()[..n]) catch { _ => "" }
+}
+
+/// The font's tables are big-endian.
+fn u16_at(m: Vec<u8>, at: u64) -> u64 { m[at].to_u64() << 8 | m[at + 1].to_u64() }
+fn i16_at(m: Vec<u8>, at: u64) -> i64 { let v = u16_at(m, at).to_i64(); if v >= 0x8000 { v - 0x10000 } else { v } }
+
+fn hex(v: u64) -> str {
+    if v == 0 { return "0" }
+    let digits: [u8; 16] = [48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 65, 66, 67, 68, 69, 70]
+    let b = std.bytes.Bytes.new()
+    let shift: u64 = 64
+    let started = false
+    while shift > 0 {
+        shift -= 4
+        let d = (v >> shift) & 15
+        if d != 0 { started = true }
+        if started { b.push_byte(digits[d]) }
+    }
+    b.to_str() catch { _ => "" }
+}
+
+/// The glyphs so far, the place of each glyph among them (-1 for none) and the character of each (0 for none).
+struct Glyphs { priv list: Vec<u16>, priv index: Vec<i64>, priv chars: Vec<u32> }
+
+fn add(mut gs: Glyphs, g: u16) -> u64 {
+    let i = gs.index[g.to_u64()]
+    if i >= 0 { return i.to_u64() }
+    gs.index[g.to_u64()] = gs.list.len().to_i64()
+    gs.list.push(g)
+    gs.chars.push(0)
+    gs.list.len() - 1
+}
+
+fn coverage(m: Vec<u8>, at: u64) -> Vec<u16> {
+    let out: Vec<u16> = Vec.new()
+    if u16_at(m, at) == 1 { for k in 0..u16_at(m, at + 2) { out.push(u16_at(m, at + 4 + 2 * k).to_u16()) } }
+    else {
+        for k in 0..u16_at(m, at + 2) {
+            let r = at + 4 + 6 * k
+            for g in u16_at(m, r)..(u16_at(m, r + 2) + 1) { out.push(g.to_u16()) }
+        }
+    }
+    out
+}
+
+fn values(m: Vec<u8>, at: u64) -> Map<u64, i64> {
+    let out: Map<u64, i64> = Map.new()
+    let cov = coverage(m, at + u16_at(m, at))
+    for k in 0..cov.len() { out.insert(cov[k].to_u64(), i16_at(m, at + 4 + 4 * k)) }
+    out
+}
+
+/// The constructions of one direction, unsorted: a glyph's place, the range of its variants and of its packed pieces,
+/// and its italic correction.
+struct Grow { priv base: Vec<u64>, priv from: Vec<u64>, priv to: Vec<u64>, priv parts_from: Vec<u64>, priv parts_to: Vec<u64>, priv italic: Vec<i64>, priv variants: Vec<u64>, priv parts: Vec<u64> }
+
+fn constructions(m: Vec<u8>, mut gs: Glyphs, var_at: u64, cov_at: u64, count: u64, offsets: u64, base: u64) -> Grow {
+    let out = Grow { base: Vec.new(), from: Vec.new(), to: Vec.new(), parts_from: Vec.new(), parts_to: Vec.new(), italic: Vec.new(), variants: Vec.new(), parts: Vec.new() }
+    let cov = coverage(m, var_at + cov_at)
+    for k in 0..count {
+        let i = gs.index[cov[k].to_u64()]
+        if i < 0 || i.to_u64() >= base { continue }
+        let at = var_at + u16_at(m, offsets + 2 * k)
+        out.base.push(i.to_u64())
+        out.from.push(out.variants.len())
+        for v in 0..u16_at(m, at + 2) { out.variants.push(add(mut gs, u16_at(m, at + 4 + 4 * v).to_u16())) }
+        out.to.push(out.variants.len())
+        out.parts_from.push(out.parts.len())
+        let italic: i64 = 0
+        if u16_at(m, at) != 0 {
+            let a = at + u16_at(m, at)
+            italic = i16_at(m, a)
+            for p in 0..u16_at(m, a + 4) {
+                let r = a + 6 + 10 * p
+                let g = add(mut gs, u16_at(m, r).to_u16())
+                let repeats: u64 = if u16_at(m, r + 8) & 1 != 0 { 1 << 63 } else { 0 }
+                out.parts.push(g | u16_at(m, r + 2) << 16 | u16_at(m, r + 4) << 32 | (u16_at(m, r + 6) & 0x7FFF) << 48 | repeats)
+            }
+        }
+        out.parts_to.push(out.parts.len())
+        out.italic.push(italic)
+    }
+    out
+}
+
+/// A string literal of Blood.
+fn blood(chars: Vec<u32>) -> str {
+    let o = std.bytes.Bytes.new()
+    o.push_byte(34)
+    for u in chars {
+        if u == 36 { o.push_str("$$$$") }
+        else if u == 34 || u == 92 { o.push_byte(92); o.push_byte(u.to_u8()) }
+        else if u < 0x20 || u > 0x7E { o.push_str("\\u{"); o.push_str(hex(u.to_u64())); o.push_str("}") }
+        else { o.push_byte(u.to_u8()) }
+    }
+    o.push_byte(34)
+    o.to_str() catch { _ => "" }
+}
+
+/// Items, `per` on each line.
+fn list(xs: Vec<str>, per: u64) -> str {
+    let out = ""
+    let k: u64 = 0
+    while k < xs.len() {
+        if k > 0 { out.push(",\n") }
+        out.push("    ")
+        let end = std.num.min(k + per, xs.len())
+        for j in k..end { if j > k { out.push(", ") }; out.push(xs[j]) }
+        k = end
+    }
+    out
+}
+fn ints(xs: Vec<i64>) -> Vec<str> { let o: Vec<str> = Vec.new(); for x in xs { o.push("$x") }; o }
+fn nats(xs: Vec<u64>) -> Vec<str> { let o: Vec<str> = Vec.new(); for x in xs { o.push("$x") }; o }
+
+fn table(cs: Grow, tag: str, what: str) -> str {
+    // Sorted by their glyph's place, which no two share.
+    let order: Vec<u64> = Vec.new()
+    let most: u64 = 0
+    for b in cs.base { if b + 1 > most { most = b + 1 } }
+    let at_base: Vec<i64> = Vec.filled(most, -1i64)
+    for k in 0..cs.base.len() { at_base[cs.base[k]] = k.to_i64() }
+    for b in 0..most { if at_base[b] >= 0 { order.push(at_base[b].to_u64()) } }
+    let bases: Vec<u64> = Vec.new()
+    let at: Vec<u64> = [0]
+    let list_: Vec<u64> = Vec.new()
+    let p_at: Vec<u64> = [0]
+    let parts: Vec<str> = Vec.new()
+    let italic: Vec<i64> = Vec.new()
+    for k in order {
+        bases.push(cs.base[k])
+        for v in cs.from[k]..cs.to[k] { list_.push(cs.variants[v]) }
+        at.push(list_.len())
+        for p in cs.parts_from[k]..cs.parts_to[k] { parts.push("0x${hex(cs.parts[p])}") }
+        p_at.push(parts.len())
+        italic.push(cs.italic[k])
+    }
+    let n = order.len()
+    let o = "/// The glyphs that grow $what, sorted; the bigger variants of the k-th are ${tag}_LIST[${tag}_AT[k]..${tag}_AT[k + 1]],\n"
+    o.push("/// smallest first, and its pieces ${tag}_PARTS[${tag}_PARTS_AT[k]..${tag}_PARTS_AT[k + 1]], with its italic correction in\n")
+    o.push("/// ${tag}_ITALIC. A piece is its glyph, the lengths of its connectors at its start and end and its full advance, 16 bits\n")
+    o.push("/// each, and in the highest bit whether it repeats.\n")
+    o.push("const ${tag}_BASE: [u32; $n] = [\n${list(nats(bases), 16)}\n]\n")
+    o.push("const ${tag}_AT: [u32; ${at.len()}] = [\n${list(nats(at), 16)}\n]\n")
+    o.push("const ${tag}_LIST: [u32; ${list_.len()}] = [\n${list(nats(list_), 16)}\n]\n")
+    o.push("const ${tag}_PARTS_AT: [u32; ${p_at.len()}] = [\n${list(nats(p_at), 16)}\n]\n")
+    o.push("const ${tag}_PARTS: [u64; ${parts.len()}] = [\n${list(parts, 6)}\n]\n")
+    o.push("const ${tag}_ITALIC: [i32; $n] = [\n${list(ints(italic), 16)}\n]\n")
+    o
+}
+
+fn is_hex(b: u8) -> bool { (b >= 48 && b <= 57) || (b >= 65 && b <= 70) }
+fn is_letter(b: u8) -> bool { (b >= 65 && b <= 90) || (b >= 97 && b <= 122) }
+
+/// Every character math_tex.blood and math_box.blood name: `"name 2A3D b"` entries and `0x…` numbers.
+fn named(sources: str, mut codes: Vec<bool>) {
+    let n = sources.len()
+    let i: u64 = 0
+    while i < n {
+        let from: u64 = 0
+        let to: u64 = 0
+        let end: u64 = 0
+        if sources.byte(i) == 34 {
+            let j = i + 1
+            while j < n && is_letter(sources.byte(j)) { j += 1 }
+            if j > i + 1 && j < n && sources.byte(j) == 32 {
+                let k = j + 1
+                while k < n && is_hex(sources.byte(k)) { k += 1 }
+                let len = k - (j + 1)
+                if len >= 2 && len <= 5 && k + 2 < n && sources.byte(k) == 32 && sources.byte(k + 1) >= 97 && sources.byte(k + 1) <= 122 && sources.byte(k + 2) == 34 {
+                    from = j + 1
+                    to = k
+                    end = k + 3
+                }
+            }
+        }
+        if to == 0 && i + 1 < n && sources.byte(i) == 48 && sources.byte(i + 1) == 120 {
+            let k = i + 2
+            while k < n && k < i + 11 && (is_hex(sources.byte(k)) || sources.byte(k) == 95) { k += 1 }
+            if k - (i + 2) >= 3 { from = i + 2; to = k; end = k }
+        }
+        if to == 0 { i += 1; continue }
+        let v: u64 = 0
+        let digits: u64 = 0
+        for p in from..to {
+            let b = sources.byte(p)
+            if b == 95 { continue }
+            v = v * 16 + (if b <= 57 { b - 48 } else { b - 55 }).to_u64()
+            digits += 1
+        }
+        if digits == 0 || v > 0xFFFF_FFFF { v = 0 }
+        let two: [u64; 2] = [v, v & 0xFF_FFFF]
+        for c in two { if c >= 0x20 && c <= 0x10_FFFF { codes[c] = true } }
+        // The next search starts where this match ends.
+        i = end
+    }
+}
+
+/// Writes the file and says what it wrote, or what went wrong after "math_font: ".
+fn run() -> str needs { T, std.Unsafe, std.sys.Fs } {
+    let font = T.CTFontCreateWithName(T.CFStringCreateWithCString(0, c"STIXTwoMath-Regular", UTF8), 1000.0, 0)
+    if text(T.CTFontCopyFamilyName(font)) != "STIX Two Math" { return "math_font: STIX Two Math is not installed" }
+    let cg = T.CTFontCopyGraphicsFont(font, 0)
+    let version_name = T.CTFontCopyName(font, T.at_version_key().read())
+    let version = if version_name == 0 { "?" } else { text(version_name) }
+    let data = T.CTFontCopyTable(font, 0x4D41_5448, 0)
+    if data == 0 { return "math_font: no MATH table" }
+    let size = T.CFDataGetLength(data)
+    let m: Vec<u8> = Vec.filled(size.to_u64(), 0u8)
+    T.CFDataGetBytes(data, Range { at: 0, len: size }, mut m)
+
+    // Which characters: letters, digits and marks of the alphabets formulas use, and every one math_tex.blood and math_box.blood name.
+    let codes: Vec<bool> = Vec.filled(0x11_0000, false)
+    let ranges: [u64; 26] = [0x20, 0x7E, 0xA0, 0x24F, 0x2C6, 0x2DD, 0x300, 0x36F, 0x386, 0x3F6, 0x400, 0x52F, 0x1E00, 0x1EFF,
+        0x2010, 0x2027, 0x20AC, 0x20AC, 0x20D0, 0x20EF, 0x2032, 0x2037, 0x2100, 0x214F, 0x1D400, 0x1D7FF]
+    for r in 0..13u64 { for c in ranges[2 * r]..(ranges[2 * r + 1] + 1) { codes[c] = true } }
+    let sources = ""
+    sources.push(std.sys.Fs.read_text("base/math_tex.blood") catch { _ => "" })
+    sources.push(std.sys.Fs.read_text("base/math_box.blood") catch { _ => "" })
+    named(sources, mut codes)
+
+    // Glyphs of those characters, then those their constructions add.
+    let gs = Glyphs { list: Vec.new(), index: Vec.filled(0x1_0000, -1i64), chars: Vec.new() }
+    let mapped_code: Vec<u64> = Vec.new()
+    let mapped_glyph: Vec<u64> = Vec.new()
+    for c in 0..0x11_0000u64 {
+        // A surrogate is no character.
+        if !codes[c] || (c >= 0xD800 && c <= 0xDFFF) { continue }
+        let units: Vec<u16> = if c < 0x1_0000 { [c.to_u16()] } else { [(0xD800 + ((c - 0x1_0000) >> 10)).to_u16(), (0xDC00 + ((c - 0x1_0000) & 0x3FF)).to_u16()] }
+        let got: Vec<u16> = Vec.filled(units.len(), 0u16)
+        if !T.CTFontGetGlyphsForCharacters(font, .Some(units[..]), mut got, units.len().to_i64()) || got[0] == 0 { continue }
+        let i = add(mut gs, got[0])
+        if gs.chars[i] == 0 { gs.chars[i] = c.to_u32() }
+        mapped_code.push(c)
+        mapped_glyph.push(i)
+    }
+    let base = gs.list.len()
+
+    // Constants: two percents, two heights, 51 values and a percent.
+    let k_at = u16_at(m, 4)
+    let constants: Vec<i64> = [i16_at(m, k_at), i16_at(m, k_at + 2), u16_at(m, k_at + 4).to_i64(), u16_at(m, k_at + 6).to_i64()]
+    for k in 0..51u64 { constants.push(i16_at(m, k_at + 8 + 4 * k)) }
+    constants.push(i16_at(m, k_at + 8 + 4 * 51))
+
+    let info_at = u16_at(m, 6)
+    let italic = values(m, info_at + u16_at(m, info_at))
+    let accent = values(m, info_at + u16_at(m, info_at + 2))
+
+    let var_at = u16_at(m, 8)
+    let overlap = u16_at(m, var_at)
+    let v_count = u16_at(m, var_at + 6)
+    let h_count = u16_at(m, var_at + 8)
+    let vertical = constructions(m, mut gs, var_at, u16_at(m, var_at + 2), v_count, var_at + 10, base)
+    let horizontal = constructions(m, mut gs, var_at, u16_at(m, var_at + 4), h_count, var_at + 10 + 2 * v_count, base)
+
+    let n = gs.list.len()
+    let advances: Vec<Size> = Vec.filled(n, Size { w: 0.0, h: 0.0 })
+    let boxes: Vec<Rect> = Vec.filled(n, Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 })
+    let _ = T.CTFontGetAdvancesForGlyphs(font, HORIZONTAL, .Some(gs.list[..]), mut advances, n.to_i64())
+    let _ = T.CTFontGetBoundingRectsForGlyphs(font, HORIZONTAL, .Some(gs.list[..]), mut boxes, n.to_i64())
+
+    let metrics: Vec<str> = Vec.new()
+    let accents: Vec<str> = Vec.new()
+    let names: Vec<str> = Vec.new()
+    for i in 0..n {
+        let g = gs.list[i].to_u64()
+        let b = if T.CGRectIsNull(boxes[i]) || T.CGRectIsInfinite(boxes[i]) { Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 } } else { boxes[i] }
+        let w = std.f64.round(advances[i].w).to_i64()
+        let h = std.f64.round(T.CGRectGetMaxY(b)).to_i64()
+        let d = std.f64.round(-T.CGRectGetMinY(b)).to_i64()
+        let ic = italic.lookup(g) ?? 0
+        let packed = (w & 0xFFFF).to_u64() | ((h + 0x8000) & 0xFFFF).to_u64() << 16 | ((d + 0x8000) & 0xFFFF).to_u64() << 32 | ((ic + 0x8000) & 0xFFFF).to_u64() << 48
+        metrics.push("0x${hex(packed)}")
+        let mid = if T.CGRectIsNull(boxes[i]) { 0.0 } else { T.CGRectGetMidX(boxes[i]) }
+        let a = accent.lookup(g) ?? std.f64.round(mid).to_i64()
+        accents.push("$a")
+        let scalars: Vec<u32> = Vec.new()
+        if gs.chars[i] != 0 { scalars.push(gs.chars[i]) }
+        else {
+            let glyph_name = text(T.CGFontCopyGlyphNameForGlyph(cg, gs.list[i]))
+            for u in glyph_name.chars() { let x: u32 = u; scalars.push(x) }
+        }
+        names.push(blood(scalars))
+    }
+    let code_names: Vec<str> = Vec.new()
+    for c in mapped_code { code_names.push("0x${hex(c)}") }
+
+    let shown = version.replace("Version ", "").split(";")[0].clone()
+    let out = "/// What formulas know of STIX Two Math, written by tools/math_font from the system's font, version\n"
+    out.push("/// $shown: the constants of its MATH table and the boxes of its glyphs, in thousandths of an em. The host draws a glyph by\n")
+    out.push("/// its character, or one without by its name.\nnamespace base.math\n\n")
+    out.push("/// The MATH table's constants, in its order (`K_*` in math_box.blood).\n")
+    out.push("const CONSTANTS: [i32; ${constants.len()}] = [\n${list(ints(constants), 16)}\n]\n")
+    out.push("/// How far the pieces of a glyph that grows overlap at least.\nconst MIN_OVERLAP: i32 = $overlap\n\n")
+    out.push("/// The characters with a glyph, sorted; the k-th is glyph CODE_GLYPH[k].\n")
+    out.push("const CODES: [u32; ${mapped_code.len()}] = [\n${list(code_names, 12)}\n]\n")
+    out.push("const CODE_GLYPH: [u32; ${mapped_glyph.len()}] = [\n${list(nats(mapped_glyph), 16)}\n]\n")
+    out.push("/// Of every glyph: its advance, how far it reaches above and below the baseline (each plus 0x8000), and its italic\n")
+    out.push("/// correction (plus 0x8000), 16 bits each from the lowest.\n")
+    out.push("const METRICS: [u64; $n] = [\n${list(metrics, 6)}\n]\n")
+    out.push("/// Where an accent above a glyph centers on it: the font's place, or the middle of its ink.\n")
+    out.push("const ACCENT_AT: [i32; $n] = [\n${list(accents, 20)}\n]\n")
+    out.push("/// What the host draws: the character of a glyph, or the name of one without.\n")
+    out.push("const NAMES: [str; $n] = [\n${list(names, 10)}\n]\n\n")
+    out.push(table(vertical, "V", "taller"))
+    out.push(table(horizontal, "H", "wider"))
+    let bytes = std.bytes.Bytes.new()
+    bytes.push_str(out)
+    try { std.sys.Fs.write(PATH, bytes.into_vec())? } catch { std.sys.IoError { .. } => { return "math_font: ${PATH} not written" } }
+    "$n glyphs, ${mapped_code.len()} characters, ${vertical.base.len()} taller, ${horizontal.base.len()} wider, $version"
+}

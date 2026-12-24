@@ -1,0 +1,378 @@
+/// The focus on iOS: which views take it, Tab with a hardware keyboard, the focus system's highlight, traps, and the
+/// software keyboard only for what asks for text.
+namespace host.ios.focus
+
+/// How a view takes the focus, and whether it has it now, by the keyboard or not.
+@derive(Copy) struct Focus { priv declared: bool, priv stop: bool, priv trap: bool, priv pending: bool, priv active: bool, priv keyboard: bool, priv tap: objc.Strong }
+const FOCUS: objc.Kind<Focus> = objc.kind("VeinFocus")
+const FOCI: objc.Side<objc.Strong> = objc.side("ios.focus.focus")
+
+@derive(Copy) struct Typing { priv none: u64 }
+const TYPING: objc.Kind<Typing> = objc.kind("VeinTyping")
+
+/// What the facet of focus asked, for after the batch.
+@derive(Copy) struct Asked { priv view: objc.Strong, priv focus: objc.Strong }
+
+pub fn load() needs { host.ios.All, std.Unsafe } {
+    let c = FOCUS.begin(c"VeinFocus", objc.NSObject())
+    objc.adopt(c, c"UIGestureRecognizerDelegate")
+    objc.Add.boo(c, c"gestureRecognizer:shouldReceiveTouch:", { _, _, g, touch => receives(g, touch) })
+    objc.Add.vo(c, c"tapped:", { _, _, g => touch_focus(ios.UIKit.view_(g)) })
+    FOCUS.done(c)
+    // Only a node that actually asks for typed characters opens the software keyboard.
+    let t = TYPING.begin(c"VeinTyping", ios.UIView())
+    objc.adopt(t, c"UIKeyInput")
+    objc.Add.b(t, c"canBecomeFirstResponder", { _, _ => true })
+    objc.Add.b(t, c"hasText", { _, _ => true })
+    objc.Add.i(t, c"keyboardType q@:", { me, _ => host.ios.C.VeinKeypadOf(ios.UIKit.superview(me)) })
+    objc.Add.vo(t, c"insertText:", { me, _, text => host.ios.keys.type_(ios.UIKit.superview(me), text) })
+    objc.Add.v(t, c"deleteBackward", { me, _ => host.ios.keys.type_(ios.UIKit.superview(me), .None) })
+    objc.Add.b(t, c"resignFirstResponder", { me, _ => typing_resigns(me) })
+    TYPING.done(t)
+    // What a category gave VeinBox.
+    let b = objc.cls(c"VeinBox")
+    objc.Add.b(b, c"canBecomeFocused", { me, _ => ios.UIKit.is_enabled(me) && stop(me) })
+    objc.Add.b(b, c"canBecomeFirstResponder", { me, _ => ios.UIKit.is_enabled(me) && takes_focus(me) })
+    objc.Add.b(b, c"becomeFirstResponder", { me, _ => become(me) })
+    objc.Add.b(b, c"resignFirstResponder", { me, _ => resign(me) })
+    objc.Add.v(b, c"didMoveToWindow", { me, _ => moved(me) })
+    objc.Add.bo(b, c"shouldUpdateFocusInContext:", { me, _, context => should_update(me, context) })
+    objc.Add.voo(b, c"didUpdateFocusInContext:withAnimationCoordinator:", { me, _, context, coordinator => updated(me, context, coordinator) })
+    // Fields and areas take the keyboard by themselves.
+    let center = apple.Foundation.default_center(apple.NSNotificationCenter())
+    for name in [ios.UITextFieldTextDidBeginEditingNotification(), ios.UITextFieldTextDidEndEditingNotification(), ios.UITextViewTextDidBeginEditingNotification(), ios.UITextViewTextDidEndEditingNotification()] {
+        let _ = apple.Foundation.add_observer_for_name_object_queue_using_block(center, name, .None, .None, objc.many(objc.Many.vo({ _ => host.C.VeinFocusMoved() })))
+    }
+    // After the batch, when what closes with it has given the focus back.
+    host.C.VeinOnCall(objc.lit(c"tab"), objc.many(host.Make.vkd({ _, move a => tab_call(a) })))
+    host.C.VeinOnFacet(3, objc.many(host.Make.vkod({ slot, _, move r => facet(slot, r) })))
+}
+
+fn box_class() -> objc.Id needs { host.ios.All, std.Unsafe } {
+    let .Some(c) = objc.cls(c"VeinBox") else { objc.halt("ios.focus: no class VeinBox"); return box_class() }
+    c
+}
+
+fn focus(v: Option<objc.Id>) -> Option<objc.Id> needs { host.ios.All, std.Unsafe } {
+    if v is .None { return .None }
+    if FOCI.find(v) is .Some(f) { f.get() } else { .None }
+}
+fn fs(f: Option<objc.Id>) -> Focus needs { host.ios.All, std.Unsafe } {
+    if f is .None { Focus { declared: false, stop: false, trap: false, pending: false, active: false, keyboard: false, tap: objc.strong(.None) } } else { FOCUS.state(f) }
+}
+fn make_focus(v: Option<objc.Id>) -> Option<objc.Id> needs { host.ios.All, std.Unsafe } {
+    let f = focus(v)
+    if f is .None && !(v is .None) {
+        f = FOCUS.make()
+        let held = objc.strong(f)
+        FOCI.edit(v, { mut h => h = held })
+    }
+    f
+}
+fn is_box(v: Option<objc.Id>) -> bool needs { host.ios.All, std.Unsafe } { objc.is_kind(v, objc.cls(c"VeinBox")) }
+fn control(v: Option<objc.Id>) -> bool needs { host.ios.All, std.Unsafe } { is_box(v) && host.Own.paint(v).flags & host.F_PRESS != 0 }
+fn slot(v: Option<objc.Id>) -> u32 needs { host.ios.All } { ios.UIKit.tag(v).to_u32() }
+fn bit(role: u32) -> u64 { 1u64 << role.to_u64() }
+
+@export("VeinTakesFocus") pub fn takes_focus_c(v: Option<objc.Id>) -> bool {
+    provide { std.Unsafe } { provide { host.ios.All } { takes_focus(v) } }
+}
+pub fn takes_focus(v: Option<objc.Id>) -> bool needs { host.ios.All, std.Unsafe } { fs(focus(v)).declared || host.ios.keys.has_keys(v) || control(v) }
+
+/// What has the focus for the row `v`: a list box, a tree or a table, whose keys go from row to row.
+fn keeper(v: Option<objc.Id>) -> Option<objc.Id> needs { host.ios.All, std.Unsafe } {
+    let rows = bit(host.R_OPTION) | bit(host.R_TREE_ITEM) | bit(host.R_ROW) | bit(host.R_CELL)
+    if fs(focus(v)).declared || bit(host.C.VeinRoleOf(v)) & rows == 0 { return .None }
+    let holders = bit(host.R_LIST_BOX) | bit(host.R_LIST) | bit(host.R_TREE) | bit(host.R_TABLE) | bit(host.R_GRID)
+    let p = ios.UIKit.superview(v)
+    while !(p is .None) {
+        if fs(focus(p)).declared && bit(host.C.VeinRoleOf(p)) & holders != 0 { return if ios.UIKit.can_become_first_responder(p) { p } else { .None } }
+        p = ios.UIKit.superview(p)
+    }
+    .None
+}
+fn stop(v: Option<objc.Id>) -> bool needs { host.ios.All, std.Unsafe } {
+    let f = fs(focus(v))
+    if f.declared { return f.stop }
+    (control(v) && keeper(v) is .None) || objc.is_kind(v, ios.UITextField()) || (objc.is_kind(v, ios.UITextView()) && ios.UIKit.is_editable(v))
+}
+fn report(v: Option<objc.Id>, active: bool, keyboard: bool) needs { host.ios.All, std.Unsafe } {
+    if v is .None { return }
+    let f = make_focus(v)
+    let was = fs(f)
+    let change = was.active != active
+    let by_keys = active && keyboard
+    FOCUS.edit(f, { mut s => s.active = active; s.keyboard = by_keys })
+    host.ios.C.VeinFocusLook(v, by_keys)
+    if !active { host.ios.C.VeinDown(v, false) }
+    if change { host.C.VeinFocusMoved() }
+    if change && active { host.shared.inside.focus_inside() } // the containers around it first
+    if change && was.declared && host.C.VeinViewAt(slot(v)) == v { host.C.VeinEmit(slot(v), 1, if !active { 0.0 } else if keyboard { 2.0 } else { 1.0 }, .None) }
+}
+
+pub fn has_focus(v: Option<objc.Id>) -> bool needs { host.ios.All, std.Unsafe } { fs(focus(v)).active }
+
+@export("VeinKeyboard") pub fn keyboard_c(v: Option<objc.Id>) {
+    provide { std.Unsafe } { provide { host.ios.All } { keyboard(v) } }
+}
+pub fn keyboard(v: Option<objc.Id>) needs { host.ios.All, std.Unsafe } {
+    let f = fs(focus(v))
+    if f.active && !f.keyboard { report(v, true, true) }
+}
+
+fn typing_resigns(me: Option<objc.Id>) -> bool needs { host.ios.All, std.Unsafe } {
+    if !ios.UIKit.super_resign_first_responder(me, TYPING.cls()) { return false }
+    report(ios.UIKit.superview(me), false, false)
+    true
+}
+
+fn typing(v: Option<objc.Id>) -> Option<objc.Id> needs { host.ios.All, std.Unsafe } {
+    let children = ios.UIKit.subviews(v)
+    for i in 0..apple.Foundation.count(children) {
+        let child = apple.Foundation.object_at_index(children, i)
+        if TYPING.has(child) { return child }
+    }
+    .None
+}
+fn take(v: Option<objc.Id>, keyboard: bool) -> bool needs { host.ios.All, std.Unsafe } {
+    if ios.UIKit.window(v) is .None || ios.UIKit.is_hidden(v) || ios.UIKit.alpha(v) < 0.01 { return false }
+    if !is_box(v) {
+        if !ios.UIKit.become_first_responder(v) { return false }
+        host.ios.C.VeinTakeKeyboard(ios.UIKit.window(v))
+        return true
+    }
+    let f = make_focus(v)
+    FOCUS.edit(f, { mut s => s.keyboard = keyboard })
+    if !ios.UIKit.become_first_responder(v) { return false }
+    if keyboard && ios.UIKit.can_become_focused(v) && !ios.UIKit.is_focused(v) {
+        let system = ios.UIKit.focus_system_for_environment(ios.UIFocusSystem(), v)
+        ios.UIKit.request_focus_update_to_environment(system, v)
+        ios.UIKit.update_focus_if_needed(system)
+    }
+    true
+}
+
+pub fn touch_focus(from: Option<objc.Id>) needs { host.ios.All, std.Unsafe } {
+    // A press above the keyboard leaves the focus in the field.
+    let p = from
+    while !(p is .None) {
+        if objc.is_kind(p, ios.UIInputView()) { return }
+        p = ios.UIKit.superview(p)
+    }
+    let v = from
+    while !(v is .None) && !takes_focus(v) { v = ios.UIKit.superview(v) }
+    let all: Option<objc.Id> = if v is .None { .None } else { keeper(v) }
+    let now = focused_view()
+    if !(all is .None) && now != all && within(now, all) { return } // a field above the rows
+    if !(all is .None) { v = all }
+    // Nor does a button take it from a field that is typed in, as with UIKit's, unless it is a stop of its own.
+    if v is .None { return }
+    if !fs(focus(v)).declared && !host.ios.keys.has_keys(v) && apple.Foundation.conforms_to_protocol(host.ios.C.VeinFirstResponder(), objc.Rt.objc_getProtocol(c"UIKeyInput")) { return }
+    let _ = take(v, false)
+}
+
+fn receives(g: Option<objc.Id>, touch: Option<objc.Id>) -> bool needs { host.ios.All, std.Unsafe } {
+    let at = ios.UIKit.view_(g)
+    let p = ios.UIKit.view_(touch)
+    while !(p is .None) {
+        if is_box(p) && host.Own.paint(p).flags & (host.F_TAP | host.F_DOUBLE) != 0 { return false }
+        if p == at { return true }
+        if takes_focus(p) || objc.is_kind(p, ios.UITextView()) || (objc.is_kind(p, ios.UIControl()) && !is_box(p)) { return false }
+        p = ios.UIKit.superview(p)
+    }
+    false
+}
+
+pub fn update_focus(v: Option<objc.Id>) needs { host.ios.All, std.Unsafe } {
+    let f = make_focus(v)
+    if f is .None { return }
+    let wants = takes_focus(v)
+    let tap = fs(f).tap.get()
+    if wants && tap is .None && is_box(v) {
+        let t = objc.own(ios.UIKit.init_with_target_action(objc.alloc(ios.UITapGestureRecognizer()), f, objc.sel(c"tapped:")))
+        ios.UIKit.set_delegate(t, f)
+        ios.UIKit.set_cancels_touches_in_view(t, false)
+        let held = objc.strong(t)
+        FOCUS.edit(f, { mut s => s.tap = held })
+        ios.UIKit.add_gesture_recognizer(v, t)
+    } else if !wants && !(tap is .None) {
+        ios.UIKit.remove_gesture_recognizer(v, tap)
+        FOCUS.edit(f, { mut s => s.tap = objc.strong(.None) })
+    }
+    let now = fs(f)
+    if !now.active { return }
+    if !wants {
+        if ios.UIKit.is_first_responder(v) { let _ = ios.UIKit.resign_first_responder(v) } else { let _ = ios.UIKit.resign_first_responder(typing(v)) }
+    } else if host.ios.keys.wants_text(v) != ios.UIKit.is_first_responder(typing(v)) { let _ = take(v, now.keyboard) }
+}
+
+/// The view that has the focus, in whichever window; nil while a controller holds the keyboard.
+@export("VeinFocusedView") pub fn focused_view_c() -> Option<objc.Id> {
+    provide { std.Unsafe } { provide { host.ios.All } { focused_view() } }
+}
+pub fn focused_view() -> Option<objc.Id> needs { host.ios.All, std.Unsafe } {
+    let v = host.ios.C.VeinFirstResponder()
+    if !objc.is_kind(v, ios.UIView()) || objc.is_kind(v, ios.UIWindow()) { return .None }
+    if TYPING.has(v) { ios.UIKit.superview(v) } else { v }
+}
+
+@export("VeinInward") pub fn inward_c() -> Option<objc.Id> {
+    provide { std.Unsafe } { provide { host.ios.All } { inward() } }
+}
+pub fn inward() -> Option<objc.Id> needs { host.ios.All, std.Unsafe } {
+    let all = apple.Foundation.hash_table_with_options(apple.NSHashTable(), apple.NSPointerFunctionsObjectPointerPersonality)
+    let v = focused_view()
+    while !(v is .None) {
+        apple.Foundation.add_object(all, v)
+        v = host.C.VeinOutward(v)
+    }
+    all
+}
+
+fn drop_focus(v: Option<objc.Id>) needs { host.ios.All, std.Unsafe } {
+    let input = typing(v)
+    let _ = ios.UIKit.resign_first_responder(if ios.UIKit.is_first_responder(input) { input } else { v })
+}
+
+/// The stops in `v`, and after those of a node the ones of the overlays it opened.
+fn stops(v: Option<objc.Id>, current: Option<objc.Id>, out: Option<objc.Id>) needs { host.ios.All, std.Unsafe } {
+    if ios.UIKit.is_hidden(v) || ios.UIKit.alpha(v) < 0.01 || !ios.UIKit.is_user_interaction_enabled(v) || (objc.is_kind(v, ios.UIControl()) && !ios.UIKit.is_enabled(v)) { return }
+    if v == current || stop(v) { apple.Foundation.add_object(out, v) }
+    if objc.is_kind(v, ios.UITextField()) || objc.is_kind(v, ios.UITextView()) { return }
+    let children = ios.UIKit.subviews(v)
+    for i in 0..apple.Foundation.count(children) { stops(apple.Foundation.object_at_index(children, i), current, out) }
+    let plates = host.C.VeinPlatesOn(v)
+    for i in 0..apple.Foundation.count(plates) { stops(apple.Foundation.object_at_index(plates, i), current, out) }
+}
+/// Whether `v` is in `root`, or in an overlay opened in it.
+fn within(from: Option<objc.Id>, root: Option<objc.Id>) -> bool needs { host.ios.All, std.Unsafe } {
+    let v = from
+    while !(v is .None) {
+        if v == root { return true }
+        v = host.C.VeinOutward(v)
+    }
+    false
+}
+
+/// The page or sheet on top.
+pub fn front() -> Option<objc.Id> needs { host.ios.All, std.Unsafe } {
+    let c = host.ios.C.VeinTheRoot()
+    loop {
+        let next = ios.UIKit.presented_view_controller(c)
+        if next is .None || ios.UIKit.is_being_dismissed(next) { break }
+        c = next
+    }
+    ios.UIKit.view_(c)
+}
+
+/// Moves the focus on, from what has it or else from the start of what is in front.
+pub fn tab(back: bool) needs { host.ios.All, std.Unsafe } {
+    let (page, current) = (front(), focused_view())
+    let modal = host.C.VeinTopModal(ios.UIKit.window_scene(ios.UIKit.window(page)))
+    let root: Option<objc.Id> = .None
+    let p = current
+    while !(p is .None) && root is .None {
+        if fs(focus(p)).trap || host.ios.C.VeinIsModal(p) { root = p }
+        p = host.C.VeinOutward(p)
+    }
+    if !(modal is .None) && !within(root, modal) { root = modal }
+    if root is .None { root = page }
+    let items = objc.make(apple.NSMutableArray())
+    stops(root, current, items)
+    let n = apple.Foundation.count(items).to_i64()
+    let found = apple.Foundation.index_of_object_identical_to(items, current)
+    let i: i64 = if found == objc.NOWHERE { if back { 0 } else { -1 } } else { found.to_i64() }
+    for _ in 0..n {
+        i = (i + (if back { n - 1 } else { 1 })) % n
+        let v = apple.Foundation.object_at_index(items, i.to_u64())
+        if !stop(v) || !take(v, true) { continue }
+        if !(current is .None) && ios.UIKit.window(current) != ios.UIKit.window(v) { drop_focus(current) }
+        if !(current is .None) { host.ios.C.VeinWentInto(v, current) }
+        let s = ios.UIKit.superview(v)
+        while !(s is .None) {
+            if objc.is_kind(s, ios.UIScrollView()) { ios.UIKit.scroll_rect_to_visible_animated(s, ios.UIKit.convert_rect_to_view(v, ios.UIKit.bounds(v), s), !ios.UIKit.UIAccessibilityIsReduceMotionEnabled()) }
+            s = ios.UIKit.superview(s)
+        }
+        return
+    }
+}
+
+fn become(me: Option<objc.Id>) -> bool needs { host.ios.All, std.Unsafe } {
+    if !ios.UIKit.can_become_first_responder(me) { return false }
+    let keyboard = fs(focus(me)).keyboard
+    if host.ios.keys.wants_text(me) {
+        let input = typing(me)
+        if input is .None {
+            input = TYPING.make()
+            ios.UIKit.add_subview(me, input)
+        }
+        if !ios.UIKit.become_first_responder(input) { return false }
+    } else if !ios.UIKit.super_become_first_responder(me, box_class()) { return false }
+    host.ios.C.VeinTakeKeyboard(ios.UIKit.window(me))
+    report(me, true, keyboard)
+    true
+}
+fn resign(me: Option<objc.Id>) -> bool needs { host.ios.All, std.Unsafe } {
+    if !ios.UIKit.super_resign_first_responder(me, box_class()) { return false }
+    report(me, false, false)
+    true
+}
+fn moved(me: Option<objc.Id>) needs { host.ios.All, std.Unsafe } {
+    ios.UIKit.super_did_move_to_window(me, box_class())
+    if !(ios.UIKit.window(me) is .None) && fs(focus(me)).pending {
+        let view = objc.strong(me)
+        objc.on_main(objc.Once.v({ => pending(view.get()) }))
+    }
+}
+fn pending(v: Option<objc.Id>) needs { host.ios.All, std.Unsafe } {
+    if ios.UIKit.window(v) is .None || !fs(focus(v)).pending { return }
+    let still = !take(v, false)
+    let f = focus(v)
+    if !(f is .None) { FOCUS.edit(f, { mut s => s.pending = still }) }
+}
+fn should_update(me: Option<objc.Id>, c: Option<objc.Id>) -> bool needs { host.ios.All, std.Unsafe } {
+    let next = ios.UIKit.next_focused_view(c)
+    if fs(focus(me)).trap && !(next is .None) && ios.UIKit.is_descendant_of_view(ios.UIKit.previously_focused_view(c), me) && !ios.UIKit.is_descendant_of_view(next, me) { return false }
+    ios.UIKit.super_should_update_focus_in_context(me, box_class(), c)
+}
+fn updated(me: Option<objc.Id>, c: Option<objc.Id>, coordinator: Option<objc.Id>) needs { host.ios.All, std.Unsafe } {
+    ios.UIKit.super_did_update_focus_in_context_with_animation_coordinator(me, box_class(), c, coordinator)
+    let (next, previous) = (ios.UIKit.next_focused_view(c), ios.UIKit.previously_focused_view(c))
+    let active = fs(focus(me)).active
+    if next == me && !active { let _ = take(me, true) }
+    else if previous == me && next != me && active {
+        if ios.UIKit.is_first_responder(me) { let _ = ios.UIKit.resign_first_responder(me) } else { let _ = ios.UIKit.resign_first_responder(typing(me)) }
+    }
+}
+
+/// Gives the focus back to `v`, which had it before.
+@export("VeinRefocus") pub fn refocus_c(v: Option<objc.Id>) {
+    provide { std.Unsafe } { provide { host.ios.All } { let _ = take(v, fs(focus(v)).keyboard) } }
+}
+
+fn tab_call(args: host.Reader) needs { host.ios.All, std.Unsafe } {
+    let a = args
+    let back = host.C.VrBool(mut a)
+    host.C.VeinAfterCommit(objc.many(objc.Many.v({ => tab_soon(back) })))
+}
+fn tab_soon(back: bool) needs { host.ios.All, std.Unsafe } { objc.on_main(objc.Once.v({ => tab(back) })) }
+
+fn facet(slot: u32, args: host.Reader) needs { host.ios.All, std.Unsafe } {
+    let v = host.C.VeinViewAt(slot)
+    if v is .None { return }
+    let f = make_focus(v)
+    let r = args
+    let declared = args.at != 0
+    let (stop, pending, trap) = (host.C.VrBool(mut r), host.C.VrBool(mut r), host.C.VrBool(mut r))
+    FOCUS.edit(f, { mut s => s.declared = declared; s.stop = stop; s.pending = pending; s.trap = trap })
+    let asked = Asked { view: objc.strong(v), focus: objc.strong(f) }
+    host.C.VeinAfterCommit(objc.many(objc.Many.v({ => committed(asked) })))
+}
+fn committed(a: Asked) needs { host.ios.All, std.Unsafe } {
+    let (v, f) = (a.view.get(), a.focus.get())
+    update_focus(v)
+    if FOCUS.state(f).pending && !(ios.UIKit.window(v) is .None) {
+        let still = !take(v, false)
+        FOCUS.edit(f, { mut s => s.pending = still })
+    }
+}

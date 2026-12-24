@@ -1,0 +1,289 @@
+/// The loop: `ui` draws and routes, a few threads run Git, and the shim reports the rest.
+namespace marrowui
+
+enum Msg {
+    T(trunk.Msg)
+    Tap { what: Part, i: u64 }
+    Wheel { x: f32, y: f32, dx: f32, dy: f32 }
+    Size { w: f32, h: f32 }
+    /// A pane's edge is being dragged; `at` counts from where the drag began.
+    Drag { pane: trunk.Pane, at: f32, from: bool }
+    /// The empty part of the bar was dragged, or pressed.
+    Grab
+    Bar
+    Start
+    Woke
+    Focus
+}
+
+/// A program to run for `then`, and what came of it.
+struct Ask { id: u64, args: Vec<str>, said: str, env: Vec<str> }
+struct Done { id: u64, status: i32, body: Vec<u8> }
+
+struct App {
+    s: trunk.State
+    w: f32 = 1380.0
+    h: f32 = 880.0
+    dark: bool = false
+    now: u64 = 0
+    tz: i32 = 0
+    title: str = "Marrow UI"
+    /// How far each list is scrolled, by its name.
+    scroll: Map<str, f32>
+    /// How many columns the difference is scrolled sideways.
+    shift: f32 = 0.0
+    dragged: f32 = 0.0
+    /// A field has the keyboard, so keys without Command are for it.
+    typing: bool = false
+    /// Presses waiting for the shim to say which modifiers were held.
+    taps: Vec<(Part, u64)> = []
+    /// Messages from outside `ui`, with the status and output each one brings.
+    inbox: Vec<(trunk.Msg, i32, Vec<u8>)> = []
+    /// What the open context menu does, by entry.
+    menu: Vec<trunk.Msg> = []
+    menu_text: Vec<str> = []
+    right: Option<(f32, f32)> = .None
+    /// What Trunk asked for that only the loop can do.
+    asked: Vec<trunk.Do> = []
+    grab: u32 = 0
+    /// The field to focus, and how many turns to keep trying: it may not be drawn yet.
+    focus: str = ""
+    tries: u32 = 0
+    env: Vec<str> = []
+    waiting: Map<u64, trunk.Msg>
+    next_id: u64 = 1
+    /// The description as the text box has it.
+    body: str = ""
+}
+
+
+/// Hands Trunk a message. What the toolkit can carry out goes to it; the loop does the rest.
+priv fn App.send(mut a: App, move m: trunk.Msg, status: i32, body: [u8], mut c: ui.Cmds<Msg>) {
+    let f = trunk.Fx.new(a.now)
+    f.status = status
+    f.body.push_bytes(body)
+    trunk.on(mut a.s, move m, mut f)
+    a.take(move f, mut c)
+}
+priv fn App.take(mut a: App, move f: trunk.Fx, mut c: ui.Cmds<Msg>) {
+    for d in move f.out {
+        match move d {
+            .After { ms, then } => c.after(std.time.millis(ms.to_i64()), .T(move then))
+            .Focus(key) => { c.focus(a.field_id(key)); a.focus = move key; a.tries = 6 }
+            .Title(t) => a.title = if t == "Marrow" { "Marrow UI" } else { move t }
+            .ScrollTo { key, y } => { if key == "diff" { a.shift = 0.0 }; a.scroll.insert(move key, y) }
+            .Reveal { key, y } => a.reveal(key, y)
+            other => a.asked.push(move other)
+        }
+    }
+}
+
+priv fn start(mut a: App, mut c: ui.Cmds<Msg>) {
+    let f = trunk.Fx.new(a.now)
+    trunk.init(mut a.s, mut f)
+    a.take(move f, mut c)
+}
+
+fn update(mut a: App, move m: Msg, mut c: ui.Cmds<Msg>) {
+    match move m {
+        .T(m) => a.send(move m, 0, "", mut c)
+        .Tap { what, i } => a.taps.push((what, i))
+        .Wheel { x, y, dx, dy } => a.wheel(x, y, dx, dy)
+        .Size { w, h } => { a.w = w; a.h = h }
+        .Drag { pane, at, from } => {
+            if from { a.dragged = 0.0 }
+            let by = at - a.dragged
+            a.dragged = at
+            a.send(.Size { what: pane, by: if pane == .Split { by * 1000.0 / a.room() } else { by } }, 0, "", mut c)
+        }
+        .Grab => a.grab = 1
+        .Bar => a.grab = 2
+        .Start => start(mut a, mut c)
+        .Focus => { let id = a.field_id(a.focus); c.focus(id) }
+        .Woke => for (m, status, body) in move std.mem.replace(mut a.inbox, []) { a.send(move m, status, body, mut c) }
+    }
+}
+
+// Programs
+
+priv fn run_one(j: Ask) -> Done needs { std.sys.Process, std.sys.Fs } {
+    let cmd = std.sys.command("/bin/sh")
+    for x in ["-c", "f=$$1; shift; exec \"$$@\" <\"$$f\"", "sh", j.said.clone()] { std.sys.arg(mut cmd, x) }
+    for x in j.args { std.sys.arg(mut cmd, x) }
+    cmd.env = .Some(j.env.clone())
+    let out = try {
+        let o = std.sys.run_bytes(cmd, 500_000_000)?
+        let code: i32 = match o.status { .Code { code } => code.to_i32(), _ => 255 }
+        let body = move o.stdout
+        if code != 0 { for b in o.stderr { body.push(b) } }
+        Done { id: j.id, status: code, body: move body }
+    } catch { _ => Done { id: j.id, status: 127, body: [] } }
+    if j.said != "/dev/null" { try { std.sys.Fs.remove(j.said)? } catch { _ => {} } }
+    out
+}
+
+priv fn work(asks: std.sync.Channel<Ask>, dones: std.sync.Channel<Done>, bell: i32) needs { std.sys.Process, std.sys.Fs, shim.Bell } {
+    loop {
+        let j = try { asks.recv()? } catch { _ => return }
+        let _ = dones.try_send(run_one(j))
+        shim.wake(bell)
+    }
+}
+
+/// Carries out what only the loop can: programs, files and the shim's part. Returns text to copy.
+priv fn App.carry(mut a: App, asks: std.sync.Channel<Ask>, dir: str) -> Option<str> needs { std.sys.Fs, shim.All, std.Unsafe } {
+    let copied: Option<str> = .None
+    for d in move std.mem.replace(mut a.asked, []) {
+        match move d {
+            .Exec { args, input, then } => {
+                let id = a.next_id
+                a.next_id += 1
+                a.waiting.insert(id, move then)
+                let said = "/dev/null"
+                if input != "" { said = "$dir/.stdin-$id"; try { std.sys.Fs.write(said, std.bytes.of_str(input))? } catch { _ => {} } }
+                let _ = asks.try_send(Ask { id, args: move args, said: move said, env: a.env.clone() })
+            }
+            .Load { name, then } => {
+                let (code, body): (i32, Vec<u8>) = try { (0, std.sys.Fs.read("$dir/$name")?) } catch { _ => (1, []) }
+                a.inbox.push((move then, code, move body))
+            }
+            // Written beside the file first, so a crash never leaves half of one.
+            .Save { name, body } => try { std.sys.Fs.write("$dir/$name.new", body)?; std.sys.Fs.rename("$dir/$name.new", "$dir/$name")? } catch { _ => {} }
+            .PickFolder(_) => shim.pick_folder()
+            .Watch(paths) => shim.watch(std.text.join(paths, "\n"))
+            .Env { name, value } => { a.env.retain { e => !e.starts_with("$name=") }; a.env.push("$name=$value") }
+            .Copy(t) => copied = .Some(move t)
+            _ => {}
+        }
+    }
+    copied
+}
+
+// The shim
+
+priv fn word(b: [u8], at: u64) -> u32 { b[at].to_u32() | (b[at + 1].to_u32() << 8) | (b[at + 2].to_u32() << 16) | (b[at + 3].to_u32() << 24) }
+
+/// The menu bar and every shortcut with Command, Control or Option: one line each, and its message.
+priv fn shortcuts() -> (str, Vec<trunk.Msg>) {
+    let lines: Vec<str> = []
+    let does: Vec<trunk.Msg> = []
+    for k in 0..trunk.COMMANDS.len() { let (menu, title, keys, _, a) = trunk.COMMANDS[k]; lines.push("$menu\t$title\t$keys"); does.push(.Do(a)) }
+    for k in 0..trunk.ALIASES.len() { let (keys, a) = trunk.ALIASES[k]; lines.push("\t$keys\t$keys"); does.push(.Do(a)) }
+    for i in 0..8u64 { lines.push("\ttab\tcmd+${i + 1}"); does.push(.Tab(i)) }
+    for mods in ["ctrl", "alt"] {
+        lines.push("\tnext\t$mods+tab"); does.push(.Switch(false))
+        lines.push("\tback\t$mods+shift+tab"); does.push(.Switch(true))
+    }
+    (std.text.join(lines, "\n"), move does)
+}
+
+priv fn App.shim_said(mut a: App, does: Vec<trunk.Msg>) needs { shim.All, std.Unsafe } {
+    loop {
+        let buf = shim.next()
+        if buf.len() < 16 { return }
+        let (kind, at, x, y) = (word(buf, 0), word(buf, 4).to_u64(), std.f32.from_bits(word(buf, 8)), std.f32.from_bits(word(buf, 12)))
+        let said = buf[16..].to_vec()
+        if kind == shim.RIGHT { a.right_click(x, y); continue }
+        if kind == shim.THEME { a.dark = shim.dark(); continue }
+        let m: trunk.Msg = if kind == shim.MENU && at < does.len() { does[at].clone() }
+            else if kind == shim.CHOSE && at < a.menu.len() { a.menu[at].clone() }
+            else if kind == shim.PICKED { .Picked } else if kind == shim.FRONT { .Front } else if kind == shim.RELEASED { .Release }
+            else if kind == shim.CHANGED { .Changed { at, files: x < 2.0 } }
+            else if kind == shim.BODY { a.body = std.text.from_utf8_lossy(said); .Body(a.body.clone()) }
+            else { .Nothing }
+        a.inbox.push((move m, 0, move said))
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.Unsafe } { provide { std.sys.Host, shim.All, ui.WindowHost, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let home = std.sys.Env.var("HOME") ?? "/tmp"
+        let dir = std.sys.Env.var("MARROW_DATA") ?? "$home/Library/Application Support/io.github.atresnjo.vein.marrow-ui"
+        try { std.sys.Fs.make_dir_all(dir)? } catch { _ => return 1 }
+        let (ready, bell) = shim.open()
+        let asks = std.sync.Channel.new<Ask>(0)
+        let dones = std.sync.Channel.new<Done>(0)
+        scope {
+            let crew = [fork { work(asks, dones, bell) } for _ in 0..6u64]
+            window_loop(asks, dones, ready, home, dir)
+            std.sync.Channel.close(asks)
+            for t in move crew { std.tasks.Task.join_ok(move t) }
+        }
+        std.sync.Channel.release(move asks)
+        std.sync.Channel.release(move dones)
+        0
+    } }
+}
+
+priv fn window_loop(asks: std.sync.Channel<Ask>, dones: std.sync.Channel<Done>, ready: i32, home: str, dir: str) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, ui.WindowHost, shim.All, std.Unsafe } {
+    let a = App { s: trunk.State.new(), scroll: Map.new(), waiting: Map.new() }
+    if std.sys.Env.var("MARROW_SIZE") is .Some(t) { let p = t.split("x"); if p.len() == 2 { a.w = size_of(p[0], 1380.0); a.h = size_of(p[1], 880.0) } }
+    a.env = ["HOME=$home", "PATH=/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin", "LANG=en_US.UTF-8"]
+    for name in ["USER", "TMPDIR", "SSH_AUTH_SOCK", "SHELL"] { if std.sys.Env.var(name) is .Some(v) { a.env.push("$name=$v") } }
+    a.dark = shim.dark()
+    a.tz = shim.tz()
+    let (lines, does) = shortcuts()
+    let started = false
+    let (w, h) = (a.w, a.h)
+    let r = ui.app.Runner.open<u8, Msg>()
+    defer r.close()
+    loop {
+        a.now = (std.sys.Clock.wall().ns / 1_000_000_000).to_u64()
+        let open = r.next(mut a,
+            { a, mut sh =>
+                sh.window_with(0, a.title, ui.app.WindowSpec { theme: if a.dark { .Dark } else { .Light }, kind: .Standard { initial_size: ui.app.Size { w, h }, min: .Some(ui.app.Size { w: 900.0, h: 560.0 }) } })
+                sh.on_change { i => .Size { w: i.w, h: i.h } }
+                sh.fd(ready, .Woke)
+            },
+            { _, a, mut v => draw(a, mut v) },
+            { mut a, move m, mut c => update(mut a, move m, mut c) })
+        if !open { return }
+        if !started { started = true; shim.start(lines); r.send(mut a, 0, .Start, update); a.dark = shim.dark() }
+        a.shim_said(does)
+        while dones.try_recv() is .Ok(d) { if a.waiting.remove(d.id) is .Some(m) { a.inbox.push((move m, d.status, move d.body)) } }
+        if a.taps.len() > 0 { let click = shim.click(); for (what, i) in move std.mem.replace(mut a.taps, []) { a.inbox.push((a.tapped(what, i, click & 0xFF, click >> 8), 0, [])) } }
+        if a.grab == 1 { shim.grab(false) } else if a.grab == 2 && shim.click() >> 8 == 2 { shim.grab(true) }
+        a.grab = 0
+        let stale = a.inbox.len() > 0 || a.asked.len() > 0
+        // Answers lead to more questions; files answer at once.
+        while a.inbox.len() > 0 || a.asked.len() > 0 {
+            if a.carry(asks, dir) is .Some(t) { r.with_window(0) { mut w => let _ = w.clipboard_write(t) } }
+            if a.inbox.len() > 0 { r.send(mut a, 0, .Woke, update) }
+        }
+        // `send` leaves the window it is for as it was.
+        if stale { r.invalidate(0) }
+        if a.right is .Some((x, y)) { a.right = .None; let lines = std.text.join(a.menu_text, "\n"); if lines != "" { shim.menu(lines, x, y) } }
+        a.place_body()
+        if a.tries > 0 {
+            a.tries = if focused(mut r) == a.field_id(a.focus) { 0 } else { a.tries - 1 }
+            if a.tries > 0 { r.send(mut a, 0, .Focus, update); r.wake_now() }
+        }
+        let typing = a.field_focused(focused(mut r))
+        if typing != a.typing { a.typing = typing; r.invalidate(0) }
+    }
+}
+
+/// Keeps the text box over its place in the window, with the text Trunk has.
+priv fn App.place_body(mut a: App) needs { shim.All, std.Unsafe } {
+    let shown = a.s.cur != trunk.NONE && a.s.repos[a.s.cur].page == .Local
+    if !shown { return shim.body(0.0, 0.0, 0.0, 0.0) }
+    let x = a.main_x() + a.s.saved.list.to_f32() + 5.0
+    shim.body(x + 13.0, a.h - COMPOSER + 12.0 + 28.0 + 8.0 + 1.0, a.w - x - 26.0, 64.0)
+    if a.s.repos[a.s.cur].body != a.body { a.body = a.s.repos[a.s.cur].body.clone(); shim.body_set(a.body) }
+}
+
+priv fn focused(mut r: ui.app.Runner<u8, Msg>) -> ui.Id {
+    let id = ui.Id.none()
+    if r.take_slot(0) is .Some(lw) { id = lw.session.scene.focused(); r.restore_slot(0, move lw) }
+    id
+}
+priv fn App.field_focused(a: App, id: ui.Id) -> bool needs { shim.All, std.Unsafe } {
+    for f in FIELDS { if id == a.field_id(f) { return true } }
+    shim.body_focused()
+}
+
+priv fn size_of(t: str, or: f32) -> f32 {
+    let n: u64 = 0
+    for c in std.bytes.of_str(t) { if c < '0' || c > '9' { return or }; n = n * 10 + (c - '0').to_u64() }
+    if n < 200 { or } else { n.to_f32() }
+}

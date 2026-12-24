@@ -1,0 +1,200 @@
+/// Settings in one file, read once; secrets in the Keychain.
+namespace host.shared.system.settings
+
+@derive(Copy) struct Kept { priv all_: objc.Strong, priv due: bool }
+const KEPT: objc.Fixed<Kept> = objc.fixed("shared.system.settings")
+/// The Keychain may ask the user, and waits for the answer: away from the main thread.
+const SECRETS: objc.Fixed<objc.Strong> = objc.fixed("shared.system.settings.secrets")
+
+pub fn load() needs { host.side.All, std.Unsafe } {
+    SECRETS.set(objc.strong(objc.own(apple.Dispatch.dispatch_queue_create(c"vein.secrets", .None))))
+    host.C.VeinOnCall(objc.lit(c"setting.set"), objc.many(host.Make.vkd({ _request, move a => set(a) })))
+    host.C.VeinOnCall(objc.lit(c"setting.unset"), objc.many(host.Make.vkd({ _request, move a => unset(a) })))
+    host.C.VeinOnCall(objc.lit(c"setting.clear"), objc.many(host.Make.vkd({ _request, move _a => clear() })))
+    host.C.VeinOnCall(objc.lit(c"setting.all"), objc.many(host.Make.vkd({ request, move _a => list(request) })))
+    host.C.VeinOnCall(objc.lit(c"secret.keep"), objc.many(host.Make.vkd({ request, move a => keep(request, a) })))
+    host.C.VeinOnCall(objc.lit(c"secret.get"), objc.many(host.Make.vkd({ request, move a => tell(request, a) })))
+    host.C.VeinOnCall(objc.lit(c"secret.forget"), objc.many(host.Make.vkd({ request, move a => forget(request, a) })))
+    host.C.VeinOnCall(objc.lit(c"biometry"), objc.many(host.Make.vkd({ request, move _a => biometry(request) })))
+    host.C.VeinOnCall(objc.lit(c"biometry.confirm"), objc.many(host.Make.vkd({ request, move a => confirm(request, a) })))
+}
+
+fn place() -> Option<objc.Id> needs { host.side.All, std.Unsafe } { apple.Foundation.url_by_appending_path_component(host.shared.system.files.folder(), objc.lit(c"settings.plist")) }
+fn settings() -> Option<objc.Id> needs { host.side.All, std.Unsafe } {
+    let all = KEPT.get().all_.get()
+    if !(all is .None) { return all }
+    let (file, e): (Option<objc.Id>, Option<objc.Id>) = (place(), .None)
+    let d = apple.Foundation.data_with_contents_of_url(apple.NSData(), file)
+    let read: Option<objc.Id> = if d is .None { .None } else { apple.Foundation.property_list_with_data_options_format_error(apple.NSPropertyListSerialization(), d, 0, 0, mut e) }
+    // A damaged file is kept, for whoever wants to look at it.
+    if !(d is .None) && !objc.is_kind(read, apple.NSDictionary()) {
+        read = .None
+        let _ = apple.C.rename(apple.Foundation.file_system_representation_with(file), apple.Foundation.file_system_representation_with(apple.Foundation.url_by_appending_path_extension(file, objc.lit(c"damaged"))))
+    }
+    all = if read is .None { objc.make(apple.NSMutableDictionary()) } else { objc.own(apple.Foundation.mutable_copy(read)) }
+    KEPT.edit({ mut k => k.all_ = objc.strong(all) })
+    all
+}
+/// Once for all the changes of a turn. The queue ends before the app does.
+fn store() needs { host.side.All, std.Unsafe } {
+    if KEPT.get().due { return }
+    KEPT.edit({ mut k => k.due = true })
+    host.C.VeinAfterCommit(objc.once(objc.Once.v({ => write() })))
+}
+fn write() needs { host.side.All, std.Unsafe } {
+    if !KEPT.get().due { return }
+    KEPT.edit({ mut k => k.due = false })
+    let now = objc.strong(objc.own(apple.Foundation.copy(settings())))
+    objc.on(host.shared.system.files.disk(), objc.Once.v({ => put(now.get()) }))
+}
+fn put(now: Option<objc.Id>) needs { host.side.All, std.Unsafe } {
+    let e: Option<objc.Id> = .None
+    let d = apple.Foundation.data_with_property_list_format_options_error(apple.NSPropertyListSerialization(), now, apple.NSPropertyListBinaryFormat_v1_0, 0, mut e)
+    if !apple.Foundation.write_to_url_options_error(d, place(), apple.NSDataWritingAtomic, mut e) { host.log("could not keep the settings: ${objc.words(objc.Rt.description(e))}") }
+}
+
+fn set(args: host.Reader) needs { host.side.All, std.Unsafe } {
+    let a = args
+    let (name, value, all) = (host.C.VrStr(mut a), host.C.VrStr(mut a), settings())
+    if apple.Foundation.is_equal(apple.Foundation.object_for_key(all, name), value) { return }
+    apple.Foundation.set_object_for_key(all, value, name)
+    store()
+}
+fn unset(args: host.Reader) needs { host.side.All, std.Unsafe } { let a = args; apple.Foundation.remove_object_for_key(settings(), host.C.VrStr(mut a)); store() }
+fn clear() needs { host.side.All, std.Unsafe } { apple.Foundation.remove_all_objects(settings()); store() }
+fn list(request: u32) needs { host.side.All, std.Unsafe } {
+    let (d, all) = (host.C.VeinBytes(), settings())
+    let names = apple.Foundation.all_keys(all)
+    for i in 0..apple.Foundation.count(names) {
+        let name = apple.Foundation.object_at_index(names, i)
+        host.C.VwStr(d, name)
+        host.C.VwStr(d, apple.Foundation.object_for_key(all, name))
+    }
+    host.C.VeinReply(request, host.DONE, d)
+}
+
+// The appearance. Not among the settings, which are the app's to list and to clear.
+
+fn look_file() -> Option<objc.Id> needs { host.side.All, std.Unsafe } { apple.Foundation.url_by_appending_path_component(host.shared.system.files.folder(), objc.lit(c"look.kept")) }
+@export("VeinKeptLook") pub fn kept_look_c() -> u32 { provide { std.Unsafe } { provide { host.side.All } { kept_look() } } }
+pub fn kept_look() -> u32 needs { host.side.All, std.Unsafe } {
+    let e: Option<objc.Id> = .None
+    match objc.words(apple.Foundation.string_with_contents_of_url_encoding_error(apple.NSString(), look_file(), 4, mut e)) { "light" => 1, "dark" => 2, _ => 0 }
+}
+@export("VeinKeepLook") pub fn keep_look_c(how: u32) { provide { std.Unsafe } { provide { host.side.All } { keep_look(how) } } }
+pub fn keep_look(how: u32) needs { host.side.All, std.Unsafe } { objc.on(host.shared.system.files.disk(), objc.Once.v({ => put_look(how) })) }
+fn put_look(how: u32) needs { host.side.All, std.Unsafe } {
+    if kept_look() == how { return }
+    let e: Option<objc.Id> = .None
+    let done = if how == 0 { apple.Foundation.remove_item_at_url_error(apple.Foundation.default_manager(apple.NSFileManager()), look_file(), mut e) }
+        else { apple.Foundation.write_to_url_atomically_encoding_error(if how == 1 { objc.lit(c"light") } else { objc.lit(c"dark") }, look_file(), true, 4, mut e) }
+    if !done { host.log("could not keep the appearance: ${objc.words(objc.Rt.description(e))}") }
+}
+
+// Secrets
+
+@derive(Copy) struct Secret { priv request: u32, priv guard: u32, priv name: objc.Strong, priv more: objc.Strong }
+
+fn query(name: Option<objc.Id>, owner: bool) -> Option<objc.Id> needs { host.side.All, std.Unsafe } {
+    let q = objc.make(apple.NSMutableDictionary())
+    apple.Foundation.set_object_for_key(q, apple.kSecClassGenericPassword(), apple.kSecClass())
+    apple.Foundation.set_object_for_key(q, host.C.VeinOwnName(), apple.kSecAttrService())
+    apple.Foundation.set_object_for_key(q, name, apple.kSecAttrAccount())
+    if owner { apple.Foundation.set_object_for_key(q, yes(), apple.kSecUseDataProtectionKeychain()) }
+    q
+}
+fn yes() -> Option<objc.Id> needs { host.side.All } { apple.Foundation.number_with_bool(apple.NSNumber(), true) }
+fn end(request: u32, s: i32, body: Option<objc.Id>) needs { host.side.All, std.Unsafe } {
+    let status = if s == apple.errSecSuccess { host.DONE } else if s == apple.errSecItemNotFound { host.NOTHING } else if s == apple.errSecUserCanceled { host.CANCELLED }
+        else if s == apple.errSecAuthFailed || s == apple.errSecInteractionNotAllowed { host.DENIED } else if s == apple.errSecMissingEntitlement { host.UNSUPPORTED } else { host.FAILED }
+    if status == host.DONE { host.C.VeinAnswer(request, host.DONE, body) } else { host.C.VeinAnswerWords(request, status, objc.own(apple.Security.SecCopyErrorMessageString(s, 0))) }
+}
+fn keep(request: u32, args: host.Reader) needs { host.side.All, std.Unsafe } {
+    let a = args
+    let name = objc.strong(host.C.VrStr(mut a))
+    let guard = host.C.VrU32(mut a)
+    let work = Secret { request, guard, name, more: objc.strong(host.C.VrData(mut a)) }
+    objc.on(SECRETS.get().get(), objc.Once.v({ => kept(work) }))
+}
+fn kept(work: Secret) needs { host.side.All, std.Unsafe } {
+    let (name, owner) = (work.name.get(), work.guard == 2)
+    let q = query(name, owner)
+    apple.Foundation.set_object_for_key(q, work.more.get(), apple.kSecValueData())
+    if owner {
+        let e: Option<objc.Id> = .None
+        let access = objc.own(apple.Security.SecAccessControlCreateWithFlags(.None, objc.raw(apple.kSecAttrAccessibleWhenPasscodeSetThisDeviceOnly()), apple.kSecAccessControlUserPresence, mut e))
+        if !(access is .None) { apple.Foundation.set_object_for_key(q, access, apple.kSecAttrAccessControl()) } else { let _ = objc.own(e) }
+    } else { apple.Foundation.set_object_for_key(q, if work.guard != 0 { apple.kSecAttrAccessibleAfterFirstUnlock() } else { apple.kSecAttrAccessibleWhenUnlocked() }, apple.kSecAttrAccessible()) }
+    // Under either guard there is one of a name.
+    let gone = apple.Security.SecItemDelete(query(name, owner))
+    if gone == apple.errSecSuccess || gone == apple.errSecItemNotFound { let _ = apple.Security.SecItemDelete(query(name, !owner)); gone = apple.Security.SecItemAdd(q, 0) }
+    end(work.request, gone, .None)
+}
+fn tell(request: u32, args: host.Reader) needs { host.side.All, std.Unsafe } {
+    let a = args
+    let work = Secret { request, guard: 0, name: objc.strong(host.C.VrStr(mut a)), more: objc.strong(host.C.VrStr(mut a)) }
+    objc.on(SECRETS.get().get(), objc.Once.v({ => told(work) }))
+}
+fn told(work: Secret) needs { host.side.All, std.Unsafe } {
+    let (found, s): (Option<objc.Id>, i32) = (.None, apple.errSecItemNotFound)
+    for owner in [false, true] {
+        if s != apple.errSecItemNotFound && s != apple.errSecMissingEntitlement { break }
+        let q = query(work.name.get(), owner)
+        apple.Foundation.set_object_for_key(q, yes(), apple.kSecReturnData())
+        let context = objc.make(apple.LAContext())
+        if apple.Foundation.length(work.more.get()) > 0 { apple.LocalAuthentication.set_localized_reason(context, work.more.get()) }
+        apple.Foundation.set_object_for_key(q, context, apple.kSecUseAuthenticationContext())
+        let got = apple.Security.SecItemCopyMatching_with(q, mut found)
+        if got != apple.errSecMissingEntitlement { s = got } // then there are none with an owner either
+    }
+    end(work.request, s, objc.own(found))
+}
+fn forget(request: u32, args: host.Reader) needs { host.side.All, std.Unsafe } {
+    let a = args
+    let name = objc.strong(host.C.VrStr(mut a))
+    objc.on(SECRETS.get().get(), objc.Once.v({ => forgotten(request, name.get()) }))
+}
+fn forgotten(request: u32, name: Option<objc.Id>) needs { host.side.All, std.Unsafe } {
+    let (plain, owned) = (apple.Security.SecItemDelete(query(name, false)), apple.Security.SecItemDelete(query(name, true)))
+    end(request, if owned == apple.errSecSuccess { owned } else { plain }, .None)
+}
+
+// Who holds the device
+
+fn can(context: Option<objc.Id>, policy: i64) -> bool needs { host.side.All } { let e: Option<objc.Id> = .None; apple.LocalAuthentication.can_evaluate_policy_error(context, policy, mut e) }
+fn biometry(request: u32) needs { host.side.All, std.Unsafe } {
+    let (context, d) = (objc.make(apple.LAContext()), host.C.VeinBytes())
+    let ready = can(context, apple.LAPolicyDeviceOwnerAuthenticationWithBiometrics)
+    let t = apple.LocalAuthentication.biometry_type(context)
+    host.C.VwU32(d, if t == apple.LABiometryTypeTouchID { 1 } else if t == apple.LABiometryTypeFaceID { 2 } else if t == apple.LABiometryTypeNone { 0 } else { 3 })
+    host.C.VwU32(d, if ready { 1 } else { 0 })
+    host.C.VwU32(d, if can(objc.make(apple.LAContext()), apple.LAPolicyDeviceOwnerAuthentication) { 1 } else { 0 })
+    host.C.VeinReply(request, host.DONE, d)
+}
+fn refused(request: u32, e: Option<objc.Id>) needs { host.side.All } {
+    let code = apple.Foundation.code(e)
+    let status = if code == apple.LAErrorUserCancel || code == apple.LAErrorSystemCancel || code == apple.LAErrorAppCancel || code == apple.LAErrorUserFallback { host.CANCELLED }
+        else if code == apple.LAErrorBiometryNotAvailable || code == apple.LAErrorBiometryNotEnrolled || code == apple.LAErrorPasscodeNotSet { host.UNSUPPORTED }
+        else if code == apple.LAErrorAuthenticationFailed || code == apple.LAErrorBiometryLockout { host.DENIED } else { host.FAILED }
+    host.C.VeinAnswerWords(request, status, apple.Foundation.localized_description(e))
+}
+fn confirm(request: u32, args: host.Reader) needs { host.side.All, std.Unsafe } {
+    let a = args
+    let reason = host.C.VrStr(mut a)
+    let passcode = host.C.VrBool(mut a)
+    let (context, e): (Option<objc.Id>, Option<objc.Id>) = (objc.make(apple.LAContext()), .None)
+    let policy = if passcode { apple.LAPolicyDeviceOwnerAuthentication } else { apple.LAPolicyDeviceOwnerAuthenticationWithBiometrics }
+    if !passcode { apple.LocalAuthentication.set_localized_fallback_title(context, objc.lit(c"")) }
+    if !apple.LocalAuthentication.can_evaluate_policy_error(context, policy, mut e) { refused(request, e); return }
+    // iOS ends an app that uses Face ID without saying why.
+    let info = apple.Foundation.info_dictionary(apple.Foundation.main_bundle(apple.NSBundle()))
+    if apple.LocalAuthentication.biometry_type(context) == apple.LABiometryTypeFaceID && apple.Foundation.object_for_key(info, objc.lit(c"NSFaceIDUsageDescription")) is .None {
+        host.C.VeinAnswerWords(request, host.UNSUPPORTED, objc.lit(c"the app's Info.plist has no NSFaceIDUsageDescription"))
+        return
+    }
+    let why = if apple.Foundation.length(reason) > 0 { reason } else { host.C.VeinDefaultTitle() }
+    // The context has to live until it answered.
+    let held = objc.strong(context)
+    apple.LocalAuthentication.evaluate_policy_localized_reason_reply(context, policy, why, objc.once(objc.Once.vbo({ ok, e => confirmed(request, ok, e, held) })))
+}
+fn confirmed(request: u32, ok: bool, e: Option<objc.Id>, _context: objc.Strong) needs { host.side.All } { if ok { host.C.VeinAnswer(request, host.DONE, .None) } else { refused(request, e) } }

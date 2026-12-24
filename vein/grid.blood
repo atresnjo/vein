@@ -1,0 +1,533 @@
+/// Grids whose columns and rows have sizes of their own: `View.tracks`. A grid of equal columns, `View.grid`, is
+/// shorter to write and laid out in flex.blood. Columns count from the side the grid starts from.
+namespace vein
+
+/// How large a column or a row is.
+@derive(Copy, Eq)
+pub enum Track {
+    /// This many points.
+    Fixed(f32)
+    /// This share, 0..1, of the grid's own size inside its padding.
+    Part(f32)
+    /// This share of the room the others leave; nothing in it can make it larger.
+    Share(f32)
+    /// As large as the largest child in it wants. Columns that together want more than there is give way, the widest
+    /// first.
+    Hug
+    /// The same, but at most this many points.
+    HugTo(f32)
+    /// A share of the room, but at least as large as `Hug`.
+    HugShare(f32)
+    /// At least so many points, and a share of the room: `.AtLeast(120.0, 1.0)`.
+    AtLeast(f32, f32)
+    /// From so many points up to so many, when there is room.
+    Between(f32, f32)
+    /// The next tracks come so often: `.Repeat(3, 2)` has the two after it three times. One repetition holds no other.
+    Repeat(u32, u32)
+    /// The next so many tracks come as often as they fit: `.Fit(1), .AtLeast(120.0, 1.0)`. They need a length, and
+    /// the grid a size of its own.
+    Fit(u32)
+    /// The same, but the ones left empty go, so that the others share all of the room.
+    FitUsed(u32)
+}
+
+/// How a grid of `Track`s is filled, and what goes where.
+@derive(Copy, Eq)
+pub struct Grid {
+    /// Room between rows; between columns it is `Style.gap`.
+    line_gap: f32 = 0.0
+    /// Children without a place of their own go down the first column, then the next one, instead of along the rows.
+    down: bool = false
+    /// They go back to fill holes that larger ones left before them.
+    dense: bool = false
+    /// The size of columns and rows that children need beyond the given ones.
+    more_cols: Track = .Hug
+    more_rows: Track = .Hug
+    /// Where children are in their cells, across and down. `Auto` stretches those without a size of their own.
+    x: Align = .Auto
+    y: Align = .Auto
+    /// Where the columns and the rows are in a grid larger than they are; `Stretch` grows the `Hug` ones.
+    cols: Justify = .Start
+    rows: Justify = .Start
+}
+
+/// `Cell.cols` or `Cell.rows` up to the last given column or row.
+pub const TO_END: u32 = 0xFFFF_FFFF
+
+/// Where a child of a grid is. What is left out finds the next free place.
+@derive(Copy, Eq)
+pub struct Cell {
+    /// The first column and row it covers, counted from 1. Below 0 they count from the end, and name the last it
+    /// covers: -1 ends with the last given one.
+    col: i32 = 0
+    row: i32 = 0
+    /// How many it covers.
+    cols: u32 = 1
+    rows: u32 = 1
+    /// Its own place in the cell; `Auto` is the grid's.
+    x: Align = .Auto
+    y: Align = .Auto
+}
+
+/// A grid in a frame: where its tracks are, the columns before the rows.
+@derive(Copy)
+pub struct GridAt { grid: Grid, at: u32, cols: u32, rows: u32 }
+
+/// Children fill a grid of these columns and rows. Without rows, or past the last one, they come by themselves:
+/// `v.tracks([.Hug, .Share(1.0)], [], Grid { line_gap: 8.0 })` is a form. At most 64 columns, or 64 rows when it is
+/// filled `down`. `Style.align` and `Style.justify` have no say in it.
+pub fn View.tracks<Msg>(mut v: View<Msg>, cols: [Track], rows: [Track], g: Grid) {
+    let at = v.frame.tracks.len()
+    for t in cols { v.frame.tracks.push(t) }
+    for t in rows { v.frame.tracks.push(t) }
+    v.frame.grids.push(GridAt { grid: g, at: at.to_u32(), cols: cols.len().to_u32(), rows: rows.len().to_u32() })
+    let k = flex_here(mut v)
+    v.frame.flexes[k].grid = v.frame.grids.len().to_u32()
+}
+
+/// Puts the container being described in a place of the grid it is in. In a grid of equal columns only how much it
+/// covers counts.
+pub fn View.cell<Msg>(mut v: View<Msg>, c: Cell) {
+    v.frame.cells.push(c)
+    let k = flex_here(mut v)
+    v.frame.flexes[k].cell = v.frame.cells.len().to_u32()
+    v.frame.flexes[k].col_span = c.cols
+    v.frame.flexes[k].row_span = if c.rows == TO_END { 1 } else { c.rows }
+}
+
+/// A column or row while it is laid out.
+@derive(Copy)
+pub struct Lane {
+    track: Track
+    /// Its size so far, and up to where it grows without a share.
+    size: f32 = 0.0
+    most: f32 = 0.0
+    share: f32 = 0.0
+    /// What is in it says how large it is.
+    hugs: bool = false
+    /// It goes when nothing is in it, and it is gone.
+    fits: bool = false
+    shut: bool = false
+    /// Its size is settled in the round being worked out.
+    done: bool = false
+    at: f32 = 0.0
+}
+
+/// The cells a child covers. `a` runs along the lines being filled, `b` from one line to the next.
+@derive(Copy)
+pub struct Spot { node: u32, a: u32 = 0, b: u32 = 0, an: u32 = 1, bn: u32 = 1, a_set: bool = false, b_set: bool = false }
+
+/// Cells of a line are bits of one number.
+const MOST_ACROSS: u64 = 64
+/// How far a child can be placed along the other way, and how many tracks are given there.
+const MOST_ALONG: u64 = 4096
+
+// Which cells
+
+/// The length a track has whatever is in it, or `FREE`.
+priv fn length(t: Track, inner: f32) -> f32 {
+    match t { .Fixed(n) => n, .Part(p) => inner * p, .AtLeast(n, _) => n, .Between(lo, hi) => std.f32.max(lo, hi), _ => FREE }
+}
+
+/// How often tracks `i..i + m` of the `n` from `at` on fit in `inner` beside the others.
+priv fn often(f: Frame, at: u64, n: u64, i: u64, m: u64, inner: f32, gap: f32) -> u64 {
+    if inner < 0.0 || !limited(inner) { return 1 }
+    let group: f32 = gap * m.to_f32()
+    let others: f32 = 0.0
+    let times: f32 = 1.0
+    let left: u64 = 0
+    for j in 0..n {
+        let t = f.tracks[at + j]
+        let long = length(t, inner)
+        if j >= i && j < i + m {
+            if long < 0.0 { return 1 }
+            group += long
+        } else if t is .Repeat(k, next) { times = k.to_f32(); left = next.to_u64() } else if !(t is .Fit(_) | .FitUsed(_)) {
+            others += times * (std.f32.max(long, 0.0) + gap)
+            if left > 0 { left -= 1; if left == 0 { times = 1.0 } }
+        }
+    }
+    if group <= 0.0 { return 1 }
+    bound((inner + gap - others) / group + 0.001, 1.0, MOST_ACROSS.to_f32()).to_u64()
+}
+
+/// Adds the tracks `at..at + n` of the frame to `out`, those that repeat as often as they do, `most` in all.
+priv fn lanes(f: Frame, mut out: Vec<Lane>, at: u64, n: u64, inner: f32, gap: f32, most: u64) {
+    let end = out.len() + most
+    let i: u64 = 0
+    while i < n && out.len() < end {
+        let t = f.tracks[at + i]
+        i += 1
+        let left = n - i
+        let (m, times, fits): (u64, u64, bool) = match t {
+            .Repeat(k, next) => (std.num.min<u64>(next.to_u64(), left), k.to_u64(), false)
+            .Fit(next) => { let m = std.num.min<u64>(next.to_u64(), left); (m, often(f, at, n, i, m, inner, gap), false) }
+            .FitUsed(next) => { let m = std.num.min<u64>(next.to_u64(), left); (m, often(f, at, n, i, m, inner, gap), true) }
+            _ => { out.push(Lane { track: t }); (0, 0, false) }
+        }
+        if m == 0 { continue }
+        let j: u64 = 0
+        while j < m * times && out.len() < end { out.push(Lane { track: f.tracks[at + i + j % m], fits }); j += 1 }
+        i += m
+    }
+}
+
+/// The first line covered, counted from 0, whether that is given, and how many are, among `given` ones. Fewer than
+/// `most` come before the end.
+priv fn cover(want: i32, span: u32, given: u64, most: u64) -> (u32, bool, u32) {
+    let n = std.num.max<u64>(span.to_u64(), 1)
+    let at: u64 = 0
+    if want > 0 {
+        at = std.num.min<u64>(want.to_u64() - 1, most - 1)
+        if span == TO_END { n = if given > at { given - at } else { 1 } }
+    } else if want < 0 {
+        // One past the last covered.
+        let back = (-(want.to_i64() + 1)).to_u64()
+        let end = std.num.min<u64>(std.num.max<u64>(if given > back { given - back } else { 1 }, 1), most)
+        if span == TO_END { n = end }
+        n = std.num.min<u64>(n, end)
+        at = end - n
+    } else if span == TO_END { n = std.num.max<u64>(given, 1) }
+    (at.to_u32(), want != 0, std.num.min<u64>(n, most - at).to_u32())
+}
+
+/// The bits of `n` cells from `at` on.
+priv fn bits(at: u32, n: u32) -> u64 { if n >= 64 { 0xFFFF_FFFF_FFFF_FFFF } else { ((1 << n.to_u64()) - 1) << at.to_u64() } }
+
+/// Whether the cells of `s` are free when it is at `a`, `b`.
+priv fn open_at(c: Sizes, base: u64, s: Spot, a: u32, b: u32) -> bool {
+    let mask = bits(a, s.an)
+    let q = base + b.to_u64()
+    let end = std.num.min<u64>(q + s.bn.to_u64(), c.taken.len())
+    while q < end { if c.taken[q] & mask != 0 { return false }; q += 1 }
+    true
+}
+priv fn take_at(mut c: Sizes, base: u64, at: u64, a: u32, b: u32) {
+    c.spots[at].a = a; c.spots[at].b = b
+    let mask = bits(a, c.spots[at].an)
+    let from = base + b.to_u64()
+    let end = from + c.spots[at].bn.to_u64()
+    while c.taken.len() < end { c.taken.push(0) }
+    for q in from..end { c.taken[q] |= mask }
+}
+
+/// Finds the cells of every child: those with a place of their own, then those that name their line, then the
+/// others in order. Answers how many cells there are along a line, and how many lines.
+priv fn settle_cells(f: Frame, mut c: Sizes, i: u64, g: Grid, given_a: u64, given_b: u64, spots: u64) -> (u64, u64) {
+    let base = c.taken.len()
+    let wide = std.num.max<u64>(given_a, 1)
+    let end = f.nodes[i].end.to_u64()
+    let k = i + 1
+    while k < end {
+        if in_flow(f, k) {
+            let x = f.flex_of(k)
+            let cell = if x.cell != 0 { f.cells[x.cell.to_u64() - 1] } else { Cell { cols: x.col_span, rows: x.row_span } }
+            let (a, a_set, an) = cover(if g.down { cell.row } else { cell.col }, if g.down { cell.rows } else { cell.cols }, given_a, MOST_ACROSS)
+            let (b, b_set, bn) = cover(if g.down { cell.col } else { cell.row }, if g.down { cell.cols } else { cell.rows }, given_b, MOST_ALONG)
+            c.spots.push(Spot { node: k.to_u32(), a, b, an, bn, a_set, b_set })
+            wide = std.num.max<u64>(wide, (a + an).to_u64())
+        }
+        k = f.nodes[k].end.to_u64()
+    }
+    let last = c.spots.len()
+    for j in spots..last { let s = c.spots[j]; if s.a_set && s.b_set { take_at(mut c, base, j, s.a, s.b) } }
+    for j in spots..last {
+        let s = c.spots[j]
+        if s.a_set || !s.b_set { continue }
+        let a: u32 = 0
+        while (a + s.an).to_u64() <= wide && !open_at(c, base, s, a, s.b) { a += 1 }
+        if (a + s.an).to_u64() > wide {
+            // A line that is full gets longer, and past the most there can be, two share a cell.
+            if (a + s.an).to_u64() <= MOST_ACROSS { wide = (a + s.an).to_u64() } else { a = 0 }
+        }
+        take_at(mut c, base, j, a, s.b)
+    }
+    let full = bits(0, wide.to_u32())
+    let a: u32 = 0
+    let b: u32 = 0
+    // Lines before this one have no hole left.
+    let hole: u32 = 0
+    for j in spots..last {
+        let s = c.spots[j]
+        if s.b_set { continue }
+        if g.dense {
+            while base + hole.to_u64() < c.taken.len() && c.taken[base + hole.to_u64()] & full == full { hole += 1 }
+            a = 0; b = hole
+        }
+        if s.a_set {
+            if s.a < a { b += 1 }
+            a = s.a
+            while !open_at(c, base, s, a, b) { b += 1 }
+        } else {
+            while (a + s.an).to_u64() > wide || !open_at(c, base, s, a, b) {
+                a += 1
+                if (a + s.an).to_u64() > wide { a = 0; b += 1 }
+            }
+        }
+        take_at(mut c, base, j, a, b)
+    }
+    let lines = c.taken.len() - base
+    c.taken.truncate(base)
+    (wide, lines)
+}
+
+// How large
+
+/// What a track is before anything is measured. `inner` is the room for all of them, `FREE` when that is open.
+priv fn Lane.reset(mut l: Lane, inner: f32) {
+    let known = inner >= 0.0
+    let (size, most, share, hugs): (f32, f32, f32, bool) = match l.track {
+        .Fixed(n) => (n, n, 0.0, false)
+        .Part(p) => if known { (inner * p, inner * p, 0.0, false) } else { (0.0, HUGE, 0.0, true) }
+        .Share(n) => (0.0, HUGE, n, !known)
+        .HugTo(n) => (0.0, n, 0.0, true)
+        .HugShare(n) => (0.0, HUGE, n, true)
+        .AtLeast(n, share) => (n, HUGE, share, !known)
+        .Between(lo, hi) => (lo, std.f32.max(lo, hi), 0.0, false)
+        _ => (0.0, HUGE, 0.0, true)
+    }
+    if l.shut { size = 0.0; most = 0.0; share = 0.0; hugs = false }
+    l.size = std.f32.max(size, 0.0); l.most = std.f32.max(most, 0.0); l.share = std.f32.max(share, 0.0); l.hugs = hugs
+}
+
+/// Makes room for a child of `need` points in the lanes `from..to`: what they lack goes to those that hug.
+priv fn hold(mut all: Vec<Lane>, from: u64, to: u64, need: f32, gap: f32, known: bool) {
+    let have = gap * (to - from - 1).to_f32()
+    let n: f32 = 0.0
+    for q in from..to {
+        // One that takes the room that is left has enough of it for what lies in several.
+        if known && to - from > 1 && all[q].share > 0.0 { return }
+        have += all[q].size
+        if all[q].hugs && all[q].size < all[q].most { n += 1.0 }
+    }
+    if need <= have || n == 0.0 { return }
+    let each = (need - have) / n
+    for q in from..to { if all[q].hugs { all[q].size = std.f32.min(all[q].size + each, std.f32.max(all[q].most, all[q].size)) } }
+}
+
+/// The sizes of the lanes from `base` on, now that they hold what is in them, and the size of all with the gaps.
+priv fn resolve(mut all: Vec<Lane>, base: u64, inner: f32, gap: f32, stretch: bool, gives: bool) -> f32 {
+    let end = all.len()
+    let open: u64 = 0
+    let used: f32 = 0.0
+    let shares: f32 = 0.0
+    let unit: f32 = 0.0
+    let hugging: f32 = 0.0
+    for q in base..end {
+        let l = all[q]
+        if !l.shut { open += 1 }
+        used += l.size
+        shares += l.share
+        if l.share > 0.0 { unit = std.f32.max(unit, l.size / std.f32.max(l.share, 1.0)) }
+        if l.hugs && l.share <= 0.0 { hugging += l.size }
+        all[q].done = false
+    }
+    let gaps = if open > 1 { gap * (open - 1).to_f32() } else { 0.0 }
+    if inner < 0.0 {
+        // As large as what is in it: the neediest share says how much one is, and no limit holds back.
+        for q in base..end {
+            if all[q].share > 0.0 { all[q].size = std.f32.max(all[q].size, unit * all[q].share) } else if !all[q].hugs && all[q].most < HUGE { all[q].size = all[q].most }
+        }
+        return total(all, base) + gaps
+    }
+    let room = inner - gaps - used
+    if room < 0.0 && gives && hugging > 0.0 {
+        // The ones below an even part of what is left for them keep their size; the others get that part.
+        let left = std.f32.max(hugging + room, 0.0)
+        for _ in base..end {
+            let n: f32 = 0.0
+            for q in base..end { if all[q].hugs && all[q].share <= 0.0 && !all[q].done { n += 1.0 } }
+            if n == 0.0 { break }
+            let each = left / n
+            let kept = false
+            for q in base..end {
+                if all[q].hugs && all[q].share <= 0.0 && !all[q].done && all[q].size <= each { all[q].done = true; left = std.f32.max(left - all[q].size, 0.0); kept = true }
+            }
+            if kept { continue }
+            for q in base..end { if all[q].hugs && all[q].share <= 0.0 && !all[q].done { all[q].size = each; all[q].done = true } }
+            break
+        }
+    }
+    // Those with a limit grow up to it.
+    for _ in base..end {
+        let n: f32 = 0.0
+        for q in base..end { if all[q].share <= 0.0 && !all[q].hugs && all[q].size < all[q].most { n += 1.0 } }
+        if room <= 0.01 || n == 0.0 { break }
+        let each = room / n
+        for q in base..end {
+            if all[q].share <= 0.0 && !all[q].hugs && all[q].size < all[q].most {
+                let by = std.f32.min(each, all[q].most - all[q].size)
+                all[q].size += by; room -= by
+            }
+        }
+    }
+    if shares > 0.0 {
+        let left = inner - gaps
+        for q in base..end { if all[q].share <= 0.0 { left -= all[q].size } }
+        for _ in base..end {
+            let sum: f32 = 0.0
+            for q in base..end { if all[q].share > 0.0 && !all[q].done { sum += all[q].share } }
+            if sum <= 0.0 { break }
+            let each = std.f32.max(left, 0.0) / std.f32.max(sum, 1.0)
+            let kept = false
+            for q in base..end {
+                // One that is larger already keeps its size, and the others share what that leaves.
+                if all[q].share > 0.0 && !all[q].done && all[q].size > each * all[q].share { all[q].done = true; left -= all[q].size; kept = true }
+            }
+            if kept { continue }
+            for q in base..end { if all[q].share > 0.0 && !all[q].done { all[q].size = each * all[q].share } }
+            break
+        }
+    } else if stretch && room > 0.0 {
+        let n: f32 = 0.0
+        for q in base..end { if all[q].hugs { n += 1.0 } }
+        if n > 0.0 { for q in base..end { if all[q].hugs { all[q].size += room / n } } }
+    }
+    total(all, base) + gaps
+}
+priv fn total(all: Vec<Lane>, base: u64) -> f32 { let sum: f32 = 0.0; for q in base..all.len() { sum += all[q].size }; sum }
+
+/// Puts the lanes from `base` on in their place, `room` larger than they are.
+priv fn arrange(mut all: Vec<Lane>, base: u64, room: f32, gap: f32, j: Justify) {
+    let open: u64 = 0
+    for q in base..all.len() { if !all[q].shut { open += 1 } }
+    let (at, more) = spread(j, room, open)
+    for q in base..all.len() {
+        all[q].at = at
+        if !all[q].shut { at += all[q].size + gap + more }
+    }
+}
+
+/// The lanes `s` covers, columns or rows.
+priv fn span_of(s: Spot, down: bool, col: bool) -> (u64, u64) {
+    if down != col { (s.a.to_u64(), (s.a + s.an).to_u64()) } else { (s.b.to_u64(), (s.b + s.bn).to_u64()) }
+}
+priv fn room_in(all: Vec<Lane>, from: u64, to: u64) -> f32 { std.f32.max(all[to - 1].at + all[to - 1].size - all[from].at, 0.0) }
+/// Whether any of the lanes asks what is in it.
+priv fn asks(all: Vec<Lane>, from: u64, to: u64) -> bool { for q in from..to { if all[q].hugs { return true } }; false }
+
+priv fn cell_align(f: Frame, k: u64, g: Grid) -> (Align, Align) {
+    let n = f.flex_of(k).cell
+    let c = if n != 0 { f.cells[n.to_u64() - 1] } else { Cell {} }
+    (if c.x is .Auto { g.x } else { c.x }, if c.y is .Auto { g.y } else { c.y })
+}
+/// The width child `k` is given in a cell `w` wide, `FREE` when it is its own, and the most it can have.
+priv fn width_in(f: Frame, k: u64, a: Align, w: f32) -> (f32, f32) {
+    let m = f.flex_of(k).margin
+    let most = std.f32.max(w - m.l - m.r, 0.0)
+    let want = f.nodes[k].style.w
+    (if want is .Fill || a is .Auto | .Stretch && want is .Auto { most } else { FREE }, most)
+}
+
+/// The columns: what is in them says how wide they are where they hug.
+priv fn size_columns(mut f: Frame, mut c: Sizes, env: Env, g: Grid, spots: u64, base: u64, inner: f32, gap: f32) -> f32 needs { Measure } {
+    let end = c.across.len()
+    for q in base..end { c.across[q].reset(inner) }
+    if asks(c.across, base, end) {
+        // Those in one column first, so that wider ones only add what is missing.
+        for pass in 0..2 {
+            for j in spots..c.spots.len() {
+                let s = c.spots[j]
+                let (from, to) = span_of(s, g.down, true)
+                if (to - from == 1) != (pass == 0) || !asks(c.across, base + from, base + to) { continue }
+                let k = s.node.to_u64()
+                lay_in(mut f, mut c, k, env, HUGE, HUGE, FREE, FREE, false)
+                let m = f.flex_of(k).margin
+                let need = f.nodes[k].w + m.l + m.r
+                hold(mut c.across, base + from, base + to, need, gap, inner >= 0.0)
+            }
+        }
+    }
+    resolve(mut c.across, base, inner, gap, g.cols is .Stretch, true)
+}
+
+/// The rows, once the columns are in place. What is in a row is never cut: rows give nothing back.
+priv fn size_rows(mut f: Frame, mut c: Sizes, env: Env, g: Grid, spots: u64, cols: u64, base: u64, inner: f32) -> f32 needs { Measure } {
+    let end = c.down.len()
+    for q in base..end { c.down[q].reset(inner) }
+    if asks(c.down, base, end) {
+        for pass in 0..2 {
+            for j in spots..c.spots.len() {
+                let s = c.spots[j]
+                let (from, to) = span_of(s, g.down, false)
+                if (to - from == 1) != (pass == 0) || !asks(c.down, base + from, base + to) { continue }
+                let k = s.node.to_u64()
+                let (left, right) = span_of(s, g.down, true)
+                let (w, most) = width_in(f, k, cell_align(f, k, g).0, room_in(c.across, cols + left, cols + right))
+                lay_in(mut f, mut c, k, env, most, HUGE, w, FREE, false)
+                let m = f.flex_of(k).margin
+                let need = f.nodes[k].h + m.t + m.b
+                hold(mut c.down, base + from, base + to, need, g.line_gap, inner >= 0.0)
+            }
+        }
+    }
+    resolve(mut c.down, base, inner, g.line_gap, g.rows is .Stretch, false)
+}
+
+/// A grid of `Track`s. What it works with stays in `c` for the next one; a grid inside it uses what comes after.
+priv fn lay_tracks(mut f: Frame, mut c: Sizes, i: u64, env: Env, iw: f32, ih: f32, own: Flex, w_known: bool, h_known: bool, fin: bool) -> (f32, f32) needs { Measure } {
+    let it = f.grids[own.grid.to_u64() - 1]
+    let g = it.grid
+    let s = f.nodes[i].style
+    let (spots, cols, rows) = (c.spots.len(), c.across.len(), c.down.len())
+    let at = it.at.to_u64()
+    lanes(f, mut c.across, at, it.cols.to_u64(), if limited(iw) { iw } else { FREE }, s.gap, if g.down { MOST_ALONG } else { MOST_ACROSS })
+    lanes(f, mut c.down, at + it.cols.to_u64(), it.rows.to_u64(), if h_known { ih } else { FREE }, g.line_gap, if g.down { MOST_ACROSS } else { MOST_ALONG })
+    let (given_x, given_y) = (c.across.len() - cols, c.down.len() - rows)
+    let (a, b) = settle_cells(f, mut c, i, g, if g.down { given_y } else { given_x }, if g.down { given_x } else { given_y }, spots)
+    let (need_x, need_y) = if g.down { (b, a) } else { (a, b) }
+    while c.across.len() - cols < need_x { c.across.push(Lane { track: g.more_cols }) }
+    while c.down.len() - rows < need_y { c.down.push(Lane { track: g.more_rows }) }
+    shut_empty(mut c.across, cols, c.spots, spots, g.down, true)
+    shut_empty(mut c.down, rows, c.spots, spots, g.down, false)
+
+    let inner = if w_known { iw } else { FREE }
+    let wide = size_columns(mut f, mut c, env, g, spots, cols, inner, s.gap)
+    if !w_known {
+        // Wider than there is room for, or narrower than it has to be: then its width is known after all.
+        let least = s.min_w - s.pad.l - s.pad.r
+        let to = if wide > iw { iw } else if wide < least { least } else { FREE }
+        if to >= 0.0 && limited(to) { inner = to; wide = size_columns(mut f, mut c, env, g, spots, cols, inner, s.gap) }
+    }
+    arrange(mut c.across, cols, if inner >= 0.0 { inner - wide } else { 0.0 }, s.gap, g.cols)
+    let tall_in = if h_known { ih } else { FREE }
+    let tall = size_rows(mut f, mut c, env, g, spots, cols, rows, tall_in)
+    if !h_known {
+        let least = s.min_h - s.pad.t - s.pad.b
+        if tall < least { tall_in = least; tall = size_rows(mut f, mut c, env, g, spots, cols, rows, tall_in) }
+    }
+    if fin {
+        arrange(mut c.down, rows, if tall_in >= 0.0 { tall_in - tall } else { 0.0 }, g.line_gap, g.rows)
+        for j in spots..c.spots.len() { lay_cell(mut f, mut c, env, g, c.spots[j], cols, rows, s.pad) }
+    }
+    c.spots.truncate(spots); c.across.truncate(cols); c.down.truncate(rows)
+    (std.f32.max(wide, inner), std.f32.max(tall, tall_in))
+}
+
+/// Closes the lanes that go when nothing is in them.
+priv fn shut_empty(mut all: Vec<Lane>, base: u64, spots: Vec<Spot>, first: u64, down: bool, col: bool) {
+    let any = false
+    for q in base..all.len() { if all[q].fits { all[q].shut = true; any = true } }
+    if !any { return }
+    for j in first..spots.len() {
+        let (from, to) = span_of(spots[j], down, col)
+        for q in from..to { all[base + q].shut = false }
+    }
+}
+
+/// Lays out one child in its cells.
+priv fn lay_cell(mut f: Frame, mut c: Sizes, env: Env, g: Grid, s: Spot, cols: u64, rows: u64, pad: Insets) needs { Measure } {
+    let k = s.node.to_u64()
+    let x = f.flex_of(k)
+    let (left, right) = span_of(s, g.down, true)
+    let (top, bottom) = span_of(s, g.down, false)
+    let (ax, ay) = cell_align(f, k, g)
+    let (at_x, at_y) = (c.across[cols + left].at, c.down[rows + top].at)
+    let (ew, w) = width_in(f, k, ax, room_in(c.across, cols + left, cols + right))
+    let h = std.f32.max(room_in(c.down, rows + top, rows + bottom) - x.margin.t - x.margin.b, 0.0)
+    let want = f.nodes[k].style.h
+    let fills = want is .Fill || ay is .Auto | .Stretch && want is .Auto && x.aspect <= 0.0
+    lay_in(mut f, mut c, k, env, w, h, ew, if fills { std.f32.min(h, x.max_h) } else { FREE }, true)
+    f.nodes[k].x = pad.l + at_x + x.margin.l + lead(ax, w - f.nodes[k].w)
+    f.nodes[k].y = pad.t + at_y + x.margin.t + lead(ay, h - f.nodes[k].h)
+}

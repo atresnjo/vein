@@ -1,0 +1,499 @@
+// Adapted from other work and changed; see THIRD_PARTY.md.
+/// The changes between two texts, line by line: which lines changed (a histogram diff with a fallback to Myers, then
+/// changes slid to where they keep blocks whole), which deleted line goes beside which added one, and the words
+/// changed within such a pair. A line ends after its line break, which is part of it, so a missing final line break
+/// is a change, as git shows it; a `\r` is part of the line too.
+namespace base
+
+priv const DM_NONE: u32 = 0xFFFF_FFFF
+/// Changes with more lines than this on a side pair their lines in order.
+priv const DM_PAIR_CAP: u64 = 64
+/// Lines longer than this, in bytes, get no marks within them.
+priv const DM_INLINE_MAX: u64 = 10000
+/// Lines that occur more often than this in a stretch are no anchors for the histogram.
+priv const DM_CHAIN: u32 = 64
+/// Myers gives up past this many edits, and on stretches longer than this many lines together.
+priv const DM_MYERS_D: u64 = 400
+priv const DM_MYERS_N: u64 = 2000
+
+/// What is marked within a changed line.
+@derive(Copy, Eq)
+pub enum DiffInline {
+    /// The words that changed, joined when one character apart, so a changed phrase reads as one.
+    WordAlt
+    /// Each word that changed.
+    Word
+    /// Each character that changed.
+    Char
+    /// Nothing: the line's tint alone.
+    None
+}
+
+/// One change, in lines from 0: `old_from` up to `old_to` of the old text became `new_from` up to `new_to` of the
+/// new one. Either side may be empty.
+@derive(Copy, Eq)
+pub struct DiffSpan { old_from: u32 = 0, old_to: u32 = 0, new_from: u32 = 0, new_to: u32 = 0 }
+
+/// Where each line of `t` starts: none for an empty text, none after a final line break.
+pub fn diff_starts(t: str) -> Vec<u32> {
+    let out: Vec<u32> = []
+    let b: [u8] = t
+    if b.len() == 0 { return out }
+    out.push(0)
+    for i in 0..b.len() { if b[i] == 10 && i + 1 < b.len() { out.push((i + 1).to_u32()) } }
+    out
+}
+
+/// Line `i` of `t`, whose lines start at `starts`, without its line break; "" past the last.
+pub fn diff_line(t: str, starts: [u32], i: u64) -> view str {
+    if i >= starts.len() { return "" }
+    let from = starts[i].to_u64()
+    let to = if i + 1 < starts.len() { starts[i + 1].to_u64() } else { t.len() }
+    if to > from && t.byte(to - 1) == 10 { to -= 1 }
+    t[from..to]
+}
+
+/// The bytes of lines `from` up to `to` of `t`, line breaks included.
+priv fn dm_bytes(t: str, starts: [u32], from: u64, to: u64) -> (u64, u64) {
+    let a = if from < starts.len() { starts[from].to_u64() } else { t.len() }
+    let b = if to < starts.len() { starts[to].to_u64() } else { t.len() }
+    (a, std.num.max<u64>(a, b))
+}
+
+priv fn dm_space(x: u8) -> bool { x == 32 || x == 9 || x == 12 || x == 13 }
+
+@overflow(wrap)
+priv fn dm_hash(b: [u8], squeeze: bool) -> u64 {
+    if !squeeze { return std.hash.wyhash(b, 3) }
+    let h: u64 = 0xcbf2_9ce4_8422_2325
+    for x in b { if !dm_space(x) { h = (h ^ x.to_u64()) * 0x100_0000_01b3 } }
+    h
+}
+
+/// Numbers each line of `t` so that equal lines have equal numbers; with `squeeze`, lines equal once their
+/// whitespace is gone.
+priv fn dm_ids(t: str, starts: [u32], squeeze: bool, mut seen: Map<u64, u32>, mut out: Vec<u32>) {
+    let b: [u8] = t
+    for i in 0..starts.len() {
+        let from = starts[i].to_u64()
+        let to = if i + 1 < starts.len() { starts[i + 1].to_u64() } else { b.len() }
+        let h = dm_hash(b[from..to], squeeze)
+        let id: u32 = 0
+        if seen.get_view(h) is .Some(k) { id = k.to_owned() } else { id = seen.len().to_u32(); seen.insert(h, id) }
+        out.push(id)
+    }
+}
+
+@derive(Copy)
+priv enum DmTask { Stretch(u32, u32, u32, u32), Same(u32, u32, u32) }
+
+/// What the histogram works with: chains of each number's places in the stretch of `a`, how often it occurs there,
+/// the stretches still to do, and the pairs of equal lines found, in order.
+priv struct DmWork { head: Vec<u32>, next: Vec<u32>, count: Vec<u32>, tasks: Vec<DmTask>, pairs: Vec<u32> }
+
+/// Room for the histogram over `ids` numbers and stretches of up to `n` lines.
+priv fn dm_work() -> DmWork { DmWork { head: [], next: [], count: [], tasks: [], pairs: [] } }
+priv fn dm_fit(mut w: DmWork, ids: u64, n: u64) {
+    while w.head.len() < ids { w.head.push(DM_NONE); w.count.push(0) }
+    while w.next.len() < n { w.next.push(DM_NONE) }
+}
+
+/// The changes between the numbered lines `a` and `b`, whose numbers are below `ids`.
+priv fn dm_changes(a: [u32], b: [u32], ids: u64, mut w: DmWork) -> Vec<DiffSpan> {
+    dm_fit(mut w, ids, a.len())
+    w.pairs.clear()
+    w.tasks.push(.Stretch(0, a.len().to_u32(), 0, b.len().to_u32()))
+    while w.tasks.try_pop() is .Some(t) {
+        match t {
+            .Same(x, y, n) => for k in 0..n { w.pairs.push(x + k); w.pairs.push(y + k) }
+            .Stretch(a0, a1, b0, b1) => dm_stretch(a, b, mut w, a0.to_u64(), a1.to_u64(), b0.to_u64(), b1.to_u64())
+        }
+    }
+    dm_spans(w.pairs, a.len(), b.len())
+}
+
+/// Changes between the pairs of equal lines `pairs`, of texts of `n` and `m` lines.
+priv fn dm_spans(pairs: [u32], n: u64, m: u64) -> Vec<DiffSpan> {
+    let out: Vec<DiffSpan> = []
+    let i: u32 = 0
+    let j: u32 = 0
+    let k: u64 = 0
+    while k + 1 < pairs.len() {
+        let x = pairs[k]
+        let y = pairs[k + 1]
+        if x > i || y > j { out.push(DiffSpan { old_from: i, old_to: x, new_from: j, new_to: y }) }
+        i = x + 1; j = y + 1
+        k += 2
+    }
+    if i.to_u64() < n || j.to_u64() < m { out.push(DiffSpan { old_from: i, old_to: n.to_u32(), new_from: j, new_to: m.to_u32() }) }
+    out
+}
+
+/// One stretch: its common start and end, then the longest run of lines rarest in it as the anchor, the stretches
+/// before and after it to do in turn.
+priv fn dm_stretch(a: [u32], b: [u32], mut w: DmWork, a0: u64, a1: u64, b0: u64, b1: u64) {
+    let lo_a = a0
+    let lo_b = b0
+    let hi_a = a1
+    let hi_b = b1
+    while lo_a < hi_a && lo_b < hi_b && a[lo_a] == b[lo_b] { w.pairs.push(lo_a.to_u32()); w.pairs.push(lo_b.to_u32()); lo_a += 1; lo_b += 1 }
+    let tail: u64 = 0
+    while hi_a > lo_a && hi_b > lo_b && a[hi_a - 1] == b[hi_b - 1] { hi_a -= 1; hi_b -= 1; tail += 1 }
+    if tail > 0 { w.tasks.push(.Same(hi_a.to_u32(), hi_b.to_u32(), tail.to_u32())) }
+    if lo_a == hi_a || lo_b == hi_b { return }
+    let i = hi_a
+    while i > lo_a { i -= 1; let id = a[i].to_u64(); w.next[i] = w.head[id]; w.head[id] = i.to_u32(); w.count[id] += 1 }
+    let best_c = DM_CHAIN
+    let best_a: u64 = 0
+    let best_b: u64 = 0
+    let best_n: u64 = 0
+    let common = false
+    let j = lo_b
+    while j < hi_b {
+        let c = w.count[b[j].to_u64()]
+        let after = j + 1
+        if c > 0 { common = true }
+        if c > 0 && c <= best_c {
+            let at = w.head[b[j].to_u64()]
+            while at != DM_NONE {
+                let sa = at.to_u64()
+                let sb = j
+                let rc = c
+                while sa > lo_a && sb > lo_b && a[sa - 1] == b[sb - 1] { sa -= 1; sb -= 1; rc = std.num.min<u32>(rc, w.count[a[sa].to_u64()]) }
+                let ea = at.to_u64() + 1
+                let eb = j + 1
+                while ea < hi_a && eb < hi_b && a[ea] == b[eb] { rc = std.num.min<u32>(rc, w.count[a[ea].to_u64()]); ea += 1; eb += 1 }
+                let n = ea - sa
+                if rc < best_c || (rc == best_c && n > best_n) { best_c = rc; best_a = sa; best_b = sb; best_n = n }
+                if eb > after { after = eb }
+                at = w.next[at.to_u64()]
+            }
+        }
+        j = after
+    }
+    for k in lo_a..hi_a { let id = a[k].to_u64(); w.head[id] = DM_NONE; w.count[id] = 0 }
+    if best_n > 0 {
+        w.tasks.push(.Stretch((best_a + best_n).to_u32(), hi_a.to_u32(), (best_b + best_n).to_u32(), hi_b.to_u32()))
+        w.tasks.push(.Same(best_a.to_u32(), best_b.to_u32(), best_n.to_u32()))
+        w.tasks.push(.Stretch(lo_a.to_u32(), best_a.to_u32(), lo_b.to_u32(), best_b.to_u32()))
+    } else if common {
+        let _ = dm_myers(a, b, lo_a, hi_a, lo_b, hi_b, mut w.pairs)
+    }
+}
+
+/// Myers' diff of `a[a0..a1]` and `b[b0..b1]`, adding the pairs of equal items to `out` in order. Gives up, adding
+/// nothing and answering false, past `DM_MYERS_D` edits or on more than `DM_MYERS_N` items together.
+priv fn dm_myers(a: [u32], b: [u32], a0: u64, a1: u64, b0: u64, b1: u64, mut out: Vec<u32>) -> bool {
+    let n = (a1 - a0).to_i64()
+    let m = (b1 - b0).to_i64()
+    if (n + m).to_u64() > DM_MYERS_N { return false }
+    let max = n + m
+    let width = (2 * max + 1).to_u64()
+    let v: Vec<i64> = Vec.filled(width + 1, 0i64)
+    let trace: Vec<i64> = []
+    let found = false
+    let d: i64 = 0
+    while d <= max && d.to_u64() <= DM_MYERS_D {
+        for x in v.view_of() { trace.push(x) }
+        let k = -d
+        while k <= d {
+            let at = (k + max).to_u64()
+            let x = if k == -d || (k != d && v[at - 1] < v[at + 1]) { v[at + 1] } else { v[at - 1] + 1 }
+            let y = x - k
+            while x < n && y < m && a[a0 + x.to_u64()] == b[b0 + y.to_u64()] { x += 1; y += 1 }
+            v[at] = x
+            if x >= n && y >= m { found = true; break }
+            k += 2
+        }
+        if found { break }
+        d += 1
+    }
+    if !found { return false }
+    // Back from the end: each step's snake, latest first.
+    let got: Vec<u32> = []
+    let x = n
+    let y = m
+    while d > 0 {
+        let row = d.to_u64() * (width + 1)
+        let k = x - y
+        let prev = if k == -d || (k != d && trace[row + (k - 1 + max).to_u64()] < trace[row + (k + 1 + max).to_u64()]) { k + 1 } else { k - 1 }
+        let px = trace[row + (prev + max).to_u64()]
+        let py = px - prev
+        while x > px && y > py { x -= 1; y -= 1; got.push((a0 + x.to_u64()).to_u32()); got.push((b0 + y.to_u64()).to_u32()) }
+        x = px; y = py
+        d -= 1
+    }
+    while x > 0 && y > 0 { x -= 1; y -= 1; got.push((a0 + x.to_u64()).to_u32()); got.push((b0 + y.to_u64()).to_u32()) }
+    let k = got.len()
+    while k >= 2 { k -= 2; out.push(got[k]); out.push(got[k + 1]) }
+    true
+}
+
+/// Changes that only add or only remove lines can often sit a line higher or lower with the same result; each goes
+/// where its last line is blank, else where its first line is least indented, else as low as it can.
+priv fn dm_slide(mut spans: Vec<DiffSpan>, a: [u32], b: [u32], old: str, os: [u32], new: str, ns: [u32]) {
+    for h in 0..spans.len() {
+        let s = spans[h]
+        let adds = s.old_from == s.old_to
+        if adds == (s.new_from == s.new_to) { continue }
+        let ids: [u32] = if adds { b } else { a }
+        let from = if adds { s.new_from.to_u64() } else { s.old_from.to_u64() }
+        let len = if adds { (s.new_to - s.new_from).to_u64() } else { (s.old_to - s.old_from).to_u64() }
+        let other = if adds { s.old_from.to_u64() } else { s.new_from.to_u64() }
+        // Equal lines stay between changes, on both sides.
+        let floor_here: u64 = 0
+        let floor_there: u64 = 0
+        if h > 0 {
+            let p = spans[h - 1]
+            floor_here = (if adds { p.new_to } else { p.old_to }).to_u64() + 1
+            floor_there = (if adds { p.old_to } else { p.new_to }).to_u64() + 1
+        }
+        let ceil_here = ids.len()
+        let ceil_there = if adds { a.len() } else { b.len() }
+        if h + 1 < spans.len() {
+            let q = spans[h + 1]
+            // Hunks of a patch without context lines have none between them.
+            ceil_here = (if adds { q.new_from } else { q.old_from }).to_u64().saturating_sub(1)
+            ceil_there = (if adds { q.old_from } else { q.new_from }).to_u64().saturating_sub(1)
+        }
+        let up: u64 = 0
+        while from - up > floor_here && other - up > floor_there && ids[from - up - 1] == ids[from - up + len - 1] { up += 1 }
+        let down: u64 = 0
+        while from + down + len < ceil_here && other + down < ceil_there && ids[from + down] == ids[from + down + len] { down += 1 }
+        if up == 0 && down == 0 { continue }
+        let best = from + down
+        let score = if adds { dm_place(new, ns, best, len) } else { dm_place(old, os, best, len) }
+        let p = from - up
+        while p < from + down {
+            let c = if adds { dm_place(new, ns, p, len) } else { dm_place(old, os, p, len) }
+            if c < score { score = c; best = p }
+            p += 1
+        }
+        let moved = best.to_i64() - from.to_i64()
+        if moved == 0 { continue }
+        let n = spans[h]
+        spans[h] = DiffSpan {
+            old_from: (n.old_from.to_i64() + moved).to_u32(), old_to: (n.old_to.to_i64() + moved).to_u32()
+            new_from: (n.new_from.to_i64() + moved).to_u32(), new_to: (n.new_to.to_i64() + moved).to_u32()
+        }
+    }
+}
+
+/// How bad a place for a block of `len` lines from line `at` is: lower is better.
+priv fn dm_place(t: str, starts: [u32], at: u64, len: u64) -> u64 {
+    let last = diff_line(t, starts, at + len - 1)
+    let blank = true
+    for i in 0..last.len() { if !dm_space(last.byte(i)) { blank = false; break } }
+    let first = diff_line(t, starts, at)
+    let indent: u64 = 0
+    while indent < first.len() && dm_space(first.byte(indent)) { indent += 1 }
+    (if blank { 0 } else { 100000 }) + indent
+}
+
+// Words within lines
+
+/// The character at byte `at` of `b` and how many bytes it takes.
+priv fn dm_char(b: [u8], at: u64) -> (u32, u64) {
+    let x = b[at].to_u32()
+    let n: u64 = if x < 0x80 { 1 } else if x >= 0xF0 { 4 } else if x >= 0xE0 { 3 } else if x >= 0xC0 { 2 } else { 1 }
+    if at + n > b.len() { return (x, 1) }
+    let c = if n == 1 { x } else if n == 2 { x & 0x1F } else if n == 3 { x & 0x0F } else { x & 0x07 }
+    for k in 1..n { c = (c << 6) | (b[at + k].to_u32() & 0x3F) }
+    (c, n)
+}
+
+/// Scripts written without spaces between words, where each character is a word of its own.
+priv fn dm_wide(c: u32) -> bool {
+    (c >= 0x3040 && c <= 0x30FF) || (c >= 0x3400 && c <= 0x4DBF) || (c >= 0x4E00 && c <= 0x9FFF) || (c >= 0xAC00 && c <= 0xD7AF) || (c >= 0xF900 && c <= 0xFAFF) || (c >= 0x20000 && c <= 0x3FFFF)
+}
+
+/// 0 a word's letter, 1 whitespace, 2 anything else, which stands alone.
+priv fn dm_class(c: u32) -> u32 {
+    if c == 32 || c == 9 || c == 12 || c == 13 || c == 0xA0 || c == 0x3000 { return 1 }
+    let ascii_word = (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 95
+    if ascii_word || (c >= 0xC0 && !dm_wide(c) && !(c >= 0x2000 && c <= 0x2BFF) && !(c >= 0x3000 && c <= 0x303F) && !(c >= 0xFF00 && c <= 0xFF65) && !(c >= 0x1F000)) { 0 } else { 2 }
+}
+
+/// Where each token of `t` starts, and its end as the last entry: words, runs of whitespace and other grapheme
+/// clusters alone, or with `chars` every cluster.
+priv fn dm_tokens(t: str, chars: bool, mut out: Vec<u32>) {
+    out.clear()
+    let b: [u8] = t
+    let at: u64 = 0
+    let last: u32 = 2
+    while at < b.len() {
+        let (c, _) = dm_char(b, at)
+        let k = dm_class(c)
+        if chars || k == 2 || k != last || out.len() == 0 { out.push(at.to_u32()) }
+        last = k
+        at = dm_next(b, at)
+    }
+    out.push(b.len().to_u32())
+}
+
+/// Where the grapheme cluster at byte `at` of `b` ends: a letter with its accents, an emoji with its joiners, as one.
+priv fn dm_next(b: [u8], at: u64) -> u64 {
+    // Two plain characters in a row, as almost all code is, are never one cluster, but for a line's CR LF.
+    if b[at] < 0x80 && b[at] != 13 && (at + 1 == b.len() || b[at + 1] < 0x80) { return at + 1 }
+    let n = std.text.next_grapheme_bytes(b, at)
+    if n > at && n <= b.len() { n } else { at + dm_char(b, at).1 }
+}
+
+/// The tokens of `t` at `edges` as numbers, equal tokens equal.
+priv fn dm_token_ids(t: str, edges: [u32], mut out: Vec<u32>) {
+    out.clear()
+    let b: [u8] = t
+    for k in 0..edges.len() - 1 {
+        let piece = b[edges[k].to_u64()..edges[k + 1].to_u64()]
+        let h = std.hash.wyhash(piece, 5)
+        out.push(((h >> 32) ^ (h & 0xFFFF_FFFF)).to_u32())
+    }
+}
+
+/// How alike two lines are, 0 to 1: the better of their common start and end over the longer, indentation aside,
+/// which finds an edit in place, and the share of words they have in common, which finds words moved.
+priv fn dm_alike(a: view str, b: view str, ta: [u64], tb: [u64]) -> f32 {
+    let x = a.trim()
+    let y = b.trim()
+    if x == y { return 1.0 }
+    if x.len() == 0 || y.len() == 0 { return 0.0 }
+    let xb: [u8] = x
+    let yb: [u8] = y
+    let pre = std.bytes.common_prefix_len(xb, yb)
+    let rest = std.num.min<u64>(xb.len(), yb.len()) - pre
+    let suf: u64 = 0
+    while suf < rest && xb[xb.len() - 1 - suf] == yb[yb.len() - 1 - suf] { suf += 1 }
+    let affix = (pre + suf).to_f32() / std.num.max<u64>(xb.len(), yb.len()).to_f32()
+    if ta.len() == 0 || tb.len() == 0 { return affix }
+    let i: u64 = 0
+    let j: u64 = 0
+    let common: u64 = 0
+    while i < ta.len() && j < tb.len() {
+        if ta[i] < tb[j] { i += 1 } else if ta[i] > tb[j] { j += 1 } else { common += 1; i += 1; j += 1 }
+    }
+    std.f32.max(affix, (2 * common).to_f32() / (ta.len() + tb.len()).to_f32())
+}
+
+/// A line's words, whitespace left out, as sorted numbers.
+priv fn dm_words(t: view str, mut edges: Vec<u32>) -> Vec<u64> {
+    dm_tokens(t, false, mut edges)
+    let out: Vec<u64> = []
+    let b: [u8] = t
+    for k in 0..edges.len() - 1 {
+        let piece = b[edges[k].to_u64()..edges[k + 1].to_u64()]
+        if piece.len() > 0 && !dm_space(piece[0]) { out.push(std.hash.wyhash(piece, 9)) }
+    }
+    out.sort_u64()
+    out
+}
+
+/// The lines of change `s` side by side, in order, as pairs of an old and a new line, `DM_NONE` for none: each
+/// old line beside the new line most like it, as long as they are alike enough; the lines between such pairs in
+/// order as far as both sides have lines, the rest alone, old ones first.
+priv fn dm_pair(old: str, os: [u32], new: str, ns: [u32], s: DiffSpan, mut out: Vec<u32>) {
+    let n = (s.old_to - s.old_from).to_u64()
+    let m = (s.new_to - s.new_from).to_u64()
+    let anchors: Vec<u32> = []
+    if n > 0 && m > 0 && std.num.max<u64>(n, m) <= DM_PAIR_CAP && !(n == 1 && m == 1) {
+        let edges: Vec<u32> = []
+        let ta: Vec<Vec<u64>> = []
+        let tb: Vec<Vec<u64>> = []
+        for i in 0..n { ta.push(dm_words(diff_line(old, os, s.old_from.to_u64() + i), mut edges)) }
+        for j in 0..m { tb.push(dm_words(diff_line(new, ns, s.new_from.to_u64() + j), mut edges)) }
+        let width = m + 1
+        let score: Vec<f32> = Vec.filled((n + 1) * width, 0.0f32)
+        let step: Vec<u8> = Vec.filled((n + 1) * width, 0u8)
+        for i in 1..n + 1 {
+            for j in 1..m + 1 {
+                let best: f32 = -1.0
+                let pick: u8 = 1
+                let alike = dm_alike(diff_line(old, os, s.old_from.to_u64() + i - 1), diff_line(new, ns, s.new_from.to_u64() + j - 1), ta[i - 1].view_of(), tb[j - 1].view_of())
+                if alike >= 0.4 { best = score[(i - 1) * width + j - 1] + alike; pick = 0 }
+                if score[(i - 1) * width + j] > best { best = score[(i - 1) * width + j]; pick = 1 }
+                if score[i * width + j - 1] > best { best = score[i * width + j - 1]; pick = 2 }
+                score[i * width + j] = best
+                step[i * width + j] = pick
+            }
+        }
+        let i = n
+        let j = m
+        while i > 0 && j > 0 {
+            let p = step[i * width + j]
+            if p == 0 { anchors.push((i - 1).to_u32()); anchors.push((j - 1).to_u32()); i -= 1; j -= 1 } else if p == 1 { i -= 1 } else { j -= 1 }
+        }
+    }
+    let i: u64 = 0
+    let j: u64 = 0
+    let k = anchors.len()
+    loop {
+        let anchor = k >= 2
+        let x = if anchor { anchors[k - 2].to_u64() } else { n }
+        let y = if anchor { anchors[k - 1].to_u64() } else { m }
+        let both = std.num.min<u64>(x - i, y - j)
+        for q in 0..both { out.push(s.old_from + (i + q).to_u32()); out.push(s.new_from + (j + q).to_u32()) }
+        for q in i + both..x { out.push(s.old_from + q.to_u32()); out.push(DM_NONE) }
+        for q in j + both..y { out.push(DM_NONE); out.push(s.new_from + q.to_u32()) }
+        if !anchor { break }
+        out.push(s.old_from + x.to_u32()); out.push(s.new_from + y.to_u32())
+        i = x + 1; j = y + 1
+        k -= 2
+    }
+}
+
+/// The changed bytes within a paired old line `a` and new line `b`, as from and to pairs added to `ra` and `rb`.
+/// Nothing when nearly all of either changed: the line's tint says enough.
+priv fn dm_inline(a: view str, b: view str, mode: DiffInline, mut ra: Vec<u32>, mut rb: Vec<u32>) {
+    if mode == .None || a == b || a.len() == 0 || b.len() == 0 || a.len() > DM_INLINE_MAX || b.len() > DM_INLINE_MAX { return }
+    let chars = mode == .Char
+    let ea: Vec<u32> = []
+    let eb: Vec<u32> = []
+    dm_tokens(a, chars, mut ea)
+    dm_tokens(b, chars, mut eb)
+    let ia: Vec<u32> = []
+    let ib: Vec<u32> = []
+    dm_token_ids(a, ea, mut ia)
+    dm_token_ids(b, eb, mut ib)
+    let pairs: Vec<u32> = []
+    let lo: u64 = 0
+    while lo < ia.len() && lo < ib.len() && ia[lo] == ib[lo] { pairs.push(lo.to_u32()); pairs.push(lo.to_u32()); lo += 1 }
+    let tail: u64 = 0
+    while ia.len() - tail > lo && ib.len() - tail > lo && ia[ia.len() - 1 - tail] == ib[ib.len() - 1 - tail] { tail += 1 }
+    if !dm_myers(ia, ib, lo, ia.len() - tail, lo, ib.len() - tail, mut pairs) { return }
+    for t in 0..tail { pairs.push((ia.len() - tail + t).to_u32()); pairs.push((ib.len() - tail + t).to_u32()) }
+    let from_a = ra.len()
+    let from_b = rb.len()
+    for s in dm_spans(pairs, ia.len(), ib.len()) {
+        if s.old_to > s.old_from { dm_mark(mut ra, from_a, ea[s.old_from.to_u64()], ea[s.old_to.to_u64()], a, mode) }
+        if s.new_to > s.new_from { dm_mark(mut rb, from_b, eb[s.new_from.to_u64()], eb[s.new_to.to_u64()], b, mode) }
+    }
+    if dm_mostly(ra, from_a, a.len()) || dm_mostly(rb, from_b, b.len()) { ra.truncate(from_a); rb.truncate(from_b) }
+}
+
+/// Adds the bytes `from` up to `to` as a mark, joined to the one before when `WordAlt` and one character apart.
+/// The line's own marks start at `own`; those before are other lines'.
+priv fn dm_mark(mut r: Vec<u32>, own: u64, from: u32, to: u32, t: view str, mode: DiffInline) {
+    if mode == .WordAlt && r.len() > own {
+        let end = r[r.len() - 1]
+        let gap: [u8] = t[end.to_u64()..from.to_u64()]
+        if gap.len() == 0 || dm_next(gap, 0) == gap.len() { r[r.len() - 1] = to; return }
+    }
+    r.push(from); r.push(to)
+}
+
+priv fn dm_mostly(r: [u32], from: u64, len: u64) -> bool {
+    let n: u64 = 0
+    let k = from
+    while k + 1 < r.len() { n += (r[k + 1] - r[k]).to_u64(); k += 2 }
+    n.to_f32() > 0.7 * len.to_f32()
+}
+
+/// `into` with its lines `lines` (from, to) put in place of by the lines `from_lines` of `from`.
+priv fn dm_splice(into: str, is: [u32], lines: (u64, u64), from: str, fs: [u32], from_lines: (u64, u64)) -> str {
+    let (a, b) = dm_bytes(into, is, lines.0, lines.1)
+    let (c, d) = dm_bytes(from, fs, from_lines.0, from_lines.1)
+    let out = std.bytes.Bytes.with_capacity(into.len() - (b - a) + (d - c))
+    let ib: [u8] = into
+    let fb: [u8] = from
+    out.push_bytes(ib[0..a]); out.push_bytes(fb[c..d]); out.push_bytes(ib[b..ib.len()])
+    std.text.from_utf8_lossy(out.view_of())
+}

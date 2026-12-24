@@ -1,0 +1,452 @@
+/// The rich text editor: one with everything, with its toolbar, suggestions, a bar over the selection, a picture,
+/// tables and what the app adds to it: an atom, a block with a view of its own, a mark, a title, a box, keys and rules,
+/// and two plugins of the page's own; the same document in a second editor; one that is only read; and a field for
+/// comments.
+namespace gallery
+
+pub enum RichDo {
+    Notes(base.RichEvent), Letter(base.RichEvent), Comment(base.RichEvent)
+    Cmd(base.RichCmd), Pick(u64), Count(u32), Link, As(u64), Reset, ReadOnly, Second, Find(str), Menu(base.RichCmd), NoMenu, Done
+    /// A progress block's value goes up or down by so much; it goes.
+    Progress(u32, i64), Unblock(u32)
+    /// The watching plugin keeps typing out, or lets it in.
+    Freeze
+    /// What replaces a match; the document must begin with a title, or need not.
+    Swap(str), TitleFirst
+    /// The two editors that share one document: what one of them reports, and holding the right one's steps back.
+    Left(base.RichEvent), Right(base.RichEvent), Hold
+}
+pub struct RichPage {
+    notes: base.RichDoc = rich_notes()
+    letter: base.RichDoc = rich_letter()
+    comment: base.RichDoc = rich_comment()
+    /// The suggestion the arrow keys are on.
+    at: u64 = 0
+    /// What the last event told the app.
+    heard: str = ""
+    /// The format the document is shown in under the editor, and the document in it.
+    kind: u64 = 0
+    out: str = ""
+    /// Whether the document is in a second editor, what is searched for in it, and the block whose menu is open, from 1.
+    second: bool = false
+    find: str = ""
+    swap: str = ""
+    title_first: bool = false
+    /// One document in two editors that send each other steps, as two people would through a server: the steps all
+    /// agreed on, each with whose it is, as JSON.
+    left: base.RichDoc = rich_shared("left", 1)
+    right: base.RichDoc = rich_shared("right", 2)
+    agreed: Vec<str> = []
+    whose: Vec<str> = []
+    hold: bool = false
+    said: str = ""
+    menu: u64 = 0
+    /// How tall the document is laid out.
+    tall: f32 = 0.0
+    /// The page's plugins: one that watches what changes, and one with a key.
+    plugins: base.RichPlugins<RichWatch, RichShout> = base.RichPlugins { a: RichWatch {}, b: RichShout {} }
+}
+
+/// A plugin of the page's: it follows every change, counts them, marks the text changed lately, puts a bar beside
+/// blocks that begin with TODO, keeps typing out while frozen, and has a command of its own.
+pub struct RichWatch {
+    count: u64 = 0
+    typed: u64 = 0
+    last: str = ""
+    frozen: bool = false
+    /// The last press in the text: where, how many in a row.
+    pressed: str = ""
+    /// The stretches changed lately, the newest last, carried along with what changes after them.
+    fresh: Vec<base.RichDeco> = []
+}
+impl base.RichPlugin for RichWatch {
+    fn filter(w: Self, _d: base.RichDoc, t: base.RichTx) -> bool { !(w.frozen && t.changed() && t.origin is .Typing | .Paste | .Drop) }
+    fn apply(mut w: Self, _d: base.RichDoc, t: base.RichTx) {
+        if !t.changed() { return }
+        w.count += 1
+        if t.origin is .Typing { w.typed += 1 }
+        w.last = match t.origin { .Typing => "typing", .Command => "a command", .Paste => "a paste", .Drop => "a drop", .History => "undo", .Plugin => "a plugin", .Remote => "elsewhere", .App => "the page" }
+        base.rich_map_decos(mut w.fresh, t)
+        let m = t.mapping()
+        for k in 0..t.steps.len() {
+            let s = t.steps[k]
+            if !(s.step.kind is .Text) { continue }
+            let later = m.slice_from(k + 1)
+            s.map.each() { _a, _b, from, to =>
+                if to > from { w.fresh.push(base.rich_inline_deco(s.step.story, later.map(s.step.story, from, -1), later.map(s.step.story, to, 1), base.RichTint {})) }
+            }
+        }
+        while w.fresh.len() > 6 { let _ = w.fresh.try_remove(0) }
+    }
+    fn decorations(w: Self, d: base.RichDoc, mut out: Vec<base.RichDeco>) {
+        for i in 0..w.fresh.len() {
+            let x = w.fresh[i].clone()
+            // The newer, the stronger.
+            let a = (0x18 + 0x10 * i).to_u32() << 24
+            x.look = base.RichTint { back: vein.Color { light: a | 0x34C759, dark: a | 0x30D158 } }
+            out.push(move x)
+        }
+        for i in 0..d.blocks.len() {
+            if d.blocks[i].text.starts_with("TODO") { out.push(base.rich_block_deco(0, d.pos(0, base.RichPoint { block: i }), vein.Color { light: 0x1AFF9500, dark: 0x26FF9F0A }, vein.rgb(0xFF9500))) }
+        }
+    }
+    fn click(mut w: Self, mut _d: base.RichDoc, c: base.RichClick) -> bool {
+        w.pressed = "at ${c.pos}${if c.count > 1 { ", ${c.count} times" } else { "" }}${if c.cmd { " with Command" } else { "" }}${if c.atom != 0 { " on an atom" } else if c.link { " on a link" } else if c.task { " on a task" } else { "" }}"
+        false
+    }
+    fn command(mut w: Self, mut d: base.RichDoc, name: str, _arg: str) -> bool { if name != "stamp" { return false }; d.insert_text("[${w.count} changes so far]") }
+    fn can(_w: Self, d: base.RichDoc, name: str, _arg: str) -> bool { name == "stamp" && !d.read_only }
+}
+
+/// A plugin with a key: Command-Shift-U puts the selected text of one block in capitals.
+pub struct RichShout { times: u32 = 0 }
+impl base.RichPlugin for RichShout {
+    fn key(mut s: Self, mut d: base.RichDoc, key: str) -> bool {
+        if key != "cmd+shift+u" || d.sel.empty() || d.sel.first().block != d.sel.last().block || d.read_only { return false }
+        let story = d.sel.story
+        let from = d.pos(story, d.sel.first())
+        let to = d.pos(story, d.sel.last())
+        let o = std.bytes.Bytes.new()
+        let t = d.text_between(story, from, to, "")
+        let b: [u8] = t
+        for c in b { o.push_byte(if c >= 'a' && c <= 'z' { c - 32 } else { c }) }
+        let up = std.text.from_utf8_lossy(o.view_of())
+        let m = d.marks()
+        s.times += 1
+        d.replace(story, from, to, base.RichSlice { blocks: base.rich_lines(up, m), open_start: true, open_end: true })
+    }
+}
+
+const RICH_START: str = "# Rich text\n\nType `**bold**`, `# ` for a heading, `- ` for a list, `@` for a person or `/` for a block. A [link](https://example.com \"An example\") opens with Command. Its Markdown says who @person-3 is by id. Type `==text==` for a comment.\n\nTODO: the page's plugin puts a bar beside this line and marks what you change.\n\n> A quote, with a list in it:\n>\n> 1. first\n> 2. second\n\n- [x] a task that is done\n- [ ] and one that is not\n\n```blood\nfn answer() -> u32 { 42 }\n```\n\n| Fruit | Color |\n| --- | --- |\n| Apple | red |\n| Pear | green |\n\n---\n\n<div data-type=\"note\"><p>A box of the app's own: type <code>!! </code> for one. <span data-mark=\"comment\">This has a comment.</span></p></div>\n\n<div data-type=\"columns\"><div data-type=\"column\" style=\"flex: 2\"><p>Texts side by side.</p></div><div data-type=\"column\"><p>Drag between them.</p></div></div>\n\n<details><summary>Press the arrow</summary><div data-type=\"detailsContent\"><p>This was folded away.</p></div></details>\n\n<table><tr><td>A table</td><td><table><tr><td>in</td><td>a</td></tr><tr><td>table's</td><td>cell</td></tr></table></td></tr></table>\n\nThe end."
+const RICH_LETTER: str = "<h2>Only to read</h2><p style=\"text-align: justify\">This one comes from <strong>HTML</strong>. Its text can be <u>selected</u> and copied, and <a href=\"https://example.com\">links</a> open with a press. H<sub>2</sub>O, x<sup>2</sup>, <mark>marked</mark>.</p>"
+const RICH_PEOPLE: [str; 5] = ["Ada Lovelace", "Alan Turing", "Barbara Liskov", "Grace Hopper", "Katherine Johnson"]
+const RICH_BLOCKS: [str; 11] = ["Heading", "Bullets", "Tasks", "Quote", "Table", "Title", "Note", "Columns", "Fold", "Counter", "Progress"]
+
+pub fn rich_notes() -> base.RichDoc {
+    let d = base.RichDoc.new()
+    d.rules.typography = base.TYPE_ALL
+    d.rules.code_tab = 4
+    d.rules.triggers = [base.RichTrigger { markdown: "@{id}" }, base.RichTrigger { char: "/", line_start: true }]
+    d.kit = rich_kit()
+    d.load(rich_start(d))
+    let _ = d.insert_at(0, d.size(0), [base.rich_atom_block(rich_progress_atom())])
+    d.forget()
+    d
+}
+/// The text the page starts with. Its Markdown holds who is mentioned by id; the editor shows the names.
+priv fn rich_start(d: base.RichDoc) -> Vec<base.RichBlock> {
+    let names: Map<str, str> = Map.new()
+    for i in 0..RICH_PEOPLE.len() { names.insert("person-$i", RICH_PEOPLE[i].clone()) }
+    base.rich_from_markdown_with(RICH_START, d.rules.triggers.view_of(), names)
+}
+/// What this page adds to the editor.
+priv fn rich_kit() -> base.RichKit {
+    base.RichKit {
+        marks: [base.RichOwnMark { name: "comment", look: base.RichTint { back: vein.Color { light: 0x59FFCC00, dark: 0x40FFD60A } }, chord: "cmd+shift+m", ends: true }]
+        blocks: [base.RichOwnBlock { name: "title", look: base.RichTint { size: 2.4, weight: 800 }, chord: "cmd+shift+t" }]
+        boxes: [base.RichOwnBox { name: "note", back: vein.FILL, sign: "\u{1F4A1}", inset: 34.0, typed: "!! " }]
+        // The plugin's key is listed, so that the editor hears it; the plugin has it before the kit.
+        keys: [base.RichKey { chord: "cmd+shift+d", act: .Do(.Duplicate) }, base.RichKey { chord: "cmd+shift+k", act: .Tell }, base.RichKey { chord: "Mod-Shift-u", act: .Tell }, base.RichKey { chord: "Mod-Alt-s", act: .Do(.Own("stamp", "")) }]
+        typed: [
+            base.RichTyped { ends: ":)", act: .Text("\u{1F642}"), pasted: true }, base.RichTyped { starts: "{{", ends: "}}", act: .Tell }
+            // `==text==` marks the text as a comment, typed or pasted.
+            base.RichTyped { ends: "", pattern: "==([^=]+)==", act: .Mark(.Own("comment", "")), pasted: true }
+        ]
+    }
+}
+pub fn rich_letter() -> base.RichDoc { let d = base.rich_html(RICH_LETTER); d.read_only = true; d }
+pub fn rich_comment() -> base.RichDoc { let d = base.RichDoc.new(); d.rules.trailing = false; d.rules.limit = 280; d.rules.holds = base.HOLDS_MARKS | base.HOLDS_LINKS | base.HOLDS_LISTS; d }
+
+pub fn rich_on(mut p: RichPage, move msg: RichDo, mut c: vein.Cmds<Msg>) {
+    match move msg {
+        .Notes(e) => {
+            let news = p.notes.hear_with(move e, mut p.plugins, mut c)
+            match move news {
+                .Changed => { p.at = 0; p.heard = "Changed: revision ${p.notes.version}, ${(p.notes.since(p.notes.version - 1) ?? []).len()} change" }
+                .Pick(key) => rich_pick(mut p, key)
+                .Files(all) => { for f in all { let _ = p.notes.insert_atom(base.rich_image(f, "A pasted picture", "")) }; p.heard = "Pasted ${all.len()} files" }
+                .Link(l) => p.heard = "Pressed $l"
+                .Focus(on) => p.heard = if on { "Focus" } else { "No focus" }
+                .Key(k) => p.heard = "The app's key $k"
+                .Typed(_, what) => { if what == "count" { let _ = p.notes.insert_atom(rich_count_atom()) } else { let _ = p.notes.insert_text("[$what]") } }
+                .Grip(block) => p.menu = block + 1
+                .Sized(_, h) => p.tall = h
+                _ => {}
+            }
+        }
+        .Letter(e) => { let _ = p.letter.hear(move e, mut c) }
+        .Comment(e) => { let _ = p.comment.hear(move e, mut c) }
+        .Cmd(cmd) => { let _ = p.notes.run_with(cmd, mut p.plugins); p.notes.focus() }
+        .Pick(i) => { p.at = i; rich_pick(mut p, "return") }
+        .Count(id) => {
+            let n: u32 = 0
+            if p.notes.find_atom(id) is .Some(s) { let _ = p.notes.select_atom(id); if p.notes.selected_atom() is .Some(a) { n = rich_number(a.get("n")) } }
+            let _ = p.notes.set_atom(id, "n", "${n + 1}")
+        }
+        .Link => { let l = p.notes.link(); let _ = p.notes.run(if l.len() > 0 { .Unlink } else { .Link("https://example.com", "") }); p.notes.focus() }
+        .As(i) => { p.kind = i; p.out = match i { 1 => p.notes.markdown(), 2 => p.notes.html(), 3 => p.notes.json(), 4 => p.notes.text(), _ => "" } }
+        .Second => p.second = !p.second
+        .Find(t) => { p.find = move t; let _ = p.notes.run_with(.Search(base.RichQuery { search: p.find.clone() }), mut p.plugins) }
+        .Menu(cmd) => { p.menu = 0; let _ = p.notes.run_with(cmd, mut p.plugins); p.notes.focus() }
+        .Progress(id, by) => {
+            let n: i64 = 0
+            if p.notes.find_atom(id) is .Some(_) { let _ = p.notes.select_atom(id); if p.notes.selected_atom() is .Some(a) { n = rich_number(a.get("done")).to_i64() } }
+            let next = std.num.clamp<i64>(n + by, 0, 10)
+            p.notes.change(mut p.plugins) { mut d => let _ = d.set_atom(id, "done", "$next") }
+        }
+        .Unblock(id) => { if p.notes.select_atom(id) { let _ = p.notes.run_with(.DeleteNode("progress"), mut p.plugins) } }
+        .Freeze => p.plugins.a.frozen = !p.plugins.a.frozen
+        .Swap(t) => { p.swap = move t; let _ = p.notes.run_with(.Search(base.RichQuery { search: p.find.clone(), replace: p.swap.clone() }), mut p.plugins) }
+        .TitleFirst => {
+            p.title_first = !p.title_first
+            // A document begins with a title and holds blocks after it; the title takes no bold.
+            p.notes.set_schema(if p.title_first { base.RichSchema { nodes: [base.RichNodeSpec { name: "doc", content: "title block*" }, base.RichNodeSpec { name: "title", group: "block", marks: "italic" }] } } else { base.RichSchema {} })
+            p.notes.commit(mut p.plugins)
+            p.heard = if p.notes.check() is .Some(e) { "Schema: $e" } else { "The document fits the schema." }
+        }
+        .Left(e) => { let _ = p.left.hear(move e, mut c); rich_sync(mut p) }
+        .Right(e) => { let _ = p.right.hear(move e, mut c); rich_sync(mut p) }
+        .Hold => { p.hold = !p.hold; rich_sync(mut p) }
+        .NoMenu => p.menu = 0
+        .Done => p.notes.blur()
+        .Reset => p.notes.set(rich_start(p.notes))
+        .ReadOnly => p.notes.read_only = !p.notes.read_only
+    }
+}
+/// A document shared from the same start, as `client` in seat `seat`.
+priv fn rich_shared(client: str, seat: u32) -> base.RichDoc {
+    let start = base.rich_markdown("Two editors, one document. Type in both; hold the right one back to make them cross.")
+    let d = base.rich_state(start.state_json()) ?? base.RichDoc.new()
+    d.share(0, client, seat)
+    d
+}
+/// What a server does: it takes the steps of whoever is at its version, then everyone hears what they lack.
+priv fn rich_sync(mut p: RichPage) {
+    let sides: [u64] = if p.hold { [0] } else { [0, 1] }
+    for side in sides {
+        let got = if side == 0 { p.left.sendable() } else { p.right.sendable() }
+        if move got is .Some(x) {
+            let (version, steps) = move x
+            if version == p.agreed.len() {
+                for s in steps { p.agreed.push(base.rich_steps_json([s.clone()])); p.whose.push(if side == 0 { "left" } else { "right" }) }
+            }
+        }
+    }
+    let fits = rich_catch_up(mut p.left, p.agreed.view_of(), p.whose.view_of()) && rich_catch_up(mut p.right, p.agreed.view_of(), p.whose.view_of())
+    let state = if p.left.text() == p.right.text() { "Both show the same." } else if p.hold { "The right one is held back." } else { "They differ." }
+    p.said = "${p.agreed.len()} steps agreed. $state${if fits { "" } else { " A step did not fit." }}"
+}
+priv fn rich_catch_up(mut d: base.RichDoc, agreed: [str], whose: [str]) -> bool {
+    let from = d.collab.version
+    if from >= agreed.len() { return true }
+    let steps: Vec<base.RichStep> = []
+    let who: Vec<str> = []
+    for i in from..agreed.len() {
+        let got = base.rich_steps_from_json(agreed[i])
+        if move got is .Some(all) { for s in move all { steps.push(move s) } }
+        who.push(whose[i].clone())
+    }
+    d.receive(move steps, who.view_of())
+}
+priv fn rich_number(t: str) -> u32 { let n: u32 = 0; for c in t.chars() { if c >= '0' && c <= '9' && n < 100_000_000 { n = n * 10 + (c - '0') } }; n }
+
+/// The suggestions for what is typed, by their number in the whole list.
+priv fn rich_found(d: base.RichDoc) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let all: [str] = if d.suggest.trigger == 0 { RICH_PEOPLE } else { RICH_BLOCKS }
+    for i in 0..all.len() { if base.rich_lower(all[i]).contains(base.rich_lower(d.suggest.query)) { out.push(i) } }
+    out
+}
+priv fn rich_pick(mut p: RichPage, key: str) {
+    let found = rich_found(p.notes)
+    if found.len() == 0 { p.notes.dismiss(); return }
+    if key == "down" { p.at = (p.at + 1) % found.len(); return }
+    if key == "up" { p.at = (p.at + found.len() - 1) % found.len(); return }
+    if key == "esc" { return }
+    let i = found[std.num.min<u64>(p.at, found.len() - 1)]
+    p.at = 0
+    if p.notes.suggest.trigger == 0 { let _ = p.notes.mention("person-$i", RICH_PEOPLE[i]); return }
+    let _ = p.notes.replace_suggestion("")
+    let _ = match i {
+        0 => p.notes.run(.Heading(2)), 1 => p.notes.run(.Bullets), 2 => p.notes.run(.Tasks), 3 => p.notes.run(.Quote), 4 => p.notes.run(.Table(3, 3))
+        5 => p.notes.run(.Block("title")), 6 => p.notes.run(.Box("note")), 7 => p.notes.run(.Columns(2)), 8 => p.notes.run(.Fold)
+        9 => p.notes.insert_atom(rich_count_atom())
+        _ => p.notes.insert_block(base.rich_atom_block(rich_progress_atom()))
+    }
+    p.notes.commit(mut p.plugins)
+}
+priv fn rich_count_atom() -> base.RichAtom { base.RichAtom { name: "counter", attrs: [base.RichAttr { name: "n", value: "0" }] } }
+priv fn rich_progress_atom() -> base.RichAtom { base.RichAtom { name: "progress", attrs: [base.RichAttr { name: "title", value: "Steps done" }, base.RichAttr { name: "done", value: "3" }] } }
+
+pub fn rich_page(s: State, mut v: vein.View<Msg>) {
+    let p = s.rich
+    part(mut v, "Editor") { mut v =>
+        rich_tools(p.notes, mut v)
+        let look = rich_look()
+        base.rich_with(mut v, "notes", p.notes, look, vein.Style { w: .Fill, radius: 8.0, bg: vein.SURFACE, border: vein.SEPARATOR, border_w: 1.0 }, { move e => .Rich(.Notes(move e)) }, { mut v, move a, on => rich_counter(mut v, a, on) }) { mut v => rich_floats(p, mut v) }
+        let (letters, words) = p.notes.count()
+        v.text("$letters characters, $words words, ${p.tall.to_u32()} points tall. ${p.heard}", vein.Style { fg: vein.SECONDARY, lines: 0, font: vein.font(12.0, 400) })
+        let w = p.plugins.a
+        v.text("The page's plugin followed ${w.count} changes, ${w.typed} of them typing, the last from ${if w.last.len() > 0 { w.last.clone() } else { "nowhere yet" }}; the other put ${p.plugins.b.times} selections in capitals.${if w.pressed.len() > 0 { " Last press ${w.pressed}." } else { "" }} Undo: ${p.notes.undo_depth()} steps.", vein.Style { fg: vein.SECONDARY, lines: 0, font: vein.font(12.0, 400) })
+        v.segments("as", ["Editor", "Markdown", "HTML", "JSON", "Text"], p.kind, vein.Style {}) { i => .Rich(.As(i)) }
+        if p.kind > 0 { v.text_in(p.out, vein.Style { w: .Fill, lines: 0, font: vein.Font { size: 12.0, mono: true } }, vein.Type { selectable: true }) }
+        v.row("search", vein.Style { gap: 8.0, align: .Center }) { mut v =>
+            wraps(mut v, 8.0)
+            v.field("find", p.find, "Find in the document", vein.Style { w: .Fixed(240.0) }) { move t => .Rich(.Find(move t)) }
+            v.button("next", "Next", vein.Style {}, .Rich(.Cmd(.FindNext)))
+            v.text(if p.find.len() > 0 { "${p.notes.match_index()} of ${p.notes.matches().len()}" } else { "" }, vein.Style { fg: vein.SECONDARY })
+            v.field("swap", p.swap, "Replace with", vein.Style { w: .Fixed(160.0) }) { move t => .Rich(.Swap(move t)) }
+            v.button("replace", "Replace", vein.Style {}, .Rich(.Cmd(.ReplaceNext)))
+            v.button("all", "Replace all", vein.Style {}, .Rich(.Cmd(.ReplaceAll)))
+        }
+        v.row("more", vein.Style { gap: 8.0 }) { mut v =>
+            wraps(mut v, 8.0)
+            v.button("freeze", if p.plugins.a.frozen { "Let typing in" } else { "Keep typing out" }, vein.Style {}, .Rich(.Freeze))
+            v.button("stamp", "Stamp", vein.Style { opacity: if p.notes.can_with(.Own("stamp", ""), p.plugins) { 1.0 } else { 0.4 } }, .Rich(.Cmd(.Own("stamp", ""))))
+            v.button("second", if p.second { "One editor" } else { "A second editor" }, vein.Style {}, .Rich(.Second))
+            v.button("done", "Leave the text", vein.Style {}, .Rich(.Done))
+            v.button("reset", "Set the document", vein.Style {}, .Rich(.Reset))
+            v.button("lock", if p.notes.read_only { "Edit" } else { "Only read" }, vein.Style {}, .Rich(.ReadOnly))
+            v.button("titled", if p.title_first { "Any first block" } else { "Title first" }, vein.Style {}, .Rich(.TitleFirst))
+        }
+    }
+    part(mut v, "Shared: two editors that send each other steps") { mut v =>
+        let box = vein.Style { w: .Fill, radius: 8.0, bg: vein.SURFACE, border: vein.SEPARATOR, border_w: 1.0 }
+        base.rich(mut v, "left", p.left, base.RichLook { label: "Left", pad: vein.all(8.0), least: 60.0 }, box) { move e => .Rich(.Left(move e)) }
+        base.rich(mut v, "right", p.right, base.RichLook { label: "Right", pad: vein.all(8.0), least: 60.0 }, box) { move e => .Rich(.Right(move e)) }
+        v.row("sync", vein.Style { gap: 8.0, align: .Center }) { mut v =>
+            v.button("hold", if p.hold { "Send the right one's steps" } else { "Hold the right one back" }, vein.Style {}, .Rich(.Hold))
+            v.text(p.said, vein.Style { fg: vein.SECONDARY, lines: 0 })
+        }
+    }
+    if p.second {
+        part(mut v, "The same document") { mut v =>
+            base.rich_with(mut v, "again", p.notes, rich_look(), vein.Style { w: .Fill, radius: 8.0, bg: vein.SURFACE, border: vein.SEPARATOR, border_w: 1.0 }, { move e => .Rich(.Notes(move e)) }, { mut v, move a, on => rich_counter(mut v, a, on) }) { mut v => rich_floats(p, mut v) }
+        }
+    }
+    part(mut v, "Read only, from HTML") { mut v => base.rich(mut v, "letter", p.letter, base.RichLook { label: "Letter" }, vein.Style { w: .Fill }) { move e => .Rich(.Letter(move e)) } }
+    part(mut v, "Comment: marks, links and lists only, 280 characters at most, scrolls past 120 points") { mut v =>
+        base.rich(mut v, "comment", p.comment, base.RichLook { hint: "Comment", label: "Comment", pad: vein.all(8.0), least: 36.0, most: 120.0 }, vein.Style { w: .Fill, radius: 8.0, bg: vein.SURFACE, border: vein.SEPARATOR, border_w: 1.0 }) { move e => .Rich(.Comment(move e)) }
+        v.text("${p.comment.room(0)} left", vein.Style { fg: vein.SECONDARY, font: vein.font(12.0, 400) })
+    }
+}
+
+priv fn rich_look() -> base.RichLook {
+    let look = base.RichLook { hint: "Write something", label: "Notes", pad: vein.Insets { l: 24.0, t: 10.0, r: 10.0, b: 10.0 }, grips: true, least: 160.0, column_least: 40.0 }
+    look.headings[0].look.color = vein.ACCENT
+    look.headings[1].above = 24.0
+    look.done = base.RichTint { color: vein.SECONDARY, strike: true }
+    look
+}
+
+/// The page's own atoms: a button that counts its presses, and a block that shows how far something is, with its own
+/// controls.
+priv fn rich_counter(mut v: vein.View<Msg>, a: base.RichAtom, on: bool) {
+    if a.name == "progress" { rich_progress(mut v, a, on); return }
+    if a.name != "counter" { return }
+    v.row("count", vein.Style { pad: vein.xy(10.0, 4.0), radius: 6.0, bg: if on { vein.ACCENT } else { vein.FILL } }) { mut v =>
+        v.on_press(.Rich(.Count(a.id)))
+        v.text("Pressed ${a.get("n")} times", vein.Style { fg: if on { vein.rgb(0xFFFFFF) } else { vein.LABEL } })
+    }
+}
+
+/// A custom block view: a card with a bar and its own buttons, which change the block's attributes as undoable steps.
+priv fn rich_progress(mut v: vein.View<Msg>, a: base.RichAtom, on: bool) {
+    let done = std.num.min<u32>(rich_number(a.get("done")), 10)
+    v.col("progress", vein.Style { w: .Fill, pad: vein.all(12.0), gap: 8.0, radius: 10.0, bg: vein.FILL, border: if on { vein.ACCENT } else { vein.CLEAR }, border_w: 2.0 }) { mut v =>
+        v.row("head", vein.Style { w: .Fill, gap: 8.0, align: .Center }) { mut v =>
+            v.text(a.get("title"), vein.Style { w: .Fill, font: vein.font(14.0, 600) })
+            v.text("$done of 10", vein.Style { fg: vein.SECONDARY })
+            v.button("less", "\u{2212}", vein.Style {}, .Rich(.Progress(a.id, -1)))
+            v.button("more", "+", vein.Style {}, .Rich(.Progress(a.id, 1)))
+            v.button("remove", "Remove", vein.Style {}, .Rich(.Unblock(a.id)))
+        }
+        v.row("bar", vein.Style { w: .Fill, h: .Fixed(8.0), radius: 4.0, bg: vein.SEPARATOR }) { mut v =>
+            v.row("done", vein.Style { w: .Fixed(done.to_f32() * 24.0), h: .Fill, radius: 4.0, bg: vein.ACCENT }) { mut _v => }
+        }
+    }
+}
+
+priv fn rich_tool(d: base.RichDoc, mut v: vein.View<Msg>, mut b: base.Bar, label: str, symbol: view str, move cmd: base.RichCmd) {
+    let on = d.is_active(cmd)
+    let press = base.Press { style: vein.Style { pad: vein.all(6.0), radius: 6.0, bg: if on { vein.FILL } else { vein.CLEAR } }, states: vein.States { hover: vein.Look { bg: vein.FILL } }, disabled: !d.can(cmd) }
+    base.toggle_tool(mut v, mut b, label, on, press, .Rich(.Cmd(move cmd))) { mut v => v.icon(symbol, vein.Style { fg: if on { vein.ACCENT } else { vein.LABEL } }) }
+}
+priv fn rich_tools(d: base.RichDoc, mut v: vein.View<Msg>) {
+    v.scroll_x("tools", vein.Style { w: .Fill, h: .Fixed(36.0) }) { mut v =>
+        base.toolbar(mut v, "bar", "Formatting", base.Toolbar { style: vein.Style { gap: 2.0, align: .Center } }) { mut v, mut b =>
+            rich_tool(d, mut v, mut b, "Undo", "arrow.uturn.backward", .Undo)
+            rich_tool(d, mut v, mut b, "Redo", "arrow.uturn.forward", .Redo)
+            rich_tool(d, mut v, mut b, "Heading", "textformat.size", .Heading(2))
+            rich_tool(d, mut v, mut b, "Bold", "bold", .Bold)
+            rich_tool(d, mut v, mut b, "Italic", "italic", .Italic)
+            rich_tool(d, mut v, mut b, "Underline", "underline", .Underline)
+            rich_tool(d, mut v, mut b, "Strikethrough", "strikethrough", .Strike)
+            rich_tool(d, mut v, mut b, "Code", "chevron.left.forwardslash.chevron.right", .Code)
+            rich_tool(d, mut v, mut b, "Highlight", "highlighter", .Highlight(vein.CLEAR))
+            rich_tool(d, mut v, mut b, "Subscript", "textformat.subscript", .Sub)
+            rich_tool(d, mut v, mut b, "Superscript", "textformat.superscript", .Super)
+            rich_tool(d, mut v, mut b, "Bulleted list", "list.bullet", .Bullets)
+            rich_tool(d, mut v, mut b, "Numbered list", "list.number", .Numbers)
+            rich_tool(d, mut v, mut b, "Task list", "checklist", .Tasks)
+            rich_tool(d, mut v, mut b, "Indent", "increase.indent", .Indent)
+            rich_tool(d, mut v, mut b, "Outdent", "decrease.indent", .Outdent)
+            rich_tool(d, mut v, mut b, "Quote", "text.quote", .Quote)
+            rich_tool(d, mut v, mut b, "Code block", "curlybraces", .CodeBlock(""))
+            rich_tool(d, mut v, mut b, "Center", "text.aligncenter", .Align(.Center))
+            rich_tool(d, mut v, mut b, "Line", "minus", .Rule)
+            rich_tool(d, mut v, mut b, "Table", "tablecells", .Table(3, 3))
+            rich_tool(d, mut v, mut b, "Merge or split cells", "rectangle.split.2x1", .Cells(.MergeOrSplit))
+            rich_tool(d, mut v, mut b, "Texts side by side", "rectangle.split.2x1.fill", .Columns(2))
+            rich_tool(d, mut v, mut b, "Fold", "chevron.down.square", .Fold)
+            rich_tool(d, mut v, mut b, "Title", "textformat", .Block("title"))
+            rich_tool(d, mut v, mut b, "Note", "lightbulb", .Box("note"))
+            rich_tool(d, mut v, mut b, "Comment", "text.bubble", .Toggle(.Own("comment", "")))
+            rich_tool(d, mut v, mut b, "Clear marks", "eraser", .ClearMarks)
+        }
+    }
+}
+
+const RICH_MENU: [str; 6] = ["Duplicate", "Add below", "Move up", "Move down", "Clear", "Delete"]
+/// What floats beside the caret: people or blocks to pick from, or a bar for the text selected; and the menu of a block.
+priv fn rich_floats(p: RichPage, mut v: vein.View<Msg>) {
+    let d = p.notes
+    if p.menu > 0 && (d.view == 0 || d.view == v.id()) {
+        base.rich_at(mut v, "at", d, base.RichPoint { block: p.menu - 1 }, true, rich_look()) { mut v =>
+            let gone = v.overlay("menu", vein.Style { w: .Fixed(160.0), pad: vein.all(4.0), radius: 8.0, bg: vein.SURFACE, shadow: true, align: .Stretch }, vein.Overlay {}) { mut v =>
+                for i in 0..RICH_MENU.len() {
+                    v.row(RICH_MENU[i], vein.Style { pad: vein.xy(8.0, 5.0), radius: 5.0, hover: vein.FILL }) { mut v =>
+                        v.on_press(.Rich(.Menu(match i { 0 => .Duplicate, 1 => .AddBelow, 2 => .MoveUp, 3 => .MoveDown, 4 => .Plain, _ => .DeleteBlock })))
+                        v.text(RICH_MENU[i], vein.Style { lines: 1 })
+                    }
+                }
+            }
+            if gone != vein.GONE_NO { v.send(.Rich(.NoMenu)) }
+        }
+    }
+    let found: Vec<u64> = if d.suggest.open { rich_found(d) } else { [] }
+    let over = d.focused && !d.sel.empty() && d.cells is .None && !d.composing
+    if found.len() == 0 && !over { return }
+    base.rich_beside(mut v, "beside", d) { mut v =>
+        if found.len() > 0 {
+            let all: [str] = if d.suggest.trigger == 0 { RICH_PEOPLE } else { RICH_BLOCKS }
+            let _ = v.overlay("suggest", vein.Style { w: .Fixed(220.0), pad: vein.all(4.0), radius: 8.0, bg: vein.SURFACE, shadow: true, align: .Stretch }, vein.Overlay { dismiss: false }) { mut v =>
+                for i in 0..found.len() {
+                    v.row(all[found[i]], vein.Style { pad: vein.xy(8.0, 5.0), radius: 5.0, bg: if i == p.at { vein.ACCENT } else { vein.CLEAR }, hover: vein.FILL }) { mut v =>
+                        v.on_press(.Rich(.Pick(i)))
+                        v.text(all[found[i]], vein.Style { fg: if i == p.at { vein.rgb(0xFFFFFF) } else { vein.LABEL }, lines: 1 })
+                    }
+                }
+            }
+        } else {
+            let linked = d.link().len() > 0
+            let _ = v.overlay("bubble", vein.Style { pad: vein.all(4.0), radius: 8.0, bg: vein.SURFACE, shadow: true, gap: 2.0 }, vein.Overlay { side: .Top, align: .Center, dismiss: false }) { mut v =>
+                v.row("link", vein.Style { pad: vein.xy(8.0, 5.0), gap: 4.0, radius: 5.0, hover: vein.FILL }) { mut v =>
+                    v.on_press(.Rich(.Link))
+                    v.icon("link", vein.Style {})
+                    v.text(if linked { "Unlink" } else { "Link" }, vein.Style { lines: 1 })
+                }
+            }
+        }
+    }
+}

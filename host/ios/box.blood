@@ -1,0 +1,416 @@
+/// A plain container: fill, border, corners, states, taps, gestures. Labels, images and other views without anything in
+/// them have states and taps too.
+namespace host.ios.box
+
+/// What is known of a view that has a look beside its plain one. `follow`: its states are for what goes on with the
+/// view above it that can be pressed. `slop`: how far outside of it a touch still counts.
+@derive(Copy) struct Looks {
+    hovered: host.shared.box.Look, pressed: host.shared.box.Look, focused: host.shared.box.Look, within: host.shared.box.Look,
+    rings: objc.Strong, follow: bool, styled: bool, over: bool, down: bool, keyboard: bool,
+    fade: f64, scale: f64, paint: host.Paint, slop: objc.Insets, fg: objc.Strong,
+}
+const LOOKS: objc.Side<Looks> = objc.side("ios.box.looks")
+/// The text or color of a label or image as its node has it, while it shows another.
+const ORIGINAL: objc.Side<objc.Strong> = objc.side("ios.box.original")
+/// The recognizer of a view that can be pressed.
+const PRESS: objc.Side<objc.Strong> = objc.side("ios.box.press")
+/// The border of a view that is no box.
+const EDGED: objc.Side<host.Color> = objc.side("ios.box.edged")
+
+@derive(Copy) struct Box { slot: u32, paint: host.Paint }
+pub const BOX: objc.Kind<Box> = objc.kind("VeinBox")
+
+/// `mods`, `clicks`: the keys held and the taps in a row when the touch began. `generation`: counts the touches, for the
+/// wait of one inside a scroll view.
+@derive(Copy) struct Press { generation: u64, tracking: bool, mods: u32, clicks: u64 }
+const TOUCH: objc.Kind<Press> = objc.kind("VeinPress")
+
+fn ensure(v: Option<objc.Id>) needs { host.ios.All, std.Unsafe } {
+    if !(LOOKS.find(v) is .None) { return }
+    let mine: Option<host.Paint> = if BOX.has(v) { .Some(BOX.state(v).paint) } else { .None }
+    LOOKS.edit(v, { mut s => s.scale = 1.0; s.paint.opacity = 1.0; if mine is .Some(p) { s.paint = p } })
+}
+fn pressable(v: Option<objc.Id>) -> bool needs { host.ios.All, std.Unsafe } { !(PRESS.find(v) is .None) }
+fn foreground(of: Option<objc.Id>) -> Option<objc.Id> needs { host.ios.All, std.Unsafe } {
+    let v = of
+    while !(v is .None) {
+        if LOOKS.find(v) is .Some(s) && !(s.fg.get() is .None) { return s.fg.get() }
+        v = ios.UIKit.superview(v)
+    }
+    .None
+}
+
+fn tint(v: Option<objc.Id>, fg: Option<objc.Id>, fade: f64) needs { host.ios.All, std.Unsafe } {
+    let was: Option<objc.Id> = if ORIGINAL.find(v) is .Some(s) { objc.hold(s.get()) } else { .None }
+    if was is .None && fg is .None { return }
+    let label = objc.is_kind(v, ios.UILabel())
+    if !label && !objc.is_kind(v, ios.UIImageView()) { return }
+    if was is .None { was = if label { ios.UIKit.attributed_text(v) } else { ios.UIKit.tint_color(v) } }
+    if fg is .None || was is .None { ORIGINAL.drop(v) } else {
+        let kept = objc.strong(was)
+        ORIGINAL.edit(v, { mut s => s = kept })
+    }
+    if fade <= 0.0 { put_tint(v, label, fg, was); return }
+    let (view_, color, original) = (objc.strong(v), objc.strong(fg), objc.strong(was))
+    ios.UIKit.transition_with_view_duration_options_animations_completion(ios.UIView(), v, fade,
+        ios.UIViewAnimationOptionTransitionCrossDissolve | ios.UIViewAnimationOptionAllowUserInteraction | ios.UIViewAnimationOptionBeginFromCurrentState,
+        objc.once(objc.Once.v({ => put_tint(view_.get(), label, color.get(), original.get()) })), .None)
+}
+fn put_tint(v: Option<objc.Id>, label: bool, fg: Option<objc.Id>, was: Option<objc.Id>) needs { host.ios.All, std.Unsafe } {
+    if !label { ios.UIKit.set_tint_color(v, if fg is .None { was } else { fg }) }
+    else if fg is .None { ios.UIKit.set_attributed_text(v, was) }
+    else { ios.UIKit.set_text_color(v, fg) }
+}
+/// The text or color of a label or image is another now.
+pub fn text_changed(v: Option<objc.Id>) needs { host.ios.All, std.Unsafe } {
+    ORIGINAL.drop(v)
+    tint(v, foreground(v), 0.0)
+}
+
+fn edge_color(v: Option<objc.Id>, c: host.Color) needs { host.ios.All, std.Unsafe } {
+    apple.QuartzCore.set_border_color(ios.UIKit.layer_(v), ios.UIKit.cg_color(ios.UIKit.resolved_color_with_trait_collection(host.C.VeinOrClear(c), ios.UIKit.trait_collection(v))))
+}
+/// `a`: the states of what `s` shows the states of, nil when there is nothing.
+fn look(s: Looks, a: Looks) -> host.shared.box.Look needs { host.ios.All, std.Unsafe } {
+    let (l, p) = (host.shared.box.plain(s.paint), s.paint)
+    if (a.over || (a.down && p.flags & host.F_TAP != 0)) && host.shared.box.has(p.hover) { l.bg = p.hover }
+    if !s.styled { return l }
+    if a.over { l = host.shared.box.over(l, s.hovered) }
+    if host.shared.rings.has_look(s.rings.get()) && host.shared.rings.is_inside(s.rings.get()) { l = host.shared.box.over(l, s.within) }
+    if a.keyboard { l = host.shared.box.over(l, s.focused) }
+    if a.down { l = host.shared.box.over(l, s.pressed) }
+    l
+}
+/// Shows the look of `v` and of what is in it. `source`: the states of the nearest view above that can be pressed.
+fn refresh(v: Option<objc.Id>, source: Option<Looks>, above: Option<objc.Id>, wait: f64, moves: bool) needs { host.ios.All, std.Unsafe } {
+    let (inherited, secs, from_) = (above, wait, source)
+    if LOOKS.find(v) is .Some(s) {
+        let a = if s.follow { source } else { Option.Some(s) }
+        let l = if a is .Some(o) { look(s, o) } else { host.shared.box.plain(s.paint) }
+        let fade = if moves { s.fade } else { 0.0 }
+        if !(s.fg.get() is .None) || host.shared.box.has(l.fg) { secs = fade }
+        let fg = objc.hold(host.shared.text.resolve(l.fg))
+        if !(fg is .None) { inherited = fg }
+        let kept = objc.strong(fg)
+        let (scale, layer) = (l.scale.max(0.001), ios.UIKit.layer_(v))
+        let bg: Option<objc.Id> = if fade > 0.0 { host.shared.decor.shown_color(v, false) } else { .None }
+        let border: Option<objc.Id> = if fade > 0.0 { host.shared.decor.shown_color(v, true) } else { .None }
+        if fade > 0.0 { host.shared.box.fade(layer, fade) }
+        ios.UIKit.set_background_color(v, host.shared.text.resolve(l.bg))
+        ios.UIKit.set_alpha(v, l.opacity)
+        apple.QuartzCore.set_border_width(layer, l.width)
+        edge_color(v, l.border)
+        if fade > 0.0 { host.shared.decor.fade_color(v, false, bg, fade); host.shared.decor.fade_color(v, true, border, fade) }
+        if scale != s.scale || (scale != 1.0 && !moves) { host.shared.box.grow(layer, s.scale, scale, fade) }
+        LOOKS.edit(v, { mut t => t.fg = kept; t.scale = scale })
+        if !(s.rings.get() is .None) {
+            let ring = if a is .Some(o) { host.shared.rings.ring_over(s.rings.get(), o.over, o.keyboard, o.down) } else { host.shared.box.NO_RING }
+            host.shared.decor.set_ring(host.shared.decor.decor_of(v, true), ring, fade)
+        }
+        if pressable(v) { from_ = Option.Some(s) }
+    }
+    tint(v, inherited, secs)
+    let all = objc.hold(ios.UIKit.subviews(v))
+    for i in 0..host.shared.short.count(all) { refresh(host.shared.short.at(all, i), from_, inherited, secs, moves) }
+}
+fn press_above(v: Option<objc.Id>) -> Option<objc.Id> needs { host.ios.All, std.Unsafe } {
+    let p = ios.UIKit.superview(v)
+    while !(p is .None) && !pressable(p) { p = ios.UIKit.superview(p) }
+    p
+}
+fn update(v: Option<objc.Id>, moves: bool) needs { host.ios.All, std.Unsafe } {
+    refresh(v, LOOKS.find(press_above(v)), foreground(ios.UIKit.superview(v)), 0.0, moves && !ios.UIKit.UIAccessibilityIsReduceMotionEnabled())
+}
+fn update_soon(v: Option<objc.Id>) needs { host.ios.All, std.Unsafe } {
+    let held = objc.strong(v)
+    host.C.VeinAfterCommit(objc.once(objc.Once.v({ => update(held.get(), false) })))
+}
+@export("VeinFocusWithin") pub fn focus_within_c(v: Option<objc.Id>, inward: Option<objc.Id>) { provide { std.Unsafe } { provide { host.ios.All } { focus_within(v, inward) } } }
+/// `inward`: the views that the focus is in.
+pub fn focus_within(v: Option<objc.Id>, inward: Option<objc.Id>) needs { host.ios.All, std.Unsafe } {
+    let .Some(s) = LOOKS.find(v) else { return }
+    let of = if s.follow { press_above(v) } else { v }
+    let inside = !(of is .None) && apple.Foundation.contains_object(inward, of)
+    if s.rings.get() is .None || host.shared.rings.is_inside(s.rings.get()) == inside { return }
+    host.shared.rings.set_inside(s.rings.get(), inside)
+    update(v, true)
+}
+/// Hears the pointer for the look under it.
+fn hears(v: Option<objc.Id>) needs { host.ios.All, std.Unsafe } {
+    let .Some(s) = LOOKS.find(v) else { return }
+    host.ios.gesture.hover(v, 2, !s.follow && s.styled && (host.shared.box.says(s.hovered) || host.shared.rings.has_hover(s.rings.get())))
+}
+/// The pointer is over it or left it.
+pub fn set_over(v: Option<objc.Id>, on: bool) needs { host.ios.All, std.Unsafe } {
+    if LOOKS.find(v) is .Some(s) && s.over != on { LOOKS.edit(v, { mut t => t.over = on }); update(v, true) }
+}
+/// It shows the focus or does no longer.
+pub fn focus_look(v: Option<objc.Id>, on: bool) needs { host.ios.All, std.Unsafe } {
+    ensure(v)
+    if LOOKS.find(v) is .Some(s) && s.keyboard != on { LOOKS.edit(v, { mut t => t.keyboard = on }); update(v, true) }
+}
+/// It is held down or let go.
+pub fn set_down(v: Option<objc.Id>, on: bool) needs { host.ios.All, std.Unsafe } {
+    if LOOKS.find(v) is .Some(s) && s.down != on { LOOKS.edit(v, { mut t => t.down = on }); update(v, true) }
+}
+@export("VeinOver") pub fn over_c(v: Option<objc.Id>, on: bool) { provide { std.Unsafe } { provide { host.ios.All } { set_over(v, on) } } }
+@export("VeinFocusLook") pub fn focus_look_c(v: Option<objc.Id>, on: bool) { provide { std.Unsafe } { provide { host.ios.All } { focus_look(v, on) } } }
+@export("VeinDown") pub fn down_c(v: Option<objc.Id>, on: bool) { provide { std.Unsafe } { provide { host.ios.All } { set_down(v, on) } } }
+
+fn within(p: objc.Point, r: objc.Rect) -> bool { p.x >= r.x && p.y >= r.y && p.x < r.x + r.w && p.y < r.y + r.h }
+/// Whether a touch at `p` is on it: what can be pressed is at least 44 points large to a finger.
+fn contains(v: Option<objc.Id>, p: objc.Point) -> bool needs { host.ios.All, std.Unsafe } {
+    let b = ios.UIKit.bounds(v)
+    let i = if LOOKS.find(v) is .Some(s) { s.slop } else { objc.Insets { top: 0.0, left: 0.0, bottom: 0.0, right: 0.0 } }
+    if pressable(v) {
+        let (x, y) = ((44.0 - b.w) / 2.0, (44.0 - b.h) / 2.0)
+        i = objc.Insets { top: i.top.max(y), left: i.left.max(x), bottom: i.bottom.max(y), right: i.right.max(x) }
+    }
+    within(p, objc.Rect { x: b.x - i.left, y: b.y - i.top, w: b.w + i.left + i.right, h: b.h + i.top + i.bottom })
+}
+
+// --- Taps. Staying possible until release lets a scroll or long press take the touch.
+
+fn press_made(it: Option<objc.Id>) -> Option<objc.Id> needs { host.ios.All, std.Unsafe } {
+    let me = ios.UIKit.super_init_with_target_action(it, TOUCH.cls(), .None, .None)
+    if me is .None { return me }
+    ios.UIKit.add_target_action(me, me, objc.sel(c"fire"))
+    ios.UIKit.set_cancels_touches_in_view(me, false)
+    me
+}
+fn give_up(me: Option<objc.Id>) needs { host.ios.All } { ios.UIKit.set_state(me, ios.UIGestureRecognizerStateFailed) }
+/// Whether something between what was touched and the view takes the touch, or a scroll view it only stopped.
+fn taken(at: Option<objc.Id>, view_: Option<objc.Id>) -> bool needs { host.ios.All, std.Unsafe } {
+    let p = at
+    while !(p is .None) && p != view_ {
+        if pressable(p) || (objc.is_kind(p, ios.UIControl()) && !BOX.has(p)) || objc.is_kind(p, ios.UITextView()) { return true }
+        p = ios.UIKit.superview(p)
+    }
+    p = ios.UIKit.superview(view_)
+    while !(p is .None) {
+        if host.ios.scroll.SCROLL.has(p) && host.Own.touched(p) { return true }
+        p = ios.UIKit.superview(p)
+    }
+    false
+}
+fn began(me: Option<objc.Id>, touches: Option<objc.Id>, e: Option<objc.Id>) needs { host.ios.All, std.Unsafe } {
+    let (t, view_) = (apple.Foundation.any_object(touches), ios.UIKit.view_(me))
+    if TOUCH.state(me).tracking || apple.Foundation.count(touches) != 1 || ios.UIKit.button_mask(e) & ios.UIEventButtonMaskSecondary != 0 || taken(ios.UIKit.view_(t), view_) { give_up(me); return }
+    let (mods, clicks) = (host.ios.pointer.modifiers(ios.UIKit.modifier_flags(e)), ios.UIKit.tap_count(t))
+    TOUCH.edit(me, { mut s => s.tracking = true; s.mods = mods; s.clicks = clicks; s.generation += 1 })
+    let p = ios.UIKit.superview(view_)
+    while !(p is .None) && !objc.is_kind(p, ios.UIScrollView()) { p = ios.UIKit.superview(p) }
+    if p is .None { set_down(view_, true); return }
+    let (generation, weak) = (TOUCH.state(me).generation, objc.weak(me))
+    apple.Dispatch.dispatch_after(apple.Dispatch.dispatch_time(0, 130_000_000), objc.main_queue(), objc.once(objc.Once.v({ => rested(weak.get(), generation) })))
+}
+fn rested(me: Option<objc.Id>, generation: u64) needs { host.ios.All, std.Unsafe } {
+    if me is .None { return }
+    let s = TOUCH.state(me)
+    if s.generation == generation && s.tracking { set_down(ios.UIKit.view_(me), true) }
+}
+fn is_on(me: Option<objc.Id>, touches: Option<objc.Id>) -> bool needs { host.ios.All, std.Unsafe } {
+    let v = ios.UIKit.view_(me)
+    contains(v, ios.UIKit.location_in_view(apple.Foundation.any_object(touches), v))
+}
+fn ended(me: Option<objc.Id>, touches: Option<objc.Id>) needs { host.ios.All, std.Unsafe } {
+    let on = !host.shared.scroll.pressed(ios.UIKit.view_(me)) && is_on(me, touches)
+    if on { ios.UIKit.set_state(me, ios.UIGestureRecognizerStateRecognized) } else { give_up(me) }
+}
+fn reset(me: Option<objc.Id>) needs { host.ios.All, std.Unsafe } {
+    TOUCH.edit(me, { mut s => s.generation += 1; s.tracking = false })
+    set_down(ios.UIKit.view_(me), false)
+    ios.UIKit.super_reset(me, TOUCH.cls())
+}
+fn fire(me: Option<objc.Id>) needs { host.ios.All, std.Unsafe } {
+    let (v, t) = (ios.UIKit.view_(me), TOUCH.state(me))
+    let slot = ios.UIKit.tag(v).to_u32()
+    let .Some(s) = LOOKS.find(v) else { return }
+    if host.shared.plug.at(slot) != v { return }
+    set_down(v, true)
+    host.ios.focus.touch_focus(v)
+    if host.shared.plug.at(slot) != v { return }
+    if t.clicks == 2 && s.paint.flags & host.F_DOUBLE != 0 { host.Own.event_slot(host.C.VeinLoop(), host.EV_DOUBLE, slot) }
+    else if s.paint.flags & host.F_TAP != 0 { host.Own.event_slot_a_b_body(host.C.VeinLoop(), host.EV_TAP, slot, t.mods.to_f32(), 0.0, .None) }
+}
+
+// --- Fills and borders
+
+fn paint(v: Option<objc.Id>, p: host.Paint) needs { host.ios.All, std.Unsafe } {
+    if LOOKS.find(v) is .None && !host.shared.box.has(p.hover) && p.flags & (host.F_TAP | host.F_DOUBLE | host.F_DRAG) == 0 { return }
+    ensure(v)
+    let was = LOOKS.edit(v, { mut s => let was = s.paint.flags; s.paint = p; was })
+    let tap = p.flags & (host.F_TAP | host.F_DOUBLE) != 0
+    if PRESS.find(v) is .Some(g) {
+        if !tap {
+            ios.UIKit.remove_gesture_recognizer(v, g.get())
+            LOOKS.edit(v, { mut s => s.down = false })
+            PRESS.drop(v)
+        }
+    } else if tap {
+        let g = objc.strong(TOUCH.make())
+        ios.UIKit.add_gesture_recognizer(v, g.get())
+        ios.UIKit.set_user_interaction_enabled(v, true)
+        PRESS.edit(v, { mut h => h = g })
+    }
+    if (was | p.flags) & host.F_DRAG != 0 { host.ios.pointer.drag(v, p.flags) }
+    host.ios.gesture.hover(v, 1, host.shared.box.has(p.hover))
+    update(v, false)
+}
+fn edge_again(v: Option<objc.Id>) needs { host.ios.All, std.Unsafe } { if EDGED.find(v) is .Some(c) { edge_color(v, c) } }
+/// Scroll views and native views have a border and corners as boxes do; controls and text views have their own.
+fn edge(v: Option<objc.Id>, p: host.Paint) needs { host.ios.All, std.Unsafe } {
+    let fresh = EDGED.find(v) is .None
+    if objc.is_kind(v, ios.UIControl()) || objc.is_kind(v, ios.UITextView()) || (fresh && p.border_width <= 0.0 && p.radius <= 0.0) { return }
+    EDGED.edit(v, { mut c => c = p.border })
+    if fresh { let _ = ios.UIKit.register_for_trait_changes_with_handler(v, host.shared.short.one(ios.UITraitUserInterfaceStyle()), objc.many(objc.Many.voo({ e, _ => edge_again(e) }))) }
+    let l = ios.UIKit.layer_(v)
+    apple.QuartzCore.set_corner_radius(l, p.radius.to_f64())
+    apple.QuartzCore.set_corner_curve(l, apple.kCACornerCurveContinuous())
+    apple.QuartzCore.set_border_width(l, p.border_width.to_f64())
+    if p.radius > 0.0 { ios.UIKit.set_clips_to_bounds(v, true) }
+    edge_color(v, p.border)
+}
+/// The fill, border and states of a view that is no box.
+pub fn leaf_paint(v: Option<objc.Id>, p: host.Paint) needs { host.ios.All, std.Unsafe } { edge(v, p); paint(v, p) }
+
+// --- Boxes
+
+fn made(it: Option<objc.Id>, r: objc.Rect) -> Option<objc.Id> needs { host.ios.All, std.Unsafe } {
+    let me = ios.UIKit.super_init_with_frame(it, BOX.cls(), r)
+    if !(me is .None) { BOX.edit(me, { mut s => s.paint.opacity = 1.0 }) }
+    me
+}
+pub fn set_paint(me: Option<objc.Id>, p: host.Paint) needs { host.ios.All, std.Unsafe } {
+    BOX.edit(me, { mut s => s.paint = p })
+    let (l, shadow) = (ios.UIKit.layer_(me), p.flags & host.F_SHADOW != 0)
+    apple.QuartzCore.set_corner_radius(l, p.radius.to_f64())
+    apple.QuartzCore.set_corner_curve(l, apple.kCACornerCurveContinuous())
+    ios.UIKit.set_clips_to_bounds(me, p.radius > 0.0 && !shadow)
+    apple.QuartzCore.set_shadow_opacity(l, if shadow { 0.12 } else { 0.0 })
+    apple.QuartzCore.set_shadow_radius(l, 12.0)
+    apple.QuartzCore.set_shadow_offset(l, objc.Size { w: 0.0, h: 4.0 })
+    paint(me, p)
+    if LOOKS.find(me) is .None { fill(me) }
+}
+fn fill(me: Option<objc.Id>) needs { host.ios.All, std.Unsafe } {
+    let p = BOX.state(me).paint
+    ios.UIKit.set_alpha(me, p.opacity.to_f64())
+    ios.UIKit.set_background_color(me, host.shared.text.resolve(p.bg))
+    apple.QuartzCore.set_border_width(ios.UIKit.layer_(me), p.border_width.to_f64())
+    edge_color(me, p.border)
+}
+fn traits_changed(me: Option<objc.Id>, was: Option<objc.Id>) needs { host.ios.All, std.Unsafe } {
+    ios.UIKit.super_trait_collection_did_change(me, BOX.cls(), was)
+    if LOOKS.find(me) is .None { fill(me) } else { update(me, false) }
+}
+fn hit(me: Option<objc.Id>, p: objc.Point, e: Option<objc.Id>) -> Option<objc.Id> needs { host.ios.All, std.Unsafe } {
+    if ios.UIKit.is_hidden(me) || !ios.UIKit.is_user_interaction_enabled(me) || ios.UIKit.alpha(me) < 0.01 || !host.shared.decor.reaches(me, p) { return .None }
+    let extra: Option<objc.Id> = .None
+    if !ios.UIKit.clips_to_bounds(me) || within(p, ios.UIKit.bounds(me)) {
+        let all = ios.UIKit.subviews(me)
+        let i = host.shared.short.count(all)
+        while i > 0 {
+            i -= 1
+            let child = host.shared.short.at(all, i)
+            let found = hit_child(me, child, p, e)
+            if found is .None { continue }
+            if within(ios.UIKit.convert_point_from_view(found, p, me), ios.UIKit.bounds(found)) { return found }
+            if extra is .None { extra = found }
+        }
+    }
+    if !(extra is .None) { return extra }
+    if !ios.UIKit.is_enabled(me) || !contains(me, p) { return .None }
+    if host.shared.short.count(ios.UIKit.gesture_recognizers(me)) > 0 || host.shared.short.count(ios.UIKit.interactions(me)) > 0 || host.ios.focus.takes_focus(me) { me } else { .None }
+}
+fn hit_child(me: Option<objc.Id>, child: Option<objc.Id>, p: objc.Point, e: Option<objc.Id>) -> Option<objc.Id> needs { host.ios.All, std.Unsafe } {
+    let q = ios.UIKit.convert_point_from_view(child, p, me)
+    let (found, box) = (ios.UIKit.hit_test_with_event(child, q, e), BOX.has(child))
+    if found is .None && !box && !(LOOKS.find(child) is .None) && ios.UIKit.is_user_interaction_enabled(child) && !ios.UIKit.is_hidden(child) && ios.UIKit.alpha(child) >= 0.01 && contains(child, q) { found = child }
+    if !box && !host.shared.decor.reaches(child, q) { .None } else { found }
+}
+fn activate(me: Option<objc.Id>) -> bool needs { host.ios.All, std.Unsafe } {
+    let s = BOX.state(me)
+    if !ios.UIKit.is_enabled(me) || s.paint.flags & host.F_TAP == 0 { return false }
+    host.Own.event_slot(host.C.VeinLoop(), host.EV_TAP, s.slot)
+    true
+}
+pub fn set_slot(me: Option<objc.Id>, slot: u32) needs { host.ios.All, std.Unsafe } { BOX.edit(me, { mut s => s.slot = slot }) }
+fn gone(me: Option<objc.Id>) needs { host.ios.All, std.Unsafe } {
+    ios.UIKit.set_user_interaction_enabled(me, false)
+    let all = ios.UIKit.gesture_recognizers(me)
+    for i in 0..host.shared.short.count(all) { ios.UIKit.set_enabled(host.shared.short.at(all, i), false) }
+    if ios.UIKit.is_first_responder(me) { let _ = ios.UIKit.resign_first_responder(me) }
+}
+
+// --- What the app says
+
+fn set_states(slot: u32, given: host.Reader) needs { host.ios.All, std.Unsafe } {
+    let (v, r) = (host.shared.plug.view_at(slot), given)
+    if v is .None { return }
+    ensure(v)
+    let on = r.at != 0
+    let hovered = host.shared.box.read_look(mut r)
+    let pressed = host.shared.box.read_look(mut r)
+    let focused = host.shared.box.read_look(mut r)
+    let follows = host.shared.plug.flag(mut r)
+    let fade = host.shared.plug.float(mut r).to_f64()
+    LOOKS.edit(v, { mut s => s.styled = on; s.hovered = hovered; s.pressed = pressed; s.focused = focused; s.follow = follows; s.fade = fade })
+    hears(v)
+    update_soon(v)
+}
+fn set_rings(slot: u32, given: host.Reader) needs { host.ios.All, std.Unsafe } {
+    let (v, r) = (host.shared.plug.view_at(slot), given)
+    if v is .None { return }
+    ensure(v)
+    let .Some(s) = LOOKS.find(v) else { return }
+    let rings: Option<objc.Id> = if r.at != 0 { host.shared.rings.read(mut r) } else { .None }
+    let within_ = if rings is .None { s.within } else { host.shared.box.read_look(mut r) }
+    if !(s.rings.get() is .None) {
+        if rings is .None { host.shared.decor.set_ring(host.shared.decor.decor_of(v, false), host.shared.box.NO_RING, 0.0) } else { host.shared.rings.set_inside(rings, host.shared.rings.is_inside(s.rings.get())) }
+    }
+    let kept = objc.strong(rings)
+    LOOKS.edit(v, { mut t => t.rings = kept; t.within = within_ })
+    hears(v)
+    host.shared.rings.watch(v, host.shared.rings.has_within(rings))
+    update_soon(v)
+}
+fn set_slop(slot: u32, given: host.Reader) needs { host.ios.All, std.Unsafe } {
+    let (v, r) = (host.shared.plug.view_at(slot), given)
+    if v is .None { return }
+    let left = host.shared.plug.float(mut r).to_f64()
+    let top = host.shared.plug.float(mut r).to_f64()
+    let right = host.shared.plug.float(mut r).to_f64()
+    let bottom = host.shared.plug.float(mut r).to_f64()
+    ensure(v)
+    LOOKS.edit(v, { mut s => s.slop = objc.Insets { top, left, bottom, right } })
+}
+
+pub fn load() needs { host.ios.All, std.Unsafe } {
+    if !objc.first("ios.box.load") { return }
+    let g = TOUCH.begin(c"VeinPress", ios.UIGestureRecognizer())
+    objc.Add.o(g, c"init", { me, _ => press_made(me) })
+    objc.Add.voo(g, c"touchesBegan:withEvent:", { me, _, touches, e => began(me, touches, e) })
+    objc.Add.voo(g, c"touchesMoved:withEvent:", { me, _, touches, _ => if !is_on(me, touches) { give_up(me) } })
+    objc.Add.voo(g, c"touchesEnded:withEvent:", { me, _, touches, _ => ended(me, touches) })
+    objc.Add.voo(g, c"touchesCancelled:withEvent:", { me, _, _, _ => give_up(me) })
+    objc.Add.v(g, c"reset", { me, _ => reset(me) })
+    objc.Add.v(g, c"fire", { me, _ => fire(me) })
+    TOUCH.done(g)
+    let c = BOX.begin(c"VeinBox", ios.UIControl())
+    objc.Add.or(c, c"initWithFrame:", { me, _, move r => made(me, r) })
+    objc.Add.k(c, c"slot", { me, _ => BOX.state(me).slot })
+    objc.Add.vk(c, c"setSlot:", { me, _, slot => set_slot(me, slot) })
+    objc.Add.vc(c, c"setPaint: v@:^v", { me, _, p => set_paint(me, std.ffi.Ptr.from_raw<host.Paint>(p).read()) })
+    host.Add.q(c, c"paint", { me, _ => BOX.state(me).paint })
+    objc.Add.vo(c, c"traitCollectionDidChange:", { me, _, was => traits_changed(me, was) })
+    objc.Add.boo(c, c"beginTrackingWithTouch:withEvent:", { _, _, _, _ => false })
+    objc.Add.bpo(c, c"pointInside:withEvent:", { me, _, move p, _ => contains(me, p) })
+    objc.Add.opo(c, c"hitTest:withEvent:", { me, _, move p, e => hit(me, p, e) })
+    objc.Add.b(c, c"accessibilityActivate", { me, _ => activate(me) })
+    objc.Add.v(c, c"veinGone", { me, _ => gone(me) })
+    BOX.done(c)
+    host.C.VeinOnFacet(1, objc.many(host.Make.vkod({ slot, _, move r => set_states(slot, r) })))
+    host.C.VeinOnFacet(611, objc.many(host.Make.vkod({ slot, _, move r => set_rings(slot, r) })))
+    host.C.VeinOnFacet(14, objc.many(host.Make.vkod({ slot, _, move r => set_slop(slot, r) })))
+}

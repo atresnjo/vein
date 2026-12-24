@@ -1,0 +1,206 @@
+/// `vein dev`: shows new code in the running app and keeps its state. Only what bin/vein builds for that has the section
+/// `__DATA,__vein_dev`; without it the loop's calls go straight to the app's Blood.
+namespace host.shared.dev
+
+/// `code` is the newest that works and `trial` new code that has not drawn yet, both as addresses. `past` is every round
+/// so far, as the state is what they add up to: the code, a length, and the events.
+@derive(Copy) struct Dev { folder: objc.Strong, app: u64, code: u64, trial: u64, past: objc.Strong, last: objc.Strong, changes: objc.Strong }
+const NOW: objc.Fixed<Dev> = objc.fixed("shared.dev.now")
+/// 0 until it is known, 1 for a build of `vein dev`, 2 for any other.
+const KIND: objc.Fixed<u32> = objc.fixed("shared.dev.kind")
+
+/// What `call` was asked, and what came of it.
+@derive(Copy) @repr(C) struct Round { code: u64, app: u64, events: u64, length: u64, answer: u64, done: u64 }
+
+/// Whether `vein dev` built the app: events are heard again after a trap, so what they name has to stay.
+pub fn on() -> bool needs { host.side.All, std.Unsafe } {
+    let kind = KIND.get()
+    if kind == 0 {
+        let size: u64 = 0
+        kind = if apple.C.getsectiondata(apple.__dso_handle(), c"__DATA", c"__vein_dev", mut size) != 0 { 1 } else { 2 }
+        KIND.set(kind)
+    }
+    kind == 1
+}
+
+// ---- What the loop calls
+
+pub fn open() -> u64 needs { host.side.All, std.Unsafe } {
+    let app = host.App.open()
+    if on() {
+        let past = objc.strong(host.shared.plug.bytes())
+        NOW.edit({ mut n => n.app = app; n.past = past; n.code = host.App.at_send().raw() })
+    }
+    app
+}
+/// How many bytes the answer to the events has, which `take` gets.
+pub fn send(app: u64, events: u64, length: u64) -> u64 needs { host.side.All, std.Unsafe } {
+    if on() { return send_new(events, length) }
+    let n = host.App.send(app, events, length)
+    let trap = host.App.last_trap()
+    if trap != 0 { host.log("Blood trapped ($trap): ${objc.spelled(host.App.trap_message())}"); apple.C.abort() }
+    if n == host.shared.loop.REFUSED { host.log("the app could not be made"); apple.C.abort() }
+    n
+}
+pub fn take(app: u64, out: u64, length: u64) -> u64 needs { host.side.All, std.Unsafe } { host.App.take(if on() { NOW.get().app } else { app }, out, length) }
+
+@export("VeinCodeNow") pub fn code_now_c() -> u64 { provide { std.Unsafe } { provide { host.side.All } { code_now() } } }
+/// The app's code as it is now. `vein dev` may have other code later, which knows other jobs.
+pub fn code_now() -> u64 needs { host.side.All, std.Unsafe } { if on() && NOW.get().code != 0 { NOW.get().code } else { host.App.at_send().raw() } }
+
+@export("VeinLabor") pub fn labor_c(code: u64, what: u32, box: u64) -> u64 { provide { std.Unsafe } { provide { host.side.All } { labor(code, what, box) } } }
+/// Has `code` do what vein/work.blood names with a box, on any thread. `REFUSED` when that failed and the app goes on, as
+/// it does in `vein dev`; otherwise the box of what was made, or 0.
+fn labor(code: u64, what: u32, box: u64) -> u64 needs { host.side.All, std.Unsafe } {
+    let b = std.bytes.Bytes.new()
+    b.push_u32_le(what)
+    b.push_u64_le(box)
+    let asked = objc.data(b)
+    let no_jobs = "`c.work` needs a `vein_send` that calls `vein.send_working` with the same `Job`"
+    if !on() {
+        let n = host.App.code(code, 0, apple.Foundation.bytes(asked), 12)
+        let trap = host.App.last_trap()
+        if trap != 0 { host.log("work trapped ($trap): ${objc.spelled(host.App.trap_message())}"); apple.C.abort() }
+        if n == host.shared.loop.REFUSED { host.log(no_jobs); apple.C.abort() }
+        return n
+    }
+    let (r, how) = handle(code, 0, apple.Foundation.bytes(asked), 12)
+    if r.done != 0 && r.answer != host.shared.loop.REFUSED { return r.answer }
+    let why = if r.done != 0 { no_jobs } else { "The work trapped: $how" }
+    say("$why\n")
+    let shown = objc.strong(objc.ns(why))
+    objc.on_main(objc.Once.v({ => host.side.dev.bar(shown.get()) }))
+    host.shared.loop.REFUSED
+}
+
+// ---- Rounds that may trap
+
+/// New code leaves it to its host where a trap goes: the runtime jumps to what the app's `__blood_export_jmp` names on
+/// this thread, and without that it ends the process. An exported function of the host's own Blood has such a place, so
+/// for this one call the app's name is that place too: after a trap the call to `vein_dev_call` just comes back, with
+/// `done` still 0.
+@export("vein_dev_call") pub fn call_c(at: u64) { provide { std.Unsafe } { provide { host.side.All } { call(at) } } }
+fn call(at: u64) needs { host.side.All, std.Unsafe } {
+    let place = std.ffi.MutPtr.from_raw<Round>(at)
+    let r = place.read()
+    std.ffi.MutPtr.from_raw<u64>(jump(c"__blood_export_jmp")).write(std.ffi.Ptr.from_raw<u64>(jump(c"vein_host_jmp")).read())
+    let n = host.App.code(r.code, r.app, r.events, r.length)
+    if host.App.last_trap() == 0 { r.answer = n; r.done = 1; place.write(r) }
+}
+/// The address on this thread of a variable that every thread has one of.
+fn jump(name: std.ffi.CStr) -> u64 needs { host.side.All, std.Unsafe } {
+    let at = apple.C.dlsym(MAIN_ONLY, name)
+    if at == 0 { objc.halt("this build cannot reload: ${objc.spelled(name)} is missing") }
+    host.App.threads(std.ffi.Ptr.from_raw<u64>(at).read(), at)
+}
+const MAIN_ONLY: u64 = 0xffff_ffff_ffff_fffb // RTLD_MAIN_ONLY
+
+/// Has code handle events, for an app or, when that is 0, as work on whichever thread this is. When it trapped, `done` is
+/// 0 and the text says how.
+fn handle(code: u64, app: u64, events: u64, length: u64) -> (Round, str) needs { host.side.All, std.Unsafe } {
+    let at = apple.C.calloc(1, std.mem.size_of<Round>())
+    std.ffi.MutPtr.from_raw<Round>(at).write(Round { code, app, events, length, answer: 0, done: 0 })
+    let jump_at = std.ffi.MutPtr.from_raw<u64>(jump(c"__blood_export_jmp"))
+    let before = jump_at.read()
+    host.App.dev_call(at)
+    jump_at.write(before)
+    let r = std.ffi.Ptr.from_raw<Round>(at).read()
+    apple.C.free(at)
+    let why = if r.done == 0 { objc.spelled(host.App.trap_message()) } else { "" }
+    host.App.guard_reset()
+    (r, why)
+}
+
+/// Makes the state again from the start, as a trap takes it along. What Blood asks for on the way was done and drawn the
+/// first time, so it is dropped. False when that fails or takes too long.
+fn again() -> bool needs { host.side.All, std.Unsafe } {
+    let end = apple.C.clock_gettime_nsec_np(apple._CLOCK_UPTIME_RAW) + 5_000_000_000
+    let app = host.App.open()
+    NOW.edit({ mut n => n.app = app })
+    let (past, out) = (NOW.get().past.get(), host.shared.plug.bytes())
+    let (all, at) = (apple.Foundation.length(past), 0u64)
+    while at < all {
+        let from_ = apple.Foundation.mutable_bytes(past) + at
+        let (code, length) = (std.ffi.Ptr.from_raw<u64>(from_).read(), std.ffi.Ptr.from_raw<u64>(from_ + 8).read())
+        let (r, _) = handle(code, app, from_ + 16, length)
+        at += 16 + length
+        if r.done == 0 || r.answer == host.shared.loop.REFUSED || apple.C.clock_gettime_nsec_np(apple._CLOCK_UPTIME_RAW) > end { return false }
+        if r.answer > apple.Foundation.length(out) { apple.Foundation.set_length(out, r.answer) }
+        if r.answer > 0 { let _ = host.App.take(app, apple.Foundation.mutable_bytes(out), r.answer) }
+    }
+    true
+}
+
+fn send_new(events: u64, length: u64) -> u64 needs { host.side.All, std.Unsafe } {
+    let s = NOW.get()
+    let (first, code) = (s.trial != 0, if s.trial != 0 { s.trial } else { s.code })
+    NOW.edit({ mut n => n.trial = 0 })
+    let (r, how) = handle(code, s.app, events, length)
+    if r.done != 0 && r.answer != host.shared.loop.REFUSED {
+        NOW.edit({ mut n => n.code = code })
+        let b = std.bytes.Bytes.new()
+        b.push_u64_le(code)
+        b.push_u64_le(length)
+        apple.CoreFoundation.CFDataAppendBytes(s.past.get(), b)
+        apple.Foundation.append_bytes_length(s.past.get(), events, length)
+        if first { host.side.dev.bar(.None); answer("ok") }
+        return r.answer
+    }
+    if r.done != 0 { answer("restart State or Msg changed"); return 0 }
+    let why = "${if first { "The new code" } else { "The code" }} trapped: $how"
+    say("$why\n")
+    if first { answer("trap") }
+    if apple.Foundation.length(s.past.get()) == 0 { bar(why) } // it never started; `hear` has it start afresh
+    else if again() { bar("$why\n${if first { "The code before it keeps running." } else { "The app is as it was before." }}") }
+    else { bar(why); answer("restart the state could not be made again") }
+    0
+}
+
+// ---- Between the app and `vein dev`: files in a folder
+
+fn say(line: str) needs { host.side.All } { let _ = objc.Rt.write(2, line[..]) }
+fn bar(text: str) needs { host.side.All, std.Unsafe } { host.side.dev.bar(objc.ns(text)) }
+/// Tells `vein dev`: `ok`, or `restart` and why.
+fn answer(what: str) needs { host.side.All, std.Unsafe } {
+    let e: Option<objc.Id> = .None
+    let _ = apple.Foundation.write_to_file_atomically_encoding_error(objc.ns(what), apple.Foundation.string_by_appending_path_component(NOW.get().folder.get(), objc.lit(c"did")), true, 4, mut e)
+}
+/// Word from `vein dev`: the file `say` holds `load`, `texts` or `error`, then a path or a text.
+fn hear() needs { host.side.All, std.Unsafe } {
+    let s = NOW.get()
+    let e: Option<objc.Id> = .None
+    let said = apple.Foundation.string_with_contents_of_file_encoding_error(apple.NSString(), apple.Foundation.string_by_appending_path_component(s.folder.get(), objc.lit(c"say")), 4, mut e)
+    if said is .None || apple.Foundation.is_equal(said, s.last.get()) { return }
+    let line = apple.Foundation.range_of_string(said, objc.lit(c"\n"))
+    if line.at == objc.NOWHERE { return }
+    let last = objc.strong(said)
+    NOW.edit({ mut n => n.last = last })
+    let rest = apple.Foundation.substring_from_index(said, line.at + 1)
+    if apple.Foundation.has_prefix(said, objc.lit(c"error")) { host.side.dev.bar(rest); return }
+    if apple.Foundation.has_prefix(said, objc.lit(c"texts")) {
+        host.side.dev.bar(.None)
+        answer("ok")
+        host.shared.i18n.set_texts_file(rest)
+        apple.Foundation.post_notification_name_object(apple.Foundation.default_center(apple.NSNotificationCenter()), objc.lit(c"VeinTextsChanged"), .None)
+        return
+    }
+    if !(s.past.get() is .None) && apple.Foundation.length(s.past.get()) == 0 { answer("restart it could not start before"); return }
+    let image = apple.C.dlopen(apple.Foundation.utf8_string_with(rest), 2 | 4) // RTLD_NOW | RTLD_LOCAL; it stays: the state may point into it
+    let trial = if image != 0 { apple.C.dlsym(image, c"vein_send") } else { 0 }
+    if trial == 0 { answer("restart ${apple.C.dlerror() ?? "the new code did not load"}"); return }
+    NOW.edit({ mut n => n.trial = trial })
+    host.shared.loop.environment_changed()
+}
+
+pub fn load() needs { host.side.All, std.Unsafe } {
+    if !on() { return }
+    let folder = apple.Foundation.object_for_key(apple.Foundation.environment(apple.Foundation.process_info(apple.NSProcessInfo())), objc.lit(c"VEIN_DEV"))
+    if folder is .None { return }
+    let at = apple.C.open(apple.Foundation.utf8_string_with(folder), 0x8000, 0) // O_EVTONLY
+    if at < 0 { return }
+    let changes = apple.Dispatch.dispatch_source_create(objc.at(apple._dispatch_source_type_vnode()), at.to_u64(), 2, objc.main_queue()) // DISPATCH_VNODE_WRITE
+    let (kept, source) = (objc.strong(folder), objc.strong(objc.own(changes)))
+    NOW.edit({ mut n => n.folder = kept; n.changes = source })
+    apple.Dispatch.dispatch_source_set_event_handler(changes, objc.many(objc.Many.v({ => hear() })))
+    apple.Dispatch.dispatch_resume(changes)
+}

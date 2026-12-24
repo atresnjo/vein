@@ -1,0 +1,233 @@
+/// Containers that hear of a press or of the focus anywhere inside them: `View.pointer_inside` and `View.focus_inside` in
+/// vein/gesture.blood. What happens where is found by inside.blood of each system, and told from here.
+namespace host.shared.inside
+
+priv const DOWN: u32 = 1
+priv const MOVE: u32 = 2
+priv const UP: u32 = 4
+priv const CANCEL: u32 = 8
+
+/// Whether any container ever asked for presses, or for the focus: nothing is looked at before. And whether a look
+/// at the focus waits for the main queue, or for the frame to be committed.
+@derive(Copy) struct Hears { priv presses: bool, priv focus: bool, priv waiting: bool, priv armed: bool }
+const HEARS: objc.Fixed<Hears> = objc.fixed("shared.inside.hears")
+/// The ears the focus is in, the outermost first.
+const TOLD: objc.Fixed<objc.Strong> = objc.fixed("shared.inside.told")
+
+/// What a container asked to hear, and the press it hears of.
+@derive(Copy) struct Ear { priv view: objc.Weak, priv slot: u32, priv mask: u32, priv focus: bool, priv press: objc.Weak }
+const EAR: objc.Kind<Ear> = objc.kind("VeinEar")
+const EARS: objc.Side<objc.Strong> = objc.side("shared.inside.ear")
+
+/// A press that containers hear of until it ends. Points are the screen's on the Mac, y up, and the window's on iOS.
+@derive(Copy) struct Press {
+    priv ears: objc.Strong, priv start: objc.Point, priv last: objc.Point, priv speed: objc.Point, priv time: f64,
+    priv button: u32, priv mods: u32, priv clicks: u32
+}
+const PRESS: objc.Kind<Press> = objc.kind("VeinInsidePress")
+
+pub fn load() needs { host.side.All, std.Unsafe } {
+    let e = EAR.begin(c"VeinEar", objc.NSObject())
+    EAR.done(e)
+    let p = PRESS.begin(c"VeinInsidePress", objc.NSObject())
+    PRESS.done(p)
+    // 640: the phases of a press it hears, added up. 641: that it hears of the focus.
+    host.C.VeinOnFacet(640, objc.many(host.Make.vkod({ slot, _, move r => facet(slot, r, false) })))
+    host.C.VeinOnFacet(641, objc.many(host.Make.vkod({ slot, _, move r => facet(slot, r, true) })))
+}
+
+pub fn hears_presses() -> bool needs { host.side.All, std.Unsafe } { HEARS.get().presses }
+pub fn hears_focus() -> bool needs { host.side.All, std.Unsafe } { HEARS.get().focus }
+
+fn ear(v: Option<objc.Id>) -> Option<objc.Id> needs { host.side.All, std.Unsafe } {
+    if EARS.find(v) is .Some(e) { e.get() } else { .None }
+}
+fn live(e: Option<objc.Id>) -> bool needs { host.side.All, std.Unsafe } {
+    let s = EAR.state(e)
+    let v = s.view.get()
+    !(v is .None) && host.C.VeinViewAt(s.slot) == v
+}
+
+/// Whether `v` asks for presses inside it.
+pub fn hears_press(v: Option<objc.Id>) -> bool needs { host.side.All, std.Unsafe } {
+    let e = ear(v)
+    !(e is .None) && EAR.state(e).mask != 0 && live(e)
+}
+
+/// The ears around `v`, the outermost first.
+fn around(from: Option<objc.Id>) -> Option<objc.Id> needs { host.side.All, std.Unsafe } {
+    let all = objc.make(apple.NSMutableArray())
+    let v = from
+    while !(v is .None) {
+        let e = ear(v)
+        if !(e is .None) && live(e) { apple.Foundation.insert_object_at_index(all, e, 0) }
+        v = host.C.VeinOutward(v)
+    }
+    all
+}
+
+fn facet(slot: u32, args: host.Reader, focus: bool) needs { host.side.All, std.Unsafe } {
+    let v = host.C.VeinViewAt(slot)
+    if v is .None || (args.at == 0 && ear(v) is .None) { return }
+    let e = ear(v)
+    if e is .None {
+        e = EAR.make()
+        let view = objc.weak(v)
+        EAR.edit(e, { mut s => s.view = view })
+        let held = objc.strong(e)
+        EARS.edit(v, { mut h => h = held })
+    }
+    let a = args
+    let (on, mask) = if focus { (host.C.VrBool(mut a), 0u32) } else { (false, host.C.VrU32(mut a)) }
+    EAR.edit(e, { mut s => s.slot = slot; if focus { s.focus = on } else { s.mask = mask } })
+    if args.at == 0 { return }
+    if !focus { HEARS.edit({ mut h => h.presses = true }); return }
+    if !HEARS.get().focus { host.side.inside.watch() }
+    HEARS.edit({ mut h => h.focus = true })
+    after_frames()
+}
+
+// Presses
+
+/// Tells the containers around `v` that a press began, the outermost first; nil when none asks.
+pub fn press_on(v: Option<objc.Id>, p: objc.Point, t: f64, button: u32, mods: u32, clicks: u32) -> Option<objc.Id> needs { host.side.All, std.Unsafe } {
+    let ears = objc.make(apple.NSMutableArray())
+    let all = around(v)
+    // A second finger inside a container that hears of the first is not told.
+    for i in 0..apple.Foundation.count(all) {
+        let e = apple.Foundation.object_at_index(all, i)
+        let s = EAR.state(e)
+        if s.mask != 0 && s.press.get() is .None { apple.Foundation.add_object(ears, e) }
+    }
+    if apple.Foundation.count(ears) == 0 { return .None }
+    let me = PRESS.make()
+    let kept = objc.strong(ears)
+    PRESS.edit(me, { mut s => s.ears = kept; s.start = p; s.last = p; s.time = t; s.button = button; s.mods = mods; s.clicks = clicks })
+    let held = objc.weak(me)
+    for i in 0..apple.Foundation.count(ears) { EAR.edit(apple.Foundation.object_at_index(ears, i), { mut s => s.press = held }) }
+    tell(me, DOWN)
+    me
+}
+
+fn tell(me: Option<objc.Id>, phase: u32) needs { host.side.All, std.Unsafe } {
+    let st = PRESS.state(me)
+    let ears = st.ears.get()
+    let up = host.side.inside.up()
+    for i in 0..apple.Foundation.count(ears) {
+        let e = apple.Foundation.object_at_index(ears, i)
+        let s = EAR.state(e)
+        let v = s.view.get()
+        if s.press.get() != me || s.mask & phase == 0 || !live(e) { continue }
+        let q = host.side.inside.local(v, st.last)
+        let b = apple.Kit.bounds(v)
+        let d = host.C.VeinBytes()
+        host.C.VwU32(d, phase)
+        host.C.VwF32(d, (q.x - b.x).to_f32()); host.C.VwF32(d, (q.y - b.y).to_f32()); host.C.VwF32(d, b.w.to_f32()); host.C.VwF32(d, b.h.to_f32())
+        host.C.VwF32(d, (st.last.x - st.start.x).to_f32()); host.C.VwF32(d, (up * (st.last.y - st.start.y)).to_f32())
+        host.C.VwF32(d, st.speed.x.to_f32()); host.C.VwF32(d, (up * st.speed.y).to_f32())
+        host.C.VwU32(d, st.button); host.C.VwU32(d, st.mods); host.C.VwU32(d, st.clicks)
+        host.C.VeinEmit(s.slot, 7300, 0.0, d)
+    }
+}
+
+fn step(me: Option<objc.Id>, p: objc.Point, t: f64, mods: u32) needs { host.side.All, std.Unsafe } {
+    PRESS.edit(me, { mut s =>
+        let (dx, dy) = (p.x - s.last.x, p.y - s.last.y)
+        let dt = t - s.time
+        if dt > 0.1 { s.speed = objc.Point { x: 0.0, y: 0.0 } }
+        else if dt > 0.0 && (dx != 0.0 || dy != 0.0) {
+            let weight = (dt / 0.032).min(1.0)
+            s.speed = objc.Point { x: s.speed.x + weight * (dx / dt - s.speed.x), y: s.speed.y + weight * (dy / dt - s.speed.y) }
+        }
+        s.time = t
+        s.last = p
+        s.mods = mods
+    })
+}
+
+pub fn press_move(me: Option<objc.Id>, p: objc.Point, t: f64, mods: u32) needs { host.side.All, std.Unsafe } {
+    if me is .None || PRESS.state(me).last == p { return }
+    step(me, p, t, mods)
+    tell(me, MOVE)
+}
+
+fn leave(me: Option<objc.Id>, phase: u32) needs { host.side.All, std.Unsafe } {
+    tell(me, phase)
+    let ears = PRESS.state(me).ears.get()
+    let none = objc.weak(.None)
+    for i in 0..apple.Foundation.count(ears) {
+        let e = apple.Foundation.object_at_index(ears, i)
+        if EAR.state(e).press.get() == me { EAR.edit(e, { mut s => s.press = none }) }
+    }
+    PRESS.edit(me, { mut s => s.ears = objc.strong(.None) })
+}
+
+pub fn press_end(me: Option<objc.Id>, p: objc.Point, t: f64, mods: u32) needs { host.side.All, std.Unsafe } {
+    if me is .None { return }
+    step(me, p, t, mods)
+    leave(me, UP)
+}
+
+pub fn press_cancel(me: Option<objc.Id>) needs { host.side.All, std.Unsafe } {
+    if me is .None { return }
+    leave(me, CANCEL)
+}
+
+// The focus
+
+fn compare(sure: bool) needs { host.side.All, std.Unsafe } {
+    let now = objc.make(apple.NSMutableArray())
+    let holders = host.side.inside.holders()
+    for i in 0..apple.Foundation.count(holders) {
+        let all = around(apple.Foundation.object_at_index(holders, i))
+        for j in 0..apple.Foundation.count(all) {
+            let e = apple.Foundation.object_at_index(all, j)
+            if EAR.state(e).focus && !apple.Foundation.contains_object(now, e) { apple.Foundation.add_object(now, e) }
+        }
+    }
+    let was = TOLD.get().get()
+    let (n, w) = (apple.Foundation.count(now), apple.Foundation.count(was))
+    if n == 0 && w > 0 && !sure { soon(); return }
+    if n == w && (was is .None || apple.Foundation.is_equal_to_array(now, was)) { return }
+    TOLD.set(objc.strong(now))
+    for i in 0..w {
+        let e = apple.Foundation.object_at_index(was, i)
+        if !apple.Foundation.contains_object(now, e) && EAR.state(e).focus && live(e) { host.C.VeinEmit(EAR.state(e).slot, 7301, 0.0, .None) }
+    }
+    // What one of them did when it heard may have moved the focus on.
+    for i in 0..n {
+        let e = apple.Foundation.object_at_index(now, i)
+        if !apple.Foundation.contains_object(was, e) && apple.Foundation.contains_object(TOLD.get().get(), e) && live(e) { host.C.VeinEmit(EAR.state(e).slot, 7301, 1.0, .None) }
+    }
+}
+
+/// Compares what has the focus with what containers were told last, and tells the ones it came into or left. Called
+/// before the view that got the focus tells its own node.
+@export("VeinFocusInside") pub fn focus_inside_c() {
+    provide { std.Unsafe } { provide { host.side.All } { focus_inside() } }
+}
+pub fn focus_inside() needs { host.side.All, std.Unsafe } { if HEARS.get().focus { compare(false) } }
+
+/// The same once the main queue is free: a focus on its way from one view to another is nowhere for a moment.
+pub fn soon() needs { host.side.All, std.Unsafe } {
+    let h = HEARS.get()
+    if h.waiting || !h.focus { return }
+    HEARS.edit({ mut h => h.waiting = true })
+    objc.on_main(objc.Once.v({ => waited() }))
+}
+fn waited() needs { host.side.All, std.Unsafe } {
+    HEARS.edit({ mut h => h.waiting = false })
+    compare(true)
+}
+
+/// A frame can take away what had the focus, or put it into another container.
+fn after_frames() needs { host.side.All, std.Unsafe } {
+    if HEARS.get().armed { return }
+    HEARS.edit({ mut h => h.armed = true })
+    host.C.VeinAfterCommit(objc.many(objc.Many.v({ => framed() })))
+}
+fn framed() needs { host.side.All, std.Unsafe } {
+    HEARS.edit({ mut h => h.armed = false })
+    soon()
+    if HEARS.get().focus { after_frames() }
+}

@@ -1,0 +1,473 @@
+/// A web view with WebKit: native/media.blood's `web`.
+namespace host.shared.media.use.web
+
+const W_SCRIPTS: u32 = 1
+const W_SCROLL: u32 = 2
+const W_ZOOM: u32 = 4
+const W_SWIPES: u32 = 8
+const W_INCOGNITO: u32 = 16
+const W_DECIDE: u32 = 32
+const W_SAVE: u32 = 64
+const W_ASK: u32 = 128
+/// The context of this file's observations.
+const WATCHING: u64 = 0x5645_494e_5745_4230
+const WATCHED: [std.ffi.CStr; 6] = [c"title", c"URL", c"estimatedProgress", c"loading", c"canGoBack", c"canGoForward"]
+
+/// As media.blood reads them. The last three are why it was cancelled: the app did, nobody answered, downloads were turned off.
+const DOWN_OFFERED: u32 = 0
+const DOWN_STARTED: u32 = 1
+const DOWN_FINISHED: u32 = 2
+const DOWN_FAILED: u32 = 3
+const DOWN_CANCELLED: u32 = 4
+const DOWN_LATE: u32 = 5
+const DOWN_OFF: u32 = 6
+
+pub fn load() needs { host.side.All, std.Unsafe } {
+    let b = BRIDGE.begin(c"VeinMediaBridge", objc.NSObject())
+    objc.adopt(b, c"WKScriptMessageHandler")
+    objc.Add.voo(b, c"userContentController:didReceiveScriptMessage:", { me, _, _c, m => messaged(me, m) })
+    BRIDGE.done(b)
+
+    let d = DOWNLOAD.begin(c"VeinMediaDownload", objc.NSObject())
+    objc.adopt(d, c"WKDownloadDelegate")
+    objc.Add.voooo(d, c"download:decideDestinationUsingResponse:suggestedFilename:completionHandler:", { me, _, _d, r, name, decide => destined(me, r, name, decide) })
+    objc.Add.vo(d, c"downloadDidFinish:", { me, _, _d => finished(me) })
+    objc.Add.vooo(d, c"download:didFailWithError:resumeData:", { me, _, _d, e, _rest => end(me, DOWN_FAILED, apple.Foundation.localized_description(e)) })
+    DOWNLOAD.done(d)
+
+    let c = WEB.begin(c"VeinMediaWeb", host.side.web.view())
+    objc.adopt(c, c"VeinNative")
+    objc.adopt(c, c"VeinMediaDoer")
+    objc.adopt(c, c"WKNavigationDelegate")
+    objc.adopt(c, c"WKUIDelegate")
+    host.Add.zdf(objc.meta(c), c"veinSize:width:", { _, _, move _a, max => objc.Size { w: max, h: 320.0 } })
+    host.Add.vd(c, c"veinSet:", { me, _, move a => set(me, a) })
+    host.Add.vkdk(c, c"veinDo:args:request:", { me, _, op, move a, request => doing(me, op, a, request) })
+    objc.Add.voooc(c, c"observeValueForKeyPath:ofObject:change:context:", { me, _, path, o, change, context => observed(me, path, o, change, context) })
+    objc.Add.voooo(c, c"webView:decidePolicyForNavigationAction:preferences:decisionHandler:", { me, _, _w, n, p, decide => action(me, n, p, decide) })
+    objc.Add.vooo(c, c"webView:decidePolicyForNavigationResponse:decisionHandler:", { me, _, _w, n, decide => response(me, n, decide) })
+    objc.Add.vooo(c, c"webView:navigationAction:didBecomeDownload:", { me, _, _w, _n, d => keep(me, d) })
+    objc.Add.vooo(c, c"webView:navigationResponse:didBecomeDownload:", { me, _, _w, _n, d => keep(me, d) })
+    objc.Add.ooooo(c, c"webView:createWebViewWithConfiguration:forNavigationAction:windowFeatures:", { me, _, _w, _c, n, _f => opened(me, n) })
+    objc.Add.voo(c, c"webView:didStartProvisionalNavigation:", { me, _, w, n => started(me, w, n) })
+    objc.Add.voo(c, c"webView:didFinishNavigation:", { me, _, w, _n => host.C.VeinMediaWords(me, host.ON_WEB_LOAD, 0.0, apple.Foundation.absolute_string(apple.WebKit.url(w))) })
+    objc.Add.vooo(c, c"webView:didFailNavigation:withError:", { me, _, _w, n, e => failed(me, e, n) })
+    objc.Add.vooo(c, c"webView:didFailProvisionalNavigation:withError:", { me, _, _w, n, e => failed(me, e, n) })
+    objc.Add.vo(c, c"webViewWebContentProcessDidTerminate:", { me, _, _w => host.C.VeinMediaEmit(me, host.ON_WEB_GONE, 0.0, .None) })
+    objc.Add.v(c, c"veinGone", { me, _ => gone(me) })
+    WEB.done(c)
+    host.C.VeinOnNative(objc.lit(c"web"), WEB.find())
+}
+
+/// Hands the page's messages on without holding the view: the content controller keeps its handlers.
+@derive(Copy) struct Bridge { priv owner: objc.Weak }
+const BRIDGE: objc.Kind<Bridge> = objc.kind("VeinMediaBridge")
+
+fn messaged(me: Option<objc.Id>, m: Option<objc.Id>) needs { host.side.All, std.Unsafe } {
+    let body = apple.WebKit.body(m)
+    host.C.VeinMediaWords(BRIDGE.state(me).owner.get(), host.ON_WEB_MESSAGE, 0.0, if objc.is_kind(body, apple.NSString()) { body } else { apple.Foundation.description(body) })
+}
+
+// Downloads
+
+/// The last part of a name a server gave, without what could lead elsewhere, hide it or turn its letters around.
+fn file_name(name: Option<objc.Id>) -> Option<objc.Id> needs { host.side.All, std.Unsafe } {
+    let bad = objc.own(apple.Foundation.mutable_copy(apple.Foundation.control_character_set(apple.NSCharacterSet())))
+    apple.Foundation.add_characters_in_string(bad, objc.lit(c":"))
+    let s = apple.Foundation.last_object(apple.Foundation.components_separated_by_characters_in_set(name, apple.Foundation.character_set_with_characters_in_string(apple.NSCharacterSet(), objc.lit(c"/\\"))))
+    s = apple.Foundation.components_joined_by_string(apple.Foundation.components_separated_by_characters_in_set(s, bad), objc.lit(c""))
+    s = apple.Foundation.string_by_trimming_characters_in_set(s, apple.Foundation.whitespace_character_set(apple.NSCharacterSet()))
+    while apple.Foundation.has_prefix(s, objc.lit(c".")) { s = apple.Foundation.substring_from_index(s, 1) }
+    if size(s) > 200 {
+        let ext = apple.Foundation.path_extension(s)
+        let end = if apple.Foundation.length(ext) > 0 && size(ext) < 100 { apple.Foundation.string_by_appending_string(objc.lit(c"."), ext) } else { objc.lit(c"") }
+        s = apple.Foundation.substring_to_index(s, apple.Foundation.length(s) - apple.Foundation.length(end))
+        while size(s) + size(end) > 200 { s = apple.Foundation.substring_to_index(s, apple.Foundation.range_of_composed_character_sequence_at_index(s, apple.Foundation.length(s) - 1).at) }
+        s = apple.Foundation.string_by_appending_string(s, end)
+    }
+    if apple.Foundation.length(s) > 0 { s } else { objc.lit(c"download") }
+}
+fn size(t: Option<objc.Id>) -> u64 needs { host.side.All } { apple.Foundation.length_of_bytes_using_encoding(t, apple.NSUTF8StringEncoding) }
+
+/// How long the file will be, or 0: the length of what was packed for the way says nothing.
+fn promised(r: Option<objc.Id>) -> u64 needs { host.side.All, std.Unsafe } {
+    let packed: Option<objc.Id> = if objc.is_kind(r, apple.NSHTTPURLResponse()) { apple.Foundation.value_for_http_header_field(r, objc.lit(c"Content-Encoding")) } else { .None }
+    let n = apple.Foundation.expected_content_length(r)
+    if n > 0 && (packed is .None || apple.Foundation.case_insensitive_compare(packed, objc.lit(c"identity")) == 0) { n.to_u64() } else { 0 }
+}
+
+/// One file on its way. WebKit writes it into a folder of its own on the same disk, and it takes its place when it is whole.
+/// `all` is the view's, which keeps it.
+@derive(Copy) struct Download {
+    priv owner: objc.Weak, priv all: objc.Weak, priv ask: bool, priv download: objc.Strong,
+    priv id: objc.Strong, priv url: objc.Strong, priv name: objc.Strong, priv path: objc.Strong, priv mime: objc.Strong,
+    priv bytes: u64, priv decide: objc.Strong, priv asked: u32, priv replace: bool, priv to: objc.Strong, priv folder: objc.Strong
+}
+const DOWNLOAD: objc.Kind<Download> = objc.kind("VeinMediaDownload")
+
+fn tell(me: Option<objc.Id>, what: u32, words: Option<objc.Id>) needs { host.side.All, std.Unsafe } {
+    let s = DOWNLOAD.state(me)
+    let d = host.C.VeinBytes()
+    for o in [s.id.get(), s.url.get(), s.name.get(), s.path.get(), s.mime.get()] { host.C.VwStr(d, if o is .None { objc.lit(c"") } else { o }) }
+    host.C.VwU64(d, s.bytes)
+    host.C.VwStr(d, if words is .None { objc.lit(c"") } else { words })
+    host.C.VeinMediaEmit(s.owner.get(), host.ON_WEB_DOWNLOAD, what.to_f32(), d)
+}
+
+fn destined(me: Option<objc.Id>, r: Option<objc.Id>, suggested: Option<objc.Id>, decide: Option<objc.Id>) needs { host.side.All, std.Unsafe } {
+    let url = apple.Foundation.absolute_string(apple.Foundation.url(r))
+    let (d, u, n, m) = (objc.strong(decide), objc.strong(url), objc.strong(file_name(suggested)), objc.strong(apple.Foundation.mime_type(r)))
+    let bytes = promised(r)
+    DOWNLOAD.edit(me, { mut s => s.decide = d; if !(url is .None) { s.url = u }; s.name = n; s.mime = m; s.bytes = bytes })
+    let st = DOWNLOAD.state(me)
+    if st.ask { wait(me); tell(me, DOWN_OFFERED, .None); return }
+    let why = save(me, objc.ns("downloads/${objc.words(st.id.get())}/${objc.words(st.name.get())}"), false)
+    if !(why is .None) { end(me, DOWN_FAILED, why) }
+}
+
+/// An offer nobody answers ends after a minute.
+fn wait(me: Option<objc.Id>) needs { host.side.All, std.Unsafe } {
+    let asked = DOWNLOAD.state(me).asked + 1
+    DOWNLOAD.edit(me, { mut s => s.asked = asked })
+    let weak = objc.weak(me)
+    objc.after(60.0, objc.Once.v({ => late(weak.get(), asked) }))
+}
+fn late(me: Option<objc.Id>, asked: u32) needs { host.side.All, std.Unsafe } {
+    if me is .None { return }
+    let s = DOWNLOAD.state(me)
+    if !(s.decide.get() is .None) && asked == s.asked { cancel(me, DOWN_LATE) }
+}
+fn waits(me: Option<objc.Id>) -> bool needs { host.side.All, std.Unsafe } { !(me is .None) && !(DOWNLOAD.state(me).decide.get() is .None) }
+
+/// The type of what is at a path, not following a link there, and its size; `.None` when there is nothing.
+fn kind_of(path: Option<objc.Id>) -> Option<(Option<objc.Id>, u64)> needs { host.side.All, std.Unsafe } {
+    let none: Option<objc.Id> = .None
+    let a = apple.Foundation.attributes_of_item_at_path_error(apple.Foundation.default_manager(apple.NSFileManager()), path, mut none)
+    if a is .None { return .None }
+    .Some((apple.Foundation.object_for_key(a, apple.NSFileType()), apple.Foundation.unsigned_long_long_value(apple.Foundation.object_for_key(a, apple.NSFileSize()))))
+}
+
+/// Starts writing for `path`, or says why not; then it still waits.
+fn save(me: Option<objc.Id>, path: Option<objc.Id>, replace: bool) -> Option<objc.Id> needs { host.side.All, std.Unsafe } {
+    let m = apple.Foundation.default_manager(apple.NSFileManager())
+    let to = host.C.VeinFile(path)
+    if to is .None { return apple.Foundation.string_by_appending_string(objc.lit(c"outside the app's folders: "), path) }
+    if kind_of(apple.Foundation.path(to)) is .Some((kind, _)) {
+        if apple.Foundation.is_equal(kind, apple.NSFileTypeDirectory()) || !replace { return apple.Foundation.string_by_appending_string(objc.lit(c"there already: "), path) }
+    }
+    let t = objc.strong(to)
+    DOWNLOAD.edit(me, { mut s => s.to = t })
+    let e: Option<objc.Id> = .None
+    let folder: Option<objc.Id> = .None
+    if apple.Foundation.create_directory_at_url_with_intermediate_directories_attributes_error(m, apple.Foundation.url_by_deleting_last_path_component(to), true, .None, mut e) {
+        folder = apple.Foundation.url_for_directory_in_domain_appropriate_for_url_create_error(m, apple.NSItemReplacementDirectory, apple.NSUserDomainMask, to, true, mut e)
+    }
+    if folder is .None {
+        let words = apple.Foundation.localized_description(e)
+        return if words is .None { objc.lit(c"the folder could not be made") } else { words }
+    }
+    let (p, f) = (objc.strong(path), objc.strong(folder))
+    let decide = objc.hold(DOWNLOAD.state(me).decide.get())
+    DOWNLOAD.edit(me, { mut s => s.path = p; s.folder = f; s.replace = replace; s.decide = objc.strong(.None) })
+    objc.call_vo(decide, part(me))
+    tell(me, DOWN_STARTED, .None)
+    .None
+}
+fn part(me: Option<objc.Id>) -> Option<objc.Id> needs { host.side.All, std.Unsafe } {
+    let s = DOWNLOAD.state(me)
+    apple.Foundation.url_by_appending_path_component(s.folder.get(), apple.Foundation.last_path_component(s.to.get()))
+}
+
+/// rename(2), or renamex_np(2) with RENAME_EXCL; what went wrong, or nil.
+fn moved(from: Option<objc.Id>, to: Option<objc.Id>, replace: bool) -> Option<objc.Id> needs { host.side.All, std.Unsafe } {
+    let a = apple.Foundation.file_system_representation(from) ?? ""
+    let b = apple.Foundation.file_system_representation(to) ?? ""
+    let failed = provide { std.mem.Arena } {
+        let x = std.ffi.CStr.from_str(a) catch { _ => c"" }
+        let y = std.ffi.CStr.from_str(b) catch { _ => c"" }
+        if replace { apple.C.rename(x, y) } else { apple.C.renamex_np(x, y, apple.RENAME_EXCL) }
+    }
+    if failed == 0 { return .None }
+    let errno = std.ffi.Ptr.from_raw<i32>(apple.C.__error()).read()
+    objc.ns(apple.C.strerror(errno) ?? "")
+}
+fn removed_folder(dir: Option<objc.Id>) needs { host.side.All, std.Unsafe } {
+    let a = apple.Foundation.file_system_representation(dir) ?? ""
+    let _ = provide { std.mem.Arena } { apple.C.rmdir(std.ffi.CStr.from_str(a) catch { _ => c"" }) }
+}
+
+fn finished(me: Option<objc.Id>) needs { host.side.All, std.Unsafe } {
+    let s = DOWNLOAD.state(me)
+    let from = part(me)
+    let had = kind_of(apple.Foundation.path(from))
+    let why: Option<objc.Id> = .None
+    if had is .Some((kind, n)) {
+        if !apple.Foundation.is_equal(kind, apple.NSFileTypeRegular()) { why = objc.lit(c"the file is gone") }
+        else if s.bytes != 0 && n != s.bytes { why = objc.ns("$n bytes came, not ${s.bytes}") }
+        else {
+            why = moved(from, s.to.get(), s.replace)
+            if why is .None { DOWNLOAD.edit(me, { mut v => v.bytes = n }) }
+        }
+    } else { why = objc.lit(c"the file is gone") }
+    end(me, if why is .None { DOWN_FINISHED } else { DOWN_FAILED }, why)
+}
+
+fn cancel(me: Option<objc.Id>, why: u32) needs { host.side.All, std.Unsafe } {
+    let s = DOWNLOAD.state(me)
+    let d = s.download.get()
+    apple.WebKit.set_delegate(d, .None)
+    if s.folder.get() is .None {
+        if s.decide.get() is .None { apple.WebKit.cancel_with(d, .None) }
+        end(me, why, .None)
+        return
+    }
+    // What it wrote goes once WebKit has stopped writing.
+    let held = objc.strong(me)
+    apple.WebKit.cancel_with(d, objc.once(objc.Once.vo({ _rest => end(held.get(), why, .None) })))
+    apple.Foundation.remove_object_for_key(s.all.get(), s.id.get())
+}
+
+fn end(me: Option<objc.Id>, how: u32, words: Option<objc.Id>) needs { host.side.All, std.Unsafe } {
+    let s = DOWNLOAD.state(me)
+    apple.WebKit.set_delegate(s.download.get(), .None)
+    let decide = objc.hold(s.decide.get())
+    if !(decide is .None) {
+        DOWNLOAD.edit(me, { mut v => v.decide = objc.strong(.None) })
+        objc.call_vo(decide, .None)
+    }
+    let none: Option<objc.Id> = .None
+    if !(s.folder.get() is .None) { let _ = apple.Foundation.remove_item_at_url_error(apple.Foundation.default_manager(apple.NSFileManager()), s.folder.get(), mut none) }
+    if how != DOWN_FINISHED && !s.ask && !(s.to.get() is .None) { removed_folder(apple.Foundation.url_by_deleting_last_path_component(s.to.get())) }
+    // Else the app has not heard of it.
+    if !(s.name.get() is .None) || how == DOWN_FAILED { tell(me, how, words) }
+    apple.Foundation.remove_object_for_key(s.all.get(), s.id.get())
+}
+
+// The view
+
+@derive(Copy) struct Web {
+    priv web: objc.Strong, priv content: objc.Strong, priv url: objc.Strong, priv html: objc.Strong, priv before: objc.Strong, priv after: objc.Strong,
+    priv flags: u32, priv decision: objc.Strong, priv asked: objc.Strong, priv yes: i64, priv going: objc.Strong, priv turned: objc.Strong,
+    priv downloads: objc.Strong
+}
+const WEB: objc.Kind<Web> = objc.kind("VeinMediaWeb")
+
+/// Made with the first arguments: being apart and zooming can only be set then.
+fn make(me: Option<objc.Id>, flags: u32) needs { host.side.All, std.Unsafe } {
+    let c = objc.make(apple.WKWebViewConfiguration())
+    if flags & W_INCOGNITO != 0 { apple.WebKit.set_website_data_store(c, apple.WebKit.non_persistent_data_store(apple.WKWebsiteDataStore())) }
+    host.side.web.configure(c, flags & W_ZOOM != 0)
+    let b = BRIDGE.make()
+    let owner = objc.weak(me)
+    BRIDGE.edit(b, { mut s => s.owner = owner })
+    let content = apple.WebKit.user_content_controller(c)
+    apple.WebKit.add_script_message_handler_name(content, b, objc.lit(c"vein"))
+    let web = objc.own(apple.WebKit.init_with_frame_configuration(objc.alloc(apple.WKWebView()), apple.Kit.bounds(me), c))
+    apple.WebKit.set_navigation_delegate(web, me)
+    apple.WebKit.set_ui_delegate(web, me)
+    // Flexible width and height, the same numbers in AppKit and UIKit.
+    apple.Kit.set_autoresizing_mask(web, 18)
+    apple.Kit.add_subview(me, web)
+    let (w, k) = (objc.strong(web), objc.strong(content))
+    WEB.edit(me, { mut s => s.web = w; s.content = k })
+    for name in WATCHED { apple.Foundation.add_observer_for_key_path_options_context(web, me, objc.lit(name), 0, WATCHING) }
+}
+
+fn set(me: Option<objc.Id>, args: host.Reader) needs { host.side.All, std.Unsafe } {
+    let a = args
+    let key = host.C.VrStr(mut a)
+    let url = host.C.VrStr(mut a)
+    let html = host.C.VrStr(mut a)
+    let flags = host.C.VrU32(mut a)
+    let agent = host.C.VrStr(mut a)
+    let before = host.C.VrStr(mut a)
+    let after = host.C.VrStr(mut a)
+    host.C.VeinMediaKeep(key, me)
+    if WEB.state(me).web.get() is .None { make(me, flags) }
+    let s = WEB.state(me)
+    let web = s.web.get()
+    apple.WebKit.set_custom_user_agent(web, if apple.Foundation.length(agent) > 0 { agent } else { .None })
+    apple.WebKit.set_allows_back_forward_navigation_gestures(web, flags & W_SWIPES != 0)
+    host.side.web.zoom_scroll(web, flags & W_ZOOM != 0, flags & W_SCROLL != 0)
+    if !apple.Foundation.is_equal(before, s.before.get()) || !apple.Foundation.is_equal(after, s.after.get()) || s.before.get() is .None { scripts(me, before, after) }
+    if s.flags & (W_SAVE | W_ASK) != 0 && flags & (W_SAVE | W_ASK) == 0 {
+        let all = apple.Foundation.all_values(s.downloads.get())
+        for i in 0..apple.Foundation.count(all) { cancel(apple.Foundation.object_at_index(all, i), DOWN_OFF) }
+    }
+    WEB.edit(me, { mut v => v.flags = flags })
+    if !apple.Foundation.is_equal(url, s.url.get()) || !apple.Foundation.is_equal(html, s.html.get()) {
+        let (u, h) = (objc.strong(url), objc.strong(html))
+        WEB.edit(me, { mut v => v.url = u; v.html = h })
+        let at = host.C.VeinMediaURL(url)
+        if apple.Foundation.length(html) > 0 { let _ = apple.WebKit.load_html_string_base_url(web, html, at) }
+        else if apple.Foundation.is_file_url(at) { let _ = apple.WebKit.load_file_url_allowing_read_access_to_url(web, at, apple.Foundation.url_by_deleting_last_path_component(at)) }
+        else if !(at is .None) { let _ = apple.WebKit.load_request(web, apple.Foundation.request_with_url(apple.NSURLRequest(), at)) }
+    }
+}
+
+fn scripts(me: Option<objc.Id>, before: Option<objc.Id>, after: Option<objc.Id>) needs { host.side.All, std.Unsafe } {
+    let (b, a) = (objc.strong(before), objc.strong(after))
+    WEB.edit(me, { mut s => s.before = b; s.after = a })
+    let c = WEB.state(me).content.get()
+    apple.WebKit.remove_all_user_scripts(c)
+    let bridge = objc.lit(c"window.vein={postMessage:function(t){window.webkit.messageHandlers.vein.postMessage(String(t))}};")
+    apple.WebKit.add_user_script(c, objc.own(apple.WebKit.init_with_source_injection_time_for_main_frame_only(objc.alloc(apple.WKUserScript()), bridge, apple.WKUserScriptInjectionTimeAtDocumentStart, false)))
+    if apple.Foundation.length(before) > 0 { apple.WebKit.add_user_script(c, objc.own(apple.WebKit.init_with_source_injection_time_for_main_frame_only(objc.alloc(apple.WKUserScript()), before, apple.WKUserScriptInjectionTimeAtDocumentStart, true))) }
+    if apple.Foundation.length(after) > 0 { apple.WebKit.add_user_script(c, objc.own(apple.WebKit.init_with_source_injection_time_for_main_frame_only(objc.alloc(apple.WKUserScript()), after, apple.WKUserScriptInjectionTimeAtDocumentEnd, true))) }
+}
+
+fn text(s: Option<objc.Id>) -> Option<objc.Id> needs { host.side.All, std.Unsafe } { if s is .None { objc.lit(c"") } else { s } }
+
+fn observed(me: Option<objc.Id>, path: Option<objc.Id>, o: Option<objc.Id>, change: Option<objc.Id>, context: u64) needs { host.side.All, std.Unsafe } {
+    if context != WATCHING { apple.Foundation.super_observe_value_for_key_path_of_object_change_context(me, WEB.cls(), path, o, change, context); return }
+    let web = WEB.state(me).web.get()
+    let d = host.C.VeinBytes()
+    host.C.VwU32(d, (if apple.WebKit.is_loading(web) { 1 } else { 0 }) | (if apple.WebKit.can_go_back(web) { 2 } else { 0 }) | (if apple.WebKit.can_go_forward(web) { 4 } else { 0 }))
+    host.C.VwStr(d, text(apple.Foundation.absolute_string(apple.WebKit.url(web))))
+    host.C.VwStr(d, text(apple.WebKit.title(web)))
+    host.C.VeinMediaEmit(me, host.ON_WEB_STATE, apple.WebKit.estimated_progress(web).to_f32(), d)
+}
+
+fn action(me: Option<objc.Id>, n: Option<objc.Id>, p: Option<objc.Id>, decide: Option<objc.Id>) needs { host.side.All, std.Unsafe } {
+    let s = WEB.state(me)
+    apple.WebKit.set_allows_content_java_script(p, s.flags & W_SCRIPTS != 0)
+    let yes = if apple.WebKit.should_perform_download(n) && s.flags & (W_SAVE | W_ASK) != 0 { apple.WKNavigationActionPolicyDownload } else { apple.WKNavigationActionPolicyAllow }
+    if s.flags & W_DECIDE == 0 || host.C.VeinSlotOf(me) == 0 { objc.call_vio(decide, yes, p); return }
+    let before = objc.hold(s.decision.get())
+    let asked_before = objc.hold(s.asked.get())
+    let (d, a) = (objc.strong(decide), objc.strong(p))
+    WEB.edit(me, { mut v => v.decision = d; v.asked = a; v.yes = yes })
+    objc.call_vio(before, apple.WKNavigationActionPolicyCancel, asked_before)
+    let frame = apple.WebKit.target_frame(n)
+    let flags: u32 = (if frame is .None || apple.WebKit.is_main_frame(frame) { 1 } else { 0 }) | (if apple.WebKit.navigation_type(n) == apple.WKNavigationTypeLinkActivated { 2 } else { 0 })
+    host.C.VeinMediaWords(me, host.ON_WEB_ASK, flags.to_f32(), apple.Foundation.absolute_string(apple.Foundation.url(apple.WebKit.request(n))))
+}
+fn decided(me: Option<objc.Id>, yes: bool) needs { host.side.All, std.Unsafe } {
+    let s = WEB.state(me)
+    let d = objc.hold(s.decision.get())
+    if d is .None { return }
+    let asked = objc.hold(s.asked.get())
+    WEB.edit(me, { mut v => v.decision = objc.strong(.None); v.asked = objc.strong(.None) })
+    objc.call_vio(d, if yes { s.yes } else { apple.WKNavigationActionPolicyCancel }, asked)
+}
+
+fn response(me: Option<objc.Id>, n: Option<objc.Id>, decide: Option<objc.Id>) needs { host.side.All, std.Unsafe } {
+    let r = apple.WebKit.response(n)
+    let said: Option<objc.Id> = if objc.is_kind(r, apple.NSHTTPURLResponse()) { apple.Foundation.value_for_http_header_field(r, objc.lit(c"Content-Disposition")) } else { .None }
+    let sent = apple.Foundation.string_by_trimming_characters_in_set(apple.Foundation.first_object(apple.Foundation.components_separated_by_string(said, objc.lit(c";"))), apple.Foundation.whitespace_character_set(apple.NSCharacterSet()))
+    let file = apple.WebKit.is_for_main_frame(n) && (!apple.WebKit.can_show_mime_type(n) || (!(sent is .None) && apple.Foundation.case_insensitive_compare(sent, objc.lit(c"attachment")) == 0))
+    if file && WEB.state(me).flags & (W_SAVE | W_ASK) != 0 {
+        let going = WEB.state(me).going
+        WEB.edit(me, { mut v => v.turned = going })
+        objc.call_vi(decide, apple.WKNavigationResponsePolicyDownload)
+    } else { objc.call_vi(decide, if apple.WebKit.can_show_mime_type(n) { apple.WKNavigationResponsePolicyAllow } else { apple.WKNavigationResponsePolicyCancel }) }
+}
+
+fn keep(me: Option<objc.Id>, download: Option<objc.Id>) needs { host.side.All, std.Unsafe } {
+    if WEB.state(me).downloads.get() is .None {
+        let made = objc.strong(objc.make(apple.NSMutableDictionary()))
+        WEB.edit(me, { mut v => v.downloads = made })
+    }
+    let all = WEB.state(me).downloads.get()
+    let d = DOWNLOAD.make()
+    let id = apple.Foundation.lowercase_string(apple.Foundation.uuid_string(apple.Foundation.uuid(apple.NSUUID())))
+    let url = apple.Foundation.absolute_string(apple.Foundation.url(apple.WebKit.original_request(download)))
+    let (dl, i, u, w, o) = (objc.strong(download), objc.strong(id), objc.strong(url), objc.weak(all), objc.weak(me))
+    let ask = WEB.state(me).flags & W_ASK != 0
+    DOWNLOAD.edit(d, { mut s => s.download = dl; s.id = i; s.url = u; s.all = w; s.owner = o; s.ask = ask })
+    apple.WebKit.set_delegate(download, d)
+    apple.Foundation.set_object_for_key(all, d, id)
+}
+
+/// A page's new window opens here.
+fn opened(me: Option<objc.Id>, n: Option<objc.Id>) -> Option<objc.Id> needs { host.side.All, std.Unsafe } {
+    if apple.WebKit.target_frame(n) is .None { let _ = apple.WebKit.load_request(WEB.state(me).web.get(), apple.WebKit.request(n)) }
+    .None
+}
+
+fn started(me: Option<objc.Id>, w: Option<objc.Id>, n: Option<objc.Id>) needs { host.side.All, std.Unsafe } {
+    let going = objc.strong(n)
+    WEB.edit(me, { mut v => v.going = going })
+    host.C.VeinMediaWords(me, host.ON_WEB_START, 0.0, apple.Foundation.absolute_string(apple.WebKit.url(w)))
+}
+
+fn failed(me: Option<objc.Id>, e: Option<objc.Id>, n: Option<objc.Id>) needs { host.side.All, std.Unsafe } {
+    // A page that became a download ends as interrupted (102), which is no failure.
+    let turned = !(n is .None) && n == WEB.state(me).turned.get()
+    if turned { WEB.edit(me, { mut v => v.turned = objc.strong(.None) }) }
+    if turned && apple.Foundation.code(e) == 102 && apple.Foundation.is_equal(apple.Foundation.domain(e), objc.lit(c"WebKitErrorDomain")) { return }
+    if !(apple.Foundation.code(e) == apple.NSURLErrorCancelled && apple.Foundation.is_equal(apple.Foundation.domain(e), apple.NSURLErrorDomain())) { host.C.VeinMediaWords(me, host.ON_MEDIA_FAIL, 0.0, apple.Foundation.localized_description(e)) }
+}
+
+fn quoted(s: Option<objc.Id>) -> Option<objc.Id> needs { host.side.All, std.Unsafe } {
+    let none: Option<objc.Id> = .None
+    let d = apple.Foundation.data_with_json_object_options_error(apple.NSJSONSerialization(), text(s), apple.NSJSONWritingFragmentsAllowed, mut none)
+    objc.own(apple.Foundation.init_with_data_encoding(objc.alloc(apple.NSString()), d, apple.NSUTF8StringEncoding))
+}
+
+fn doing(me: Option<objc.Id>, op: u32, args: host.Reader, request: u32) needs { host.side.All, std.Unsafe } {
+    let a = args
+    let s = WEB.state(me)
+    let web = s.web.get()
+    if op == 3 { let _ = apple.WebKit.reload(web) }
+    else if op == 4 { let _ = apple.WebKit.go_back(web) }
+    else if op == 5 { let _ = apple.WebKit.go_forward(web) }
+    else if op == 6 { apple.WebKit.stop_loading(web) }
+    else if op == 7 {
+        apple.WebKit.evaluate_java_script_completion_handler(web, host.C.VrStr(mut a), objc.once(objc.Once.voo({ result, e => ran(request, result, e) })))
+        return
+    }
+    else if op == 8 { apple.WebKit.evaluate_java_script_completion_handler(web, apple.Foundation.string_by_appending_string(apple.Foundation.string_by_appending_string(objc.lit(c"window.dispatchEvent(new MessageEvent('message',{data:"), quoted(host.C.VrStr(mut a))), objc.lit(c"}))")), .None) }
+    else if op == 9 { decided(me, host.C.VrBool(mut a)) }
+    else if op == 10 {
+        let u = host.C.VeinMediaURL(host.C.VrStr(mut a))
+        let r: Option<objc.Id> = if u is .None { .None } else { apple.Foundation.request_with_url(apple.NSMutableURLRequest(), u) }
+        let n = host.C.VrU32(mut a)
+        let space = apple.Foundation.whitespace_character_set(apple.NSCharacterSet())
+        for _ in 0..n {
+            let h = host.C.VrStr(mut a)
+            let colon = apple.Foundation.range_of_string(h, objc.lit(c":"))
+            if colon.at == objc.NOWHERE { continue }
+            apple.Foundation.set_value_for_http_header_field(r, apple.Foundation.string_by_trimming_characters_in_set(apple.Foundation.substring_from_index(h, colon.at + colon.len), space), apple.Foundation.string_by_trimming_characters_in_set(apple.Foundation.substring_to_index(h, colon.at), space))
+        }
+        if !(r is .None) { let _ = apple.WebKit.load_request(web, r) }
+    }
+    else if op == 12 {
+        let d = objc.hold(apple.Foundation.object_for_key(s.downloads.get(), host.C.VrStr(mut a)))
+        let path = host.C.VrStr(mut a)
+        if !waits(d) { host.C.VeinAnswerWords(request, host.NOTHING, objc.lit(c"no download with this id waits")); return }
+        let why = save(d, path, host.C.VrBool(mut a))
+        if !(why is .None) { wait(d); host.C.VeinAnswerWords(request, host.FAILED, why); return }
+    }
+    else if op == 13 {
+        let d = objc.hold(apple.Foundation.object_for_key(s.downloads.get(), host.C.VrStr(mut a)))
+        if !(d is .None) { cancel(d, DOWN_CANCELLED) }
+    }
+    host.C.VeinAnswer(request, host.DONE, .None)
+}
+
+/// What a script answered, as JSON.
+fn ran(request: u32, result: Option<objc.Id>, e: Option<objc.Id>) needs { host.side.All, std.Unsafe } {
+    if !(e is .None) { host.C.VeinAnswerWords(request, host.FAILED, apple.Foundation.localized_description(e)); return }
+    // A date, or a number that is none, is no JSON, and writing it throws.
+    if !(result is .None) && !apple.Foundation.is_valid_json_object(apple.NSJSONSerialization(), apple.Foundation.array_with_object(apple.NSArray(), result)) { host.C.VeinAnswerWords(request, host.FAILED, objc.lit(c"the result cannot be written as JSON")); return }
+    let none: Option<objc.Id> = .None
+    let d: Option<objc.Id> = if result is .None { .None } else { apple.Foundation.data_with_json_object_options_error(apple.NSJSONSerialization(), result, apple.NSJSONWritingFragmentsAllowed, mut none) }
+    host.C.VeinAnswer(request, host.DONE, if d is .None { apple.Foundation.data_using_encoding(objc.lit(c"null"), apple.NSUTF8StringEncoding) } else { d })
+}
+
+fn gone(me: Option<objc.Id>) needs { host.side.All, std.Unsafe } {
+    decided(me, false)
+    let all = apple.Foundation.all_values(WEB.state(me).downloads.get())
+    for i in 0..apple.Foundation.count(all) {
+        let d = apple.Foundation.object_at_index(all, i)
+        DOWNLOAD.edit(d, { mut s => s.owner = objc.weak(.None) })
+        cancel(d, DOWN_OFF)
+    }
+    let web = WEB.state(me).web.get()
+    apple.WebKit.stop_loading(web)
+    for name in WATCHED { apple.Foundation.remove_observer_for_key_path_context(web, me, objc.lit(name), WATCHING) }
+    apple.WebKit.remove_script_message_handler_for_name(WEB.state(me).content.get(), objc.lit(c"vein"))
+    apple.WebKit.set_navigation_delegate(web, .None)
+    apple.WebKit.set_ui_delegate(web, .None)
+}

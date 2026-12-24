@@ -1,0 +1,300 @@
+/// A terminal: the output of a program, and what the user types back to it. It starts nothing. The app writes a program's
+/// output to a `Term` in its state, `term` shows it, and `Term.news` has what goes to the program: a shell in
+/// `system.spawn`, a socket, a recording.
+///
+///     struct State { term: base.Term }
+///     base.term(mut v, "term", "Shell", s.term, base.TermLook {}) { move e => .Term(move e) }
+///     .Output(bytes) => s.term.write(bytes)
+///     .Term(e) => {
+///         s.term.on(e, mut c) { move e => .Term(move e) }
+///         while s.term.news() is .Some(n) { match n { .Send(bytes) => .., .Size { cols, rows } => .., _ => {} } }
+///     }
+///
+/// Write also makes news: a program asks where the cursor is, sets a title, rings the bell.
+namespace base
+
+/// How a terminal behaves. Its colors are a `TermLook`.
+pub struct TermSet {
+    /// How many lines that scrolled off the top are kept, at most 100000.
+    scrollback: u32 = 1000
+    /// "" is the system's font for code. Rows are `line` points high.
+    font: str = ""
+    size: f32 = 13.0
+    line: f32 = 18.0
+}
+
+/// What the app hears of.
+pub enum TermNews {
+    /// The size in cells: the first once it is laid out, others when a new one held for a moment. For the program.
+    Size { cols: u32, rows: u32 }
+    /// For the program: what was typed or pasted, what keys send, and answers to what it asked.
+    Send(Vec<u8>)
+    Title(str)
+    Bell
+}
+
+/// What the view tells of, for `Term.on`.
+pub struct TermEvent { code: u32, b: f32 = 0.0, body: Vec<u8> = [] }
+
+const TERM_SIZE: u32 = 6700
+const TERM_COPY: u32 = 6708
+/// From a timer, not from the host.
+const TERM_SETTLED: u32 = 6720
+
+/// A place between two cells: a line, counted from the first there ever was, and how many cells are before it.
+@derive(Copy, Eq)
+struct TermSpot { line: u64 = 0, x: u64 = 0 }
+fn TermSpot.before(a: TermSpot, b: TermSpot) -> bool { a.line < b.line || (a.line == b.line && a.x < b.x) }
+@derive(Copy, Eq)
+struct TermRange { from: TermSpot = TermSpot {}, to: TermSpot = TermSpot {} }
+
+/// A row as it was described last: its stamp, and where its bytes are.
+@derive(Copy)
+struct TermDrawn { stamp: u64, from: u64, to: u64 }
+
+/// A terminal's screen, its scrollback and what the user does with it.
+pub struct Term {
+    set: TermSet
+    screen: TermScreen
+    /// Whether the view told its size, and a size that has to hold first.
+    sized: bool = false
+    due: (u32, u32)
+    waits: u32 = 0
+    /// What shows: the end, or the rows from `seen` on.
+    follows: bool = true
+    seen: u64 = 0
+    high: u64 = 0
+    turned: u32 = 0
+    /// Counts what makes the view scroll: to `seen`, or to the end.
+    reveal: u32 = 0
+    picked: TermRange = TermRange {}
+    /// A press that goes on: what it selected first, and by what it grows.
+    drags: bool = false
+    grip: TermRange = TermRange {}
+    clicks: u32 = 1
+
+    size: Option<(u32, u32)> = .None
+    send: Vec<u8> = []
+
+    /// What the host draws, and where its rows are; and the one before, whose room is used again.
+    frame: std.bytes.Bytes
+    drawn: Vec<TermDrawn> = []
+    first: u64 = 0
+    was: std.bytes.Bytes
+    was_drawn: Vec<TermDrawn> = []
+    stamp: u64 = 0
+}
+
+pub fn Term.new(move set: TermSet) -> Term {
+    let t = Term { due: (0, 0), screen: TermScreen.new(80, 24, set.scrollback.to_u64()), set: move set, frame: std.bytes.Bytes.new(), was: std.bytes.Bytes.new() }
+    t.draw()
+    t
+}
+/// Other options. What it shows stays.
+pub fn Term.change(mut t: Term, move set: TermSet) {
+    t.set = move set
+    t.hold()
+    t.screen.set_keep(t.set.scrollback.to_u64())
+    t.settle()
+}
+/// Shows output of the program. It may end anywhere, also inside a character.
+pub fn Term.write(mut t: Term, bytes: [u8]) {
+    t.hold()
+    t.screen.feed(bytes)
+    t.settle()
+}
+/// Clears the screen and the scrollback, and what the program set.
+pub fn Term.reset(mut t: Term) { t.write("\x1bc") }
+/// The text of every line.
+pub fn Term.text(t: Term) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0..t.screen.lines() {
+        if i > 0 { out.push_byte('\n') }
+        t.screen.write_text(i, 0, t.screen.cols, true, mut out)
+    }
+    out.into_str_lossy()
+}
+/// Columns and rows; 80 by 24 until it is laid out.
+pub fn Term.size(t: Term) -> (u32, u32) { (t.screen.cols.to_u32(), t.screen.rows.to_u32()) }
+/// What the user would have typed or pasted.
+pub fn Term.type_text(mut t: Term, text: str) {
+    let b: [u8] = text
+    for c in b { t.send.push(if c == '\n' { '\r' } else { c }) }
+    t.typed()
+}
+pub fn Term.paste(mut t: Term, text: str) {
+    let b: [u8] = text
+    let marked = t.screen.brackets
+    if marked { t.send.push_bytes("\x1b[200~") }
+    for i in 0..b.len() {
+        if b[i] == '\n' { if i == 0 || b[i - 1] != '\r' { t.send.push('\r') } }
+        // What is pasted cannot end the brackets.
+        else if b[i] != 0x1B || !marked { t.send.push(b[i]) }
+    }
+    if marked { t.send.push_bytes("\x1b[201~") }
+    t.typed()
+}
+/// Presses a key by the name it has in `View.keys`, such as "ctrl+c", "up" or "esc": for a bar of keys on a phone.
+pub fn Term.press(mut t: Term, chord: str) { term_key(chord, t.screen.app_keys, mut t.send); t.typed() }
+fn Term.typed(mut t: Term) { t.picked = TermRange {}; t.scroll_to_end() }
+pub fn Term.scroll_to_end(mut t: Term) {
+    if !t.follows { t.follows = true; t.reveal += 1 }
+    t.draw()
+}
+/// Whether the end shows and stays in sight as more comes.
+pub fn Term.is_at_end(t: Term) -> bool { t.follows }
+
+/// What is selected, with the rows of a wrapped line as one.
+pub fn Term.selected_text(t: Term) -> str {
+    let out = std.bytes.Bytes.new()
+    let r = t.picked
+    if r.from == r.to { return "" }
+    for line in r.from.line..r.to.line + 1 {
+        let i = line - t.screen.gone
+        let wraps = t.screen.ring[t.screen.at(i)].wraps && line < r.to.line
+        t.screen.write_text(i, if line == r.from.line { r.from.x } else { 0 }, if line == r.to.line { r.to.x } else { t.screen.cols }, !wraps, mut out)
+        if line < r.to.line && !wraps { out.push_byte('\n') }
+    }
+    out.into_str_lossy()
+}
+pub fn Term.select_all(mut t: Term) {
+    let gone = t.screen.gone
+    t.picked = TermRange { from: TermSpot { line: gone, x: 0 }, to: TermSpot { line: gone + t.screen.lines() - 1, x: t.screen.cols } }
+    t.draw()
+}
+pub fn Term.select_none(mut t: Term) { t.picked = TermRange {}; t.draw() }
+
+/// The next thing the app has to hear of.
+pub fn Term.news(mut t: Term) -> Option<TermNews> {
+    if std.mem.take(mut t.size) is .Some(s) { return .Some(.Size { cols: s.0, rows: s.1 }) }
+    if t.send.len() > 0 { return .Some(.Send(std.mem.take(mut t.send))) }
+    if std.mem.take(mut t.screen.title) is .Some(title) { return .Some(.Title(title)) }
+    if t.screen.bell { t.screen.bell = false; return .Some(.Bell) }
+    .None
+}
+
+/// Before the screen changes: it follows the line that is seen.
+fn Term.hold(mut t: Term) { t.screen.hold = if t.follows { 0 } else { t.seen - std.num.min(t.seen, t.screen.gone) } }
+/// After the screen changed: what is seen and selected stays on its lines.
+fn Term.settle(mut t: Term) {
+    if t.screen.reply.len() > 0 { t.send.append_copy(t.screen.reply); t.screen.reply.clear() }
+    let gone = t.screen.gone
+    if t.turned != t.screen.turned {
+        t.turned = t.screen.turned
+        t.picked = TermRange {}
+        t.drags = false
+        if !t.follows { t.reveal += 1 }
+    } else if t.picked.from.line < gone { t.picked = if t.picked.to.line < gone { TermRange {} } else { TermRange { from: TermSpot { line: gone, x: 0 }, to: t.picked.to } } }
+    if !t.follows { t.seen = gone + std.num.min(t.screen.hold, t.screen.lines() - 1) }
+    t.draw()
+}
+fn Term.resize(mut t: Term, size: (u32, u32)) {
+    if size == t.size() && t.sized { return }
+    t.sized = true
+    t.hold()
+    t.screen.resize(size.0.to_u64(), size.1.to_u64())
+    t.size = .Some(t.size())
+    t.settle()
+}
+
+/// Takes what the view tells. The app then reads `news`.
+pub fn Term.on<Msg>(mut t: Term, e: TermEvent, mut cmds: vein.Cmds<Msg>, to: (move TermEvent) -> Msg) {
+    let b: [u8] = e.body
+    match e.code {
+        6700 => {
+            let size = (vein.get_u32(b, 0), vein.get_u32(b, 4))
+            t.waits += 1
+            if !t.sized { t.resize(size); return }
+            t.due = size
+            if size != t.size() { cmds.after(80, to(TermEvent { code: TERM_SETTLED, b: t.waits.to_f32() })) }
+        }
+        6720 => if e.b == t.waits.to_f32() { t.resize(t.due) }
+        6701 => {
+            t.follows = vein.get_u32(b, 0) != 0
+            t.seen = t.line_of(vein.get_u32(b, 4), vein.get_u32(b, 8))
+            t.high = std.num.min(vein.get_u32(b, 12).to_u64(), TERM_ROWS)
+            t.draw()
+        }
+        6702 => t.type_text(std.text.from_utf8_lossy(b))
+        6703 => t.press(std.text.from_utf8_lossy(b))
+        6704 => t.paste(std.text.from_utf8_lossy(b))
+        6705 => t.pointed(b)
+        6706 => {
+            let gone = vein.get_u32(b, 0)
+            let r = TermRange { from: t.spot(vein.get_u32(b, 4), gone, vein.get_u32(b, 8).to_u64()), to: t.spot(vein.get_u32(b, 12), gone, vein.get_u32(b, 16).to_u64()) }
+            t.picked = if r.from.before(r.to) { r } else { TermRange {} }
+            t.draw()
+        }
+        6707 => t.select_all()
+        6708 => { let text = t.selected_text(); if !text.is_empty() { cmds.clipboard(text) } }
+        _ => {}
+    }
+}
+
+/// The line the host calls `i`, which it knew when `gone` lines had gone, by their lower 32 bits.
+fn Term.line_of(t: Term, i: u32, gone: u32) -> u64 {
+    let now = (t.screen.gone & 0xFFFF_FFFF).to_u32()
+    let since = term_since(now, gone).to_u64()
+    let at = i.to_u64()
+    t.screen.gone + std.num.min(at - std.num.min(at, since), t.screen.lines() - 1)
+}
+@overflow(wrap)
+fn term_since(now: u32, then: u32) -> u32 { now - then }
+/// A place that is never between the halves of a wide character.
+fn Term.spot(t: Term, i: u32, gone: u32, x: u64) -> TermSpot {
+    let line = t.line_of(i, gone)
+    let k = t.screen.at(line - t.screen.gone)
+    let at = std.num.min(x, t.screen.cols)
+    if at < t.screen.ring[k].cells.len() && t.screen.ring[k].cells[at].ch & TERM_TAIL != 0 { at += 1 }
+    TermSpot { line, x: at }
+}
+
+/// A press of the pointer: its phase (0 down, 1 moved, 2 up), the line, how many had gone, the column with its fraction,
+/// clicks, and whether it extends what is selected.
+fn Term.pointed(mut t: Term, b: [u8]) {
+    let phase = vein.get_u32(b, 0)
+    if phase == 2 { t.drags = false; return }
+    let x = std.f32.max(vein.get_f32(b, 12), 0.0)
+    if phase == 0 { t.clicks = vein.get_u32(b, 16) } else if !t.drags { return }
+    let at = t.unit(vein.get_u32(b, 4), vein.get_u32(b, 8), x)
+    if phase == 0 {
+        t.drags = true
+        if vein.get_u32(b, 20) == 0 || t.picked.from == t.picked.to { t.grip = at }
+        else { let near = if at.from.before(t.picked.from) { t.picked.to } else { t.picked.from }; t.grip = TermRange { from: near, to: near } }
+    }
+    t.picked = TermRange { from: if at.from.before(t.grip.from) { at.from } else { t.grip.from }, to: if t.grip.to.before(at.to) { at.to } else { t.grip.to } }
+    t.draw()
+}
+/// What a press selects where it is: nothing, a word, or a line with all its rows.
+fn Term.unit(t: Term, i: u32, gone: u32, x: f32) -> TermRange {
+    if t.clicks <= 1 { let at = t.spot(i, gone, std.f32.round(x).to_u64()); return TermRange { from: at, to: at } }
+    let line = t.line_of(i, gone)
+    let first = t.screen.gone
+    if t.clicks >= 3 {
+        let from = line
+        let to = line
+        while from > first && t.screen.ring[t.screen.at(from - 1 - first)].wraps { from -= 1 }
+        while to + 1 < first + t.screen.lines() && t.screen.ring[t.screen.at(to - first)].wraps { to += 1 }
+        return TermRange { from: TermSpot { line: from, x: 0 }, to: TermSpot { line: to, x: t.screen.cols } }
+    }
+    let k = t.screen.at(line - first)
+    let cells: [TermCell] = t.screen.ring[k].cells
+    let at = x.to_u64()
+    if at >= cells.len() { return TermRange { from: TermSpot { line, x: std.num.min(at, t.screen.cols) }, to: TermSpot { line, x: std.num.min(at + 1, t.screen.cols) } } }
+    if cells[at].ch & TERM_TAIL != 0 && at > 0 { at -= 1 }
+    let kind = term_kind(cells[at].ch)
+    let from = at
+    let to = at + 1
+    if kind != 2 {
+        while from > 0 && term_kind(cells[from - 1].ch) == kind { from -= 1 }
+        while to < cells.len() && term_kind(cells[to].ch) == kind { to += 1 }
+    }
+    while to < cells.len() && cells[to].ch & TERM_TAIL != 0 { to += 1 }
+    TermRange { from: TermSpot { line, x: from }, to: TermSpot { line, x: to } }
+}
+/// 0 for a blank, 1 for what words and paths are made of, 2 for a mark, which stands for itself.
+fn term_kind(ch: u32) -> u32 {
+    if ch & TERM_TAIL != 0 { return 1 }
+    let c = ch & TERM_BASE
+    if c <= 0x20 { 0 } else if c >= 0x80 || (c >= '0' && c <= '9') || (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || c == '_' || c == '-' || c == '.' || c == '/' || c == '~' { 1 } else { 2 }
+}

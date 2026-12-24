@@ -1,0 +1,639 @@
+/// Menus: a button that opens one, a context menu, and what goes in them. The menu bar is in menubar.blood.
+///
+/// On the Mac and a wide iPad a menu is a popup whose submenus open beside their item; on a phone it is a
+/// sheet at the bottom, and a submenu takes the place of the items around it. The highlighted item, the open
+/// submenu and the letters typed are remembered by the menu itself, not by the app.
+namespace base
+
+/// How a row of a menu or a list looks.
+@derive(Copy)
+pub struct RowLook {
+    style: vein.Style = vein.Style { pad: vein.xy(8.0, 5.0), gap: 8.0, radius: 5.0, align: .Center }
+    /// Added while the pointer or the keys are on it.
+    on: vein.Look = vein.Look { bg: vein.ACCENT, fg: vein.rgb(0xFFFFFF) }
+    /// Added while it is chosen.
+    chosen: vein.Look = vein.Look {}
+    /// The opacity of a disabled row.
+    faded: f32 = 0.4
+}
+
+/// What a row's content needs to know to draw itself.
+@derive(Copy)
+pub struct RowState {
+    on: bool = false, chosen: bool = false, disabled: bool = false
+    fg: vein.Color = vein.LABEL, font: vein.Font = vein.Font {}
+    /// Which of the title's first 64 bytes a search matched, and their color.
+    marks: u64 = 0, marked: vein.Color = vein.Color {}
+}
+
+pub fn RowLook.of(r: RowLook, on: bool, chosen: bool, disabled: bool) -> vein.Style {
+    let s = r.style
+    if chosen { s = worn(s, r.chosen) }
+    if on && !disabled { s = worn(s, r.on) }
+    if disabled { s.opacity = r.faded }
+    s
+}
+
+/// The looks of a menu's parts.
+@derive(Copy)
+pub struct Menu {
+    trigger: Press = Press {}
+    popup: vein.Style = vein.Style { pad: vein.all(5.0), radius: 10.0, min_w: 180.0, max_w: 420.0, bg: vein.SURFACE, border: vein.SEPARATOR, border_w: 1.0, shadow: true }
+    /// The menu as a sheet on a phone.
+    sheet: vein.Style = vein.Style { pad: vein.all(12.0), radius: 16.0, w: .Fill, bg: vein.SURFACE }
+    backdrop: vein.Color = vein.argb(0x40000000, 0x66000000)
+    place: vein.Overlay = vein.Overlay {}
+    presence: vein.Presence = POPUP
+    item: RowLook = RowLook {}
+    /// The text of items that destroy something.
+    danger: vein.Color = vein.RED
+    label: vein.Style = vein.Style { fg: vein.SECONDARY, font: vein.font(11.0, 600) }
+    label_pad: vein.Insets = vein.Insets { l: 8.0, t: 6.0, r: 8.0, b: 3.0 }
+    line: vein.Color = vein.SEPARATOR
+    shortcut: vein.Style = vein.Style { fg: vein.TERTIARY }
+    /// Room for check marks before every item's title.
+    marks: bool = false
+    /// How wide the rows of a `menu_list` are that is too long to know its widest; 0 is as wide as `popup` allows.
+    list_w: f32 = 0.0
+}
+/// A `menu_list` with no more rows than this has all of them described, and so is as wide as its widest.
+pub const MENU_KNOWN: u64 = 100
+
+/// How popups come and go unless told otherwise.
+pub const POPUP: vein.Presence = vein.Presence {
+    enter: vein.Transform { scale: 0.97, oy: 0.0 }, exit: vein.Transform {}
+    motion: vein.Motion { curve: .EaseOut, secs: 0.1 }, leave: vein.Motion { curve: .EaseOut, secs: 0.12 }
+}
+
+@derive(Copy, Eq)
+pub struct Item {
+    disabled: bool = false
+    /// It destroys something.
+    danger: bool = false
+    /// On or off makes it a setting the menu shows.
+    checked: vein.Checked = .Unset
+    /// It is one choice of several, not a setting of its own.
+    radio: bool = false
+    /// Choosing it keeps the menu open.
+    stays: bool = false
+}
+
+/// A phone, or an iPad window as narrow as one, shows popups as sheets.
+pub fn compact(e: vein.Env) -> bool { e.platform == .Ios && e.w < 600.0 }
+
+/// Where a popup goes on this device.
+pub fn popup_place(e: vein.Env, o: vein.Overlay, backdrop: vein.Color) -> vein.Overlay {
+    let out = o
+    // A touch outside only closes it.
+    if e.platform == .Ios { out.modal = true }
+    if compact(e) { out.anchor = .Edge; out.side = .Bottom; out.align = .Center; out.match_width = false; out.backdrop = backdrop; out.swipe = true; out.margin = 0.0 }
+    out
+}
+pub fn popup_style(e: vein.Env, popup: vein.Style, sheet: vein.Style) -> vein.Style {
+    if !compact(e) { return popup }
+    let s = sheet
+    s.pad.b += e.safe.b
+    s
+}
+
+/// `remember` without drawing again: for what does not show.
+pub fn note<Msg>(mut v: vein.View<Msg>, id: u64, l: vein.Local) {
+    let was = v.touched
+    v.remember_of(id, l)
+    v.touched = was
+}
+
+// A level: a menu or a submenu, while it is described
+
+const MENU_KEYS: str = "up,down,home,end,pageup,pagedown,left,right,return,space,text"
+/// How long the pointer may rest on its way to a submenu.
+const AIM_MS: u32 = 350
+
+/// A menu or submenu that is open. Its items are described with it: `base.menu_item(mut v, mut m, ..)`.
+///
+/// Remembered: `at` the highlighted item, `open` whether the keys moved it last, `n` the letters typed,
+/// `m` two items (the open submenu and the one the pointer waits on), and `a`, `b` where the pointer left the
+/// submenu's item.
+@derive(Copy)
+pub struct Level {
+    look: Menu
+    /// What the content of the item being described may show.
+    row: RowState = RowState {}
+    priv id: u64
+    priv l: vein.Local
+    priv walk: Walk
+    priv sheet: bool
+    priv nested: bool
+    priv pick: bool = false
+    priv enter: bool = false
+    priv release: bool = false
+    priv held: bool = false
+    /// The item the pointer settles on.
+    priv turn: i64 = -1
+    priv to: Stop = Stop {}
+    priv to_sub: bool = false
+    priv changed: bool = false
+    /// The virtual list in it: where it starts, how many rows it has and how high they are.
+    priv list: Stop = Stop {}
+    priv rows: i64 = 0
+    priv row_h: f32 = 0.0
+    /// The whole menu closes.
+    priv done: bool = false
+    /// This level closes.
+    priv back: bool = false
+    /// Left or right, for the menu bar.
+    priv aside: i64 = 0
+    /// The pointer came in.
+    priv inside: bool = false
+}
+
+const SUB: u32 = 0
+const WAITS: u32 = 16
+/// An item kept in `m`; -1 is none.
+priv fn Level.kept(m: Level, what: u32) -> i64 { ((m.l.m >> what) & 0xFFFF).to_i64() - 1 }
+priv fn Level.keep(mut m: Level, what: u32, at: i64) { m.l.m = (m.l.m & ~(0xFFFFu64 << what)) | ((at + 1).to_u64() << what) }
+
+/// Whether a pointer that left (`ax`, `ay`) for (`x`, `y`) is on its way to a popup beside a menu `w` wide:
+/// inside the triangle between where it left and the popup's edge.
+pub fn aiming(ax: f32, ay: f32, x: f32, y: f32, w: f32) -> bool {
+    let edge = if x >= ax { w } else { 0.0 }
+    let part = std.f32.abs(x - ax) / std.f32.max(std.f32.abs(edge - ax), 1.0)
+    let reach: f32 = if y > ay { 240.0 } else { 80.0 }
+    std.f32.abs(x - ax) >= 1.0 && std.f32.abs(y - ay) <= reach * part + 2.0
+}
+
+/// Starts a level in its own container, as `o` opened it: with the first or the last item highlighted, or with
+/// the pointer let go on the way.
+pub fn level<Msg>(mut v: vein.View<Msg>, look: Menu, title: str, o: Opener, nested: bool) -> Level {
+    let id = v.id()
+    let l = v.local()
+    v.access(title, vein.Access { role: .Menu })
+    v.focusable(vein.Focus { stop: false, auto: !nested && l.at < 0 && !o.held(), trap: !nested })
+    let key = v.keys(MENU_KEYS)
+    let m = Level { look, id, l, walk: Walk { step: step_of(key, .Column), from: l.at }, sheet: compact(v.env), nested, release: o.release && !o.taps, held: o.held() }
+    if o.start != .Stay { m.walk.step = o.start; m.walk.from = -1 }
+    let text = if key == "space" && l.n != 0 { " " } else { letters(key) }
+    if text != "" { m.l.n = typed(l.n, text); m.changed = true; m.walk.step = .Typed(m.l.n) }
+    else if key == "return" || key == "space" { m.pick = true }
+    else if key == "right" { m.enter = true }
+    else if key == "left" { if nested { m.back = true } else { m.aside = -1 } }
+    if m.l.n != 0 && tick(mut v, "typed", TYPING_MS, m.l.n) { m.l.n = 0; m.changed = true }
+    if v.env.platform == .Mac { v.slides(); m.follow(mut v) }
+    m
+}
+
+/// The pointer in the level as a whole.
+priv fn Level.follow<Msg>(mut m: Level, mut v: vein.View<Msg>) {
+    if v.hover() is .Some(over) {
+        m.inside = over
+        if !over && m.kept(SUB) < 0 && !m.l.open && m.l.at >= 0 { m.l.at = -1; m.changed = true }
+    }
+    if m.release { m.pick = true }
+    if m.kept(SUB) < 0 { return }
+    let waits = m.kept(WAITS)
+    if v.pointer(vein.POINT_HOVER, 0) is .Some(p) {
+        if waits < 0 { m.l.a = p.x; m.l.b = p.y; note(mut v, m.id, m.l) }
+        else if !aiming(m.l.a, m.l.b, p.x, p.y, p.w) { m.turn = waits }
+    }
+    if waits >= 0 && tick(mut v, "aim", AIM_MS, waits.to_u64()) { m.turn = waits }
+}
+
+/// The style of the next item.
+pub fn Level.style(mut m: Level, it: Item) -> vein.Style {
+    let on = m.walk.count == m.l.at
+    let s = m.look.item.of(on, it.checked == .On, it.disabled)
+    if it.danger && !on { s.fg = m.look.danger }
+    m.row = RowState { on, chosen: it.checked == .On, disabled: it.disabled, fg: s.fg, font: s.font }
+    s
+}
+
+/// Makes the container being described the level's next item, and answers whether it was chosen now.
+pub fn Level.item<Msg>(mut m: Level, mut v: vein.View<Msg>, title: str, it: Item, sub: bool) -> bool {
+    let at = m.walk.count
+    let id = v.id()
+    m.walk.see(id, !it.disabled, title)
+    let role: vein.Role = if it.radio { .MenuItemRadio } else if it.checked != .Unset { .MenuItemCheckbox } else { .MenuItem }
+    v.access(title, vein.Access { role, checked: it.checked, disabled: it.disabled, expanded: if !sub { 0 } else if m.kept(SUB) == at { 2 } else { 1 } })
+    if it.disabled { return false }
+    v.focusable(vein.Focus { stop: false })
+    if v.focus_change() is .Some(true) && m.l.at != at { m.to = Stop { at, id } }
+    if m.turn == at { m.to = Stop { at, id }; m.to_sub = sub }
+    if v.env.platform == .Mac || v.env.w >= 600.0 { m.point(mut v, at, id, sub) }
+    let chosen = v.pressed_now() || (m.pick && m.l.at == at)
+    if chosen && !sub && !it.stays { m.done = true }
+    chosen
+}
+
+/// The pointer on one item.
+priv fn Level.point<Msg>(mut m: Level, mut v: vein.View<Msg>, at: i64, id: u64, sub: bool) {
+    let mac = v.env.platform == .Mac
+    // After a key only a pointer that really moves takes the highlight: items scrolling under it do not.
+    let over = if m.l.open { v.pointer(vein.POINT_HOVER, 0) is .Some(_) } else { v.hover() is .Some(true) }
+    if !over { return }
+    let open = m.kept(SUB)
+    if open >= 0 && open != at && mac { m.keep(WAITS, at); m.changed = true } else { m.to = Stop { at, id }; m.to_sub = sub }
+}
+
+/// Whether the submenu at the item just described is open; `chosen` opens it now.
+priv fn Level.opens(mut m: Level, chosen: bool) -> bool {
+    let at = m.walk.count - 1
+    if chosen || (m.enter && m.l.at == at) { m.keep(SUB, at); m.keep(WAITS, -1); m.l.at = at; m.changed = true; m.enter = true }
+    m.kept(SUB) == at
+}
+
+/// How a submenu in it opens.
+priv fn Level.opener(m: Level) -> Opener {
+    Opener { start: if m.enter { .First } else { .Stay }, release: m.release, was: true, id: 0, l: vein.Local { a: if m.held { 1.0 } else { 0.0 } } }
+}
+
+/// What a submenu's own level came to: `id` is its item, which gets the focus back.
+priv fn Level.after<Msg>(mut m: Level, mut v: vein.View<Msg>, id: u64, sub: Level, gone: u32) {
+    if sub.inside && m.kept(WAITS) >= 0 { m.keep(WAITS, -1); m.changed = true }
+    if sub.done { m.done = true }
+    if sub.aside != 0 { m.aside = sub.aside }
+    m.enter = false
+    if !sub.back && gone == vein.GONE_NO { return }
+    if m.sheet && !sub.back && gone != vein.GONE_ESCAPE { m.done = true }
+    m.keep(SUB, -1); m.keep(WAITS, -1); m.changed = true
+    if sub.back || gone == vein.GONE_ESCAPE { m.l.open = true; v.focus_id(id) }
+}
+
+/// Ends a level: moves the highlight where a key or the pointer led.
+pub fn Level.finish<Msg>(mut m: Level, mut v: vein.View<Msg>) {
+    let to = m.walk.to()
+    let keyed = to.at >= 0
+    if !keyed { to = m.to }
+    if to.at >= 0 {
+        if m.kept(SUB) != to.at { m.keep(SUB, if m.to_sub && !keyed { to.at } else { -1 }) }
+        m.keep(WAITS, -1)
+        if to.id != 0 { if !m.held { v.focus_id(to.id) } }
+        else if to.at >= m.list.at && to.at < m.list.at + m.rows { v.reveal_id(m.list.id, ((to.at - m.list.at).to_f32() + 0.5) * m.row_h) }
+        m.l.at = to.at; m.l.open = keyed; m.changed = true
+    }
+    if m.enter && m.kept(SUB) < 0 { m.aside = 1 }
+    if m.changed && !m.done { v.remember_of(m.id, m.l) }
+}
+
+// Items
+
+/// An item drawn by the app: `body` gets what state it is in. `title` is what letters find and what
+/// assistive technology says.
+@inline
+pub fn menu_row<Msg>(mut v: vein.View<Msg>, mut m: Level, key: str, title: str, it: Item, move msg: Msg, body: (mut vein.View<Msg>, move RowState) -> ()) {
+    // A block may hold a copy, but not the caller's own place, when the caller is in a block itself.
+    let l = m
+    v.row(key, l.style(it)) { mut v =>
+        let chosen = l.item(mut v, title, it, false)
+        let state = l.row
+        body(mut v, move state)
+        if chosen { v.send(move msg) }
+    }
+    m = l
+}
+
+/// An item: `"symbol|Title"` or just a title, which also tells the items of one level apart. `shortcut`
+/// is shown as the Mac writes it, and does nothing by itself: `"cmd+shift+n"`, or "".
+pub fn menu_item<Msg>(mut v: vein.View<Msg>, mut m: Level, title: str, shortcut: str, it: Item, move msg: Msg) { menu_item_with(mut v, mut m, title, shortcut, it, Says {}, move msg) }
+/// `menu_item` with the words of the app's language, for a shortcut with the space bar.
+pub fn menu_item_with<Msg>(mut v: vein.View<Msg>, mut m: Level, title: str, shortcut: str, it: Item, says: Says, move msg: Msg) {
+    v.row(title, m.style(it)) { mut v =>
+        let chosen = m.item(mut v, plain_title(title), it, false)
+        item_content(mut v, m, title, it)
+        if shortcut != "" {
+            let s = m.look.shortcut
+            if m.row.on { s.fg = m.row.fg }
+            shortcut_text(mut v, shortcut, says.space, s)
+        }
+        if chosen { v.send(move msg) }
+    }
+}
+
+priv fn item_content<Msg>(mut v: vein.View<Msg>, m: Level, title: str, it: Item) {
+    let font = m.look.item.style.font
+    let small = vein.font(if font.size > 0.0 { font.size - 2.0 } else { 11.0 }, 600)
+    if m.look.marks || it.checked != .Unset {
+        let mark = vein.Style { w: .Fixed(14.0), font: small, fg: m.row.fg }
+        match it.checked { .On => v.icon(if it.radio { "circle.fill" } else { "checkmark" }, mark), .Mixed => v.icon("minus", mark), _ => v.rect(vein.Style { w: .Fixed(14.0) }) }
+    }
+    // Not `.Fill`, which would make every menu as wide as one may be.
+    symbol_title(mut v, title, vein.Style { font, fg: m.row.fg })
+    v.on_last { mut v => v.flex(vein.Flex { grow: 1.0, shrink: 1.0 }) }
+}
+
+/// The title in `"symbol|Title"`.
+pub fn plain_title(title: str) -> view str {
+    let b: [u8] = title
+    if std.bytes.find_byte_opt(b, '|') is .Some(at) { title[at + 1..] } else { title }
+}
+/// Draws `"symbol|Title"`.
+pub fn symbol_title<Msg>(mut v: vein.View<Msg>, title: str, s: vein.Style) {
+    let b: [u8] = title
+    if std.bytes.find_byte_opt(b, '|') is .Some(at) { v.icon(title[..at], vein.Style { font: s.font, fg: s.fg }); v.text(title[at + 1..], s) } else { v.text(title, s) }
+}
+
+/// A line between items.
+pub fn menu_line<Msg>(mut v: vein.View<Msg>, m: Level) {
+    v.col("", vein.Style { pad: vein.xy(0.0, 5.0) }) { mut v =>
+        v.access("", vein.Access { role: .Separator })
+        v.rect(vein.Style { h: .Fixed(1.0), bg: m.look.line })
+    }
+}
+
+/// The title of the items after it. It cannot be chosen.
+pub fn menu_label<Msg>(mut v: vein.View<Msg>, m: Level, title: str) {
+    v.row("", vein.Style { pad: m.look.label_pad }) { mut v =>
+        v.access(title, vein.Access { role: .Heading })
+        v.text(title, m.look.label)
+    }
+}
+
+/// An item that opens a menu of its own: beside it, or on a phone as a sheet over the menu's, with a way back.
+@inline
+pub fn submenu<Msg>(mut v: vein.View<Msg>, mut m: Level, title: str, it: Item, body: (mut vein.View<Msg>, mut Level) -> ()) {
+    let l = m
+    v.row(title, l.style(it)) { mut v =>
+        let id = v.id()
+        let chosen = l.item(mut v, plain_title(title), it, true)
+        item_content(mut v, l, title, it)
+        v.icon(chevron_on(v), vein.Style { font: vein.font(10.0, 600), fg: l.row.fg })
+        if l.opens(chosen) {
+            let sub = Level { look: l.look, id: 0, l: vein.Local {}, walk: Walk {}, sheet: l.sheet, nested: true }
+            let gone = v.overlay("menu", popup_style(v.env, l.look.popup, l.look.sheet), submenu_place(v.env, l.look)) { mut v =>
+                if !l.sheet { v.presence(l.look.presence) }
+                v.col("items", vein.Style {}) { mut v =>
+                    sub = level(mut v, l.look, plain_title(title), l.opener(), true)
+                    if l.sheet && back_row(mut v, l, title) { sub.back = true }
+                    v.scroll("scroll", vein.Style {}) { mut v => body(mut v, mut sub) }
+                    sub.finish(mut v)
+                }
+            }
+            l.after(mut v, id, sub, gone)
+        }
+    }
+    m = l
+}
+
+/// A submenu's popup: beside its item, its first item level with it.
+priv fn submenu_place(e: vein.Env, look: Menu) -> vein.Overlay {
+    let o = popup_place(e, look.place, look.backdrop)
+    if compact(e) { return o }
+    o.anchor = .Here; o.side = .Right; o.align = .Start; o.gap = 2.0; o.match_width = false; o.modal = false; o.backdrop = vein.Color {}
+    o
+}
+
+priv fn back_row<Msg>(mut v: vein.View<Msg>, m: Level, title: str) -> bool {
+    let pressed = false
+    v.row("back", m.look.item.style) { mut v =>
+        v.access(plain_title(title), vein.Access { role: .MenuItem, expanded: 2 })
+        pressed = v.pressed_now()
+        v.icon(if v.rtl() { "chevron.right" } else { "chevron.left" }, vein.Style { font: vein.font(12.0, 600), fg: vein.SECONDARY })
+        v.text(plain_title(title), vein.Style { w: .Fill, font: m.look.item.style.font, fg: vein.SECONDARY })
+    }
+    pressed
+}
+
+/// Many items of one height in a menu: `row` describes one `menu_item` or `menu_row` for the position it is given.
+/// Of more than `MENU_KNOWN` only the visible ones are described, and `Menu.list_w` is their width. One for each
+/// menu; letters do not reach it.
+@inline
+pub fn menu_list<Msg>(mut v: vein.View<Msg>, mut m: Level, key: str, count: u64, row_h: f32, max_h: f32, row: (mut vein.View<Msg>, mut Level, u64) -> ()) {
+    let l = m
+    let start = l.walk.count
+    let all = count <= MENU_KNOWN
+    let s = vein.Style { h: .Fixed(std.f32.min(count.to_f32() * row_h, max_h)) }
+    let p = l.look.popup
+    if !all && !l.sheet && l.look.list_w > 0.0 { s.w = .Fixed(std.f32.min(l.look.list_w, p.max_w - p.pad.l - p.pad.r)) }
+    let i = vein.put(mut v, key, vein.K_SCROLL, if all { .Col } else { .List(row_h) }, s)
+    let id = v.frame.nodes[i].id
+    vein.enter(mut v, i)
+    let k: u64 = 0
+    let many = count
+    if !all { k = vein.list_open(mut v, i, count, vein.List { estimate: row_h }, true); let _ = vein.list_arrange(mut v, i, k); many = v.scrolls.all[k].many() }
+    // The list goes by as a whole below: here a row only knows its place.
+    let walk = l.walk
+    for j in 0..many {
+        let r = if all { j } else { v.scrolls.all[k].nth(j) }
+        let at = if all { 0 } else { vein.list_row(mut v, i, k, r) }
+        v.col("", vein.Style { w: if all { .Auto } else { .Fill }, h: .Fixed(row_h) }) { mut v =>
+            l.walk.step = .Stay; l.walk.count = start + r.to_i64()
+            row(mut v, mut l, r)
+        }
+        l.walk = walk
+        if !all { let _ = vein.list_row_end(mut v, k, r, at, .None) }
+    }
+    vein.leave(mut v)
+    m = l
+    m.walk.see_many(count)
+    m.list = Stop { at: start, id }; m.rows = count.to_i64(); m.row_h = row_h
+}
+
+// Opening
+
+/// A trigger being described, and whether what it opens is open.
+///
+/// Remembered: `open`, `a` the tap after a press that opened it is still to come, `b` the press that closes
+/// it is still to come, `c` the pointer is over it.
+@derive(Copy)
+pub struct Opener {
+    /// Described now.
+    open: bool = false
+    start: Step = .Stay
+    release: bool = false
+    /// The pointer came over it.
+    over: bool = false
+    /// Its menu opened as a press held on another one of the bar came over it.
+    slid: bool = false
+    /// Letting go on an item comes to the item as a tap.
+    taps: bool = false
+    /// What the main button did on it now: `vein.POINT_*`, or 0.
+    phase: u32 = 0
+    /// Nothing is highlighted in its menu.
+    nothing: bool = false
+    was: bool
+    id: u64
+    l: vein.Local
+}
+
+/// Whether the press that opened it is still held. Until it ends the popup leaves the focus where it is: a
+/// window that loses the keyboard loses the press, too.
+pub fn Opener.held(o: Opener) -> bool { o.l.a > 0.0 || o.slid }
+
+/// Makes the container being described open something: on the Mac as the pointer goes down, elsewhere by a
+/// tap, and by Space, Return, Down and Up.
+pub fn opening<Msg>(mut v: vein.View<Msg>, role: vein.Role, label: str, value: str, p: Press, was: bool) -> Opener {
+    let o = Opener { open: was, was, id: v.id(), l: v.local() }
+    v.access_with(label, "", value, vein.Access { role, disabled: p.disabled, expanded: if was { 2 } else { 1 } })
+    if p.disabled { o.open = false; return o }
+    v.states(p.states)
+    v.focusable(vein.Focus {})
+    let key = v.keys("up,down")
+    if key == "down" { o.open = true; o.start = .First }
+    if key == "up" { o.open = true; o.start = .Last }
+    if v.env.platform == .Mac { o.press(mut v) }
+    if v.pressed_now() {
+        if o.held() { o.l.a = 0.0; v.remember_of(o.id, o.l) } else { o.open = !was; if o.open && v.env.platform == .Mac { o.start = .First } }
+    }
+    o
+}
+
+priv fn Opener.press<Msg>(mut o: Opener, mut v: vein.View<Msg>) {
+    if v.hover() is .Some(over) { o.over = over; o.l.c = if over { 1.0 } else { 0.0 }; o.l.b = 0.0; note(mut v, o.id, o.l) }
+    let .Some(p) = v.pointer(vein.POINT_DOWN | vein.POINT_UP | vein.POINT_CANCEL, 0) else { return }
+    if p.button != 0 { return }
+    o.phase = p.phase
+    if p.phase == vein.POINT_DOWN {
+        o.open = !o.was && o.l.b == 0.0
+        o.l.a = 1.0; o.l.b = 0.0
+    } else if p.phase == vein.POINT_CANCEL { o.l.a = 0.0 }
+    else if !press_inside(p, vein.Insets {}) {
+        // Let go somewhere else: on an item, or away from everything.
+        o.l.a = 0.0; o.release = o.was
+    }
+    v.remember_of(o.id, o.l)
+}
+
+/// What the popup came to: whether something in it was chosen, and why it goes.
+pub fn Opener.after(mut o: Opener, done: bool, nothing: bool, gone: u32) {
+    o.nothing = nothing
+    if done || gone != vein.GONE_NO || (o.release && nothing) { o.open = false }
+    // The same press goes on to the trigger, where it must not open it again.
+    if gone == vein.GONE_OUTSIDE && o.l.c > 0.0 { o.l.b = 1.0 }
+}
+
+/// Ends it. Remembers whether it is open, unless the app holds that, and answers what the user wants changed.
+pub fn Opener.finish<Msg>(o: Opener, mut v: vein.View<Msg>, held: Option<bool>) -> Option<bool> {
+    if o.open == o.was { return .None }
+    let l = o.l
+    if held is .None { l.open = o.open }
+    v.remember_of(o.id, l)
+    .Some(o.open)
+}
+/// Whether it is open: as the app holds it, or as it remembers itself.
+pub fn held_open(held: Option<bool>, own: bool) -> bool { if held is .Some(open) { open } else { own } }
+
+/// A button that opens a menu. `trigger` draws the button and is told whether the menu is open; `body`
+/// describes the items. `held` is whether it is open as the app's state holds it; `.None` leaves it to the menu.
+/// Returns what the user wants changed, which only an app that holds it needs.
+@inline
+pub fn menu<Msg>(mut v: vein.View<Msg>, key: str, label: str, look: Menu, held: Option<bool>, trigger: (mut vein.View<Msg>, bool) -> (), body: (mut vein.View<Msg>, mut Level) -> ()) -> Option<bool> {
+    let asked: Option<bool> = .None
+    v.row(key, press_style(look.trigger)) { mut v =>
+        let l = v.local()
+        let o = opening(mut v, .Button, label, "", look.trigger, held_open(held, l.open))
+        trigger(mut v, o.open)
+        if o.open { let _ = menu_popup(mut v, mut o, label, look, look.place) { mut v, mut m => body(mut v, mut m) } }
+        asked = o.finish(mut v, held)
+    }
+    asked
+}
+
+/// The popup of an open menu. Answers -1 or 1 when Left or Right wants the menu before or after this one.
+@inline
+pub fn menu_popup<Msg>(mut v: vein.View<Msg>, mut o: Opener, label: str, look: Menu, place: vein.Overlay, body: (mut vein.View<Msg>, mut Level) -> ()) -> i64 {
+    let how = o
+    let aside: i64 = 0
+    let done = false
+    let nothing = false
+    let gone = v.overlay("menu", popup_style(v.env, look.popup, look.sheet), popup_place(v.env, place, look.backdrop)) { mut v =>
+        if !compact(v.env) { v.presence(look.presence) }
+        v.col("items", vein.Style {}) { mut v =>
+            let m = level(mut v, look, label, how, false)
+            v.scroll("scroll", vein.Style {}) { mut v => body(mut v, mut m) }
+            m.finish(mut v)
+            aside = m.aside; done = m.done; nothing = m.l.at < 0
+        }
+    }
+    o.after(done, nothing, gone)
+    aside
+}
+
+/// The context menu of the container being described: opened by a right click on the Mac, a long press on
+/// iOS and by assistive technology. Describe it after the container's content.
+@inline
+pub fn context_menu<Msg>(mut v: vein.View<Msg>, look: Menu, held: Option<bool>, body: (mut vein.View<Msg>, mut Level) -> ()) -> Option<bool> {
+    let o = context_opener(mut v, held)
+    if o.open {
+        let place = look.place
+        // One the app opens has no pointer to go to.
+        if !(held is .Some(_)) { place.anchor = .Pointer; place.gap = 0.0 }
+        let _ = menu_popup(mut v, mut o, "", look, place) { mut v, mut m => body(mut v, mut m) }
+    }
+    context_done(mut v, o, held)
+}
+
+/// Remembered: `open` on iOS, and in `m` one more than the last right click that was dealt with.
+pub fn context_opener<Msg>(mut v: vein.View<Msg>, held: Option<bool>) -> Opener {
+    let i = vein.here(v)
+    let id = v.id() ^ 0x4D65_6E75
+    let l = v.local_of(id)
+    let own = l.open
+    if v.env.platform == .Mac {
+        v.frame.nodes[i].flags |= vein.F_MENU
+        // Right clicks from before it was there are not for it.
+        if l.m == 0 { l.m = v.menus + 1; note(mut v, id, l) }
+        own = v.menu_at == v.id() && l.m != v.menus + 1
+    }
+    let o = Opener { open: held_open(held, own), was: held_open(held, own), id, l }
+    if v.env.platform == .Ios && v.hold(0) { o.open = true }
+    o
+}
+pub fn context_done<Msg>(mut v: vein.View<Msg>, o: Opener, held: Option<bool>) -> Option<bool> {
+    if o.open == o.was { return .None }
+    let l = o.l
+    l.m = v.menus + 1; l.open = o.open && held is .None
+    v.remember_of(o.id, l)
+    .Some(o.open)
+}
+
+// Shortcuts
+
+/// A shortcut such as `"cmd+shift+p"` as Apple's menus write it, without building a string; `space` names the space bar.
+pub fn shortcut_text<Msg>(mut v: vein.View<Msg>, chord: str, space: str, s: vein.Style) {
+    let i = vein.put(mut v, "", vein.K_TEXT, .Leaf, s)
+    let from = v.frame.text.len()
+    let b: [u8] = chord
+    // Modifiers in the system's order, whatever order they are written in.
+    for name in ["ctrl", "option", "shift", "cmd"] {
+        let at: u64 = 0
+        while at < b.len() {
+            let end = std.bytes.find_byte(b, at, b.len(), '+')
+            let part: view str = chord[at..end]
+            if part == name || (name == "option" && part == "alt") { v.frame.text.push_str(key_sign(name)) }
+            at = end + 1
+        }
+    }
+    let at: u64 = 0
+    while at < b.len() {
+        let end = std.bytes.find_byte(b, at, b.len(), '+')
+        let part: view str = chord[at..end]
+        let sign = key_sign(part)
+        if part == "space" { v.frame.text.push_str(space) }
+        else if sign == "" { if part.len() == 1 { v.frame.text.push_byte(upper(b[at])) } else { v.frame.text.push_str(part) } }
+        else if !(part == "ctrl" || part == "alt" || part == "option" || part == "shift" || part == "cmd") { v.frame.text.push_str(sign) }
+        at = end + 1
+    }
+    v.frame.nodes[i].text_len = (v.frame.text.len() - from).to_u32()
+}
+
+/// The sign of a named key; "" when it has none.
+pub fn key_sign(name: str) -> view str {
+    if name == "cmd" { return "⌘" }
+    if name == "shift" { return "⇧" }
+    if name == "option" || name == "alt" { return "⌥" }
+    if name == "ctrl" { return "⌃" }
+    if name == "return" { return "↩" }
+    if name == "esc" { return "⎋" }
+    if name == "tab" { return "⇥" }
+    if name == "delete" { return "⌫" }
+    if name == "forward" { return "⌦" }
+    if name == "space" { return "Space" }
+    if name == "up" { return "↑" }
+    if name == "down" { return "↓" }
+    if name == "left" { return "←" }
+    if name == "right" { return "→" }
+    if name == "home" { return "↖" }
+    if name == "end" { return "↘" }
+    if name == "pageup" { return "⇞" }
+    if name == "pagedown" { return "⇟" }
+    ""
+}

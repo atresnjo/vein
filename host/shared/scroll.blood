@@ -1,0 +1,463 @@
+/// What lists do the same way on both platforms: headers that stick, swipe actions, and dragging items to another
+/// place. host/mac/scroll.blood and host/ios/scroll.blood drive them with their own gestures.
+namespace host.shared.scroll
+
+/// The parts of a rect along the way a list runs.
+fn along(r: objc.Rect, side: bool) -> f64 { if side { r.x } else { r.y } }
+fn length(r: objc.Rect, side: bool) -> f64 { if side { r.w } else { r.h } }
+fn moved(r: objc.Rect, side: bool, to: f64) -> objc.Rect { if side { objc.Rect { x: to, y: r.y, w: r.w, h: r.h } } else { objc.Rect { x: r.x, y: to, w: r.w, h: r.h } } }
+fn contains(r: objc.Rect, p: objc.Point) -> bool { p.x >= r.x && p.x < r.x + r.w && p.y >= r.y && p.y < r.y + r.h }
+fn frame(v: Option<objc.Id>) -> objc.Rect needs { host.side.All } { apple.Kit.frame(v) }
+
+// --- Sticky headers
+
+/// A header: its own place, where it is pinned to, and whether the list runs sideways.
+@derive(Copy) struct Stick { natural: f64, pinned: f64, side: bool }
+const STICK: objc.Side<Stick> = objc.side("shared.scroll.stick")
+/// The headers of a list's content, held weakly.
+const STICKIES: objc.Side<objc.Strong> = objc.side("shared.scroll.stickies")
+/// The contents that have headers, and whether they are pinned after this batch already.
+@derive(Copy) struct Pinning { all: objc.Strong, armed: bool }
+const PINNING: objc.Fixed<Pinning> = objc.fixed("shared.scroll.pinning")
+
+fn sticks(v: Option<objc.Id>) -> bool needs { host.side.All, std.Unsafe } { !(STICK.find(v) is .None) }
+fn stick(v: Option<objc.Id>) -> Stick needs { host.side.All, std.Unsafe } { STICK.find(v) ?? Stick { natural: 0.0, pinned: 0.0, side: false } }
+fn stickies(c: Option<objc.Id>) -> Option<objc.Id> needs { host.side.All, std.Unsafe } { if STICKIES.find(c) is .Some(t) { t.get() } else { .None } }
+
+/// Where a header of this length starts, counted from where the list does: from the right in a content of width `flip`.
+fn starts(v: Option<objc.Id>, flip: f64) -> f64 needs { host.side.All, std.Unsafe } {
+    let s = stick(v)
+    if s.side && flip != 0.0 { flip - s.natural - frame(v).w } else { s.natural }
+}
+fn order(a: Option<objc.Id>, b: Option<objc.Id>, flip: f64) -> i64 needs { host.side.All, std.Unsafe } {
+    let (x, y) = (starts(a, flip), starts(b, flip))
+    if x < y { -1 } else if x > y { 1 } else { 0 }
+}
+
+/// Pins each header of `c` to the start of what shows, between its own place and the next header's.
+/// A header's own place is where Blood put it last: a frame that is not the one pinned to came from Blood.
+pub fn pin(c: Option<objc.Id>) needs { host.side.All, std.Unsafe } {
+    let known = apple.Foundation.all_objects(stickies(c))
+    if apple.Foundation.count(known) == 0 { return }
+    let all = objc.make(apple.NSMutableArray())
+    for i in 0..apple.Foundation.count(known) {
+        let v = apple.Foundation.object_at_index(known, i)
+        if apple.Kit.superview(v) != c { continue }
+        let s = stick(v)
+        let at = along(frame(v), s.side)
+        if at != s.pinned { STICK.edit(v, { mut t => t.natural = at }) }
+        apple.Foundation.add_object(all, v)
+    }
+    let flip = host.side.scroll.flip(c)
+    apple.Foundation.sort_using_comparator(all, objc.many(objc.Many.ioo({ a, b => order(a, b, flip) })))
+    let top = host.side.scroll.top(c)
+    let n = apple.Foundation.count(all)
+    for i in 0..n {
+        let v = apple.Foundation.object_at_index(all, i)
+        let s = stick(v)
+        let next = if i + 1 < n { starts(apple.Foundation.object_at_index(all, i + 1), flip) } else { 1e300 }
+        let own = starts(v, flip)
+        let size = length(frame(v), s.side)
+        let at = own.max((if s.side { top.x } else { top.y }).min(next - size))
+        at = if at == own { s.natural } else if s.side && flip != 0.0 { flip - at - size } else { at }
+        if along(frame(v), s.side) != at { apple.Kit.set_frame(v, moved(frame(v), s.side, at)) }
+        let has = along(frame(v), s.side) // as the view has it, which may be rounded
+        STICK.edit(v, { mut t => t.pinned = has })
+        if at != s.natural { host.side.scroll.front(v) }
+    }
+}
+
+/// Frames come with every batch, so the headers are pinned again after each one, for as long as there are any.
+fn pin_after_each_batch() needs { host.side.All, std.Unsafe } {
+    if PINNING.get().armed { return }
+    PINNING.edit({ mut p => p.armed = true })
+    host.C.VeinAfterCommit(objc.once(objc.Once.v({ => pin_all() })))
+}
+fn pin_all() needs { host.side.All, std.Unsafe } {
+    PINNING.edit({ mut p => p.armed = false })
+    let all = apple.Foundation.all_objects(PINNING.get().all.get())
+    for i in 0..apple.Foundation.count(all) { pin(apple.Foundation.object_at_index(all, i)) }
+    if apple.Foundation.count(all) > 0 { pin_after_each_batch() }
+}
+
+fn sticky(slot: u32, r: host.Reader) needs { host.side.All, std.Unsafe } {
+    let v = host.shared.plug.view_at(slot)
+    let c = apple.Kit.superview(v)
+    if v is .None || c is .None { return }
+    let table = stickies(c)
+    if r.at == 0 {
+        apple.Foundation.remove_object(table, v)
+        if STICK.find(v) is .Some(s) { if along(frame(v), s.side) == s.pinned { apple.Kit.set_frame(v, moved(frame(v), s.side, s.natural)) } }
+        STICK.drop(v)
+        return
+    }
+    if table is .None {
+        table = apple.Foundation.weak_objects_hash_table(apple.NSHashTable())
+        let held = objc.strong(table)
+        STICKIES.edit(c, { mut t => t = held })
+    }
+    let a = r
+    let side = host.shared.plug.flag(mut a)
+    let fresh = !sticks(v)
+    STICK.edit(v, { mut s => if fresh { s.pinned = 0.0 / 0.0 }; s.side = side })
+    apple.Foundation.add_object(table, v)
+    if PINNING.get().all.get() is .None {
+        let all = objc.strong(apple.Foundation.weak_objects_hash_table(apple.NSHashTable()))
+        PINNING.edit({ mut p => p.all = all })
+    }
+    apple.Foundation.add_object(PINNING.get().all.get(), c)
+    pin_after_each_batch()
+}
+
+// --- Swipe actions
+
+/// The actions of a row: how many are at its start and at its end, and all of them in that order.
+@derive(Copy) struct Acts { slot: u32, lead: u64, trail: u64, all: objc.Strong }
+const ACTS: objc.Side<Acts> = objc.side("shared.scroll.acts")
+/// One of them, as its button shows it.
+@derive(Copy) struct Act { full: bool, color: host.Color, title: objc.Strong }
+const ACT: objc.Kind<Act> = objc.kind("VeinSwipeAct")
+
+/// The view that has the actions of a row of a list: they are told to what is described in it, which fills it.
+fn acting(row: Option<objc.Id>) -> Option<objc.Id> needs { host.side.All, std.Unsafe } {
+    let v = row
+    while !(v is .None) {
+        if !(ACTS.find(v) is .None) { return v }
+        let kids = apple.Kit.subviews(v)
+        v = if apple.Foundation.count(kids) == 1 { apple.Foundation.first_object(kids) } else { .None }
+    }
+    .None
+}
+fn acts_of(row: Option<objc.Id>) -> Option<Acts> needs { host.side.All, std.Unsafe } { ACTS.find(acting(row)) }
+fn is_full(a: Acts, i: u64) -> bool needs { host.side.All, std.Unsafe } { ACT.state(apple.Foundation.object_at_index(a.all.get(), i)).full }
+const ACTION_W: f64 = 74.0
+
+/// What the actions of the open row are told to.
+@derive(Copy) struct Swiper { unused: u64 }
+const SWIPER: objc.Kind<Swiper> = objc.kind("VeinSwiper")
+/// The row that is open or being swiped. `tx` is how far it is from the side the list starts from, and `flips` when that
+/// is the right.
+@derive(Copy) struct Swipe { target: objc.Strong, row: objc.Weak, panel: objc.Strong, natural: f64, tx: f64, busy: bool, flips: bool }
+const SWIPE: objc.Fixed<Swipe> = objc.fixed("shared.scroll.swipe")
+
+fn used(button: Option<objc.Id>) needs { host.side.All, std.Unsafe } {
+    let i = apple.Kit.tag(button)
+    if acts_of(SWIPE.get().row.get()) is .Some(a) { host.shared.plug.emit(a.slot, 3101, i.to_f32(), .None) }
+    close(true)
+}
+
+/// Lays the actions out under the row, as wide as it is moved off its place.
+fn lay() needs { host.side.All, std.Unsafe } {
+    let s = SWIPE.get()
+    let (row, panel) = (s.row.get(), s.panel.get())
+    let .Some(a) = acts_of(row) else { return }
+    if panel is .None { return }
+    let home = moved(frame(row), true, s.natural)
+    apple.Kit.set_frame(panel, home)
+    let n = if s.tx > 0.0 { a.lead } else { a.trail }
+    let each = if n > 0 { s.tx.abs() / n.to_f64() } else { 0.0 }
+    let all = apple.Kit.subviews(panel)
+    for k in 0..apple.Foundation.count(all) {
+        let b = apple.Foundation.object_at_index(all, k)
+        let i = apple.Kit.tag(b).to_u64()
+        let lead = i < a.lead
+        let hidden = lead != (s.tx > 0.0) || s.tx == 0.0
+        apple.Kit.set_hidden(b, hidden)
+        if hidden { continue }
+        let j = (if lead { i } else { i - a.lead }).to_f64()
+        apple.Kit.set_frame(b, objc.Rect { x: if lead != s.flips { j * each } else { home.w - (j + 1.0) * each }, y: 0.0, w: each, h: home.h })
+        host.side.scroll.laid(b)
+    }
+}
+
+fn shift(row: Option<objc.Id>, to: f64) needs { host.side.All } { if !(row is .None) { apple.Kit.set_frame(row, moved(frame(row), true, to)) } }
+
+pub fn close(animated: bool) needs { host.side.All, std.Unsafe } {
+    let s = SWIPE.get()
+    let (row, panel, natural) = (objc.strong(s.row.get()), objc.strong(objc.hold(s.panel.get())), s.natural)
+    if row.get() is .None && panel.get() is .None { return }
+    let none = objc.weak(.None)
+    SWIPE.edit({ mut w => w.row = none; w.panel = objc.strong(.None); w.tx = 0.0 })
+    if animated { host.side.scroll.animate(objc.once(objc.Once.v({ => shift(row.get(), natural) })), objc.once(objc.Once.v({ => apple.Kit.remove_from_superview(panel.get()) }))) }
+    else { shift(row.get(), natural); apple.Kit.remove_from_superview(panel.get()) }
+}
+
+/// The row under `p` in `c`, the content of a list. UIKit puts views of its own in front of the rows.
+fn row_at(c: Option<objc.Id>, p: objc.Point) -> Option<objc.Id> needs { host.side.All, std.Unsafe } {
+    let all = apple.Kit.subviews(c)
+    let i = apple.Foundation.count(all)
+    while i > 0 {
+        i -= 1
+        let v = apple.Foundation.object_at_index(all, i)
+        if !apple.Kit.is_hidden(v) && row_slot(v) != 0 && contains(frame(v), p) { return v }
+    }
+    .None
+}
+/// A row's slot, 0 for views that are not rows.
+pub fn row_slot(v: Option<objc.Id>) -> u32 needs { host.side.All, std.Unsafe } { if objc.is_kind(v, objc.cls(c"VeinBox")) { host.Own.slot(v) } else { 0 } }
+
+/// The row under `p` when it has actions.
+pub fn swipeable(c: Option<objc.Id>, p: objc.Point) -> Option<objc.Id> needs { host.side.All, std.Unsafe } {
+    let v = row_at(c, p)
+    if acting(v) is .None { .None } else { v }
+}
+
+/// A swipe starts on `row`. One open elsewhere closes; on the same row it goes on from where it is.
+pub fn begin(row: Option<objc.Id>) needs { host.side.All, std.Unsafe } {
+    if SWIPE.get().target.get() is .None {
+        let target = objc.strong(SWIPER.make())
+        SWIPE.edit({ mut s => s.target = target })
+    }
+    if SWIPE.get().row.get() != row {
+        close(true)
+        let flips = host.side.scroll.flip(apple.Kit.superview(row)) > 0.0
+        let (held, natural) = (objc.weak(row), frame(row).x)
+        let panel = objc.make(host.side.plug.view_class())
+        SWIPE.edit({ mut s => s.flips = flips; s.row = held; s.natural = natural; s.tx = 0.0 })
+        host.side.scroll.under(panel, row)
+        if acts_of(row) is .Some(a) {
+            for i in 0..apple.Foundation.count(a.all.get()) {
+                let act = ACT.state(apple.Foundation.object_at_index(a.all.get(), i))
+                let parts = apple.Foundation.components_separated_by_string(act.title.get(), objc.lit(c"|"))
+                let symbol: Option<objc.Id> = if apple.Foundation.count(parts) > 1 { apple.Foundation.object_at_index(parts, 0) } else { .None }
+                apple.Kit.add_subview(panel, host.side.scroll.button(apple.Foundation.last_object(parts), symbol, host.C.VeinResolve(act.color), i.to_i64(), SWIPE.get().target.get()))
+            }
+        }
+        let shown = objc.strong(panel)
+        SWIPE.edit({ mut s => s.panel = shown })
+    }
+    SWIPE.edit({ mut s => s.busy = true })
+}
+
+pub fn by(dx: f64) needs { host.side.All, std.Unsafe } {
+    let s = SWIPE.get()
+    let row = s.row.get()
+    let .Some(a) = acts_of(row) else { return }
+    let (tx, w) = (s.tx + (if s.flips { -dx } else { dx }), frame(row).w)
+    if a.lead == 0 { tx = tx.min(0.0) }
+    if a.trail == 0 { tx = tx.max(0.0) }
+    let n = if tx > 0.0 { a.lead } else { a.trail }
+    let full = n > 0 && is_full(a, if tx > 0.0 { 0 } else { a.lead })
+    let room = n.to_f64() * ACTION_W
+    let past = tx.abs() - room
+    if past > 0.0 && !full { tx = (if tx > 0.0 { 1.0 } else { -1.0 }) * (room + past * 0.3) }
+    tx = tx.min(w).max(-w)
+    SWIPE.edit({ mut t => t.tx = tx })
+    shift(row, s.natural + (if s.flips { -tx } else { tx }))
+    lay()
+}
+
+/// The fingers are lifted: it uses the edge action when swiped far enough, stays open on its actions, or closes.
+pub fn end(velocity: f64) needs { host.side.All, std.Unsafe } {
+    SWIPE.edit({ mut t => t.busy = false })
+    let s = SWIPE.get()
+    let row = s.row.get()
+    let .Some(a) = acts_of(row) else { return }
+    let out = if s.flips { -1.0 } else { 1.0 }
+    let (speed, tx, w) = (velocity * out, s.tx, frame(row).w)
+    let n = if tx > 0.0 { a.lead } else { a.trail }
+    let edge = if tx > 0.0 { 0 } else { a.lead }
+    let full = n > 0 && is_full(a, edge)
+    let kept = objc.strong(row)
+    if full && tx.abs() > w * 0.55 {
+        let slot = a.slot
+        let gone = if tx > 0.0 { w } else { -w }
+        let to = s.natural + out * gone
+        SWIPE.edit({ mut t => t.tx = gone })
+        host.side.scroll.animate(objc.once(objc.Once.v({ => shift(kept.get(), to); lay() })), objc.once(objc.Once.v({ => host.shared.plug.emit(slot, 3101, edge.to_f32(), .None); close(false) })))
+        return
+    }
+    let open = n > 0 && (tx.abs() > n.to_f64() * ACTION_W * 0.5 || (speed.abs() > 400.0 && (speed > 0.0) == (tx > 0.0)))
+    if !open { close(true); return }
+    let rests = (if tx > 0.0 { ACTION_W } else { -ACTION_W }) * n.to_f64()
+    let to = s.natural + out * rests
+    SWIPE.edit({ mut t => t.tx = rests })
+    host.side.scroll.animate(objc.once(objc.Once.v({ => shift(kept.get(), to); lay() })), .None)
+}
+
+/// A scroll or a press elsewhere closes the actions that are open.
+pub fn scrolled() needs { host.side.All, std.Unsafe } {
+    let s = SWIPE.get()
+    if !s.busy && !(s.row.get() is .None) { close(true) }
+}
+fn inside(from: Option<objc.Id>, up: Option<objc.Id>) -> bool needs { host.side.All } {
+    let v = from
+    while !(v is .None) { if v == up { return true }; v = apple.Kit.superview(v) }
+    false
+}
+/// A press on `v` closes the actions that are open, unless it is on one of them. Answers whether it does nothing
+/// else: it is in the same list.
+@export("VeinSwipePressed") pub fn pressed_c(v: Option<objc.Id>) -> bool { provide { std.Unsafe } { provide { host.side.All } { pressed(v) } } }
+pub fn pressed(v: Option<objc.Id>) -> bool needs { host.side.All, std.Unsafe } {
+    let s = SWIPE.get()
+    let row = s.row.get()
+    if row is .None || s.busy || inside(v, s.panel.get()) { return false }
+    let same = inside(v, apple.Kit.superview(row))
+    close(true)
+    same
+}
+
+fn actions(slot: u32, r: host.Reader) needs { host.side.All, std.Unsafe } {
+    let v = host.shared.plug.view_at(slot)
+    if v is .None { return }
+    let had = !(ACTS.find(v) is .None)
+    let open = had && acting(SWIPE.get().row.get()) == v
+    if r.at == 0 { if open { close(false) }; ACTS.drop(v); return }
+    let a = r
+    let n = host.shared.plug.int(mut a)
+    let (all, trailing) = (objc.make(apple.NSMutableArray()), objc.make(apple.NSMutableArray()))
+    for _ in 0..n {
+        let trail = host.shared.plug.int(mut a) == 1
+        let color = host.shared.plug.color(mut a)
+        let full = host.shared.plug.flag(mut a)
+        let title = objc.strong(host.shared.plug.text(mut a))
+        let act = ACT.make()
+        ACT.edit(act, { mut s => s.full = full; s.color = color; s.title = title })
+        apple.Foundation.add_object(if trail { trailing } else { all }, act)
+    }
+    let (lead, trail) = (apple.Foundation.count(all), apple.Foundation.count(trailing))
+    apple.Foundation.add_objects_from_array(all, trailing)
+    if open { close(false) }
+    let held = objc.strong(all)
+    ACTS.edit(v, { mut s => s.slot = slot; s.lead = lead; s.trail = trail; s.all = held })
+}
+
+// --- Dragging items to another place
+
+/// The item that is dragged, where that began, and the rows it goes past.
+@derive(Copy) struct Lift { row: objc.Weak, rows: objc.Strong, start: objc.Point, side: bool }
+const LIFT: objc.Fixed<Lift> = objc.fixed("shared.scroll.lift")
+/// Where a row was when the drag began.
+const HOME: objc.Side<objc.Rect> = objc.side("shared.scroll.home")
+
+/// Lifts the row under `p` in `c`, the content of a list. Answers false when there is none to lift.
+pub fn lift(c: Option<objc.Id>, p: objc.Point, side: bool) -> bool needs { host.side.All, std.Unsafe } {
+    let row = row_at(c, p)
+    if row is .None || sticks(row) { return false }
+    close(false)
+    let rows = apple.Foundation.weak_objects_hash_table(apple.NSHashTable())
+    let all = apple.Kit.subviews(c)
+    for i in 0..apple.Foundation.count(all) {
+        let v = apple.Foundation.object_at_index(all, i)
+        if row_slot(v) == 0 { continue }
+        let f = frame(v)
+        HOME.edit(v, { mut h => h = f })
+        apple.Foundation.add_object(rows, v)
+    }
+    LIFT.set(Lift { row: objc.weak(row), rows: objc.strong(rows), start: p, side })
+    host.side.scroll.front(row)
+    let l = host.side.scroll.lifted(row)
+    apple.QuartzCore.set_shadow_opacity(l, 0.25)
+    apple.QuartzCore.set_shadow_radius(l, 10.0)
+    apple.QuartzCore.set_shadow_offset(l, objc.Size { w: 0.0, h: 4.0 })
+    apple.QuartzCore.set_masks_to_bounds(l, false)
+    true
+}
+fn home(v: Option<objc.Id>) -> objc.Rect needs { host.side.All, std.Unsafe } { HOME.find(v) ?? objc.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 } }
+
+/// The lifted row follows `p`; the rows it passes make room for it.
+pub fn lift_move(p: objc.Point) needs { host.side.All, std.Unsafe } {
+    let l = LIFT.get()
+    let row = l.row.get()
+    if row is .None { return }
+    let side = l.side
+    let h = home(row)
+    let d = if side { p.x - l.start.x } else { p.y - l.start.y }
+    let size = length(h, side)
+    let from = along(h, side) + size / 2.0
+    let to = from + d
+    apple.Kit.set_frame(row, moved(h, side, along(h, side) + d))
+    let all = apple.Foundation.all_objects(l.rows.get())
+    for i in 0..apple.Foundation.count(all) {
+        let v = apple.Foundation.object_at_index(all, i)
+        if v == row || sticks(v) { continue }
+        let o = home(v)
+        let mid = along(o, side) + length(o, side) / 2.0
+        let by = if d > 0.0 && mid > from && mid < to { -size } else if d < 0.0 && mid < from && mid > to { size } else { 0.0 }
+        let want = moved(o, side, along(o, side) + by)
+        if want != frame(v) {
+            let held = objc.strong(v)
+            host.side.scroll.animate(objc.once(objc.Once.v({ => apple.Kit.set_frame(held.get(), want) })), .None)
+        }
+    }
+}
+
+/// The row is let go: dropped, Blood hears where its middle is (x, y), and every row goes back to Blood's place.
+pub fn lift_end(drop: bool) needs { host.side.All, std.Unsafe } {
+    let l = LIFT.get()
+    let row = l.row.get()
+    let (rows, none) = (objc.hold(l.rows.get()), objc.weak(.None))
+    LIFT.edit({ mut s => s.row = none; s.rows = objc.strong(.None) })
+    if row is .None { return }
+    let f = frame(row)
+    let (x, y) = (f.x + f.w / 2.0, f.y + f.h / 2.0)
+    let all = apple.Foundation.all_objects(rows)
+    for i in 0..apple.Foundation.count(all) {
+        let v = apple.Foundation.object_at_index(all, i)
+        apple.Kit.set_frame(v, home(v))
+        HOME.drop(v)
+    }
+    apple.QuartzCore.set_shadow_opacity(apple.Kit.layer_(row), 0.0)
+    let slot = row_slot(row)
+    let up = apple.Kit.superview(row)
+    let flip = if up is .None { 0.0 } else { host.side.scroll.flip(up) }
+    if flip != 0.0 { x = flip - x }
+    if !drop { return }
+    let d = host.shared.plug.bytes()
+    host.shared.plug.put_float(d, x.to_f32())
+    host.shared.plug.put_float(d, y.to_f32())
+    host.shared.plug.emit(slot, 3102, 0.0, d)
+}
+
+pub fn load() needs { host.side.All, std.Unsafe } {
+    let a = ACT.begin(c"VeinSwipeAct", objc.NSObject())
+    ACT.done(a)
+    let s = SWIPER.begin(c"VeinSwiper", objc.NSObject())
+    objc.Add.vo(s, c"used:", { _, _, button => used(button) })
+    SWIPER.done(s)
+    host.C.VeinOnFacet(211, objc.many(host.Make.vkod({ slot, _, move r => sticky(slot, r) })))
+    host.C.VeinOnFacet(212, objc.many(host.Make.vkod({ slot, _, move r => actions(slot, r) })))
+}
+
+// --- What the scroll views of both systems work with
+
+/// The user cannot scroll by himself, and the rest of the flags of facet 12.
+pub const PAGING: u32 = 1
+pub const ONE_STOP: u32 = 2
+pub const STIFF: u32 = 4
+pub const BARE: u32 = 8
+pub const LOCKED: u32 = 16
+pub const REFRESH: u32 = 128
+pub const REFRESHING: u32 = 256
+/// How it zooms: by the user's fingers, past its limits, with its content in the middle, and along to a scale from code.
+pub const USER: u32 = 1
+pub const BOUNCES: u32 = 2
+pub const CENTERS: u32 = 4
+pub const GLIDES: u32 = 8
+
+/// Facet 600: the scales it may have, the one the app sets, and how much of the content's width is content.
+@derive(Copy) pub struct Zooming { pub low: f64, pub high: f64, pub to: f64, pub flags: u32, pub wide: f64 }
+pub fn read_zooming(r: host.Reader) -> Option<Zooming> needs { std.Unsafe } {
+    let a = r
+    let (low, high, to) = (float(mut a), float(mut a), float(mut a))
+    let flags = host.shared.plug.int(mut a)
+    let wide = float(mut a)
+    if r.at == 0 || low <= 0.0 || high <= low { .None } else { .Some(Zooming { low, high, to, flags, wide }) }
+}
+/// The `zoom` service, after the slot: what the scale goes around (0 the middle, 1 a point, 2 a rectangle), the scale,
+/// the place, and whether it is animated.
+@derive(Copy) pub struct Zoom { pub kind: u32, pub scale: f64, pub x: f64, pub y: f64, pub w: f64, pub h: f64, pub animated: bool }
+pub fn read_zoom(mut a: host.Reader) -> Zoom needs { std.Unsafe } {
+    let kind = host.shared.plug.int(mut a)
+    let (scale, x, y, w, h) = (float(mut a), float(mut a), float(mut a), float(mut a), float(mut a))
+    Zoom { kind, scale, x, y, w, h, animated: host.shared.plug.flag(mut a) }
+}
+/// The `scroll` service, after the slot: 0 by, 1 to, 2 to the end, 3 to the end sideways, 4 to instead of where a glide
+/// goes; the place, and whether it is animated.
+@derive(Copy) pub struct Scroll { pub op: u32, pub x: f64, pub y: f64, pub animated: bool }
+pub fn read_scroll(mut a: host.Reader) -> Scroll needs { std.Unsafe } {
+    let op = host.shared.plug.int(mut a)
+    let (x, y) = (float(mut a), float(mut a))
+    Scroll { op, x, y, animated: host.shared.plug.flag(mut a) }
+}
+pub fn float(mut a: host.Reader) -> f64 needs { std.Unsafe } { host.shared.plug.float(mut a).to_f64() }

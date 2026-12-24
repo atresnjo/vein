@@ -1,0 +1,584 @@
+/// The loop: events in, state changed by `on`, a frame described by `view`, operations out.
+namespace vein
+
+/// What a finished request brought back. It is only valid while `on` handles its message.
+pub struct Reply { status: i32 = 0, body: std.bytes.Bytes }
+
+/// A request that names a node, by key or by id.
+@derive(Copy)
+pub struct Late { op: u32, key: u64, id: u64 = 0, y: f32, x: f32 = 0.0, w: f32 = 0.0, h: f32 = 0.0, scale: f32 = 0.0 }
+
+pub const HAPTIC_TICK: u32 = 1
+pub const HAPTIC_SUCCESS: u32 = 2
+pub const HAPTIC_WARNING: u32 = 3
+
+/// Requests an update makes of the world. The host carries them out; the update stays pure.
+pub struct Cmds<Msg> {
+    env: Env
+    reply: Reply
+    priv out: std.bytes.Bytes
+    priv waiting: Map<u64, Msg>
+    priv next_id: u32
+    priv late: Vec<Late>
+    /// What is asked about nodes until the frame is on screen: place.blood.
+    priv about: std.bytes.Bytes = std.bytes.Bytes.new()
+    priv queue: Vec<Msg>
+    /// A new default font, until the next frame.
+    priv family: Option<str>
+}
+
+priv fn Cmds.ask<Msg>(mut c: Cmds<Msg>, op: u32, move then: Msg) {
+    c.next_id += 1
+    c.waiting.insert(c.next_id.to_u64(), move then)
+    c.out.push_u32_le(op); c.out.push_u32_le(c.next_id)
+}
+
+/// Runs a program (macOS only). `then` arrives with its exit status and output in `reply`.
+pub fn Cmds.exec<Msg>(mut c: Cmds<Msg>, args: [str], move then: Msg) { c.exec_with(args, "", move then) }
+/// `exec` with text on standard input.
+pub fn Cmds.exec_with<Msg>(mut c: Cmds<Msg>, args: [str], input: str, move then: Msg) {
+    c.ask(20, move then)
+    c.out.push_u32_le(args.len().to_u32())
+    for a in args { blob(mut c.out, a) }
+    blob(mut c.out, input)
+}
+/// Reads a file the app wrote with `save`; status 1 when there is none.
+pub fn Cmds.load<Msg>(mut c: Cmds<Msg>, name: str, move then: Msg) { c.ask(21, move then); blob(mut c.out, name) }
+/// Writes a file in the app's own storage, atomically.
+pub fn Cmds.save<Msg>(mut c: Cmds<Msg>, name: str, body: [u8]) { c.out.push_u32_le(22); blob(mut c.out, name); blob(mut c.out, body) }
+pub fn Cmds.after<Msg>(mut c: Cmds<Msg>, ms: u32, move then: Msg) { c.ask(23, move then); c.out.push_u32_le(ms) }
+pub fn Cmds.haptic<Msg>(mut c: Cmds<Msg>, kind: u32) { c.out.push_u32_le(24); c.out.push_u32_le(kind) }
+/// Asks for a folder; status 1 when cancelled, otherwise its path in `reply`.
+pub fn Cmds.pick_folder<Msg>(mut c: Cmds<Msg>, move then: Msg) { c.ask(25, move then) }
+pub fn Cmds.clipboard<Msg>(mut c: Cmds<Msg>, text: str) { c.out.push_u32_le(26); blob(mut c.out, text) }
+pub fn Cmds.open_url<Msg>(mut c: Cmds<Msg>, url: str) { c.out.push_u32_le(27); blob(mut c.out, url) }
+pub fn Cmds.title<Msg>(mut c: Cmds<Msg>, text: str) { c.out.push_u32_le(30); blob(mut c.out, text) }
+pub fn Cmds.focus<Msg>(mut c: Cmds<Msg>, key: str) { c.late.push(Late { op: 28, key: key_hash(key), y: 0.0 }) }
+/// Scrolls the node with this key so that `y` is visible, moving no more than needed.
+pub fn Cmds.reveal<Msg>(mut c: Cmds<Msg>, key: str, y: f32) { c.late.push(Late { op: 29, key: key_hash(key), y }) }
+pub fn Cmds.scroll_to<Msg>(mut c: Cmds<Msg>, key: str, y: f32) { c.late.push(Late { op: 31, key: key_hash(key), y }) }
+/// Scrolls the list with this key so that item `n` shows at `place`. Where items are measured, it stays on the
+/// item while the items around it are.
+pub fn Cmds.scroll_to_item<Msg>(mut c: Cmds<Msg>, key: str, n: u64, place: Place, animated: bool) {
+    let p: u32 = match place { .Start => 0, .Center => 1, .End => 2, .Nearest => 3 }
+    c.late.push(Late { op: LATE_ITEM + p + (if animated { 4 } else { 0 }), key: key_hash(key), id: n, y: 0.0 })
+}
+/// Scrolls the list with this key to its end, and keeps it there as its items are measured and added.
+pub fn Cmds.scroll_to_end<Msg>(mut c: Cmds<Msg>, key: str, animated: bool) {
+    c.late.push(Late { op: LATE_END + (if animated { 4 } else { 0 }), key: key_hash(key), y: 0.0 })
+}
+/// Reports changes under these folders to `on_change` (macOS only). They replace the ones before.
+pub fn Cmds.watch<Msg>(mut c: Cmds<Msg>, paths: [str]) { c.out.push_u32_le(32); c.out.push_u32_le(paths.len().to_u32()); for p in paths { blob(mut c.out, p) } }
+/// Sets an environment variable for programs run from now on (macOS only).
+pub fn Cmds.env_var<Msg>(mut c: Cmds<Msg>, name: str, value: str) { c.out.push_u32_le(33); blob(mut c.out, name); blob(mut c.out, value) }
+/// Asks the host service `name` (`VeinOnCall` in host/shared/plug.blood); `then` arrives with its answer in `reply`.
+@inline
+pub fn Cmds.call<Msg>(mut c: Cmds<Msg>, name: str, args: (mut std.bytes.Bytes) -> (), move then: Msg) {
+    c.next_id += 1
+    c.waiting.insert(c.next_id.to_u64(), move then)
+    let at = call_open(mut c.out, c.next_id, name)
+    args(mut c.out)
+    call_close(mut c.out, at)
+}
+/// `call` that needs no answer.
+@inline
+pub fn Cmds.tell<Msg>(mut c: Cmds<Msg>, name: str, args: (mut std.bytes.Bytes) -> ()) {
+    let at = call_open(mut c.out, 0, name)
+    args(mut c.out)
+    call_close(mut c.out, at)
+}
+pub fn Cmds.send<Msg>(mut c: Cmds<Msg>, move msg: Msg) { c.queue.push(move msg) }
+
+priv fn Cmds.answer<Msg>(mut c: Cmds<Msg>, id: u64) -> bool {
+    let .Some(m) = c.waiting.remove(id) else { return false }
+    c.queue.push(move m)
+    true
+}
+
+/// Text of the reply, with anything that is not UTF-8 replaced.
+pub fn Reply.text(r: Reply) -> str { std.text.from_utf8_lossy(r.body.view_of()) }
+
+/// Counters for tests and benchmarks.
+@derive(Copy)
+pub struct Stats { views: u64 = 0, frames: u64 = 0 }
+
+pub struct Runtime<S, Msg> {
+    state: S
+    stats: Stats = Stats {}
+    priv shown: Frame
+    priv spare: Frame
+    priv desk: Desk
+    priv scrolls: Scrolls
+    priv env: Env
+    priv slots: Slots
+    priv sizes: Sizes
+    priv index: Map<u64, u32>
+    priv cmds: Cmds<Msg>
+    priv dirty: bool = true
+    /// The scroll views on screen, and list events the runtime made from scrolls, to be heard after this one.
+    priv lists: Vec<u64> = []
+    priv heard: Vec<Heard> = []
+    priv note: std.bytes.Bytes = std.bytes.Bytes.new()
+    priv before: Vec<u64> = []
+    priv menu_at: u64 = 0
+    priv menus: u64 = 0
+    priv locals: Map<u64, Local>
+    priv stamp: u32 = 1
+    priv body: std.bytes.Bytes
+    /// One past the position in `shown` of each slot's node.
+    priv seat: Vec<u32> = []
+    /// Messages of finished work, one for each `EV_WORK` to come: work.blood.
+    priv worked: Vec<Msg> = []
+}
+
+pub fn Runtime.new<S, Msg>(move state: S) -> Runtime<S, Msg> {
+    Runtime<S, Msg> {
+        state: move state, shown: Frame.new(), spare: Frame.new(), desk: Desk.new(), scrolls: Scrolls.new(), env: Env {}, locals: Map.new(), body: std.bytes.Bytes.new()
+        slots: Slots.new(), sizes: Sizes.new(), index: Map.new()
+        cmds: Cmds<Msg> {
+            env: Env {}, reply: Reply { body: std.bytes.Bytes.new() }, out: std.bytes.Bytes.new()
+            waiting: Map.new(), next_id: 0, late: [], queue: [], family: .None
+        }
+    }
+}
+
+priv fn u32_at(b: [u8], at: u64) -> u32 { b[at].to_u32() | (b[at + 1].to_u32() << 8) | (b[at + 2].to_u32() << 16) | (b[at + 3].to_u32() << 24) }
+priv fn f32_at(b: [u8], at: u64) -> f32 { std.f32.from_bits(u32_at(b, at)) }
+
+/// The slot is 1 in a development run.
+pub const EV_START: u32 = 1
+pub const EV_TAP: u32 = 2
+pub const EV_TEXT: u32 = 3
+pub const EV_TOGGLE: u32 = 4
+pub const EV_PICK: u32 = 5
+pub const EV_SCROLL: u32 = 6
+pub const EV_SUBMIT: u32 = 7
+pub const EV_REPLY: u32 = 8
+pub const EV_DRAG: u32 = 9
+pub const EV_CLOSE: u32 = 10
+pub const EV_NAMED: u32 = 11
+/// `a` is 0 when the app comes to the front, or a sum of `CHANGED_*`.
+pub const EV_CHANGE: u32 = 12
+pub const EV_DOUBLE: u32 = 13
+pub const EV_ENV: u32 = 14
+pub const EV_MENU: u32 = 15
+/// `a` is which event (`ON_*`), `b` a number, the body its bytes.
+pub const EV_CUSTOM: u32 = 16
+
+priv fn ev_of(kind: u32) -> Ev {
+    match kind { 2 => .Tap, 3 => .Text, 4 => .Toggle, 5 => .Pick, 7 => .Submit, 9 => .Drag, 10 => .Close, 12 => .Change, 13 => .Double, 16 => .Custom, _ => .None }
+}
+
+/// The event a view is replayed with.
+@derive(Copy)
+struct Happened { target: u64 = 0, ev: Ev = .None, a: f32 = 0.0, b: f32 = 0.0 }
+
+/// Describes a frame into the spare buffers. With a target, queues what that node answers; true when
+/// it answered anything.
+priv fn Runtime.describe<S: std.Storable, Msg: std.Storable>(mut r: Runtime<S, Msg>, h: Happened, text: str, body: [u8], view: (S, mut View<Msg>) -> ()) -> bool {
+    std.mem.swap(mut r.desk.frame, mut r.spare)
+    let before = r.cmds.queue.len()
+    let bag = Bag<Msg> {
+        scrolls: std.mem.replace(mut r.scrolls, Scrolls.new()), locals: std.mem.replace(mut r.locals, Map.new())
+        queue: std.mem.replace(mut r.cmds.queue, Vec.new<Msg>()), late: std.mem.replace(mut r.cmds.late, Vec.new<Late>())
+        out: std.mem.replace(mut r.cmds.out, std.bytes.Bytes.new()), body: std.mem.replace(mut r.body, std.bytes.Bytes.new())
+    }
+    let v = View.start<Msg>(std.mem.replace(mut r.desk, Desk.new()), move bag, r.env)
+    v.target = h.target; v.ev = h.ev; v.ev_text = text.clone(); v.ev_a = h.a; v.ev_b = h.b; v.menu_at = r.menu_at; v.menus = r.menus
+    v.ev_code = h.a.to_u32(); v.stamp = r.stamp
+    v.ev_body.clear(); v.ev_body.push_bytes(body)
+    r.stats.views += 1
+    view(r.state, mut v)
+    let View { frame, open, counts, twins, scrolls, locals, queue, late, out, ev_body, touched, .. } = move v
+    r.desk = Desk { frame: move frame, open: move open, counts: move counts, twins: move twins }
+    std.mem.swap(mut r.desk.frame, mut r.spare)
+    r.scrolls = move scrolls; r.locals = move locals
+    r.cmds.queue = move queue; r.cmds.late = move late; r.cmds.out = move out; r.body = move ev_body
+    if touched || r.cmds.late.len() > 0 { r.dirty = true }
+    r.cmds.queue.len() > before
+}
+
+priv fn Runtime.apply<S: std.Storable, Msg: std.Storable>(mut r: Runtime<S, Msg>, on: (mut S, move Msg, mut Cmds<Msg>) -> ()) {
+    r.cmds.env = r.env
+    drain(mut r.state, mut r.cmds, on)
+    r.dirty = true
+}
+
+priv fn start<S: std.Storable, Msg: std.Storable>(mut state: S, mut cmds: Cmds<Msg>, init: (mut S, mut Cmds<Msg>) -> ()) { init(mut state, mut cmds) }
+
+/// Runs queued messages, and the ones they send, in the order they were sent.
+priv fn drain<S: std.Storable, Msg: std.Storable>(mut state: S, mut cmds: Cmds<Msg>, on: (mut S, move Msg, mut Cmds<Msg>) -> ()) {
+    let rounds: u64 = 0
+    while cmds.queue.len() > 0 && rounds < 1000 {
+        let batch = std.mem.replace(mut cmds.queue, Vec.new<Msg>())
+        for m in move batch { on(mut state, move m, mut cmds) }
+        rounds += 1
+    }
+}
+
+/// Handles one batch of events and returns how many bytes of operations wait in `take`.
+pub fn Runtime.send<S: std.Storable, Msg: std.Storable>(
+    mut r: Runtime<S, Msg>, events: [u8],
+    init: (mut S, mut Cmds<Msg>) -> (), view: (S, mut View<Msg>) -> (), on: (mut S, move Msg, mut Cmds<Msg>) -> (),
+) -> u64 needs { Measure } {
+    let at: u64 = 0
+    while at + 20 <= events.len() {
+        let kind = u32_at(events, at)
+        let slot = u32_at(events, at + 4)
+        let a = f32_at(events, at + 8)
+        let b = f32_at(events, at + 12)
+        let n = u32_at(events, at + 16).to_u64()
+        let body = events[at + 20..at + 20 + n]
+        at += 20 + ((n + 3) / 4) * 4
+        if kind == EV_ENV && slot == 1 {
+            // Only the time, at the front of a batch: nothing to draw.
+            r.env.now_ms = u32_at(body, 0).to_u64() | (u32_at(body, 4).to_u64() << 32)
+            r.env.tz_min = u32_at(body, 8).to_i32()
+            r.cmds.env = r.env
+        } else if kind == EV_START || kind == EV_ENV {
+            r.env = read_env(body)
+            r.dirty = true
+            if kind == EV_START { r.desk.twins.on = slot == 1; r.cmds.env = r.env; start(mut r.state, mut r.cmds, init) }
+        } else if kind == EV_REPLY {
+            r.cmds.reply.status = a.to_i32()
+            r.cmds.reply.body.clear()
+            r.cmds.reply.body.push_bytes(body)
+            if r.cmds.answer(slot.to_u64()) { r.apply(on) }
+            r.cmds.reply.body.clear()
+        } else if kind == EV_WORK {
+            if r.next_worked() { r.apply(on) }
+        } else if kind == EV_MENU {
+            if r.seated(slot) is .Some(i) { r.menu_at = r.shown.nodes[i].id; r.menus += 1; r.dirty = true }
+        } else if kind == EV_SCROLL {
+            r.scrolled(slot, a, b, body)
+            r.tell(view, on)
+        } else {
+            let id: u64 = if kind == EV_CHANGE { 1 } else { 0 }
+            let what = ev_of(kind)
+            let text = ""
+            if kind == EV_NAMED && n > 1 {
+                // One action byte, the node's key, a zero, then text: how scripts drive an app by the
+                // names in its source.
+                let end = std.bytes.find_byte(body, 1, n, 0)
+                id = r.shown.named(std.text.from_utf8_lossy(body[1..end]))
+                what = ev_of(body[0].to_u32())
+                // A step of a script that names nothing on screen would do nothing, and nobody would know.
+                if id == 0 && r.desk.twins.on {
+                    let at = call_open(mut r.cmds.out, 0, "vein.warn")
+                    r.cmds.out.push_str("script: nothing shown is named \"${std.text.from_utf8_lossy(body[1..end])}\"")
+                    call_close(mut r.cmds.out, at)
+                }
+                if end + 1 < n { text = std.text.from_utf8_lossy(body[end + 1..]) }
+            } else if kind != EV_CHANGE {
+                if r.seated(slot) is .Some(i) { id = r.shown.nodes[i].id }
+                if n > 0 && (kind != EV_CUSTOM || a.to_u32() == ON_KEY || a.to_u32() == ON_LINK) { text = std.text.from_utf8_lossy(body) }
+            }
+            if id != 0 {
+                if kind == EV_NAMED && body[0].to_u32() == EV_MENU { r.menu_at = id; r.menus += 1; r.dirty = true }
+                if r.describe(Happened { target: id, ev: what, a, b }, text, body, view) { r.apply(on) }
+            }
+        }
+    }
+    if r.dirty { r.render(view) }
+    // What the app adds when it hears of the end can end within reach, too.
+    for _ in 0..8 { if r.heard.len() == 0 { break }; r.tell(view, on); if r.dirty { r.render(view) } }
+    r.cmds.out.len()
+}
+
+/// Moves pending operations to the host's buffer.
+pub fn Runtime.take<S: std.Storable, Msg: std.Storable>(mut r: Runtime<S, Msg>, mut out: [u8]) -> u64 {
+    let n = r.cmds.out.len()
+    if out.len() < n { return 0 }
+    let _ = std.slice.copy_bytes(mut out, r.cmds.out.view_of())
+    r.cmds.out.clear()
+    n
+}
+
+priv fn read_env(b: [u8]) -> Env {
+    let ms = u32_at(b, 32).to_u64() | (u32_at(b, 36).to_u64() << 32)
+    Env {
+        w: f32_at(b, 0), h: f32_at(b, 4)
+        safe: Insets { l: f32_at(b, 8), t: f32_at(b, 12), r: f32_at(b, 16), b: f32_at(b, 20) }
+        dark: u32_at(b, 24) == 1, platform: if u32_at(b, 28) == 2 { .Ios } else { .Mac }
+        now_ms: ms, tz_min: u32_at(b, 40).to_i32()
+        text_scale: if b.len() >= 48 { f32_at(b, 44) } else { 1.0 }, rtl: b.len() >= 52 && u32_at(b, 48) == 1
+        emoji: if b.len() >= 56 { u32_at(b, 52) } else { 0 }
+    }
+}
+
+/// An event the runtime makes from a scroll or a layout, for the node `id`.
+@derive(Copy)
+struct Heard { id: u64, code: u32, n: u64 = 0, m: u64 = 0, at: ScrollAt = ScrollAt {} }
+
+/// A scroll is remembered, and needs a new frame only when a list must show other items. What the app asked
+/// to hear of it waits in `heard`. The body has x and the width, and of one that zooms the scale.
+priv fn Runtime.scrolled<S: std.Storable, Msg: std.Storable>(mut r: Runtime<S, Msg>, slot: u32, y: f32, h: f32, body: [u8]) {
+    let .Some(i) = r.seated(slot) else { return }
+    let n = r.shown.nodes[i]
+    let k = r.scrolls.make(n.id)
+    r.scrolls.all[k].y = y; r.scrolls.all[k].h = h
+    if body.len() >= 8 { r.scrolls.all[k].x = get_f32(body, 0); r.scrolls.all[k].w = get_f32(body, 4) }
+    if body.len() >= 12 { r.scrolls.all[k].zoom = get_f32(body, 8) }
+    let f = r.shown.facet_at(i, FACET_SCROLL)
+    if f != 0 && get_u32(r.shown.facet_bytes(f.to_u64() - 1), 0) & SCROLL_REPORT != 0 {
+        r.heard.push(Heard { id: n.id, code: ON_SCROLL, at: r.scrolls.all[k].place() })
+    }
+    if !(n.flow is .List(_)) { return }
+    let fallback = if r.scrolls.all[k].sideways { r.env.w } else { r.env.h }
+    if r.scrolls.all[k].needs(fallback) { r.dirty = true }
+    let end = r.scrolls.all[k].at_its_end(fallback)
+    r.scrolls.all[k].follow = end && (r.scrolls.all[k].at_end || r.scrolls.all[k].follow)
+    r.scrolls.all[k].moved()
+    if r.scrolls.all[k].first_on {
+        let first = r.scrolls.all[k].first_shown()
+        if first != r.scrolls.all[k].told_first { r.scrolls.all[k].told_first = first; r.heard.push(Heard { id: n.id, code: ON_FIRST, n: first }) }
+    }
+    if r.scrolls.all[k].end_due(fallback) { r.heard.push(Heard { id: n.id, code: ON_END }) }
+    if r.scrolls.all[k].start_due(fallback) { r.heard.push(Heard { id: n.id, code: ON_START }) }
+    r.looked(k, n.id, fallback)
+}
+
+/// What can be seen of list `k` changed: reported now, or after a frame that starts the wait for it.
+priv fn Runtime.looked<S: std.Storable, Msg: std.Storable>(mut r: Runtime<S, Msg>, k: u64, id: u64, fallback: f32) {
+    let got = r.scrolls.all[k].look(fallback)
+    if got == 1 { r.heard.push(Heard { id, code: ON_SEEN, n: r.scrolls.all[k].seen_a, m: r.scrolls.all[k].seen_b }) }
+    if got == 2 { r.dirty = true }
+}
+
+/// Lets the app hear the list events made from scrolls.
+priv fn Runtime.tell<S: std.Storable, Msg: std.Storable>(mut r: Runtime<S, Msg>, view: (S, mut View<Msg>) -> (), on: (mut S, move Msg, mut Cmds<Msg>) -> ()) {
+    for j in 0..r.heard.len() {
+        let h = r.heard[j]
+        let note = std.mem.replace(mut r.note, std.bytes.Bytes.new())
+        note.clear()
+        if h.code == ON_SCROLL || h.code == ON_SIZED {
+            put_f32(mut note, h.at.x); put_f32(mut note, h.at.y); put_f32(mut note, h.at.w); put_f32(mut note, h.at.h)
+            put_f32(mut note, h.at.content_w); put_f32(mut note, h.at.content_h); put_f32(mut note, h.at.zoom)
+        } else {
+            put_u32(mut note, (h.n & 0xFFFF_FFFF).to_u32()); put_u32(mut note, (h.n >> 32).to_u32())
+            put_u32(mut note, (h.m & 0xFFFF_FFFF).to_u32()); put_u32(mut note, (h.m >> 32).to_u32())
+        }
+        if r.describe(Happened { target: h.id, ev: .Custom, a: h.code.to_f32() }, "", note.view_of(), view) { r.apply(on) }
+        r.note = move note
+    }
+    r.heard.clear()
+}
+
+/// Where the node in `slot` is in the frame on screen.
+priv fn Runtime.seated<S: std.Storable, Msg: std.Storable>(r: Runtime<S, Msg>, slot: u32) -> Option<u64> {
+    if slot.to_u64() >= r.seat.len() || r.seat[slot.to_u64()] == 0 { return .None }
+    .Some(r.seat[slot.to_u64()].to_u64() - 1)
+}
+
+priv fn Runtime.sit<S: std.Storable, Msg: std.Storable>(mut r: Runtime<S, Msg>) {
+    for i in 0..r.seat.len() { r.seat[i] = 0 }
+    while r.seat.len() < r.slots.next.to_u64() { r.seat.push(0) }
+    for i in 0..r.shown.nodes.len() { r.seat[r.shown.nodes[i].slot.to_u64()] = (i + 1).to_u32() }
+}
+
+/// Drops what nodes that are gone remembered, now and then: `local_of` already ignores it.
+priv fn Runtime.forget<S: std.Storable, Msg: std.Storable>(mut r: Runtime<S, Msg>) {
+    if r.stamp % 256 == 0 { r.scrolls.rest(r.stamp) }
+    if r.locals.len() < 64 || r.stamp % 256 != 0 { return }
+    for id in r.locals.keys() {
+        let old = if r.locals.get_view(id) is .Some(l) { l.stamp != r.stamp } else { false }
+        if old { let _ = r.locals.remove(id) }
+    }
+}
+
+/// From here on text is measured in the new default font, and what is on screen is set in it.
+priv fn Runtime.set_font<S: std.Storable, Msg: std.Storable>(mut r: Runtime<S, Msg>) needs { Measure } {
+    if std.mem.replace(mut r.cmds.family, .None) is .Some(family) {
+        Measure.font(family)
+        r.sizes.map.clear()
+        for i in 0..r.shown.nodes.len() {
+            let kind = r.shown.nodes[i].kind
+            if kind == K_TEXT || kind == K_FIELD || kind == K_AREA || kind == K_BUTTON { r.shown.nodes[i].style.font.size = -1.0 }
+        }
+    }
+}
+
+/// Builds, lays out and diffs the next frame.
+pub fn Runtime.render<S: std.Storable, Msg: std.Storable>(mut r: Runtime<S, Msg>, view: (S, mut View<Msg>) -> ()) needs { Measure } {
+    r.dirty = false
+    r.stamp += 1
+    r.set_font()
+    let _ = r.describe(Happened {}, "", [], view)
+    r.dirty = false
+    r.forget()
+    layout(mut r.spare, mut r.sizes, r.env)
+    // Lists whose measured items moved what shows are described again, at most twice, and views that were described
+    // for another size than they got, at most four times.
+    let rounds: u32 = 0
+    loop {
+        let listed = settle_lists(mut r.spare, mut r.scrolls, r.env, r.stamp)
+        let sized = keep_sizes(r.spare, mut r.locals, r.stamp)
+        if !(listed && rounds < 2 || sized && rounds < 4) { break }
+        let _ = r.describe(Happened {}, "", [], view)
+        layout(mut r.spare, mut r.sizes, r.env)
+        rounds += 1
+    }
+    r.desk.twins.look(r.spare, mut r.index, mut r.cmds.out)
+    tell_sizes(r.spare, mut r.locals, mut r.heard, r.stamp)
+    if r.spare.turned { mirror(mut r.spare) }
+    recycle(mut r.shown, r.spare, mut r.scrolls)
+    diff(mut r.shown, mut r.spare, mut r.slots, mut r.index, mut r.cmds.out)
+    r.restore()
+    std.mem.swap(mut r.shown, mut r.spare)
+    r.sit()
+    r.finish()
+    r.stats.frames += 1
+}
+
+/// Tells the host where scroll views go: one that was gone comes back where it was scrolled to, and a list
+/// keeps the item being read, or its end, where it was. A list near its end may report that, and a scroll view
+/// that reports its scrolls reports a new size.
+priv fn Runtime.restore<S: std.Storable, Msg: std.Storable>(mut r: Runtime<S, Msg>) {
+    r.before.clear()
+    for i in 0..r.spare.nodes.len() {
+        let n = r.spare.nodes[i]
+        if n.kind != K_SCROLL { continue }
+        let k = r.scrolls.find(n.id)
+        if k == NOTHING { continue }
+        r.before.push(n.id)
+        r.scrolls.all[k].seen = r.stamp
+        let x = r.scrolls.all[k].x
+        let y = r.scrolls.all[k].y
+        let taken = r.scrolls.taken.contains(n.id)
+        if r.scrolls.all[k].zoom != 1.0 || taken {
+            if r.spare.facet_at(i, FACET_ZOOM) == 0 { r.scrolls.all[k].zoom = 1.0 } else if !r.lists.contains(n.id) {
+                zoom_call(mut r.cmds.out, n.slot, Late { op: LATE_ZOOM, key: 0, y: 0.0, scale: r.scrolls.all[k].zoom })
+            }
+        }
+        if !r.lists.contains(n.id) && (x != 0.0 || y != 0.0 || taken) { scroll_call(mut r.cmds.out, n.slot, 1, x, y, false) }
+        let side = r.scrolls.all[k].sideways
+        if r.scrolls.all[k].to_end { scroll_call(mut r.cmds.out, n.slot, if side { 3 } else { 2 }, 0.0, 0.0, false) } else if r.scrolls.all[k].shift != 0.0 {
+            let d = r.scrolls.all[k].shift
+            scroll_call(mut r.cmds.out, n.slot, 0, if side { d } else { 0.0 }, if side { 0.0 } else { d }, false)
+        }
+        if r.scrolls.all[k].aim_turn {
+            let p = r.scrolls.all[k].aim_at
+            scroll_call(mut r.cmds.out, n.slot, 4, if side { p } else { x }, if side { y } else { p }, true)
+        }
+        r.scrolls.all[k].to_end = false; r.scrolls.all[k].shift = 0.0; r.scrolls.all[k].aim_turn = false
+        // One that reports its scrolls hears of a new size too, once per change, so that what follows it redraws.
+        let f = r.spare.facet_at(i, FACET_SCROLL)
+        if f != 0 && get_u32(r.spare.facet_bytes(f.to_u64() - 1), 0) & SCROLL_REPORT != 0 && r.scrolls.all[k].resized_untold() {
+            r.heard.push(Heard { id: n.id, code: ON_SCROLL, at: r.scrolls.all[k].place() })
+        }
+        if n.flow is .List(_) {
+            let fallback = if side { r.env.w } else { r.env.h }
+            if r.scrolls.all[k].end_due(fallback) { r.heard.push(Heard { id: n.id, code: ON_END }) }
+            if r.scrolls.all[k].start_due(fallback) { r.heard.push(Heard { id: n.id, code: ON_START }) }
+            r.looked(k, n.id, fallback)
+        }
+    }
+    std.mem.swap(mut r.lists, mut r.before)
+}
+
+/// Scrolls a list to an item or its end, now that it is on screen.
+priv fn Runtime.aim<S: std.Storable, Msg: std.Storable>(mut r: Runtime<S, Msg>, l: Late) {
+    for n in r.shown.nodes {
+        if n.key != l.key || n.kind != K_SCROLL || !(n.flow is .List(_)) { continue }
+        let k = r.scrolls.find(n.id)
+        if k == NOTHING { return }
+        let side = r.scrolls.all[k].sideways
+        let fallback = if side { r.env.w } else { r.env.h }
+        let animated = (l.op - LATE_ITEM) & 4 != 0
+        if l.op >= LATE_END {
+            let p = r.scrolls.all[k].end_at(fallback)
+            // One that glides keeps to its end from when it is there.
+            let glides = animated && std.f32.abs(r.scrolls.all[k].along() - p) > 1.0
+            r.scrolls.all[k].follow = !glides
+            r.scrolls.all[k].aim_item = if glides { THE_END } else { NOTHING }; r.scrolls.all[k].aim_at = p; r.scrolls.all[k].aim_glide = glides
+            r.scrolls.all[k].set_along(p)
+            scroll_call(mut r.cmds.out, n.slot, if side { 3 } else { 2 }, 0.0, 0.0, animated)
+            return
+        }
+        let place: Place = match (l.op - LATE_ITEM) & 3 { 0 => .Start, 1 => .Center, 2 => .End, _ => .Nearest }
+        let p = r.scrolls.all[k].aim(l.id, place, fallback)
+        let item = std.num.min<u64>(l.id, if r.scrolls.all[k].count > 0 { r.scrolls.all[k].count - 1 } else { 0 })
+        r.scrolls.all[k].follow = false
+        r.scrolls.all[k].set_along(p)
+        r.scrolls.all[k].anchor = r.scrolls.all[k].key_of(item)
+        r.scrolls.all[k].anchor_off = p - r.scrolls.all[k].top(r.scrolls.all[k].line_of(item))
+        r.scrolls.all[k].aim_item = item; r.scrolls.all[k].aim_place = place; r.scrolls.all[k].aim_at = p; r.scrolls.all[k].aim_glide = animated
+        scroll_call(mut r.cmds.out, n.slot, 1, if side { p } else { r.scrolls.all[k].x }, if side { r.scrolls.all[k].y } else { p }, animated)
+        return
+    }
+}
+
+/// Scrolls a scroll view or list to a place, now that it is on screen.
+priv fn Runtime.go_to<S: std.Storable, Msg: std.Storable>(mut r: Runtime<S, Msg>, l: Late) {
+    for n in r.shown.nodes { if n.id == l.id && n.kind == K_SCROLL { scroll_call(mut r.cmds.out, n.slot, 1, l.x, l.y, false); return } }
+}
+
+/// Zooms a scroll view, now that it is on screen.
+priv fn Runtime.zoom<S: std.Storable, Msg: std.Storable>(mut r: Runtime<S, Msg>, l: Late) {
+    for n in r.shown.nodes { if n.kind == K_SCROLL && (if l.id != 0 { n.id == l.id } else { n.key == l.key }) { zoom_call(mut r.cmds.out, n.slot, l); return } }
+}
+
+/// Sends the requests that name a node, which only have an answer once it is on screen.
+priv fn Runtime.finish<S: std.Storable, Msg: std.Storable>(mut r: Runtime<S, Msg>) {
+    for j in 0..r.cmds.late.len() {
+        let l = r.cmds.late[j]
+        if l.op >= LATE_ZOOM { r.zoom(l); continue }
+        if l.op == LATE_TO { r.go_to(l); continue }
+        if l.op >= LATE_ITEM { r.aim(l); continue }
+        for n in r.shown.nodes {
+            if (if l.id != 0 { n.id == l.id } else { n.key == l.key }) {
+                r.cmds.out.push_u32_le(l.op); r.cmds.out.push_u32_le(n.slot); r.cmds.out.push_u32_le(l.y.to_bits())
+                break
+            }
+        }
+    }
+    r.cmds.late.clear()
+    r.ask_places()
+}
+
+/// The first node with this key, or for `a/b` the first `b` after `a`; 0 when there is none.
+priv fn Frame.named(f: Frame, path: str) -> u64 {
+    let at: u64 = 0
+    let id: u64 = 0
+    for part in path.split("/") {
+        let key = key_hash(part)
+        while at < f.nodes.len() && f.nodes[at].key != key { at += 1 }
+        if at == f.nodes.len() { return 0 }
+        id = f.nodes[at].id
+        at += 1
+    }
+    id
+}
+
+/// The frame on screen, for tests.
+pub fn Runtime.frame<S, Msg>(r: Runtime<S, Msg>) -> view Frame { r.shown }
+
+// The C boundary. An app exports three functions that call these.
+
+/// Boxes a runtime for the host and returns its handle, or 0 when there is no room for one.
+pub fn open<S: std.Storable, Msg: std.Storable>(move state: S) -> u64 {
+    match std.hot.try_box_new<Runtime<S, Msg>>(Runtime.new<S, Msg>(move state)) { .Ok(h) => h, .Err(_) => 0 }
+}
+
+/// What `send` answers when the handle holds no app with this `State` and `Msg`: new code that `vein dev`
+/// brought may have changed them.
+pub const REFUSED: u64 = 0xFFFF_FFFF_FFFF_FFFF
+
+pub fn send<S: std.Storable, Msg: std.Storable>(
+    h: u64, events: [u8],
+    init: (mut S, mut Cmds<Msg>) -> (), view: (S, mut View<Msg>) -> (), on: (mut S, move Msg, mut Cmds<Msg>) -> (),
+) -> u64 needs { Measure } {
+    let .Some(got) = std.hot.try_box_take<Runtime<S, Msg>>(h) else { return REFUSED }
+    let r = move got
+    let n = r.send(events, init, view, on)
+    let _ = std.hot.try_box_put<Runtime<S, Msg>>(h, move r)
+    n
+}
+
+pub fn take<S: std.Storable, Msg: std.Storable>(h: u64, mut out: [u8]) -> u64 {
+    let .Some(got) = std.hot.try_box_take<Runtime<S, Msg>>(h) else { return 0 }
+    let r = move got
+    let n = r.take(mut out)
+    let _ = std.hot.try_box_put<Runtime<S, Msg>>(h, move r)
+    n
+}

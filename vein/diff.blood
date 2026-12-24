@@ -1,0 +1,232 @@
+/// Turns two frames into the fewest native calls that lead from one to the other.
+namespace vein
+
+pub const OP_CREATE: u32 = 1
+pub const OP_REMOVE: u32 = 2
+pub const OP_ORDER: u32 = 3
+pub const OP_FRAME: u32 = 4
+pub const OP_PAINT: u32 = 5
+pub const OP_TEXT: u32 = 6
+pub const OP_VALUE: u32 = 7
+pub const OP_CONTENT: u32 = 8
+/// slot, facet, bytes.
+pub const OP_FACET: u32 = 9
+/// slot, facet.
+pub const OP_FACET_GONE: u32 = 10
+/// slot, parent, name, arguments: instead of `OP_CREATE`.
+pub const OP_NATIVE: u32 = 11
+/// slot, arguments.
+pub const OP_NATIVE_SET: u32 = 12
+/// slot, name, arguments: starts a source, or starts it again.
+pub const OP_LISTEN: u32 = 13
+/// request, service, arguments. See `call_into`.
+pub const OP_CALL: u32 = 40
+
+/// The numbers native views are known by. Freed ones are handed out again.
+pub struct Slots { next: u32, free: Vec<u32> }
+pub fn Slots.new() -> Slots { Slots { next: 1, free: [] } }
+priv fn Slots.take(mut s: Slots) -> u32 {
+    let n = s.free.len()
+    if n > 0 { let got = s.free[n - 1]; s.free.truncate(n - 1); return got }
+    s.next += 1
+    s.next - 1
+}
+
+priv fn w32(mut out: std.bytes.Bytes, n: u32) { out.push_u32_le(n) }
+priv fn wf(mut out: std.bytes.Bytes, n: f32) { out.push_u32_le(n.to_bits()) }
+priv fn wc(mut out: std.bytes.Bytes, c: Color) { out.push_u32_le(c.light); out.push_u32_le(c.dark) }
+
+/// Length, bytes, then zeros up to a word, so the host can read words in place.
+pub fn blob(mut out: std.bytes.Bytes, bytes: [u8]) {
+    out.push_u32_le(bytes.len().to_u32())
+    out.push_bytes(bytes)
+    while out.len() % 4 != 0 { out.push_byte(0) }
+}
+
+priv fn same_paint(a: Style, b: Style) -> bool {
+    a.bg == b.bg && a.hover == b.hover && a.border == b.border && a.border_w == b.border_w
+        && a.radius == b.radius && a.opacity == b.opacity && a.shadow == b.shadow
+}
+priv fn same_type(a: Style, b: Style) -> bool {
+    a.font == b.font && a.fg == b.fg && a.lines == b.lines && a.text_align == b.text_align
+}
+/// 0 the start, 1 the center, 2 the end. In a view that runs right to left the side itself: 3 left, 4 center, 5 right.
+priv fn align_code(a: Align, rtl: bool) -> u32 {
+    if rtl { return match a { .Center => 4, .End => 3, _ => 5 } }
+    match a { .Center => 1, .End => 2, _ => 0 }
+}
+
+priv fn index_prev(prev: Frame, mut index: Map<u64, u32>) {
+    index.clear()
+    for i in 0..prev.nodes.len() { index.insert(prev.nodes[i].id, i.to_u32()) }
+}
+
+priv fn find(index: Map<u64, u32>, id: u64) -> Option<u64> {
+    match index.get_view(id) { .Some(p) => .Some(p.to_owned().to_u64()), .None => .None }
+}
+
+/// Writes the operations that turn `prev` into `next` and gives every node of `next` its slot.
+pub fn diff(mut prev: Frame, mut next: Frame, mut slots: Slots, mut index: Map<u64, u32>, mut out: std.bytes.Bytes) {
+    let had = prev.nodes.len()
+    let indexed = false
+    let cursor: u64 = 0
+    for i in 0..next.nodes.len() {
+        let id = next.nodes[i].id
+        let at: Option<u64> = .None
+        if cursor < had && prev.nodes[cursor].id == id { at = .Some(cursor) } else if had > 0 {
+            if !indexed { index_prev(prev, mut index); indexed = true }
+            at = find(index, id)
+        }
+        if at is .Some(p) && prev.nodes[p].seen { at = .None }
+        let parent = next.nodes[i].parent
+        if at is .Some(p) {
+            cursor = p + 1
+            prev.nodes[p].seen = true
+            next.nodes[i].slot = prev.nodes[p].slot
+            if parent != 0xFFFF_FFFF {
+                let up = parent.to_u64()
+                if next.nodes[up].made || p.to_u32() < next.nodes[up].last { next.nodes[up].shuffled = true }
+                next.nodes[up].last = p.to_u32()
+            }
+            update(prev, p, next, i, mut out)
+        } else {
+            next.nodes[i].slot = slots.take()
+            let host: u32 = 0
+            if parent != 0xFFFF_FFFF { next.nodes[parent.to_u64()].made = true; host = next.nodes[parent.to_u64()].slot }
+            if next.nodes[i].kind == K_NATIVE {
+                w32(mut out, OP_NATIVE); w32(mut out, next.nodes[i].slot); w32(mut out, host); blob(mut out, next.text_of(i)); blob(mut out, next.data_of(i))
+            } else if next.nodes[i].kind != K_LISTEN { w32(mut out, OP_CREATE); w32(mut out, next.nodes[i].slot); w32(mut out, next.nodes[i].kind); w32(mut out, host) }
+            create(next, i, mut out)
+        }
+    }
+    let i: u64 = 0
+    while i < had {
+        if prev.nodes[i].seen { i += 1 } else {
+            // The host drops the whole subtree with its root, except what is not inside its view: that goes
+            // first and by itself, the innermost before what it is in.
+            let end = prev.nodes[i].end.to_u64()
+            let k = end
+            while k > i + 1 { k -= 1; if prev.nodes[k].kind >= K_FLOATING { w32(mut out, OP_REMOVE); w32(mut out, prev.nodes[k].slot) } }
+            if prev.nodes[i].left && prev.facet_at(i, FACET_PRESENCE) != 0 { w32(mut out, OP_FACET_GONE); w32(mut out, prev.nodes[i].slot); w32(mut out, FACET_PRESENCE) }
+            w32(mut out, OP_REMOVE); w32(mut out, prev.nodes[i].slot)
+            while i < end { slots.free.push(prev.nodes[i].slot); i += 1 }
+        }
+    }
+    for n in 0..next.nodes.len() {
+        if next.nodes[n].shuffled && !(next.nodes[n].flow is .List(_)) { order(next, n, mut out) }
+    }
+}
+
+priv fn order(f: Frame, i: u64, mut out: std.bytes.Bytes) {
+    w32(mut out, OP_ORDER); w32(mut out, f.nodes[i].slot)
+    let count_at = out.len()
+    w32(mut out, 0)
+    let n: u32 = 0
+    let k = i + 1
+    while k < f.nodes[i].end.to_u64() {
+        w32(mut out, f.nodes[k].slot); n += 1
+        k = f.nodes[k].end.to_u64()
+    }
+    out.put_u32_le(count_at, n)
+}
+
+priv fn put_frame(f: Frame, i: u64, animate: bool, mut out: std.bytes.Bytes) {
+    w32(mut out, OP_FRAME); w32(mut out, f.nodes[i].slot); w32(mut out, if animate { 1 } else { 0 })
+    wf(mut out, f.nodes[i].x); wf(mut out, f.nodes[i].y); wf(mut out, f.nodes[i].w); wf(mut out, f.nodes[i].h)
+}
+
+priv fn put_paint(f: Frame, i: u64, mut out: std.bytes.Bytes) {
+    let s = f.nodes[i].style
+    w32(mut out, OP_PAINT); w32(mut out, f.nodes[i].slot)
+    wc(mut out, s.bg); wc(mut out, s.hover); wc(mut out, s.border)
+    wf(mut out, s.border_w); wf(mut out, s.radius); wf(mut out, s.opacity)
+    w32(mut out, f.nodes[i].flags | (if s.shadow { 256 } else { 0 }) | (if s.animate { 512 } else { 0 }))
+}
+
+priv fn put_text(f: Frame, i: u64, mut out: std.bytes.Bytes) {
+    let s = f.nodes[i].style
+    w32(mut out, OP_TEXT); w32(mut out, f.nodes[i].slot)
+    wf(mut out, s.font.size); w32(mut out, s.font.weight); w32(mut out, if s.font.mono { 1 } else { 0 })
+    wc(mut out, s.fg); w32(mut out, align_code(s.text_align, f.nodes[i].rtl)); w32(mut out, s.lines)
+    blob(mut out, f.text_of(i)); blob(mut out, f.data_of(i))
+}
+
+priv fn put_value(f: Frame, i: u64, mut out: std.bytes.Bytes) {
+    w32(mut out, OP_VALUE); w32(mut out, f.nodes[i].slot); w32(mut out, f.nodes[i].value)
+    w32(mut out, if f.nodes[i].style.disabled { 1 } else { 0 })
+}
+
+priv fn put_content(f: Frame, i: u64, mut out: std.bytes.Bytes) {
+    w32(mut out, OP_CONTENT); w32(mut out, f.nodes[i].slot); wf(mut out, std.f32.max(f.nodes[i].w, f.nodes[i].style.content_w)); wf(mut out, f.nodes[i].content_h)
+}
+
+/// The padding of a text, for its words: from the left, the top, the right and the bottom.
+pub const FACET_TEXT_PAD: u32 = 616
+priv fn put_text_pad(f: Frame, i: u64, mut out: std.bytes.Bytes) {
+    let p = f.nodes[i].style.pad
+    w32(mut out, OP_FACET); w32(mut out, f.nodes[i].slot); w32(mut out, FACET_TEXT_PAD); w32(mut out, 16)
+    put_insets(mut out, if f.nodes[i].rtl { turned(p) } else { p })
+}
+
+priv fn has_text(kind: u32) -> bool { !(kind == K_BOX || kind == K_SCROLL || kind == K_MATERIAL || kind == K_SHEET || kind == K_SPINNER || kind == K_NATIVE || kind == K_OVERLAY || kind == K_WINDOW) }
+priv fn has_value(kind: u32) -> bool { kind == K_SWITCH || kind == K_SEGMENTS || kind == K_TABS || kind == K_BUTTON || kind == K_FIELD || kind == K_AREA }
+
+priv fn put_facet(f: Frame, i: u64, k: u64, mut out: std.bytes.Bytes) {
+    w32(mut out, OP_FACET); w32(mut out, f.nodes[i].slot); w32(mut out, f.facets[k].id); blob(mut out, f.facet_bytes(k))
+}
+
+/// Sends the facets that are new or different, and the names of the ones that went.
+priv fn diff_facets(prev: Frame, p: u64, f: Frame, i: u64, mut out: std.bytes.Bytes) {
+    let k = f.nodes[i].facets
+    while k != 0 {
+        let at = k.to_u64() - 1
+        let was = prev.facet_at(p, f.facets[at].id)
+        if was == 0 || !std.slice.eq<u8>(prev.facet_bytes(was.to_u64() - 1), f.facet_bytes(at)) { put_facet(f, i, at, mut out) }
+        k = f.facets[at].next
+    }
+    k = prev.nodes[p].facets
+    while k != 0 {
+        let at = k.to_u64() - 1
+        if f.facet_at(i, prev.facets[at].id) == 0 { w32(mut out, OP_FACET_GONE); w32(mut out, f.nodes[i].slot); w32(mut out, prev.facets[at].id) }
+        k = prev.facets[at].next
+    }
+}
+
+priv fn put_listen(f: Frame, i: u64, mut out: std.bytes.Bytes) { w32(mut out, OP_LISTEN); w32(mut out, f.nodes[i].slot); blob(mut out, f.text_of(i)); blob(mut out, f.data_of(i)) }
+
+priv fn create(f: Frame, i: u64, mut out: std.bytes.Bytes) {
+    let kind = f.nodes[i].kind
+    if kind == K_LISTEN { put_listen(f, i, mut out); return }
+    // Facets come before the frame: how a node appears must be known when it does.
+    let k = f.nodes[i].facets
+    while k != 0 { put_facet(f, i, k.to_u64() - 1, mut out); k = f.facets[k.to_u64() - 1].next }
+    if kind == K_TEXT && f.nodes[i].style.pad != (Insets {}) { put_text_pad(f, i, mut out) }
+    if has_text(kind) { put_text(f, i, mut out) }
+    if kind == K_COMMAND || kind == K_MENU_ITEM { return }
+    if !same_paint(f.nodes[i].style, Style {}) || f.nodes[i].flags != 0 || f.nodes[i].style.animate { put_paint(f, i, mut out) }
+    if has_value(kind) { put_value(f, i, mut out) }
+    put_frame(f, i, false, mut out)
+    if kind == K_SCROLL { put_content(f, i, mut out) }
+}
+
+priv fn update(prev: Frame, p: u64, f: Frame, i: u64, mut out: std.bytes.Bytes) {
+    let kind = f.nodes[i].kind
+    if kind == K_LISTEN { if !std.slice.eq<u8>(prev.data_of(p), f.data_of(i)) { put_listen(f, i, mut out) }; return }
+    if kind == K_NATIVE && !std.slice.eq<u8>(prev.data_of(p), f.data_of(i)) { w32(mut out, OP_NATIVE_SET); w32(mut out, f.nodes[i].slot); blob(mut out, f.data_of(i)) }
+    if prev.nodes[p].facets | f.nodes[i].facets != 0 { diff_facets(prev, p, f, i, mut out) }
+    if kind == K_TEXT && (prev.nodes[p].style.pad != f.nodes[i].style.pad || prev.nodes[p].rtl != f.nodes[i].rtl) { put_text_pad(f, i, mut out) }
+    let retitled = false
+    if has_text(kind) {
+        let same = same_type(prev.nodes[p].style, f.nodes[i].style) && prev.nodes[p].rtl == f.nodes[i].rtl
+            && std.slice.eq<u8>(prev.text_of(p), f.text_of(i)) && std.slice.eq<u8>(prev.data_of(p), f.data_of(i))
+        if !same { put_text(f, i, mut out); retitled = kind == K_SEGMENTS || kind == K_TABS }
+    }
+    if kind == K_COMMAND || kind == K_MENU_ITEM { return }
+    if !same_paint(prev.nodes[p].style, f.nodes[i].style) || prev.nodes[p].flags != f.nodes[i].flags { put_paint(f, i, mut out) }
+    // New titles take the choice along, or leave out the one chosen.
+    if has_value(kind) && (retitled || prev.nodes[p].value != f.nodes[i].value || prev.nodes[p].style.disabled != f.nodes[i].style.disabled) { put_value(f, i, mut out) }
+    if prev.nodes[p].x != f.nodes[i].x || prev.nodes[p].y != f.nodes[i].y || prev.nodes[p].w != f.nodes[i].w || prev.nodes[p].h != f.nodes[i].h {
+        put_frame(f, i, f.nodes[i].style.animate, mut out)
+    }
+    if kind == K_SCROLL && (prev.nodes[p].content_h != f.nodes[i].content_h || prev.nodes[p].w != f.nodes[i].w || prev.nodes[p].style.content_w != f.nodes[i].style.content_w) { put_content(f, i, mut out) }
+}

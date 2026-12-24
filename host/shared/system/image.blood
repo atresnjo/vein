@@ -1,0 +1,246 @@
+/// Pictures made smaller, and what a picture is (`image.blood` of the system package). ImageIO reads and writes them on a queue of their own.
+namespace host.shared.system.image
+
+// What may come in: bytes, pixels of a kind that is decoded at a part of its size, pixels of the others, and how many wait.
+const BYTES: u64 = 134217728
+const SCALED: i64 = 268435456
+const WHOLE: i64 = 67108864
+const WAITING: u32 = 32
+
+const PNG: u32 = 0
+const JPEG: u32 = 1
+const HEIC: u32 = 2
+const JPEG_OR_PNG: u32 = 3
+
+const BENCH: objc.Fixed<objc.Strong> = objc.fixed("shared.system.image.bench")
+/// The main thread's.
+const BUSY: objc.Fixed<u32> = objc.fixed("shared.system.image.waiting")
+
+pub fn load() needs { host.side.All, std.Unsafe } {
+    // One at a time: each may take 256 MB.
+    let how = apple.Dispatch.dispatch_queue_attr_make_with_qos_class(.None, apple.QOS_CLASS_USER_INITIATED, 0)
+    BENCH.set(objc.strong(objc.own(apple.Dispatch.dispatch_queue_create(c"io.github.atresnjo.vein.shrink", how))))
+    host.C.VeinOnCall(objc.lit(c"picture.shrink"), objc.many(host.Make.vkd({ request, move a => shrink(request, a) })))
+    host.C.VeinOnCall(objc.lit(c"picture.kind"), objc.many(host.Make.vkd({ request, move a => kind(request, a) })))
+}
+
+/// What to do with a picture. `limit_w` 0: any.
+@derive(Copy) struct Work { priv request: u32, priv shrinks: bool, priv limit_w: u32, priv limit_h: u32, priv format: u32, priv quality: f32, priv to: objc.Strong, priv from: objc.Strong, priv bytes: objc.Strong }
+
+/// What a file says of its picture; `source` is nil when there is none.
+@derive(Copy) struct Seen { priv source: Option<objc.Id>, priv at: u64, priv frames: u64, priv w: f64, priv h: f64, priv moves: bool }
+
+fn type_of(s: Seen) -> Option<objc.Id> needs { host.side.All } { apple.ImageIO.CGImageSourceGetType(s.source) }
+fn yes(b: bool) -> Option<objc.Id> needs { host.side.All } { apple.Foundation.number_with_bool(apple.NSNumber(), b) }
+
+/// Reads the head of a picture, or says why there is none.
+fn see(d: Option<objc.Id>, mut why: Option<objc.Id>) -> Seen needs { host.side.All, std.Unsafe } {
+    let source = objc.own(apple.ImageIO.CGImageSourceCreateWithData(d, apple.Foundation.dictionary_with_object_for_key(apple.NSDictionary(), yes(false), apple.kCGImageSourceShouldCache())))
+    let frames = if source is .None { 0 } else { apple.ImageIO.CGImageSourceGetCount(source) }
+    let at = if frames > 0 { apple.ImageIO.CGImageSourceGetPrimaryImageIndex(source) } else { 0 }
+    let all: Option<objc.Id> = if frames > 0 { objc.own(apple.ImageIO.CGImageSourceCopyPropertiesAtIndex(source, at, .None)) } else { .None }
+    let (across, down) = (apple.Foundation.double_value(host.shared.system.small.of(all, apple.kCGImagePropertyPixelWidth())), apple.Foundation.double_value(host.shared.system.small.of(all, apple.kCGImagePropertyPixelHeight())))
+    let lies = apple.Foundation.int_value(host.shared.system.small.of(all, apple.kCGImagePropertyOrientation())) >= 5
+    let (w, h) = if lies { (down, across) } else { (across, down) }
+    if !(w > 0.0 && h > 0.0) {
+        why = if apple.Foundation.length(d) > 0 { objc.lit(c"this is not a picture the system can read") } else { objc.lit(c"there are no bytes") }
+        return Seen { source: .None, at: 0, frames: 0, w: 0.0, h: 0.0, moves: false }
+    }
+    let s = Seen { source, at, frames, w, h, moves: false }
+    // Several pictures in a TIFF, an icon or a burst are not an animation.
+    s.moves = frames > 1 && match objc.words(type_of(s)) { "com.compuserve.gif" | "public.png" | "org.webmproject.webp" | "public.heics" | "public.avis" => true, _ => false }
+    s
+}
+
+fn has_alpha(i: Option<objc.Id>) -> bool needs { host.side.All } {
+    let a = apple.CoreGraphics.CGImageGetAlphaInfo(i)
+    a != apple.kCGImageAlphaNone && a != apple.kCGImageAlphaNoneSkipFirst && a != apple.kCGImageAlphaNoneSkipLast
+}
+fn whole(w: u64, h: u64) -> objc.Rect { objc.Rect { x: 0.0, y: 0.0, w: w.to_f64(), h: h.to_f64() } }
+/// Whether some of it can be seen through: many files have room for that and use none of it.
+fn is_clear(i: Option<objc.Id>) -> bool needs { host.side.All, std.Unsafe } {
+    if !has_alpha(i) { return false }
+    let (w, h) = (apple.CoreGraphics.CGImageGetWidth(i), apple.CoreGraphics.CGImageGetHeight(i))
+    let ctx = apple.CoreGraphics.CGBitmapContextCreate(0, w, h, 8, w, .None, apple.kCGImageAlphaOnly)
+    if ctx is .None { return true }
+    apple.CoreGraphics.CGContextSetBlendMode(ctx, apple.kCGBlendModeCopy)
+    apple.CoreGraphics.CGContextDrawImage(ctx, whole(w, h), i)
+    let clear = any_clear(apple.CoreGraphics.CGBitmapContextGetData(ctx), apple.CoreGraphics.CGBitmapContextGetBytesPerRow(ctx), w, h)
+    apple.CoreGraphics.CGContextRelease(ctx)
+    clear
+}
+fn any_clear(p: u64, row: u64, w: u64, h: u64) -> bool needs { host.side.All } {
+    for y in 0..h { for b in objc.copied(p + y * row, w) { if b < 255 { return true } } }
+    false
+}
+/// On white, for a file that cannot be clear, or in colors every file can have. Takes `i` and gives one to release.
+fn redrawn(i: Option<objc.Id>, white: bool) -> Option<objc.Id> needs { host.side.All, std.Unsafe } {
+    let (w, h) = (apple.CoreGraphics.CGImageGetWidth(i), apple.CoreGraphics.CGImageGetHeight(i))
+    let (own, srgb) = (apple.CoreGraphics.CGImageGetColorSpace(i), objc.own(apple.CoreGraphics.CGColorSpaceCreateWithName(apple.kCGColorSpaceSRGB())))
+    let keeps = !(own is .None) && apple.CoreGraphics.CGColorSpaceGetModel(own) == apple.kCGColorSpaceModelRGB && apple.CoreGraphics.CGColorSpaceSupportsOutput(own)
+    let how = (if white { apple.kCGImageAlphaNoneSkipFirst } else { apple.kCGImageAlphaPremultipliedFirst }) | apple.kCGBitmapByteOrder32Little
+    let ctx = apple.CoreGraphics.CGBitmapContextCreate(0, w, h, 8, 0, if keeps { own } else { srgb }, how)
+    if ctx is .None { ctx = apple.CoreGraphics.CGBitmapContextCreate(0, w, h, 8, 0, srgb, how) }
+    if !(ctx is .None) {
+        if white { apple.CoreGraphics.CGContextSetRGBFillColor(ctx, 1.0, 1.0, 1.0, 1.0); apple.CoreGraphics.CGContextFillRect(ctx, whole(w, h)) }
+        apple.CoreGraphics.CGContextDrawImage(ctx, whole(w, h), i)
+    }
+    apple.CoreGraphics.CGImageRelease(i)
+    if ctx is .None { return .None }
+    let made = apple.CoreGraphics.CGBitmapContextCreateImage(ctx)
+    apple.CoreGraphics.CGContextRelease(ctx)
+    made
+}
+
+fn part_of(limit: u32, side: f64) -> f64 { if limit > 0 { limit.to_f64() / side } else { 1.0 } }
+/// The picture at its new size, to release, or why there is none.
+fn decoded(s: Seen, work: Work, mut why: Option<objc.Id>) -> Option<objc.Id> needs { host.side.All, std.Unsafe } {
+    let scaled = match objc.words(type_of(s)) { "public.jpeg" | "public.heic" | "public.heif" => true, _ => false }
+    let most = if scaled { SCALED } else { WHOLE }
+    if s.w * s.h > most.to_f64() { why = objc.ns("${s.w.to_i64()} × ${s.h.to_i64()} pixels are more than such a picture may have: ${most}"); return .None }
+    let part = std.num.min(1.0, std.num.min(part_of(work.limit_w, s.w), part_of(work.limit_h, s.h)))
+    let how = objc.make(apple.NSMutableDictionary())
+    apple.Foundation.set_object_for_key(how, yes(true), apple.kCGImageSourceCreateThumbnailFromImageAlways())
+    apple.Foundation.set_object_for_key(how, yes(true), apple.kCGImageSourceCreateThumbnailWithTransform())
+    apple.Foundation.set_object_for_key(how, yes(true), apple.kCGImageSourceShouldCacheImmediately())
+    // Rounded down, so that the shorter side stays inside its own limit, too.
+    if part < 1.0 { apple.Foundation.set_object_for_key(how, apple.Foundation.number_with_double(apple.NSNumber(), std.num.max(1.0, (std.num.max(s.w, s.h) * part + 0.000001).floor())), apple.kCGImageSourceThumbnailMaxPixelSize()) }
+    let i = apple.ImageIO.CGImageSourceCreateThumbnailAtIndex(s.source, s.at, how)
+    let state = apple.ImageIO.CGImageSourceGetStatusAtIndex(s.source, s.at)
+    if i is .None || state == apple.kCGImageStatusUnexpectedEOF || state == apple.kCGImageStatusInvalidData {
+        apple.CoreGraphics.CGImageRelease(i)
+        why = objc.lit(c"the picture is damaged or cut short")
+        return .None
+    }
+    i
+}
+
+/// Makes the file, and says what is in it, or why there is none and how that went.
+fn smaller(d: Option<objc.Id>, work: Work, about: Option<objc.Id>, mut status: i32, mut why: Option<objc.Id>) -> Option<objc.Id> needs { host.side.All, std.Unsafe } {
+    status = host.FAILED
+    let s = see(d, mut why)
+    if s.source is .None { return .None }
+    let i = decoded(s, work, mut why)
+    if i is .None { return .None }
+    let format = if work.format == JPEG_OR_PNG { if is_clear(i) { PNG } else { JPEG } } else { work.format }
+    let space = apple.CoreGraphics.CGImageGetColorSpace(i)
+    let model = if space is .None { apple.kCGColorSpaceModelUnknown } else { apple.CoreGraphics.CGColorSpaceGetModel(space) }
+    let flat = format == JPEG && has_alpha(i)
+    if flat || (model != apple.kCGColorSpaceModelRGB && model != apple.kCGColorSpaceModelMonochrome) { i = redrawn(i, flat) }
+    if i is .None { why = objc.lit(c"there is no memory for it"); return .None }
+    let into = if format == PNG { apple.UTTypePNG() } else if format == JPEG { apple.UTTypeJPEG() } else { apple.UTTypeHEIC() }
+    let out = objc.make(apple.NSMutableData())
+    let to = objc.own(apple.ImageIO.CGImageDestinationCreateWithData(out, apple.UniformTypeIdentifiers.identifier(into), 1, .None))
+    let ok = false
+    if !(to is .None) {
+        // The pixels alone: what the camera wrote stays behind.
+        apple.ImageIO.CGImageDestinationAddImage(to, i, if format == PNG { .None } else { apple.Foundation.dictionary_with_object_for_key(apple.NSDictionary(), apple.Foundation.number_with_double(apple.NSNumber(), quality(work.quality)), apple.kCGImageDestinationLossyCompressionQuality()) })
+        ok = apple.ImageIO.CGImageDestinationFinalize(to)
+    }
+    if ok {
+        host.C.VwU32(about, apple.CoreGraphics.CGImageGetWidth(i).to_u32())
+        host.C.VwU32(about, apple.CoreGraphics.CGImageGetHeight(i).to_u32())
+        host.C.VwU64(about, apple.Foundation.length(out))
+        host.C.VwStr(about, apple.UniformTypeIdentifiers.preferred_mime_type(into))
+    }
+    apple.CoreGraphics.CGImageRelease(i)
+    if ok { return out }
+    if to is .None && format == HEIC { status = host.UNSUPPORTED; why = objc.lit(c"this system cannot write HEIC") } else { why = objc.lit(c"the picture could not be encoded") }
+    .None
+}
+fn quality(q: f32) -> f64 { if q >= 0.0 { std.num.min(1.0, q.to_f64()) } else { 0.0 } }
+
+fn answer(request: u32, status: i32, body: Option<objc.Id>, words: Option<objc.Id>) needs { host.side.All, std.Unsafe } {
+    let (b, w) = (objc.strong(body), objc.strong(words))
+    objc.on_main(objc.Once.v({ => answered(request, status, b.get(), w.get()) }))
+}
+fn answered(request: u32, status: i32, body: Option<objc.Id>, words: Option<objc.Id>) needs { host.side.All, std.Unsafe } {
+    BUSY.edit({ mut n => n -= 1 })
+    if words is .None { host.C.VeinReply(request, status, body) } else { host.C.VeinAnswerWords(request, status, words) }
+}
+
+fn outside(path: Option<objc.Id>) -> Option<objc.Id> needs { host.side.All, std.Unsafe } { host.shared.system.small.join(objc.lit(c"outside the app's folders: "), path) }
+/// Why so many bytes are not read; nil when they are.
+fn large(n: u64) -> Option<objc.Id> needs { host.side.All } { if n > BYTES { objc.ns("${n} bytes are more than a picture may have: ${BYTES}") } else { .None } }
+
+/// Finds the bytes a call names, reading a file after what was asked of files before, and works on them in turn.
+fn begin(what: Work, args: host.Reader) needs { host.side.All, std.Unsafe } {
+    let (a, work) = (args, what)
+    let is_file = host.C.VrBool(mut a)
+    let path: Option<objc.Id> = if is_file { host.C.VrStr(mut a) } else { .None }
+    let bytes: Option<objc.Id> = if is_file { .None } else { host.C.VrData(mut a) }
+    let from: Option<objc.Id> = if is_file { host.shared.system.files.file(path) } else { .None }
+    if is_file && from is .None { host.C.VeinAnswerWords(work.request, host.DENIED, outside(path)); return }
+    if BUSY.get() >= WAITING { host.C.VeinAnswerWords(work.request, host.FAILED, objc.ns("${WAITING} pictures are waiting already")); return }
+    BUSY.edit({ mut n => n += 1 })
+    if is_file { work.from = objc.strong(from); objc.on(host.shared.system.files.disk(), objc.Once.v({ => fetch(work) })); return }
+    let no = large(apple.Foundation.length(bytes))
+    if !(no is .None) { answer(work.request, host.FAILED, .None, no); return }
+    work.bytes = objc.strong(bytes)
+    objc.on(BENCH.get().get(), objc.Once.v({ => run(work) }))
+}
+fn fetch(what: Work) needs { host.side.All, std.Unsafe } {
+    let (work, size, e): (Work, Option<objc.Id>, Option<objc.Id>) = (what, .None, .None)
+    let ignored: Option<objc.Id> = .None
+    let _ = apple.Foundation.get_resource_value_for_key_error(work.from.get(), mut size, apple.NSURLFileSizeKey(), mut ignored)
+    let no = large(apple.Foundation.unsigned_long_long_value(size))
+    if !(no is .None) { answer(work.request, host.FAILED, .None, no); return }
+    let d = apple.Foundation.data_with_contents_of_url_options_error(apple.NSData(), work.from.get(), apple.NSDataReadingMappedIfSafe, mut e)
+    if d is .None { answer(work.request, host.C.VeinOutcome(e), .None, said(e, objc.lit(c"the file cannot be read"))); return }
+    work.bytes = objc.strong(d)
+    objc.on(BENCH.get().get(), objc.Once.v({ => run(work) }))
+}
+fn said(e: Option<objc.Id>, other: Option<objc.Id>) -> Option<objc.Id> needs { host.side.All } { let w = apple.Foundation.localized_description(e); if w is .None { other } else { w } }
+fn run(work: Work) needs { host.side.All, std.Unsafe } { objc.pool({ => if work.shrinks { shrunk(work) } else { told(work) } }) }
+
+/// Whether a file, its path or the bytes; the most across and down, the format, its quality, where to.
+fn shrink(request: u32, args: host.Reader) needs { host.side.All, std.Unsafe } {
+    let a = args
+    let _ = host.C.VrBool(mut a)
+    let _ = host.C.VrData(mut a)
+    let (w, h, format) = (host.C.VrU32(mut a), host.C.VrU32(mut a), host.C.VrU32(mut a))
+    let quality = host.C.VrF32(mut a)
+    let path = host.C.VrStr(mut a)
+    let named = apple.Foundation.length(path) > 0
+    let to: Option<objc.Id> = if named { host.shared.system.files.file(path) } else { .None }
+    if named && to is .None { host.C.VeinAnswerWords(request, host.DENIED, outside(path)); return }
+    begin(Work { request, shrinks: true, limit_w: w, limit_h: h, format, quality, to: objc.strong(to), from: objc.strong(.None), bytes: objc.strong(.None) }, args)
+}
+fn shrunk(work: Work) needs { host.side.All, std.Unsafe } {
+    let (about, status) = (host.C.VeinBytes(), 0i32)
+    let why: Option<objc.Id> = .None
+    let made = smaller(work.bytes.get(), work, about, mut status, mut why)
+    if made is .None { answer(work.request, status, .None, why); return }
+    let to = work.to.get()
+    host.C.VwData(about, if to is .None { made } else { apple.Foundation.data(apple.NSData()) })
+    if to is .None { answer(work.request, host.DONE, about, .None); return }
+    let (body, said_of) = (objc.strong(made), objc.strong(about))
+    objc.on(host.shared.system.files.disk(), objc.Once.v({ => keep(work, body.get(), said_of.get()) }))
+}
+fn keep(work: Work, made: Option<objc.Id>, about: Option<objc.Id>) needs { host.side.All, std.Unsafe } {
+    let e: Option<objc.Id> = .None
+    let (to, files) = (work.to.get(), apple.Foundation.default_manager(apple.NSFileManager()))
+    let ok = apple.Foundation.create_directory_at_url_with_intermediate_directories_attributes_error(files, apple.Foundation.url_by_deleting_last_path_component(to), true, .None, mut e)
+        && apple.Foundation.write_to_url_options_error(made, to, apple.NSDataWritingAtomic, mut e)
+    if ok { answer(work.request, host.DONE, about, .None) } else { answer(work.request, host.C.VeinOutcome(e), about, said(e, objc.lit(c"the file cannot be written"))) }
+}
+
+/// Whether a file, its path or the bytes.
+fn kind(request: u32, args: host.Reader) needs { host.side.All, std.Unsafe } {
+    begin(Work { request, shrinks: false, limit_w: 0, limit_h: 0, format: 0, quality: 0.0, to: objc.strong(.None), from: objc.strong(.None), bytes: objc.strong(.None) }, args)
+}
+fn told(work: Work) needs { host.side.All, std.Unsafe } {
+    let why: Option<objc.Id> = .None
+    let s = see(work.bytes.get(), mut why)
+    if s.source is .None { answer(work.request, host.FAILED, .None, why); return }
+    let t = apple.UniformTypeIdentifiers.type_with_identifier(apple.UTType(), type_of(s))
+    let b = host.C.VeinBytes()
+    host.C.VwU32(b, s.w.to_u32())
+    host.C.VwU32(b, s.h.to_u32())
+    host.C.VwU32(b, s.frames.to_u32())
+    host.C.VwU32(b, if s.moves { 1 } else { 0 })
+    host.C.VwStr(b, or_empty(apple.UniformTypeIdentifiers.preferred_mime_type(t)))
+    host.C.VwStr(b, or_empty(apple.UniformTypeIdentifiers.preferred_filename_extension(t)))
+    answer(work.request, host.DONE, b, .None)
+}
+fn or_empty(s: Option<objc.Id>) -> Option<objc.Id> needs { host.side.All, std.Unsafe } { if s is .None { objc.lit(c"") } else { s } }

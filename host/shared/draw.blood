@@ -1,0 +1,499 @@
+/// The operations of a canvas (vein/canvas.blood) drawn with Core Graphics.
+namespace host.shared.draw
+
+const BEGIN: u32 = 16
+const MOVE: u32 = 17
+const LINE: u32 = 18
+const QUAD: u32 = 19
+const CUBIC: u32 = 20
+const ARC: u32 = 21
+const CLOSE: u32 = 22
+const RECT: u32 = 23
+const ROUND: u32 = 24
+const ELLIPSE: u32 = 25
+const FILL: u32 = 30
+const STROKE: u32 = 31
+const CLIP: u32 = 32
+const GRADIENT: u32 = 33
+const ERASE: u32 = 34
+const WIDTH: u32 = 40
+const CAP: u32 = 41
+const JOIN: u32 = 42
+const MITER: u32 = 43
+const DASH: u32 = 44
+const SAVE: u32 = 50
+const RESTORE: u32 = 51
+const TRANSLATE: u32 = 52
+const SCALE: u32 = 53
+const ROTATE: u32 = 54
+const TRANSFORM: u32 = 55
+const ALPHA: u32 = 56
+const SHADOW: u32 = 57
+const BLEND: u32 = 58
+const TEXT: u32 = 60
+const IMAGE: u32 = 61
+const GLYPH: u32 = 62
+
+/// Of operations whose shapes are layers of their own, which the canvas then does not draw.
+pub const KEPT: objc.Side<bool> = objc.side("shared.draw.kept")
+
+/// What a drawing off the main thread uses, which has the caches of colors, fonts and images: each is fetched there
+/// once, into `got`. Colors are those of one appearance. On the main thread `got` is nil, and everything is at hand. `scale` is the context's
+/// pixels for each point.
+@derive(Copy) struct Kit { got: objc.Strong, dark: bool, scale: f64 }
+const HERE: Kit = Kit { got: objc.strong(.None), dark: false, scale: 1.0 }
+fn away(k: Kit) -> bool { !(k.got.get() is .None) }
+
+const A_COLOR: u32 = 1
+const A_FONT: u32 = 2
+const A_FAMILY: u32 = 3
+const AN_IMAGE: u32 = 4
+/// What to fetch from the main thread.
+@derive(Copy) struct Want { kind: u32, color: host.Color, size: f32, weight: u32, mono: bool, name: objc.Strong }
+const NOTHING: Want = Want { kind: 0, color: host.Color { light: 0, dark: 0 }, size: 0.0, weight: 0, mono: false, name: objc.strong(.None) }
+
+fn fetch(k: Kit, key: Option<objc.Id>, w: Want) -> Option<objc.Id> needs { host.side.All, std.Unsafe } {
+    let has = host.shared.short.get(k.got.get(), key)
+    if has is .None {
+        let name = objc.strong(key)
+        apple.Dispatch.dispatch_sync(objc.main_queue(), objc.once(objc.Once.v({ => fill(k, name.get(), w) })))
+        has = host.shared.short.get(k.got.get(), key)
+    }
+    if has == host.shared.short.null() { .None } else { has }
+}
+fn fill(k: Kit, key: Option<objc.Id>, w: Want) needs { host.side.All, std.Unsafe } {
+    if w.kind == A_COLOR { host.side.draw.wearing(k.dark, objc.many(objc.Many.v({ => put(k, key_of(w.color), still(w.color)) }))); return }
+    put(k, key, if w.kind == A_FONT { host.shared.text.font(w.size, w.weight, w.mono) } else if w.kind == A_FAMILY { family(w.name.get(), w.size.to_f64()) } else { copy_of(image_named(w.name.get())) })
+}
+fn copy_of(o: Option<objc.Id>) -> Option<objc.Id> needs { host.side.All } { objc.own(apple.Foundation.copy(o)) }
+fn put(k: Kit, key: Option<objc.Id>, v: Option<objc.Id>) needs { host.side.All } { host.shared.short.put(k.got.get(), key, host.shared.short.some(v)) }
+fn key_of(c: host.Color) -> Option<objc.Id> needs { host.side.All } { apple.Foundation.number_with_unsigned_long_long(apple.NSNumber(), c.light.to_u64() << 32 | c.dark.to_u64()) }
+/// The color as it is now, which does not follow the appearance.
+fn still(c: host.Color) -> Option<objc.Id> needs { host.side.All, std.Unsafe } {
+    let v = host.shared.text.resolve(c)
+    if v is .None { .None } else { apple.Kit.color_with_cg_color(host.side.kinds.color(), apple.Kit.cg_color(v)) }
+}
+
+fn hue(k: Kit, c: host.Color) -> Option<objc.Id> needs { host.side.All, std.Unsafe } {
+    let color = if !away(k) { host.shared.text.resolve(c) } else { fetch(k, key_of(c), Want { kind: A_COLOR, color: c, ..NOTHING }) }
+    if color is .None { .None } else { objc.hold(apple.Kit.cg_color(color)) }
+}
+fn ink(k: Kit, c: host.Color) -> Option<objc.Id> needs { host.side.All, std.Unsafe } {
+    let color = hue(k, c)
+    if color is .None { apple.Kit.cg_color(apple.Kit.clear_color(host.side.kinds.color())) } else { color }
+}
+fn font(k: Kit, size: f32, weight: u32, mono: bool) -> Option<objc.Id> needs { host.side.All, std.Unsafe } {
+    if !away(k) { return host.shared.text.font(size, weight, mono) }
+    fetch(k, objc.ns("font $size $weight $mono"), Want { kind: A_FONT, size, weight, mono, ..NOTHING })
+}
+
+// ---- Paths
+
+fn num(mut r: host.Reader) -> f64 needs { host.side.All, std.Unsafe } { host.shared.plug.float(mut r).to_f64() }
+fn nums(mut r: host.Reader, n: u64) -> [f64; 6] needs { host.side.All, std.Unsafe } {
+    let f: [f64; 6] = [0.0; 6]
+    for i in 0..n { f[i] = num(mut r) }
+    f
+}
+fn point(x: f64, y: f64) -> objc.Point { objc.Point { x, y } }
+fn rect(x: f64, y: f64, w: f64, h: f64) -> objc.Rect { objc.Rect { x, y, w, h } }
+
+/// Whether a shape drawn in one call is filled rather than stroked.
+fn filled(op: u32) -> bool { op == 2 || op == 5 }
+/// The path of a shape drawn in one call (ops 1..6), for the caller to release.
+fn one_call(op: u32, f: [f64; 6]) -> Option<objc.Id> needs { host.side.All } {
+    let p = apple.CoreGraphics.CGPathCreateMutable()
+    if op == 1 { apple.CoreGraphics.CGPathMoveToPoint(p, .None, f[1], f[2]); apple.CoreGraphics.CGPathAddLineToPoint(p, .None, f[3], f[4]) }
+    else if op == 2 { apple.CoreGraphics.CGPathAddEllipseInRect(p, .None, rect(f[1] - f[0], f[2] - f[0], f[0] * 2.0, f[0] * 2.0)) }
+    else if op == 3 {
+        let mid = (f[2] + f[4]) / 2.0
+        apple.CoreGraphics.CGPathMoveToPoint(p, .None, f[1], f[2])
+        apple.CoreGraphics.CGPathAddCurveToPoint(p, .None, f[1], mid, f[3], mid, f[3], f[4])
+    } else if op == 4 {
+        if f[4] > f[3] { apple.CoreGraphics.CGPathAddArc(p, .None, f[1], f[2], f[5], (f[3] - 0.25) * 2.0 * host.shared.short.PI, (f[4] - 0.25) * 2.0 * host.shared.short.PI, false) }
+    } else if op == 5 {
+        let r = f[0].min(f[3].min(f[4]) / 2.0).max(0.0)
+        apple.CoreGraphics.CGPathAddRoundedRect(p, .None, rect(f[1], f[2], f[3].max(0.0), f[4].max(0.0)), r, r)
+    } else if op == 6 {
+        let r = (f[3] - f[1]).abs().min((f[4] - f[2]).abs()).min(6.0)
+        apple.CoreGraphics.CGPathMoveToPoint(p, .None, f[1], f[2])
+        apple.CoreGraphics.CGPathAddArcToPoint(p, .None, f[3], f[2], f[3], f[4], r)
+        apple.CoreGraphics.CGPathAddLineToPoint(p, .None, f[3], f[4])
+    }
+    p
+}
+/// Draws one of them straight into the context.
+fn draw_one(k: Kit, ctx: Option<objc.Id>, op: u32, c: host.Color, f: [f64; 6]) needs { host.side.All, std.Unsafe } {
+    let color = ink(k, c)
+    if filled(op) { apple.CoreGraphics.CGContextSetFillColorWithColor(ctx, color) }
+    else { apple.CoreGraphics.CGContextSetStrokeColorWithColor(ctx, color); apple.CoreGraphics.CGContextSetLineWidth(ctx, f[0]) }
+    if op == 1 {
+        apple.CoreGraphics.CGContextMoveToPoint(ctx, f[1], f[2])
+        apple.CoreGraphics.CGContextAddLineToPoint(ctx, f[3], f[4])
+        apple.CoreGraphics.CGContextStrokePath(ctx)
+    } else if op == 2 { apple.CoreGraphics.CGContextFillEllipseInRect(ctx, rect(f[1] - f[0], f[2] - f[0], f[0] * 2.0, f[0] * 2.0)) }
+    else if op == 5 && f[0] <= 0.0 { apple.CoreGraphics.CGContextFillRect(ctx, rect(f[1], f[2], f[3].max(0.0), f[4].max(0.0))) }
+    else {
+        let p = one_call(op, f)
+        apple.CoreGraphics.CGContextAddPath(ctx, p)
+        if filled(op) { apple.CoreGraphics.CGContextFillPath(ctx) } else { apple.CoreGraphics.CGContextStrokePath(ctx) }
+        apple.CoreGraphics.CGPathRelease(p)
+    }
+}
+
+/// Adds a path operation to `p`, transformed by `m`; false when `op` is not one.
+fn path_op(p: Option<objc.Id>, op: u32, mut r: host.Reader, m: objc.Affine) -> bool needs { host.side.All, std.Unsafe } {
+    if op < MOVE || op > ELLIPSE { return false }
+    let by: [objc.Affine; 1] = [m]
+    let empty = apple.CoreGraphics.CGPathIsEmpty(p)
+    if op == MOVE || op == LINE {
+        let (x, y) = (num(mut r), num(mut r))
+        if op == MOVE || empty { apple.CoreGraphics.CGPathMoveToPoint(p, .Some(by[0..1]), x, y) } else { apple.CoreGraphics.CGPathAddLineToPoint(p, .Some(by[0..1]), x, y) }
+    } else if op == QUAD {
+        let f = nums(mut r, 4)
+        if empty { apple.CoreGraphics.CGPathMoveToPoint(p, .Some(by[0..1]), f[0], f[1]) }
+        apple.CoreGraphics.CGPathAddQuadCurveToPoint(p, .Some(by[0..1]), f[0], f[1], f[2], f[3])
+    } else if op == CUBIC {
+        let f = nums(mut r, 6)
+        if empty { apple.CoreGraphics.CGPathMoveToPoint(p, .Some(by[0..1]), f[0], f[1]) }
+        apple.CoreGraphics.CGPathAddCurveToPoint(p, .Some(by[0..1]), f[0], f[1], f[2], f[3], f[4], f[5])
+    } else if op == ARC {
+        let f = nums(mut r, 5)
+        let back = host.shared.plug.flag(mut r)
+        if f[2] > 0.0 { apple.CoreGraphics.CGPathAddArc(p, .Some(by[0..1]), f[0], f[1], f[2], f[3], f[4], back) }
+    } else if op == CLOSE { if !empty { apple.CoreGraphics.CGPathCloseSubpath(p) } }
+    else if op == RECT {
+        let f = nums(mut r, 4)
+        apple.CoreGraphics.CGPathAddRect(p, .Some(by[0..1]), apple.CoreGraphics.CGRectStandardize(rect(f[0], f[1], f[2], f[3])))
+    } else if op == ROUND {
+        let f = nums(mut r, 5)
+        let box = apple.CoreGraphics.CGRectStandardize(rect(f[0], f[1], f[2], f[3]))
+        let radius = f[4].min(box.w.min(box.h) / 2.0).max(0.0)
+        apple.CoreGraphics.CGPathAddRoundedRect(p, .Some(by[0..1]), box, radius, radius)
+    } else {
+        let f = nums(mut r, 4)
+        apple.CoreGraphics.CGPathAddEllipseInRect(p, .Some(by[0..1]), rect(f[0] - f[2], f[1] - f[3], f[2] * 2.0, f[3] * 2.0))
+    }
+    true
+}
+
+// ---- Drawing a canvas
+
+fn gradient(k: Kit, mut r: host.Reader) -> Option<objc.Id> needs { host.side.All, std.Unsafe } {
+    let n = host.shared.plug.int(mut r).to_u64()
+    if n > 64 { n = 64 }
+    if n == 0 { return .None }
+    let colors = host.shared.short.array()
+    let at: [f64; 64] = [0.0; 64]
+    for i in 0..n { host.shared.short.push(colors, ink(k, host.shared.plug.color(mut r))); at[i] = num(mut r) }
+    if n == 1 { host.shared.short.push(colors, host.shared.short.at(colors, 0)); at[1] = 1.0; n = 2 }
+    objc.own(apple.CoreGraphics.CGGradientCreateWithColors(.None, colors, .Some(at[0..n])))
+}
+
+fn line_of(s: Option<objc.Id>, attrs: Option<objc.Id>) -> Option<objc.Id> needs { host.side.All } {
+    objc.own(apple.CoreText.CTLineCreateWithAttributedString(objc.own(apple.Foundation.init_with_string_attributes(objc.alloc(apple.NSAttributedString()), s, attrs))))
+}
+fn draw_text(k: Kit, ctx: Option<objc.Id>, mut r: host.Reader) needs { host.side.All, std.Unsafe } {
+    let color = host.shared.plug.color(mut r)
+    let (x, y, size) = (num(mut r), num(mut r), host.shared.plug.float(mut r))
+    let (weight, mono, align) = (host.shared.plug.int(mut r), host.shared.plug.int(mut r), host.shared.plug.int(mut r))
+    let max = num(mut r)
+    let s = host.shared.plug.text(mut r)
+    if apple.Foundation.length(s) == 0 { return }
+    let attrs = host.shared.short.dict()
+    host.shared.short.put(attrs, apple.kCTFontAttributeName(), font(k, size, weight, mono != 0))
+    host.shared.short.put(attrs, apple.kCTForegroundColorAttributeName(), ink(k, color))
+    let line = line_of(s, attrs)
+    let (up, down, lead): (f64, f64, f64) = (0.0, 0.0, 0.0)
+    let w = apple.CoreText.CTLineGetTypographicBounds(line, mut up, mut down, mut lead)
+    if max > 0.0 && w > max {
+        let cut = objc.own(apple.CoreText.CTLineCreateTruncatedLine(line, max, apple.kCTLineTruncationEnd, line_of(objc.lit(c"…"), attrs)))
+        if !(cut is .None) { line = cut; w = apple.CoreText.CTLineGetTypographicBounds(line, mut up, mut down, mut lead) }
+    }
+    if align == 1 { x -= w / 2.0 } else if align == 2 { x -= w }
+    apple.CoreGraphics.CGContextSaveGState(ctx)
+    apple.CoreGraphics.CGContextSetTextMatrix(ctx, objc.Affine { a: 1.0, b: 0.0, c: 0.0, d: -1.0, tx: 0.0, ty: 0.0 })
+    apple.CoreGraphics.CGContextSetTextPosition(ctx, x, y + up)
+    apple.CoreText.CTLineDraw(line, ctx)
+    apple.CoreGraphics.CGContextRestoreGState(ctx)
+}
+
+const FAMILIES: objc.Fixed<objc.Strong> = objc.fixed("shared.draw.families")
+const IMAGES: objc.Fixed<objc.Strong> = objc.fixed("shared.draw.images")
+fn cache(of: objc.Fixed<objc.Strong>) -> Option<objc.Id> needs { host.side.All, std.Unsafe } {
+    if of.get().get() is .None { of.set(objc.strong(objc.make(apple.NSCache()))) }
+    of.get().get()
+}
+fn family(name: Option<objc.Id>, size: f64) -> Option<objc.Id> needs { host.side.All, std.Unsafe } {
+    let d = objc.own(apple.CoreText.CTFontDescriptorCreateWithAttributes(apple.Foundation.dictionary_with_object_for_key(apple.NSDictionary(), name, apple.kCTFontFamilyNameAttribute())))
+    objc.own(apple.CoreText.CTFontCreateWithFontDescriptor(d, size, .None))
+}
+/// A family's font at `size`. A cache may let go of it at any time, so the caller's pool holds it, too.
+fn family_font(k: Kit, name: Option<objc.Id>, size: f32) -> Option<objc.Id> needs { host.side.All, std.Unsafe } {
+    let key = objc.ns("family ${objc.words(name)} $size")
+    if away(k) { return fetch(k, key, Want { kind: A_FAMILY, size, name: objc.strong(name), ..NOTHING }) }
+    let got = objc.hold(apple.Foundation.object_for_key(cache(FAMILIES), key))
+    if got is .None {
+        got = family(name, size.to_f64())
+        if !(got is .None) { apple.Foundation.set_object_for_key(cache(FAMILIES), got, key) }
+    }
+    got
+}
+/// The glyph of one character; 0 when the font has none.
+fn glyph_of(f: Option<objc.Id>, name: Option<objc.Id>, n: u64) -> u16 needs { host.side.All, std.Unsafe } {
+    let u: [u16; 2] = [apple.Foundation.character_at_index(name, 0), if n == 2 { apple.Foundation.character_at_index(name, 1) } else { 0 }]
+    let glyphs = Vec.filled(2, 0u16)
+    if apple.CoreText.CTFontGetGlyphsForCharacters(f, .Some(u[0..n]), mut glyphs, n.to_i64()) { glyphs[0] } else { 0 }
+}
+/// One glyph, by its character or its name.
+fn draw_glyph(k: Kit, ctx: Option<objc.Id>, mut r: host.Reader) needs { host.side.All, std.Unsafe } {
+    let color = host.shared.plug.color(mut r)
+    let (x, y, size) = (num(mut r), num(mut r), host.shared.plug.float(mut r))
+    let from_ = host.shared.plug.text(mut r)
+    let name = host.shared.plug.text(mut r)
+    let n = apple.Foundation.length(name)
+    if n == 0 || apple.Foundation.length(from_) == 0 || !(size > 0.0) { return }
+    let font = family_font(k, from_, size)
+    if font is .None { return }
+    let g: u16 = 0
+    if n <= 2 && apple.Foundation.range_of_composed_character_sequence_at_index(name, 0).len == n {
+        g = glyph_of(font, name, n)
+        if g == 0 {
+            // The system's, for a character the family lacks.
+            let other = objc.own(apple.CoreText.CTFontCreateForString(font, name, objc.Range { at: 0, len: n }))
+            if !(other is .None) { g = glyph_of(other, name, n); if g != 0 { font = other } }
+        }
+    }
+    if g == 0 { g = apple.CoreText.CTFontGetGlyphWithName(font, name) }
+    if g == 0 { return }
+    apple.CoreGraphics.CGContextSaveGState(ctx)
+    apple.CoreGraphics.CGContextSetFillColorWithColor(ctx, ink(k, color))
+    apple.CoreGraphics.CGContextTranslateCTM(ctx, x, y)
+    apple.CoreGraphics.CGContextScaleCTM(ctx, 1.0, -1.0)
+    apple.CoreGraphics.CGContextSetTextMatrix(ctx, PLAIN)
+    let one: [u16; 1] = [g]
+    let zero: [objc.Point; 1] = [point(0.0, 0.0)]
+    apple.CoreText.CTFontDrawGlyphs(font, .Some(one[0..1]), .Some(zero[0..1]), 1, ctx)
+    apple.CoreGraphics.CGContextRestoreGState(ctx)
+}
+
+pub fn image_named(name: Option<objc.Id>) -> Option<objc.Id> needs { host.side.All, std.Unsafe } {
+    let got = objc.hold(apple.Foundation.object_for_key(cache(IMAGES), name))
+    if !(got is .None) { return got }
+    if apple.Foundation.has_prefix(name, objc.lit(c"sf:")) { got = host.side.draw.symbol(apple.Foundation.substring_from_index(name, 3)) }
+    else if apple.Foundation.has_prefix(name, objc.lit(c"/")) { got = host.side.draw.file(name) }
+    else { got = host.side.draw.named(name) }
+    if !(got is .None) { apple.Foundation.set_object_for_key(cache(IMAGES), got, name) }
+    got
+}
+fn draw_image(k: Kit, ctx: Option<objc.Id>, mut r: host.Reader) needs { host.side.All, std.Unsafe } {
+    let f = nums(mut r, 4)
+    let name = host.shared.plug.text(mut r)
+    let image = if away(k) { fetch(k, apple.Foundation.string_by_appending_string(objc.lit(c"image "), name), Want { kind: AN_IMAGE, name: objc.strong(name), ..NOTHING }) } else { image_named(name) }
+    if image is .None { return }
+    let to = rect(f[0], f[1], f[2], f[3])
+    // Only the shape of a symbol counts: drawn as it is, it is black in dark mode, too.
+    let shape = host.side.draw.is_shape(image)
+    if shape { apple.CoreGraphics.CGContextBeginTransparencyLayerWithRect(ctx, to, .None) }
+    host.side.draw.image(ctx, image, to)
+    if shape {
+        apple.CoreGraphics.CGContextSetBlendMode(ctx, apple.kCGBlendModeSourceIn)
+        apple.CoreGraphics.CGContextSetFillColorWithColor(ctx, ink(k, host.Color { light: 1, dark: 1 })) // `LABEL` in vein/types.blood
+        apple.CoreGraphics.CGContextFillRect(ctx, to)
+        apple.CoreGraphics.CGContextEndTransparencyLayer(ctx)
+    }
+}
+
+const PLAIN: objc.Affine = objc.Affine { a: 1.0, b: 0.0, c: 0.0, d: 1.0, tx: 0.0, ty: 0.0 }
+/// Gives the context `path`, which was built in the space of transform `m`, now that the context's transform is `m` too.
+fn use_path(ctx: Option<objc.Id>, path: Option<objc.Id>, m: objc.Affine) needs { host.side.All } {
+    if m == PLAIN { apple.CoreGraphics.CGContextAddPath(ctx, path); return }
+    let back: [objc.Affine; 1] = [apple.CoreGraphics.CGAffineTransformInvert(m)]
+    let local = apple.CoreGraphics.CGPathCreateCopyByTransformingPath(path, .Some(back[0..1]))
+    if !(local is .None) { apple.CoreGraphics.CGContextAddPath(ctx, local); apple.CoreGraphics.CGPathRelease(local) }
+}
+
+/// Counts a canvas, chart or shader really drawn, which shows that a benchmark is not skipping the work.
+pub fn count() needs { host.side.All, std.Unsafe } { host.shared.loop.count_drawn() }
+
+/// Canvas commands, y down.
+pub fn draw(ctx: Option<objc.Id>, ops: Option<objc.Id>) needs { host.side.All, std.Unsafe } { draw_with(HERE, ctx, ops) }
+fn draw_with(k: Kit, ctx: Option<objc.Id>, ops: Option<objc.Id>) needs { host.side.All, std.Unsafe } {
+    if !(KEPT.find(ops) is .None) { return }
+    if !away(k) { count() }
+    let at = apple.Foundation.bytes(ops)
+    let r = host.Reader { at, end: at + apple.Foundation.length(ops) }
+    let path = apple.CoreGraphics.CGPathCreateMutable()
+    let m = PLAIN
+    let saved: Vec<objc.Affine> = []
+    apple.CoreGraphics.CGContextSaveGState(ctx)
+    let run = false // among shapes drawn in one call, which share a state of their own
+    while r.at + 4 <= r.end {
+        let op = host.shared.plug.int(mut r)
+        let one = op >= 1 && op <= 6
+        if run != one {
+            run = one
+            if run {
+                apple.CoreGraphics.CGContextSaveGState(ctx)
+                apple.CoreGraphics.CGContextSetLineCap(ctx, apple.kCGLineCapRound)
+                apple.CoreGraphics.CGContextSetLineJoin(ctx, apple.kCGLineJoinMiter)
+                apple.CoreGraphics.CGContextSetLineDash(ctx, 0.0, .None, 0)
+            } else { apple.CoreGraphics.CGContextRestoreGState(ctx) }
+        }
+        if one {
+            let c = host.shared.plug.color(mut r)
+            draw_one(k, ctx, op, c, nums(mut r, if op == 4 { 6 } else { 5 }))
+            continue
+        }
+        if path_op(path, op, mut r, m) { continue }
+        match op {
+            16 => { apple.CoreGraphics.CGPathRelease(path); path = apple.CoreGraphics.CGPathCreateMutable() } // BEGIN
+            30 => { // FILL
+                let c = host.shared.plug.color(mut r)
+                let even = host.shared.plug.flag(mut r)
+                use_path(ctx, path, m)
+                apple.CoreGraphics.CGContextSetFillColorWithColor(ctx, ink(k, c))
+                if even { apple.CoreGraphics.CGContextEOFillPath(ctx) } else { apple.CoreGraphics.CGContextFillPath(ctx) }
+            }
+            31 => { // STROKE
+                use_path(ctx, path, m)
+                apple.CoreGraphics.CGContextSetStrokeColorWithColor(ctx, ink(k, host.shared.plug.color(mut r)))
+                apple.CoreGraphics.CGContextStrokePath(ctx)
+            }
+            32 => { use_path(ctx, path, m); if host.shared.plug.flag(mut r) { apple.CoreGraphics.CGContextEOClip(ctx) } else { apple.CoreGraphics.CGContextClip(ctx) } } // CLIP
+            33 => { // GRADIENT
+                let stroke = host.shared.plug.flag(mut r)
+                let kind = host.shared.plug.int(mut r)
+                let f = nums(mut r, 4)
+                let g = gradient(k, mut r)
+                if g is .None { continue }
+                apple.CoreGraphics.CGContextSaveGState(ctx)
+                use_path(ctx, path, m)
+                if stroke { apple.CoreGraphics.CGContextReplacePathWithStrokedPath(ctx) }
+                if !apple.CoreGraphics.CGContextIsPathEmpty(ctx) {
+                    apple.CoreGraphics.CGContextClip(ctx)
+                    let from_ = point(f[0], f[1])
+                    if kind == 0 { apple.CoreGraphics.CGContextDrawLinearGradient(ctx, g, from_, point(f[2], f[3]), apple.kCGGradientDrawsBeforeStartLocation | apple.kCGGradientDrawsAfterEndLocation) }
+                    else if kind == 1 { apple.CoreGraphics.CGContextDrawRadialGradient(ctx, g, from_, 0.0, from_, f[2], apple.kCGGradientDrawsAfterEndLocation) }
+                    else { apple.CoreGraphics.CGContextDrawConicGradient(ctx, g, from_, f[2]) }
+                }
+                apple.CoreGraphics.CGContextRestoreGState(ctx)
+            }
+            34 => { let f = nums(mut r, 4); apple.CoreGraphics.CGContextClearRect(ctx, rect(f[0], f[1], f[2], f[3])) } // ERASE
+            40 => apple.CoreGraphics.CGContextSetLineWidth(ctx, num(mut r)) // WIDTH
+            41 => apple.CoreGraphics.CGContextSetLineCap(ctx, two(host.shared.plug.int(mut r)).to_i32()) // CAP
+            42 => apple.CoreGraphics.CGContextSetLineJoin(ctx, two(host.shared.plug.int(mut r)).to_i32()) // JOIN
+            43 => apple.CoreGraphics.CGContextSetMiterLimit(ctx, num(mut r)) // MITER
+            44 => { // DASH
+                let phase = num(mut r)
+                let n = host.shared.plug.int(mut r).to_u64()
+                if n > 32 { n = 32 }
+                let all: [f64; 32] = [0.0; 32]
+                for i in 0..n { all[i] = num(mut r) }
+                if n > 0 { apple.CoreGraphics.CGContextSetLineDash(ctx, phase, .Some(all[0..n]), n) } else { apple.CoreGraphics.CGContextSetLineDash(ctx, phase, .None, 0) }
+            }
+            50 => { apple.CoreGraphics.CGContextSaveGState(ctx); saved.push(m) } // SAVE
+            51 => if saved.len() > 0 { apple.CoreGraphics.CGContextRestoreGState(ctx); m = saved.pop() ?? PLAIN } // RESTORE
+            52 => { // TRANSLATE
+                let (x, y) = (num(mut r), num(mut r))
+                apple.CoreGraphics.CGContextTranslateCTM(ctx, x, y)
+                m = apple.CoreGraphics.CGAffineTransformTranslate(m, x, y)
+            }
+            53 => { // SCALE
+                let (x, y) = (num(mut r), num(mut r))
+                apple.CoreGraphics.CGContextScaleCTM(ctx, x, y)
+                m = apple.CoreGraphics.CGAffineTransformScale(m, x, y)
+            }
+            54 => { // ROTATE
+                let a = num(mut r)
+                apple.CoreGraphics.CGContextRotateCTM(ctx, a)
+                m = apple.CoreGraphics.CGAffineTransformRotate(m, a)
+            }
+            55 => { // TRANSFORM
+                let f = nums(mut r, 6)
+                let t = objc.Affine { a: f[0], b: f[1], c: f[2], d: f[3], tx: f[4], ty: f[5] }
+                apple.CoreGraphics.CGContextConcatCTM(ctx, t)
+                m = apple.CoreGraphics.CGAffineTransformConcat(t, m)
+            }
+            56 => apple.CoreGraphics.CGContextSetAlpha(ctx, num(mut r).min(1.0).max(0.0)) // ALPHA
+            57 => { // SHADOW
+                let c = host.shared.plug.color(mut r)
+                let (x, y, blur) = (num(mut r), num(mut r), num(mut r))
+                // Offsets are in the context's own space, which is y up in a bitmap and y down in a layer, and a bitmap's is its pixels.
+                if away(k) { y = -y }
+                let s = if away(k) { k.scale } else { 1.0 }
+                apple.CoreGraphics.CGContextSetShadowWithColor(ctx, objc.Size { w: x * s, h: y * s }, blur / 2.0 * s, hue(k, c))
+            }
+            58 => { let b = host.shared.plug.int(mut r).to_i32(); apple.CoreGraphics.CGContextSetBlendMode(ctx, if b < 0 || b > apple.kCGBlendModePlusLighter { apple.kCGBlendModePlusLighter } else { b }) } // BLEND
+            60 => draw_text(k, ctx, mut r) // TEXT
+            61 => draw_image(k, ctx, mut r) // IMAGE
+            62 => draw_glyph(k, ctx, mut r) // GLYPH
+            _ => { r.at = r.end } // unknown: stop rather than misread the rest
+        }
+    }
+    if run { apple.CoreGraphics.CGContextRestoreGState(ctx) }
+    for i in 0..saved.len() { apple.CoreGraphics.CGContextRestoreGState(ctx) }
+    apple.CoreGraphics.CGContextRestoreGState(ctx)
+    apple.CoreGraphics.CGPathRelease(path)
+}
+fn two(n: u32) -> u32 { if n > 2 { 2 } else { n } }
+
+@export("VeinDrawAway") pub fn draw_away_c(ctx: Option<objc.Id>, ops: Option<objc.Id>, h: u64, scale: f64, dark: bool) { provide { std.Unsafe } { provide { host.side.All } { draw_away(ctx, ops, h, scale, dark) } } }
+/// Draws into a bitmap from another thread, while the main thread is free to answer: `scale` pixels a point, y up as
+/// Core Graphics makes it, and `h` pixels high.
+pub fn draw_away(ctx: Option<objc.Id>, ops: Option<objc.Id>, h: u64, scale: f64, dark: bool) needs { host.side.All, std.Unsafe } {
+    let k = Kit { got: objc.strong(host.shared.short.dict()), dark, scale }
+    apple.CoreGraphics.CGContextTranslateCTM(ctx, 0.0, h.to_f64())
+    apple.CoreGraphics.CGContextScaleCTM(ctx, scale, -scale)
+    let (to, what) = (objc.strong(ctx), objc.strong(ops))
+    host.side.draw.wearing(dark, objc.many(objc.Many.v({ => draw_with(k, to.get(), what.get()) })))
+}
+
+// ---- Shapes kept as layers, for `morph`
+
+/// A shape as the settings of a shape layer.
+@derive(Copy) pub struct Shape { pub path: Option<objc.Id>, pub fill: bool, pub even: bool, pub color: host.Color, pub width: f64, pub cap: Option<objc.Id>, pub join: Option<objc.Id>, pub miter: f64, pub dash: Option<objc.Id>, pub phase: f64 }
+
+fn cap_name(n: u32) -> Option<objc.Id> needs { host.side.All, std.Unsafe } { if n == 0 { apple.kCALineCapButt() } else if n == 1 { apple.kCALineCapRound() } else { apple.kCALineCapSquare() } }
+fn join_name(n: u32) -> Option<objc.Id> needs { host.side.All, std.Unsafe } { if n == 0 { apple.kCALineJoinMiter() } else if n == 1 { apple.kCALineJoinRound() } else { apple.kCALineJoinBevel() } }
+
+/// A canvas made only of paths that are filled or stroked with plain colors; nothing when it has anything else.
+pub fn simple_shapes(ops: Option<objc.Id>) -> Option<Vec<Shape>> needs { host.side.All, std.Unsafe } {
+    let at = apple.Foundation.bytes(ops)
+    let r = host.Reader { at, end: at + apple.Foundation.length(ops) }
+    let out: Vec<Shape> = []
+    let path = objc.own(apple.CoreGraphics.CGPathCreateMutable())
+    let (width, miter, phase): (f64, f64, f64) = (1.0, 10.0, 0.0)
+    let (cap, join): (u32, u32) = (0, 0)
+    let dash: Option<objc.Id> = .None
+    while r.at + 4 <= r.end {
+        let op = host.shared.plug.int(mut r)
+        if op >= 1 && op <= 6 {
+            let color = host.shared.plug.color(mut r)
+            let f = nums(mut r, if op == 4 { 6 } else { 5 })
+            out.push(Shape { path: objc.own(one_call(op, f)), fill: filled(op), even: false, color, width: f[0], cap: cap_name(1), join: join_name(0), miter: 10.0, dash: .None, phase: 0.0 })
+            continue
+        }
+        if path_op(path, op, mut r, PLAIN) { continue }
+        if op == BEGIN { path = objc.own(apple.CoreGraphics.CGPathCreateMutable()) }
+        else if op == FILL || op == STROKE {
+            let color = host.shared.plug.color(mut r)
+            let even = op == FILL && host.shared.plug.flag(mut r)
+            out.push(Shape { path: objc.own(apple.CoreGraphics.CGPathCreateCopy(path)), fill: op == FILL, even, color, width, cap: cap_name(cap), join: join_name(join), miter, dash, phase })
+        }
+        else if op == WIDTH { width = num(mut r) }
+        else if op == CAP { cap = two(host.shared.plug.int(mut r)) }
+        else if op == JOIN { join = two(host.shared.plug.int(mut r)) }
+        else if op == MITER { miter = num(mut r) }
+        else if op == DASH {
+            phase = num(mut r)
+            let n = host.shared.plug.int(mut r)
+            if n > 32 { n = 32 }
+            dash = .None
+            if n > 0 { dash = host.shared.short.array() }
+            for i in 0..n { host.shared.short.push(dash, host.shared.short.num(num(mut r))) }
+        }
+        else { return .None }
+    }
+    .Some(out)
+}

@@ -1,0 +1,520 @@
+/// Layout of containers whose children, or which themselves, have a `Flex`: growing and shrinking,
+/// margins, wrapping, baselines, grids and pinned children. The common case never comes here.
+namespace vein
+
+/// Size along the parent (`main`) and across it, for a row or a column.
+priv fn along(row: bool, w: f32, h: f32) -> f32 { if row { w } else { h } }
+priv fn lead_of(row: bool, m: Insets) -> f32 { if row { m.l } else { m.t } }
+priv fn around(row: bool, m: Insets) -> f32 { if row { m.l + m.r } else { m.t + m.b } }
+
+/// `lay` with this node's own `Flex` applied: shares of the parent, shape and greatest height.
+priv fn lay_in(mut f: Frame, mut c: Sizes, k: u64, env: Env, aw: f32, ah: f32, ew: f32, eh: f32, fin: bool) needs { Measure } {
+    let x = f.flex_of(k)
+    let w = ew
+    let h = eh
+    let most = ah
+    if x.aspect > 0.0 {
+        if w < 0.0 { w = exact(f.nodes[k].style.w) }
+        if h < 0.0 { h = exact(f.nodes[k].style.h) }
+        if w < 0.0 && h < 0.0 && limited(aw) { w = bound(aw, f.nodes[k].style.min_w, f.nodes[k].style.max_w) }
+        if w >= 0.0 && h < 0.0 { h = w / x.aspect } else if h >= 0.0 && w < 0.0 { w = h * x.aspect }
+    }
+    if h < 0.0 && x.max_h < 100000.0 {
+        most = std.f32.min(ah, x.max_h)
+        lay(mut f, mut c, k, env, aw, most, w, h, false)
+        if f.nodes[k].h >= x.max_h { h = x.max_h }
+    }
+    lay(mut f, mut c, k, env, aw, most, w, h, fin)
+}
+
+/// Whether a child of `i` takes the room that is left along it.
+priv fn filled(f: Frame, i: u64, row: bool) -> bool {
+    let end = f.nodes[i].end.to_u64()
+    let k = i + 1
+    while k < end {
+        if in_flow(f, k) && (if row { f.nodes[k].style.w } else { f.nodes[k].style.h }) is .Fill { return true }
+        k = f.nodes[k].end.to_u64()
+    }
+    false
+}
+priv fn in_flow(f: Frame, k: u64) -> bool { f.nodes[k].kind < K_FLOATING && !f.flex_of(k).absolute }
+
+pub fn lay_loose(mut f: Frame, mut c: Sizes, i: u64, env: Env, iw: f32, ih: f32, w_known: bool, h_known: bool, fin: bool) -> (f32, f32) needs { Measure } {
+    let own = f.flex_of(i)
+    if own.cols > 0 || own.col_min > 0.0 { return lay_grid(mut f, mut c, i, env, iw, ih, own, fin) }
+    if own.grid != 0 { return lay_tracks(mut f, mut c, i, env, iw, ih, own, w_known, h_known, fin) }
+    let row = f.nodes[i].flow is .Row
+    let inner = if row { iw } else { ih }
+    // One with a child that fills shares out what it is offered, also when its own size is not known yet.
+    let w_known = w_known || row && !own.wrap && limited(iw) && filled(f, i, true)
+    let h_known = h_known || !row && !own.wrap && limited(ih) && filled(f, i, false)
+    let known = if row { w_known } else { h_known }
+    split(mut f, mut c, i, env, iw, ih, own.wrap && limited(inner), known)
+    if !fin || !own.wrap || own.lines is .Start {
+        let (long, deep, _) = lay_lines(mut f, mut c, i, env, iw, ih, w_known, h_known, own, 0.0, fin)
+        return if row { (long, deep) } else { (deep, long) }
+    }
+    // How the lines share the room across is known once all of them are measured.
+    let (_, need, n) = lay_lines(mut f, mut c, i, env, iw, ih, w_known, h_known, own, 0.0, false)
+    let s = f.nodes[i].style
+    let across = if row { if h_known { ih } else { s.min_h - s.pad.t - s.pad.b } } else if w_known { iw } else { s.min_w - s.pad.l - s.pad.r }
+    let room = if limited(across) { std.f32.max(across - need, 0.0) } else { 0.0 }
+    let more = if own.lines is .Stretch && n > 0 { room / n.to_f32() } else { 0.0 }
+    let (long, _, _) = lay_lines(mut f, mut c, i, env, iw, ih, w_known, h_known, own, more, true)
+    let (top, gap) = spread(own.lines, room, n)
+    set_lines(mut f, i, top, own.line_gap + gap)
+    if row { (long, need + room) } else { (need + room, long) }
+}
+
+/// Each line shares out its room, then finds how far it goes across, and `more` beyond that. Answers the longest,
+/// how far all go across, and how many there are. When they share the room across, `y` keeps how deep each is.
+priv fn lay_lines(mut f: Frame, mut c: Sizes, i: u64, env: Env, iw: f32, ih: f32, w_known: bool, h_known: bool, own: Flex, more: f32, fin: bool) -> (f32, f32, u64) needs { Measure } {
+    let row = f.nodes[i].flow is .Row
+    let inner = if row { iw } else { ih }
+    let known = if row { w_known } else { h_known }
+    let end = f.nodes[i].end.to_u64()
+    let long: f32 = 0.0
+    let deep: f32 = 0.0
+    let line: u32 = 0
+    let n: u64 = 0
+    let k = i + 1
+    while k < end {
+        line = f.nodes[k].line
+        let stop = k
+        while stop < end && (!in_flow(f, stop) || f.nodes[stop].line == line) { stop = f.nodes[stop].end.to_u64() }
+        if known || inner < HUGE { share(mut f, k, stop, row, inner, f.nodes[i].style.gap, known) }
+        let (used, tall) = cross(mut f, mut c, i, k, stop, env, iw, ih, w_known, h_known, own.wrap, more, fin)
+        long = std.f32.max(long, used)
+        deep += tall + (if line > 0 { own.line_gap } else { 0.0 })
+        if fin && own.wrap && !(own.lines is .Start) {
+            while k < stop { if in_flow(f, k) { f.nodes[k].y = tall }; k = f.nodes[k].end.to_u64() }
+        }
+        n += 1
+        k = stop
+    }
+    (long, deep, n)
+}
+
+/// Leaves in `x` of every child where its line starts across, for `place_lines`.
+priv fn set_lines(mut f: Frame, i: u64, from: f32, gap: f32) {
+    let end = f.nodes[i].end.to_u64()
+    let top = from
+    let deep: f32 = 0.0
+    let line: u32 = 0
+    let k = i + 1
+    while k < end {
+        if in_flow(f, k) {
+            if f.nodes[k].line != line { top += deep + gap; line = f.nodes[k].line }
+            deep = f.nodes[k].y
+            f.nodes[k].x = top
+        }
+        k = f.nodes[k].end.to_u64()
+    }
+}
+
+/// Gives every child its size along the parent before sharing, in `main`, and its line.
+priv fn split(mut f: Frame, mut c: Sizes, i: u64, env: Env, iw: f32, ih: f32, wrap: bool, known: bool) needs { Measure } {
+    let row = f.nodes[i].flow is .Row
+    let s = f.nodes[i].style
+    let inner = if row { iw } else { ih }
+    let end = f.nodes[i].end.to_u64()
+    let line: u32 = 0
+    let used: f32 = 0.0
+    // Of that, what will be given back to those that do not shrink.
+    let yields: f32 = 0.0
+    let n: u64 = 0
+    let k = i + 1
+    while k < end {
+        if in_flow(f, k) {
+            let x = f.flex_of(k)
+            let edge = around(row, x.margin)
+            let part = if row { x.part_w } else { x.part_h }
+            let want = if row { f.nodes[k].style.w } else { f.nodes[k].style.h }
+            let main: f32 = FREE
+            if x.basis is .Fixed(b) { main = b } else if part > 0.0 && limited(inner) { main = std.f32.max(inner * part - edge, 0.0) } else if want is .Fill && known { main = 0.0 }
+            if main < 0.0 {
+                // Those that shrink are asked for all they want; others get what is left, as in plain rows.
+                let left = if wrap || x.shrink > 0.0 { inner } else { std.f32.max(inner - used + yields, 0.0) }
+                let room = std.f32.max(left - edge, 0.0)
+                let across = std.f32.max((if row { ih } else { iw }) - around(!row, x.margin), 0.0)
+                let ew = if !row && stretches(f, i, k) && limited(iw) && f.nodes[i].style.w != .Auto { across } else { FREE }
+                if row { lay_in(mut f, mut c, k, env, room, across, FREE, FREE, false) } else { lay_in(mut f, mut c, k, env, across, room, ew, FREE, false) }
+                main = along(row, f.nodes[k].w, f.nodes[k].h)
+            }
+            let gap = if n > 0 { s.gap } else { 0.0 }
+            if wrap && n > 0 && used + gap + main + edge > inner + 0.01 { line += 1; used = 0.0; n = 0; gap = 0.0 }
+            f.nodes[k].main = main
+            f.nodes[k].line = line
+            used += gap + main + edge
+            if x.shrink > 0.0 { yields += main }
+            n += 1
+        } else { f.nodes[k].line = line }
+        k = f.nodes[k].end.to_u64()
+    }
+}
+
+priv fn stretches(f: Frame, i: u64, k: u64) -> bool {
+    let own = f.flex_of(k).self_align
+    let a = if own is .Auto { f.nodes[i].style.align } else { own }
+    if f.nodes[i].flow is .Row { a is .Stretch } else { a is .Auto | .Stretch && f.nodes[k].style.w is .Auto }
+}
+
+/// Grows or shrinks the children in `k..stop` to `inner`. One that reaches its limit leaves the rest to
+/// the others, so a few rounds are enough.
+priv fn share(mut f: Frame, from: u64, stop: u64, row: bool, inner: f32, gap: f32, known: bool) {
+    from_least(mut f, from, stop, row, inner, gap)
+    for round in 0..4 {
+        let _ = round
+        let used: f32 = 0.0
+        let n: u64 = 0
+        let grows: f32 = 0.0
+        let shrinks: f32 = 0.0
+        let k = from
+        while k < stop {
+            if in_flow(f, k) {
+                let x = f.flex_of(k)
+                let (lo, hi, grow) = limits(f, k, row, x)
+                used += f.nodes[k].main + around(row, x.margin)
+                n += 1
+                if f.nodes[k].main < hi { grows += grow }
+                if f.nodes[k].main > lo { shrinks += x.shrink * f.nodes[k].main }
+            }
+            k = f.nodes[k].end.to_u64()
+        }
+        if n > 1 { used += gap * (n - 1).to_f32() }
+        let room = inner - used
+        if (room > 0.01 && (!known || grows <= 0.0)) || (room < -0.01 && shrinks <= 0.0) || std.f32.abs(room) <= 0.01 { return }
+        // Shares that make less than 1 together leave the rest free: only what a limit took is shared once more.
+        let limited = false
+        k = from
+        while k < stop {
+            if in_flow(f, k) {
+                let x = f.flex_of(k)
+                let (lo, hi, grow) = limits(f, k, row, x)
+                let m = f.nodes[k].main
+                if room > 0.0 && m < hi {
+                    let to = m + room * grow / std.f32.max(grows, 1.0)
+                    if to > hi { limited = true }
+                    f.nodes[k].main = std.f32.min(to, hi)
+                }
+                if room < 0.0 && m > lo {
+                    let to = m + room * x.shrink * m / shrinks
+                    if to < lo { limited = true }
+                    f.nodes[k].main = std.f32.max(to, lo)
+                }
+            }
+            k = f.nodes[k].end.to_u64()
+        }
+        if !limited { return }
+    }
+}
+
+/// When the children are too long as soon as each has its least size, they start from it: what is too much is then
+/// taken from those with more.
+priv fn from_least(mut f: Frame, from: u64, stop: u64, row: bool, inner: f32, gap: f32) {
+    let least: f32 = 0.0 - gap
+    let raised = false
+    let k = from
+    while k < stop {
+        if in_flow(f, k) {
+            let x = f.flex_of(k)
+            let (lo, _, _) = limits(f, k, row, x)
+            if f.nodes[k].main < lo { raised = true }
+            least += std.f32.max(f.nodes[k].main, lo) + around(row, x.margin) + gap
+        }
+        k = f.nodes[k].end.to_u64()
+    }
+    if !raised || least <= inner + 0.01 { return }
+    k = from
+    while k < stop {
+        if in_flow(f, k) { let (lo, _, _) = limits(f, k, row, f.flex_of(k)); f.nodes[k].main = std.f32.max(f.nodes[k].main, lo) }
+        k = f.nodes[k].end.to_u64()
+    }
+}
+
+/// Least and greatest size along the parent, and the share of free room: `.Fill` is a share of 1.
+priv fn limits(f: Frame, k: u64, row: bool, x: Flex) -> (f32, f32, f32) {
+    let s = f.nodes[k].style
+    let fills = if row { s.w is .Fill } else { s.h is .Fill }
+    let grow = if x.grow > 0.0 { x.grow } else if fills { 1.0 } else { 0.0 }
+    if row { (s.min_w, s.max_w, grow) } else { (s.min_h, x.max_h, grow) }
+}
+
+/// Whether child `k` of row `i` stands on the first line of its text.
+priv fn levelled(f: Frame, i: u64, own: Align) -> bool {
+    own is .Baseline || own is .Auto && f.nodes[i].style.align is .Baseline
+}
+
+/// How far under its top the first line of text in node `k` stands, or below 0 when it has none. What is in it is
+/// in place already.
+fn first_line(f: Frame, mut c: Sizes, k: u64, env: Env) -> f32 needs { Measure } {
+    let kind = f.nodes[k].kind
+    let h = f.nodes[k].h
+    let font = f.nodes[k].style.font
+    let stands = f.facet_at(k, FACET_STANDS)
+    if stands != 0 { return get_f32(f.facet_bytes(stands.to_u64() - 1), 0) }
+    if kind == K_TEXT { return c.base_of(f, k) }
+    if kind == K_ICON {
+        // Its middle is that of a capital letter beside it.
+        let size: f32 = if font.size > 0.0 { font.size } else if env.platform is .Mac { 13.0 } else { 17.0 }
+        return h * 0.5 + size * 0.35
+    }
+    if kind == K_AREA {
+        let at = f.facet_at(k, FACET_INPUT)
+        return (if at == 0 { area_pad(env.platform).t } else { get_f32(f.facet_bytes(at.to_u64() - 1), 36) }) + c.base_of(f, k)
+    }
+    // One line in the middle.
+    if kind == K_BUTTON || kind == K_FIELD { return (h - pack_h(c.text(" ", font, HUGE, 1))) * 0.5 + c.base(" ", [], [], font, HUGE, 1) }
+    let end = f.nodes[k].end.to_u64()
+    let at = k + 1
+    while at < end {
+        if in_flow(f, at) { let b = first_line(f, mut c, at, env); if b >= 0.0 { return f.nodes[at].y + b } }
+        at = f.nodes[at].end.to_u64()
+    }
+    FREE
+}
+
+/// How far the children in `k..stop` that stand on one line reach above and below it.
+priv fn level(f: Frame, mut c: Sizes, i: u64, from: u64, stop: u64, env: Env) -> (f32, f32) needs { Measure } {
+    let up: f32 = 0.0
+    let down: f32 = 0.0
+    let k = from
+    while k < stop {
+        if in_flow(f, k) {
+            let x = f.flex_of(k)
+            if levelled(f, i, x.self_align) {
+                let b = stands(f, mut c, k, env)
+                up = std.f32.max(up, x.margin.t + b)
+                down = std.f32.max(down, f.nodes[k].h - b + x.margin.b)
+            }
+        }
+        k = f.nodes[k].end.to_u64()
+    }
+    (up, down)
+}
+priv fn stands(f: Frame, mut c: Sizes, k: u64, env: Env) -> f32 needs { Measure } {
+    let b = first_line(f, mut c, k, env)
+    if b >= 0.0 { b } else { f.nodes[k].h }
+}
+
+/// Lays out one line now that sizes along it are decided. Answers its length and depth, which is `more` than it needs.
+priv fn cross(mut f: Frame, mut c: Sizes, i: u64, from: u64, stop: u64, env: Env, iw: f32, ih: f32, w_known: bool, h_known: bool, wrap: bool, more: f32, fin: bool) -> (f32, f32) needs { Measure } {
+    let row = f.nodes[i].flow is .Row
+    let across = if row { ih } else { iw }
+    let decided = !wrap && (if row { h_known } else { w_known })
+    let long: f32 = 0.0
+    let deep: f32 = if decided { across } else { 0.0 }
+    let n: u64 = 0
+    let levels = false
+    let k = from
+    while k < stop {
+        if in_flow(f, k) {
+            let x = f.flex_of(k)
+            let m = f.nodes[k].main
+            let room = std.f32.max(across - around(!row, x.margin), 0.0)
+            let e = part_across(f, k, row, x, across)
+            if e < 0.0 && decided && stretches(f, i, k) { e = room }
+            if row { lay_in(mut f, mut c, k, env, m, room, m, e, false) } else { lay_in(mut f, mut c, k, env, room, m, e, m, false) }
+            long += m + around(row, x.margin)
+            n += 1
+            if !decided { deep = std.f32.max(deep, along(!row, f.nodes[k].w, f.nodes[k].h) + around(!row, x.margin)) }
+            if row && levelled(f, i, x.self_align) {
+                levels = true
+                // Where its text is shows only once all of it is in place, so this is its final layout too.
+                if !(f.nodes[k].flow is .Leaf) || fin { let h = f.nodes[k].h; lay(mut f, mut c, k, env, m, h, m, h, true) }
+            }
+        }
+        k = f.nodes[k].end.to_u64()
+    }
+    if n > 1 { long += f.nodes[i].style.gap * (n - 1).to_f32() }
+    if !row && !wrap && !decided { deep = held(f.nodes[i].style, deep) }
+    if levels && !decided { let (up, down) = level(f, mut c, i, from, stop, env); deep = std.f32.max(deep, up + down) }
+    if !fin { return (long, deep) }
+    deep += more
+    k = from
+    while k < stop {
+        if in_flow(f, k) && !(levels && levelled(f, i, f.flex_of(k).self_align)) {
+            let x = f.flex_of(k)
+            let e = along(!row, f.nodes[k].w, f.nodes[k].h)
+            if part_across(f, k, row, x, across) < 0.0 && x.aspect <= 0.0 && stretches(f, i, k) { e = std.f32.max(deep - around(!row, x.margin), 0.0) }
+            let m = f.nodes[k].main
+            if row { lay(mut f, mut c, k, env, m, e, m, e, true) } else { lay(mut f, mut c, k, env, e, m, e, m, true) }
+        }
+        k = f.nodes[k].end.to_u64()
+    }
+    (long, deep)
+}
+
+priv fn part_across(f: Frame, k: u64, row: bool, x: Flex, across: f32) -> f32 {
+    let part = if row { x.part_h } else { x.part_w }
+    if part <= 0.0 || !limited(across) { return FREE }
+    let _ = f.nodes[k].id
+    std.f32.max(across * part - around(!row, x.margin), 0.0)
+}
+
+const MOST_COLUMNS: u64 = 64
+
+/// Equal columns, filled row by row. A child that covers several rows adds its share to each.
+priv fn lay_grid(mut f: Frame, mut c: Sizes, i: u64, env: Env, iw: f32, ih: f32, own: Flex, fin: bool) -> (f32, f32) needs { Measure } {
+    let gap = f.nodes[i].style.gap
+    let wide = if limited(iw) { iw } else { env.w }
+    let cols = own.cols.to_u64()
+    if cols == 0 { cols = ((wide + gap) / (own.col_min + gap)).to_u64() }
+    cols = std.num.min<u64>(std.num.max<u64>(cols, 1), MOST_COLUMNS)
+    let each = std.f32.max((wide - gap * (cols - 1).to_f32()) / cols.to_f32(), 0.0)
+    let base = c.rows.len()
+    // The first row that is free in each column.
+    let free: [u32; 64] = [0; 64]
+    let end = f.nodes[i].end.to_u64()
+    let r: u32 = 0
+    let at: u64 = 0
+    let k = i + 1
+    while k < end {
+        if in_flow(f, k) {
+            let x = f.flex_of(k)
+            let span = std.num.min<u64>(std.num.max<u64>(x.col_span.to_u64(), 1), cols)
+            let down = std.num.max<u32>(x.row_span, 1)
+            while !fits(free, at, span, cols, r) { at += 1; if at + span > cols { at = 0; r += 1 } }
+            for n in at..at + span { free[n] = r + down }
+            let w = each * span.to_f32() + gap * (span - 1).to_f32()
+            lay_in(mut f, mut c, k, env, std.f32.max(w - x.margin.l - x.margin.r, 0.0), ih, std.f32.max(w - x.margin.l - x.margin.r, 0.0), FREE, false)
+            while c.rows.len() - base < (r + down).to_u64() { c.rows.push(0.0) }
+            let h = (f.nodes[k].h + x.margin.t + x.margin.b - own.line_gap * (down - 1).to_f32()) / down.to_f32()
+            for n in r..r + down { let q = base + n.to_u64(); c.rows[q] = std.f32.max(c.rows[q], h) }
+            f.nodes[k].line = r
+            f.nodes[k].main = w
+            f.nodes[k].x = at.to_f32() * (each + gap)
+            at += span
+            if at >= cols { at = 0; r += 1 }
+        }
+        k = f.nodes[k].end.to_u64()
+    }
+    let count = c.rows.len() - base
+    let tall: f32 = if count > 1 { own.line_gap * (count - 1).to_f32() } else { 0.0 }
+    for n in 0..count { tall += c.rows[base + n] }
+    if fin {
+        let y: f32 = 0.0
+        let row: u32 = 0
+        k = i + 1
+        while k < end {
+            if in_flow(f, k) {
+                while row < f.nodes[k].line { y += c.rows[base + row.to_u64()] + own.line_gap; row += 1 }
+                let x = f.flex_of(k)
+                let down = std.num.max<u32>(x.row_span, 1)
+                let h: f32 = own.line_gap * (down - 1).to_f32() - x.margin.t - x.margin.b
+                for n in row..row + down { h += c.rows[base + n.to_u64()] }
+                let left = f.nodes[k].x
+                let w = std.f32.max(f.nodes[k].main - x.margin.l - x.margin.r, 0.0)
+                let eh = if x.aspect > 0.0 || f.nodes[k].style.h is .Fixed(_) { f.nodes[k].h } else { std.f32.max(h, 0.0) }
+                lay(mut f, mut c, k, env, w, eh, w, eh, true)
+                f.nodes[k].x = f.nodes[i].style.pad.l + left + x.margin.l
+                f.nodes[k].y = f.nodes[i].style.pad.t + y + x.margin.t
+            }
+            k = f.nodes[k].end.to_u64()
+        }
+    }
+    c.rows.truncate(base)
+    (wide, tall)
+}
+
+priv fn fits(free: [u32; 64], at: u64, span: u64, cols: u64, r: u32) -> bool {
+    if at + span > cols { return false }
+    for n in at..at + span { if free[n] > r { return false } }
+    true
+}
+
+/// Positions the children of a loose container, then lays out the pinned ones over them.
+pub fn place_loose(mut f: Frame, mut c: Sizes, i: u64, env: Env, flow: Flow, iw: f32, ih: f32) needs { Measure } {
+    let own = f.flex_of(i)
+    if own.cols == 0 && own.col_min <= 0.0 { if flow is .Stack { place_stack(mut f, i, iw, ih) } else if own.grid == 0 { place_lines(mut f, mut c, i, env, own, flow is .Row, iw, ih) } }
+    let end = f.nodes[i].end.to_u64()
+    let k = i + 1
+    while k < end {
+        if f.nodes[k].kind < K_FLOATING && f.flex_of(k).absolute { pin(mut f, mut c, i, k, env) }
+        k = f.nodes[k].end.to_u64()
+    }
+}
+
+priv fn place_lines(mut f: Frame, mut c: Sizes, i: u64, env: Env, own: Flex, row: bool, iw: f32, ih: f32) needs { Measure } {
+    let s = f.nodes[i].style
+    let inner = if row { iw } else { ih }
+    let end = f.nodes[i].end.to_u64()
+    let top: f32 = 0.0
+    let k = i + 1
+    while k < end {
+        let line = f.nodes[k].line
+        let used: f32 = 0.0
+        let deep: f32 = 0.0
+        let n: u64 = 0
+        let levels = false
+        let stop = k
+        while stop < end && (!in_flow(f, stop) || f.nodes[stop].line == line) {
+            if in_flow(f, stop) {
+                let x = f.flex_of(stop)
+                let m = x.margin
+                if row && levelled(f, i, x.self_align) { levels = true }
+                if own.wrap && !(own.lines is .Start) { top = f.nodes[stop].x; deep = f.nodes[stop].y }
+                used += along(row, f.nodes[stop].w, f.nodes[stop].h) + around(row, m)
+                deep = std.f32.max(deep, along(!row, f.nodes[stop].w, f.nodes[stop].h) + around(!row, m))
+                n += 1
+            }
+            stop = f.nodes[stop].end.to_u64()
+        }
+        let up: f32 = 0.0
+        if levels { let (above, below) = level(f, mut c, i, k, stop, env); up = above; deep = std.f32.max(deep, above + below) }
+        if !own.wrap { deep = if row { ih } else { iw } }
+        let gaps = if n > 1 { s.gap * (n - 1).to_f32() } else { 0.0 }
+        let (at, more) = spread(s.justify, inner - used - gaps, n)
+        // Where the line ends, for one that is filled from there.
+        let last = at + used + gaps + (if n > 1 { more * (n - 1).to_f32() } else { 0.0 })
+        let first = at
+        while k < stop {
+            if in_flow(f, k) {
+                let x = f.flex_of(k)
+                let a = if x.self_align is .Auto { if row && s.align is .Auto { Align.Center } else { s.align } } else { x.self_align }
+                let size = along(row, f.nodes[k].w, f.nodes[k].h)
+                let off = top + lead_of(!row, x.margin) + lead(a, deep - along(!row, f.nodes[k].w, f.nodes[k].h) - around(!row, x.margin))
+                if levels && levelled(f, i, x.self_align) { off = top + up - stands(f, mut c, k, env) }
+                let to = lead_of(row, x.margin) + (if own.reverse { last - (at - first) - size - around(row, x.margin) } else { at })
+                f.nodes[k].x = s.pad.l + (if row { to } else { off })
+                f.nodes[k].y = s.pad.t + (if row { off } else { to })
+                at += size + around(row, x.margin) + s.gap + more
+            }
+            k = f.nodes[k].end.to_u64()
+        }
+        top += deep + own.line_gap
+    }
+}
+
+priv fn place_stack(mut f: Frame, i: u64, iw: f32, ih: f32) {
+    let s = f.nodes[i].style
+    let end = f.nodes[i].end.to_u64()
+    let k = i + 1
+    while k < end {
+        if in_flow(f, k) {
+            let x = f.flex_of(k)
+            let a = if x.self_align is .Auto { s.align } else { x.self_align }
+            f.nodes[k].x = s.pad.l + x.margin.l + lead(a, iw - f.nodes[k].w - x.margin.l - x.margin.r)
+            f.nodes[k].y = s.pad.t + x.margin.t + spread(s.justify, ih - f.nodes[k].h - x.margin.t - x.margin.b, 1).0
+        }
+        k = f.nodes[k].end.to_u64()
+    }
+}
+
+/// A pinned child: opposite pins stretch it, one pin holds it, none leaves it where the padding begins.
+priv fn pin(mut f: Frame, mut c: Sizes, i: u64, k: u64, env: Env) needs { Measure } {
+    let x = f.flex_of(k)
+    let w = f.nodes[i].w
+    let h = f.nodes[i].h
+    let p = x.pins
+    let l = x.pinned & PIN_L != 0
+    let t = x.pinned & PIN_T != 0
+    let r = x.pinned & PIN_R != 0
+    let b = x.pinned & PIN_B != 0
+    let ew = if x.part_w > 0.0 { w * x.part_w } else if l && r && !(f.nodes[k].style.w is .Fixed(_)) { std.f32.max(w - p.l - p.r, 0.0) } else { FREE }
+    let eh = if x.part_h > 0.0 { h * x.part_h } else if t && b && !(f.nodes[k].style.h is .Fixed(_)) { std.f32.max(h - p.t - p.b, 0.0) } else { FREE }
+    lay_in(mut f, mut c, k, env, std.f32.max(w - p.l - p.r, 0.0), std.f32.max(h - p.t - p.b, 0.0), ew, eh, true)
+    let s = f.nodes[i].style
+    f.nodes[k].x = if l { p.l } else if r { w - p.r - f.nodes[k].w } else { s.pad.l + p.l }
+    f.nodes[k].y = if t { p.t } else if b { h - p.b - f.nodes[k].h } else { s.pad.t + p.t }
+}

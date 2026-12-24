@@ -1,0 +1,703 @@
+/// A diff view: the rows of a `Diff` in a virtual list, side by side or in one column, the words changed within lines
+/// marked, unchanged lines folded into separators that open, line numbers that select lines, and the app's notes,
+/// actions and controls among the rows.
+///
+/// Without wrapping, the list scrolls sideways: each row's numbers and frames are held still against the scroll by a
+/// drive (`vein.Driver.ScrollX`), and only the text inside moves, so the two sides of a split view move together and
+/// stay aligned. Reduce Motion stops drives that follow a scroll, so with it lines wrap instead. Below `narrow`
+/// points, a phone held upright, side by side shows one column. Lines are measured in columns of the font's `0`, as
+/// the host reports its advance (`ON_DIFF_ADVANCE`); until then a column is 0.6 of the size. On the Mac a drag
+/// selects text across rows (`FACET_DIFF_TEXT`), and Select All and Copy cover the rows out of view.
+namespace base
+
+/// What the app draws in a diff view: a note under its line, its actions at the top right of a change, its control
+/// to add a note beside the line under the pointer and the last selected line, and, when it draws them, the
+/// separators of folded lines and the headers of files.
+@derive(Copy, Eq)
+pub enum DiffPart { Note(u64), Actions(u32), Add(DiffLineRange), Gap(DiffRow), File(u32) }
+
+/// How changed lines are marked beside their numbers: a bar at the edge, `+` and `−`, or not at all.
+@derive(Copy, Eq)
+pub enum DiffMarks { Bars, Classic, None }
+
+/// The looks and behaviour of a diff view.
+@derive(Copy)
+pub struct DiffView {
+    /// What it says by itself, in the app's language.
+    says: Says = Says {}
+    style: vein.Style = vein.Style { w: .Fill, h: .Fill }
+    layout: DiffLayout = .Split
+    /// Narrower than this, side by side shows one column.
+    narrow: f32 = 560.0
+    marks: DiffMarks = .Bars
+    /// Changed lines are tinted.
+    background: bool = true
+    numbers: bool = true
+    /// Long lines wrap at the side's width instead of scrolling sideways.
+    wrap: bool = false
+    /// The code selects and copies as text.
+    selectable: bool = true
+    /// A tap on code selects its line, as a press on its number does.
+    select_on_press: bool = false
+    /// The app draws these with `part`: its actions on each change, its control to add a note, separators, headers.
+    /// On a phone's width the actions have room of their own above the change, as tall as a finger needs.
+    actions: bool = false
+    add: bool = false
+    own_gaps: bool = false
+    own_files: bool = false
+    /// The text's size and family, and the height of a row; all grow with the text size the user chose.
+    size: f32 = 13.0
+    family: view str = no_words()
+    line_h: f32 = 20.0
+    /// Above 0, the view is as tall as its rows up to this, in place of `style.h`.
+    max_h: f32 = 0.0
+    /// The app hears where the rows are scrolled to, and their size and the view's: `DiffAsk.Scrolled`.
+    report: bool = false
+    /// Room around the rows inside the scrolling.
+    inset: vein.Insets = vein.Insets {}
+    fg: vein.Color = vein.LABEL
+    /// The colors of code: `Theme.syntax`.
+    syntax: SyntaxColors = SyntaxColors {}
+    number: vein.Color = vein.SECONDARY
+    gutter: vein.Color = vein.CLEAR
+    divider: vein.Color = vein.SEPARATOR
+    added: vein.Color = vein.argb(0x1F16_A34A, 0x1F4A_DE80)
+    deleted: vein.Color = vein.argb(0x1FDC_2626, 0x1FF8_7171)
+    word_added: vein.Color = vein.argb(0x4D16_A34A, 0x4D4A_DE80)
+    word_deleted: vein.Color = vein.argb(0x4DDC_2626, 0x4DF8_7171)
+    bar_added: vein.Color = vein.pair(0x16A3_4A, 0x4ADE_80)
+    bar_deleted: vein.Color = vein.pair(0xDC26_26, 0xF871_71)
+    filler: vein.Color = vein.argb(0x0F80_8080, 0x14FF_FFFF)
+    selected: vein.Color = vein.argb(0x332F_80ED, 0x4D2F_80ED)
+    /// Behind text selected across rows.
+    picked: vein.Color = vein.argb(0x66B4_D5FE, 0x8034_5B8C)
+    gap: vein.Style = vein.Style { bg: vein.FILL, fg: vein.SECONDARY, pad: vein.xy(8.0, 0.0), gap: 6.0 }
+    file: vein.Style = vein.Style { bg: vein.SURFACE, pad: vein.xy(8.0, 0.0), gap: 8.0 }
+    /// Behind the app's actions where they lie over the end of a change's first line: a long line does not show through.
+    plate: vein.Style = vein.Style { bg: vein.WINDOW, radius: 8.0, pad: vein.all(2.0), gap: 4.0 }
+    states: vein.States = vein.States {}
+}
+
+/// What one frame of a view knows of its geometry.
+@derive(Copy)
+priv struct DvFrame {
+    split: bool
+    wrap: bool
+    width: f32
+    /// A side's width in split, the column's in unified; a number's column, the gutter's, the text box's width.
+    side: f32
+    num: f32
+    mark: f32
+    gutter: f32
+    text_w: f32
+    line_h: f32
+    /// The room above a change for the app's actions; 0 where they lie over its first line.
+    above: f32
+    /// Where the item under the pointer is, and the item of the last selected line.
+    hover: u64
+    chosen: u64
+}
+
+/// As tall as a finger needs, on iOS.
+const DV_ABOVE: f32 = 44.0
+
+/// A view of `d` called `label`: each row of its layout in a list with this key. `to` makes the app's message of
+/// what the view asks for, which the app gives to `Diff.apply`; `part` draws what `DiffView` says the app draws.
+/// With the focus on it, Command-C copies the selected lines and Escape lets go of them. When the app has `d` go
+/// somewhere (`Diff.go_to_hunk`, `reveal`, `next_hunk`), the view scrolls there.
+@inline
+pub fn diff_view<Msg>(mut v: vein.View<Msg>, key: str, label: str, d: Diff, s: DiffView, to: DiffAsk -> Msg, part: (mut vein.View<Msg>, move DiffPart) -> ()) {
+    let ask: Option<DiffAsk> = .None
+    {
+        // The list remembers whether Reduce Motion is on (`open`), the last jump it made (`n`), the advance of a
+        // column (`a`) at the size it was measured for (`b`), and the height it last took (`d`).
+        let id = v.scroll_id(key)
+        let l = v.local_of(id)
+        let li = vein.put(mut v, "", vein.K_LISTEN, .Leaf, vein.Style {})
+        vein.say(mut v, li, "assist")
+        if v.ev == .Custom && v.target == v.frame.nodes[li].id { l.open = vein.assist_of(v.ev_body.view_of()).reduce_motion; v.remember_of(id, l) }
+        let size = s.size * v.env.text_scale
+        let ai = vein.put(mut v, "", vein.K_LISTEN, .Leaf, vein.Style {})
+        vein.say(mut v, ai, "diff.advance")
+        v.frame.nodes[ai].id ^= vein.key_hash("diff.advance") << 1
+        let args_at = v.frame.data.len()
+        vein.put_f32(mut v.frame.data, size); vein.put_str(mut v.frame.data, s.family)
+        vein.native_done(mut v, ai, args_at)
+        if v.ev == .Custom && v.target == v.frame.nodes[ai].id && v.ev_code == ON_DIFF_ADVANCE { l.a = v.ev_b; l.b = size; v.remember_of(id, l) }
+        let at = v.scroll_at(id)
+        let adv = if l.a > 0.0 && l.b == size { l.a } else { size * 0.6 }
+        let f = dv_frame(d, s, if at.w > 0.0 { at.w } else { v.env.w - s.style.pad.l - s.style.pad.r }, l.open, v.env.text_scale, adv, v.env.platform == .Ios)
+        let items: [u32] = if f.split { d.split_items } else { d.unified_items }
+        let rows: [DiffRow] = if f.split { d.split } else { d.unified }
+        if d.jumps != l.n.to_u32() {
+            let n = dr_target_item(d, f.split, d.target)
+            if n < items.len() { v.scroll_to_item(key, n, d.place, d.animated && !l.open) }
+            l.n = d.jumps.to_u64()
+            v.remember_of(id, l)
+        }
+        let content = if f.wrap { 0.0 } else { std.f32.max(f.width, f.width + f.text_w - (f.side - f.gutter)) }
+        let ls = s.style
+        ls.content_w = content; ls.pad = s.inset; ls.align = .Stretch
+        // Code stays left to right, the old side on the left; what the app draws in it goes with what is around it.
+        let rtl = v.rtl()
+        ls = v.ltr(ls)
+        // Without a height of its own it is as tall as its rows, up to `max_h`.
+        let uniform = !f.wrap && d.notes.len() == 0 && f.above == 0.0
+        if s.max_h > 0.0 {
+            let rows_h = if uniform { items.len().to_f32() * f.line_h + s.inset.t + s.inset.b } else if at.content_h > 0.0 { at.content_h } else { items.len().to_f32() * f.line_h + s.inset.t + s.inset.b }
+            let want = std.f32.min(s.max_h, rows_h)
+            ls.h = .Fixed(want)
+            if std.f32.abs(want - l.d) > 0.5 { l.d = want; v.remember_of(id, l) }
+        }
+        let list = vein.List { estimate: f.line_h, viewing: vein.Viewing { on: true } }
+        let frame = DvFrame { chosen: dv_chosen(d, rows, items, f.split), ..f }
+        let tall = f.line_h
+        let sided = f.split
+        let wraps = f.wrap
+        let above = f.above
+        let heard = v.list_with(key, items.len(), list, ls, { n => dv_item(d, sided, n, tall, wraps, above) }) { mut v, n =>
+            let it: u32 = items[n]
+            let lst = v.frame.nodes[v.open[v.open.len() - 2].to_u64()].id
+            let ll = v.local_of(lst)
+            let g = DvFrame { hover: if ll.at >= 0 { ll.at.to_u64() } else { vein.NOTHING }, ..frame }
+            // What the app draws in this row, each in a box of its own, so that `part` is called in one place.
+            let jobs: [DiffPart; 2] = [.Actions(0), .Actions(0)]
+            let looks: [vein.Style; 2] = [vein.Style {}, vein.Style {}]
+            let pins: [vein.Insets; 2] = [vein.Insets {}, vein.Insets {}]
+            let over: [bool; 2] = [false, false]
+            let count: u64 = 0
+            if it & DR_NOTE != 0 {
+                let note = d.notes[(it & ~DR_NOTE).to_u64()]
+                let half = if g.split { g.side + 1.0 } else { 0.0 }
+                jobs[0] = .Note((it & ~DR_NOTE).to_u64())
+                looks[0] = vein.Style { w: .Fixed(g.width), pad: vein.Insets { l: if note.side == .New { half } else { 0.0 }, r: if note.side == .Old { half } else { 0.0 } } }
+                count = 1
+            } else {
+                let r: DiffRow = rows[it.to_u64()]
+                if (r.kind == .Gap && s.own_gaps) || (r.kind == .File && s.own_files) {
+                    jobs[0] = if r.kind == .Gap { .Gap(r) } else { .File(r.at) }
+                    looks[0] = vein.Style { w: .Fixed(g.width), h: .Fixed(g.line_h), align: .Stretch }
+                    count = 1
+                } else if r.kind == .Gap || r.kind == .Head || r.kind == .File { dv_band(mut v, d, s, g, r, n, mut ask) }
+                else {
+                    let room = dv_above(g, rows, items, n)
+                    let hovered = dv_lines(mut v, d, s, g, r, n, room, items, rows, mut ask)
+                    if hovered is .Some(on) {
+                        if on { ll.at = n.to_i64() } else if ll.at == n.to_i64() { ll.at = -1 }
+                        v.remember_of(lst, ll)
+                    }
+                    if s.actions && dr_starts(rows, items, n) {
+                        jobs[count] = .Actions(r.at)
+                        looks[count] = if room > 0.0 { vein.Style { h: .Fixed(room), align: .Center, bg: vein.CLEAR, ..s.plate } } else { s.plate }
+                        pins[count] = vein.Insets { r: 8.0 + std.f32.max(content - g.width, 0.0) }
+                        over[count] = true
+                        count += 1
+                    }
+                    if s.add && (n == g.hover || n == g.chosen) {
+                        let side: DiffSide = if r.new != DR_NONE { .New } else { .Old }
+                        let line = if r.new != DR_NONE { r.new } else { r.old }
+                        let picked = dv_pick(d, n == g.chosen, side, line)
+                        jobs[count] = .Add(picked)
+                        looks[count] = vein.Style { w: .Fixed(g.gutter), h: .Fixed(g.line_h), justify: .End, align: .Center }
+                        pins[count] = vein.Insets { l: if g.split && side == .New && r.old != DR_NONE && r.kind != .Context { g.side + 1.0 } else { 0.0 }, t: room }
+                        over[count] = true
+                        count += 1
+                    }
+                }
+            }
+            for j in 0..count {
+                let job = jobs[j]
+                let pin = pins[j]
+                let floating = over[j]
+                // Opened by hand: `part` is called in no block but the list's.
+                let own = looks[j]
+                if rtl && !(job is .Add(_)) { own.dir = .Rtl; own.pad = vein.turned(own.pad) }
+                let box = vein.put(mut v, "part", vein.K_BOX, .Row, own)
+                vein.enter(mut v, box)
+                if floating { v.flex(vein.Flex { absolute: true, pinned: if pin.r > 0.0 { vein.PIN_R | vein.PIN_T } else { vein.PIN_L | vein.PIN_T }, pins: pin }) } else { v.access_at(n, 0) }
+                if !g.wrap { dv_still(mut v, 1.0) }
+                part(mut v, move job)
+                vein.leave(mut v)
+            }
+        }
+        v.on_last { mut v =>
+            // A height that follows the rows hears their new length after each layout.
+            if s.report || (s.max_h > 0.0 && !uniform) {
+                if v.scrolling(vein.Scrolling { report: true }) is .At(where) { if s.report { ask = .Some(.Scrolled(where)) } }
+            }
+            v.access(label, vein.Access { role: .List })
+            v.access_count(items.len(), 0)
+            v.focusable(vein.Focus {})
+            // Without lines selected they belong to the text selected in it and to what is around it.
+            let k = v.keys(if d.has_sel { "cmd+c,esc" } else { "" })
+            if k == "cmd+c" { ask = .Some(.Copy) } else if k == "esc" { ask = .Some(.Clear) }
+        }
+        if heard is .Seen(a, b) { ask = .Some(.Seen(a, b, f.split)) }
+    }
+    if ask is .Some(a) { v.send(to(a)) }
+}
+
+/// The geometry of a frame `width` wide.
+priv fn dv_frame(d: Diff, s: DiffView, width: f32, still: bool, scale: f32, adv: f32, touch: bool) -> DvFrame {
+    let split = s.layout == .Split && width >= s.narrow
+    let num = if s.numbers { std.f32.ceil(d.digits.to_f32() * adv) + 1.5 } else { 0.0 }
+    let mark = match s.marks { .None => 0.0, .Bars => 3.0, .Classic => std.f32.ceil(adv) + 6.0 }
+    let numbers = if !s.numbers { 0.0 } else if split { num + 16.0 } else { 2.0 * num + 24.0 }
+    DvFrame {
+        split, wrap: s.wrap || still, width
+        side: if split { std.f32.floor((width - 1.0) * 0.5) } else { width }
+        num, mark, gutter: numbers + mark
+        text_w: std.f32.ceil(d.wide.to_f32() * adv) + 18.0
+        line_h: s.line_h * scale
+        above: if touch && s.actions && width < s.narrow { DV_ABOVE } else { 0.0 }
+        hover: vein.NOTHING, chosen: vein.NOTHING
+    }
+}
+
+/// The room item `n` has above its line: `above` where a change starts.
+priv fn dv_above(f: DvFrame, rows: [DiffRow], items: [u32], n: u64) -> f32 {
+    if f.above > 0.0 && items[n] & DR_NOTE == 0 && dr_starts(rows, items, n) { f.above } else { 0.0 }
+}
+
+/// What the list must know of item `n`: rows are a line tall, and `above` more where a change starts, unless lines
+/// wrap; notes are measured.
+priv fn dv_item(d: Diff, split: bool, n: u64, line_h: f32, wrap: bool, above: f32) -> vein.Item {
+    let (rows, items) = dr_shown(d, split)
+    let it = items[n]
+    if it & DR_NOTE != 0 { return vein.Item { key: std.hash.wymix(d.notes[(it & ~DR_NOTE).to_u64()].id, 0x6E6F_7465) | 1 } }
+    let r = rows[it.to_u64()]
+    let kind: u64 = match r.kind { .Context => 1, .Added => 2, .Deleted => 3, .Modified => 4, .Gap => 5, .Head => 6, .File => 7 }
+    // Rows without a line have no numbers, and nothing times anything is nothing: one key for all of them.
+    let key = std.hash.wymix(((r.old.to_u64() << 32) | r.new.to_u64()) ^ 0x9E37_79B9_7F4A_7C15, (kind << 32) | r.at.to_u64()) | 1
+    let lines = r.kind != .Gap && r.kind != .Head && r.kind != .File
+    vein.Item { key, size: if wrap && lines { 0.0 } else if above > 0.0 && dr_starts(rows, items, n) { line_h + above } else { line_h } }
+}
+
+/// The item of the last selected line, or `NOTHING`.
+priv fn dv_chosen(d: Diff, rows: [DiffRow], items: [u32], split: bool) -> u64 {
+    if !d.has_sel { return vein.NOTHING }
+    let n = dr_target_item(d, split, .Line(d.sel.side, d.sel.end))
+    if n < items.len() { n } else { vein.NOTHING }
+}
+
+/// A row whose content is held still against the list's sideways scroll, so it stays in view.
+@inline
+priv fn dv_held<Msg>(mut v: vein.View<Msg>, f: DvFrame, s: vein.Style, body: (mut vein.View<Msg>) -> ()) {
+    v.row("", vein.Style { w: .Fill, h: s.h, align: .Stretch }) { mut v =>
+        v.row("held", s) { mut v =>
+            if !f.wrap { dv_still(mut v, 1.0) }
+            body(mut v)
+        }
+    }
+}
+
+/// Moves the container being described with the sideways scroll of the list it is in, times `by`: 1 holds it still
+/// in view, -1 undoes that for what is inside.
+priv fn dv_still<Msg>(mut v: vein.View<Msg>, by: f32) {
+    let far: f32 = 100000.0
+    v.drive(vein.Drive { by: .ScrollX }, [vein.Keyframe { at: -far, transform: vein.Transform { x: -far * by } }, vein.Keyframe { at: far, transform: vein.Transform { x: far * by } }])
+}
+
+/// The digits of `n` at the end of `buf`; answers where they start.
+priv fn dv_digits(n: u32, mut buf: [u8; 10]) -> u64 {
+    let at: u64 = 10
+    let x = n
+    loop { at -= 1; buf[at] = (48 + x % 10).to_u8(); x = x / 10; if x == 0 || at == 0 { break } }
+    at
+}
+
+/// A separator of folded lines, a patch's hunk header, or a file's header, as the view draws them.
+priv fn dv_band<Msg>(mut v: vein.View<Msg>, d: Diff, s: DiffView, f: DvFrame, r: DiffRow, n: u64, mut ask: Option<DiffAsk>) {
+    let look = if r.kind == .File { s.file } else { s.gap }
+    look.w = .Fixed(f.width); look.h = .Fixed(f.line_h); look.align = .Center
+    let fg = look.fg
+    let small = vein.Style { fg, font: vein.font(s.size - 1.0, 400), lines: 1 }
+    dv_held(mut v, f, look) { mut v =>
+        v.access_at(n, 0)
+        if r.kind == .Gap {
+            let icon = vein.Style { fg, font: vein.font(s.size - 1.0, 400) }
+            let p = Press { states: s.states }
+            if !r.first { v.row("down", press_style(p)) { mut v => if press(mut v, .Button, s.says.show_below, p) { ask = .Some(.Expand(r.at, .Down, 20)) }; v.icon("arrow.down", icon) } }
+            if !r.last { v.row("up", press_style(p)) { mut v => if press(mut v, .Button, s.says.show_above, p) { ask = .Some(.Expand(r.at, .Up, 20)) }; v.icon("arrow.up", icon) } }
+            let all = Press { style: vein.Style { w: .Fill, h: .Fill, gap: 4.0, align: .Center }, states: s.states }
+            v.row("all", press_style(all)) { mut v =>
+                if press(mut v, .Button, s.says.show_hidden, all) { ask = .Some(.Expand(r.at, .All, 0)) }
+                v.text("⋯", small)
+                let buf: [u8; 10] = [0u8; 10]
+                let at = dv_digits(r.lines, mut buf)
+                v.text_bytes(buf[at..10], small, [])
+                v.text(s.says.unchanged, small)
+            }
+        } else if r.kind == .Head {
+            v.access("", vein.Access { role: .Heading, level: 3 })
+            v.text(d.heads[r.at.to_u64()].text, vein.Style { w: .Fill, fg, font: vein.mono(s.size - 1.0), lines: 1 })
+        } else {
+            let file = d.files[r.at.to_u64()]
+            let p = Press { style: vein.Style { w: .Fill, h: .Fill, gap: 8.0, align: .Center }, states: s.states }
+            v.row("file", press_style(p)) { mut v =>
+                if press_as(mut v, file.path, vein.Access { role: .Button, expanded: if file.collapsed { 1 } else { 2 } }, p) { ask = .Some(.Toggle(r.at)) }
+                v.icon(if file.collapsed { "chevron.right" } else { "chevron.down" }, vein.Style { fg, font: vein.font(s.size - 2.0, 600) })
+                v.row("path", vein.Style { w: .Fill, gap: 4.0, align: .Center }) { mut v =>
+                    if file.old_path.len() > 0 { v.text(file.old_path, vein.Style { fg: vein.SECONDARY, font: vein.font(s.size, 400) }); v.text("→", vein.Style { fg: vein.SECONDARY, font: vein.font(s.size, 400) }) }
+                    v.text(file.path, vein.Style { fg, font: vein.font(s.size, 600) })
+                }
+                if file.binary { v.text(s.says.binary, small) } else {
+                    let buf: [u8; 10] = [0u8; 10]
+                    let at = dv_digits(file.added, mut buf)
+                    v.row("added", vein.Style {}) { mut v => v.text("+", vein.Style { fg: s.bar_added, font: vein.mono(s.size - 1.0) }); v.text_bytes(buf[at..10], vein.Style { fg: s.bar_added, font: vein.mono(s.size - 1.0) }, []) }
+                    let more: [u8; 10] = [0u8; 10]
+                    let from = dv_digits(file.deleted, mut more)
+                    v.row("deleted", vein.Style {}) { mut v => v.text("−", vein.Style { fg: s.bar_deleted, font: vein.mono(s.size - 1.0) }); v.text_bytes(more[from..10], vein.Style { fg: s.bar_deleted, font: vein.mono(s.size - 1.0) }, []) }
+                }
+            }
+        }
+    }
+}
+
+/// A row of lines, below `room`: one side or two, each its numbers, its mark and its text. Answers whether the pointer came onto
+/// the row or left it.
+priv fn dv_lines<Msg>(mut v: vein.View<Msg>, d: Diff, s: DiffView, f: DvFrame, r: DiffRow, n: u64, room: f32, items: [u32], rows: [DiffRow], mut ask: Option<DiffAsk>) -> Option<bool> {
+    let hovered: Option<bool> = .None
+    v.row("", vein.Style { w: .Fill, h: if f.wrap { .Auto } else { .Fixed(f.line_h) }, align: .Stretch }) { mut v =>
+        if room > 0.0 { v.margin(vein.Insets { t: room }) }
+        if s.add { hovered = v.hover() }
+        v.row("held", vein.Style { w: .Fixed(f.width), align: .Stretch }) { mut v =>
+            if !f.wrap { dv_still(mut v, 1.0) }
+            v.access_at(n, 0)
+            v.access_more(vein.AccessMore { one: true })
+            v.access_description(match r.kind { .Added => s.says.added, .Deleted => s.says.deleted, .Modified => s.says.changed, _ => no_words() })
+            // `access_actions` with a name that may be the app's.
+            v.facet(vein.here(v), vein.FACET_ACTIONS) { mut o => vein.put_u32(mut o, 1); vein.put_str(mut o, s.says.select_line) }
+            if v.hears(vein.ON_ACTION) { ask = .Some(if r.new != DR_NONE { .Line(.New, r.new, false) } else { .Line(.Old, r.old, false) }) }
+            if f.split {
+                let old_kind: DiffRowKind = if r.kind == .Context { .Context } else if r.old == DR_NONE { .File } else { .Deleted }
+                let new_kind: DiffRowKind = if r.kind == .Context { .Context } else if r.new == DR_NONE { .File } else { .Added }
+                dv_side(mut v, d, s, f, .Old, r.old, DR_NONE, old_kind, r.kind == .Modified, n, items, rows, mut ask)
+                v.rect(vein.Style { w: .Fixed(1.0), bg: s.divider })
+                dv_side(mut v, d, s, f, .New, r.new, DR_NONE, new_kind, r.kind == .Modified, n, items, rows, mut ask)
+            } else {
+                dv_side(mut v, d, s, f, if r.kind == .Deleted { .Old } else { .New }, r.old, r.new, r.kind, true, n, items, rows, mut ask)
+            }
+        }
+    }
+    hovered
+}
+
+/// One side of a row: in split its line `line` (`.File` as its kind is the filler beside a line the other side
+/// lacks); in unified the row's old and new numbers and the text of `side`.
+priv fn dv_side<Msg>(mut v: vein.View<Msg>, d: Diff, s: DiffView, f: DvFrame, side: DiffSide, line: u32, second: u32, kind: DiffRowKind, paired: bool, n: u64, items: [u32], rows: [DiffRow], mut ask: Option<DiffAsk>) {
+    let filler = kind == .File
+    let show = if f.split { line } else if side == .Old { line } else { second }
+    let chosen = d.has_sel && d.sel.side == side && show != DR_NONE && show >= d.sel.start && show <= d.sel.end
+    let tint = if filler { s.filler } else if chosen { s.selected } else if !s.background { vein.CLEAR } else if kind == .Added { s.added } else if kind == .Deleted { s.deleted } else { vein.CLEAR }
+    let marked = d.marks.len() > 0 && show != DR_NONE
+    if marked { if dv_row_color(d, side, show) is .Some(c) { if !chosen { tint = c } } }
+    v.row("", vein.Style { w: if f.split { .Fixed(f.side) } else { .Fill }, bg: tint, align: .Stretch }) { mut v =>
+        v.row("gutter", vein.Style { w: .Fixed(f.gutter), bg: s.gutter, align: .Start, justify: .Between, pad: vein.Insets { l: if s.numbers { 8.0 } else { 0.0 } }, gap: 8.0 }) { mut v =>
+            if s.numbers {
+                if f.split { dv_number(mut v, d, s, f, side, line) } else { dv_number(mut v, d, s, f, .Old, line); dv_number(mut v, d, s, f, .New, second) }
+            }
+            if !filler { dv_gutter_press(mut v, d, f, side, show, n, items, rows, mut ask) }
+            // The mark's room is always there, so that the numbers stand in the same place on every row.
+            let changed = !filler && (kind == .Added || kind == .Deleted)
+            let c = if !changed { vein.CLEAR } else if kind == .Added { s.bar_added } else { s.bar_deleted }
+            if changed && s.marks == .Classic { v.text(if kind == .Added { "+" } else { "−" }, vein.Style { w: .Fixed(f.mark), fg: c, font: vein.mono(s.size * f.line_h / s.line_h), text_align: .Center }) }
+            else { v.rect(vein.Style { w: .Fixed(f.mark), h: .Fill, bg: if s.marks == .Bars { c } else { vein.CLEAR } }) }
+        }
+        v.row("text", vein.Style { w: .Fill, align: .Start, pad: vein.xy(8.0, 0.0) }) { mut v =>
+            if !f.wrap { v.clip(true) }
+            if !filler && show != DR_NONE {
+                if s.select_on_press && v.pressed_now() { ask = .Some(.Line(side, show, false)) }
+                dv_text(mut v, d, s, f, side, show, kind, paired, n, mut ask)
+            }
+        }
+    }
+}
+
+/// A line's number, or the room of one.
+priv fn dv_number<Msg>(mut v: vein.View<Msg>, d: Diff, s: DiffView, f: DvFrame, side: DiffSide, line: u32) {
+    let st = vein.Style { w: .Fixed(f.num), h: .Fixed(f.line_h), fg: s.number, font: vein.mono(s.size * f.line_h / s.line_h), text_align: .End, align: .Center }
+    if line == DR_NONE { v.rect(st); return }
+    let old = side == .Old
+    let num = dr_number(if old { d.onum.view_of() } else { d.nnum.view_of() }, line)
+    let buf: [u8; 10] = [0u8; 10]
+    let at = dv_digits(num, mut buf)
+    v.text_bytes(buf[at..10], st, [])
+}
+
+/// The gutter takes presses: a press selects its line, a Shift-press extends the selection to it, and a drag selects
+/// the lines it goes over.
+priv fn dv_gutter_press<Msg>(mut v: vein.View<Msg>, d: Diff, f: DvFrame, side: DiffSide, line: u32, n: u64, items: [u32], rows: [DiffRow], mut ask: Option<DiffAsk>) {
+    if line == DR_NONE { return }
+    v.cursor(.Hand)
+    let .Some(p) = v.pointer(vein.POINT_DOWN | vein.POINT_MOVE, 2) else { return }
+    if p.button != 0 { return }
+    if p.phase == vein.POINT_DOWN { ask = .Some(.Line(side, line, p.mods & vein.SHIFT != 0)); return }
+    // Rows are a line tall while lines do not wrap; past the end of the list, the last line stays.
+    let tall = std.f32.max(f.line_h, 1.0)
+    let l = line
+    let i = n
+    let y = p.y
+    loop {
+        // `y` counts from the top of the line of item `i`.
+        if y >= tall {
+            if i + 1 >= items.len() { break }
+            let next = tall + dv_above(f, rows, items, i + 1)
+            if y < next { break }
+            y -= next; i += 1
+        } else {
+            let room = dv_above(f, rows, items, i)
+            if y >= -room || i == 0 { break }
+            y += tall + room; i -= 1
+        }
+        let it = items[i]
+        if it & DR_NOTE != 0 { continue }
+        let r = rows[it.to_u64()]
+        if r.kind == .Gap || r.kind == .Head || r.kind == .File { continue }
+        let at = if side == .Old { r.old } else { r.new }
+        if at != DR_NONE { l = at }
+    }
+    ask = .Some(.Lines(side, l))
+}
+
+/// The background the app's marks give the row of a line, if any.
+priv fn dv_row_color(d: Diff, side: DiffSide, line: u32) -> Option<vein.Color> {
+    let none = vein.Color {}
+    let got: Option<vein.Color> = .None
+    let k = dv_marks_from(d, side, line)
+    while k < d.marks.len() && d.marks[k].side == side && d.marks[k].line == line { if d.marks[k].row != none { got = .Some(d.marks[k].row) }; k += 1 }
+    got
+}
+
+/// The first of the app's marks on line `line` of a side.
+priv fn dv_marks_from(d: Diff, side: DiffSide, line: u32) -> u64 {
+    let lo: u64 = 0
+    let hi = d.marks.len()
+    let want = DiffMark { side, line, from: 0, to: DR_NONE }
+    while lo < hi { let mid = (lo + hi) / 2; if dr_mark_cmp(d.marks[mid], want) == .Less { lo = mid + 1 } else { hi = mid } }
+    lo
+}
+
+/// A line's text in pieces of one look: the highlighter's colors, the changed words' tint, the app's marks over both.
+priv fn dv_text<Msg>(mut v: vein.View<Msg>, d: Diff, s: DiffView, f: DvFrame, side: DiffSide, line: u32, kind: DiffRowKind, paired: bool, n: u64, mut ask: Option<DiffAsk>) {
+    let old = side == .Old
+    // The part of this line in the text selected across rows.
+    let (p0, p1) = dv_picked(d, f.split, side, n, dv_len(d, side, line))
+    let t: view str = if old { diff_line(d.old, d.os, line.to_u64()) } else { diff_line(d.new, d.ns, line.to_u64()) }
+    let pa: [u32] = if old { d.op_at } else { d.np_at }
+    let pieces: [SyntaxPiece] = if old { d.opieces } else { d.npieces }
+    let c0 = if line.to_u64() + 1 < pa.len() { pa[line.to_u64()].to_u64() } else { 0 }
+    let c1 = if line.to_u64() + 1 < pa.len() { pa[line.to_u64() + 1].to_u64() } else { 0 }
+    let at: [u32] = if old { d.om_at } else { d.nm_at }
+    let ranges: [u32] = if old { d.om } else { d.nm }
+    let m0 = if paired && line.to_u64() + 1 < at.len() { at[line.to_u64()].to_u64() } else { 0 }
+    let m1 = if paired && line.to_u64() + 1 < at.len() { at[line.to_u64() + 1].to_u64() } else { 0 }
+    let word = if kind == .Deleted || old { s.word_deleted } else { s.word_added }
+    let k0 = dv_marks_from(d, side, line)
+    let k1 = k0
+    while k1 < d.marks.len() && d.marks[k1].side == side && d.marks[k1].line == line { k1 += 1 }
+    let size = s.size * f.line_h / s.line_h
+    let st = vein.Style { w: if f.wrap { .Fill } else { .Fixed(f.text_w) }, fg: s.fg, font: vein.mono(size), lines: if f.wrap { 0 } else { 1 } }
+    let ty = vein.Type { family: s.family, line_height: f.line_h, selectable: s.selectable, cut: .Clip }
+    let none = vein.Color {}
+    v.words(st, ty) { mut w =>
+        // A blank line is as tall as the others, also without a number beside it.
+        if t.len() == 0 && f.wrap && !s.numbers { w.say(" ") }
+        let pos: u64 = 0
+        let ci = c0
+        let mi = m0
+        while pos < t.len() {
+            while ci < c1 && (pieces[ci].at + pieces[ci].len).to_u64() <= pos { ci += 1 }
+            while mi < m1 && ranges[mi + 1].to_u64() <= pos { mi += 2 }
+            let next = t.len()
+            let fg = none
+            let bg = none
+            let italic = false
+            let weight: u32 = 0
+            if ci < c1 {
+                let a = pieces[ci].at.to_u64()
+                if a > pos { next = std.num.min<u64>(next, a) } else {
+                    fg = s.syntax.of(pieces[ci].kind); italic = pieces[ci].kind == .Comment || pieces[ci].kind == .Italic
+                    if pieces[ci].kind == .Bold { weight = 700 }
+                    next = std.num.min<u64>(next, a + pieces[ci].len.to_u64())
+                }
+            }
+            if mi < m1 {
+                let a = ranges[mi].to_u64()
+                if a > pos { next = std.num.min<u64>(next, a) } else { bg = word; next = std.num.min<u64>(next, ranges[mi + 1].to_u64()) }
+            }
+            if p1 > p0 {
+                if p0 > pos { next = std.num.min<u64>(next, p0) } else if p1 > pos { next = std.num.min<u64>(next, p1) }
+            }
+            for k in k0..k1 {
+                let m = d.marks[k]
+                let a = m.from.to_u64()
+                let b = std.num.min<u64>(m.to.to_u64(), t.len())
+                if a > pos { next = std.num.min<u64>(next, a) } else if b > pos {
+                    next = std.num.min<u64>(next, b)
+                    if m.fg != none { fg = m.fg }
+                    if m.bg != none { bg = m.bg }
+                }
+            }
+            if p1 > p0 && pos >= p0 && pos < p1 { bg = s.picked }
+            next = std.num.max<u64>(t.floor_char_boundary(next), pos + 1)
+            while next < t.len() && !t.is_char_boundary(next) { next += 1 }
+            let piece: view str = t[pos..next]
+            if fg == none && bg == none && !italic && weight == 0 { w.say(piece) } else { w.run(piece, vein.Run { fg, bg, italic, weight, mono: true }) }
+            pos = next
+        }
+    }
+    v.on_last { mut v =>
+        // The text box is held still with its row; the text in it goes with the scroll.
+        if !f.wrap { dv_still(mut v, -1.0) }
+        if s.selectable && v.env.platform == .Mac {
+            v.facet(vein.here(v), FACET_DIFF_TEXT) { mut o => vein.put_u32(mut o, n.to_u32()); vein.put_u32(mut o, if !f.split { 2 } else if old { 0 } else { 1 }) }
+            if v.hears(ON_DIFF_PICK) {
+                if v.ev_b < 0.5 { ask = .Some(.Unpick) } else {
+                    let b = v.ev_body.view_of()
+                    let from = vein.get_u32(b, 0)
+                    let to = vein.get_u32(b, 8)
+                    ask = .Some(.Pick(DiffPick {
+                        split: f.split, side
+                        from, from_at: dv_byte_at(d, f.split, side, from.to_u64(), vein.get_u32(b, 4).to_u64())
+                        to, to_at: dv_byte_at(d, f.split, side, to.to_u64(), vein.get_u32(b, 12).to_u64())
+                    }))
+                }
+            }
+            if v.hears(ON_DIFF_COPY) { ask = .Some(.Copy) }
+            if v.hears(ON_DIFF_ALL) { ask = .Some(.PickAll(side, f.split)) }
+        }
+    }
+}
+
+/// On a line's text, on the Mac: its item and side, so that a drag selects across rows. Bytes: item, side (0 old,
+/// 1 new, 2 the one column of a unified view). The text hears `ON_DIFF_PICK` as the drag goes on, b 1 and the body
+/// its start's item and UTF-16 offset and its end's; b 0 when a press elsewhere lets go of it. `ON_DIFF_COPY` is
+/// Copy while such a selection lasts, `ON_DIFF_ALL` Select All with the focus in the text.
+pub const FACET_DIFF_TEXT: u32 = 560
+pub const ON_DIFF_PICK: u32 = 6600
+pub const ON_DIFF_COPY: u32 = 6601
+pub const ON_DIFF_ALL: u32 = 6602
+/// Source `diff.advance` answers with the advance of `0` in the text's font, in b: args size, family.
+pub const ON_DIFF_ADVANCE: u32 = 6603
+
+priv fn dv_len(d: Diff, side: DiffSide, line: u32) -> u64 { if side == .Old { diff_line(d.old, d.os, line.to_u64()).len() } else { diff_line(d.new, d.ns, line.to_u64()).len() } }
+
+/// The bytes of a line's text, shown as item `n`, that the selection across rows covers; empty when none.
+priv fn dv_picked(d: Diff, split: bool, side: DiffSide, n: u64, len: u64) -> (u64, u64) {
+    if !d.picked { return (0, 0) }
+    let p = d.pick
+    if p.split != split || (split && p.side != side) { return (0, 0) }
+    let forward = p.from < p.to || (p.from == p.to && p.from_at <= p.to_at)
+    let a = (if forward { p.from } else { p.to }).to_u64()
+    let b = (if forward { p.to } else { p.from }).to_u64()
+    if n < a || n > b { return (0, 0) }
+    let from = if n == a { std.num.min<u64>((if forward { p.from_at } else { p.to_at }).to_u64(), len) } else { 0 }
+    let to = if n == b { std.num.min<u64>((if forward { p.to_at } else { p.from_at }).to_u64(), len) } else { len }
+    (from, std.num.max<u64>(from, to))
+}
+
+/// The byte that UTF-16 offset `units` falls on in the line item `n` shows on a side.
+priv fn dv_byte_at(d: Diff, split: bool, side: DiffSide, n: u64, units: u64) -> u32 {
+    let (rows, items) = dr_shown(d, split)
+    if n >= items.len() { return 0 }
+    if dr_item_line(d, rows, items, n, DiffPick { split, side }) is .Some(sl) {
+        let t: view str = if sl.0 == .Old { diff_line(d.old, d.os, sl.1.to_u64()) } else { diff_line(d.new, d.ns, sl.1.to_u64()) }
+        return diff_byte_of(t, units).to_u32()
+    }
+    0
+}
+
+/// What the add control is for: the selected lines at the last of them, else its own line.
+priv fn dv_pick(d: Diff, chosen: bool, side: DiffSide, line: u32) -> DiffLineRange { if d.has_sel && chosen { d.sel } else { DiffLineRange { side, start: line, end: line } } }
+
+/// The looks of an overview ruler: a mark for each change on the track, colored by what it does, and a thumb over
+/// the rows in view.
+@derive(Copy)
+pub struct DiffRuler {
+    track: vein.Style = vein.Style { w: .Fixed(10.0), h: .Fill, bg: vein.FILL, radius: 3.0 }
+    added: vein.Color = vein.pair(0x16A3_4A, 0x4ADE_80)
+    deleted: vein.Color = vein.pair(0xDC26_26, 0xF871_71)
+    changed: vein.Color = vein.pair(0xD977_06, 0xFBBF_24)
+    thumb: vein.Color = vein.argb(0x3300_0000, 0x40FF_FFFF)
+    /// A mark is never shorter than this.
+    min: f32 = 2.0
+}
+
+/// An overview ruler for the diff view whose list has the key `target`, described before it in the same container
+/// with the same `d` and looks `s`. A press or a drag on it scrolls there.
+pub fn diff_ruler<Msg>(mut v: vein.View<Msg>, key: str, target: str, d: Diff, s: DiffView, r: DiffRuler) {
+    let id = v.scroll_id(target)
+    let at = v.scroll_at(id)
+    let split = s.layout == .Split && at.w >= s.narrow
+    let (rows, items) = dr_shown(d, split)
+    let total = std.f32.max(at.content_h, 1.0)
+    let tall = at.h
+    v.stack(key, r.track) { mut v =>
+        v.access("", vein.Access { hidden: true })
+        if tall > 0.0 {
+            if v.pointer(vein.POINT_DOWN | vein.POINT_MOVE, 2) is .Some(p) {
+                let y = std.f32.min(std.f32.max(p.y / tall * total - at.h * 0.5, 0.0), std.f32.max(total - at.h, 0.0))
+                v.scroll_to_id(id, at.x, y)
+            }
+            if v.scrolls.get_view(id) is .Some(sc) {
+                let i: u64 = 0
+                while i < items.len() {
+                    let it = items[i]
+                    if it & DR_NOTE != 0 { i += 1; continue }
+                    let row = rows[it.to_u64()]
+                    if !dr_changed(row) { i += 1; continue }
+                    let first = i
+                    let hunk = row.at
+                    while i < items.len() && dv_in_hunk(rows, items[i], hunk) { i += 1 }
+                    let top = sc.top(sc.line_of(first)) / total * tall
+                    let bottom = (if i < items.len() { sc.top(sc.line_of(i)) } else { total }) / total * tall
+                    let span = d.spans[hunk.to_u64()]
+                    let c = if span.old_to == span.old_from { r.added } else if span.new_to == span.new_from { r.deleted } else { r.changed }
+                    v.rect(vein.Style { h: .Fixed(std.f32.max(bottom - top, r.min)), bg: c })
+                    v.on_last { mut v => v.flex(vein.Flex { absolute: true, pinned: vein.PIN_L | vein.PIN_R | vein.PIN_T, pins: vein.Insets { t: top } }) }
+                }
+            }
+            v.rect(vein.Style { h: .Fixed(std.f32.max(at.h / total * tall, r.min)), bg: r.thumb, radius: 3.0 })
+            v.on_last { mut v => v.flex(vein.Flex { absolute: true, pinned: vein.PIN_L | vein.PIN_R | vein.PIN_T, pins: vein.Insets { t: at.y / total * tall } }) }
+        }
+    }
+}
+
+/// Where a change is in the rows of a diff view, in points from the start of its content: from the top of its first
+/// row to the bottom of its last, the notes under them included.
+@derive(Copy, Eq)
+pub struct DiffBounds { index: u32 = 0, top: f32 = 0.0, bottom: f32 = 0.0 }
+
+/// Where each change that shows is, for the diff view whose list has the key `target`, described before in the same
+/// container with the same `d` and looks `s`: what an overview ruler of the app's own draws. The rows of a collapsed
+/// file show no changes. Empty before the view is first laid out.
+pub fn diff_hunk_bounds<Msg>(v: vein.View<Msg>, target: str, d: Diff, s: DiffView) -> Vec<DiffBounds> {
+    let out: Vec<DiffBounds> = []
+    let id = v.scroll_id(target)
+    let at = v.scroll_at(id)
+    let split = s.layout == .Split && at.w >= s.narrow
+    let (rows, items) = dr_shown(d, split)
+    let .Some(sc) = v.scrolls.get_view(id) else { return out }
+    let i: u64 = 0
+    while i < items.len() {
+        let it = items[i]
+        if it & DR_NOTE != 0 { i += 1; continue }
+        let row = rows[it.to_u64()]
+        if !dr_changed(row) { i += 1; continue }
+        let first = i
+        let hunk = row.at
+        while i < items.len() && dv_in_hunk(rows, items[i], hunk) { i += 1 }
+        let top = sc.top(sc.line_of(first))
+        let bottom = if i < items.len() { sc.top(sc.line_of(i)) } else { sc.length() }
+        out.push(DiffBounds { index: hunk, top, bottom })
+    }
+    out
+}
+
+/// Whether an item belongs to change `hunk`: one of its rows, or a note under one.
+priv fn dv_in_hunk(rows: [DiffRow], it: u32, hunk: u32) -> bool {
+    if it & DR_NOTE != 0 { return true }
+    let r = rows[it.to_u64()]
+    r.at == hunk && dr_changed(r)
+}

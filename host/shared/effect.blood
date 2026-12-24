@@ -1,0 +1,1294 @@
+/// Shaders over what other views draw (vein/effect.blood): an effect over a node's children or a window, a change from
+/// what they showed to what they show, and pages and overlays that come and go through one. Views stay where they are
+/// and keep their presses, focus and accessibility under an empty mask; what shows is a layer of frames above them. A
+/// frame reads pictures of the views' layers, which are taken again when a walk over those layers finds them changed, at
+/// most once a display frame.
+namespace host.shared.effect
+
+/// The most pixels a side of a picture or a frame has.
+const MOST: f64 = 4096.0
+/// Frames over siblings; over a window for its page and overlay changes, for its effect, and for its change of value.
+const OVER_SIBLINGS: f64 = 1e6
+const OVER_PASSAGE: f64 = 2e6
+const OVER_EFFECT: f64 = 3e6
+const OVER_CHANGE: f64 = 4e6
+/// A change stays this long after its last frame, which may still be on its way to the screen.
+const LINGERS: f64 = 0.05
+const NEVER: f64 = -1e300 // a change that has ended began then
+const NONE: objc.Strong = objc.strong(.None)
+
+/// Layers change without animations until `apple.QuartzCore.commit`.
+fn quietly() needs { host.side.All } {
+    apple.QuartzCore.begin(apple.CATransaction())
+    apple.QuartzCore.set_disable_actions(apple.CATransaction(), true)
+}
+fn done() needs { host.side.All } { apple.QuartzCore.commit(apple.CATransaction()) }
+fn now_() -> f64 needs { host.side.All } { apple.QuartzCore.CACurrentMediaTime() }
+
+pub fn load() needs { host.side.All, std.Unsafe } {
+    let f = FRAME.begin(c"VeinFrame", objc.NSObject())
+    FRAME.done(f)
+    let fs = FRAMES.begin(c"VeinFrames", apple.CALayer())
+    FRAMES.done(fs)
+    let n = NOTHING.begin(c"VeinNothing", apple.CALayer())
+    NOTHING.done(n)
+    let s = SHOT.begin(c"VeinShot", objc.NSObject())
+    SHOT.done(s)
+    let t = TICKER.begin(c"VeinLensTicker", objc.NSObject())
+    objc.Add.vo(t, c"tick:", { me, _, _link => tick(TICKER.state(me).lens.get()) })
+    TICKER.done(t)
+    let l = LENS.begin(c"VeinLens", objc.NSObject())
+    objc.Add.v(l, c"veinDealloc", { me, _ => apple.QuartzCore.invalidate(LENS.state(me).link.get()) })
+    LENS.done(l)
+    let u = UNDER.begin(c"VeinUnderEffect", host.side.kinds.view_())
+    host.side.effect.add_under(u)
+    UNDER.done(u)
+    let e = EFFECT.begin(c"VeinEffect", host.side.kinds.view_())
+    objc.adopt(e, c"VeinNative")
+    objc.Add.or(e, c"initWithFrame:", { me, _, move r => made(me, r) })
+    objc.Add.o(e, c"veinInside", { me, _ => EFFECT.state(me).in_.get() })
+    objc.Add.v(e, c"veinGone", { me, _ => gone(me) })
+    host.Add.vd(e, c"veinSet:", { me, _, move r => set(me, r) })
+    host.Add.zdf(objc.meta(e), c"veinSize:width:", { _, _, move _r, _max => objc.Size { w: 0.0, h: 0.0 } })
+    host.side.effect.add_effect(e)
+    EFFECT.done(e)
+    let p = PASSAGE.begin(c"VeinPassage", objc.NSObject())
+    objc.Add.oo(objc.meta(p), c"of:", { _, _, v => passage(v, v) })
+    objc.Add.ooo(objc.meta(p), c"of:into:", { _, _, v, into => passage(v, into) })
+    objc.Add.vo(objc.meta(p), c"end:", { _, _, v => end(v) })
+    objc.Add.voob(p, c"cover:without:back: v@:@@B", { me, _, v, upper, back => cover(me, v, upper, back) })
+    objc.Add.vo(p, c"go:", { me, _, then => go_on(me, then) })
+    PASSAGE.done(p)
+    host.C.VeinOnNative(objc.lit(c"effect"), EFFECT.find())
+    // `vein.passes_through`. Bytes: source, uniforms, seconds.
+    host.C.VeinOnFacet(601, objc.many(host.Make.vkod({ slot, _v, move r => passes_through(host.shared.plug.view_at(slot), r) })))
+    // `View.drives_progress`.
+    host.C.VeinOnFacet(603, objc.many(host.Make.vkod({ _slot, v, move r => if EFFECT.has(v) { drive(v, r) } })))
+}
+
+// ---- Frames
+
+/// A texture the window server shows as it is; without a surface, one whose pixels are read back.
+@derive(Copy) struct Frame { texture: objc.Strong, surface: objc.Strong }
+const FRAME: objc.Kind<Frame> = objc.kind("VeinFrame")
+
+fn new_frame(w: u64, h: u64) -> Option<objc.Id> needs { host.side.All, std.Unsafe } {
+    let d = host.shared.shader.plan(w, h)
+    apple.Metal.set_usage(d, apple.MTLTextureUsageRenderTarget | apple.MTLTextureUsageShaderRead)
+    let f = FRAME.make()
+    let row = apple.IOSurface.IOSurfaceAlignProperty(apple.kIOSurfaceBytesPerRow(), w * 4)
+    let how = host.shared.short.dict()
+    host.shared.short.put(how, apple.kIOSurfaceWidth(), whole_number(w))
+    host.shared.short.put(how, apple.kIOSurfaceHeight(), whole_number(h))
+    host.shared.short.put(how, apple.kIOSurfaceBytesPerElement(), whole_number(4))
+    host.shared.short.put(how, apple.kIOSurfaceBytesPerRow(), whole_number(row))
+    host.shared.short.put(how, apple.kIOSurfacePixelFormat(), whole_number(0x42475241)) // BGRA
+    let surface = objc.own(apple.IOSurface.IOSurfaceCreate(how))
+    if !(surface is .None) {
+        let list = objc.own(objc.at(apple.CoreGraphics.CGColorSpaceCopyPropertyList(objc.own(apple.CoreGraphics.CGColorSpaceCreateWithName(apple.kCGColorSpaceSRGB())))))
+        if !(list is .None) { apple.IOSurface.IOSurfaceSetValue(surface, apple.kIOSurfaceColorSpace(), objc.raw(list)) }
+        let texture = objc.own(apple.Metal.new_texture_with_descriptor_iosurface_plane(host.shared.shader.gpu(), d, surface, 0))
+        if !(texture is .None) {
+            let (a, b) = (objc.strong(texture), objc.strong(surface))
+            FRAME.edit(f, { mut s => s.texture = a; s.surface = b })
+            return f
+        }
+    }
+    apple.Metal.set_storage_mode(d, apple.MTLStorageModeShared)
+    let texture = objc.own(apple.Metal.new_texture_with_descriptor(host.shared.shader.gpu(), d))
+    if texture is .None { return .None }
+    let kept = objc.strong(texture)
+    FRAME.edit(f, { mut s => s.texture = kept })
+    f
+}
+fn whole_number(n: u64) -> Option<objc.Id> needs { host.side.All } { apple.Foundation.number_with_integer(apple.NSNumber(), n.to_i64()) }
+
+/// Shows the frames of a shader, each once the GPU is done with it.
+@derive(Copy) struct Frames { pool: objc.Strong, shown: objc.Strong, round: u64 }
+const FRAMES: objc.Kind<Frames> = objc.kind("VeinFrames")
+
+fn new_frames() -> Option<objc.Id> needs { host.side.All, std.Unsafe } {
+    let l = apple.QuartzCore.layer_(FRAMES.find())
+    let pool = objc.strong(host.shared.short.array())
+    FRAMES.edit(l, { mut s => s.pool = pool })
+    host.shared.decor.quiet(l)
+    l
+}
+/// The frame to draw into next: one that is neither shown nor in use.
+fn spare(me: Option<objc.Id>, w: u64, h: u64) -> Option<objc.Id> needs { host.side.All, std.Unsafe } {
+    let s = FRAMES.state(me)
+    let (pool, shown) = (s.pool.get(), s.shown.get())
+    let one = host.shared.short.first(pool)
+    if !(one is .None) {
+        let t = FRAME.state(one).texture.get()
+        if apple.Metal.width(t) != w || apple.Metal.height(t) != h { apple.Foundation.remove_all_objects(pool) }
+    }
+    let (n, f, any): (u64, Option<objc.Id>, Option<objc.Id>) = (host.shared.short.count(pool), .None, .None)
+    for i in 0..n {
+        let g = host.shared.short.at(pool, i)
+        if g == shown { continue }
+        any = g
+        let on = FRAME.state(g).surface.get()
+        if on is .None || apple.IOSurface.IOSurfaceIsInUse(on) == 0 { f = g }
+    }
+    if f is .None && n > 2 { f = any }
+    if f is .None { f = new_frame(w, h); if !(f is .None) { host.shared.short.push(pool, f) } }
+    f
+}
+fn show_frame(me: Option<objc.Id>, f: Option<objc.Id>) needs { host.side.All, std.Unsafe } {
+    let kept = objc.strong(f)
+    FRAMES.edit(me, { mut s => s.shown = kept })
+    let s = FRAME.state(f)
+    apple.QuartzCore.set_contents_with(me, if s.surface.get() is .None { host.shared.shader.pixels(s.texture.get()) } else { s.surface.get() })
+}
+/// The texture of the frame shown, which will not be drawn into again.
+fn give(me: Option<objc.Id>) -> Option<objc.Id> needs { host.side.All, std.Unsafe } {
+    let s = FRAMES.state(me)
+    let f = objc.hold(s.shown.get())
+    if f is .None { return .None } // the first one is still being drawn
+    apple.Foundation.remove_object_identical_to(s.pool.get(), f)
+    FRAMES.edit(me, { mut s => s.shown = NONE })
+    objc.hold(FRAME.state(f).texture.get())
+}
+fn drop_frames(me: Option<objc.Id>) needs { host.side.All, std.Unsafe } {
+    FRAMES.edit(me, { mut s => s.round += 1; s.shown = NONE })
+    apple.Foundation.remove_all_objects(FRAMES.state(me).pool.get())
+    apple.QuartzCore.set_contents_with(me, .None)
+}
+
+/// The mask of what shows only in frames. Pictures leave out what has it.
+const NOTHING: objc.Kind<u64> = objc.kind("VeinNothing")
+fn veiled(v: Option<objc.Id>, on: bool) needs { host.side.All, std.Unsafe } {
+    let l = apple.Kit.layer_(v)
+    let is_ = NOTHING.has(apple.QuartzCore.mask(l))
+    if on == is_ { return }
+    quietly()
+    apple.QuartzCore.set_mask(l, if on { apple.QuartzCore.layer_(NOTHING.find()) } else { .None })
+    done()
+}
+
+// ---- Looking over layers
+
+@inline fn fold(h: u64, w: u64) -> u64 { let x = (h ^ w).wrapping_mul(0x100000001b3); x ^ (x >> 29) }
+@inline fn fold_f(h: u64, n: f64) -> u64 { fold(h, n.to_bits()) }
+fn fold_rect(h: u64, r: objc.Rect) -> u64 { fold_f(fold_f(fold_f(fold_f(h, r.x), r.y), r.w), r.h) }
+fn fold_color(h: u64, c: Option<objc.Id>) -> u64 needs { host.side.All, std.Unsafe } {
+    if c is .None { return h }
+    let p = apple.CoreGraphics.CGColorGetComponents(c)
+    let x = fold(h, objc.raw(apple.CoreGraphics.CGColorGetColorSpace(c)))
+    if p != 0 { for i in 0..apple.CoreGraphics.CGColorGetNumberOfComponents(c) { x = fold(x, std.ffi.Ptr.from_raw<u64>(p + i * 8).read()) } }
+    x
+}
+fn is_finite(r: objc.Rect) -> bool { host.shared.short.is_finite(r.x) && host.shared.short.is_finite(r.y) && host.shared.short.is_finite(r.w) && host.shared.short.is_finite(r.h) }
+
+/// One walk over the layers a picture shows: whether they changed since another, and what to do to draw them. The model
+/// says what a layer shows; one that an animation moves has its values from the screen while the picture is taken.
+struct Look {
+    hash: u64,
+    live: bool,  // an animation runs in it
+    dirty: bool, // a layer is about to draw
+    takes: bool, // for a picture: layers that are due draw, and the lists below fill
+    culls: bool, // `area` of `root` is a small part of it: what draws nothing there is left out
+    root: Option<objc.Id>,
+    area: objc.Rect,
+    without: Option<objc.Id>,
+    hide: Vec<Option<objc.Id>>, moving: Vec<Option<objc.Id>>, glassy: Vec<Option<objc.Id>>, stills: Vec<Option<objc.Id>>,
+}
+fn new_look(takes: bool) -> Look { Look { hash: 0xcbf29ce484222325, live: false, dirty: false, takes, culls: false, root: .None, area: objc.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }, without: .None, hide: [], moving: [], glassy: [], stills: [] } }
+
+/// Whether the layer itself may draw in the area.
+fn draws(k: Look, l: Option<objc.Id>) -> bool needs { host.side.All } {
+    let r = apple.QuartzCore.bounds(l)
+    if objc.is_kind(l, apple.CAShapeLayer()) {
+        let path = apple.QuartzCore.path(l)
+        if !(path is .None) {
+            let w = apple.QuartzCore.line_width(l)
+            r = apple.CoreGraphics.CGRectUnion(r, host.shared.short.inset(apple.CoreGraphics.CGPathGetBoundingBox(path), -w, -w))
+        }
+    }
+    if apple.QuartzCore.shadow_opacity(l) > 0.0 {
+        let (by, path, off) = (-3.0 * apple.QuartzCore.shadow_radius(l), apple.QuartzCore.shadow_path(l), apple.QuartzCore.shadow_offset(l))
+        let base = if path is .None { r } else { apple.CoreGraphics.CGPathGetBoundingBox(path) }
+        r = apple.CoreGraphics.CGRectUnion(r, host.shared.short.offset(host.shared.short.inset(base, by, by), off.w, off.h))
+    }
+    r = apple.QuartzCore.convert_rect_to_layer(l, r, k.root)
+    !is_finite(r) || apple.CoreGraphics.CGRectIntersectsRect(r, k.area)
+}
+/// What animations do to it now. Answers whether it shows elsewhere than its model says.
+fn animated(mut k: Look, l: Option<objc.Id>) -> bool needs { host.side.All } {
+    let keys = apple.QuartzCore.animation_keys(l)
+    if keys is .None { return false }
+    let n = host.shared.short.count(keys)
+    if n == 0 { return false }
+    let now = apple.QuartzCore.convert_time_from_layer(l, now_(), .None)
+    for i in 0..n {
+        let a = apple.QuartzCore.animation_for_key(l, host.shared.short.at(keys, i))
+        k.hash = fold(k.hash, objc.raw(a))
+        let speed = apple.QuartzCore.speed(a).to_f64()
+        if speed == 0.0 { k.hash = fold_f(k.hash, apple.QuartzCore.time_offset(a)); continue } // a drive holds it where it is
+        let long = apple.QuartzCore.duration(a)
+        if long == f64.INFINITY { continue } // glass has its layers follow others this way: it gets nowhere by itself
+        let secs = apple.QuartzCore.repeat_duration(a)
+        if !(secs > 0.0) { secs = long.max(0.25) * apple.QuartzCore.repeat_count(a).to_f64().max(1.0) * (if apple.QuartzCore.autoreverses(a) { 2.0f64 } else { 1.0 }) }
+        let begins = apple.QuartzCore.begin_time(a)
+        if now < (if begins > 0.0 { begins } else { now }) + secs / speed.abs() { k.live = true }
+    }
+    true
+}
+/// Whether it takes away from what is under it, as UIKit's bars do in a group of their own: a picture has no groups, and
+/// would lose all it shows.
+fn erases(l: Option<objc.Id>) -> bool needs { host.side.All, std.Unsafe } {
+    let filter = apple.QuartzCore.compositing_filter(l)
+    if filter is .None { return false }
+    let by = apple.Foundation.description(filter)
+    apple.Foundation.has_prefix(by, objc.lit(c"dest")) || apple.Foundation.has_prefix(by, objc.lit(c"source")) || apple.Foundation.has_prefix(by, objc.lit(c"clear"))
+}
+fn holds(list: Option<objc.Id>, l: Option<objc.Id>) -> bool needs { host.side.All } { !(list is .None) && apple.Foundation.index_of_object_identical_to(list, l) != objc.NOWHERE }
+
+/// Answers whether `l` or what it holds draws something in the area.
+fn walk(mut k: Look, l: Option<objc.Id>) -> bool needs { host.side.All, std.Unsafe } {
+    if apple.QuartzCore.is_hidden(l) || erases(l) { return false }
+    let mask = apple.QuartzCore.mask(l)
+    if (!(mask is .None) && NOTHING.has(mask)) || holds(k.without, l) { return false }
+    let (hash, live, dirty, culls) = (k.hash, k.live, k.dirty, k.culls)
+    let (hid, moved, seen, held) = (k.hide.len(), k.moving.len(), k.glassy.len(), k.stills.len())
+    if animated(mut k, l) { k.moving.push(objc.hold(l)); k.culls = false }
+    if apple.QuartzCore.opacity(l) <= 0.0 && k.moving.len() == moved { return false }
+    let here = !k.culls || draws(k, l)
+    read(mut k, l)
+    if k.takes && host.side.effect.glassy(l) { k.glassy.push(objc.hold(l)) }
+    if !(mask is .None) { let c = k.culls; k.culls = false; let _ = walk(mut k, mask); k.culls = c }
+    if here || !apple.QuartzCore.masks_to_bounds(l) {
+        let all = apple.QuartzCore.sublayers(l)
+        if !(all is .None) {
+            for i in 0..host.shared.short.count(all) {
+                let s = host.shared.short.at(all, i)
+                if walk(mut k, s) { here = true } else if k.takes && !apple.QuartzCore.is_hidden(s) { k.hide.push(objc.hold(s)) }
+            }
+        }
+    }
+    k.culls = culls
+    if !here {
+        k.hash = hash; k.live = live; k.dirty = dirty
+        k.hide.truncate(hid); k.moving.truncate(moved); k.glassy.truncate(seen); k.stills.truncate(held)
+        return false
+    }
+    if apple.QuartzCore.needs_display(l) && !host.shared.short.is_empty(apple.QuartzCore.bounds(l)) { if k.takes { apple.QuartzCore.display_if_needed(l) } else { k.dirty = true } }
+    true
+}
+/// What it shows, without what it holds.
+fn read(mut k: Look, l: Option<objc.Id>) needs { host.side.All, std.Unsafe } {
+    let (b, p, z) = (apple.QuartzCore.bounds(l), apple.QuartzCore.position(l), apple.QuartzCore.z_position(l))
+    let (edge, shadow) = (apple.QuartzCore.border_width(l), apple.QuartzCore.shadow_opacity(l))
+    let h = fold(fold(k.hash, objc.raw(l)), objc.raw(apple.QuartzCore.contents(l)))
+    h = fold_f(fold_f(fold_rect(fold_f(fold_f(h, p.x), p.y), b), z), apple.QuartzCore.opacity(l).to_f64())
+    h = fold_f(fold_f(h, apple.QuartzCore.corner_radius(l)), edge)
+    h = fold_f(fold(h, if apple.QuartzCore.masks_to_bounds(l) { 1 } else { 0 }), shadow.to_f64())
+    let t = apple.QuartzCore.transform(l)
+    if !apple.QuartzCore.CATransform3DIsIdentity(t) {
+        for n in t.m { h = fold_f(h, n) }
+    }
+    h = fold_color(h, apple.QuartzCore.background_color(l))
+    if edge > 0.0 { h = fold_color(h, apple.QuartzCore.border_color(l)) }
+    if shadow > 0.0 {
+        let off = apple.QuartzCore.shadow_offset(l)
+        h = fold(fold_f(fold_f(fold_f(h, apple.QuartzCore.shadow_radius(l)), off.w), off.h), objc.raw(apple.QuartzCore.shadow_path(l)))
+        h = fold_color(h, apple.QuartzCore.shadow_color(l))
+    }
+    if host.shared.shader.is_layer(l) {
+        h = fold(h, host.shared.shader.frames_of(l))
+        k.stills.push(objc.hold(l))
+    } else if objc.is_kind(l, apple.CAShapeLayer()) {
+        h = fold_f(fold(h, objc.raw(apple.QuartzCore.path(l))), apple.QuartzCore.line_width(l))
+        h = fold_f(fold_f(fold_f(h, apple.QuartzCore.stroke_start(l)), apple.QuartzCore.stroke_end(l)), apple.QuartzCore.line_dash_phase(l))
+        h = fold_color(fold_color(h, apple.QuartzCore.fill_color(l)), apple.QuartzCore.stroke_color(l))
+    } else if objc.is_kind(l, apple.CAGradientLayer()) {
+        let (a, z) = (apple.QuartzCore.start_point(l), apple.QuartzCore.end_point(l))
+        h = fold_f(fold_f(fold_f(fold_f(h, a.x), a.y), z.x), z.y)
+        let (inks, at) = (apple.QuartzCore.colors(l), apple.QuartzCore.locations(l))
+        for i in 0..host.shared.short.count(inks) { h = fold_color(h, host.shared.short.at(inks, i)) }
+        for i in 0..host.shared.short.count(at) { h = fold_f(h, host.shared.short.double(host.shared.short.at(at, i))) }
+    } else if objc.is_kind(l, apple.CATextLayer()) { h = fold(h, objc.raw(apple.QuartzCore.string(l))) }
+    else if objc.is_kind(l, apple.CAEmitterLayer()) { k.live = true }
+    k.hash = h
+}
+
+/// The layers in `l` from the bottom.
+fn stacked(l: Option<objc.Id>) -> Option<objc.Id> needs { host.side.All, std.Unsafe } {
+    let all = apple.QuartzCore.sublayers(l)
+    for i in 0..host.shared.short.count(all) {
+        if apple.QuartzCore.z_position(host.shared.short.at(all, i)) != 0.0 {
+            return apple.Foundation.sorted_array_with_options_using_comparator(all, apple.NSSortStable, objc.many(objc.Many.ioo({ a, b => order(a, b) })))
+        }
+    }
+    all
+}
+fn order(a: Option<objc.Id>, b: Option<objc.Id>) -> i64 needs { host.side.All } {
+    let (x, y) = (apple.QuartzCore.z_position(a), apple.QuartzCore.z_position(b))
+    if x < y { -1 } else if x > y { 1 } else { 0 }
+}
+/// What draws over `reader` in `root`, and itself; an empty list when it is not in there.
+fn above(reader: Option<objc.Id>, root: Option<objc.Id>) -> Option<objc.Id> needs { host.side.All, std.Unsafe } {
+    let all = host.shared.short.array()
+    host.shared.short.push(all, reader)
+    let at = reader
+    while at != root {
+        let up = apple.QuartzCore.superlayer(at)
+        if up is .None { return host.shared.short.array() }
+        let (over, list) = (false, stacked(up))
+        for i in 0..host.shared.short.count(list) {
+            let s = host.shared.short.at(list, i)
+            if over { host.shared.short.push(all, s) }
+            if s == at { over = true }
+        }
+        at = up
+    }
+    all
+}
+
+// ---- Pictures
+
+/// Pixels of views, for the GPU.
+@derive(Copy) struct Shot { ctx: objc.Strong, w: u64, h: u64, texture: objc.Strong }
+const SHOT: objc.Kind<Shot> = objc.kind("VeinShot")
+
+fn open(me: Option<objc.Id>, w: u64, h: u64) -> Option<objc.Id> needs { host.side.All, std.Unsafe } {
+    let s = SHOT.state(me)
+    let c = s.ctx.get()
+    if c is .None || w != s.w || h != s.h {
+        c = host.shared.shader.paper(w, h)
+        let kept = objc.strong(c)
+        SHOT.edit(me, { mut s => s.ctx = kept; s.w = w; s.h = h; s.texture = NONE })
+    }
+    if !(c is .None) { apple.CoreGraphics.CGContextClearRect(c, objc.Rect { x: 0.0, y: 0.0, w: w.to_f64(), h: h.to_f64() }) }
+    c
+}
+fn close(me: Option<objc.Id>) needs { host.side.All, std.Unsafe } {
+    let s = SHOT.state(me)
+    let t = s.texture.get()
+    if t is .None { t = host.shared.shader.blank(s.w, s.h); let kept = objc.strong(t); SHOT.edit(me, { mut s => s.texture = kept }) }
+    apple.Metal.replace_region_mipmap_level_with_bytes_bytes_per_row(t, host.shared.shader.region_of(s.w, s.h), 0, apple.CoreGraphics.CGBitmapContextGetData(s.ctx.get()), apple.CoreGraphics.CGBitmapContextGetBytesPerRow(s.ctx.get()))
+}
+fn image_of(me: Option<objc.Id>) -> Option<objc.Id> needs { host.side.All, std.Unsafe } { let c = SHOT.state(me).ctx.get(); if c is .None { .None } else { objc.own(apple.CoreGraphics.CGBitmapContextCreateImage(c)) } }
+
+/// Draws a layer into its superlayer's space, whose y runs `down` or up.
+fn paint(l: Option<objc.Id>, down: bool, c: Option<objc.Id>) needs { host.side.All } {
+    let opacity = apple.QuartzCore.opacity(l)
+    if apple.QuartzCore.is_hidden(l) || opacity <= 0.0 { return }
+    let (b, p, a, t) = (apple.QuartzCore.bounds(l), apple.QuartzCore.position(l), apple.QuartzCore.anchor_point(l), apple.QuartzCore.transform(l))
+    apple.CoreGraphics.CGContextSaveGState(c)
+    apple.CoreGraphics.CGContextTranslateCTM(c, p.x, p.y)
+    if !apple.QuartzCore.CATransform3DIsIdentity(t) { apple.CoreGraphics.CGContextConcatCTM(c, apple.QuartzCore.CATransform3DGetAffineTransform(t)) }
+    apple.CoreGraphics.CGContextTranslateCTM(c, -b.x - a.x * b.w, -b.y - a.y * b.h)
+    if host.side.effect.turned(l, down) { apple.CoreGraphics.CGContextTranslateCTM(c, 0.0, 2.0 * b.y + b.h); apple.CoreGraphics.CGContextScaleCTM(c, 1.0, -1.0) }
+    if opacity < 1.0 { apple.QuartzCore.set_opacity(l, 1.0); apple.CoreGraphics.CGContextSetAlpha(c, opacity.to_f64()); apple.CoreGraphics.CGContextBeginTransparencyLayer(c, .None) }
+    apple.QuartzCore.render_in_context(l, c)
+    if opacity < 1.0 { apple.CoreGraphics.CGContextEndTransparencyLayer(c); apple.QuartzCore.set_opacity(l, opacity) }
+    apple.CoreGraphics.CGContextRestoreGState(c)
+}
+
+/// The last look of a glassy control, for as long as its layers stay as they were; `sure` when it was taken after they
+/// reached the screen.
+@derive(Copy) struct Glass { hash: u64, sure: bool, image: objc.Strong }
+const GLASS: objc.Side<Glass> = objc.side("shared.effect.glass")
+/// The look of a glassy control, and whether another one is due in the next frame: the first after a change may still be
+/// of before it.
+fn glass(l: Option<objc.Id>) -> (Option<objc.Id>, bool) needs { host.side.All, std.Unsafe } {
+    let g = GLASS.find(l) ?? Glass { hash: 0, sure: false, image: NONE }
+    let (k, b) = (new_look(false), apple.QuartzCore.bounds(l))
+    k.hash = fold_rect(k.hash, b)
+    let all = apple.QuartzCore.sublayers(l)
+    for i in 0..host.shared.short.count(all) { let _ = walk(mut k, host.shared.short.at(all, i)) }
+    let same = !(g.image.get() is .None) && g.hash == k.hash && !k.dirty
+    if same && g.sure { return (g.image.get(), false) }
+    let image = host.side.effect.glass_look(l)
+    let (kept, hash, sure) = (objc.strong(image), k.hash, same && !k.live)
+    GLASS.edit(l, { mut g => g.image = kept; g.hash = hash; g.sure = sure })
+    (image, !sure && !host.shared.short.is_empty(b))
+}
+
+/// What a picture shows: `rect` of `space` in all of `roots`, but for some layers; with a `reader` only what is under it.
+@derive(Copy) struct Scene { roots: Option<objc.Id>, space: Option<objc.Id>, rect: objc.Rect, without: Option<objc.Id>, reader: Option<objc.Id> }
+
+/// Where it is in one of its roots: what is behind a reader, from where that shows and not from where it belongs.
+fn within(s: Scene, root: Option<objc.Id>) -> objc.Rect needs { host.side.All } {
+    if !(s.reader is .None) {
+        let home = apple.Foundation.last_object(s.roots)
+        let (l, in_) = (apple.QuartzCore.presentation_layer(s.reader), apple.QuartzCore.presentation_layer(apple.Kit.layer_(home)))
+        if !(l is .None) && !(in_ is .None) { return host.side.effect.rect_in(root, apple.QuartzCore.convert_rect_to_layer(l, s.rect, in_), home) }
+    }
+    host.side.effect.rect_in(root, s.rect, s.space)
+}
+
+fn look(s: Scene, takes: bool) -> Look needs { host.side.All, std.Unsafe } {
+    let k = new_look(takes)
+    for i in 0..host.shared.short.count(s.roots) {
+        let root = host.shared.short.at(s.roots, i)
+        host.side.effect.lay_out(root, takes)
+        let l = apple.Kit.layer_(root)
+        k.root = l
+        k.area = within(s, root)
+        k.culls = !(s.reader is .None)
+        k.without = if s.reader is .None { s.without } else { above(s.reader, l) }
+        k.hash = fold_rect(k.hash, k.area)
+        let all = apple.QuartzCore.sublayers(l)
+        for j in 0..host.shared.short.count(all) { let at = host.shared.short.at(all, j); if !walk(mut k, at) && takes { k.hide.push(objc.hold(at)) } }
+        if takes { for j in 0..host.shared.short.count(k.without) { k.hide.push(host.shared.short.at(k.without, j)) } }
+    }
+    k
+}
+
+/// How a layer that moves was, to put it back.
+@derive(Copy) struct Was { l: Option<objc.Id>, p: objc.Point, b: objc.Rect, t: objc.Matrix, o: f32, bg: Option<objc.Id> }
+@derive(Copy) struct Had { l: Option<objc.Id>, contents: Option<objc.Id> }
+
+/// Takes it, and answers what it looked like.
+fn shoot(shot: Option<objc.Id>, s: Scene, pixels: objc.Size, ground: Option<objc.Id>) -> Look needs { host.side.All, std.Unsafe } {
+    let k = look(s, true)
+    let c = open(shot, pixels.w.to_u64(), pixels.h.to_u64())
+    if c is .None { return k }
+    if !(ground is .None) { apple.CoreGraphics.CGContextSetFillColorWithColor(c, ground); apple.CoreGraphics.CGContextFillRect(c, objc.Rect { x: 0.0, y: 0.0, w: pixels.w, h: pixels.h }) }
+    let (moved, had, hidden): (Vec<Was>, Vec<Had>, Vec<Option<objc.Id>>) = ([], [], [])
+    quietly()
+    for l in k.moving {
+        let now = apple.QuartzCore.presentation_layer(l)
+        if now is .None { continue }
+        let was = Was { l, p: apple.QuartzCore.position(l), b: apple.QuartzCore.bounds(l), t: apple.QuartzCore.transform(l), o: apple.QuartzCore.opacity(l), bg: objc.hold(apple.QuartzCore.background_color(l)) }
+        moved.push(was)
+        apple.QuartzCore.set_position(l, apple.QuartzCore.position(now))
+        apple.QuartzCore.set_transform(l, apple.QuartzCore.transform(now))
+        apple.QuartzCore.set_opacity(l, apple.QuartzCore.opacity(now))
+        apple.QuartzCore.set_background_color(l, apple.QuartzCore.background_color(now))
+        let b = apple.QuartzCore.bounds(now)
+        if b.x != was.b.x || b.y != was.b.y || b.w != was.b.w || b.h != was.b.h { apple.QuartzCore.set_bounds(l, b) }
+    }
+    for l in k.stills { host.shared.shader.hold_still(l, true) }
+    for l in k.glassy {
+        let (seen, again) = glass(l)
+        if again { k.live = true }
+        if seen is .None { continue }
+        had.push(Had { l, contents: objc.hold(apple.QuartzCore.contents(l)) })
+        let all = apple.QuartzCore.sublayers(l)
+        for i in 0..host.shared.short.count(all) { hide(mut hidden, host.shared.short.at(all, i)) }
+        apple.QuartzCore.set_contents_with(l, seen)
+    }
+    for l in k.hide { hide(mut hidden, l) }
+    for i in 0..host.shared.short.count(s.roots) {
+        let root = host.shared.short.at(s.roots, i)
+        let (down, r) = (host.side.effect.down(root), within(s, root))
+        if r.w <= 0.0 || r.h <= 0.0 { continue }
+        apple.CoreGraphics.CGContextSaveGState(c)
+        if down { apple.CoreGraphics.CGContextTranslateCTM(c, 0.0, pixels.h) }
+        apple.CoreGraphics.CGContextScaleCTM(c, pixels.w / r.w, (if down { -1.0f64 } else { 1.0 }) * pixels.h / r.h)
+        apple.CoreGraphics.CGContextTranslateCTM(c, -r.x, -r.y)
+        let all = stacked(apple.Kit.layer_(root))
+        for j in 0..host.shared.short.count(all) { paint(host.shared.short.at(all, j), down, c) }
+        apple.CoreGraphics.CGContextRestoreGState(c)
+    }
+    for l in hidden { apple.QuartzCore.set_hidden(l, false) }
+    for h in had { apple.QuartzCore.set_contents_with(h.l, h.contents) }
+    for l in k.stills { host.shared.shader.hold_still(l, false) }
+    for w in moved {
+        apple.QuartzCore.set_position(w.l, w.p)
+        apple.QuartzCore.set_bounds(w.l, w.b)
+        apple.QuartzCore.set_transform(w.l, w.t)
+        apple.QuartzCore.set_opacity(w.l, w.o)
+        apple.QuartzCore.set_background_color(w.l, w.bg)
+    }
+    done()
+    close(shot)
+    k
+}
+fn hide(mut hidden: Vec<Option<objc.Id>>, l: Option<objc.Id>) needs { host.side.All } {
+    if !apple.QuartzCore.is_hidden(l) { apple.QuartzCore.set_hidden(l, true); hidden.push(objc.hold(l)) }
+}
+
+// ---- A lens
+
+@derive(Copy) struct Ticker { lens: objc.Weak }
+const TICKER: objc.Kind<Ticker> = objc.kind("VeinLensTicker")
+
+/// Draws a shader over a view for as long as it is `on` and in sight, whenever what it reads changed.
+@derive(Copy) struct Lens {
+    owner: objc.Weak,  // a VeinEffect or a VeinPassage, which says how far it is
+    view_: objc.Weak,  // the shader's box is its bounds
+    reach: f64,        // points it draws beyond them
+    frames: objc.Strong, // its owner puts it where it belongs
+    pipe: objc.Strong, source: objc.Strong, uniforms: objc.Strong,
+    reads: [bool; 4], timed: bool, // which pictures its source reads, and whether the time
+    eager: bool,       // its first frame shows at once
+    pictures: [objc.Strong; 4], // the ones that stay as they are
+    follows: u64,      // the one that shows what is under it now, or NOWHERE
+    whole: bool,       // it covers a window: on an opaque ground, without what is over it
+    on: bool, paused: bool,
+    link: objc.Strong, shot: objc.Strong, behind: objc.Strong,
+    hash: u64, hash_behind: u64,
+    awake: bool, stale: bool, live: bool, changed: bool, busy: bool,
+    start: f64, held: f64, drawn: f64,
+    size: objc.Size,
+}
+const LENS: objc.Kind<Lens> = objc.kind("VeinLens")
+const LENSES: objc.Fixed<objc.Strong> = objc.fixed("shared.effect.lenses")
+const EYE: objc.Fixed<objc.Strong> = objc.fixed("shared.effect.eye")
+const WAITS: objc.Fixed<bool> = objc.fixed("shared.effect.waits")
+
+fn copied(list: Option<objc.Id>) -> Option<objc.Id> needs { host.side.All } { objc.own(apple.Foundation.copy(list)) }
+fn check_all() needs { host.side.All, std.Unsafe } {
+    let all = copied(LENSES.get().get())
+    for i in 0..host.shared.short.count(all) { check(host.shared.short.at(all, i)) }
+}
+/// After each batch, too: on the Mac it reaches the screen by itself, and layers that drew then no longer say so.
+fn check_batches() needs { host.side.All, std.Unsafe } {
+    if WAITS.get() { return }
+    WAITS.set(true)
+    host.C.VeinAfterCommit(objc.once(objc.Once.v({ => batch() })))
+}
+fn batch() needs { host.side.All, std.Unsafe } {
+    WAITS.set(false)
+    if host.shared.short.count(LENSES.get().get()) == 0 { return }
+    check_all()
+    check_batches()
+}
+/// Before a turn of the main loop ends and its changes reach the screen, every lens looks whether they concern it.
+fn watch(me: Option<objc.Id>, on: bool) needs { host.side.All, std.Unsafe } {
+    if LENSES.get().get() is .None { LENSES.set(objc.strong(host.shared.short.array())) }
+    let all = LENSES.get().get()
+    if on { host.shared.short.push(all, me) } else { apple.Foundation.remove_object_identical_to(all, me) }
+    let (some, eye, main) = (host.shared.short.count(all) > 0, EYE.get().get(), apple.CoreFoundation.CFRunLoopGetMain())
+    if some { check_batches() }
+    if some && eye is .None {
+        // Core Animation commits at 2000000.
+        eye = objc.own(apple.CoreFoundation.CFRunLoopObserverCreateWithHandler(.None, apple.kCFRunLoopBeforeWaiting | apple.kCFRunLoopExit, 1, 1999999, objc.many(objc.Many.vou({ _o, _a => check_all() }))))
+        EYE.set(objc.strong(eye))
+        apple.CoreFoundation.CFRunLoopAddObserver(main, eye, apple.kCFRunLoopCommonModes())
+    } else if !some && !(eye is .None) {
+        apple.CoreFoundation.CFRunLoopRemoveObserver(main, eye, apple.kCFRunLoopCommonModes())
+        EYE.set(NONE)
+    }
+}
+
+fn new_lens(owner: Option<objc.Id>) -> Option<objc.Id> needs { host.side.All, std.Unsafe } {
+    let me = LENS.make()
+    let (frames, start, whose) = (objc.strong(new_frames()), now_(), objc.weak(owner))
+    LENS.edit(me, { mut s => s.frames = frames; s.follows = objc.NOWHERE; s.eager = true; s.start = start; s.owner = whose })
+    me
+}
+fn set_source(me: Option<objc.Id>, source: Option<objc.Id>, pipe: Option<objc.Id>) needs { host.side.All, std.Unsafe } {
+    let (text, p) = (objc.strong(objc.own(apple.Foundation.copy(source))), objc.strong(pipe))
+    let reads = [says(source, c"sample_content"), says(source, c"sample_backdrop"), says(source, c"sample_from"), says(source, c"sample_to")]
+    let timed = says(source, c"vein.time")
+    LENS.edit(me, { mut s => s.source = text; s.pipe = p; s.reads = reads; s.timed = timed })
+}
+fn says(source: Option<objc.Id>, what: std.ffi.CStr) -> bool needs { host.side.All, std.Unsafe } { apple.Foundation.contains_string(source, objc.lit(what)) }
+
+fn box(s: Lens) -> objc.Rect needs { host.side.All, std.Unsafe } { host.shared.short.inset(apple.Kit.bounds(s.view_.get()), -s.reach, -s.reach) }
+/// How many pixels a frame has, and how many to a point.
+fn pixels(s: Lens) -> (objc.Size, f64) needs { host.side.All, std.Unsafe } {
+    let b = box(s)
+    let k = host.side.shader.scale(s.view_.get()).min(MOST / b.w.max(b.h).max(1.0))
+    (objc.Size { w: (b.w * k).round().max(1.0), h: (b.h * k).round().max(1.0) }, k)
+}
+
+/// On, its first frame comes with the changes of this turn, once they are all made.
+fn set_on(me: Option<objc.Id>, on: bool) needs { host.side.All, std.Unsafe } {
+    if on == LENS.state(me).on { return }
+    LENS.edit(me, { mut s => s.on = on })
+    watch(me, on)
+    if !on { sleep(me) }
+}
+fn set_paused(me: Option<objc.Id>, paused: bool) needs { host.side.All, std.Unsafe } {
+    let now = now_()
+    LENS.edit(me, { mut s => if paused != s.paused { s.paused = paused; if paused { s.held = now - s.start } else { s.start = now - s.held } } })
+}
+fn sleep(me: Option<objc.Id>) needs { host.side.All, std.Unsafe } {
+    let s = LENS.state(me)
+    apple.QuartzCore.invalidate(s.link.get())
+    LENS.edit(me, { mut s => s.awake = false; s.link = NONE; s.shot = NONE; s.behind = NONE })
+    drop_frames(s.frames.get())
+    covers(s.owner.get(), false)
+}
+fn run(me: Option<objc.Id>) needs { host.side.All, std.Unsafe } {
+    let s = LENS.state(me)
+    let v = s.view_.get()
+    if !(s.link.get() is .None) || apple.Kit.window(v) is .None { return }
+    let (t, weak) = (TICKER.make(), objc.weak(me))
+    TICKER.edit(t, { mut s => s.lens = weak })
+    let link = host.side.shader.link(v, t)
+    let kept = objc.strong(link)
+    LENS.edit(me, { mut s => s.link = kept })
+    apple.QuartzCore.add_to_run_loop_for_mode(link, apple.Foundation.main_run_loop(apple.NSRunLoop()), apple.NSRunLoopCommonModes())
+}
+/// Something it reads changed.
+fn nudge(me: Option<objc.Id>) needs { host.side.All, std.Unsafe } { if LENS.state(me).awake { LENS.edit(me, { mut s => s.changed = true }); run(me) } }
+fn sized(me: Option<objc.Id>) needs { host.side.All, std.Unsafe } {
+    let s = LENS.state(me)
+    let (f, frames, mine) = (box(s), s.frames.get(), apple.Kit.layer_(s.view_.get()))
+    let in_ = apple.QuartzCore.superlayer(frames)
+    if !(in_ is .None) && in_ != mine { f = apple.QuartzCore.convert_rect_from_layer(in_, f, mine) }
+    if !apple.CoreGraphics.CGRectEqualToRect(apple.QuartzCore.frame(frames), f) { quietly(); apple.QuartzCore.set_frame(frames, f); done() }
+    let (size, _) = pixels(s)
+    if size.w == s.size.w && size.h == s.size.h { return }
+    LENS.edit(me, { mut s => s.size = size; if s.awake { s.stale = true } })
+    if s.awake { run(me) }
+}
+
+/// What is under it: the views whose layers it reads.
+fn roots(s: Lens) -> Option<objc.Id> needs { host.side.All, std.Unsafe } {
+    let owner = s.owner.get()
+    if EFFECT.has(owner) { return read_by(owner) }
+    let v = s.view_.get()
+    if v is .None { host.shared.short.array() } else if s.whole { host.side.effect.on_screen(v) } else { host.shared.short.one(v) }
+}
+/// How far its owner is at `now`, and whether that still moves.
+fn progress(owner: Option<objc.Id>, now: f64) -> (f64, bool) needs { host.side.All, std.Unsafe } {
+    if owner is .None { (0.0, false) } else if EFFECT.has(owner) { effect_at(owner, now) } else { passage_at(owner, now) }
+}
+/// A frame shows in place of the views, or none any more.
+fn covers(owner: Option<objc.Id>, on: bool) needs { host.side.All, std.Unsafe } {
+    // Its children are under a mask only while a frame shows them.
+    if EFFECT.has(owner) { let e = EFFECT.state(owner); if !e.whole { veiled(e.in_.get(), on) } }
+}
+/// It went out of sight.
+fn lost(owner: Option<objc.Id>) needs { host.side.All, std.Unsafe } {
+    if owner is .None || (EFFECT.has(owner) && !EFFECT.state(owner).runs) { return }
+    let kept = objc.weak(owner)
+    objc.on_main(objc.Once.v({ => finish_any(kept.get()) }))
+}
+fn finish_any(owner: Option<objc.Id>) needs { host.side.All, std.Unsafe } { if EFFECT.has(owner) { finish(owner) } else if !(owner is .None) { finish_passage(owner) } }
+
+fn scene(s: Lens, in_: Option<objc.Id>, without: Option<objc.Id>) -> Scene needs { host.side.All, std.Unsafe } { Scene { roots: in_, space: s.view_.get(), rect: box(s), without, reader: .None } }
+fn scene_behind(s: Lens) -> Scene needs { host.side.All, std.Unsafe } { Scene { reader: apple.Kit.layer_(s.view_.get()), ..scene(s, host.side.effect.on_screen(s.view_.get()), .None) } }
+/// What is over a whole window is not in its picture.
+fn over(s: Lens) -> Option<objc.Id> needs { host.side.All, std.Unsafe } {
+    if !s.whole { return .None }
+    let (all, list, z) = (host.shared.short.array(), apple.QuartzCore.sublayers(apple.Kit.layer_(s.view_.get())), apple.QuartzCore.z_position(s.frames.get()))
+    for i in 0..host.shared.short.count(list) { let l = host.shared.short.at(list, i); if apple.QuartzCore.z_position(l) >= z { host.shared.short.push(all, l) } }
+    all
+}
+fn ground(s: Lens) -> Option<objc.Id> needs { host.side.All, std.Unsafe } { if s.whole { host.side.effect.ground_of(s.view_.get()) } else { .None } }
+/// What is under it now, as it stays.
+fn still(me: Option<objc.Id>, shot: Option<objc.Id>, more: Option<objc.Id>) -> Option<objc.Id> needs { host.side.All, std.Unsafe } {
+    let s = LENS.state(me)
+    let without = over(s)
+    if without is .None { without = more } else if !(more is .None) { apple.Foundation.add_objects_from_array(without, more) }
+    let (size, _) = pixels(s)
+    let _ = shoot(shot, scene(s, roots(s), without), size, ground(s))
+    SHOT.state(shot).texture.get()
+}
+fn follows(s: Lens) -> bool { s.follows < 4 && s.reads[s.follows] }
+fn looks_behind(s: Lens) -> bool { s.reads[host.shared.shader.BACKDROP] && !s.whole }
+
+/// Whether the layers it reads changed since their picture was taken.
+fn check(me: Option<objc.Id>) needs { host.side.All, std.Unsafe } {
+    let s = LENS.state(me)
+    let b = box(s)
+    if !host.shared.shader.in_sight(s.view_.get()) || b.w <= 0.0 || b.h <= 0.0 {
+        if s.awake { sleep(me) }
+        lost(s.owner.get())
+        return
+    }
+    sized(me)
+    if !s.awake {
+        LENS.edit(me, { mut s => s.awake = true; s.stale = true; s.changed = true })
+        if s.eager { frame(me, true) }
+        run(me)
+        return
+    }
+    s = LENS.state(me)
+    let (stale, live) = (s.stale, s.live)
+    if stale { return }
+    if follows(s) {
+        let k = look(scene(s, roots(s), over(s)), false)
+        if k.dirty || k.hash != s.hash { stale = true }
+        if k.live { live = true }
+    }
+    if !stale && looks_behind(s) {
+        let k = look(scene_behind(s), false)
+        if k.dirty || k.hash != s.hash_behind { stale = true }
+        if k.live { live = true }
+    }
+    LENS.edit(me, { mut s => s.stale = stale; s.live = live })
+    if stale || live { run(me) }
+}
+fn take(me: Option<objc.Id>) needs { host.side.All, std.Unsafe } {
+    let s = LENS.state(me)
+    let (size, _) = pixels(s)
+    let live = false
+    LENS.edit(me, { mut s => s.stale = false; s.live = false })
+    if follows(s) {
+        if s.shot.get() is .None { let shot = objc.strong(SHOT.make()); LENS.edit(me, { mut s => s.shot = shot }); s.shot = shot }
+        let of = scene(s, roots(s), over(s))
+        live = shoot(s.shot.get(), of, size, ground(s)).live
+        let hash = look(of, false).hash
+        LENS.edit(me, { mut s => s.hash = hash })
+    }
+    if looks_behind(s) {
+        if s.behind.get() is .None { let shot = objc.strong(SHOT.make()); LENS.edit(me, { mut s => s.behind = shot }); s.behind = shot }
+        let of = scene_behind(s)
+        if shoot(s.behind.get(), of, size, host.side.effect.ground_of(s.view_.get())).live { live = true }
+        let hash = look(of, false).hash
+        LENS.edit(me, { mut s => s.hash_behind = hash })
+    }
+    LENS.edit(me, { mut s => s.live = live })
+}
+
+fn tick(me: Option<objc.Id>) needs { host.side.All, std.Unsafe } {
+    if me is .None { return }
+    if host.shared.shader.in_sight(LENS.state(me).view_.get()) { frame(me, false) } else { check(me) }
+}
+/// Draws a frame, on the screen with this transaction when `now`, else as soon as it is there.
+fn frame(me: Option<objc.Id>, now: bool) needs { host.side.All, std.Unsafe } {
+    let s = LENS.state(me)
+    if s.busy || s.pipe.get() is .None { return } // the next tick draws
+    let (t, reduced) = (now_(), host.side.shader.reduced())
+    let (p, going) = progress(s.owner.get(), t)
+    let moves = going || (!s.paused && s.timed && !reduced)
+    s = LENS.state(me)
+    if !s.awake { return } // it ended
+    if s.stale || s.live { take(me); LENS.edit(me, { mut s => s.changed = true }); s = LENS.state(me) }
+    if !moves && !s.live && !s.changed && p == s.drawn { apple.QuartzCore.invalidate(s.link.get()); LENS.edit(me, { mut s => s.link = NONE }); return }
+    LENS.edit(me, { mut s => s.changed = false; s.drawn = p })
+    let ((size, k), b) = (pixels(s), apple.Kit.bounds(s.view_.get()))
+    let built = host.shared.shader.Built {
+        w: b.w.to_f32(), h: b.h.to_f32(), time: (if s.paused || reduced { s.held } else { t - s.start }).to_f32(), scale: k.to_f32(),
+        x: -1.0, y: -1.0, pressed: 0.0, progress: p.to_f32(), overflow: s.reach.to_f32(), spare: 0.0,
+    }
+    let all = [s.pictures[0].get(), s.pictures[1].get(), s.pictures[2].get(), s.pictures[3].get()]
+    if s.follows < 4 { all[s.follows] = if s.shot.get() is .None { .None } else { SHOT.state(s.shot.get()).texture.get() } }
+    all[host.shared.shader.BACKDROP] = if s.behind.get() is .None { .None } else { SHOT.state(s.behind.get()).texture.get() }
+    let frames = s.frames.get()
+    let f = spare(frames, size.w.to_u64(), size.h.to_u64())
+    if f is .None { return }
+    LENS.edit(me, { mut s => s.busy = true })
+    let buffer = host.shared.shader.shade(FRAME.state(f).texture.get(), s.pipe.get(), built, s.uniforms.get(), all)
+    let round = FRAMES.state(frames).round
+    if !now {
+        let (lens, kept) = (objc.strong(me), objc.strong(f))
+        apple.Metal.add_completed_handler(buffer, objc.once(objc.Once.vo({ _b => come(lens, kept, round) })))
+    }
+    apple.Metal.commit(buffer)
+    host.shared.draw.count()
+    if now { apple.Metal.wait_until_completed(buffer); drew(me, f, round) }
+}
+/// On a thread of Metal's.
+fn come(lens: objc.Strong, f: objc.Strong, round: u64) needs { host.side.All, std.Unsafe } { objc.on_main(objc.Once.v({ => drew(lens.get(), f.get(), round) })) }
+fn drew(me: Option<objc.Id>, f: Option<objc.Id>, round: u64) needs { host.side.All, std.Unsafe } {
+    let frames = LENS.state(me).frames.get()
+    if FRAMES.state(frames).round == round { show_frame(frames, f) }
+    LENS.edit(me, { mut s => s.busy = false })
+    let s = LENS.state(me)
+    if s.awake && !(apple.QuartzCore.contents(frames) is .None) { covers(s.owner.get(), true) }
+}
+
+// ---- Effects
+
+const BY_TIME: u32 = 0
+const BY_DRAG_X: u32 = 3
+
+/// Where an effect's children are.
+const UNDER: objc.Kind<u64> = objc.kind("VeinUnderEffect")
+pub fn under_cls() -> objc.Id needs { host.side.All, std.Unsafe } { UNDER.cls() }
+pub fn cls() -> objc.Id needs { host.side.All, std.Unsafe } { EFFECT.cls() }
+pub fn is_whole(me: Option<objc.Id>) -> bool needs { host.side.All, std.Unsafe } { EFFECT.state(me).whole }
+pub fn resized(me: Option<objc.Id>) needs { host.side.All, std.Unsafe } { let l = EFFECT.state(me).lens.get(); if !(l is .None) { sized(l) } }
+
+/// `View.effect`, `View.changing` and the same two for a window. One for a window is an empty view.
+@derive(Copy) struct Effect {
+    in_: objc.Strong, lens: objc.Strong,
+    set: bool, changes: bool, whole: bool, runs: bool, plain: bool, gone: bool, applied: bool,
+    ahead: objc.Strong, // what its window showed before the batch that is being applied
+    value: u64, round: u64,
+    secs: f64, begin: f64,
+    front: objc.Weak,
+    // progress
+    from_: f64, to: f64, since: f64,
+    pace: objc.Strong,
+    ways: objc.Strong, // the motion it goes to a new progress by
+    // what drives it
+    driven: bool, held: bool, mirrored: bool,
+    by: u32, passes: u32, way: u32,
+    name: u64,
+    each: f64, delay: f64, rest: f64, low: f64, high: f64, input: f64,
+    shape: objc.Strong,
+    on_: objc.Weak,
+    stop: objc.Strong,
+}
+const EFFECT: objc.Kind<Effect> = objc.kind("VeinEffect")
+/// The ones for windows, as they were added.
+const WHOLES: objc.Fixed<objc.Strong> = objc.fixed("shared.effect.wholes")
+
+fn made(me: Option<objc.Id>, r: objc.Rect) -> Option<objc.Id> needs { host.side.All, std.Unsafe } {
+    let v = host.side.effect.super_init(me, EFFECT.cls(), r)
+    if v is .None { return .None }
+    let under = objc.own(host.side.effect.init(objc.alloc(UNDER.find()), apple.Kit.bounds(v)))
+    host.side.effect.dress(v, under)
+    apple.Kit.add_subview(v, under)
+    let (in_, lens) = (objc.strong(under), objc.strong(new_lens(v)))
+    EFFECT.edit(v, { mut s => s.in_ = in_; s.lens = lens })
+    v
+}
+fn read_by(me: Option<objc.Id>) -> Option<objc.Id> needs { host.side.All, std.Unsafe } { let s = EFFECT.state(me); if s.whole { host.side.effect.on_screen(s.front.get()) } else { host.shared.short.one(s.in_.get()) } }
+
+/// Bytes: kind (1 changes, 2 for the window), source, uniforms, paused, reach; then for a change the value, seconds and
+/// whether nothing plays without a shader, for an effect the progress and the motion it changes by.
+fn set(me: Option<objc.Id>, args: host.Reader) needs { host.side.All, std.Unsafe } {
+    let (r, lens) = (args, EFFECT.state(me).lens.get())
+    let kind = host.shared.plug.int(mut r)
+    let (changes, whole) = (kind & 1 != 0, kind & 2 != 0)
+    EFFECT.edit(me, { mut s => s.changes = changes; s.whole = whole })
+    let source = host.shared.plug.text(mut r)
+    let uniforms = objc.strong(host.shared.shader.uniforms(mut r))
+    LENS.edit(lens, { mut s => s.uniforms = uniforms })
+    set_paused(lens, host.shared.plug.flag(mut r))
+    let reach = host.shared.plug.float(mut r).to_f64()
+    if whole { reach = 0.0 }
+    LENS.edit(lens, { mut s => s.reach = reach.max(0.0) })
+    if !host.shared.short.is_equal(source, LENS.state(lens).source.get()) {
+        set_source(lens, source, .None)
+        let (weak, text) = (objc.weak(me), LENS.state(lens).source)
+        let pipe = objc.strong(host.shared.shader.pipe_of(source, objc.object(objc.many(objc.Many.vo({ p => compiled(weak.get(), p, text.get()) })))))
+        LENS.edit(lens, { mut s => s.pipe = pipe })
+    }
+    let was = EFFECT.state(me)
+    if changes {
+        let value = host.shared.plug.int(mut r).to_u64()
+        value |= host.shared.plug.int(mut r).to_u64() << 32
+        let secs = host.shared.plug.float(mut r).to_f64()
+        let plain = host.shared.plug.flag(mut r)
+        EFFECT.edit(me, { mut s => s.secs = secs; s.plain = plain })
+        if was.set && value != was.value { change(me) }
+        EFFECT.edit(me, { mut s => s.value = value })
+    } else {
+        let to = host.shared.plug.float(mut r).to_f64()
+        let ways = objc.strong(if r.at == 0 { .None } else { apple.Foundation.data_with_bytes_length(apple.NSData(), r.at, r.end - r.at) })
+        EFFECT.edit(me, { mut s => s.ways = ways })
+        if was.set { go(me, to) } else { EFFECT.edit(me, { mut s => s.from_ = to; s.to = to }) }
+    }
+    EFFECT.edit(me, { mut s => s.set = true })
+    sized(lens)
+    settle(me)
+    nudge(lens)
+}
+fn compiled(me: Option<objc.Id>, pipe: Option<objc.Id>, source: Option<objc.Id>) needs { host.side.All, std.Unsafe } {
+    if me is .None { return }
+    let lens = EFFECT.state(me).lens.get()
+    if !host.shared.short.is_equal(source, LENS.state(lens).source.get()) { return }
+    let kept = objc.strong(pipe)
+    LENS.edit(lens, { mut s => s.pipe = kept })
+    settle(me)
+}
+
+/// Puts the frames where they belong and shows them, or the children as they are.
+pub fn settle(me: Option<objc.Id>) needs { host.side.All, std.Unsafe } {
+    let s = EFFECT.state(me)
+    let lens = s.lens.get()
+    if lens is .None { return }
+    if s.gone { set_on(lens, false); return }
+    let here = !(apple.Kit.window(me) is .None)
+    let shows = !(LENS.state(lens).pipe.get() is .None) && here && (!s.changes || s.runs)
+    if s.whole {
+        if WHOLES.get().get() is .None { WHOLES.set(objc.strong(host.shared.short.array())) }
+        let all = WHOLES.get().get()
+        if here && !holds(all, me) { host.shared.short.push(all, me) }
+        let front: Option<objc.Id> = if here { host.side.effect.front_of(me) } else { .None }
+        if front != s.front.get() { show(me, false); let at = objc.weak(front); EFFECT.edit(me, { mut s => s.front = at }) }
+        // Of the effects of a window the last one draws.
+        if !s.changes {
+            let (list, mine) = (copied(all), apple.Foundation.index_of_object_identical_to(all, me))
+            for i in 0..host.shared.short.count(list) {
+                let e = host.shared.short.at(list, i)
+                let o = EFFECT.state(e)
+                if e == me || o.changes || o.front.get() != front { continue }
+                let later = apple.Foundation.index_of_object_identical_to(all, e) > mine
+                if later && !(LENS.state(o.lens.get()).pipe.get() is .None) { shows = false }
+                if !later && shows { show(e, false) }
+            }
+        }
+    }
+    show(me, shows)
+}
+fn show(me: Option<objc.Id>, on: bool) needs { host.side.All, std.Unsafe } {
+    let s = EFFECT.state(me)
+    let lens = s.lens.get()
+    let l = LENS.state(lens)
+    if on == l.on { return }
+    let (at, f) = (if s.whole { s.front.get() } else { me }, l.frames.get())
+    if !on {
+        quietly()
+        set_on(lens, false)
+        apple.QuartzCore.remove_from_superlayer(f)
+        if s.whole { host.side.effect.hold_front(at, false) }
+        done()
+        return
+    }
+    let view_ = objc.weak(at)
+    let shows = if s.changes { host.shared.shader.TO } else { host.shared.shader.CONTENT }
+    LENS.edit(lens, { mut l => l.view_ = view_; l.whole = s.whole; l.follows = shows })
+    apple.QuartzCore.set_z_position(f, if !s.whole { OVER_SIBLINGS } else if s.changes { OVER_CHANGE } else { OVER_EFFECT })
+    apple.QuartzCore.set_background_color(f, if s.whole { host.side.effect.ground_of(at) } else { .None })
+    quietly()
+    apple.QuartzCore.add_sublayer(apple.Kit.layer_(at), f)
+    if s.whole { host.side.effect.hold_front(at, true) }
+    sized(lens)
+    set_on(lens, true)
+    // In a batch its children are still to come: it looks at the end of it.
+    if !host.Own.busy(host.C.VeinLoop()) || EFFECT.state(me).applied { check(lens) }
+    done()
+}
+
+// ---- A change
+
+/// The value changed, and the children did not yet: what they show now is where it starts from.
+fn change(me: Option<objc.Id>) needs { host.side.All, std.Unsafe } {
+    let whole = EFFECT.state(me).whole
+    let at = if whole { host.side.effect.front_of(me) } else { me }
+    if whole { host.side.effect.hold_front(at, true) }
+    change_over(me, at, host.shared.shader.in_sight(at))
+    if whole { host.side.effect.hold_front(at, false) }
+}
+/// What it shows now: a frame of the change that runs, else its children or its window.
+fn shown(me: Option<objc.Id>, at: Option<objc.Id>) -> Option<objc.Id> needs { host.side.All, std.Unsafe } {
+    let s = EFFECT.state(me)
+    let lens = s.lens.get()
+    let f = LENS.state(lens).frames.get()
+    let last: Option<objc.Id> = if s.runs { give(f) } else { .None }
+    if !(last is .None) { return last }
+    let (front, view_) = (objc.weak(if s.whole { at } else { .None }), objc.weak(at))
+    EFFECT.edit(me, { mut s => s.front = front })
+    LENS.edit(lens, { mut l => l.view_ = view_; l.whole = s.whole })
+    apple.QuartzCore.set_z_position(f, if s.whole { OVER_CHANGE } else { OVER_SIBLINGS })
+    still(lens, SHOT.make(), .None)
+}
+/// For one of a window that may be about to hear of a new value: the nodes before it change before it hears.
+fn comes(me: Option<objc.Id>) needs { host.side.All, std.Unsafe } {
+    let s = EFFECT.state(me)
+    if !s.changes || apple.Kit.window(me) is .None || host.side.shader.reduced() || LENS.state(s.lens.get()).pipe.get() is .None { return }
+    let at = host.side.effect.front_of(me)
+    host.side.effect.hold_front(at, true)
+    if host.shared.shader.in_sight(at) { let ahead = objc.strong(shown(me, at)); EFFECT.edit(me, { mut s => s.ahead = ahead }) }
+    host.side.effect.hold_front(at, false)
+    let kept = objc.strong(me)
+    host.C.VeinAfterCommit(objc.once(objc.Once.v({ => EFFECT.edit(kept.get(), { mut s => s.ahead = NONE }) })))
+}
+fn change_over(me: Option<objc.Id>, at: Option<objc.Id>, seen: bool) needs { host.side.All, std.Unsafe } {
+    let s = EFFECT.state(me)
+    let lens = s.lens.get()
+    let pipe: Option<objc.Id> = if host.side.shader.reduced() || !seen { .None } else { host.shared.shader.pipe_of(LENS.state(lens).source.get(), .None) }
+    if pipe is .None || s.secs <= 0.0 || (s.whole && s.ahead.get() is .None) {
+        finish(me)
+        if s.plain || !seen || s.secs <= 0.0 { return }
+        let fade = apple.QuartzCore.animation(apple.CATransition())
+        apple.QuartzCore.set_type(fade, apple.kCATransitionFade())
+        apple.QuartzCore.set_duration(fade, s.secs)
+        apple.QuartzCore.add_animation_for_key(apple.Kit.layer_(if s.whole { host.shared.short.first(host.side.effect.on_screen(at)) } else { s.in_.get() }), fade, objc.lit(c"vein.change"))
+        return
+    }
+    let (kept, from_) = (objc.strong(pipe), objc.strong(if s.whole { s.ahead.get() } else { shown(me, at) }))
+    LENS.edit(lens, { mut l => l.pipe = kept })
+    EFFECT.edit(me, { mut s => s.ahead = NONE })
+    finish(me)
+    LENS.edit(lens, { mut l => l.pictures[host.shared.shader.FROM] = from_ })
+    let round = EFFECT.edit(me, { mut s => s.begin = 0.0; s.round += 1; s.round })
+    let mine = objc.strong(me)
+    host.C.VeinAfterCommit(objc.once(objc.Once.v({ => start(mine.get(), round) })))
+}
+fn start(me: Option<objc.Id>, round: u64) needs { host.side.All, std.Unsafe } {
+    let s = EFFECT.state(me)
+    if s.round != round || s.gone { return }
+    EFFECT.edit(me, { mut s => s.runs = true; s.applied = true })
+    settle(me)
+    EFFECT.edit(me, { mut s => s.applied = false })
+}
+fn finish(me: Option<objc.Id>) needs { host.side.All, std.Unsafe } {
+    let ran = EFFECT.edit(me, { mut s => let ran = s.runs; s.round += 1; s.runs = false; ran })
+    if !ran { return }
+    settle(me)
+    LENS.edit(EFFECT.state(me).lens.get(), { mut l => l.pictures[host.shared.shader.FROM] = NONE })
+}
+fn passed(me: Option<objc.Id>, now: f64) -> (f64, bool) needs { host.side.All, std.Unsafe } {
+    let s = EFFECT.state(me)
+    if s.begin == 0.0 { s.begin = now; EFFECT.edit(me, { mut s => s.begin = now }) }
+    let p = (now - s.begin) / s.secs
+    if p < 1.0 { return (p, true) }
+    if s.begin != NEVER {
+        EFFECT.edit(me, { mut s => s.begin = NEVER })
+        let (kept, round) = (objc.strong(me), s.round)
+        objc.after(LINGERS, objc.Once.v({ => if EFFECT.state(kept.get()).round == round { finish(kept.get()) } }))
+    }
+    (1.0, false)
+}
+
+// ---- Progress
+
+fn eased(me: Option<objc.Id>, now: f64) -> (f64, bool) needs { host.side.All, std.Unsafe } {
+    let s = EFFECT.state(me)
+    let pace = s.pace.get()
+    if !(pace is .None) {
+        let t = now - s.since - apple.QuartzCore.begin_time(pace)
+        if t < apple.QuartzCore.duration(pace) { return (s.from_ + (s.to - s.from_) * host.shared.motion.far(pace, t), true) }
+        EFFECT.edit(me, { mut s => s.pace = NONE })
+    }
+    (s.to, false)
+}
+fn go(me: Option<objc.Id>, to: f64) needs { host.side.All, std.Unsafe } {
+    if to == EFFECT.state(me).to { return }
+    let (at, _) = eased(me, now_())
+    go_from(me, at, to)
+}
+fn go_from(me: Option<objc.Id>, at: f64, to: f64) needs { host.side.All, std.Unsafe } {
+    let ways = EFFECT.state(me).ways.get()
+    let from_ = apple.Foundation.bytes(ways)
+    let r = host.Reader { at: from_, end: from_ + apple.Foundation.length(ways) }
+    let (now, pace) = (now_(), objc.strong(if host.side.shader.reduced() || ways is .None { .None } else { host.shared.motion.read_pace(mut r) }))
+    EFFECT.edit(me, { mut s => s.from_ = at; s.to = to; s.since = now; s.pace = pace })
+}
+fn share(x: f64, low: f64, high: f64) -> f64 { if high == low { 0.0 } else { ((x - low) / (high - low)).max(0.0).min(1.0) } }
+fn effect_at(me: Option<objc.Id>, now: f64) -> (f64, bool) needs { host.side.All, std.Unsafe } {
+    let s = EFFECT.state(me)
+    if s.changes { return passed(me, now) }
+    if !s.driven { return eased(me, now) }
+    if s.by >= BY_DRAG_X { return if s.held { (share(s.rest + s.input, s.low, s.high), false) } else { eased(me, now) } }
+    // As transforms do, it stays with Reduce Motion: a clock goes to its end at once, loops and scrolling do nothing.
+    let rests = host.side.shader.reduced()
+    if s.by != BY_TIME { return if rests || s.stop.get() is .None { eased(me, now) } else { (share(s.input, s.low, s.high), false) } }
+    // Which pass it is in; one that never ends has none, and is at its end.
+    let t = now - s.since - s.delay
+    let (last, turned) = (s.each <= 0.0, s.way & 1 != 0)
+    let pass = if last { 0.0 } else { (t / s.each).floor() }
+    if rests { last = s.passes != 0; pass = if last { 0.0 } else { -1.0 } }
+    if pass < 0.0 { return (if turned { 1.0 } else { 0.0 }, !rests) }
+    let ended = s.passes != 0 && (last || pass >= s.passes.to_f64())
+    let counts = !last // whether the pass is a number
+    if ended { pass = s.passes.to_f64() - 1.0; counts = true }
+    let x = if ended || !counts { 1.0 } else { t / s.each - pass }
+    let back = turned != (s.way >= 2 && counts && pass - 2.0 * (pass / 2.0).floor() >= 1.0)
+    if back { x = 1.0 - x }
+    let shape = s.shape.get()
+    (if shape is .None { x } else { host.shared.motion.far(shape, x * apple.QuartzCore.duration(shape)) }, !ended && counts)
+}
+/// Bytes: driver (and 16 when points across count from the right), seconds, delay, passes, direction, run, source (low
+/// and high word), rest, the inputs at which progress is 0 and 1, and the motion a pass goes by.
+fn drive(me: Option<objc.Id>, args: host.Reader) needs { host.side.All, std.Unsafe } {
+    let r = args
+    let_go(me)
+    let driven = r.at != 0
+    EFFECT.edit(me, { mut s => s.driven = driven; s.held = false })
+    if driven {
+        let by = host.shared.plug.int(mut r)
+        let (each, delay) = (host.shared.plug.float(mut r).to_f64(), host.shared.plug.float(mut r).to_f64())
+        let (passes, way) = (host.shared.plug.int(mut r), host.shared.plug.int(mut r))
+        let _ = host.shared.plug.int(mut r) // a new run only makes the bytes differ
+        let name = host.shared.plug.int(mut r).to_u64()
+        name |= host.shared.plug.int(mut r).to_u64() << 32
+        let (rest, low, high) = (host.shared.plug.float(mut r).to_f64(), host.shared.plug.float(mut r).to_f64(), host.shared.plug.float(mut r).to_f64())
+        let (shape, now) = (objc.strong(host.shared.motion.read_pace(mut r)), now_())
+        EFFECT.edit(me, { mut s =>
+            s.by = by & 15; s.mirrored = by & 16 != 0
+            s.each = each; s.delay = delay; s.passes = passes; s.way = way; s.name = name
+            s.rest = rest; s.low = low; s.high = high; s.shape = shape
+            if s.by == BY_TIME { s.since = now; s.pace = NONE }
+        })
+        attach(me)
+    }
+    nudge(EFFECT.state(me).lens.get())
+}
+fn let_go(me: Option<objc.Id>) needs { host.side.All, std.Unsafe } {
+    let stop = EFFECT.state(me).stop.get()
+    objc.call_v(stop)
+    EFFECT.edit(me, { mut s => s.stop = NONE; s.on_ = objc.weak(.None) })
+}
+const NAMED: objc.Fixed<objc.Strong> = objc.fixed("shared.effect.named")
+const LOOKING: objc.Fixed<bool> = objc.fixed("shared.effect.looking")
+/// What it follows may come later, change and go: it looks again after every update.
+fn attach(me: Option<objc.Id>) needs { host.side.All, std.Unsafe } {
+    let s = EFFECT.state(me)
+    if s.gone || !s.driven || s.by == BY_TIME { return }
+    let drags = s.by >= BY_DRAG_X
+    if s.name != 0 && !drags {
+        if NAMED.get().get() is .None { NAMED.set(objc.strong(apple.Foundation.weak_objects_hash_table(apple.NSHashTable()))) }
+        apple.Foundation.add_object(NAMED.get().get(), me)
+        if !LOOKING.get() { host.C.VeinAfterCommit(objc.once(objc.Once.v({ => attach_named() }))) }
+        LOOKING.set(true)
+    } else if apple.Kit.window(me) is .None {
+        let kept = objc.strong(me)
+        host.C.VeinAfterCommit(objc.once(objc.Once.v({ => attach_shown(kept.get()) })))
+        return
+    }
+    let to = if drags || s.name == 0 { me } else { host.shared.motion.scroll_named(s.name) }
+    if to == s.on_.get() && (!(to is .None) || s.stop.get() is .None) { return }
+    let_go(me)
+    let (at, weak) = (objc.weak(to), objc.weak(me))
+    EFFECT.edit(me, { mut s => s.on_ = at })
+    if !(to is .None) {
+        let stop = objc.strong(objc.object(host.C.VeinFollow(to, s.by, objc.many(objc.Many.vfb({ x, released => input(weak.get(), x, released) })))))
+        EFFECT.edit(me, { mut s => s.stop = stop })
+    }
+    nudge(s.lens.get())
+}
+fn attach_shown(me: Option<objc.Id>) needs { host.side.All, std.Unsafe } { if !(apple.Kit.window(me) is .None) { attach(me) } }
+fn attach_named() needs { host.side.All, std.Unsafe } {
+    LOOKING.set(false)
+    let all = apple.Foundation.all_objects(NAMED.get().get())
+    for i in 0..host.shared.short.count(all) { let e = host.shared.short.at(all, i); if EFFECT.state(e).name != 0 { attach(e) } }
+}
+fn input(me: Option<objc.Id>, x: f64, released: bool) needs { host.side.All, std.Unsafe } {
+    if me is .None { return }
+    let s = EFFECT.state(me)
+    if s.by >= BY_DRAG_X {
+        if released {
+            if s.held { go_from(me, share(s.rest + s.input, s.low, s.high), s.to) }
+            EFFECT.edit(me, { mut s => s.held = false })
+        } else { EFFECT.edit(me, { mut s => s.held = true; s.input = if s.by == BY_DRAG_X && s.mirrored { -x } else { x } }) }
+    } else { EFFECT.edit(me, { mut s => s.input = x }) }
+    nudge(s.lens.get())
+}
+
+fn gone(me: Option<objc.Id>) needs { host.side.All, std.Unsafe } {
+    EFFECT.edit(me, { mut s => s.gone = true })
+    let s = EFFECT.state(me)
+    objc.call_v(s.stop.get())
+    EFFECT.edit(me, { mut s => s.stop = NONE })
+    if !s.whole && !s.runs { return } // an exit of what it is in may still show it
+    EFFECT.edit(me, { mut s => s.runs = false; s.round += 1 })
+    show(me, false)
+    if !s.whole { return }
+    apple.Foundation.remove_object_identical_to(WHOLES.get().get(), me)
+    let all = copied(WHOLES.get().get())
+    for i in 0..host.shared.short.count(all) { settle(host.shared.short.at(all, i)) }
+}
+
+/// A batch is about to be applied: a change of a window takes its picture first when the batch speaks of it.
+pub fn coming(operations: u64, length: u64) needs { host.side.All, std.Unsafe } {
+    if host.shared.short.count(WHOLES.get().get()) == 0 { return }
+    let all = copied(WHOLES.get().get())
+    for i in 0..host.shared.short.count(all) {
+        let e = host.shared.short.at(all, i)
+        if !EFFECT.state(e).changes { continue }
+        let (slot, at) = (host.shared.plug.slot_of(e), 0u64)
+        while at + 8 <= length {
+            // `OP_NATIVE_SET` in vein/diff.blood
+            if std.ffi.Ptr.from_raw<u32>(operations + at).read() == 12 && std.ffi.Ptr.from_raw<u32>(operations + at + 4).read() == slot { comes(e); break }
+            at += 4
+        }
+    }
+}
+
+// ---- Pages and overlays: `VeinPassage` in passage.h
+
+/// What a page or an overlay said.
+@derive(Copy) struct Through { source: objc.Strong, uniforms: objc.Strong, secs: f64 }
+const THROUGH: objc.Side<Through> = objc.side("shared.effect.through")
+/// Of a view: the change that covers it now.
+const RUNS: objc.Side<objc.Strong> = objc.side("shared.effect.runs")
+@derive(Copy) struct Passage { secs: f64, lens: objc.Strong, at: objc.Weak, begin: f64, back: bool, done: objc.Strong }
+const PASSAGE: objc.Kind<Passage> = objc.kind("VeinPassage")
+
+fn passes_through(v: Option<objc.Id>, args: host.Reader) needs { host.side.All, std.Unsafe } {
+    let r = args
+    if v is .None { return }
+    if r.at == 0 { THROUGH.drop(v); return }
+    let source = host.shared.plug.text(mut r)
+    let (text, uniforms) = (objc.strong(source), objc.strong(host.shared.shader.uniforms(mut r)))
+    let secs = host.shared.plug.float(mut r).to_f64()
+    let _ = host.shared.shader.pipe_of(source, objc.object(objc.many(objc.Many.vo({ _p => () })))) // ready by the time it leaves
+    THROUGH.edit(v, { mut t => t.source = text; t.uniforms = uniforms; t.secs = secs })
+}
+/// The pipeline of what `target` said, when that can run in `into` now.
+fn pipe_through(target: Option<objc.Id>, into: Option<objc.Id>) -> Option<objc.Id> needs { host.side.All, std.Unsafe } {
+    if target is .None { return .None }
+    let t = THROUGH.find(target) ?? Through { source: NONE, uniforms: NONE, secs: 0.0 }
+    if t.secs <= 0.0 || apple.Kit.window(into) is .None || host.side.shader.reduced() || host.side.effect.apart(target) { return .None }
+    host.shared.shader.pipe_of(t.source.get(), .None)
+}
+/// The one described on a page or an overlay's content, when it can run now: there is a GPU, its source compiles, the
+/// user allows motion, and it is in the window it covers. Else the view's own animation plays. `into` is where one goes
+/// that is not on screen yet.
+pub fn passage(target: Option<objc.Id>, into: Option<objc.Id>) -> Option<objc.Id> needs { host.side.All, std.Unsafe } {
+    let pipe = pipe_through(target, into)
+    if pipe is .None { return .None }
+    let t = THROUGH.find(target) ?? Through { source: NONE, uniforms: NONE, secs: 0.0 }
+    let p = PASSAGE.make()
+    let lens = new_lens(p)
+    set_source(lens, t.source.get(), pipe)
+    LENS.edit(lens, { mut l => l.uniforms = t.uniforms })
+    let kept = objc.strong(lens)
+    PASSAGE.edit(p, { mut s => s.secs = t.secs; s.lens = kept })
+    p
+}
+/// Ends what runs in `v` now.
+pub fn end(v: Option<objc.Id>) needs { host.side.All, std.Unsafe } { if !(v is .None) { finish_passage((RUNS.find(v) ?? NONE).get()) } }
+
+/// Covers `at` with what it shows now, but for `upper`: change it then, and call `go_on`. A change that still runs in
+/// `at` ends first. `back` when the upper side leaves.
+pub fn cover(me: Option<objc.Id>, at: Option<objc.Id>, upper: Option<objc.Id>, back: bool) needs { host.side.All, std.Unsafe } {
+    end(at)
+    if at is .None { return }
+    let (view_, mine) = (objc.weak(at), objc.strong(me))
+    PASSAGE.edit(me, { mut s => s.at = view_; s.back = back })
+    RUNS.edit(at, { mut r => r = mine })
+    let (lens, whole) = (PASSAGE.state(me).lens.get(), host.side.effect.front_of(at) == at)
+    let f = LENS.state(lens).frames.get()
+    if whole { host.side.effect.hold_front(at, true) }
+    LENS.edit(lens, { mut l => l.view_ = view_; l.whole = whole; l.eager = false })
+    let without = host.shared.short.array()
+    for i in 0..host.shared.short.count(upper) { host.shared.short.push(without, apple.Kit.layer_(host.shared.short.at(upper, i))) }
+    apple.QuartzCore.set_z_position(f, if whole { OVER_PASSAGE } else { 0.0 })
+    let shot = SHOT.make()
+    let picture = objc.strong(still(lens, shot, without))
+    LENS.edit(lens, { mut l => l.pictures[if back { host.shared.shader.TO } else { host.shared.shader.FROM }] = picture })
+    let (image, under, l) = (image_of(shot), if whole { host.side.effect.ground_of(at) } else { apple.QuartzCore.background_color(apple.Kit.layer_(at)) }, apple.Kit.layer_(at))
+    quietly()
+    // Beside its host, so that the host itself can be under an empty mask; over a window, whose ground hides it.
+    if whole { apple.QuartzCore.add_sublayer(l, f) } else { apple.QuartzCore.insert_sublayer_above(apple.QuartzCore.superlayer(l), f, l) }
+    apple.QuartzCore.set_background_color(f, under)
+    apple.QuartzCore.set_contents_with(f, image)
+    done()
+    sized(lens)
+    if !whole { veiled(at, true) }
+}
+/// Draws from there to what it shows from now on. The block `then` runs once, at the end.
+pub fn go_on(me: Option<objc.Id>, then: Option<objc.Id>) needs { host.side.All, std.Unsafe } {
+    let s = PASSAGE.state(me)
+    if s.at.get() is .None || s.lens.get() is .None { objc.call_v(then); return }
+    let kept = objc.strong(then)
+    PASSAGE.edit(me, { mut s => s.done = kept })
+    LENS.edit(s.lens.get(), { mut l => l.follows = if s.back { host.shared.shader.FROM } else { host.shared.shader.TO } })
+    set_on(s.lens.get(), true)
+}
+fn passage_at(me: Option<objc.Id>, now: f64) -> (f64, bool) needs { host.side.All, std.Unsafe } {
+    let s = PASSAGE.state(me)
+    if s.begin == 0.0 { s.begin = now; PASSAGE.edit(me, { mut s => s.begin = now }) }
+    let p = (now - s.begin) / s.secs
+    if p < 1.0 { return (if s.back { 1.0 - p } else { p }, true) }
+    if s.begin != NEVER {
+        PASSAGE.edit(me, { mut s => s.begin = NEVER })
+        let kept = objc.strong(me)
+        objc.after(LINGERS, objc.Once.v({ => finish_passage(kept.get()) }))
+    }
+    (if s.back { 0.0 } else { 1.0 }, false)
+}
+fn finish_passage(given: Option<objc.Id>) needs { host.side.All, std.Unsafe } {
+    let me = objc.hold(given)
+    if me is .None { return }
+    let s = PASSAGE.state(me)
+    let lens = objc.hold(s.lens.get())
+    if lens is .None { return }
+    let (at, then) = (s.at.get(), objc.hold(s.done.get()))
+    PASSAGE.edit(me, { mut s => s.lens = NONE; s.done = NONE })
+    let l = LENS.state(lens)
+    quietly()
+    set_on(lens, false)
+    apple.QuartzCore.remove_from_superlayer(l.frames.get())
+    if !(at is .None) { if l.whole { host.side.effect.hold_front(at, false) } else { veiled(at, false) } }
+    done()
+    if !(at is .None) && (RUNS.find(at) ?? NONE).get() == me { RUNS.drop(at) }
+    objc.call_v(then)
+}
+
+@export("VeinPasses") pub fn passes_c(v: Option<objc.Id>) -> bool { provide { std.Unsafe } { provide { host.side.All } { passes(v) } } }
+/// Whether a view, or what it is in, comes and goes through a shader now, and so without its own presence.
+pub fn passes(v: Option<objc.Id>) -> bool needs { host.side.All, std.Unsafe } {
+    if !(pipe_through(v, v) is .None) { return true }
+    let up = apple.Kit.superview(v)
+    !(pipe_through(up, up) is .None)
+}

@@ -1,0 +1,178 @@
+/// Where the device is, with Core Location: mobile's `locate`, `follow_location` and `allow.location*`.
+namespace host.shared.media.use.location
+
+pub fn load() needs { host.side.All, std.Unsafe } {
+    let c = LOCATOR.begin(c"VeinMediaLocator", objc.NSObject())
+    objc.adopt(c, c"CLLocationManagerDelegate")
+    objc.Add.vo(c, c"locationManagerDidChangeAuthorization:", { me, _, m => changed(me, m) })
+    objc.Add.voo(c, c"locationManager:didUpdateLocations:", { me, _, _m, all => updated(me, all) })
+    objc.Add.voo(c, c"locationManager:didFailWithError:", { me, _, _m, e => failed(me, e) })
+    LOCATOR.done(c)
+    host.C.VeinOnCall(objc.lit(c"allow.location"), objc.many(host.Make.vkd({ request, move a => allow_from(request, a, false) })))
+    host.C.VeinOnCall(objc.lit(c"allow.location_always"), objc.many(host.Make.vkd({ request, move a => allow_from(request, a, true) })))
+    host.C.VeinOnCall(objc.lit(c"mobile.locate"), objc.many(host.Make.vkd({ request, move a => locate(request, a) })))
+    host.C.VeinOnSource(objc.lit(c"mobile.location"), objc.many(host.Make.okd({ slot, move a => follow(slot, a) })))
+}
+
+fn accuracy_of(n: u32) -> f64 needs { host.side.All, std.Unsafe } {
+    if n == 0 { apple.kCLLocationAccuracyBest() } else if n == 1 { apple.kCLLocationAccuracyNearestTenMeters() } else if n == 2 { apple.kCLLocationAccuracyHundredMeters() } else { apple.kCLLocationAccuracyKilometer() }
+}
+fn allowed_of(s: i32, always: bool) -> u32 needs { host.side.All } {
+    if s == apple.kCLAuthorizationStatusNotDetermined { host.ALLOW_NOT_ASKED }
+    else if s == apple.kCLAuthorizationStatusRestricted { host.ALLOW_RESTRICTED }
+    else if s == apple.kCLAuthorizationStatusDenied { host.ALLOW_DENIED }
+    else if s == apple.kCLAuthorizationStatusAuthorizedAlways { host.ALLOW_GRANTED }
+    else if always { host.ALLOW_NOT_ASKED } else { host.ALLOW_GRANTED }
+}
+fn position_of(l: Option<objc.Id>) -> Option<objc.Id> needs { host.side.All } {
+    let d = host.C.VeinBytes()
+    let at = apple.CoreLocation.coordinate(l)
+    host.C.VwF64(d, at.latitude)
+    host.C.VwF64(d, at.longitude)
+    host.C.VwF32(d, apple.CoreLocation.horizontal_accuracy(l).to_f32())
+    let high = apple.CoreLocation.vertical_accuracy(l) >= 0.0
+    host.C.VwF32(d, if high { apple.CoreLocation.altitude(l).to_f32() } else { -1.0 })
+    host.C.VwF32(d, if high { apple.CoreLocation.vertical_accuracy(l).to_f32() } else { -1.0 })
+    host.C.VwF32(d, if apple.CoreLocation.course(l) >= 0.0 { apple.CoreLocation.course(l).to_f32() } else { -1.0 })
+    host.C.VwF32(d, if apple.CoreLocation.speed(l) >= 0.0 { apple.CoreLocation.speed(l).to_f32() } else { -1.0 })
+    host.C.VwF64(d, apple.Foundation.time_interval_since1970(apple.CoreLocation.timestamp(l)) * 1000.0)
+    d
+}
+
+const LOCATE: u32 = 1
+const WATCH: u32 = 2
+const ASK: u32 = 3
+
+/// One manager for one request: a reading (`LOCATE`, answering `request`), a watch (`WATCH`, telling `slot`) or a
+/// question (`ASK`), which ends with `end`. A question answers once the status is other than `was`, or on the second
+/// report after `again` is set.
+@derive(Copy) struct Locator {
+    priv manager: objc.Strong, priv purpose: u32, priv request: u32, priv slot: u32, priv watch: bool, priv waiting: bool, priv ended: bool,
+    priv always: bool, priv was: i32, priv again: bool, priv answered: bool, priv back: objc.Strong
+}
+const LOCATOR: objc.Kind<Locator> = objc.kind("VeinMediaLocator")
+/// The locators that run, held until they end.
+const RUNNING: objc.Fixed<objc.Strong> = objc.fixed("shared.media.location.running")
+
+fn made(purpose: u32) -> Option<objc.Id> needs { host.side.All, std.Unsafe } {
+    let me = LOCATOR.make()
+    let manager = objc.make(apple.CLLocationManager())
+    apple.CoreLocation.set_delegate(manager, me)
+    let m = objc.strong(manager)
+    LOCATOR.edit(me, { mut s => s.manager = m; s.purpose = purpose; s.watch = purpose == WATCH })
+    if RUNNING.get().get() is .None { RUNNING.set(objc.strong(objc.make(apple.NSMutableSet()))) }
+    apple.Foundation.add_object(RUNNING.get().get(), me)
+    me
+}
+fn manager(me: Option<objc.Id>) -> Option<objc.Id> needs { host.side.All, std.Unsafe } { LOCATOR.state(me).manager.get() }
+
+fn begin(me: Option<objc.Id>) needs { host.side.All, std.Unsafe } {
+    let m = manager(me)
+    let s = apple.CoreLocation.authorization_status(m)
+    if s == apple.kCLAuthorizationStatusNotDetermined { LOCATOR.edit(me, { mut v => v.waiting = true }); apple.CoreLocation.request_when_in_use_authorization(m); return }
+    if s == apple.kCLAuthorizationStatusDenied || s == apple.kCLAuthorizationStatusRestricted {
+        let info = objc.make(apple.NSMutableDictionary())
+        apple.Foundation.set_object_for_key(info, objc.lit(c"location is not allowed"), apple.NSLocalizedDescriptionKey())
+        lost(me, apple.Foundation.error_with_domain_code_user_info(apple.NSError(), apple.kCLErrorDomain(), apple.kCLErrorDenied, info))
+        return
+    }
+    if LOCATOR.state(me).watch { apple.CoreLocation.start_updating_location(m) } else { apple.CoreLocation.request_location(m) }
+}
+
+fn changed(me: Option<objc.Id>, m: Option<objc.Id>) needs { host.side.All, std.Unsafe } {
+    let now = apple.CoreLocation.authorization_status(m)
+    if now == apple.kCLAuthorizationStatusNotDetermined { return }
+    let s = LOCATOR.state(me)
+    if s.ended { return }
+    if s.purpose == ASK {
+        // The manager reports what is when it starts; only a change is the answer.
+        if now != s.was || s.again { answer(me) } else { LOCATOR.edit(me, { mut v => v.again = true }) }
+        return
+    }
+    if s.waiting { LOCATOR.edit(me, { mut v => v.waiting = false }); begin(me) }
+}
+
+fn updated(me: Option<objc.Id>, all: Option<objc.Id>) needs { host.side.All, std.Unsafe } {
+    let s = LOCATOR.state(me)
+    let at = apple.Foundation.last_object(all)
+    if !s.ended && !(at is .None) {
+        if s.purpose == LOCATE { host.C.VeinAnswer(s.request, host.DONE, position_of(at)) }
+        else if s.purpose == WATCH { host.C.VeinEmit(s.slot, host.ON_LOCATED, 0.0, position_of(at)) }
+    }
+    if !s.watch { end(me) }
+}
+
+fn failed(me: Option<objc.Id>, e: Option<objc.Id>) needs { host.side.All, std.Unsafe } {
+    // Unknown for now: a watch goes on and tells again.
+    if LOCATOR.state(me).watch && apple.Foundation.code(e) == apple.kCLErrorLocationUnknown { return }
+    lost(me, e)
+}
+fn lost(me: Option<objc.Id>, e: Option<objc.Id>) needs { host.side.All, std.Unsafe } {
+    let s = LOCATOR.state(me)
+    if !s.ended {
+        let words = apple.Foundation.localized_description(e)
+        if s.purpose == LOCATE { host.C.VeinAnswerWords(s.request, if apple.Foundation.code(e) == apple.kCLErrorDenied { host.DENIED } else { host.FAILED }, words) }
+        else if s.purpose == WATCH { host.C.VeinEmit(s.slot, host.ON_LOCATE_FAIL, 0.0, apple.Foundation.data_using_encoding(words, apple.NSUTF8StringEncoding)) }
+    }
+    if !s.watch { end(me) }
+}
+
+fn end(me: Option<objc.Id>) needs { host.side.All, std.Unsafe } {
+    let m = manager(me)
+    apple.CoreLocation.stop_updating_location(m)
+    apple.CoreLocation.set_delegate(m, .None)
+    LOCATOR.edit(me, { mut s => s.ended = true })
+    apple.Foundation.remove_object(RUNNING.get().get(), me)
+}
+
+fn allow_from(request: u32, args: host.Reader, always: bool) needs { host.side.All, std.Unsafe } {
+    let a = args
+    let asking = host.C.VrBool(mut a)
+    let l = made(ASK)
+    let was = apple.CoreLocation.authorization_status(manager(l))
+    if !asking || allowed_of(was, always) != host.ALLOW_NOT_ASKED { host.C.VeinMediaAllowed(request, allowed_of(was, always)); end(l); return }
+    LOCATOR.edit(l, { mut s => s.request = request; s.always = always; s.was = was })
+    if always { apple.CoreLocation.request_always_authorization(manager(l)) } else { apple.CoreLocation.request_when_in_use_authorization(manager(l)) }
+    // The system asks only once: when it shows nothing, or the user keeps what they had, no change comes.
+    let held = objc.strong(l)
+    objc.after(1.0, objc.Once.v({ => looked(held.get()) }))
+}
+fn looked(l: Option<objc.Id>) needs { host.side.All, std.Unsafe } {
+    if LOCATOR.state(l).answered || apple.CoreLocation.authorization_status(manager(l)) == apple.kCLAuthorizationStatusNotDetermined { return }
+    if host.side.location.inactive() {
+        let held = objc.strong(l)
+        let back = objc.strong(host.side.location.on_active(objc.many(objc.Many.vo({ _n => answer(held.get()) }))))
+        LOCATOR.edit(l, { mut s => s.back = back })
+        return
+    }
+    answer(l)
+}
+fn answer(l: Option<objc.Id>) needs { host.side.All, std.Unsafe } {
+    let s = LOCATOR.state(l)
+    if s.answered { return }
+    LOCATOR.edit(l, { mut v => v.answered = true; v.back = objc.strong(.None) })
+    if !(s.back.get() is .None) { apple.Foundation.remove_observer(apple.Foundation.default_center(apple.NSNotificationCenter()), s.back.get()) }
+    host.C.VeinMediaAllowed(s.request, allowed_of(apple.CoreLocation.authorization_status(manager(l)), s.always))
+    end(l)
+}
+
+fn locate(request: u32, args: host.Reader) needs { host.side.All, std.Unsafe } {
+    let a = args
+    let l = made(LOCATE)
+    apple.CoreLocation.set_desired_accuracy(manager(l), accuracy_of(host.C.VrU32(mut a)))
+    LOCATOR.edit(l, { mut s => s.request = request })
+    begin(l)
+}
+
+fn follow(slot: u32, args: host.Reader) -> Option<objc.Id> needs { host.side.All, std.Unsafe } {
+    let a = args
+    let l = made(WATCH)
+    let m = manager(l)
+    apple.CoreLocation.set_desired_accuracy(m, accuracy_of(host.C.VrU32(mut a)))
+    let meters = host.C.VrF32(mut a)
+    apple.CoreLocation.set_distance_filter(m, if meters > 0.0 { meters.to_f64() } else { apple.kCLDistanceFilterNone() })
+    LOCATOR.edit(l, { mut s => s.slot = slot })
+    begin(l)
+    let held = objc.strong(l)
+    objc.object(objc.many(objc.Many.v({ => end(held.get()) })))
+}

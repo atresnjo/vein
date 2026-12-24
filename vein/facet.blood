@@ -1,0 +1,564 @@
+/// Facets: what few nodes have, written as bytes for the host. A facet is an id and its fields in a
+/// fixed order; the host has one handler per id (host/shared/plug.blood, `VeinOnFacet`). Only facets whose bytes
+/// changed are sent. Each kind is described here once, and its handler reads the same order.
+///
+/// To add one: take a free id, write a `View` function that calls `v.facet(here(v), ID) { mut o => ... }`,
+/// and register a handler in a host file of your own. Nothing in the core changes.
+namespace vein
+
+pub const FACET_STATES: u32 = 1
+pub const FACET_ACCESS: u32 = 2
+pub const FACET_FOCUS: u32 = 3
+pub const FACET_KEYS: u32 = 4
+pub const FACET_POINTER: u32 = 5
+pub const FACET_MOTION: u32 = 6
+pub const FACET_TRANSFORM: u32 = 7
+pub const FACET_DECOR: u32 = 8
+pub const FACET_OVERLAY: u32 = 9
+pub const FACET_TEXT: u32 = 10
+pub const FACET_PRESENCE: u32 = 11
+pub const FACET_SCROLL: u32 = 12
+pub const FACET_DROP: u32 = 13
+pub const FACET_SLOP: u32 = 14
+pub const FACET_DRIVE: u32 = 15
+pub const FACET_CURSOR: u32 = 16
+pub const FACET_WINDOW: u32 = 17
+/// Components' own facets start here.
+pub const FACET_OWN: u32 = 100
+
+/// Codes of `.Custom` events. Components' own start at `ON_OWN`.
+pub const ON_FOCUS: u32 = 1
+pub const ON_KEY: u32 = 2
+pub const ON_POINTER: u32 = 3
+pub const ON_DISMISS: u32 = 4
+pub const ON_HOVER: u32 = 5
+pub const ON_HOLD: u32 = 6
+pub const ON_PINCH: u32 = 7
+pub const ON_TURN: u32 = 8
+pub const ON_SCROLL: u32 = 9
+pub const ON_DROP: u32 = 10
+pub const ON_LINK: u32 = 11
+pub const ON_WINDOW: u32 = 12
+pub const ON_PLACED: u32 = 13
+pub const ON_OWN: u32 = 1000
+
+// Writing and reading fields
+
+pub fn put_u32(mut o: std.bytes.Bytes, n: u32) { o.push_u32_le(n) }
+pub fn put_bool(mut o: std.bytes.Bytes, b: bool) { o.push_u32_le(if b { 1 } else { 0 }) }
+pub fn put_f32(mut o: std.bytes.Bytes, n: f32) { o.push_u32_le(n.to_bits()) }
+pub fn put_color(mut o: std.bytes.Bytes, c: Color) { o.push_u32_le(c.light); o.push_u32_le(c.dark) }
+pub fn put_insets(mut o: std.bytes.Bytes, i: Insets) { put_f32(mut o, i.l); put_f32(mut o, i.t); put_f32(mut o, i.r); put_f32(mut o, i.b) }
+/// Length, bytes, zeros up to a word.
+pub fn put_str(mut o: std.bytes.Bytes, s: str) { blob(mut o, s) }
+
+/// Fields of an event's body, by byte offset; 0 past its end.
+pub fn get_u32(b: [u8], at: u64) -> u32 { if at + 4 <= b.len() { b[at].to_u32() | (b[at + 1].to_u32() << 8) | (b[at + 2].to_u32() << 16) | (b[at + 3].to_u32() << 24) } else { 0 } }
+pub fn get_f32(b: [u8], at: u64) -> f32 { std.f32.from_bits(get_u32(b, at)) }
+
+/// Gives node `i` the facet `id`, or replaces the one it has.
+@inline
+pub fn View.facet<Msg>(mut v: View<Msg>, i: u64, id: u32, write: (mut std.bytes.Bytes) -> ()) {
+    let at = v.frame.ext.len()
+    write(mut v.frame.ext)
+    while v.frame.ext.len() % 4 != 0 { v.frame.ext.push_byte(0) }
+    let len = (v.frame.ext.len() - at).to_u32()
+    let had = v.frame.facet_at(i, id)
+    if had != 0 { v.frame.facets[had.to_u64() - 1].at = at.to_u32(); v.frame.facets[had.to_u64() - 1].len = len; return }
+    v.frame.facets.push(Facet { id, at: at.to_u32(), len, next: v.frame.nodes[i].facets })
+    v.frame.nodes[i].facets = v.frame.facets.len().to_u32()
+}
+
+/// Speaks about the leaf or container added last, as if it were the one being described:
+/// `v.text(..); v.on_last { mut v => v.access("Close", ..) }`. Adds no nodes.
+@inline
+pub fn View.on_last<Msg>(mut v: View<Msg>, body: (mut View<Msg>) -> ()) {
+    let keep = v.last
+    v.open.push(keep.to_u32()); v.counts.push(0)
+    body(mut v)
+    let n = v.open.len() - 1
+    v.open.truncate(n); v.counts.truncate(n)
+    v.last = keep
+}
+
+/// Whether the event in hand is `code`, for the container being described.
+pub fn View.hears<Msg>(v: View<Msg>, code: u32) -> bool { v.ev == .Custom && v.ev_code == code && v.target == v.frame.nodes[here(v)].id }
+
+/// Layout beyond `Style`, for the container being described. Instead of what it was given before, except by
+/// `tracks` and `cell`.
+pub fn View.flex<Msg>(mut v: View<Msg>, f: Flex) {
+    let i = here(v)
+    v.frame.nodes[i].loose = true
+    let up = v.frame.nodes[i].parent
+    if up != 0xFFFF_FFFF { v.frame.nodes[up.to_u64()].loose = true }
+    let k = v.frame.nodes[i].flex
+    if k != 0 {
+        let next = f
+        let was = v.frame.flexes[k.to_u64() - 1]
+        if next.grid == 0 { next.grid = was.grid }
+        if next.cell == 0 { next.cell = was.cell; if was.cell != 0 { next.col_span = was.col_span; next.row_span = was.row_span } }
+        v.frame.flexes[k.to_u64() - 1] = next
+        return
+    }
+    v.frame.flexes.push(f)
+    v.frame.nodes[i].flex = v.frame.flexes.len().to_u32()
+}
+/// Where the `Flex` of the container being described is, to change it: one without gets the default.
+priv fn flex_here<Msg>(mut v: View<Msg>) -> u64 {
+    let i = here(v)
+    if v.frame.nodes[i].flex == 0 { v.flex(Flex {}) }
+    v.frame.nodes[i].flex.to_u64() - 1
+}
+/// Takes `share` of the room that is left along the parent, and gives it back when there is too little.
+pub fn View.grow<Msg>(mut v: View<Msg>, share: f32) { v.flex(Flex { grow: share, shrink: 1.0 }) }
+/// Room around it, inside the parent.
+pub fn View.margin<Msg>(mut v: View<Msg>, m: Insets) { v.flex(Flex { margin: m }) }
+/// Over its siblings, this far from the edges of the parent named in `edges` (`PIN_*`).
+pub fn View.pin<Msg>(mut v: View<Msg>, edges: u32, i: Insets) { v.flex(Flex { absolute: true, pinned: edges, pins: i }) }
+/// Children go on to the next line when they do not fit.
+pub fn View.wrap<Msg>(mut v: View<Msg>, line_gap: f32) { v.flex(Flex { wrap: true, line_gap }) }
+/// Children fill a grid of `cols` equal columns.
+pub fn View.grid<Msg>(mut v: View<Msg>, cols: u32, line_gap: f32) { v.flex(Flex { cols, line_gap }) }
+/// A grid of as many equal columns as fit when each is at least `col_min` wide.
+pub fn View.grid_fit<Msg>(mut v: View<Msg>, col_min: f32, line_gap: f32) { v.flex(Flex { col_min, line_gap }) }
+
+// States: how a node looks while the pointer or the keyboard is on it. The host switches by itself.
+
+/// Changes to the node's own look; an unset field keeps what the node has.
+@derive(Copy, Eq)
+pub struct Look { bg: Color = Color {}, fg: Color = Color {}, border: Color = Color {}, border_w: f32 = -1.0, opacity: f32 = -1.0, scale: f32 = 1.0, outline: Outline = Outline {} }
+
+@derive(Copy, Eq)
+pub struct States {
+    hover: Look = Look {}
+    pressed: Look = Look {}
+    /// While it has the keyboard focus and the keyboard was used last.
+    focus: Look = Look {}
+    /// While the focus, however it got there, is on it or on anything in it, in overlays opened from there too.
+    within: Look = Look {}
+    /// Follow the nearest pressable ancestor's states instead of its own: a thumb inside a switch.
+    follow: bool = false
+    /// Seconds to fade between looks.
+    fade: f32 = 0.0
+}
+
+priv fn put_look(mut o: std.bytes.Bytes, l: Look) {
+    put_color(mut o, l.bg); put_color(mut o, l.fg); put_color(mut o, l.border)
+    put_f32(mut o, l.border_w); put_f32(mut o, l.opacity); put_f32(mut o, l.scale)
+}
+/// Bytes: hover, pressed, focus (each: bg, fg, border colors, border_w, opacity, scale), follow, fade.
+pub fn View.states<Msg>(mut v: View<Msg>, s: States) {
+    let none = States {}
+    if s == none { return }
+    v.facet(here(v), FACET_STATES) { mut o => put_look(mut o, s.hover); put_look(mut o, s.pressed); put_look(mut o, s.focus); put_bool(mut o, s.follow); put_f32(mut o, s.fade) }
+    put_more_states(mut v, s)
+}
+
+// Accessibility
+
+@derive(Copy, Eq)
+pub enum Role {
+    None, Button, Link, Checkbox, Radio, RadioGroup, Switch, Slider, Tab, TabList, TabPanel, Menu, MenuItem, MenuItemCheckbox, MenuItemRadio
+    ListBox, Option, ComboBox, Dialog, AlertDialog, Alert, Status, Tooltip, Tree, TreeItem, Table, Row, Cell, ColumnHeader, Image, Heading
+    TextField, SearchField, ProgressBar, SpinButton, ScrollBar, Separator, Toolbar, Group, List, ListItem, StaticText, Grid
+}
+@derive(Copy, Eq)
+pub enum Checked { Unset, Off, On, Mixed }
+
+/// What assistive technology is told, besides the words given to `access`.
+@derive(Copy, Eq)
+pub struct Access {
+    role: Role = .None
+    checked: Checked = .Unset
+    selected: bool = false
+    /// 0 has nothing to expand, 1 is closed, 2 is open.
+    expanded: u32 = 0
+    disabled: bool = false
+    busy: bool = false
+    /// Leaves this node and everything in it out.
+    hidden: bool = false
+    /// A heading's or tree item's level.
+    level: u32 = 0
+    min: f32 = 0.0
+    max: f32 = 0.0
+    now: f32 = 0.0
+}
+pub const AX_SELECTED: u32 = 1
+pub const AX_DISABLED: u32 = 2
+pub const AX_BUSY: u32 = 4
+pub const AX_HIDDEN: u32 = 8
+/// Its cells are counted from the right.
+pub const AX_FROM_RIGHT: u32 = 16
+/// Bytes: role, checked (0..3), expanded, flags (`AX_*`), level, min, max, now, label, hint, value.
+/// Text inside a node speaks for it when `label` is empty.
+pub fn View.access<Msg>(mut v: View<Msg>, label: str, a: Access) { v.access_with(label, "", "", a) }
+pub fn View.access_with<Msg>(mut v: View<Msg>, label: str, hint: str, value: str, a: Access) { v.access_by(label, hint, a) { mut o => o.push_str(value) } }
+/// `access_with` for a value put together here: `value` writes its UTF-8 into the frame, without building a `str`.
+@inline
+pub fn View.access_by<Msg>(mut v: View<Msg>, label: str, hint: str, a: Access, value: (mut std.bytes.Bytes) -> ()) {
+    let flags: u32 = 0
+    if a.selected { flags |= AX_SELECTED }
+    if a.disabled { flags |= AX_DISABLED }
+    if a.busy { flags |= AX_BUSY }
+    if a.hidden { flags |= AX_HIDDEN }
+    if v.rtl() { flags |= AX_FROM_RIGHT }
+    let checked: u32 = match a.checked { .Unset => 0, .Off => 1, .On => 2, .Mixed => 3 }
+    v.facet(here(v), FACET_ACCESS) { mut o =>
+        put_u32(mut o, role_code(a.role)); put_u32(mut o, checked); put_u32(mut o, a.expanded); put_u32(mut o, flags); put_u32(mut o, a.level)
+        put_f32(mut o, a.min); put_f32(mut o, a.max); put_f32(mut o, a.now)
+        put_str(mut o, label); put_str(mut o, hint)
+        let at = o.len()
+        put_u32(mut o, 0)
+        value(mut o)
+        let len = o.len() - at - 4
+        o.put_u32_le(at, len.to_u32())
+    }
+}
+/// The position of a role in `Role`, which the host's `VeinRole` lists in the same order.
+pub fn role_code(r: Role) -> u32 {
+    match r {
+        .None => 0, .Button => 1, .Link => 2, .Checkbox => 3, .Radio => 4, .RadioGroup => 5, .Switch => 6, .Slider => 7
+        .Tab => 8, .TabList => 9, .TabPanel => 10, .Menu => 11, .MenuItem => 12, .MenuItemCheckbox => 13, .MenuItemRadio => 14, .ListBox => 15
+        .Option => 16, .ComboBox => 17, .Dialog => 18, .AlertDialog => 19, .Alert => 20, .Status => 21, .Tooltip => 22, .Tree => 23
+        .TreeItem => 24, .Table => 25, .Row => 26, .Cell => 27, .ColumnHeader => 28, .Image => 29, .Heading => 30, .TextField => 31
+        .SearchField => 32, .ProgressBar => 33, .SpinButton => 34, .ScrollBar => 35, .Separator => 36, .Toolbar => 37, .Group => 38, .List => 39
+        .ListItem => 40, .StaticText => 41, .Grid => 42
+    }
+}
+
+// Keyboard focus and keys
+
+@derive(Copy, Eq)
+pub struct Focus {
+    /// A stop for Tab; false can only be focused by a press or by `focus_id`. On the Mac a press focuses no
+    /// container that is itself pressable (`pressed_now`), as with the system's buttons.
+    stop: bool = true
+    /// Takes the focus when it appears.
+    auto: bool = false
+    /// Tab stays inside while the focus is in it: a dialog.
+    trap: bool = false
+}
+/// Bytes: stop, auto, trap. The host answers with `ON_FOCUS`: b is 0 lost, 1 gained, 2 gained by keyboard.
+pub fn View.focusable<Msg>(mut v: View<Msg>, f: Focus) {
+    v.facet(here(v), FACET_FOCUS) { mut o => put_bool(mut o, f.stop); put_bool(mut o, f.auto); put_bool(mut o, f.trap) }
+}
+/// Whether this container just lost (`Some(false)`) or gained the focus.
+pub fn View.focus_change<Msg>(v: View<Msg>) -> Option<bool> { if v.hears(ON_FOCUS) { .Some(v.ev_b > 0.5) } else { .None } }
+
+/// Takes these keys while the focus is on this container or inside it: `"up,down,shift+tab,cmd+k"`,
+/// or `"text"` for every typed character. Answers with the one pressed, or "".
+/// On iOS one that takes both `"text"` and `"delete"` is typed into, so it brings up the keyboard on the screen.
+/// `left` leads back to where this container starts and `right` on from it: the other arrows in one that runs
+/// right to left.
+/// Names: up down left right return space esc tab delete forward home end pageup pagedown f1..f12.
+/// Bytes: the list. The host answers with `ON_KEY`, whose text is the chord as it was written here,
+/// or `text:` and the characters typed.
+pub fn View.keys<Msg>(mut v: View<Msg>, chords: str) -> str {
+    let rtl = v.rtl()
+    v.facet(here(v), FACET_KEYS) { mut o => if rtl { put_turned_keys(mut o, chords) } else { put_str(mut o, chords) } }
+    if !v.hears(ON_KEY) { "" } else if rtl { turned_key(v.ev_text) } else { v.ev_text.clone() }
+}
+
+// Pointer
+
+pub const POINT_DOWN: u32 = 1
+pub const POINT_MOVE: u32 = 2
+pub const POINT_UP: u32 = 4
+pub const POINT_CANCEL: u32 = 8
+/// Moves without a button, too.
+pub const POINT_HOVER: u32 = 16
+pub const POINT_WHEEL: u32 = 32
+
+/// What the pointer did, in the node's own coordinates: x from the side it starts from.
+@derive(Copy)
+pub struct Pointer {
+    phase: u32 = 0, x: f32 = 0.0, y: f32 = 0.0
+    /// The node's size, so a slider needs no measuring.
+    w: f32 = 0.0, h: f32 = 0.0
+    /// Movement since the press began; for the wheel, its deltas.
+    dx: f32 = 0.0, dy: f32 = 0.0
+    /// Points a second when the press ends.
+    vx: f32 = 0.0, vy: f32 = 0.0
+    /// 0 is the main button or a finger. Modifiers are `SHIFT`, `COMMAND`, `OPTION`, added up.
+    button: u32 = 0, mods: u32 = 0, clicks: u32 = 0
+}
+/// Asks for the pointer events in `mask` and answers with the one in hand.
+/// Bytes: mask, axis (0 both, 1 horizontal, 2 vertical: the drag that wins over scrolling).
+/// `ON_POINTER` bytes: phase, x, y, w, h, dx, dy, vx, vy, button, mods, clicks.
+pub fn View.pointer<Msg>(mut v: View<Msg>, mask: u32, axis: u32) -> Option<Pointer> {
+    v.facet(here(v), FACET_POINTER) { mut o => put_u32(mut o, mask); put_u32(mut o, axis) }
+    if v.hears(ON_POINTER) { .Some(pointer_of(v)) } else { .None }
+}
+/// The event in hand as a `Pointer`.
+fn pointer_of<Msg>(v: View<Msg>) -> Pointer {
+    let b = v.ev_body.view_of()
+    let p = Pointer {
+        phase: get_u32(b, 0), x: get_f32(b, 4), y: get_f32(b, 8), w: get_f32(b, 12), h: get_f32(b, 16), dx: get_f32(b, 20), dy: get_f32(b, 24)
+        vx: get_f32(b, 28), vy: get_f32(b, 32), button: get_u32(b, 36), mods: get_u32(b, 40), clicks: get_u32(b, 44)
+    }
+    if v.rtl() { p.x = p.w - p.x; p.dx = -p.dx; p.vx = -p.vx }
+    p
+}
+
+/// Taps and pointer events count this far outside the node. Bytes: l, t, r, b.
+pub fn View.hit_slop<Msg>(mut v: View<Msg>, i: Insets) { let rtl = v.rtl(); v.facet(here(v), FACET_SLOP) { mut o => put_insets(mut o, if rtl { turned(i) } else { i }) } }
+
+@derive(Copy, Eq)
+pub enum Cursor { Arrow, Hand, Text, Cross, Grab, Grabbing, ResizeX, ResizeY, ResizeNwse, ResizeNesw, NotAllowed, Hidden }
+/// Bytes: the cursor's position in `Cursor`.
+pub fn View.cursor<Msg>(mut v: View<Msg>, c: Cursor) {
+    let n: u32 = match c { .Arrow => 0, .Hand => 1, .Text => 2, .Cross => 3, .Grab => 4, .Grabbing => 5, .ResizeX => 6, .ResizeY => 7, .ResizeNwse => 8, .ResizeNesw => 9, .NotAllowed => 10, .Hidden => 11 }
+    v.facet(here(v), FACET_CURSOR) { mut o => put_u32(mut o, n) }
+}
+
+// Transform and motion
+
+/// Drawn moved, scaled and turned; layout does not change. `ox`, `oy` are the fixed point, 0..1.
+/// `turn_x` and `turn_y` flip about the horizontal and the vertical axis. `x` and `ox` count from the side the
+/// parent starts from; `turn` is clockwise in every direction.
+@derive(Copy, Eq)
+pub struct Transform { x: f32 = 0.0, y: f32 = 0.0, scale: f32 = 1.0, scale_x: f32 = 1.0, scale_y: f32 = 1.0, turn: f32 = 0.0, ox: f32 = 0.5, oy: f32 = 0.5, turn_x: f32 = 0.0, turn_y: f32 = 0.0 }
+priv fn put_transform(mut o: std.bytes.Bytes, t: Transform) {
+    put_f32(mut o, t.x); put_f32(mut o, t.y); put_f32(mut o, t.scale * t.scale_x); put_f32(mut o, t.scale * t.scale_y)
+    put_f32(mut o, t.turn); put_f32(mut o, t.ox); put_f32(mut o, t.oy); put_f32(mut o, t.turn_x); put_f32(mut o, t.turn_y)
+}
+/// Bytes: x, y, sx, sy, turn (degrees), ox, oy, turn_x, turn_y.
+pub fn View.transform<Msg>(mut v: View<Msg>, t: Transform) {
+    let none = Transform {}
+    if t != none { let u = if v.rtl_around() { turned_transform(t) } else { t }; v.facet(here(v), FACET_TRANSFORM) { mut o => put_transform(mut o, u) } }
+}
+
+pub const MOVE_FRAME: u32 = 1
+pub const MOVE_COLOR: u32 = 2
+pub const MOVE_OPACITY: u32 = 4
+pub const MOVE_TRANSFORM: u32 = 8
+pub const MOVE_ALL: u32 = 15
+
+@derive(Copy, Eq)
+pub enum Curve { Linear, Ease, EaseIn, EaseOut, EaseInOut, Bezier(f32, f32, f32, f32), Spring(f32, f32) }
+/// How changes of the properties in `what` (`MOVE_*`) travel. A spring has a duration and a bounce, 0..1.
+@derive(Copy, Eq)
+pub struct Motion { what: u32 = 15, curve: Curve = .Spring(0.35, 0.0), secs: f32 = 0.2, delay: f32 = 0.0 }
+priv fn put_motion(mut o: std.bytes.Bytes, m: Motion) {
+    let (kind, a, b, c, d): (u32, f32, f32, f32, f32) = match m.curve {
+        .Linear => (0, 0.0, 0.0, 1.0, 1.0), .Ease => (1, 0.25, 0.1, 0.25, 1.0), .EaseIn => (1, 0.42, 0.0, 1.0, 1.0), .EaseOut => (1, 0.0, 0.0, 0.58, 1.0)
+        .EaseInOut => (1, 0.42, 0.0, 0.58, 1.0), .Bezier(x1, y1, x2, y2) => (1, x1, y1, x2, y2), .Spring(t, bounce) => (2, t, bounce, 0.0, 0.0)
+    }
+    put_u32(mut o, m.what); put_u32(mut o, kind); put_f32(mut o, a); put_f32(mut o, b); put_f32(mut o, c); put_f32(mut o, d); put_f32(mut o, m.secs); put_f32(mut o, m.delay)
+}
+/// Bytes: what, curve (0 linear, 1 bezier, 2 spring), four numbers, secs, delay.
+pub fn View.motion<Msg>(mut v: View<Msg>, m: Motion) { v.facet(here(v), FACET_MOTION) { mut o => put_motion(mut o, m) } }
+
+/// How a node comes and goes: it starts from `enter` and ends at `exit`, both compared with its look at rest.
+@derive(Copy, Eq)
+pub struct Presence { enter: Transform = Transform {}, enter_opacity: f32 = 0.0, exit: Transform = Transform {}, exit_opacity: f32 = 0.0, motion: Motion = Motion {}, leave: Motion = Motion {} }
+/// Bytes: enter transform, enter opacity, exit transform, exit opacity, motion, leave.
+pub fn View.presence<Msg>(mut v: View<Msg>, p: Presence) {
+    let rtl = v.rtl_around()
+    let enter = if rtl { turned_transform(p.enter) } else { p.enter }
+    let exit = if rtl { turned_transform(p.exit) } else { p.exit }
+    v.facet(here(v), FACET_PRESENCE) { mut o =>
+        put_transform(mut o, enter); put_f32(mut o, p.enter_opacity); put_transform(mut o, exit); put_f32(mut o, p.exit_opacity)
+        put_motion(mut o, p.motion); put_motion(mut o, p.leave)
+    }
+}
+
+// Overlays
+
+@derive(Copy, Eq)
+pub enum Side { Bottom, Top, Right, Left, Over }
+@derive(Copy, Eq)
+pub enum Anchor {
+    /// The container the overlay is described in.
+    Here
+    /// Where the pointer was pressed last: a context menu.
+    Pointer
+    /// The middle of the window: a dialog. With `side: .Top` its top edge stays a fifth of the window's height down,
+    /// less where there would not be 420 points left for it, while it gets longer or shorter: a command palette.
+    Center
+    /// The window's bottom, top, right or left edge, by `side`: a sheet or toast.
+    Edge
+}
+@derive(Copy, Eq)
+pub struct Overlay {
+    anchor: Anchor = .Here
+    side: Side = .Bottom
+    align: Align = .Start
+    /// Room between it and its anchor, and between it and the window's or screen's edges. `.Over` puts its
+    /// top that far under the anchor's top.
+    gap: f32 = 4.0
+    margin: f32 = 8.0
+    /// Goes to the other side when there is no room.
+    flip: bool = true
+    /// At least as wide as its anchor.
+    match_width: bool = false
+    /// Nothing under it can be used; `backdrop` covers it.
+    modal: bool = false
+    backdrop: Color = Color {}
+    /// A press outside, Escape and the like answer with `ON_DISMISS`. The press outside goes on to what is under it when not modal.
+    /// A press on what opened it is outside, too: leave the closing to that when the pointer is over it.
+    dismiss: bool = true
+    /// Never takes the pointer or the focus: a tooltip.
+    passive: bool = false
+    /// Can be swiped to its edge: a sheet.
+    swipe: bool = false
+    /// Drawn by the system: vibrancy behind it on the Mac, material on iOS.
+    material: bool = false
+    /// May leave the window's bounds on the Mac, in a window of its own. One at the window's edge never does.
+    detach: bool = true
+}
+pub const GONE_NO: u32 = 0
+pub const GONE_OUTSIDE: u32 = 1
+pub const GONE_ESCAPE: u32 = 2
+pub const GONE_SWIPE: u32 = 3
+/// The window or the app lost the focus. A modal overlay is not told.
+pub const GONE_BLUR: u32 = 4
+
+/// Describes `body` above the window while it is called. Returns why the user wants it gone (`GONE_*`);
+/// it stays until it is no longer described.
+/// Bytes: anchor, side, align (0 start, 1 center, 2 end), gap, margin, flags (1 flip, 2 match_width,
+/// 4 modal, 8 dismiss, 16 passive, 32 swipe, 64 material, 128 detach), backdrop.
+@inline
+pub fn View.overlay<Msg>(mut v: View<Msg>, key: str, s: Style, o: Overlay, body: (mut View<Msg>) -> ()) -> u32 {
+    let i = put(mut v, key, K_OVERLAY, .Col, s)
+    enter(mut v, i)
+    overlay_facet(mut v, i, o)
+    let gone = if v.hears(ON_DISMISS) { v.ev_b.to_u32() } else { GONE_NO }
+    body(mut v)
+    leave(mut v)
+    gone
+}
+/// The side of its anchor an overlay went to, when that changed: where it had no room on its own, or has again.
+/// The host reports `ON_PLACED` with the side in b when it differs from what it reported last, which starts as
+/// the side asked for. For the overlay itself: `v.overlay(..); v.on_last { mut v => if v.placed() is .Some(side) { .. } }`.
+pub fn View.placed<Msg>(v: View<Msg>) -> Option<Side> {
+    if !v.hears(ON_PLACED) { return .None }
+    let n = v.ev_b.to_u32()
+    if v.rtl_around() && (n == 2 || n == 3) { n = 5 - n }
+    .Some(if n == 0 { .Bottom } else if n == 1 { .Top } else if n == 2 { .Right } else if n == 3 { .Left } else { .Over })
+}
+priv fn overlay_facet<Msg>(mut v: View<Msg>, i: u64, o: Overlay) {
+    let anchor: u32 = match o.anchor { .Here => 0, .Pointer => 1, .Center => 2, .Edge => 3 }
+    let side: u32 = match o.side { .Bottom => 0, .Top => 1, .Right => 2, .Left => 3, .Over => 4 }
+    let align: u32 = match o.align { .Center => 1, .End => 2, _ => 0 }
+    if v.frame.turned && rtl_over(v, i) {
+        if side == 2 || side == 3 { side = 5 - side } else { align = 2 - align }
+    }
+    let f: u32 = 0
+    if o.flip { f |= 1 }
+    if o.match_width { f |= 2 }
+    if o.modal { f |= 4 }
+    if o.dismiss { f |= 8 }
+    if o.passive { f |= 16 }
+    if o.swipe { f |= 32 }
+    if o.material { f |= 64 }
+    if o.detach { f |= 128 }
+    v.facet(i, FACET_OVERLAY) { mut b => put_u32(mut b, anchor); put_u32(mut b, side); put_u32(mut b, align); put_f32(mut b, o.gap); put_f32(mut b, o.margin); put_u32(mut b, f); put_color(mut b, o.backdrop) }
+}
+
+// The host's own components, services and sources, by name
+
+/// A view the host makes by name (`VeinOnNative` in host/shared/plug.blood), sized by its own measure where `s` leaves it open.
+/// Handle its events with `on_last { mut v => if v.hears(CODE) { .. } }`.
+@inline
+pub fn View.native<Msg>(mut v: View<Msg>, key: str, name: str, s: Style, args: (mut std.bytes.Bytes) -> ()) {
+    let i = put(mut v, key, K_NATIVE, .Leaf, s)
+    say(mut v, i, name)
+    v.frame.nodes[i].id ^= key_hash(name) << 1
+    let at = v.frame.data.len()
+    args(mut v.frame.data)
+    native_done(mut v, i, at)
+}
+/// `native` that holds children, laid out as a column inside its content view.
+@inline
+pub fn View.native_box<Msg>(mut v: View<Msg>, key: str, name: str, s: Style, args: (mut std.bytes.Bytes) -> (), body: (mut View<Msg>) -> ()) {
+    let i = put(mut v, key, K_NATIVE, .Col, s)
+    say(mut v, i, name)
+    v.frame.nodes[i].id ^= key_hash(name) << 1
+    let at = v.frame.data.len()
+    args(mut v.frame.data)
+    native_done(mut v, i, at)
+    enter(mut v, i); body(mut v); leave(mut v)
+}
+pub fn native_done<Msg>(mut v: View<Msg>, i: u64, at: u64) {
+    v.frame.nodes[i].data_at = at.to_u32()
+    v.frame.nodes[i].data_len = (v.frame.data.len() - at).to_u32()
+}
+
+/// Hears from the host's source `name` (`VeinOnSource`) for as long as it is described, and starts it again
+/// when its arguments change: timers, sockets, shortcuts, sensors. `to` gets the event's code and bytes.
+@inline
+pub fn View.listen<Msg>(mut v: View<Msg>, key: str, name: str, args: (mut std.bytes.Bytes) -> (), to: (u32, [u8]) -> Msg) {
+    let i = put(mut v, key, K_LISTEN, .Leaf, Style {})
+    say(mut v, i, name)
+    v.frame.nodes[i].id ^= key_hash(name) << 1
+    let at = v.frame.data.len()
+    args(mut v.frame.data)
+    native_done(mut v, i, at)
+    if v.ev == .Custom && v.target == v.frame.nodes[i].id { let m = to(v.ev_code, v.ev_body.view_of()); v.queue.push(move m) }
+}
+/// Every `ms` milliseconds, for as long as it is described.
+pub fn View.every<Msg>(mut v: View<Msg>, key: str, ms: u32, move msg: Msg) {
+    let i = put(mut v, key, K_LISTEN, .Leaf, Style {})
+    say(mut v, i, "every")
+    v.frame.nodes[i].data_at = v.frame.data.len().to_u32()
+    v.frame.data.push_u32_le(ms)
+    v.frame.nodes[i].data_len = 4
+    if v.ev == .Custom && v.target == v.frame.nodes[i].id { v.queue.push(move msg) }
+}
+
+// Windows
+
+@derive(Copy)
+pub struct Window {
+    w: f32 = 640.0
+    h: f32 = 480.0
+    min_w: f32 = 0.0
+    min_h: f32 = 0.0
+    fixed: bool = false
+    /// Content goes under a transparent title bar.
+    bare: bool = false
+    /// Above other windows, and does not take the app's focus: a palette. The user never minimizes or zooms one.
+    floating: bool = false
+    /// What the user can do with it on the Mac; `View.window_can` says it for the app's first window.
+    minimizable: bool = true
+    /// Zoom it, and put it in full screen.
+    maximizable: bool = true
+    closable: bool = true
+    movable: bool = true
+}
+
+/// Another window on the Mac and iPad, a full screen page on iPhone, for as long as it is described.
+/// Answers true when the user closed it: stop describing it then.
+/// Its place and size are kept between launches under its keys.
+/// Bytes: w, h, min_w, min_h, flags (1 fixed, 2 bare, 4 floating; not: 8 minimizable, 16 maximizable,
+/// 32 closable, 64 movable), title, the node's id (low, high). `ON_WINDOW`: b is 1 to close,
+/// or 0 with the content's new width and height in the body.
+@inline
+pub fn View.window<Msg>(mut v: View<Msg>, key: str, title: str, w: Window, s: Style, body: (mut View<Msg>) -> ()) -> bool {
+    let i = put(mut v, key, K_WINDOW, .Col, s)
+    enter(mut v, i)
+    let closed = window_open(mut v, i, title, w)
+    body(mut v)
+    leave(mut v)
+    closed
+}
+priv fn window_open<Msg>(mut v: View<Msg>, i: u64, title: str, w: Window) -> bool {
+    let flags = window_cannot(WindowCan { minimizable: w.minimizable, maximizable: w.maximizable, closable: w.closable, movable: w.movable })
+    if w.fixed { flags |= 1 }
+    if w.bare { flags |= 2 }
+    if w.floating { flags |= 4 }
+    let id = v.frame.nodes[i].id
+    v.facet(i, FACET_WINDOW) { mut o => put_f32(mut o, w.w); put_f32(mut o, w.h); put_f32(mut o, w.min_w); put_f32(mut o, w.min_h); put_u32(mut o, flags); put_str(mut o, title); put_u32(mut o, (id & 0xFFFF_FFFF).to_u32()); put_u32(mut o, (id >> 32).to_u32()) }
+    let l = v.local()
+    let closed = false
+    if v.hears(ON_WINDOW) {
+        if v.ev_b > 0.5 { closed = true } else {
+            l.a = get_f32(v.ev_body.view_of(), 0); l.b = get_f32(v.ev_body.view_of(), 4)
+            v.remember(l)
+        }
+    }
+    v.frame.nodes[i].style.w = .Fixed(if l.a > 0.0 { l.a } else { w.w })
+    v.frame.nodes[i].style.h = .Fixed(if l.b > 0.0 { l.b } else { w.h })
+    closed
+}

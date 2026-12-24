@@ -1,0 +1,219 @@
+/// Reads what `git` prints into flat tables over the bytes it came in.
+namespace trunk
+
+/// A range of a table's bytes.
+@derive(Copy, Eq)
+pub struct Cut { at: u32 = 0, len: u32 = 0 }
+pub fn cut(at: u64, end: u64) -> Cut { Cut { at: at.to_u32(), len: (end - at).to_u32() } }
+pub fn Cut.of(c: Cut, b: [u8]) -> [u8] { b[c.at.to_u64()..(c.at + c.len).to_u64()] }
+pub fn Cut.text(c: Cut, b: [u8]) -> str { std.text.from_utf8_lossy(c.of(b)) }
+
+/// The first 16 hex digits of an object name, which is what the tables join on.
+pub fn sha_key(b: [u8], at: u64) -> u64 {
+    if at + 16 > b.len() { return 0 }
+    let n: u64 = 0
+    for i in 0..16u64 {
+        let c = b[at + i]
+        let d: u8 = if c >= '0' && c <= '9' { c - '0' } else if c >= 'a' && c <= 'f' { c - 'a' + 10 } else { return 0 }
+        n = (n << 4) | d.to_u64()
+    }
+    n
+}
+
+priv fn number(b: [u8]) -> u64 {
+    let n: u64 = 0
+    for c in b { if c >= '0' && c <= '9' { n = n * 10 + (c - '0').to_u64() } }
+    n
+}
+
+@derive(Copy)
+pub struct Commit {
+    key: u64
+    sha: Cut
+    parents: Cut
+    author: Cut
+    email: Cut
+    subject: Cut
+    /// Bytes of `feat(scope):` at the start of the subject.
+    prefix: u32
+    time: u64
+    lane: u32 = 0
+    color: u32 = 0
+    edges: Cut = Cut {}
+}
+
+pub struct History { bytes: std.bytes.Bytes, commits: Vec<Commit>, edges: Vec<Edge>, lanes: u32 = 0, index: Map<u64, u32> }
+pub fn History.new() -> History { History { bytes: std.bytes.Bytes.new(), commits: [], edges: [], index: Map.new() } }
+
+pub const LOG_FORMAT: str = "--format=%H %P%x1f%an%x1f%ae%x1f%ct%x1f%s"
+
+/// Parses `git log` in `LOG_FORMAT`.
+pub fn read_log(raw: [u8]) -> History {
+    let h = History.new()
+    h.bytes.reserve(raw.len())
+    h.bytes.push_bytes(raw)
+    read_commits(raw, mut h.commits)
+    for i in 0..h.commits.len() { h.index.insert(h.commits[i].key, i.to_u32()) }
+    draw_graph(raw, mut h.commits, mut h.edges, mut h.lanes)
+    h
+}
+
+priv fn read_commits(b: [u8], mut out: Vec<Commit>) {
+    let n = b.len()
+    out.reserve(n / 160)
+    let at: u64 = 0
+    while at < n {
+        let end = std.bytes.find_byte(b, at, n, '\n')
+        let p = std.bytes.find_byte(b, at, end, 0x1f)
+        let a = std.bytes.find_byte(b, std.num.min<u64>(p + 1, end), end, 0x1f)
+        let e = std.bytes.find_byte(b, std.num.min<u64>(a + 1, end), end, 0x1f)
+        let t = std.bytes.find_byte(b, std.num.min<u64>(e + 1, end), end, 0x1f)
+        if t < end && p > at + 40 {
+            out.push(Commit {
+                key: sha_key(b, at), sha: cut(at, at + 40), parents: cut(at + 41, p), author: cut(p + 1, a), email: cut(a + 1, e)
+                time: number(b[e + 1..t]), subject: cut(t + 1, end), prefix: prefix_of(b[t + 1..end])
+            })
+        }
+        at = end + 1
+    }
+}
+
+/// How much of a subject is a conventional-commit prefix, colon included.
+pub fn prefix_of(s: [u8]) -> u32 {
+    let i: u64 = 0
+    while i < s.len() && i < 40 {
+        let c = s[i]
+        if c == ':' { return if i > 0 && i + 1 < s.len() && s[i + 1] == ' ' { (i + 1).to_u32() } else { 0 } }
+        let word = (c >= 'a' && c <= 'z') || c == '(' || c == ')' || c == '!' || c == '-' || c == '/' || c == '_' || c == ',' || c == '.'
+        if !word { return 0 }
+        i += 1
+    }
+    0
+}
+
+// Refs
+
+@derive(Copy, Eq)
+pub enum RefKind { Local, Remote, Tag }
+pub struct Ref { kind: RefKind, name: str, key: u64, head: bool, upstream: str, track: str }
+pub struct Stash { key: u64, name: str, text: str }
+
+pub const REF_FORMAT: str = "--format=%(refname)%1f%(objectname)%1f%(*objectname)%1f%(HEAD)%1f%(upstream:short)%1f%(upstream:track,nobracket)"
+
+/// The `i`th field of a line split at the unit separator.
+priv fn field(line: [u8], i: u64) -> [u8] {
+    let at: u64 = 0
+    for _ in 0..i { at = std.num.min<u64>(std.bytes.find_byte(line, at, line.len(), 0x1f) + 1, line.len()) }
+    line[at..std.bytes.find_byte(line, at, line.len(), 0x1f)]
+}
+
+pub fn read_refs(b: [u8]) -> Vec<Ref> {
+    let out: Vec<Ref> = []
+    let at: u64 = 0
+    while at < b.len() {
+        let end = std.bytes.find_byte(b, at, b.len(), '\n')
+        let line = b[at..end]
+        at = end + 1
+        let full = std.text.from_utf8_lossy(field(line, 0))
+        let (kind, skip): (RefKind, u64) = if full.starts_with("refs/heads/") { (.Local, 11) } else if full.starts_with("refs/remotes/") { (.Remote, 13) } else if full.starts_with("refs/tags/") { (.Tag, 10) } else { continue }
+        let name: str = full[skip..full.len()].clone()
+        if name.ends_with("/HEAD") { continue }
+        let peeled = field(line, 2)
+        out.push(Ref {
+            kind, name: move name, key: if peeled.len() > 0 { sha_key(peeled, 0) } else { sha_key(field(line, 1), 0) }
+            head: std.slice.eq<u8>(field(line, 3), "*"), upstream: std.text.from_utf8_lossy(field(line, 4)), track: std.text.from_utf8_lossy(field(line, 5))
+        })
+    }
+    out
+}
+
+/// Parses `git stash list --format=%H%x1f%gd%x1f%gs`.
+pub fn read_stashes(b: [u8]) -> Vec<Stash> {
+    let out: Vec<Stash> = []
+    let at: u64 = 0
+    while at < b.len() {
+        let end = std.bytes.find_byte(b, at, b.len(), '\n')
+        let line = b[at..end]
+        at = end + 1
+        if line.len() > 40 { out.push(Stash { key: sha_key(line, 0), name: std.text.from_utf8_lossy(field(line, 1)), text: std.text.from_utf8_lossy(field(line, 2)) }) }
+    }
+    out
+}
+
+// Status
+
+/// One side of a changed file. A file that is partly staged appears twice.
+pub struct Change { path: str, status: u8, staged: bool, from: str = "" }
+pub struct Head { name: str = "", key: u64 = 0, upstream: str = "", ahead: u64 = 0, behind: u64 = 0 }
+
+priv fn after_spaces(b: [u8], n: u64) -> u64 {
+    let at: u64 = 0
+    for _ in 0..n { at = std.num.min<u64>(std.bytes.find_byte(b, at, b.len(), ' ') + 1, b.len()) }
+    at
+}
+
+/// Parses `git status --porcelain=v2 --branch -z`.
+pub fn read_status(b: [u8], mut head: Head, mut out: Vec<Change>) {
+    let at: u64 = 0
+    while at < b.len() {
+        let end = std.bytes.find_byte(b, at, b.len(), 0)
+        let r = b[at..end]
+        at = end + 1
+        if r.len() < 3 { continue }
+        let kind = r[0]
+        if kind == '#' {
+            let from = after_spaces(r, 2)
+            let rest = r[from..r.len()]
+            let what = std.text.from_utf8_lossy(r[2..std.num.max<u64>(from, 3) - 1])
+            if what == "branch.head" { head.name = std.text.from_utf8_lossy(rest) }
+            if what == "branch.oid" { head.key = sha_key(rest, 0) }
+            if what == "branch.upstream" { head.upstream = std.text.from_utf8_lossy(rest) }
+            if what == "branch.ab" {
+                let mid = after_spaces(rest, 1)
+                head.ahead = number(rest[0..mid]); head.behind = number(rest[mid..rest.len()])
+            }
+            continue
+        }
+        if kind == '?' { out.push(Change { path: std.text.from_utf8_lossy(r[2..r.len()]), status: '?', staged: false }); continue }
+        let skip: u64 = if kind == '1' { 8 } else if kind == '2' { 9 } else if kind == 'u' { 10 } else { continue }
+        let path = std.text.from_utf8_lossy(r[after_spaces(r, skip)..r.len()])
+        // A rename is followed by the path it came from.
+        let from = ""
+        if kind == '2' { let stop = std.bytes.find_byte(b, at, b.len(), 0); from = std.text.from_utf8_lossy(b[at..stop]); at = std.num.min<u64>(stop + 1, b.len()) }
+        if kind == 'u' { out.push(Change { path: move path, status: 'U', staged: false }); continue }
+        if r[2] != '.' { out.push(Change { path: path.clone(), status: r[2], staged: true, from: from.clone() }) }
+        if r[3] != '.' { out.push(Change { path: move path, status: r[3], staged: false, from: move from }) }
+    }
+}
+
+// Remotes and worktrees
+
+/// Parses `git config --null --get-regexp ^remote\..*\.url$`.
+pub fn read_remotes(b: [u8]) -> Vec<Remote> {
+    let out: Vec<Remote> = []
+    for entry in std.text.from_utf8_lossy(b).split("\0") {
+        let nl = std.bytes.find_byte(entry, 0, entry.len(), '\n')
+        if nl >= entry.len() || nl < 11 { continue }
+        let name = entry[7..nl - 4].clone()
+        let known = false
+        for r in out { if r.name == name { known = true } }
+        if !known { out.push(Remote { name: move name, url: entry[nl + 1..entry.len()].clone() }) }
+    }
+    out
+}
+
+/// Parses `git worktree list --porcelain -z`.
+pub fn read_trees(b: [u8]) -> Vec<Tree> {
+    let out: Vec<Tree> = []
+    for line in std.text.from_utf8_lossy(b).split("\0") {
+        if line.starts_with("worktree ") { out.push(Tree { path: line[9..line.len()].clone() }); continue }
+        if out.len() == 0 { continue }
+        let i = out.len() - 1
+        if line.starts_with("HEAD ") { out[i].key = sha_key(line, 5) }
+        if line.starts_with("branch refs/heads/") { out[i].branch = line[18..line.len()].clone() }
+        if line.starts_with("locked") { out[i].locked = true }
+        if line.starts_with("prunable") { out[i].gone = true }
+        if line == "bare" { let _ = out.pop() ?? Tree { path: "" } }
+    }
+    out
+}

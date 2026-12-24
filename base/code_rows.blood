@@ -1,0 +1,544 @@
+/// How the text of a `Code` lies in rows: where lines wrap, how wide they are, and what folds and labels hide. The host
+/// draws the rows and knows best where a letter is; here widths come from the font's advances, for wrapping, for moving
+/// up and down, and for where to scroll.
+namespace base
+
+/// A row: `at..to` of its line. Its text starts at `indent`. `high` is 0 for one that is as high as most.
+@derive(Copy)
+struct CodeRow { line: u64, at: u64, to: u64, indent: f32 = 0.0, width: f32 = 0.0, high: f32 = 0.0 }
+
+/// Lines that fold: `first` stays, the lines after it to `last` go.
+@derive(Copy, Eq)
+pub struct CodeFold { first: u64, last: u64 }
+
+/// A label in the place of `at..to`; `mark` is the mark it is of.
+@derive(Copy, Eq)
+struct CodeShown { at: u64, to: u64, mark: u64, width: f32 }
+
+/// How far the pen moves for a letter: each of ASCII, another one, a wide one. `mono` is what all of ASCII moves it, or 0.
+struct CodeInk { plain: Vec<f32>, mono: f32, other: f32, wide: f32 }
+fn CodeInk.guess(size: f32) -> CodeInk { let w = size * 0.6; CodeInk { plain: [], mono: w, other: w, wide: w * 2.0 } }
+fn CodeInk.of(k: CodeInk, c: u8) -> f32 { if k.mono > 0.0 { k.mono } else if c.to_u64() < k.plain.len() { k.plain[c.to_u64()] } else { k.other } }
+fn CodeInk.space(k: CodeInk) -> f32 { k.of(' ') }
+/// The width of a letter `b[at..to]` that is not ASCII.
+fn CodeInk.letter(k: CodeInk, b: [u8], at: u64, to: u64) -> f32 {
+    let wide: u32 = 0
+    let i = at
+    while i < to {
+        let c = code_char(b, i)
+        // An emoji is wide, and so is a letter asked to look like one.
+        wide = std.num.max(wide, if c >= 0x1F000 || c == 0xFE0F { 2 } else { std.text.char_width(std.text.Char(c)).to_u32() })
+        i += code_long(b[i])
+    }
+    if wide >= 2 { k.wide } else if wide == 1 { k.other } else { 0.0 }
+}
+fn CodeInk.text(k: CodeInk, b: [u8]) -> f32 {
+    let x: f32 = 0.0
+    let i: u64 = 0
+    while i < b.len() { if b[i] < 0x80 { x += k.of(b[i]); i += 1 } else { let to = code_next(b, i); x += k.letter(b, i, to); i = to } }
+    x
+}
+
+fn CodeInk.grown(k: CodeInk, by: f32) -> CodeInk {
+    let plain: Vec<f32> = []
+    for w in k.plain { plain.push(w * by) }
+    CodeInk { plain, mono: k.mono * by, other: k.other * by, wide: k.wide * by }
+}
+/// The advances as the host tells them: of the ASCII letters from the blank on, of another one, and of a wide one.
+fn code_ink(b: [u8], from: u64) -> CodeInk {
+    let plain: Vec<f32> = []
+    for _ in 0..32 { plain.push(0.0) }
+    let same = true
+    for i in 0..95u64 { let w = vein.get_f32(b, from + i * 4); plain.push(w); if std.f32.abs(w - plain[32]) > 0.01 { same = false } }
+    CodeInk { mono: if same { plain[32] } else { 0.0 }, other: vein.get_f32(b, from + 380), wide: vein.get_f32(b, from + 384), plain }
+}
+
+/// Another font that marks ask for; "" is the editor's in another size.
+struct CodeFace { font: str, size: f32, ink: CodeInk }
+/// Text in one of `Code.faces`.
+@derive(Copy, Eq)
+struct CodeSized { at: u64, to: u64, face: u64 }
+
+/// The fonts along the text: at each place the innermost mark's font, and the innermost one's size.
+fn Code.find_sized(mut c: Code) -> Vec<CodeSized> {
+    let out: Vec<CodeSized> = []
+    let on: Vec<u64> = []
+    let cuts: Vec<u64> = []
+    for i in 0..c.marks.len() {
+        if c.marks[i].to <= c.marks[i].at || (c.marks[i].font.is_empty() && c.marks[i].size <= 0.0) { continue }
+        on.push(i); cuts.push(c.marks[i].at); cuts.push(c.marks[i].to)
+    }
+    if on.len() == 0 { return out }
+    cuts.sort_by(|a: u64, b: u64| -> std.Ordering { a.cmp(b) })
+    let over: Vec<u64> = []
+    let next: u64 = 0
+    for k in 1..cuts.len() {
+        let at = cuts[k - 1]
+        let to = cuts[k]
+        if to == at { continue }
+        while next < on.len() && c.marks[on[next]].at <= at { over.push(on[next]); next += 1 }
+        let n: u64 = 0
+        for i in 0..over.len() { if c.marks[over[i]].to > at { over[n] = over[i]; n += 1 } }
+        over.truncate(n)
+        let font = CODE_OLD
+        let size = CODE_OLD
+        for i in over {
+            if !c.marks[i].font.is_empty() && c.inside_mark(i, font) { font = i }
+            if c.marks[i].size > 0.0 && c.inside_mark(i, size) { size = i }
+        }
+        if font == CODE_OLD && size == CODE_OLD { continue }
+        let face = c.face_of(if font == CODE_OLD { "" } else { c.marks[font].font.clone() }, if size == CODE_OLD { c.set.size } else { c.marks[size].size })
+        let last = out.len()
+        if last > 0 && out[last - 1].to == at && out[last - 1].face == face { out[last - 1].to = to } else { out.push(CodeSized { at, to, face }) }
+    }
+    out
+}
+/// Whether mark `i`, which overlaps `was`, is the inner one: it starts later, or as late and ends sooner.
+fn Code.inside_mark(c: Code, i: u64, was: u64) -> bool { was == CODE_OLD || c.marks[i].at > c.marks[was].at || c.marks[i].to <= c.marks[was].to }
+fn Code.face_of(mut c: Code, move font: str, size: f32) -> u64 {
+    for i in 0..c.faces.len() { if c.faces[i].size == size && c.faces[i].font == font { return i } }
+    c.faces.push(CodeFace { font, size, ink: c.ink.grown(size / std.f32.max(c.set.size, 1.0)) })
+    c.faces_turn += 1
+    c.faces.len() - 1
+}
+/// Puts text in the fonts of the marks, and lays out the lines where that changed.
+fn Code.show_fonts(mut c: Code) {
+    if !c.fonts && c.sized.len() == 0 { return }
+    if !c.fonts || c.faces.len() > 64 {
+        c.faces.clear()
+        c.sized = c.find_sized()
+        c.lay_all()
+        return
+    }
+    let now = c.find_sized()
+    let was = std.mem.replace(mut c.sized, move now)
+    let i: u64 = 0
+    let k: u64 = 0
+    let past: u64 = 0
+    while i < was.len() || k < c.sized.len() {
+        if i < was.len() && k < c.sized.len() && was[i] == c.sized[k] { i += 1; k += 1; continue }
+        let old = k == c.sized.len() || (i < was.len() && was[i].at <= c.sized[k].at)
+        let r = if old { was[i] } else { c.sized[k] }
+        if old { i += 1 } else { k += 1 }
+        let line = std.num.max(c.text.line_of(r.at), past)
+        let to = c.text.line_of(r.to) + 1
+        while line < to {
+            let fold = code_hiding(c.hidden, line)
+            if fold != CODE_OLD { line = c.hidden[fold].last + 1; continue }
+            c.lay(line, line + 1, line + 1)
+            line += 1
+        }
+        past = std.num.max(past, to)
+    }
+    c.stack()
+}
+/// The first text in a font of its own that is not before `at`.
+fn Code.sized_at(c: Code, at: u64) -> u64 {
+    let lo: u64 = 0
+    let hi = c.sized.len()
+    while lo < hi { let mid = (lo + hi) / 2; if c.sized[mid].to <= at { lo = mid + 1 } else { hi = mid } }
+    lo
+}
+/// The width of a mark's label, which is in the font of the text it stands for.
+fn Code.label_width(c: Code, mark: u64) -> f32 {
+    let k = c.sized_at(c.marks[mark].at)
+    if k < c.sized.len() && c.sized[k].at <= c.marks[mark].at { c.faces[c.sized[k].face].ink.text(c.marks[mark].label) } else { c.ink.text(c.marks[mark].label) }
+}
+/// How high a row with `at..to` on it is: the height of the others, grown as its largest text is. 0 is as high as those.
+fn Code.high_of(c: Code, at: u64, to: u64) -> f32 {
+    let k = c.sized_at(at)
+    let size: f32 = 0.0
+    // An empty row is in the font around it.
+    while k < c.sized.len() && c.sized[k].at < std.num.max(to, at + 1) { size = std.f32.max(size, c.faces[c.sized[k].face].size); k += 1 }
+    if size > c.set.size && c.set.size > 0.0 { std.f32.ceil(c.line_height() * size / c.set.size) } else { 0.0 }
+}
+
+/// A step along a row: where the next letter or label starts, and how far the pen is then.
+@derive(Copy)
+struct CodePen { at: u64, x: f32 }
+/// The first of `c.shown` and of `c.sized` that are not before a place.
+@derive(Copy)
+struct CodeNext { label: u64, sized: u64 }
+fn Code.next_at(c: Code, at: u64) -> CodeNext { CodeNext { label: c.label_at(at), sized: c.sized_at(at) } }
+/// Passes what is at `p.at`, a place of the whole text.
+fn Code.pass(c: Code, b: [u8], p: CodePen, mut n: CodeNext) -> CodePen {
+    if n.label < c.shown.len() && c.shown[n.label].at == p.at { let l = c.shown[n.label]; n.label += 1; return CodePen { at: l.to, x: p.x + l.width } }
+    let x = b[p.at]
+    if x == '\t' { let stop = c.ink.space() * c.tab().to_f32(); return CodePen { at: p.at + 1, x: (std.f32.floor(p.x / stop + 0.001) + 1.0) * stop } }
+    while n.sized < c.sized.len() && c.sized[n.sized].to <= p.at { n.sized += 1 }
+    let face = if n.sized < c.sized.len() && c.sized[n.sized].at <= p.at { c.sized[n.sized].face } else { CODE_OLD }
+    if x < 0x80 && (p.at + 1 >= b.len() || b[p.at + 1] < 0x80) { return CodePen { at: p.at + 1, x: p.x + if face == CODE_OLD { c.ink.of(x) } else { c.faces[face].ink.of(x) } } }
+    let to = code_next(b, p.at)
+    CodePen { at: to, x: p.x + if face == CODE_OLD { c.ink.letter(b, p.at, to) } else { c.faces[face].ink.letter(b, p.at, to) } }
+}
+fn Code.label_at(c: Code, at: u64) -> u64 {
+    let lo: u64 = 0
+    let hi = c.shown.len()
+    while lo < hi { let mid = (lo + hi) / 2; if c.shown[mid].at < at { lo = mid + 1 } else { hi = mid } }
+    lo
+}
+/// How wide `at..to` of the text is, in one row.
+fn Code.width(c: Code, at: u64, to: u64) -> f32 {
+    let b = c.text.view()
+    let n = c.next_at(at)
+    if c.ink.mono > 0.0 && c.shown.len() == 0 && (n.sized == c.sized.len() || c.sized[n.sized].at >= to) && code_simple(b[at..to]) { return (to - at).to_f32() * c.ink.mono }
+    let p = CodePen { at, x: 0.0 }
+    while p.at < to {
+        let next = c.pass(b, p, mut n)
+        // A place inside a label is before it.
+        if next.at > to { break }
+        p = next
+    }
+    p.x
+}
+fn code_simple(b: [u8]) -> bool { for c in b { if c >= 0x80 || c == '\t' { return false } }; true }
+
+/// Whether a line may wrap between `p` and `n`: in code after blanks, in Chinese and Japanese between most letters.
+fn code_breaks(p: u32, n: u32) -> bool {
+    if n <= ' ' || n == 0x3000 { return false }
+    if p <= ' ' || p == 0x3000 { return true }
+    if p < 0x80 && n < 0x80 { return false }
+    if !code_loose(p) && !code_loose(n) { return false }
+    !code_clings(n) && !code_holds(p)
+}
+fn code_loose(c: u32) -> bool { code_ideo(c) || (c >= 0x3000 && c <= 0x303F) || (c >= 0xFF00 && c <= 0xFFEF) || (c >= 0x1F000 && c <= 0x1FAFF) }
+/// What never starts a row: closing brackets, marks that end a sentence, small kana.
+fn code_clings(c: u32) -> bool {
+    if c < 0x80 { return code_closing(c.to_u8()) }
+    code_listed("、。，．！？：；）」』】》〉〕］｝〗〙ー々゛゜ぁぃぅぇぉっゃゅょゎァィゥェォッャュョヮヵヶ…‥”’%", c)
+}
+fn code_closing(c: u8) -> bool { syn_has(")]},.:;!?%'\"", c) }
+/// What never ends one: opening brackets.
+fn code_holds(c: u32) -> bool { if c < 0x80 { syn_has("([{$$'\"", c.to_u8()) } else { code_listed("（「『【《〈〔［｛〖〘“‘", c) } }
+fn code_listed(list: str, c: u32) -> bool {
+    let b: [u8] = list
+    let i: u64 = 0
+    while i < b.len() { if code_char(b, i) == c { return true }; i += code_long(b[i]) }
+    false
+}
+
+/// Adds the rows of `line`.
+fn Code.wrap_line(c: Code, line: u64, mut out: Vec<CodeRow>) {
+    let b = c.text.view()
+    let start = c.text.start(line)
+    let end = c.text.end(line)
+    let whole = c.width(start, end)
+    if c.wrap <= 0.0 || whole <= c.wrap { out.push(CodeRow { line, at: 0, to: end - start, width: whole }); return }
+    // The rows after the first start where the line's text does, unless that leaves too little room.
+    let lead = c.width(start, start + code_lead(b[start..end]))
+    let hang = if lead > c.wrap / 2.0 { 0.0 } else { lead }
+    let row = CodePen { at: start, x: 0.0 }
+    let p = row
+    let gap = row
+    let indent: f32 = 0.0
+    let n = c.next_at(start)
+    let was: u32 = 0
+    while p.at < end {
+        let now = code_char(b, p.at)
+        if p.at > row.at && code_breaks(was, now) { gap = p }
+        let next = c.pass(b, p, mut n)
+        if indent + next.x > c.wrap && p.at > row.at && now > ' ' {
+            let cut = if gap.at > row.at { gap } else { p }
+            out.push(CodeRow { line, at: row.at - start, to: cut.at - start, indent, width: indent + cut.x })
+            indent = hang
+            row = CodePen { at: cut.at, x: 0.0 }
+            gap = row
+            p = row
+            n = c.next_at(row.at)
+            was = 0
+            continue
+        }
+        was = code_char(b, code_back(b, next.at))
+        p = next
+    }
+    out.push(CodeRow { line, at: row.at - start, to: end - start, indent, width: indent + p.x })
+}
+
+/// Lays lines `first..to` out again, which were `first..was` before; those after them only move. `stack` has to follow.
+fn Code.lay(mut c: Code, first: u64, was: u64, to: u64) {
+    let from = c.first_row(first)
+    let end = c.first_row(was)
+    let made: Vec<CodeRow> = []
+    let k: u64 = 0
+    let line = first
+    while line < to {
+        while k < c.hidden.len() && c.hidden[k].last < line { k += 1 }
+        if k < c.hidden.len() && c.hidden[k].first < line { line = c.hidden[k].last + 1; continue }
+        let had = made.len()
+        c.wrap_line(line, mut made)
+        if c.sized.len() > 0 { let start = c.text.start(line); for i in had..made.len() { made[i].high = c.high_of(start + made[i].at, start + made[i].to) } }
+        line += 1
+    }
+    let n = made.len()
+    let gone = end - from
+    let rows = c.rows.len()
+    for i in from..end { if c.rows[i].width >= c.widest { c.widest = -1.0 } }
+    if n > gone { for _ in gone..n { c.rows.push(CodeRow { line: 0, at: 0, to: 0 }) } }
+    c.rows.copy_within(from + n, end, rows - end)
+    if n < gone { c.rows.truncate(rows - (gone - n)) }
+    for i in 0..n { c.rows[from + i] = made[i]; if c.widest >= 0.0 { c.widest = std.f32.max(c.widest, made[i].width) } }
+    if to != was { for i in from + n..c.rows.len() { c.rows[i].line = c.rows[i].line + to - was } }
+}
+fn Code.lay_all(mut c: Code) {
+    c.rows.clear()
+    c.widest = -1.0
+    c.lay(0, 0, c.text.lines())
+    c.stack()
+}
+/// Finds where each row starts when they are not all as high.
+fn Code.stack(mut c: Code) {
+    c.tops.clear()
+    if c.sized.len() == 0 { return }
+    let h = c.line_height()
+    let y: f64 = 0.0
+    for r in c.rows { c.tops.push(y); y += (if r.high > 0.0 { r.high } else { h }).to_f64() }
+    c.tops.push(y)
+}
+/// Where row `i` starts, or for the number of rows where the last one ends; and how high it is.
+fn Code.top(c: Code, i: u64) -> f64 { if c.tops.len() == 0 { i.to_f64() * c.line_height().to_f64() } else { c.tops[i] } }
+fn Code.high(c: Code, i: u64) -> f32 { if c.rows[i].high > 0.0 { c.rows[i].high } else { c.line_height() } }
+fn Code.row_at(c: Code, y: f32) -> u64 {
+    if c.tops.len() == 0 { return std.num.min(std.f32.max(0.0, y / c.line_height()).to_u64(), c.rows.len() - 1) }
+    let lo: u64 = 0
+    let hi = c.rows.len()
+    while lo < hi { let mid = (lo + hi) / 2; if c.tops[mid] <= y.to_f64() { lo = mid + 1 } else { hi = mid } }
+    if lo == 0 { 0 } else { lo - 1 }
+}
+/// The first row that is not of a line before `line`.
+fn Code.first_row(c: Code, line: u64) -> u64 {
+    let lo: u64 = 0
+    let hi = c.rows.len()
+    while lo < hi { let mid = (lo + hi) / 2; if c.rows[mid].line < line { lo = mid + 1 } else { hi = mid } }
+    lo
+}
+fn Code.widest_row(mut c: Code) -> f32 {
+    if c.widest < 0.0 { c.widest = 0.0; for r in c.rows { c.widest = std.f32.max(c.widest, r.width) } }
+    c.widest
+}
+
+/// The row a place is on; one that is folded away is on the row that stands for it.
+fn Code.row_of(c: Code, at: u64) -> u64 {
+    let line = c.text.line_of(at)
+    let from = at - c.text.start(line)
+    let lo: u64 = 0
+    let hi = c.rows.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        let r = c.rows[mid]
+        if r.line < line || (r.line == line && r.at <= from) { lo = mid + 1 } else { hi = mid }
+    }
+    if lo == 0 { 0 } else { lo - 1 }
+}
+/// The bytes of the text a row shows.
+fn Code.row_range(c: Code, i: u64) -> CodeRange { let r = c.rows[i]; let start = c.text.start(r.line); CodeRange { at: start + r.at, to: start + r.to } }
+/// Whether the line goes on in the next row.
+fn Code.row_goes_on(c: Code, i: u64) -> bool { i + 1 < c.rows.len() && c.rows[i + 1].line == c.rows[i].line }
+fn Code.row_start(c: Code, at: u64) -> u64 { c.row_range(c.row_of(at)).at }
+/// The last place of the row: before the letter it wraps after, else the end of the line.
+fn Code.row_end(c: Code, at: u64) -> u64 { let i = c.row_of(at); let to = c.row_range(i).to; if c.row_goes_on(i) { code_prev(c.text.view(), to) } else { to } }
+fn Code.x_of(c: Code, at: u64) -> f32 {
+    let i = c.row_of(at)
+    let r = c.row_range(i)
+    c.rows[i].indent + c.width(r.at, std.num.clamp(at, r.at, r.to))
+}
+/// The place on row `i` nearest to `x`.
+fn Code.at_x(c: Code, i: u64, x: f32) -> u64 {
+    let b = c.text.view()
+    let r = c.row_range(i)
+    let end = if c.row_goes_on(i) { code_prev(b, r.to) } else { r.to }
+    let p = CodePen { at: r.at, x: c.rows[i].indent }
+    let n = c.next_at(r.at)
+    while p.at < end {
+        let next = c.pass(b, CodePen { at: p.at, x: p.x - c.rows[i].indent }, mut n)
+        let to = next.x + c.rows[i].indent
+        if x < (p.x + to) / 2.0 { return p.at }
+        p = CodePen { at: next.at, x: to }
+    }
+    std.num.min(p.at, end)
+}
+/// A caret `by` rows above or below the one of `s`; past the first row it goes to the start, past the last to the end.
+fn Code.down_from(c: Code, s: CodeSelection, up: bool, by: u64) -> CodeSelection {
+    let i = c.row_of(s.head)
+    let goal = if s.goal >= 0.0 { s.goal } else { c.x_of(s.head) }
+    let at = if up { if i < by { 0 } else { c.at_x(i - by, goal) } } else if i + by >= c.rows.len() { c.text.len() } else { c.at_x(i + by, goal) }
+    CodeSelection { anchor: at, head: at, goal }
+}
+/// A selection on each row between two points of the text's box.
+fn Code.block(c: Code, x: f32, y: f32, to_x: f32, to_y: f32) -> CodePick {
+    let a = c.row_at(y)
+    let b = c.row_at(to_y)
+    let all: Vec<CodeSelection> = []
+    for i in std.num.min(a, b)..std.num.max(a, b) + 1 { all.push(CodeSelection { anchor: c.at_x(i, x), head: c.at_x(i, to_x) }) }
+    code_pick(move all, if b >= a { std.num.max(a, b) - std.num.min(a, b) } else { 0 })
+}
+
+// Folds.
+
+/// Finds the lines that can fold: the app's, or those with deeper ones below them. In order, an outer one before those in it.
+fn Code.find_folds(mut c: Code) {
+    if c.folds_known { return }
+    c.folds_known = true
+    c.folds = if !c.set.folding { [] } else if c.app_folds is .Some(given) { given.clone() } else { c.deeper() }
+}
+fn Code.deeper(c: Code) -> Vec<CodeFold> {
+    let out: Vec<CodeFold> = []
+    // The lines whose blocks are open, by their place in `out`, and how far in they are.
+    let open: Vec<u64> = []
+    let deep: Vec<u64> = []
+    let last: u64 = 0
+    for i in 0..c.text.lines() {
+        let line = c.text.line(i)
+        let lead = code_lead(line)
+        if lead == line.len() { continue }
+        let in_by = code_column(line[0..lead], c.tab())
+        while deep.len() > 0 && deep[deep.len() - 1] >= in_by { let _ = deep.try_pop(); if open.try_pop() is .Some(k) { out[k].last = last } }
+        open.push(out.len()); deep.push(in_by)
+        out.push(CodeFold { first: i, last: i })
+        last = i
+    }
+    while open.try_pop() is .Some(k) { out[k].last = last }
+    let n: u64 = 0
+    for i in 0..out.len() { if out[i].last > out[i].first { out[n] = out[i]; n += 1 } }
+    out.truncate(n)
+    out
+}
+/// `folds` in order, one for a line, each inside those it starts in; what crosses the end of another is left out.
+fn code_folds(move folds: Vec<CodeFold>, lines: u64) -> Vec<CodeFold> {
+    let out: Vec<CodeFold> = []
+    folds.sort_by(|a: CodeFold, b: CodeFold| -> std.Ordering { if a.first != b.first { a.first.cmp(b.first) } else { b.last.cmp(a.last) } })
+    let open: Vec<u64> = []
+    for f in folds {
+        let last = std.num.min(f.last, lines - 1)
+        if last <= f.first || (out.len() > 0 && out[out.len() - 1].first == f.first) { continue }
+        while open.len() > 0 && open[open.len() - 1] < f.first { let _ = open.try_pop() }
+        if open.len() > 0 && last > open[open.len() - 1] { continue }
+        open.push(last)
+        out.push(CodeFold { first: f.first, last })
+    }
+    out
+}
+/// The fold that starts on `line`, else the innermost one it is in.
+fn code_fold_of(folds: [CodeFold], line: u64) -> Option<CodeFold> {
+    let best: Option<CodeFold> = .None
+    for f in folds {
+        if f.first > line { break }
+        if f.first == line { return .Some(f) }
+        if f.last >= line { best = .Some(f) }
+    }
+    best
+}
+/// Folds these lines and no others, and lays out what that changes.
+fn Code.fold_to(mut c: Code, move folds: Vec<CodeFold>) -> bool {
+    let to = code_folds(move folds, c.text.lines())
+    if code_same_folds(to, c.folded) { return false }
+    c.folded = move to
+    let hidden: Vec<CodeFold> = []
+    for f in c.folded { if hidden.len() == 0 || f.first > hidden[hidden.len() - 1].last { hidden.push(f) } }
+    let was = std.mem.replace(mut c.hidden, move hidden)
+    let first = CODE_OLD
+    let last: u64 = 0
+    for f in was { if !code_has_fold(c.hidden, f) { first = std.num.min(first, f.first); last = std.num.max(last, f.last) } }
+    for f in c.hidden { if !code_has_fold(was, f) { first = std.num.min(first, f.first); last = std.num.max(last, f.last) } }
+    if first != CODE_OLD { c.lay(first, last + 1, last + 1); c.stack() }
+    // Carets go to the end of the line that stands for theirs.
+    let all: Vec<CodeSelection> = []
+    let moved = false
+    for s in c.pick.all {
+        let line = c.text.line_of(s.head)
+        let k = code_hiding(c.hidden, line)
+        if k == CODE_OLD { all.push(s) } else { moved = true; all.push(code_caret(c.text.end(c.hidden[k].first))) }
+    }
+    if moved { c.pick = code_pick(move all, c.pick.main); c.joins = false }
+    true
+}
+fn code_same_folds(a: [CodeFold], b: [CodeFold]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() { if a[i] != b[i] { return false } }
+    true
+}
+fn code_has_fold(folds: [CodeFold], f: CodeFold) -> bool { let i = code_fold_from(folds, f.first); i < folds.len() && folds[i] == f }
+/// The first of `folds` that starts on `line` or after it.
+fn code_fold_from(folds: [CodeFold], line: u64) -> u64 {
+    let lo: u64 = 0
+    let hi = folds.len()
+    while lo < hi { let mid = (lo + hi) / 2; if folds[mid].first < line { lo = mid + 1 } else { hi = mid } }
+    lo
+}
+/// Which of `hidden` hides `line`, or `CODE_OLD`.
+fn code_hiding(hidden: [CodeFold], line: u64) -> u64 { let i = code_fold_from(hidden, line); if i > 0 && hidden[i - 1].last >= line { i - 1 } else { CODE_OLD } }
+
+/// Folds, or with `shut` false unfolds, the fold of `line`; with `deep` those in it as well.
+fn Code.fold_at(mut c: Code, line: u64, shut: bool, deep: bool) -> bool {
+    c.find_folds()
+    let to = c.folded.clone()
+    if shut {
+        if code_fold_of(c.folds, line) is .Some(f) {
+            to.push(f)
+            if deep { for g in c.folds { if g.first >= f.first && g.last <= f.last { to.push(g) } } }
+        }
+    } else if code_fold_of(c.folded, line) is .Some(f) {
+        let n: u64 = 0
+        for i in 0..to.len() { if if deep { to[i].first < f.first || to[i].last > f.last } else { to[i] != f } { to[n] = to[i]; n += 1 } }
+        to.truncate(n)
+    }
+    c.fold_to(move to)
+}
+/// Folds all that are nested `level` deep, from 1; 0 is every one.
+fn Code.fold_all(mut c: Code, level: u64) -> bool {
+    c.find_folds()
+    let to = c.folded.clone()
+    let open: Vec<u64> = []
+    for f in c.folds {
+        while open.len() > 0 && open[open.len() - 1] < f.first { let _ = open.try_pop() }
+        open.push(f.last)
+        if level == 0 || open.len() == level { to.push(f) }
+    }
+    c.fold_to(move to)
+}
+/// Unfolds what hides the carets.
+fn Code.show_carets(mut c: Code) {
+    if c.hidden.len() == 0 { return }
+    let to: Vec<CodeFold> = []
+    for f in c.folded {
+        let on = false
+        for s in c.pick.all {
+            let line = c.text.line_of(s.head)
+            let other = c.text.line_of(s.anchor)
+            if (line > f.first && line <= f.last) || (!s.is_empty() && other > f.first && other <= f.last) { on = true }
+        }
+        if !on { to.push(f) }
+    }
+    if to.len() < c.folded.len() { let _ = c.fold_to(move to) }
+}
+/// The folds after lines `first..first + was` became `first..first + now`: those the change touched open. Answers the
+/// lines to lay out again, before the change.
+fn Code.carry_folds(mut c: Code, first: u64, was: u64, now: u64) -> CodeFold {
+    let from = first
+    let to = first + was
+    if c.folded.len() > 0 {
+        let kept: Vec<CodeFold> = []
+        for f in c.folded {
+            // Typing on the line that stands for a fold leaves it shut.
+            if f.last < first || (f.first == first && was == 1 && now == 1) { kept.push(f) }
+            else if f.first >= first + was { kept.push(CodeFold { first: f.first + now - was, last: f.last + now - was }) }
+        }
+        let hidden: Vec<CodeFold> = []
+        for f in c.hidden { if f.last >= first && f.first < first + was { from = std.num.min(from, f.first); to = std.num.max(to, f.last + 1) } }
+        c.folded = move kept
+        for f in c.folded { if hidden.len() == 0 || f.first > hidden[hidden.len() - 1].last { hidden.push(f) } }
+        c.hidden = move hidden
+    }
+    if c.app_folds is .Some(given) {
+        let out: Vec<CodeFold> = []
+        for f in given {
+            if f.last < first { out.push(f); continue }
+            if f.first >= first + was { out.push(CodeFold { first: f.first + now - was, last: f.last + now - was }); continue }
+            let end = first + now - 1
+            let a = if f.first < first { f.first } else { std.num.min(f.first, end) }
+            let z = if f.last >= first + was { f.last + now - was } else { std.num.min(f.last, end) }
+            if z > a { out.push(CodeFold { first: a, last: z }) }
+        }
+        c.app_folds = .Some(move out)
+    }
+    CodeFold { first: from, last: to }
+}

@@ -1,0 +1,89 @@
+/// Canvas drawings made into pictures, without a view.
+namespace host.shared.system.picture
+
+const SIDE: f64 = 16384.0
+const PIXELS: f64 = 67108864.0
+const WAITING: u32 = 16
+
+/// How many are being drawn, and the queue that draws them.
+@derive(Copy) struct Easel { priv waiting: u32, priv queue: objc.Strong }
+const EASEL: objc.Fixed<Easel> = objc.fixed("shared.system.picture.easel")
+
+@derive(Copy) struct Order { priv request: u32, priv ops: objc.Strong, priv w: u64, priv h: u64, priv scale: f64, priv dark: bool, priv jpeg: bool, priv quality: f64 }
+
+pub fn load() needs { host.side.All, std.Unsafe } {
+    host.C.VeinOnCall(objc.lit(c"picture"), objc.many(host.Make.vkd({ request, move a => asked(request, a) })))
+}
+
+fn asked(request: u32, args: host.Reader) needs { host.side.All, std.Unsafe } {
+    let a = args
+    let (w, h, scale) = (host.C.VrF32(mut a).to_f64(), host.C.VrF32(mut a).to_f64(), host.C.VrF32(mut a).to_f64())
+    let (dark, jpeg) = (host.C.VrBool(mut a), host.C.VrBool(mut a))
+    let quality = host.C.VrF32(mut a).to_f64()
+    if scale == 0.0 { scale = host.side.picture.scale() }
+    let (across, down) = (apple.C.ceil(w * scale), apple.C.ceil(h * scale))
+    if !(host.shared.short.is_finite(w) && host.shared.short.is_finite(h) && host.shared.short.is_finite(scale) && w > 0.0 && h > 0.0 && scale > 0.0) {
+        refuse(request, "a picture of ${host.shared.short.brief(w)} × ${host.shared.short.brief(h)} points at ${host.shared.short.brief(scale)} pixels a point has no size")
+        return
+    }
+    if across > SIDE || down > SIDE || across * down > PIXELS {
+        refuse(request, "${whole(across)} × ${whole(down)} pixels are more than a picture may have: ${whole(SIDE)} a side, ${whole(PIXELS)} in all")
+        return
+    }
+    if EASEL.get().waiting >= WAITING { refuse(request, "$WAITING pictures are being drawn already"); return }
+    let ops = objc.strong(apple.Foundation.data_with_bytes_length(apple.NSData(), a.at, a.end - a.at))
+    // One at a time: each may take 256 MB.
+    if EASEL.get().queue.get() is .None {
+        let q = objc.strong(objc.own(apple.Dispatch.dispatch_queue_create(c"io.github.atresnjo.vein.picture", apple.Dispatch.dispatch_queue_attr_make_with_qos_class(.None, apple.QOS_CLASS_USER_INITIATED, 0))))
+        EASEL.edit({ mut e => e.queue = q })
+    }
+    host.shared.text.ready()
+    host.shared.plot.ready()
+    EASEL.edit({ mut e => e.waiting += 1 })
+    let order = Order { request, ops, w: across.to_u64(), h: down.to_u64(), scale, dark, jpeg, quality }
+    objc.on(EASEL.get().queue.get(), objc.Once.v({ => draw(order) }))
+}
+fn refuse(request: u32, why: str) needs { host.side.All } { host.C.VeinAnswerWords(request, host.FAILED, objc.ns(why)) }
+fn whole(n: f64) -> u64 { n.to_u64() }
+
+/// On the easel's queue.
+fn draw(o: Order) needs { host.side.All, std.Unsafe } {
+    let request = o.request
+    objc.pool({ =>
+        let why = ""
+        let d = objc.strong(picture(o, mut why))
+        let no = objc.strong(objc.ns(why))
+        objc.on_main(objc.Once.v({ => drawn(request, d.get(), no.get()) }))
+    })
+}
+fn drawn(request: u32, d: Option<objc.Id>, why: Option<objc.Id>) needs { host.side.All, std.Unsafe } {
+    EASEL.edit({ mut e => e.waiting -= 1 })
+    if d is .None { host.C.VeinAnswerWords(request, host.FAILED, why) } else { host.C.VeinReply(request, host.DONE, d) }
+}
+
+/// The bytes of the picture, or nil and why there is none.
+fn picture(o: Order, mut why: str) -> Option<objc.Id> needs { host.side.All, std.Unsafe } {
+    let srgb = objc.own(apple.CoreGraphics.CGColorSpaceCreateWithName(apple.kCGColorSpaceSRGB()))
+    let ctx = objc.own(apple.CoreGraphics.CGBitmapContextCreate(0, o.w, o.h, 8, o.w * 4, srgb, apple.kCGImageAlphaPremultipliedFirst | apple.kCGBitmapByteOrder32Little))
+    if ctx is .None { why = "no memory for ${o.w} × ${o.h} pixels"; return .None }
+    apple.CoreGraphics.CGContextSaveGState(ctx)
+    host.C.VeinDrawAway(ctx, o.ops.get(), o.h, o.scale, o.dark)
+    apple.CoreGraphics.CGContextRestoreGState(ctx)
+    if o.jpeg {
+        apple.CoreGraphics.CGContextSetBlendMode(ctx, apple.kCGBlendModeDestinationOver)
+        apple.CoreGraphics.CGContextSetRGBFillColor(ctx, 1.0, 1.0, 1.0, 1.0)
+        apple.CoreGraphics.CGContextFillRect(ctx, objc.Rect { x: 0.0, y: 0.0, w: o.w.to_f64(), h: o.h.to_f64() })
+    }
+    let image = objc.own(apple.CoreGraphics.CGBitmapContextCreateImage(ctx))
+    let out = objc.make(apple.NSMutableData())
+    if !(image is .None) {
+        let to = objc.own(apple.ImageIO.CGImageDestinationCreateWithData(out, if o.jpeg { objc.lit(c"public.jpeg") } else { objc.lit(c"public.png") }, 1, .None))
+        if !(to is .None) {
+            let how: Option<objc.Id> = if o.jpeg { apple.Foundation.dictionary_with_object_for_key(apple.NSDictionary(), host.shared.short.num(o.quality.min(1.0).max(0.0)), apple.kCGImageDestinationLossyCompressionQuality()) } else { .None }
+            apple.ImageIO.CGImageDestinationAddImage(to, image, how)
+            if apple.ImageIO.CGImageDestinationFinalize(to) { return out }
+        }
+    }
+    why = "the picture could not be encoded"
+    .None
+}

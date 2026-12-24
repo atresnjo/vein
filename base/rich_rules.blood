@@ -1,0 +1,756 @@
+// Adapted from other work and changed; see THIRD_PARTY.md.
+/// What the rich text editor does by itself while the user types: Markdown shortcuts, typographic marks, links,
+/// lists of suggestions for mentions, and how much text goes in.
+namespace base
+
+pub const TYPE_DASH: u32 = 1
+pub const TYPE_ELLIPSIS: u32 = 2
+pub const TYPE_QUOTES: u32 = 4
+pub const TYPE_ARROWS: u32 = 8
+pub const TYPE_SIGNS: u32 = 16
+pub const TYPE_FRACTIONS: u32 = 32
+pub const TYPE_MATH: u32 = 64
+pub const TYPE_ALL: u32 = 127
+
+/// What a document may hold, for `RichRules.holds`.
+pub const HOLDS_MARKS: u32 = 1
+pub const HOLDS_LINKS: u32 = 2
+/// Colors, sizes and families.
+pub const HOLDS_STYLES: u32 = 4
+pub const HOLDS_HEADINGS: u32 = 8
+pub const HOLDS_LISTS: u32 = 16
+pub const HOLDS_TASKS: u32 = 32
+pub const HOLDS_QUOTES: u32 = 64
+pub const HOLDS_CODE: u32 = 128
+pub const HOLDS_LINES: u32 = 256
+pub const HOLDS_PICTURES: u32 = 512
+/// Texts side by side and folds, too.
+pub const HOLDS_TABLES: u32 = 1024
+pub const HOLDS_ALL: u32 = 2047
+
+/// A character that opens a list of suggestions, such as `@` for people.
+pub struct RichTrigger {
+    char: str = "@"
+    /// The query may have spaces.
+    spaces: bool = false
+    /// Only at the start of a line, as for `/` commands.
+    line_start: bool = false
+    /// The characters that may come before it; empty for any. The start of a line always may.
+    after: str = " "
+    /// How a mention made with it is written in Markdown, where `{id}` and `{label}` stand for its own: `@{id}`, or
+    /// `[@{label}](person:{id})`. Empty writes what the editor shows, the trigger and the label.
+    /// `rich_from_markdown_with` reads the ids back.
+    markdown: str = ""
+}
+
+pub struct RichRules {
+    /// `# `, `> `, `- `, `1. `, `[ ] `, three backticks, `---` at the start of a line.
+    blocks: bool = true
+    /// `**bold**`, `*italic*`, `~~strike~~`, `==highlight==`, backticks, and pictures.
+    marks: bool = true
+    /// Dashes, quotes and the like: `TYPE_*`, added up.
+    typography: u32 = 0
+    /// Links the addresses that are typed and pasted.
+    links: bool = true
+    /// A press opens a link; while the text can be edited, a press with Command.
+    open_links: bool = true
+    /// A press on a link selects all of it.
+    select_links: bool = false
+    /// Schemes a link may have besides the usual ones.
+    schemes: Vec<str> = []
+    /// What an address without a scheme gets.
+    scheme: str = "http"
+    /// Pasted text that looks like Markdown is read as it.
+    paste_markdown: bool = true
+    /// Pasted text keeps the colors, sizes and font families it has elsewhere.
+    paste_styles: bool = false
+    /// Copied text is Markdown for apps that take only text.
+    copy_markdown: bool = false
+    /// `HOLDS_*`, added up. Commands for anything else do nothing, and of what is pasted, set or loaded only the text
+    /// stays. What the app adds with `RichDoc.kit` always goes in.
+    holds: u32 = HOLDS_ALL
+    /// The smallest heading there is, 1 to 6: deeper ones become it.
+    heads: u32 = 6
+    /// Characters it holds at most; 0 is no limit.
+    limit: u64 = 0
+    /// The document always ends in an empty paragraph to go on in.
+    trailing: bool = true
+    /// Tab indents a line of code by this many spaces; 0 leaves Tab to the focus.
+    code_tab: u64 = 0
+    triggers: Vec<RichTrigger> = []
+    /// How many steps undo goes back, and within how many milliseconds typing joins the step of the typing before it.
+    undo_steps: u64 = 100
+    undo_delay: u64 = 500
+}
+
+/// The suggestions asked for by what is typed. The list itself is the app's to show, at `RichDoc.box`.
+pub struct RichSuggest {
+    on: bool = false
+    /// Whether the app has something to show. While it does, the arrows, Return, Tab and Escape are its keys.
+    open: bool = false
+    /// Which of the triggers it is.
+    trigger: u64 = 0
+    story: u32 = 0
+    from: RichPoint = RichPoint {}
+    to: RichPoint = RichPoint {}
+    /// What is typed after the trigger.
+    query: str = ""
+    /// Where one was dismissed: it stays away until another is typed.
+    away: Option<RichPoint> = .None
+}
+
+priv fn rich_space(c: u32) -> bool { c <= 0x20 || c == 0xA0 || c == 0x1680 || c == 0x180E || (c >= 0x2000 && c <= 0x2029) || c == 0x202F || c == 0x205F || c == 0x3000 }
+priv fn rich_digit(c: u32) -> bool { c >= '0' && c <= '9' }
+priv fn rich_letter(c: u32) -> bool { (c | 32) >= 'a' && (c | 32) <= 'z' && c < 0x80 }
+/// The character before byte `at`; 0 at the start.
+priv fn rich_char_before(t: str, at: u64) -> u32 { if at == 0 { 0 } else { std.text.decode_char(t, rich_before(t, at)).c } }
+priv fn rich_char_at(t: str, at: u64) -> u32 { if at >= t.len() { 0 } else { std.text.decode_char(t, at).c } }
+/// The last place of `what` in `t`.
+priv fn rich_last(t: str, what: str) -> Option<u64> {
+    if what.len() == 0 || t.len() < what.len() { return .None }
+    let a: [u8] = t
+    let w: [u8] = what
+    let i = t.len() - what.len() + 1
+    while i > 0 { i -= 1; if a[i..i + w.len()] == w { return .Some(i) } }
+    .None
+}
+
+// Suggestions
+
+/// Looks for a trigger before the caret. Runs after each change of the text or the selection.
+pub fn RichDoc.look(mut d: RichDoc) {
+    let was_from = d.suggest.from
+    let was_on = d.suggest.on
+    let was_in = d.suggest.story
+    let found: Option<(u64, u64)> = .None
+    let p = d.sel.head
+    if d.rules.triggers.len() > 0 && d.sel.empty() && !d.read_only && !d.composing {
+        let b = d.here()[p.block]
+        if !(b.kind is .Code) && !b.solid() { found = rich_trigger(d.rules.triggers.view_of(), b.text[0..p.at]) }
+    }
+    let query = ""
+    if found is .Some(f) {
+        let start = f.1 + d.rules.triggers[f.0].char.len()
+        query = d.here()[p.block].text[start..p.at].clone()
+        let from = RichPoint { block: p.block, at: f.1 }
+        if d.suggest.away is .Some(a) { if a == from { found = .None } else { d.suggest.away = .None } }
+    } else { d.suggest.away = .None }
+    if found is .Some(f) {
+        let from = RichPoint { block: p.block, at: f.1 }
+        if !was_on || was_from != from || d.suggest.query != query { d.suggest.open = true }
+        d.suggest.on = true; d.suggest.trigger = f.0; d.suggest.story = d.sel.story
+        d.suggest.from = from; d.suggest.to = p; d.suggest.query = move query
+    } else { d.suggest.on = false; d.suggest.open = false; d.suggest.query = "" }
+    // The query stands out in the text, and no longer does.
+    let moved = d.suggest.on && (d.suggest.from.block != was_from.block || d.suggest.story != was_in)
+    if was_on && (!d.suggest.on || moved) { d.retell(was_in, was_from.block, 1, true) }
+    if d.suggest.on && (!was_on || moved) { let at = d.suggest.from.block; d.retell(d.sel.story, at, 1, true) }
+}
+/// The trigger that `t` ends in the query of, and where it is.
+priv fn rich_trigger(all: [RichTrigger], t: str) -> Option<(u64, u64)> {
+    let best: Option<(u64, u64)> = .None
+    for i in 0..all.len() {
+        let c = all[i].char
+        if c.len() == 0 { continue }
+        let at: u64 = 0
+        if rich_last(t, c) is .Some(x) { at = x } else { continue }
+        let line: u64 = 0
+        if rich_last(t, "\n") is .Some(n) { line = n + 1 }
+        if at < line || (all[i].line_start && at != line) { continue }
+        let before = rich_char_before(t, at)
+        if at > line && all[i].after.len() > 0 {
+            let fine = false
+            for x in all[i].after.chars() { if x == before { fine = true } }
+            if !fine { continue }
+        }
+        let query: view str = t[at + c.len()..]
+        let whole = true
+        for x in query.chars() { if (rich_space(x) && !all[i].spaces) || x == 0xFFFC { whole = false } }
+        if all[i].spaces && query.starts_with(" ") { whole = false }
+        if !whole { continue }
+        if best is .Some(b) { if b.1 >= at { continue } }
+        best = .Some((i, at))
+    }
+    best
+}
+/// Says whether there is anything to pick from; without, Return and the arrows are the text's again.
+pub fn RichDoc.set_suggestions(mut d: RichDoc, open: bool) { if d.suggest.on { d.suggest.open = open } }
+/// Puts the suggestions away until another trigger is typed.
+pub fn RichDoc.dismiss(mut d: RichDoc) {
+    if !d.suggest.on { return }
+    d.suggest.away = .Some(d.suggest.from)
+    d.suggest.on = false
+    d.suggest.open = false
+    let at = d.suggest.from.block
+    d.retell(d.suggest.story, at, 1, true)
+}
+/// Puts text in place of the trigger and the query.
+pub fn RichDoc.replace_suggestion(mut d: RichDoc, text: str) -> bool {
+    let b = RichBlock {}
+    b.push(text, RichMarks {})
+    d.suggested(move b)
+}
+/// Puts a mention in place of the trigger and the query, and a space after it. Its text is the trigger and `label`.
+pub fn RichDoc.mention(mut d: RichDoc, id: str, label: str) -> bool {
+    let char = if d.suggest.on && d.suggest.trigger < d.rules.triggers.len() { d.rules.triggers[d.suggest.trigger].char.clone() } else { "@" }
+    let a = rich_mention(id, label, char)
+    a.id = d.fresh()
+    let b = RichBlock {}
+    b.push_atom(move a, RichMarks {})
+    b.push(" ", RichMarks {})
+    d.suggested(move b)
+}
+pub fn rich_mention(id: str, label: str, char: str) -> RichAtom {
+    RichAtom { name: "mention", attrs: [RichAttr { name: "id", value: id.clone() }, RichAttr { name: "label", value: label.clone() }, RichAttr { name: "char", value: char.clone() }] }
+}
+pub fn RichDoc.suggested(mut d: RichDoc, move b: RichBlock) -> bool {
+    if d.read_only { return false }
+    let story = d.sel.story
+    let from = d.sel.first()
+    let to = d.sel.last()
+    if d.suggest.on && d.suggest.story == story {
+        from = rich_held(d.here(), d.suggest.from)
+        to = rich_held(d.here(), d.suggest.to)
+        if to.before(from) { to = from }
+    }
+    d.begin(false, 0)
+    let at = d.fill(story, from, to, [move b])
+    d.caret(story, at)
+    d.end()
+    d.look()
+    true
+}
+
+// Links
+
+/// Whether a link may lead there: one of the usual schemes or `more`, or none at all. Never a script.
+pub fn rich_allowed(link: str, more: [str]) -> bool {
+    let t = std.bytes.Bytes.new()
+    for c in link.chars() {
+        if rich_space(c) { continue }
+        if c < 0x80 { t.push_byte(if c >= 'A' && c <= 'Z' { (c + 32).to_u8() } else { c.to_u8() }) } else { t.push_byte('~') }
+    }
+    let b = t.view_of()
+    if b.len() == 0 || !rich_letter(b[0].to_u32()) { return true }
+    let end: u64 = 0
+    while end < b.len() && (rich_letter(b[end].to_u32()) || rich_digit(b[end].to_u32()) || b[end] == '+' || b[end] == '.' || b[end] == '-') { end += 1 }
+    if end >= b.len() || b[end] != ':' { return true }
+    let scheme = std.text.from_utf8_lossy(b[0..end])
+    match scheme { "http" | "https" | "ftp" | "ftps" | "mailto" | "tel" | "callto" | "sms" | "cid" | "xmpp" => { return true }, _ => {} }
+    for m in more { if rich_lower(m) == scheme { return true } }
+    false
+}
+/// `t` with its ASCII letters small.
+pub fn rich_lower(t: str) -> str {
+    let o = std.bytes.Bytes.new()
+    let b: [u8] = t
+    for c in b { o.push_byte(if c >= 'A' && c <= 'Z' { c + 32 } else { c }) }
+    std.text.from_utf8_lossy(o.view_of())
+}
+
+/// An address found in a text: the bytes it covers and where it leads.
+pub struct RichFound { from: u64, to: u64, link: str }
+
+const RICH_ENDINGS: [str; 40] = [
+    "com", "net", "org", "edu", "gov", "mil", "int", "info", "biz", "name", "pro", "app", "dev", "page", "blog", "cloud", "online", "site", "store", "shop"
+    "tech", "xyz", "top", "club", "art", "design", "news", "live", "world", "space", "website", "email", "link", "network", "digital", "media", "studio", "agency", "social", "wiki"
+]
+priv fn rich_ending(t: str) -> bool {
+    let l = rich_lower(t)
+    if l.len() == 2 { return rich_letter(l.byte(0).to_u32()) && rich_letter(l.byte(1).to_u32()) }
+    for e in RICH_ENDINGS { if e == l { return true } }
+    false
+}
+
+/// The web and mail addresses in `t`, in order. `scheme` is for those written without one.
+pub fn rich_find_links(t: str, scheme: str, more: [str]) -> Vec<RichFound> {
+    let out: Vec<RichFound> = []
+    let at: u64 = 0
+    while at < t.len() {
+        while at < t.len() && rich_breaks(rich_char_at(t, at)) { at = rich_after(t, at) }
+        let end = at
+        while end < t.len() && !rich_breaks(rich_char_at(t, end)) { end = rich_after(t, end) }
+        if end > at {
+            // Brackets and quotes around an address are not in it.
+            let from = at
+            while from < end && (t.byte(from) == '(' || t.byte(from) == '[' || t.byte(from) == '{' || t.byte(from) == '*' || t.byte(from) == '_') { from += 1 }
+            let to = from + rich_trimmed(t[from..end])
+            if to > from { let link = rich_link_of(t[from..to].clone(), scheme, more); if move link is .Some(l) { out.push(RichFound { from, to, link: move l }) } }
+        }
+        at = end
+    }
+    out
+}
+priv fn rich_breaks(c: u32) -> bool { rich_space(c) || c == '<' || c == '>' || c == '"' || c == '\'' || c == '`' || c == 0xFFFC || c == 0x201C || c == 0x201D }
+/// The length of `t` without the punctuation and unopened brackets it ends in.
+priv fn rich_trimmed(t: str) -> u64 {
+    let b: [u8] = t
+    let n = b.len()
+    let least = if n > 64 { n - 64 } else { 0 }
+    while n > least {
+        let c = b[n - 1]
+        let open: u8 = if c == ')' { '(' } else if c == ']' { '[' } else if c == '}' { '{' } else { 0 }
+        if open != 0 {
+            let more: i64 = 0
+            for x in b[0..n] { if x == open { more -= 1 } else if x == c { more += 1 } }
+            if more <= 0 { return n }
+        } else if !(c == '.' || c == ',' || c == ';' || c == ':' || c == '!' || c == '?' || c == '*' || c == '_' || c == '~') { return n }
+        n -= 1
+    }
+    n
+}
+/// Where the whole word `w` leads, if it is an address.
+pub fn rich_link_of(w: str, scheme: str, more: [str]) -> Option<str> {
+    let b: [u8] = w
+    let colon: u64 = 0
+    while colon < b.len() && (rich_letter(b[colon].to_u32()) || (colon > 0 && (rich_digit(b[colon].to_u32()) || b[colon] == '+' || b[colon] == '-'))) { colon += 1 }
+    if colon > 0 && colon + 1 < b.len() && b[colon] == ':' && !rich_digit(b[colon + 1].to_u32()) || (colon > 0 && w.starts_with("tel:")) {
+        let name = rich_lower(w[0..colon])
+        let bare = name == "mailto" || name == "tel" || name == "sms" || name == "callto" || name == "xmpp"
+        for m in more { if rich_lower(m) == name { bare = true } }
+        let slashes: view str = w[colon + 1..]
+        if (slashes.starts_with("//") && slashes.len() > 2) || (bare && slashes.len() > 0) { if rich_allowed(w, more) { return .Some(w.clone()) } }
+        return .None
+    }
+    let host_end: u64 = 0
+    let mail: Option<u64> = .None
+    while host_end < b.len() && b[host_end] != '/' && b[host_end] != '?' && b[host_end] != '#' && b[host_end] != ':' {
+        if b[host_end] == '@' { if mail is .Some(_) { return .None }; mail = .Some(host_end) }
+        host_end += 1
+    }
+    let start: u64 = 0
+    if mail is .Some(m) {
+        if m == 0 || host_end != b.len() { return .None }
+        start = m + 1
+    }
+    // A host: words of letters, digits and hyphens with points between, and a known ending.
+    let word = start
+    let words: u64 = 0
+    let letters = false
+    for i in start..host_end {
+        let c = b[i].to_u32()
+        if c == '.' {
+            if i == word || b[i - 1] == '-' { return .None }
+            word = i + 1; words += 1
+        } else if c == '-' { if i == word { return .None } } else if rich_letter(c) || c >= 0x80 { letters = true } else if !rich_digit(c) { return .None }
+    }
+    if words == 0 || word >= host_end || !letters || !rich_ending(w[word..host_end]) { return .None }
+    if host_end < b.len() && b[host_end] == ':' { if host_end + 1 >= b.len() || !rich_digit(b[host_end + 1].to_u32()) { return .None } }
+    if mail is .Some(_) { return .Some("mailto:$w") }
+    .Some("$scheme://$w")
+}
+/// Links the addresses in a block's text that have no link yet, up to byte `to`, outside code.
+pub fn RichDoc.link_up(d: RichDoc, mut b: RichBlock, from: u64, to: u64) -> bool {
+    if d.rules.holds & HOLDS_LINKS == 0 { return false }
+    if b.kind is .Code || b.solid() { return false }
+    let any = false
+    let text = b.text.clone()
+    for f in rich_find_links(text[from..to], d.rules.scheme, d.rules.schemes.view_of()) {
+        let lo = from + f.from
+        let hi = from + f.to
+        let taken = false
+        let at: u64 = 0
+        for r in b.runs { if at < hi && at + r.len > lo && (r.marks.link.len() > 0 || r.marks.flags & RICH_CODE != 0) { taken = true }; at += r.len }
+        if taken { continue }
+        b.remark(lo, hi) { mut m => m.link = f.link.clone(); m.title = "" }
+        any = true
+    }
+    any
+}
+
+// What it holds
+
+/// Whether the rules let a command's kind of content in.
+pub fn RichDoc.takes(d: RichDoc, c: RichCmd) -> bool {
+    let need = match c {
+        .Bold | .Italic | .Strike | .Underline | .Code | .Sub | .Super | .Highlight(_) => HOLDS_MARKS
+        .Toggle(k) | .Set(k) => rich_mark_holds(k)
+        .Heading(n) => { if n > d.rules.heads { return false }; HOLDS_HEADINGS }
+        .CodeBlock(_) => HOLDS_CODE, .Quote => HOLDS_QUOTES, .Bullets | .Numbers => HOLDS_LISTS, .Tasks => HOLDS_TASKS, .Rule => HOLDS_LINES
+        .Link(_, _) => HOLDS_LINKS, .Table(_, _) | .Columns(_) | .Fold => HOLDS_TABLES
+        .Atom(a) => if a.name == "image" { HOLDS_PICTURES } else { 0 }
+        _ => 0
+    }
+    d.rules.holds & need == need
+}
+priv fn rich_mark_holds(k: RichMark) -> u32 {
+    match k { .Link(_, _) => HOLDS_LINKS, .Color(_) | .Back(_) | .Family(_) | .Size(_) => HOLDS_STYLES, .Own(_, _) => 0, _ => HOLDS_MARKS }
+}
+/// Blocks as the rules let them in.
+priv fn rich_let_in(r: RichRules, move all: Vec<RichBlock>) -> Vec<RichBlock> {
+    if r.holds == HOLDS_ALL && r.heads >= 6 { return all }
+    let has = r.holds
+    let out: Vec<RichBlock> = []
+    for b in move all {
+        let x = move b
+        let path: Vec<RichWrap> = []
+        for w in x.path {
+            let y = w.clone()
+            let fine = match w.kind { .Quote => has & HOLDS_QUOTES != 0, .Box => true, .Task => has & HOLDS_TASKS != 0, _ => has & HOLDS_LISTS != 0 }
+            if !fine && w.kind is .Task && has & HOLDS_LISTS != 0 { y.kind = .Bullet; y.checked = false; fine = true }
+            if fine { path.push(move y) }
+        }
+        x.path = move path
+        match x.kind {
+            .Heading => { if has & HOLDS_HEADINGS == 0 { x.kind = .Paragraph; x.level = 0 } else { x.level = std.num.min<u32>(x.level, std.num.max<u32>(r.heads, 1)) } }
+            .Code => { if has & HOLDS_CODE == 0 { for y in rich_lines(x.text, RichMarks {}) { let z = y.clone(); z.path = x.path.clone(); out.push(move z) }; continue } }
+            .Rule => { if has & HOLDS_LINES == 0 { continue } }
+            .Atom => { if x.atom.name == "image" && has & HOLDS_PICTURES == 0 { continue } }
+            .Table => {
+                for i in 0..x.cells.len() { let inner = std.mem.take(mut x.cells[i].blocks); x.cells[i].blocks = rich_let_in(r, move inner); if x.cells[i].blocks.len() == 0 { x.cells[i].blocks.push(RichBlock {}) } }
+                if has & HOLDS_TABLES == 0 {
+                    for c in x.cells { for y in c.blocks { let z = y.clone(); let under = x.path.clone(); for w in y.path { under.push(w.clone()) }; z.path = move under; out.push(move z) } }
+                    continue
+                }
+            }
+            _ => {}
+        }
+        if has & HOLDS_PICTURES == 0 && !x.solid() {
+            let o = x.like()
+            let at: u64 = 0
+            for run in x.runs { let picture = if run.atom is .Some(a) { a.name == "image" } else { false }; if !picture { o.push_part(x, at, at + run.len) }; at += run.len }
+            x = move o
+        }
+        let n = x.text.len()
+        x.remark(0, n) { mut m =>
+            if has & HOLDS_MARKS == 0 { m.flags = 0; m.highlight = vein.CLEAR }
+            if has & HOLDS_LINKS == 0 { m.link = ""; m.title = "" }
+            if has & HOLDS_STYLES == 0 { m.fg = vein.CLEAR; m.bg = vein.CLEAR; m.family = ""; m.size = 0.0 }
+        }
+        out.push(move x)
+    }
+    out
+}
+
+// While typing
+
+/// Runs the rules after `typed` went in before the caret. One rule at most, in a step of its own that Backspace undoes.
+pub fn RichDoc.obey(mut d: RichDoc, typed: str) {
+    if !d.sel.empty() || typed.len() == 0 { return }
+    let p = d.sel.head
+    let story = d.sel.story
+    let b = d.here()[p.block].clone()
+    if b.solid() || b.kind is .Code || b.marks_at(p.at).flags & RICH_CODE != 0 { return }
+    let c = rich_char_before(typed, typed.len())
+    match d.kit_rule(b, p) {
+        .Ruled => { d.ruled = true; return }
+        .Told(a, inner) => { d.ruled = true; d.told = .Some((a.clone(), inner.clone())); return }
+        .Nothing => {}
+    }
+    let done = (d.rules.blocks && d.block_rule(b, p, c)) || (d.rules.marks && d.mark_rule(b, p, c)) || (d.rules.typography != 0 && d.type_rule(b, p))
+    if done { d.ruled = true; return }
+    if d.rules.links && rich_space(c) && p.at > 0 { d.link_word(story, p.block, rich_before(b.text, p.at)) }
+}
+/// Links the word that ends at byte `end` of a block, if it is an address.
+pub fn RichDoc.link_word(mut d: RichDoc, story: u32, block: u64, end: u64) {
+    let b = d.story(story)[block].clone()
+    let from = end
+    while from > 0 && !rich_space(rich_char_before(b.text, from)) { from = rich_before(b.text, from) }
+    if from == end || !d.link_up(mut b, from, end) { return }
+    d.begin(false, 0)
+    d.put(story, block, 1, [move b])
+    d.end()
+}
+
+/// Rewrites block `at` without its first `cut` bytes, then lets `change` go on. The caret ends at the block's start.
+pub fn RichDoc.block_rule(mut d: RichDoc, b: RichBlock, p: RichPoint, c: u32) -> bool {
+    let t: view str = b.text[0..p.at]
+    let story = d.sel.story
+    let plain = b.kind is .Paragraph
+    let n = t.len()
+    if n > 24 { return false }
+    if c == '-' || c == 0x2014 || c == ' ' {
+        let line = ((t == "---" || t == "\u{2014}-") && p.at == b.text.len()) || t == "___ " || t == "*** "
+        if line && plain && d.takes(.Rule) {
+            let rest = b.part(p.at, b.text.len())
+            let rule = rich_rule()
+            rule.path = b.path.clone()
+            d.begin(false, 0)
+            let last = p.block + 1 >= d.here().len()
+            if rest.empty() && !last && !d.here()[p.block + 1].solid() { d.put(story, p.block, 1, [move rule]) } else { d.put(story, p.block, 1, [move rule, move rest]) }
+            d.caret(story, RichPoint { block: p.block + 1 })
+            d.end()
+            return true
+        }
+    }
+    if c != ' ' { return false }
+    let h: u64 = 0
+    while h < n && t.byte(h) == '#' { h += 1 }
+    if h >= 1 && h <= 6 && h + 1 == n && d.takes(.Heading(h.to_u32())) { return d.shorten(p) { mut x => x.kind = .Heading; x.level = h.to_u32() } }
+    if (t.starts_with("```") || t.starts_with("~~~")) && d.takes(.CodeBlock("")) {
+        let lang: view str = t[3..n - 1]
+        let fine = true
+        for x in lang.chars() { if !(rich_letter(x) || rich_digit(x) || x == '+' || x == '-' || x == '#' || x == '.' || x == '_') { fine = false } }
+        if fine { let l = lang.to_owned(); return d.shorten(p) { mut x => let y = rich_coded(x, l); x = move y } }
+        return false
+    }
+    if t == "> " && d.takes(.Quote) { d.begin(false, 0); let _ = d.shorten(p) { mut _x => }; let _ = d.wrap_quote(); d.end(); return true }
+    if t == "- " || t == "+ " || t == "* " { if b.in_list() { return false }; return d.list_rule(p, .Bullet, 1, false) }
+    if t == "[ ] " || t == "[] " || t == "[x] " || t == "[X] " { return d.list_rule(p, .Task, 1, t == "[x] " || t == "[X] ") }
+    let k: u64 = 0
+    let number: u32 = 0
+    while k < n && k < 9 && rich_digit(t.byte(k).to_u32()) { number = number * 10 + (t.byte(k) - '0').to_u32(); k += 1 }
+    if k > 0 && k + 2 == n && t.byte(k) == '.' && !b.in_list() { return d.list_rule(p, .Ordered, number, false) }
+    false
+}
+/// A block as code, without marks.
+pub fn rich_coded(b: RichBlock, lang: str) -> RichBlock {
+    let o = RichBlock { kind: .Code, lang: lang.clone(), path: b.path.clone() }
+    o.push(b.text.replace(RICH_ATOM, ""), RichMarks {})
+    o
+}
+/// Takes the text before the caret out of its block and changes the block.
+@inline
+pub fn RichDoc.shorten(mut d: RichDoc, p: RichPoint, change: (mut RichBlock) -> ()) -> bool {
+    let story = d.sel.story
+    let b = d.here()[p.block].clone()
+    let rest = b.part(p.at, b.text.len())
+    change(mut rest)
+    d.begin(false, 0)
+    d.put(story, p.block, 1, [move rest])
+    d.caret(story, RichPoint { block: p.block })
+    d.end()
+    true
+}
+pub fn RichDoc.list_rule(mut d: RichDoc, p: RichPoint, kind: RichWrapKind, start: u32, checked: bool) -> bool {
+    if !d.takes(if kind is .Task { .Tasks } else { .Bullets }) { return false }
+    d.begin(false, 0)
+    let _ = d.shorten(p) { mut x => x.kind = .Paragraph }
+    let story = d.sel.story
+    let b = d.here()[p.block].clone()
+    if b.list_level() is .Some(k) {
+        // `[ ] ` in a list makes that item a task.
+        b.path[k].kind = kind
+        b.path[k].checked = checked
+        let one = rich_group(d.here(), p.block, k, true)
+        let list = d.fresh()
+        let blocks: Vec<RichBlock> = []
+        for i in one.0..one.1 { let x = d.here()[i].clone(); x.path[k] = RichWrap { kind, list, item: x.path[k].item, checked }; blocks.push(move x) }
+        d.put(story, one.0, one.1 - one.0, move blocks)
+    } else {
+        let level = b.path.len()
+        let list = d.fresh()
+        let item = d.fresh()
+        let from = start
+        // Goes on with the list right before it, when the number does.
+        if p.block > 0 {
+            let above = d.here()[p.block - 1]
+            if above.path.len() > level && above.path[level].kind == kind && (level == 0 || rich_shares(above, b, level - 1, true)) {
+                if !(kind is .Ordered) || rich_number(d.here(), p.block - 1, level) + 1 == start { list = above.path[level].list; from = above.path[level].start }
+            }
+        }
+        b.path.push(RichWrap { kind, list, item, start: from, checked })
+        d.put(story, p.block, 1, [move b])
+    }
+    d.end()
+    true
+}
+/// The number of the item block `i` is in, at `level`.
+pub fn rich_number(blocks: [RichBlock], i: u64, level: u64) -> u32 {
+    let n = blocks[i].path[level].start
+    let (from, _) = rich_group(blocks, i, level, false)
+    for k in from + 1..i + 1 { if blocks[k].path[level].item != blocks[k - 1].path[level].item { n += 1 } }
+    n
+}
+
+/// The mark that the last typed character closes. `end` is where the closing marks begin.
+priv struct RichPair { open: u64, from: u64, end: u64, mark: RichMark }
+/// `text` ends in `by`, and another `by` before it opens what is between them.
+priv fn rich_pair(t: str, by: str, move mark: RichMark) -> Option<RichPair> {
+    if !t.ends_with(by) || t.len() < by.len() * 2 + 1 { return .None }
+    let end = t.len() - by.len()
+    let sign = by.byte(0)
+    let code = sign == '`'
+    if t.byte(end - 1) == sign { return .None }
+    let open: u64 = 0
+    if rich_last(t[0..end], by) is .Some(x) { open = x } else { return .None }
+    let from = open + by.len()
+    if from >= end || t.byte(from) == sign { return .None }
+    let before = rich_char_before(t, open)
+    if before == sign.to_u32() || (open > 0 && !code && !rich_space(before) && before != '(' && before != '"') { return .None }
+    let inner: view str = t[from..end]
+    if inner.contains(RICH_ATOM) || inner.contains("\n") || inner.trim().len() == 0 { return .None }
+    if !code && (rich_space(rich_char_at(inner, 0)) || rich_space(rich_char_before(inner, inner.len()))) { return .None }
+    let b: [u8] = inner
+    for c in b { if c == sign { return .None } }
+    .Some(RichPair { open, from, end, mark: move mark })
+}
+pub fn RichDoc.mark_rule(mut d: RichDoc, b: RichBlock, p: RichPoint, c: u32) -> bool {
+    let t: view str = b.text[0..p.at]
+    let story = d.sel.story
+    if c == ')' {
+        let got = rich_picture(t)
+        if d.rules.holds & HOLDS_PICTURES == 0 { got = .None }
+        if move got is .Some(g) {
+            let (from, atom) = move g
+            let a = move atom
+            a.id = d.fresh()
+            let x = RichBlock {}
+            x.push_atom(move a, RichMarks {})
+            d.begin(false, 0)
+            let at = d.fill(story, RichPoint { block: p.block, at: from }, p, [move x])
+            d.caret(story, at)
+            d.end()
+            return true
+        }
+        if d.rules.links { if rich_written_link(t) is .Some(w) { return d.close_mark(b, p, RichPair { open: w.0, from: w.1, end: w.2, mark: .Link(w.3.clone(), w.4.clone()) }) } }
+        return false
+    }
+    let got: Option<RichPair> = .None
+    if c == '*' { got = rich_pair(t, "**", .Bold); if got.is_none() { got = rich_pair(t, "*", .Italic) } }
+    else if c == '_' { got = rich_pair(t, "__", .Bold); if got.is_none() { got = rich_pair(t, "_", .Italic) } }
+    else if c == '~' { got = rich_pair(t, "~~", .Strike) }
+    else if c == '=' { got = rich_pair(t, "==", .Highlight(vein.CLEAR)) }
+    else if c == '`' { got = rich_pair(t, "`", .Code) }
+    if move got is .Some(g) { return d.close_mark(b, p, move g) }
+    false
+}
+pub fn RichDoc.close_mark(mut d: RichDoc, b: RichBlock, p: RichPoint, move g: RichPair) -> bool {
+    let RichPair { open, from, end, mark } = move g
+    // A mark the rules or the schema keep out leaves what was typed as it is, instead of taking it back with the mark.
+    if d.rules.holds & rich_mark_holds(mark) != rich_mark_holds(mark) || !d.allows_mark(b, mark) { return false }
+    let story = d.sel.story
+    let inner = b.part(from, end)
+    let len = inner.text.len()
+    inner.remark(0, len) { mut m => m.put(mark) }
+    let o = b.part(0, open)
+    o.push_part(inner, 0, len)
+    o.push_part(b, p.at, b.text.len())
+    let after = b.marks_at(from)
+    d.begin(false, 0)
+    d.put(story, p.block, 1, [move o])
+    d.caret(story, RichPoint { block: p.block, at: open + len })
+    d.typing = .Some(move after)
+    d.end()
+    true
+}
+/// `[text](address "title")` at the end of `t`: where it opens, its text from and to, the address and the title.
+priv fn rich_written_link(t: str) -> Option<(u64, u64, u64, str, str)> {
+    let mid: u64 = 0
+    if rich_last(t, "](") is .Some(m) { mid = m } else { return .None }
+    let open: u64 = 0
+    if rich_last(t[0..mid], "[") is .Some(o) { open = o } else { return .None }
+    if open + 1 >= mid { return .None }
+    let inside: view str = t[mid + 2..t.len() - 1]
+    let (link, title) = rich_target(inside)
+    if link.len() == 0 || !rich_allowed(link, []) { return .None }
+    .Some((open, open + 1, mid, move link, move title))
+}
+/// An address and the title in quotes after it.
+pub fn rich_target(t: str) -> (str, str) {
+    let x = t.trim()
+    let at: u64 = 0
+    while at < x.len() && !rich_space(rich_char_at(x, at)) { at = rich_after(x, at) }
+    let link = x[0..at].clone()
+    let rest = x[at..].trim()
+    if link.starts_with("<") && link.ends_with(">") && link.len() >= 2 { link = link[1..link.len() - 1].clone() }
+    if rest.len() == 0 { return (move link, "") }
+    let q = rest.byte(0)
+    if rest.len() < 2 || !((q == '"' && rest.ends_with("\"")) || (q == '\'' && rest.ends_with("'"))) { return ("", "") }
+    (move link, rest[1..rest.len() - 1].clone())
+}
+/// `![alt](address "title")` at the end of `t`.
+priv fn rich_picture(t: str) -> Option<(u64, RichAtom)> {
+    let mid: u64 = 0
+    if rich_last(t, "](") is .Some(m) { mid = m } else { return .None }
+    let open: u64 = 0
+    if rich_last(t[0..mid], "![") is .Some(o) { open = o } else { return .None }
+    let (link, title) = rich_target(t[mid + 2..t.len() - 1].clone())
+    if link.len() == 0 { return .None }
+    .Some((open, rich_image(link, t[open + 2..mid].clone(), title)))
+}
+/// A picture from an address, for `insert_atom`.
+pub fn rich_image(src: str, alt: str, title: str) -> RichAtom {
+    let a = RichAtom { name: "image", attrs: [RichAttr { name: "src", value: src.clone() }] }
+    if alt.len() > 0 { a.set("alt", alt) }
+    if title.len() > 0 { a.set("title", title) }
+    a
+}
+
+/// Endings that become one sign: what was typed, what it becomes, and which `TYPE_*` it is. `!` before a character class
+/// is spelled out in `type_rule`.
+struct RichSign { typed: str, sign: str, which: u32 }
+priv fn rich_signs() -> Vec<RichSign> { [
+    RichSign { typed: "--", sign: "\u{2014}", which: 1 }, RichSign { typed: "...", sign: "\u{2026}", which: 2 }
+    RichSign { typed: "<-", sign: "\u{2190}", which: 8 }, RichSign { typed: "->", sign: "\u{2192}", which: 8 }
+    RichSign { typed: "(c)", sign: "\u{A9}", which: 16 }, RichSign { typed: "(tm)", sign: "\u{2122}", which: 16 }
+    RichSign { typed: "(sm)", sign: "\u{2120}", which: 16 }, RichSign { typed: "(r)", sign: "\u{AE}", which: 16 }
+    RichSign { typed: "1/2 ", sign: "\u{BD} ", which: 32 }, RichSign { typed: "1/4 ", sign: "\u{BC} ", which: 32 }, RichSign { typed: "3/4 ", sign: "\u{BE} ", which: 32 }
+    RichSign { typed: "+/-", sign: "\u{B1}", which: 64 }, RichSign { typed: "!=", sign: "\u{2260}", which: 64 }
+    RichSign { typed: "<<", sign: "\u{AB}", which: 4 }, RichSign { typed: ">>", sign: "\u{BB}", which: 4 }
+    RichSign { typed: "^2", sign: "\u{B2}", which: 64 }, RichSign { typed: "^3", sign: "\u{B3}", which: 64 }
+] }
+pub fn RichDoc.type_rule(mut d: RichDoc, b: RichBlock, p: RichPoint) -> bool {
+    let on = d.rules.typography
+    let t: view str = b.text[0..p.at]
+    let n = t.len()
+    for s in rich_signs() {
+        if on & s.which == 0 || !rich_lower(t[t.floor_char_boundary(if n > 6 { n - 6 } else { 0 })..]).ends_with(s.typed) { continue }
+        let at = n - s.typed.len()
+        // A fraction in a longer number stays.
+        if s.which == TYPE_FRACTIONS { let c = rich_char_before(t, at); if rich_digit(c) || c == '/' || c == '.' { continue } }
+        return d.swap_text(b, p, at, s.sign)
+    }
+    let c = rich_char_before(t, n)
+    if on & TYPE_QUOTES != 0 && (c == '"' || c == '\'') {
+        let before = rich_char_before(t, n - 1)
+        let opens = before == 0 || rich_space(before) || before == '(' || before == '[' || before == '{' || before == '<' || before == '"' || before == '\'' || before == 0x201C || before == 0x2018
+        return d.swap_text(b, p, n - 1, if c == '"' { if opens { "\u{201C}" } else { "\u{201D}" } } else { if opens { "\u{2018}" } else { "\u{2019}" } })
+    }
+    // 2x3 and 2*3, once the second number is there.
+    if on & TYPE_MATH != 0 && n >= 3 && rich_digit(c) {
+        let x = t.byte(n - 2)
+        if (x == 'x' || x == '*') && rich_digit(t.byte(n - 3).to_u32()) {
+            let last: str = t[n - 1..]
+            return d.swap_text(b, p, n - 2, "\u{D7}$last")
+        }
+    }
+    false
+}
+/// Puts `with` in place of the text from byte `at` to the caret.
+pub fn RichDoc.swap_text(mut d: RichDoc, b: RichBlock, p: RichPoint, at: u64, with: str) -> bool {
+    let story = d.sel.story
+    let o = b.part(0, at)
+    o.push(with, b.marks_at(p.at))
+    let caret = o.text.len()
+    o.push_part(b, p.at, b.text.len())
+    d.begin(false, 0)
+    d.put(story, p.block, 1, [move o])
+    d.caret(story, RichPoint { block: p.block, at: caret })
+    d.end()
+    true
+}
+
+// Counting
+
+/// How many characters and words the document has; atoms count as nothing.
+pub fn RichDoc.count(d: RichDoc) -> (u64, u64) {
+    let chars: u64 = 0
+    let words: u64 = 0
+    for b in d.blocks { rich_count(b, mut chars, mut words) }
+    (chars, words)
+}
+priv fn rich_count(b: RichBlock, mut chars: u64, mut words: u64) {
+    let inside = false
+    for c in b.text.chars() {
+        if c == 0xFFFC { inside = false; continue }
+        chars += 1
+        if rich_space(c) { inside = false } else { if !inside { words += 1 }; inside = true }
+    }
+    for c in b.cells { for x in c.blocks { rich_count(x, mut chars, mut words) } }
+}
+/// How long the document's text is as the system counts it, in UTF-16 units, atoms and the ends of blocks left out.
+pub fn RichDoc.count_units(d: RichDoc) -> u64 { rich_units_in(d.blocks.view_of()) }
+priv fn rich_units_in(blocks: [RichBlock]) -> u64 {
+    let n: u64 = 0
+    for b in blocks { if !b.solid() { n += b.wide.to_u64() - rich_wide_atoms(b) }; for c in b.cells { n += rich_units_in(c.blocks.view_of()) } }
+    n
+}
+priv fn rich_wide_atoms(b: RichBlock) -> u64 { let n: u64 = 0; for r in b.runs { if r.atom is .Some(_) { n += 1 } }; n }
+/// As much of `t` as still goes in when `freed` characters leave.
+pub fn RichDoc.room(d: RichDoc, freed: u64) -> u64 {
+    if d.rules.limit == 0 { return 0xFFFF_FFFF }
+    let (n, _) = d.count()
+    let kept = if n > freed { n - freed } else { 0 }
+    if kept >= d.rules.limit { 0 } else { d.rules.limit - kept }
+}

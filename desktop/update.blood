@@ -1,0 +1,214 @@
+/// Updates of an app that is not sold in a store. An app keeps an `Updates` in its state (`desktop.updates(feed, key)`), sends its steps as messages, and draws
+/// what it says: there is no interface here.
+///
+/// The feed is a file on any web server, with its signature beside it in `latest.json.sig`:
+/// `{"id": "app.id", "version": "1.2.0", "notes": "..", "platforms": {"macos-aarch64": {"url": "App.tar.gz", "sha256": "..", "size": 1}}}`.
+/// `tools/feed` makes keys, feeds and signatures. The archive, `.tar.gz` or `.zip`, holds the app and nothing else.
+namespace desktop
+
+@derive(Copy, Eq)
+pub enum UpdatePhase {
+    Idle, Checking
+    /// There is nothing newer.
+    Current
+    /// `version` can be downloaded.
+    Found
+    Downloading
+    /// Downloaded and checked: it can be installed.
+    Ready
+    Installing
+    /// It takes this version's place when the app quits.
+    Waiting
+    /// `error` says why. Any step may be asked for again.
+    Failed
+}
+/// `Check`, `Download`, `Stop`, `Install` (which relaunches the app) and `InstallAtQuit` are for the app to send. The others
+/// are answers, which it passes back to `step`.
+@derive(Copy, Eq)
+pub enum UpdateStep { Check, Download, Stop, Install, InstallAtQuit, Checked, Progress(u64, u64), Downloaded, Installed }
+
+pub struct Updates {
+    /// Where the feed is, over https.
+    feed: str = ""
+    /// The public key it is signed with, in base64.
+    key: str = ""
+    phase: UpdatePhase = .Idle
+    version: str = ""
+    notes: str = ""
+    /// Bytes downloaded, and all of them; 0 when that is not known.
+    done: u64 = 0
+    total: u64 = 0
+    error: str = ""
+    /// Whether the app can be replaced where it is. When not, as on a disk image, the user has to move it first.
+    installs: bool = true
+    priv url: str = ""
+    priv sha256: str = ""
+    priv size: u64 = 0
+}
+
+/// Hears how far a download is. Describe it where the updates are shown, or anywhere.
+@inline
+pub fn update_progress<Msg>(mut v: vein.View<Msg>, to: UpdateStep -> Msg) {
+    if source(mut v, "update progress", ON_UPDATE) { v.send(to(progress_in(v.ev_body.view_of()))) }
+}
+pub fn progress_in(b: [u8]) -> UpdateStep { .Progress(word_pair(b, 0), word_pair(b, 8)) }
+priv fn word_pair(b: [u8], at: u64) -> u64 { vein.get_u32(b, at).to_u64() | (vein.get_u32(b, at + 4).to_u64() << 32) }
+priv fn put_pair(mut b: std.bytes.Bytes, n: u64) { vein.put_u32(mut b, (n & 0xFFFF_FFFF).to_u32()); vein.put_u32(mut b, (n >> 32).to_u32()) }
+
+/// Takes a step; `then` makes the message that brings the next one:
+/// `.Update(step) => s.updates.step(step, mut c) { next => .Update(next) }`.
+@inline
+pub fn Updates.step<Msg>(mut u: Updates, what: UpdateStep, mut c: vein.Cmds<Msg>, then: UpdateStep -> Msg) {
+    let ask = u.take(what, c.reply)
+    if ask.next is .Some(next) { c.call(ask.service, { mut b => b.push_bytes(ask.args) }, then(next)) }
+    else if ask.service != "" { c.tell(ask.service) { mut _b => } }
+}
+/// A service of the host's and its bytes; `next` is the step its answer is.
+pub struct Asked { service: view str = no_words(), args: std.bytes.Bytes = std.bytes.Bytes.new(), next: Option<UpdateStep> = .None }
+/// Updates from a feed signed with the secret half of `key`.
+pub fn updates(feed: str, key: str) -> Updates { Updates { feed: feed.clone(), key: key.clone() } }
+
+/// Moves on by a step, and says what to ask of the host.
+pub fn Updates.take(mut u: Updates, what: UpdateStep, r: vein.Reply) -> Asked {
+    let busy = u.phase == .Checking || u.phase == .Downloading || u.phase == .Installing
+    match what {
+        .Check => {
+            if busy || u.phase == .Waiting { return Asked {} }
+            u.phase = .Checking; u.error = ""
+            return u.asked("update check", what, .Checked)
+        }
+        .Checked => u.checked(r)
+        .Download => {
+            if busy || u.url == "" { return Asked {} }
+            u.phase = .Downloading; u.done = 0; u.total = u.size; u.error = ""
+            return u.asked("update download", what, .Downloaded)
+        }
+        .Progress(done, total) => if u.phase == .Downloading { u.done = done; if total > 0 { u.total = total } }
+        // The host gave up on it: status 2.
+        .Downloaded => if r.status == 0 { u.phase = .Ready } else if r.status == 2 { u.phase = .Found } else { u.fail(r) }
+        .Install | .InstallAtQuit => {
+            if u.phase != .Ready && !(u.phase == .Waiting && what == .Install) { return Asked {} }
+            u.phase = .Installing
+            return u.asked("update install", what, .Installed)
+        }
+        // After `Install` this copy of the app is gone before it hears of it.
+        .Installed => if r.status == 0 { u.phase = .Waiting } else { u.fail(r) }
+        .Stop => return Asked { service: "update stop" }
+    }
+    Asked {}
+}
+priv fn Updates.fail(mut u: Updates, r: vein.Reply) { u.phase = .Failed; u.error = if r.status == UNSUPPORTED { "Updates are not supported here." } else { r.text() } }
+
+/// Bytes for the service that answers with `next`. Check: feed. Download: url, sha256, size. Install: sha256, size, version, at quit.
+priv fn Updates.asked(u: Updates, service: view str, what: UpdateStep, next: UpdateStep) -> Asked {
+    let b = std.bytes.Bytes.new()
+    if next == .Checked { vein.put_str(mut b, u.feed) } else {
+        if next == .Downloaded { vein.put_str(mut b, u.url) }
+        vein.put_str(mut b, u.sha256); put_pair(mut b, u.size)
+        if next == .Installed { vein.put_str(mut b, u.version); vein.put_bool(mut b, what == .InstallAtQuit) }
+    }
+    Asked { service, args: b, next: .Some(next) }
+}
+
+/// Reads the feed: the reply is the manifest, its signature, this app's id, version and platform, and whether it can be replaced.
+priv fn Updates.checked(mut u: Updates, r: vein.Reply) {
+    if r.status != 0 { u.fail(r); return }
+    let b = r.body.view_of()
+    let (_, sig_at) = vein.str_at(b, 0)
+    let (signature, id_at) = vein.str_at(b, sig_at)
+    let (id, version_at) = vein.str_at(b, id_at)
+    let (version, platform_at) = vein.str_at(b, version_at)
+    let (platform, end) = vein.str_at(b, platform_at)
+    let manifest = b[4..4 + vein.get_u32(b, 0).to_u64()]
+    u.installs = vein.get_u32(b, end) == 1
+    u.error = if !signed(manifest, signature, u.key) { "The update feed is not signed with this app's key." } else {
+        try { u.read(manifest, id, version, platform)? } catch { std.json.Bad { .. } => "The update feed cannot be read." }
+    }
+    if u.error != "" { u.phase = .Failed }
+}
+
+/// Reads a manifest that is signed; what is wrong with it, or `""`.
+priv fn Updates.read(mut u: Updates, manifest: [u8], id: str, version: str, platform: str) -> str fails { std.json.Bad } {
+    let top = std.json.Cursor.new(manifest)
+    if top.str_or("id", "")? != id { return "The update feed is of another app." }
+    let offered = top.str_or("version", "")?
+    u.url = ""
+    let asset: Option<std.json.Cursor> = if top.opt_field("platforms")? is .Some(all) { all.opt_field(platform)? } else { .None }
+    let .Some(file) = asset else { u.phase = .Current; return "" }
+    if !newer(offered, version) { u.phase = .Current; return "" }
+    let url = beside(u.feed, file.str_or("url", "")?)
+    let sha = file.str_or("sha256", "")?
+    if !secure(url) || sha.len() != 64 { return "The update feed does not say where the update is." }
+    u.version = offered; u.notes = top.str_or("notes", "")?
+    u.url = url; u.sha256 = sha; u.size = file.u64_or("size", 0)?
+    u.phase = .Found
+    ""
+}
+
+/// Whether `signature`, in base64, is that of a manifest by the holder of `key`.
+pub fn signed(manifest: [u8], signature: str, key: str) -> bool {
+    let public: [u8; 32] = [0u8; 32]
+    let sig: [u8; 64] = [0u8; 64]
+    let (k, s) = (key.trim(), signature.trim())
+    if k.len() != 44 || s.len() != 88 { return false }
+    let whole = try {
+        std.enc.base64_decode_into(k, .Standard, mut public)? == 32 && std.enc.base64_decode_into(s, .Standard, mut sig)? == 64
+    } catch { std.Malformed { .. } => false }
+    if !whole { return false }
+    // The signature is of these words first, so that it means nothing for any other file.
+    let message = std.bytes.Bytes.with_capacity(manifest.len() + 32)
+    message.push_str("vein-updater-manifest"); message.push_byte(0); message.push_bytes(manifest)
+    std.crypto.ed25519_verify_bytes(public, message, sig) == .Valid
+}
+
+/// `url` as it is, or the file of that name next to the feed.
+pub fn beside(feed: str, url: str) -> str {
+    if url.contains("://") { return url.clone() }
+    let b: [u8] = feed
+    let end = std.bytes.find_byte2(b, 0, b.len(), '?', '#')
+    let .Some(slash) = std.bytes.rfind_byte(b[0..end], '/') else { return url.clone() }
+    "${feed[0..slash + 1]}${url}"
+}
+/// Over https, or from this machine.
+pub fn secure(url: str) -> bool {
+    url.starts_with("https://") || url.starts_with("http://localhost:") || url.starts_with("http://localhost/") || url.starts_with("http://127.0.0.1:") || url.starts_with("http://127.0.0.1/")
+}
+
+/// Whether version `a`, such as `1.4.0` or `2.0.0-beta.2`, is after `b`.
+pub fn newer(a: str, b: str) -> bool {
+    let (x, x_pre) = version_parts(a)
+    let (y, y_pre) = version_parts(b)
+    let core = dotted(x, y)
+    if core != .Equal { return core == .Greater }
+    // A release is after its previews.
+    if x_pre == "" || y_pre == "" { return x_pre == "" && y_pre != "" }
+    dotted(x_pre, y_pre) == .Greater
+}
+priv fn version_parts(v: str) -> (view str, view str) {
+    let b: [u8] = v
+    let from: u64 = if v.starts_with("v") { 1 } else { 0 }
+    let end = std.bytes.find_byte(b, 0, b.len(), '+')
+    let dash = std.bytes.find_byte(b, 0, end, '-')
+    if dash >= end { (v[from..end], "") } else { (v[from..dash], v[dash + 1..end]) }
+}
+/// Compares part by part: numbers as numbers, before words; the one with more parts is after.
+priv fn dotted(a: str, b: str) -> std.Ordering {
+    let x = a.split("."); let y = b.split(".")
+    for i in 0..std.num.max(x.len(), y.len()) {
+        let o = if i >= x.len() { missing(y[i]) } else if i >= y.len() { flip(missing(x[i])) } else { part(x[i], y[i]) }
+        if o != .Equal { return o }
+    }
+    .Equal
+}
+/// `1.2` is the same as `1.2.0`.
+priv fn missing(other: str) -> std.Ordering { if other == "0" { .Equal } else { .Less } }
+priv fn flip(o: std.Ordering) -> std.Ordering { match o { .Less => .Greater, .Greater => .Less, .Equal => .Equal } }
+priv fn part(a: str, b: str) -> std.Ordering {
+    let x = number(a); let y = number(b)
+    if x is .Some(m) {
+        if y is .Some(n) { return if m < n { .Less } else if m > n { .Greater } else { .Equal } }
+        return .Less
+    }
+    if y.is_some() { .Greater } else { std.text.cmp(a, b) }
+}
+priv fn number(s: str) -> Option<u64> { try { .Some(std.num.parse_u64(s)?) } catch { std.Malformed { .. } => .None, std.Overflow { .. } => .None } }

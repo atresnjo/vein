@@ -1,0 +1,649 @@
+/// HTML into blocks: whole pages (their body, as a reader shows it), fragments, HTML blocks inside Markdown, and the
+/// tags of Markdown's inline HTML. A tree is built as a browser does for unclosed and misplaced tags, then read in
+/// block context (each element a block or a container, runs of inline content between blocks as paragraphs) or in
+/// inline context. White space collapses as a browser collapses it, except in `<pre>`. Scripts, styles, form
+/// controls and hidden elements stay out.
+namespace base.md
+
+const HTML_ELEMENTS: [str; 120] = ["a", "abbr", "address", "area", "article", "aside", "audio", "b", "base", "bdi", "bdo", "blockquote", "body", "br", "button", "canvas", "caption", "center", "cite", "code", "col", "colgroup", "data", "datalist", "dd", "del", "details", "dfn", "dialog", "dir", "div", "dl", "dt", "em", "embed", "fieldset", "figcaption", "figure", "font", "footer", "form", "h1", "h2", "h3", "h4", "h5", "h6", "head", "header", "hgroup", "hr", "html", "i", "iframe", "img", "input", "ins", "kbd", "label", "legend", "li", "link", "main", "map", "mark", "math", "menu", "meta", "meter", "nav", "noscript", "object", "ol", "optgroup", "option", "output", "p", "param", "picture", "pre", "progress", "q", "rp", "rt", "ruby", "s", "samp", "script", "search", "section", "select", "slot", "small", "source", "span", "strike", "strong", "style", "sub", "summary", "sup", "svg", "table", "tbody", "td", "template", "textarea", "tfoot", "th", "thead", "time", "title", "tr", "track", "tt", "u", "ul", "var", "video", "wbr"]
+
+/// Whether `name` is an element of HTML.
+fn html_element(name: str) -> bool { for e in HTML_ELEMENTS { if e == name { return true } }; false }
+
+fn is_void(name: str) -> bool {
+    name == "br" || name == "img" || name == "hr" || name == "input" || name == "meta" || name == "link" || name == "wbr" || name == "col"
+        || name == "source" || name == "area" || name == "base" || name == "embed" || name == "param" || name == "track"
+}
+
+/// Elements whose content is never shown.
+fn is_hidden_kind(name: str) -> bool {
+    name == "script" || name == "style" || name == "head" || name == "title" || name == "template" || name == "noscript" || name == "iframe"
+        || name == "object" || name == "button" || name == "select" || name == "textarea" || name == "svg" || name == "math" || name == "audio"
+        || name == "video" || name == "canvas" || name == "datalist" || name == "option" || name == "meta" || name == "link" || name == "rp"
+}
+
+fn is_block_tag(name: str) -> bool {
+    if name == "li" || name == "pre" || name == "table" || name == "tr" || name == "td" || name == "th" || name == "thead" || name == "tbody" || name == "tfoot" { return true }
+    for b in HTML_BLOCKS { if b == name { return true } }
+    false
+}
+
+/// The mark of an inline element, or 0.
+fn tag_mark(name: str) -> u32 {
+    if name == "strong" || name == "b" { STRONG }
+    else if name == "em" || name == "i" || name == "cite" || name == "dfn" || name == "var" { EMPHASIS }
+    else if name == "del" || name == "s" || name == "strike" { STRUCK }
+    else if name == "u" || name == "ins" { UNDERLINE }
+    else if name == "mark" { HIGHLIGHT }
+    else if name == "sup" { SUPERSCRIPT }
+    else if name == "sub" { SUBSCRIPT }
+    else if name == "small" { SMALL }
+    else if name == "code" || name == "tt" || name == "samp" { CODE }
+    else if name == "kbd" { KEYBOARD }
+    else { 0 }
+}
+
+// Tags
+
+/// Where the tag or comment starting at `i` ends (after its `>`), or `i` when there is none. Only elements of HTML
+/// count: `<US tech>` is text.
+fn html_tag_end(s: str, i: u64) -> u64 {
+    if byte_at(s, i) != '<' { return i }
+    if s[i..s.len()].starts_with("<!--") { let e = s.find_from("-->", i + 4) ?? s.len(); return if e < s.len() { e + 3 } else { i } }
+    let close = byte_at(s, i + 1) == '/'
+    let (name, k) = tag_name(s, if close { i + 2 } else { i + 1 })
+    if name.len() == 0 || !html_element(name) { return i }
+    let c = byte_at(s, k)
+    if c != ' ' && c != '>' && c != '/' && c != '\n' && c != '\t' { return i }
+    let e = attrs_end(s, k)
+    if e >= s.len() { return i }
+    e + 1
+}
+
+/// The `>` that ends a tag whose attributes start at `k`, past quoted values.
+fn attrs_end(s: str, k: u64) -> u64 {
+    let i = k
+    let quote: u8 = 0
+    while i < s.len() {
+        let c = s.byte(i)
+        if quote != 0 { if c == quote { quote = 0 } } else if c == '"' || c == '\'' { quote = c } else if c == '>' { return i }
+        i += 1
+    }
+    s.len()
+}
+
+/// The value of attribute `name` in the tag `tag`, entities read; "" when it has none.
+fn tag_attr(tag: str, name: str) -> str {
+    let (_, k) = tag_name(tag, if byte_at(tag, 1) == '/' { 2 } else { 1 })
+    let i = k
+    while i < tag.len() {
+        while i < tag.len() && (tag.byte(i) == ' ' || tag.byte(i) == '\n' || tag.byte(i) == '\t' || tag.byte(i) == '/') { i += 1 }
+        let start = i
+        while i < tag.len() && tag.byte(i) != '=' && tag.byte(i) != ' ' && tag.byte(i) != '>' && tag.byte(i) != '/' && tag.byte(i) != '\n' { i += 1 }
+        if i == start { break }
+        let key = tag[start..i].lower()
+        let value = ""
+        let given = false
+        while i < tag.len() && tag.byte(i) == ' ' { i += 1 }
+        if byte_at(tag, i) == '=' {
+            i += 1
+            given = true
+            while i < tag.len() && tag.byte(i) == ' ' { i += 1 }
+            let q = byte_at(tag, i)
+            if q == '"' || q == '\'' {
+                let e = tag.find_byte_from(i + 1) { c => c == q } ?? tag.len()
+                value = own(tag[i + 1..e])
+                i = e + 1
+            } else {
+                let e = i
+                while e < tag.len() && tag.byte(e) != ' ' && tag.byte(e) != '>' && tag.byte(e) != '\n' { e += 1 }
+                value = own(tag[i..e])
+                i = e
+            }
+        }
+        if key == name { return if given { unescape(value) } else { own(name) } }
+    }
+    ""
+}
+
+fn has_attr(tag: str, name: str) -> bool { tag_attr(tag, name).len() > 0 }
+
+/// A color of HTML or CSS: `#rgb`, `#rrggbb`, `rgb(r g b)`, `rgb(r, g, b)` or a few names.
+fn css_color(s: str) -> vein.Color {
+    let t = s.trim().lower()
+    if t.len() == 0 { return vein.Color {} }
+    if t.byte(0) == '#' {
+        let n: u32 = 0
+        for k in 1..t.len() {
+            let c = t.byte(k)
+            let v: u32 = if c >= '0' && c <= '9' { (c - '0').to_u32() } else if c >= 'a' && c <= 'f' { (c - 'a').to_u32() + 10 } else { return vein.Color {} }
+            n = (n << 4) | v
+        }
+        if t.len() == 4 { n = ((n & 0xF00) << 12) | ((n & 0xF00) << 8) | ((n & 0xF0) << 8) | ((n & 0xF0) << 4) | ((n & 0xF) << 4) | (n & 0xF) }
+        if t.len() != 4 && t.len() != 7 { return vein.Color {} }
+        return vein.rgb(n)
+    }
+    if t.starts_with("rgb") {
+        let open = t.find("(") ?? t.len()
+        let parts: [u32; 3] = [0, 0, 0]
+        let k: u64 = 0
+        let i = open + 1
+        while i < t.len() && k < 3 {
+            while i < t.len() && (t.byte(i) < '0' || t.byte(i) > '9') { i += 1 }
+            let n: u32 = 0
+            while i < t.len() && t.byte(i) >= '0' && t.byte(i) <= '9' { n = std.num.min(n * 10 + (t.byte(i) - '0').to_u32(), 255); i += 1 }
+            parts[k] = n
+            k += 1
+            while i < t.len() && t.byte(i) != ' ' && t.byte(i) != ',' { i += 1 }
+        }
+        if k == 3 { return vein.rgb((parts[0] << 16) | (parts[1] << 8) | parts[2]) }
+        return vein.Color {}
+    }
+    match t {
+        "red" => vein.rgb(0xE54545), "green" => vein.rgb(0x16A34A), "blue" => vein.rgb(0x3B82F6), "orange" => vein.rgb(0xF97316)
+        "purple" => vein.rgb(0x9333EA), "gray" => vein.rgb(0x808080), "grey" => vein.rgb(0x808080), "black" => vein.rgb(0x000000)
+        "white" => vein.rgb(0xFFFFFF), "yellow" => vein.rgb(0xFACC15), "brown" => vein.rgb(0xA52A2A), "pink" => vein.rgb(0xEC4899)
+        _ => vein.Color {}
+    }
+}
+
+/// The value of property `name` in a `style` attribute.
+fn style_prop(style: str, name: str) -> str {
+    for part in style.split(";") {
+        let colon = part.find(":") ?? part.len()
+        if colon < part.len() && part[0..colon].trim().lower() == name { return part[colon + 1..part.len()].trim() }
+    }
+    ""
+}
+
+/// The text color a `<span style>` or `<font color>` gives.
+fn tag_color(tag: str) -> vein.Color {
+    let c = css_color(tag_attr(tag, "color"))
+    if c.light != 0 { return c }
+    css_color(style_prop(tag_attr(tag, "style"), "color"))
+}
+
+/// Markdown's inline HTML: a tag of the text, turning marks on and off. `link` is the link a `<a href>` or the source
+/// an `<img>` was given.
+fn inline_tag(mut d: Doc, mut o: Out, tag: str, link: u32) {
+    if tag.starts_with("<!--") { return }
+    let close = byte_at(tag, 1) == '/'
+    let (name, _) = tag_name(tag, if close { 2 } else { 1 })
+    if d.exts.len() > 0 && tag_ext(d, name).len() > 0 {
+        if close { out_node_end(mut d, mut o) } else if link > 0 && out_node(mut d, mut o, link) && tag.ends_with("/>") { out_node_end(mut d, mut o) }
+        return
+    }
+    if name == "br" || (name == "p" && close) { out_break(mut d, mut o); return }
+    if name == "img" { image_span(mut d, mut o, tag, link); return }
+    if name == "a" {
+        if close { out_mark(mut d, mut o, LINK, false); out_link(mut d, mut o, 0) } else if link > 0 { out_mark(mut d, mut o, LINK, true); out_link(mut d, mut o, link) }
+        return
+    }
+    if name == "span" || name == "font" {
+        if close { out_mark(mut d, mut o, COLORED, false); if o.marks & COLORED == 0 { out_color(mut d, mut o, vein.Color {}) } }
+        else { let c = tag_color(tag); if c.light != 0 { out_color(mut d, mut o, c); out_mark(mut d, mut o, COLORED, true) } }
+        return
+    }
+    let m = tag_mark(name)
+    if m != 0 { out_mark(mut d, mut o, m, !close) }
+}
+
+/// An image in the text: its alt text, marked with its source.
+fn image_span(mut d: Doc, mut o: Out, tag: str, link: u32) {
+    if link == 0 || !d.options.images { out_text(mut d, mut o, tag_attr(tag, "alt")); return }
+    let w = tag_attr(tag, "width")
+    let h = tag_attr(tag, "height")
+    d.links[link.to_u64() - 1].w = std.num.min<u64>(std.num.parse_u64(w) ?? 0, 10000)
+    d.links[link.to_u64() - 1].h = std.num.min<u64>(std.num.parse_u64(h) ?? 0, 10000)
+    let alt = tag_attr(tag, "alt")
+    out_image(mut d, mut o, link, true)
+    out_text(mut d, mut o, alt)
+    out_image(mut d, mut o, 0, false)
+}
+
+// The tree
+
+@derive(Copy, Eq)
+enum Hk { Element, Text, Shut }
+
+@derive(Copy)
+struct Hn {
+    kind: Hk
+    /// Its tag's text, or its text, in the source.
+    at: u64
+    len: u64
+    /// The element's name in `Tree.names`.
+    name_at: u64 = 0
+    name_len: u64 = 0
+    end: u64 = 0
+    closed: bool = false
+}
+
+struct Tree { nodes: Vec<Hn> = [], names: str = "", open: Vec<u64> = [] }
+
+fn Tree.name(t: Tree, i: u64) -> view str { t.names[t.nodes[i].name_at..t.nodes[i].name_at + t.nodes[i].name_len] }
+
+fn tree_close(mut t: Tree) { let k = t.open.len() - 1; let i = t.open[k]; t.nodes[i].end = t.nodes.len(); t.nodes[i].closed = true; t.open.truncate(k) }
+
+/// Closes open elements up to and including the innermost named `name`, when one is open before a `stop`.
+fn tree_end(mut t: Tree, name: str, stops: [str]) -> bool {
+    let k = t.open.len()
+    while k > 0 {
+        k -= 1
+        let n = t.name(t.open[k])
+        if n == name { while t.open.len() > k { tree_close(mut t) }; return true }
+        for s in stops { if n == s { return false } }
+    }
+    false
+}
+
+fn tree_add(mut t: Tree, n: Hn, name: str) -> u64 {
+    let i = t.nodes.len()
+    let k = n
+    k.name_at = t.names.len()
+    k.name_len = name.len()
+    t.names.push(name)
+    k.end = i + 1
+    t.nodes.push(k)
+    i
+}
+
+/// Builds the tree of `s`.
+fn tree_of(s: str) -> Tree {
+    let t = Tree {}
+    let i: u64 = 0
+    let text: u64 = 0
+    while i < s.len() {
+        if s.byte(i) != '<' { i += 1; continue }
+        let rest: view str = s[i..s.len()]
+        let skip: u64 = 0
+        if rest.starts_with("<!--") { let e = s.find_from("-->", i + 4) ?? s.len(); skip = std.num.min(e + 3, s.len()) }
+        else if rest.starts_with("<!") || rest.starts_with("<?") { skip = std.num.min(attrs_end(s, i) + 1, s.len()) }
+        if skip > 0 {
+            if text < i { let _ = tree_add(mut t, Hn { kind: .Text, at: text, len: i - text }, "") }
+            i = skip; text = skip; continue
+        }
+        let close = byte_at(s, i + 1) == '/'
+        let (name, k) = tag_name(s, if close { i + 2 } else { i + 1 })
+        if name.len() == 0 { i += 1; continue }
+        let e = attrs_end(s, k)
+        if e >= s.len() { break }
+        if text < i { let _ = tree_add(mut t, Hn { kind: .Text, at: text, len: i - text }, "") }
+        let tag_end = e + 1
+        if close {
+            let found = tree_end(mut t, name, [])
+            if !found && name == "details" { let _ = tree_add(mut t, Hn { kind: .Shut, at: i, len: tag_end - i }, "") }
+            if !found && name == "p" { let _ = tree_add(mut t, Hn { kind: .Element, at: i, len: 0 }, "br") }
+            i = tag_end; text = tag_end
+            continue
+        }
+        // What a new element closes by itself.
+        if is_block_tag(name) && name != "li" && name != "td" && name != "th" && name != "tr" { let _ = tree_end(mut t, "p", ["div", "li", "td", "th", "blockquote", "section", "article", "details", "table"]) }
+        if name == "li" { let _ = tree_end(mut t, "li", ["ul", "ol", "menu", "dir"]) }
+        if name == "dt" || name == "dd" { let _ = tree_end(mut t, "dt", ["dl"]); let _ = tree_end(mut t, "dd", ["dl"]) }
+        if name == "tr" { let _ = tree_end(mut t, "tr", ["table", "thead", "tbody", "tfoot"]) }
+        if name == "td" || name == "th" { let _ = tree_end(mut t, "td", ["tr", "table"]); let _ = tree_end(mut t, "th", ["tr", "table"]) }
+        if name == "thead" || name == "tbody" || name == "tfoot" { let _ = tree_end(mut t, "thead", ["table"]); let _ = tree_end(mut t, "tbody", ["table"]) }
+        let n = tree_add(mut t, Hn { kind: .Element, at: i, len: tag_end - i }, name)
+        let self_closed = s.byte(e - 1) == '/'
+        if is_void(name) || self_closed { t.nodes[n].closed = true; i = tag_end; text = tag_end; continue }
+        // The text of these is not markup.
+        if name == "script" || name == "style" || name == "textarea" || name == "title" {
+            let stop = tag_end
+            while stop < s.len() && !(s.byte(stop) == '<' && byte_at(s, stop + 1) == '/' && folded_at(s, stop + 2, name)) { stop += 1 }
+            t.nodes[n].end = t.nodes.len(); t.nodes[n].closed = true
+            i = std.num.min(attrs_end(s, stop) + 1, s.len()); text = i
+            continue
+        }
+        t.open.push(n)
+        i = tag_end; text = tag_end
+    }
+    if text < s.len() { let _ = tree_add(mut t, Hn { kind: .Text, at: text, len: s.len() - text }, "") }
+    // Elements left open end with the text.
+    while t.open.len() > 0 { let k = t.open.len() - 1; let i2 = t.open[k]; t.nodes[i2].end = t.nodes.len(); t.open.truncate(k) }
+    t
+}
+
+// Reading the tree
+
+/// A whole HTML document.
+fn html_read(mut d: Doc, s: str) {
+    let details: Vec<u64> = []
+    html_fragment(mut d, s, mut details)
+    while details.len() > 0 { let k = details.len() - 1; d.close(details[k]); details.truncate(k) }
+    let k: u64 = 0
+    while k < d.blocks.len() { d.tops.push(k.to_u32()); k = d.blocks[k].end.to_u64() }
+}
+
+/// HTML whose disclosures may stay open past it, or close ones opened before it: `details`.
+fn html_fragment(mut d: Doc, s: str, mut details: Vec<u64>) {
+    let t = tree_of(s)
+    // A page shows its body.
+    let from: u64 = 0
+    let to = t.nodes.len()
+    for i in 0..t.nodes.len() { if t.nodes[i].kind == .Element && t.name(i) == "body" { from = i + 1; to = t.nodes[i].end; break } }
+    blocks_in(mut d, t, s, from, to, mut details, 0, 0)
+}
+
+fn hidden(t: Tree, s: str, i: u64) -> bool {
+    let name = t.name(i)
+    if is_hidden_kind(name) { return true }
+    let tag: view str = s[t.nodes[i].at..t.nodes[i].at + t.nodes[i].len]
+    if !tag.contains("hidden") && !tag.contains("none") { return false }
+    has_attr(tag, "hidden") || tag_attr(tag, "aria-hidden") == "true" || style_prop(tag_attr(tag, "style"), "display") == "none"
+}
+
+/// Whether node `i` holds a block element (and is read in block context).
+fn holds_blocks(t: Tree, i: u64) -> bool {
+    for k in i + 1..t.nodes[i].end { if t.nodes[k].kind == .Element && is_block_tag(t.name(k)) { return true } }
+    false
+}
+
+/// Paragraph alignment from an element's `align` or `text-align`.
+fn align_of(tag: str) -> u32 {
+    let a = tag_attr(tag, "align").lower()
+    let b = if a.len() > 0 { a } else { style_prop(tag_attr(tag, "style"), "text-align").lower() }
+    if b == "center" { CENTERED } else if b == "right" || b == "end" { RIGHT } else { 0 }
+}
+
+/// The nodes from `from` to `to`, siblings, in block context.
+fn blocks_in(mut d: Doc, t: Tree, s: str, from: u64, to: u64, mut details: Vec<u64>, depth: u64, align: u32) {
+    if depth > 128 { return }
+    let i = from
+    let run: u64 = from
+    while i < to {
+        let n = t.nodes[i]
+        let block = n.kind == .Shut || (n.kind == .Element && (is_block_tag(t.name(i)) || (tag_ext(d, own(t.name(i))).len() > 0 && !in_line(t, s, from, to, i)) || (holds_blocks(t, i) && !is_hidden_kind(t.name(i)))))
+        if !block { i = n.end; continue }
+        if run < i { paragraph_of(mut d, t, s, run, i, align) }
+        block_of(mut d, t, s, i, mut details, depth, align)
+        i = n.end
+        run = i
+    }
+    if run < to { paragraph_of(mut d, t, s, run, to, align) }
+}
+
+/// Whether element `i` of the app's syntax, one of the nodes from `from` to `to`, stands among words on its line.
+fn in_line(t: Tree, s: str, from: u64, to: u64, i: u64) -> bool {
+    if holds_blocks(t, i) { return false }
+    let k = from
+    let last = to
+    while k < i { last = k; k = t.nodes[k].end }
+    if last < i {
+        let n = t.nodes[last]
+        let words: view str = s[n.at..n.at + n.len]
+        if n.kind == .Text && words[(words.rfind("\n") ?? 0)..words.len()].trim().len() > 0 { return true }
+        if n.kind == .Element && !is_block_tag(t.name(last)) && tag_mark(t.name(last)) != 0 { return true }
+    }
+    let next = t.nodes[i].end
+    if next >= to { return false }
+    let n = t.nodes[next]
+    let words: view str = s[n.at..n.at + n.len]
+    (n.kind == .Text && words[0..words.find("\n") ?? words.len()].trim().len() > 0) || (n.kind == .Element && !is_block_tag(t.name(next)) && tag_mark(t.name(next)) != 0)
+}
+
+/// Inline nodes from `from` to `to` as a paragraph, when they hold more than white space.
+fn paragraph_of(mut d: Doc, t: Tree, s: str, from: u64, to: u64, align: u32) {
+    let any = false
+    for k in from..to {
+        if t.nodes[k].kind == .Text && s[t.nodes[k].at..t.nodes[k].at + t.nodes[k].len].trim().len() > 0 { any = true; break }
+        if t.nodes[k].kind == .Element && (t.name(k) == "img" || tag_ext(d, own(t.name(k))).len() > 0) { any = true; break }
+    }
+    if !any { return }
+    let b = d.add(Block { kind: .Paragraph, flags: align })
+    let o = out_open(d, true)
+    inlines_in(mut d, mut o, t, s, from, to, 0)
+    out_close(mut d, mut o, b)
+}
+
+fn block_of(mut d: Doc, t: Tree, s: str, i: u64, mut details: Vec<u64>, depth: u64, align: u32) {
+    let n = t.nodes[i]
+    if n.kind == .Shut {
+        if details.len() > 0 { let k = details.len() - 1; d.close(details[k]); details.truncate(k) }
+        return
+    }
+    if hidden(t, s, i) { return }
+    let name = t.name(i)
+    let tag: view str = s[n.at..n.at + n.len]
+    let ext = tag_ext(d, own(name))
+    if ext.len() > 0 {
+        let b = d.add(Block { kind: .Custom })
+        d.put_info(b, ext)
+        d.blocks[b].at = d.text.len().to_u32()
+        put_attrs(mut d, b, tag_attrs(own(tag)))
+        blocks_in(mut d, t, s, i + 1, n.end, mut details, depth + 1, align)
+        d.close(b)
+        return
+    }
+    let inner = i + 1
+    let mine = align_of(tag)
+    let al = if mine != 0 { mine } else { align }
+    if name.len() == 2 && name.byte(0) == 'h' && name.byte(1) >= '1' && name.byte(1) <= '6' {
+        let b = d.add(Block { kind: .Heading, n: (name.byte(1) - '0').to_u32(), flags: al })
+        let o = out_open(d, true)
+        inlines_in(mut d, mut o, t, s, inner, n.end, 0)
+        out_close(mut d, mut o, b)
+        let anchor = unique_slug(d, slug(own(d.words(b))))
+        d.put_info(b, anchor)
+        return
+    }
+    if name == "p" || name == "dt" || name == "figcaption" {
+        if holds_blocks(t, i) { blocks_in(mut d, t, s, inner, n.end, mut details, depth + 1, al); return }
+        let b = d.add(Block { kind: .Paragraph, flags: al })
+        let o = out_open(d, true)
+        if name == "dt" { out_mark(mut d, mut o, STRONG, true) }
+        inlines_in(mut d, mut o, t, s, inner, n.end, 0)
+        out_close(mut d, mut o, b)
+        if d.blocks[b].len == 0 && d.blocks[b].spans == 0 { d.blocks.truncate(b) }
+        return
+    }
+    if name == "blockquote" {
+        let b = d.add(Block { kind: .Quote, flags: alert_class(tag) })
+        blocks_in(mut d, t, s, inner, n.end, mut details, depth + 1, al)
+        d.close(b)
+        return
+    }
+    if name == "ul" || name == "ol" || name == "menu" || name == "dir" {
+        let start = std.num.parse_u64(tag_attr(tag, "start")) ?? 1
+        let b = d.add(Block { kind: .List, n: std.num.min<u64>(start, 999_999_999).to_u32(), flags: if name == "ol" { ORDERED } else { 0 } })
+        let k = inner
+        while k < n.end {
+            if t.nodes[k].kind == .Element && t.name(k) == "li" { item_of(mut d, t, s, k, mut details, depth) }
+            else if t.nodes[k].kind == .Element && !hidden(t, s, k) {
+                let it = d.add(Block { kind: .Item })
+                blocks_in(mut d, t, s, k, t.nodes[k].end, mut details, depth + 1, 0)
+                d.close(it)
+            }
+            k = t.nodes[k].end
+        }
+        d.close(b)
+        return
+    }
+    if name == "li" {
+        let b = d.add(Block { kind: .List })
+        item_of(mut d, t, s, i, mut details, depth)
+        d.close(b)
+        return
+    }
+    if name == "pre" {
+        let b = d.add(Block { kind: .Code })
+        let code = ""
+        pre_text(t, s, inner, n.end, mut code)
+        if code.starts_with("\n") { code = own(code[1..code.len()]) }
+        while code.ends_with("\n") { code = own(code[0..code.len() - 1]) }
+        d.blocks[b].at = d.text.len().to_u32()
+        d.text.push(code)
+        d.blocks[b].len = code.len().to_u32()
+        let lang = ""
+        for k in inner..n.end {
+            if t.nodes[k].kind == .Element && t.name(k) == "code" {
+                let class = tag_attr(s[t.nodes[k].at..t.nodes[k].at + t.nodes[k].len], "class")
+                for c in class.split(" ") { if c.starts_with("language-") { lang = own(c[9..c.len()]) } else if c.starts_with("lang-") { lang = own(c[5..c.len()]) } }
+            }
+        }
+        d.put_info(b, lang)
+        d.highlight(b)
+        return
+    }
+    if name == "hr" { let _ = d.add(Block { kind: .Rule }); return }
+    if name == "table" { table_of(mut d, t, s, i); return }
+    if name == "details" {
+        let b = d.add(Block { kind: .Details, flags: if has_attr(tag, "open") { OPEN } else { 0 } })
+        let k = inner
+        let run = inner
+        while k < n.end {
+            if t.nodes[k].kind == .Element && t.name(k) == "summary" {
+                if run < k { blocks_in(mut d, t, s, run, k, mut details, depth + 1, 0) }
+                let sm = d.add(Block { kind: .Summary })
+                let o = out_open(d, true)
+                inlines_in(mut d, mut o, t, s, k + 1, t.nodes[k].end, 0)
+                out_close(mut d, mut o, sm)
+                run = t.nodes[k].end
+            }
+            k = t.nodes[k].end
+        }
+        if run < n.end { blocks_in(mut d, t, s, run, n.end, mut details, depth + 1, 0) }
+        if n.closed { d.close(b) } else { details.push(b) }
+        return
+    }
+    // A container: a div, a section, an unknown element holding blocks.
+    blocks_in(mut d, t, s, inner, n.end, mut details, depth + 1, al)
+}
+
+/// The alert a quote's class names, as GitHub writes them (`markdown-alert-note`).
+fn alert_class(tag: str) -> u32 {
+    let c = tag_attr(tag, "class")
+    if c.contains("alert-note") { ALERT_NOTE } else if c.contains("alert-tip") { ALERT_TIP } else if c.contains("alert-important") { ALERT_IMPORTANT }
+    else if c.contains("alert-warning") { ALERT_WARNING } else if c.contains("alert-caution") { ALERT_CAUTION } else { 0 }
+}
+
+fn item_of(mut d: Doc, t: Tree, s: str, i: u64, mut details: Vec<u64>, depth: u64) {
+    let it = d.add(Block { kind: .Item })
+    // A checkbox first makes it a task.
+    let from = i + 1
+    let k = from
+    while k < t.nodes[i].end {
+        if t.nodes[k].kind == .Text && s[t.nodes[k].at..t.nodes[k].at + t.nodes[k].len].trim().len() == 0 { k += 1; continue }
+        if t.nodes[k].kind == .Element && t.name(k) == "p" { k += 1; continue }
+        if t.nodes[k].kind == .Element && t.name(k) == "input" {
+            let tag: view str = s[t.nodes[k].at..t.nodes[k].at + t.nodes[k].len]
+            if tag_attr(tag, "type").lower() == "checkbox" { let n = d.next_task(); d.blocks[it].flags = TASK | (if has_attr(tag, "checked") { DONE } else { 0 }); d.blocks[it].n = n; from = t.nodes[k].end }
+        }
+        break
+    }
+    blocks_in(mut d, t, s, from, t.nodes[i].end, mut details, depth + 1, 0)
+    d.close(it)
+}
+
+/// The text of a `<pre>` as written, `<br>` as line breaks.
+fn pre_text(t: Tree, s: str, from: u64, to: u64, mut out: str) {
+    for k in from..to {
+        if t.nodes[k].kind == .Text { out.push(unescape(s[t.nodes[k].at..t.nodes[k].at + t.nodes[k].len])) }
+        else if t.nodes[k].kind == .Element && t.name(k) == "br" { out.push_byte('\n') }
+    }
+}
+
+/// Inline nodes in inline context.
+fn inlines_in(mut d: Doc, mut o: Out, t: Tree, s: str, from: u64, to: u64, depth: u64) {
+    if depth > 128 { return }
+    let i = from
+    while i < to {
+        let n = t.nodes[i]
+        if n.kind == .Text { out_words(mut d, mut o, unescape(own(s[n.at..n.at + n.len]))); i += 1; continue }
+        if n.kind == .Shut { i += 1; continue }
+        if hidden(t, s, i) { i = n.end; continue }
+        let name = t.name(i)
+        let tag: view str = s[n.at..n.at + n.len]
+        let ext = if d.exts.len() > 0 { tag_ext(d, own(name)) } else { "" }
+        if ext.len() > 0 {
+            let (from, _) = if i + 1 < n.end { tag_close(s, n.at + n.len, name) } else { (n.at + n.len, n.at + n.len) }
+            let node = out_node(mut d, mut o, d.add_node(ext, s[n.at + n.len..from], tag_attrs(own(tag))))
+            inlines_in(mut d, mut o, t, s, i + 1, n.end, depth + 1)
+            if node { out_node_end(mut d, mut o) }
+            i = n.end
+            continue
+        }
+        if name == "br" || name == "hr" { out_break(mut d, mut o); i = n.end; continue }
+        if name == "input" { if tag_attr(tag, "type").lower() == "checkbox" { out_text(mut d, mut o, if has_attr(tag, "checked") { "☑ " } else { "☐ " }) }; i = n.end; continue }
+        if name == "img" {
+            let src = tag_attr(tag, "src")
+            if src.trim().len() > 0 { let k = d.add_link(d.resolved(move src), tag_attr(tag, "title")); image_span(mut d, mut o, tag, k) } else { out_text(mut d, mut o, tag_attr(tag, "alt")) }
+            i = n.end
+            continue
+        }
+        // A block met inline: its content on lines of its own.
+        let block = is_block_tag(name)
+        if block && d.text.len() > o.at { out_break(mut d, mut o) }
+        let m = tag_mark(name)
+        let link: u32 = 0
+        if name == "a" && d.options.links && o.marks & CUSTOM == 0 { let href = tag_attr(tag, "href"); if href.len() > 0 { link = d.add_link(d.resolved(move href), tag_attr(tag, "title")) } }
+        let color = if name == "span" || name == "font" { tag_color(tag) } else { vein.Color {} }
+        let was = o.color
+        let had = o.link
+        if m != 0 { out_mark(mut d, mut o, m, true) }
+        if link > 0 { out_mark(mut d, mut o, LINK, true); out_link(mut d, mut o, link) }
+        if color.light != 0 { out_color(mut d, mut o, color); out_mark(mut d, mut o, COLORED, true) }
+        if name == "q" { out_text(mut d, mut o, "“") }
+        inlines_in(mut d, mut o, t, s, i + 1, n.end, depth + 1)
+        if name == "q" { out_text(mut d, mut o, "”") }
+        if color.light != 0 { out_mark(mut d, mut o, COLORED, false); out_color(mut d, mut o, was) }
+        if link > 0 { out_mark(mut d, mut o, LINK, false); out_link(mut d, mut o, had) }
+        if m != 0 { out_mark(mut d, mut o, m, false) }
+        if block { out_break(mut d, mut o) }
+        i = n.end
+    }
+}
+
+fn table_of(mut d: Doc, t: Tree, s: str, i: u64) {
+    // Rows, in order, and whether each is a header row.
+    let rows: Vec<u64> = []
+    let heads: Vec<bool> = []
+    let cols: u64 = 0
+    for k in i + 1..t.nodes[i].end {
+        if t.nodes[k].kind != .Element || t.name(k) != "tr" { continue }
+        let in_head = false
+        let up = k
+        for j in i + 1..k { if t.nodes[j].kind == .Element && t.name(j) == "thead" && t.nodes[j].end > k { in_head = true } }
+        let _ = up
+        let cells: u64 = 0
+        let all_th = true
+        let c = k + 1
+        while c < t.nodes[k].end {
+            if t.nodes[c].kind == .Element && (t.name(c) == "td" || t.name(c) == "th") {
+                let span = std.num.parse_u64(tag_attr(s[t.nodes[c].at..t.nodes[c].at + t.nodes[c].len], "colspan")) ?? 1
+                cells += std.num.clamp(span, 1, 64)
+                if t.name(c) == "td" { all_th = false }
+            }
+            c = t.nodes[c].end
+        }
+        if cells == 0 { continue }
+        cols = std.num.max(cols, cells)
+        rows.push(k)
+        heads.push(in_head || (rows.len() == 1 && all_th))
+    }
+    if rows.len() == 0 { return }
+    let tb = d.add(Block { kind: .Table, n: cols.to_u32() })
+    for r in 0..rows.len() {
+        let k = rows[r]
+        let row = d.add(Block { kind: .Row, flags: if heads[r] { HEAD } else { 0 } })
+        let made: u64 = 0
+        let c = k + 1
+        while c < t.nodes[k].end && made < cols {
+            if t.nodes[c].kind == .Element && (t.name(c) == "td" || t.name(c) == "th") {
+                let tag: view str = s[t.nodes[c].at..t.nodes[c].at + t.nodes[c].len]
+                let al = align_of(tag)
+                let cell = d.add(Block { kind: .Cell, flags: if al == CENTERED { 2 } else if al == RIGHT { 3 } else { 0 } })
+                let o = out_open(d, true)
+                inlines_in(mut d, mut o, t, s, c + 1, t.nodes[c].end, 0)
+                out_close(mut d, mut o, cell)
+                made += 1
+                let span = std.num.clamp(std.num.parse_u64(tag_attr(tag, "colspan")) ?? 1, 1, 64)
+                for _ in 1..span { if made < cols { let e = d.add(Block { kind: .Cell }); d.blocks[e].at = d.text.len().to_u32(); made += 1 } }
+            }
+            c = t.nodes[c].end
+        }
+        while made < cols { let e = d.add(Block { kind: .Cell }); d.blocks[e].at = d.text.len().to_u32(); made += 1 }
+        d.close(row)
+    }
+    d.close(tb)
+}

@@ -1,0 +1,409 @@
+/// Finding in a text: plain words, or a pattern (a regular expression), which is read once and then followed in all its
+/// ways at the same time, so that no pattern takes long.
+namespace base
+
+/// What to look for.
+pub struct CodeSearch {
+    text: str = ""
+    /// Capital and small letters differ.
+    exact: bool = false
+    /// Only whole words.
+    word: bool = false
+    /// `text` is a pattern: `a+|[bc]\w`, `^` and `$` at the ends of lines. What takes its place may have `$1` and
+    /// `${name}` for what its groups found.
+    pattern: bool = false
+    /// Only in what was selected when the search began, or the carets' lines.
+    inside: bool = false
+}
+
+/// What was found: how many places, at most 10 000, the one that is selected, from 1, or 0, and what is wrong with the pattern.
+pub struct CodeFound { count: u64 = 0, at: u64 = 0, wrong: str = "" }
+
+const CODE_FINDS: u64 = 10_000
+
+fn code_word_mark(c: u32) -> bool { c == '_' || code_alnum(c) }
+fn code_fold_case(c: u32) -> u32 { if c < 0x80 { if c >= 'A' && c <= 'Z' { c + 32 } else { c } } else { std.text.lower_char(std.text.Char(c)) } }
+/// Whether each end of `r` is the end of a word, or of what is no word.
+fn code_whole(b: [u8], r: CodeRange) -> bool {
+    if r.is_empty() { return true }
+    let left = r.at == 0 || !code_word_mark(code_char(b, code_back(b, r.at))) || !code_word_mark(code_char(b, r.at))
+    left && (r.to >= b.len() || !code_word_mark(code_char(b, r.to)) || !code_word_mark(code_char(b, code_back(b, r.to))))
+}
+
+/// All places of `q` in `b`, in order and apart.
+fn code_find_all(b: [u8], q: CodeSearch, re: CodeRegex) -> Vec<CodeRange> {
+    let out: Vec<CodeRange> = []
+    if q.text.is_empty() || (q.pattern && !re.wrong.is_empty()) { return out }
+    let run = RegexRun.new(re)
+    let want: Vec<u32> = []
+    let text = code_plain(q.text)
+    let k: u64 = 0
+    while k < text.len() { let c = code_char(text, k); want.push(if q.exact { c } else { code_fold_case(c) }); k += code_long(text[k]) }
+    let at: u64 = 0
+    let last = CODE_OLD
+    while at <= b.len() && out.len() < CODE_FINDS {
+        let found = if q.pattern { run.find(re, b, at) } else { code_find_plain(b, want, q.exact, at) }
+        if found is .Some(r) {
+            let empty = r.is_empty()
+            if (!empty || r.at != last) && (!q.word || code_whole(b, r)) {
+                out.push(r)
+                last = r.to
+                at = if empty { code_step(b, r.to) } else { r.to }
+            } else { at = code_step(b, r.at) }
+        } else { break }
+    }
+    out
+}
+fn code_step(b: [u8], at: u64) -> u64 { if at < b.len() { at + code_long(b[at]) } else { at + 1 } }
+fn code_find_plain(b: [u8], want: [u32], exact: bool, from: u64) -> Option<CodeRange> {
+    let i = from
+    let first = want[0]
+    while i < b.len() {
+        if exact && first < 0x80 { i = b.find_byte(i, b.len(), first.to_u8()); if i >= b.len() { return .None } }
+        let to = i
+        let k: u64 = 0
+        while k < want.len() && to < b.len() {
+            let c = code_char(b, to)
+            if (if exact { c } else { code_fold_case(c) }) != want[k] { break }
+            to += code_long(b[to])
+            k += 1
+        }
+        if k == want.len() { return .Some(CodeRange { at: i, to }) }
+        i += code_long(b[i])
+    }
+    .None
+}
+
+// Patterns. One is a list of steps; jumps say how far they go, so a piece of it can be copied and moved.
+
+const RE_CHAR: u8 = 0
+const RE_ANY: u8 = 1
+/// One of the spans `a..a + b`, and none of them.
+const RE_IN: u8 = 2
+const RE_OUT: u8 = 3
+/// Goes on at `a` and, if that leads nowhere, at `b`.
+const RE_SPLIT: u8 = 4
+const RE_JUMP: u8 = 5
+const RE_SAVE: u8 = 6
+/// Holds at a place: the start and end of a line, the end of a word, not there, the start and end of the text.
+const RE_HOLD: u8 = 7
+const RE_DONE: u8 = 8
+
+/// Spans that stand for `\d`, `\w`, `\s`, and for all but those from `RE_NOT` on.
+const RE_DIGIT: u32 = 0xF000_0000
+const RE_WORD: u32 = 0xF000_0001
+const RE_SPACE: u32 = 0xF000_0002
+const RE_NOT: u32 = 0x100
+
+@derive(Copy)
+struct RegexStep { kind: u8, a: i64 = 0, b: i64 = 0 }
+@derive(Copy)
+struct RegexSpan { from: u32, to: u32 }
+struct CodeRegex {
+    steps: Vec<RegexStep>
+    spans: Vec<RegexSpan>
+    /// The name of each group, the whole first.
+    names: Vec<str>
+    any_case: bool
+    wrong: str
+    /// Where the pattern is read.
+    priv at: u64
+}
+/// Longer ones, from `(a{100}){100}`, are refused.
+const RE_MOST: u64 = 2_000
+
+fn CodeRegex.new(pattern: str, any_case: bool) -> CodeRegex {
+    let r = CodeRegex { steps: [], spans: [], names: [""], any_case, wrong: "", at: 0 }
+    let b: [u8] = pattern
+    if syn_is(b, 0, "(?i)") { r.any_case = true; r.at = 4 }
+    r.steps.push(RegexStep { kind: RE_SAVE, a: 0 })
+    r.either(b, 0)
+    if r.at < b.len() { r.fail("Unopened )") }
+    r.steps.push(RegexStep { kind: RE_SAVE, a: 1 })
+    r.steps.push(RegexStep { kind: RE_DONE })
+    r
+}
+fn CodeRegex.fail(mut r: CodeRegex, why: str) { if r.wrong.is_empty() { r.wrong = why.clone() } }
+priv fn CodeRegex.insert(mut r: CodeRegex, at: u64, s: RegexStep) { r.steps.push(s); let i = r.steps.len() - 1; while i > at { r.steps[i] = r.steps[i - 1]; i -= 1 }; r.steps[at] = s }
+/// `a|b|c`
+priv fn CodeRegex.either(mut r: CodeRegex, b: [u8], deep: u64) {
+    if deep > 400 { r.fail("Too many groups"); return }
+    let from = r.steps.len()
+    while r.at < b.len() && b[r.at] != '|' && b[r.at] != ')' && r.wrong.is_empty() { r.piece(b, deep) }
+    if r.at >= b.len() || b[r.at] != '|' { return }
+    r.at += 1
+    r.insert(from, RegexStep { kind: RE_SPLIT, a: 1, b: (r.steps.len() - from + 2).to_i64() })
+    let jump = r.steps.len()
+    r.steps.push(RegexStep { kind: RE_JUMP })
+    r.either(b, deep + 1)
+    r.steps[jump].a = (r.steps.len() - jump).to_i64()
+}
+/// One thing and how often it comes.
+priv fn CodeRegex.piece(mut r: CodeRegex, b: [u8], deep: u64) {
+    let from = r.steps.len()
+    let c = b[r.at]
+    if c == '(' { r.group(b, deep) }
+    else if c == '[' { r.set(b) }
+    else if c == '\\' { r.escape(b) }
+    else if c == '.' { r.at += 1; r.steps.push(RegexStep { kind: RE_ANY }) }
+    else if c == '^' { r.at += 1; r.steps.push(RegexStep { kind: RE_HOLD, a: 0 }) }
+    else if c == '$' { r.at += 1; r.steps.push(RegexStep { kind: RE_HOLD, a: 1 }) }
+    else if c == '*' || c == '+' || c == '?' { r.fail("Nothing to repeat"); return }
+    else { r.put(code_char(b, r.at)); r.at += code_long(c) }
+
+    while r.at < b.len() && r.wrong.is_empty() {
+        let least: u64 = 0
+        let most = CODE_OLD
+        let x = b[r.at]
+        if x == '+' { least = 1 } else if x == '?' { most = 1 } else if x == '{' {
+            let end = r.at + 1
+            let n = code_number(b, mut end)
+            if n == CODE_OLD { if end >= b.len() || b[end] != ',' { r.fail("Unfinished {"); return }; n = 0 }
+            least = n
+            most = n
+            if end < b.len() && b[end] == ',' { end += 1; most = code_number(b, mut end) }
+            if end >= b.len() || b[end] != '}' || most < least { r.fail("Unfinished {"); return }
+            r.at = end
+        } else if x != '*' { return }
+        r.at += 1
+        let lazy = r.at < b.len() && b[r.at] == '?'
+        if lazy { r.at += 1 }
+        r.repeat(from, least, most, lazy)
+    }
+}
+fn code_number(b: [u8], mut at: u64) -> u64 {
+    let n = CODE_OLD
+    while at < b.len() && syn_digit(b[at]) { n = std.num.min(if n == CODE_OLD { 0 } else { n }, 100_000) * 10 + (b[at] - '0').to_u64(); at += 1 }
+    n
+}
+priv fn CodeRegex.repeat(mut r: CodeRegex, from: u64, least: u64, most: u64, lazy: bool) {
+    let one = r.steps.slice(from, r.steps.len())
+    let n = one.len().to_i64()
+    let copies = if most == CODE_OLD { least + 1 } else { most }
+    if copies * (one.len() + 2) + from > RE_MOST { r.fail("Too long"); return }
+    r.steps.truncate(from)
+    for _ in 0..least { r.steps.append_copy(one) }
+    if most == CODE_OLD {
+        r.steps.push(code_split(1, n + 2, lazy))
+        r.steps.append_copy(one)
+        r.steps.push(RegexStep { kind: RE_JUMP, a: -(n + 1) })
+        return
+    }
+    for k in least..most { r.steps.push(code_split(1, (most - k).to_i64() * (n + 1), lazy)); r.steps.append_copy(one) }
+}
+fn code_split(on: i64, past: i64, lazy: bool) -> RegexStep { if lazy { RegexStep { kind: RE_SPLIT, a: past, b: on } } else { RegexStep { kind: RE_SPLIT, a: on, b: past } } }
+priv fn CodeRegex.put(mut r: CodeRegex, c: u32) { r.steps.push(RegexStep { kind: RE_CHAR, a: (if r.any_case { code_fold_case(c) } else { c }).to_i64() }) }
+priv fn CodeRegex.group(mut r: CodeRegex, b: [u8], deep: u64) {
+    r.at += 1
+    let slot = CODE_OLD
+    if syn_is(b, r.at, "?:") { r.at += 2 } else {
+        let name = ""
+        if r.at < b.len() && b[r.at] == '?' {
+            r.at += if syn_is(b, r.at, "?P<") { 3 } else if syn_is(b, r.at, "?<") && !syn_is(b, r.at, "?<=") && !syn_is(b, r.at, "?<!") { 2 } else { r.fail("Unknown group"); return }
+            let end = b.find_byte(r.at, b.len(), '>')
+            if end == b.len() || end == r.at { r.fail("Unfinished name"); return }
+            name = code_text(b[r.at..end])
+            r.at = end + 1
+        }
+        slot = r.names.len()
+        r.names.push(name)
+        r.steps.push(RegexStep { kind: RE_SAVE, a: (slot * 2).to_i64() })
+    }
+    r.either(b, deep + 1)
+    if r.at >= b.len() { r.fail("Unclosed ("); return }
+    r.at += 1
+    if slot != CODE_OLD { r.steps.push(RegexStep { kind: RE_SAVE, a: (slot * 2 + 1).to_i64() }) }
+}
+/// What `\` and the letter after it stand for: a character, or one of `RE_DIGIT`.. for many.
+priv fn CodeRegex.escaped(mut r: CodeRegex, b: [u8]) -> u32 {
+    if r.at + 1 >= b.len() { r.fail("Unfinished \\"); r.at = b.len(); return 0 }
+    let c = b[r.at + 1]
+    r.at += 1 + code_long(c)
+    if c == 'd' { return RE_DIGIT }
+    if c == 'w' { return RE_WORD }
+    if c == 's' { return RE_SPACE }
+    if c == 'D' { return RE_DIGIT + RE_NOT }
+    if c == 'W' { return RE_WORD + RE_NOT }
+    if c == 'S' { return RE_SPACE + RE_NOT }
+    if c == 'n' { return '\n' }
+    if c == 't' { return '\t' }
+    if c == 'r' { return '\r' }
+    if c == 'x' || c == 'u' {
+        // `\x41`, `\u0041`, `\u{1F600}`
+        let braces = r.at < b.len() && b[r.at] == '{'
+        if braces { r.at += 1 }
+        let most: u64 = if braces { 6 } else if c == 'x' { 2 } else { 4 }
+        let x: u32 = 0
+        let n: u64 = 0
+        while n < most && r.at < b.len() && code_hex(b[r.at]) < 16 { x = x * 16 + code_hex(b[r.at]); r.at += 1; n += 1 }
+        if n == 0 || (!braces && n < most) || (braces && (r.at >= b.len() || b[r.at] != '}')) { r.fail("Unfinished character"); return 0 }
+        if braces { r.at += 1 }
+        if x > 0x10FFFF || (x >= 0xD800 && x < 0xE000) { r.fail("No such character"); return 0 }
+        return x
+    }
+    if code_alnum(c.to_u32()) { r.fail("Unknown escape") }
+    code_char(b, r.at - code_long(c))
+}
+fn code_hex(c: u8) -> u32 { if syn_digit(c) { (c - '0').to_u32() } else { let x = syn_lower(c); if x >= 'a' && x <= 'f' { (x - 'a').to_u32() + 10 } else { 16 } } }
+priv fn CodeRegex.escape(mut r: CodeRegex, b: [u8]) {
+    let c = if r.at + 1 < b.len() { b[r.at + 1] } else { 0 }
+    let hold: i64 = if c == 'b' { 2 } else if c == 'B' { 3 } else if c == 'A' { 4 } else if c == 'z' { 5 } else { -1 }
+    if hold >= 0 { r.at += 2; r.steps.push(RegexStep { kind: RE_HOLD, a: hold }); return }
+    let x = r.escaped(b)
+    if x < RE_DIGIT { r.put(x); return }
+    r.spans.push(RegexSpan { from: x, to: x })
+    r.steps.push(RegexStep { kind: RE_IN, a: (r.spans.len() - 1).to_i64(), b: 1 })
+}
+/// `[a-z_]`
+priv fn CodeRegex.set(mut r: CodeRegex, b: [u8]) {
+    r.at += 1
+    let from = r.spans.len()
+    let not = r.at < b.len() && b[r.at] == '^'
+    if not { r.at += 1 }
+    let first = true
+    while true {
+        if r.at >= b.len() { r.fail("Unclosed ["); return }
+        if b[r.at] == ']' && !first { r.at += 1; break }
+        first = false
+        let x = r.one_of(b)
+        let to = x
+        if r.at + 1 < b.len() && b[r.at] == '-' && b[r.at + 1] != ']' && x < RE_DIGIT {
+            r.at += 1
+            to = r.one_of(b)
+            if to < x || to >= RE_DIGIT { r.fail("Letters out of order"); return }
+        }
+        if !r.wrong.is_empty() { return }
+        r.spans.push(RegexSpan { from: x, to })
+    }
+    r.steps.push(RegexStep { kind: if not { RE_OUT } else { RE_IN }, a: from.to_i64(), b: (r.spans.len() - from).to_i64() })
+}
+priv fn CodeRegex.one_of(mut r: CodeRegex, b: [u8]) -> u32 {
+    if b[r.at] == '\\' { return r.escaped(b) }
+    let c = code_char(b, r.at)
+    r.at += code_long(b[r.at])
+    c
+}
+
+fn CodeRegex.takes(r: CodeRegex, s: RegexStep, c: u32) -> bool {
+    if s.kind == RE_CHAR { return s.a == (if r.any_case { code_fold_case(c) } else { c }).to_i64() }
+    if s.kind == RE_ANY { return c != '\n' }
+    let at = s.a.to_u64()
+    let n = s.b.to_u64()
+    let has = r.spans_have(at, n, c)
+    if !has && r.any_case { has = r.spans_have(at, n, std.text.lower_char(std.text.Char(c))) || r.spans_have(at, n, std.text.upper_char(std.text.Char(c))) }
+    has == (s.kind == RE_IN)
+}
+priv fn CodeRegex.spans_have(r: CodeRegex, at: u64, n: u64, c: u32) -> bool {
+    for s in r.spans[at..at + n] {
+        if s.from < RE_DIGIT { if c >= s.from && c <= s.to { return true }; continue }
+        let what = s.from & 0xFF
+        let is = if what == 0 { c >= '0' && c <= '9' } else if what == 1 { code_word_mark(c) } else { c == ' ' || (c >= 9 && c <= 13) || (c >= 0x80 && std.text.is_whitespace(std.text.Char(c))) }
+        if is != ((s.from & RE_NOT) != 0) { return true }
+    }
+    false
+}
+fn code_holds_at(b: [u8], at: u64, what: i64) -> bool {
+    if what == 0 { return at == 0 || b[at - 1] == '\n' }
+    if what == 1 { return at >= b.len() || b[at] == '\n' }
+    if what == 4 { return at == 0 }
+    if what == 5 { return at >= b.len() }
+    let before = at > 0 && code_word_mark(code_char(b, code_back(b, at)))
+    let after = at < b.len() && code_word_mark(code_char(b, at))
+    (before != after) == (what == 2)
+}
+
+/// Follows a pattern: the steps it may be at, the best first, each with the ends of the groups on the way there.
+struct RegexRun { now: Vec<u64>, next: Vec<u64>, saved: Vec<u64>, later: Vec<u64>, seen: Vec<u64>, turn: u64, best: Vec<u64>, slots: u64 }
+fn RegexRun.new(r: CodeRegex) -> RegexRun {
+    let run = RegexRun { now: [], next: [], saved: [], later: [], seen: [], turn: 0, best: [], slots: r.names.len() * 2 }
+    for _ in r.steps { run.seen.push(0) }
+    run
+}
+/// Adds step `at`, and those it leads to without a letter, to `next`.
+fn RegexRun.add(mut m: RegexRun, r: CodeRegex, b: [u8], at: u64, pos: u64, mut ends: Vec<u64>) {
+    if m.seen[at] == m.turn { return }
+    m.seen[at] = m.turn
+    let s = r.steps[at]
+    if s.kind == RE_JUMP { m.add(r, b, (at.to_i64() + s.a).to_u64(), pos, mut ends) }
+    else if s.kind == RE_SPLIT { m.add(r, b, (at.to_i64() + s.a).to_u64(), pos, mut ends); m.add(r, b, (at.to_i64() + s.b).to_u64(), pos, mut ends) }
+    else if s.kind == RE_HOLD { if code_holds_at(b, pos, s.a) { m.add(r, b, at + 1, pos, mut ends) } }
+    else if s.kind == RE_SAVE {
+        let k = s.a.to_u64()
+        let was = ends[k]
+        ends[k] = pos
+        m.add(r, b, at + 1, pos, mut ends)
+        ends[k] = was
+    } else { m.next.push(at); m.later.append_copy(ends) }
+}
+/// The first place from `from` on. `m.best` has the ends of its groups.
+fn RegexRun.find(mut m: RegexRun, r: CodeRegex, b: [u8], from: u64) -> Option<CodeRange> {
+    let ends: Vec<u64> = []
+    let found = false
+    m.now.clear(); m.saved.clear()
+    let pos = from
+    // Without a way open yet a first letter that must be there is looked for.
+    let first = r.steps[1]
+    let skip = first.kind == RE_CHAR && !r.any_case && first.a < 0x80
+    while pos <= b.len() {
+        if m.now.len() == 0 {
+            if found { break }
+            if skip { pos = b.find_byte(pos, b.len(), first.a.to_u8()); if pos >= b.len() { break } }
+        }
+        m.turn += 1
+        m.next.clear(); m.later.clear()
+        // Those that were here before go first, and then one that starts here.
+        let c = if pos < b.len() { code_char(b, pos) } else { 0 }
+        let starts: Vec<u64> = std.mem.take(mut m.now)
+        let held: Vec<u64> = std.mem.take(mut m.saved)
+        if !found {
+            ends.clear()
+            for _ in 0..m.slots { ends.push(CODE_OLD) }
+            for i in 0..starts.len() { m.seen[starts[i]] = m.turn }
+            m.add(r, b, 0, pos, mut ends)
+            for i in 0..m.next.len() { starts.push(m.next[i]) }
+            held.append_copy(m.later)
+            m.next.clear(); m.later.clear()
+            m.turn += 1
+        }
+        let to = if pos < b.len() { pos + code_long(b[pos]) } else { pos }
+        for i in 0..starts.len() {
+            let at = starts[i]
+            let mine = held.slice(i * m.slots, (i + 1) * m.slots)
+            if r.steps[at].kind == RE_DONE { found = true; m.best = move mine; break }
+            if pos >= b.len() || !r.takes(r.steps[at], c) { continue }
+            ends.clear()
+            ends.append_copy(mine)
+            m.add(r, b, at + 1, to, mut ends)
+        }
+        starts.clear(); held.clear()
+        // The lists change places, so that they are made only once.
+        m.now = std.mem.replace(mut m.next, move starts)
+        m.saved = std.mem.replace(mut m.later, move held)
+        if pos >= b.len() { break }
+        pos = to
+    }
+    if found { .Some(CodeRange { at: m.best[0], to: m.best[1] }) } else { .None }
+}
+
+/// What takes the place of what was found: `with`, and in it `$1`, `$name` and `${name}` for the groups.
+fn code_swap_in(b: [u8], r: CodeRegex, m: RegexRun, with: str) -> Vec<u8> {
+    let w: [u8] = with
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    while i < w.len() {
+        if w[i] != '$' || i + 1 >= w.len() { out.push(w[i]); i += 1; continue }
+        if w[i + 1] == '$' { out.push('$'); i += 2; continue }
+        let from = i + 1
+        let braces = w[from] == '{'
+        if braces { from += 1 }
+        let to = if braces { w.find_byte(from, w.len(), '}') } else { syn_word(w, from, w.len(), "") }
+        if !braces && syn_digit(w[from]) { to = from; while to < w.len() && syn_digit(w[to]) { to += 1 } }
+        if to == from || (braces && to >= w.len()) { out.push('$'); i += 1; continue }
+        let at = from
+        let k = if syn_digit(w[from]) { code_number(w[0..to], mut at) } else { CODE_OLD }
+        if k == CODE_OLD { for n in 1..r.names.len() { if code_is(r.names[n], w[from..to]) { k = n } } }
+        if k < r.names.len() && m.best[k * 2 + 1] != CODE_OLD && m.best[k * 2] <= m.best[k * 2 + 1] { code_put(mut out, b[m.best[k * 2]..m.best[k * 2 + 1]]) }
+        i = if braces { to + 1 } else { to }
+    }
+    out
+}

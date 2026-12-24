@@ -1,0 +1,321 @@
+/// Requests, on one session with the system's cookies, cache and proxies.
+namespace host.shared.system.http
+
+const ON_HEAD: u32 = 3200
+const ON_SENT: u32 = 3201
+const ON_PART: u32 = 3202
+const ON_DONE: u32 = 3203
+const ON_LOST: u32 = 3204
+const FULL: u64 = 1048576 // so much may wait unread before the network is held back
+
+/// A request on its way, for `fetch`, `fetching` and `events`. The session's queue fills it and the main thread empties
+/// it: every change is made under its lock. Its blocks run on the main thread.
+@derive(Copy) struct Fetch {
+    priv request: objc.Strong, priv from: objc.Strong, priv into: objc.Strong,
+    priv stays: bool, // a redirection is not followed
+    priv whole: bool, // the body comes at the end, in `body`
+    priv due: bool, priv held: bool, priv new_sent: bool, priv new_part: bool, priv dropped: bool,
+    priv body: objc.Strong, priv response: objc.Strong, priv task: objc.Strong, priv file: objc.Strong, priv half: objc.Strong, priv broke: objc.Strong,
+    priv got: u64, priv all_: u64, priv sent_done: u64, priv sent_all: u64,
+    priv head: objc.Strong, priv sent: objc.Strong, priv part: objc.Strong, priv end: objc.Strong
+}
+const FETCH: objc.Kind<Fetch> = objc.kind("VeinFetch")
+@derive(Copy) struct Net { priv none: u64 }
+const NET: objc.Kind<Net> = objc.kind("VeinNet")
+const SESSION: objc.Fixed<objc.Strong> = objc.fixed("shared.system.http.session")
+/// Those of `http` that have a name.
+const NAMED: objc.Fixed<objc.Strong> = objc.fixed("shared.system.http.named")
+
+pub fn load() needs { host.side.All, std.Unsafe } {
+    FETCH.done(FETCH.begin(c"VeinFetch", objc.NSObject()))
+    let c = NET.begin(c"VeinNet", objc.NSObject())
+    objc.adopt(c, c"NSURLSessionDataDelegate")
+    objc.Add.vooooo(c, c"URLSession:task:willPerformHTTPRedirection:newRequest:completionHandler: v@:@@@@@?", { _me, _, _s, t, r, q, go => redirected(t, r, q, go) })
+    objc.Add.voooo(c, c"URLSession:dataTask:didReceiveResponse:completionHandler: v@:@@@@?", { _me, _, _s, t, r, go => answered(t, r, go) })
+    objc.Add.vooo(c, c"URLSession:dataTask:didReceiveData: v@:@@@", { _me, _, _s, t, d => came(fetch_of(t), d) })
+    objc.Add.vooiii(c, c"URLSession:task:didSendBodyData:totalBytesSent:totalBytesExpectedToSend: v@:@@qqq", { _me, _, _s, t, _n, done, all => went(fetch_of(t), done, all) })
+    objc.Add.vooo(c, c"URLSession:task:didCompleteWithError: v@:@@@", { _me, _, _s, t, e => completed(t, e) })
+    NET.done(c)
+    NAMED.set(objc.strong(objc.make(apple.NSMutableDictionary())))
+    host.C.VeinOnCall(objc.lit(c"http"), objc.many(host.Make.vkd({ request, move a => http(request, a) })))
+    host.C.VeinOnCall(objc.lit(c"http.cancel"), objc.many(host.Make.vkd({ _request, move a => stop(a) })))
+    host.C.VeinOnSource(objc.lit(c"http"), objc.many(host.Make.okd({ slot, move a => source(slot, a) })))
+}
+
+// The session
+
+fn session() -> Option<objc.Id> needs { host.side.All, std.Unsafe } {
+    let s = SESSION.get().get()
+    if !(s is .None) { return s }
+    let q = objc.make(apple.NSOperationQueue())
+    apple.Foundation.set_max_concurrent_operation_count(q, 1)
+    s = apple.Foundation.session_with_configuration_delegate_delegate_queue(apple.NSURLSession(), apple.Foundation.default_session_configuration(apple.NSURLSessionConfiguration()), NET.make(), q)
+    SESSION.set(objc.strong(s))
+    s
+}
+/// A task holds its fetch until it ended.
+fn key() -> u64 needs { host.side.All, std.Unsafe } { objc.raw(FETCH.find()) }
+fn fetch_of(t: Option<objc.Id>) -> Option<objc.Id> needs { host.side.All, std.Unsafe } { objc.Rt.objc_getAssociatedObject(t, key()) }
+fn give(t: Option<objc.Id>, f: Option<objc.Id>) needs { host.side.All, std.Unsafe } { objc.Rt.objc_setAssociatedObject(t, key(), f, 0x301) } // OBJC_ASSOCIATION_RETAIN
+
+fn redirected(t: Option<objc.Id>, r: Option<objc.Id>, q: Option<objc.Id>, go: Option<objc.Id>) needs { host.side.All, std.Unsafe } {
+    let f = fetch_of(t)
+    if f is .None || FETCH.state(f).stays { objc.call_vo(go, .None); return }
+    let (a, b) = (apple.Foundation.url(r), apple.Foundation.url(q))
+    let (p, o) = (apple.Foundation.port(a), apple.Foundation.port(b))
+    let same = apple.Foundation.is_equal(apple.Foundation.scheme(a), apple.Foundation.scheme(b)) && apple.Foundation.is_equal(apple.Foundation.host(a), apple.Foundation.host(b)) && (p == o || apple.Foundation.is_equal(p, o))
+    let next = objc.own(apple.Foundation.mutable_copy(q))
+    if !same { for name in [c"Authorization", c"Cookie", c"Proxy-Authorization"] { apple.Foundation.set_value_for_http_header_field(next, .None, objc.lit(name)) } }
+    objc.call_vo(go, next)
+}
+fn completed(t: Option<objc.Id>, e: Option<objc.Id>) needs { host.side.All, std.Unsafe } {
+    let f = fetch_of(t)
+    if !(f is .None) { ended(f, e) }
+    give(t, .None)
+}
+
+// A fetch
+
+/// One that is ready to start. `whole`: the body comes at the end.
+pub fn make(request: Option<objc.Id>, whole: bool) -> Option<objc.Id> needs { host.side.All, std.Unsafe } {
+    let (f, body) = (FETCH.make(), objc.make(apple.NSMutableData()))
+    FETCH.edit(f, { mut s => s.request = objc.strong(request); s.whole = whole; s.body = objc.strong(body) })
+    f
+}
+/// What it tells, all on the main thread: `head` once the answer's head is there, `part` with (bytes, got, all) and `end` with
+/// the error or nil.
+pub fn hear(f: Option<objc.Id>, head: Option<objc.Block<fn() -> ()>>, part: Option<objc.Block<fn(Option<objc.Id>, u64, u64) -> ()>>, end: Option<objc.Block<fn(Option<objc.Id>) -> ()>>) needs { host.side.All, std.Unsafe } {
+    let (a, b, c) = (objc.strong(objc.object(head)), objc.strong(objc.object(part)), objc.strong(objc.object(end)))
+    objc.locked(f, { => set_heard(f, a, b, c) })
+}
+fn set_heard(f: Option<objc.Id>, head: objc.Strong, part: objc.Strong, end: objc.Strong) needs { host.side.All, std.Unsafe } { FETCH.edit(f, { mut s => s.head = head; s.part = part; s.end = end }) }
+fn quiet(f: Option<objc.Id>) needs { host.side.All, std.Unsafe } {
+    objc.locked(f, { => FETCH.edit(f, { mut s => s.head = objc.strong(.None); s.sent = objc.strong(.None); s.part = objc.strong(.None); s.end = objc.strong(.None) }) })
+}
+/// The `NSHTTPURLResponse`, once there is a head.
+pub fn response(f: Option<objc.Id>) -> Option<objc.Id> needs { host.side.All, std.Unsafe } { if f is .None { .None } else { FETCH.state(f).response.get() } }
+
+pub fn start(f: Option<objc.Id>) needs { host.side.All, std.Unsafe } {
+    let s = FETCH.state(f)
+    let (request, from) = (s.request.get(), s.from.get())
+    let body = objc.hold(apple.Foundation.http_body(request))
+    let task = if !(from is .None) { apple.Foundation.upload_task_with_request_from_file(session(), request, from) }
+        else if apple.Foundation.length(body) > 0 { apple.Foundation.set_http_body(request, .None); apple.Foundation.upload_task_with_request_from_data(session(), request, body) }
+        else { apple.Foundation.data_task_with_request(session(), request) }
+    objc.locked(f, { => set_task(f, task) })
+    give(task, f)
+    apple.Foundation.resume(task)
+}
+fn set_task(f: Option<objc.Id>, task: Option<objc.Id>) needs { host.side.All, std.Unsafe } { FETCH.edit(f, { mut s => s.task = objc.strong(task) }) }
+/// Ends with `NSURLErrorCancelled`.
+pub fn cancel(f: Option<objc.Id>) needs { host.side.All, std.Unsafe } { if !(f is .None) { apple.Foundation.cancel(FETCH.state(f).task.get()) } }
+/// Ends without another word.
+pub fn drop(f: Option<objc.Id>) needs { host.side.All, std.Unsafe } {
+    if f is .None { return }
+    objc.locked(f, { => FETCH.edit(f, { mut s => s.dropped = true }) })
+    quiet(f)
+    cancel(f)
+}
+
+/// From here to `ended`: on the session's queue.
+fn answered(t: Option<objc.Id>, r: Option<objc.Id>, go: Option<objc.Id>) needs { host.side.All, std.Unsafe } {
+    let f = fetch_of(t)
+    if !(f is .None) {
+        objc.locked(f, { => begin(f, r) })
+        let kept = objc.strong(f)
+        objc.on_main(objc.Once.v({ => objc.call_v(FETCH.state(kept.get()).head.get()) }))
+    }
+    objc.call_vi(go, apple.NSURLSessionResponseAllow)
+}
+fn begin(f: Option<objc.Id>, r: Option<objc.Id>) needs { host.side.All, std.Unsafe } {
+    let all = std.num.max(apple.Foundation.expected_content_length(r), 0).to_u64()
+    FETCH.edit(f, { mut s => s.response = objc.strong(r); s.all_ = all })
+    let status = apple.Foundation.status_code(r)
+    if FETCH.state(f).into.get() is .None || status < 200 || status >= 300 { return }
+    let name = apple.Foundation.uuid_string(apple.Foundation.uuid(apple.NSUUID()))
+    let half = apple.Foundation.file_url_with_path(apple.NSURL(), apple.Foundation.string_by_appending_path_component(apple.Foundation.NSTemporaryDirectory(), name))
+    let _ = apple.Foundation.create_file_at_path_contents_attributes(apple.Foundation.default_manager(apple.NSFileManager()), apple.Foundation.path(half), .None, .None)
+    let e: Option<objc.Id> = .None
+    let file = apple.Foundation.file_handle_for_writing_to_url_error(apple.NSFileHandle(), half, mut e)
+    FETCH.edit(f, { mut s => s.half = objc.strong(half); s.file = objc.strong(file) })
+    if file is .None { broken(f, e) }
+}
+fn broken(f: Option<objc.Id>, e: Option<objc.Id>) needs { host.side.All, std.Unsafe } { FETCH.edit(f, { mut s => s.broke = objc.strong(e) }); cancel(f) }
+fn came(f: Option<objc.Id>, d: Option<objc.Id>) needs { host.side.All, std.Unsafe } {
+    if f is .None { return }
+    objc.locked(f, { => take(f, d) })
+    soon(f)
+}
+fn take(f: Option<objc.Id>, d: Option<objc.Id>) needs { host.side.All, std.Unsafe } {
+    let n = apple.Foundation.length(d)
+    FETCH.edit(f, { mut s => s.got += n; s.new_part = true })
+    let s = FETCH.state(f)
+    if !(s.file.get() is .None) {
+        let e: Option<objc.Id> = .None
+        if !apple.Foundation.write_data_error(s.file.get(), d, mut e) { broken(f, e) }
+        return
+    }
+    apple.Foundation.append_data(s.body.get(), d)
+    if !s.whole && !s.held && apple.Foundation.length(s.body.get()) > FULL { FETCH.edit(f, { mut s => s.held = true }); apple.Foundation.suspend(s.task.get()) }
+}
+fn went(f: Option<objc.Id>, done: i64, all: i64) needs { host.side.All, std.Unsafe } {
+    if f is .None { return }
+    objc.locked(f, { => set_sent(f, std.num.max(done, 0).to_u64(), std.num.max(all, 0).to_u64()) })
+    soon(f)
+}
+fn set_sent(f: Option<objc.Id>, done: u64, all: u64) needs { host.side.All, std.Unsafe } { FETCH.edit(f, { mut s => s.sent_done = done; s.sent_all = all; s.new_sent = true }) }
+/// Gathers what comes within a frame, and mere numbers within a tenth of a second.
+fn soon(f: Option<objc.Id>) needs { host.side.All, std.Unsafe } { objc.locked(f, { => wait(f) }) }
+fn wait(f: Option<objc.Id>) needs { host.side.All, std.Unsafe } {
+    let s = FETCH.state(f)
+    if s.due || s.whole { return }
+    FETCH.edit(f, { mut s => s.due = true })
+    let kept = objc.strong(f)
+    objc.after(if !(s.file.get() is .None) || !s.new_part { 0.1 } else { 0.016 }, objc.Once.v({ => flush(kept.get()) }))
+}
+fn ended(f: Option<objc.Id>, e: Option<objc.Id>) needs { host.side.All, std.Unsafe } {
+    let (kept, why) = (objc.strong(f), objc.strong(objc.locked(f, { => finish(f, e) })))
+    objc.on_main(objc.Once.v({ => tell_end(kept.get(), why.get()) }))
+}
+/// Puts a file in its place, and says what went wrong.
+fn finish(f: Option<objc.Id>, e: Option<objc.Id>) -> Option<objc.Id> needs { host.side.All, std.Unsafe } {
+    let s = FETCH.state(f)
+    let (why, unread): (Option<objc.Id>, Option<objc.Id>) = (if s.broke.get() is .None { e } else { s.broke.get() }, .None)
+    if s.file.get() is .None { return why }
+    let _ = apple.Foundation.close_and_return_error(s.file.get(), mut unread)
+    let (m, into, half) = (apple.Foundation.default_manager(apple.NSFileManager()), s.into.get(), s.half.get())
+    if why is .None && !s.dropped {
+        let moved: Option<objc.Id> = .None
+        let _ = apple.Foundation.create_directory_at_url_with_intermediate_directories_attributes_error(m, apple.Foundation.url_by_deleting_last_path_component(into), true, .None, mut unread)
+        let _ = apple.Foundation.remove_item_at_url_error(m, into, mut unread)
+        if !apple.Foundation.move_item_at_url_to_url_error(m, half, into, mut moved) { why = moved }
+    }
+    if !(why is .None) || s.dropped { let _ = apple.Foundation.remove_item_at_url_error(m, half, mut unread) }
+    why
+}
+
+/// From here on: on the main thread.
+fn flush(f: Option<objc.Id>) needs { host.side.All, std.Unsafe } {
+    let fresh = objc.make(apple.NSMutableData())
+    let s = objc.locked(f, { => empty(f, fresh) })
+    let bytes = objc.hold(s.body.get())
+    // What these tell may end in `drop`, which lets go of them.
+    if s.new_sent { objc.call_vuu(objc.hold(FETCH.state(f).sent.get()), s.sent_done, s.sent_all) }
+    if s.new_part { objc.call_vouu(objc.hold(FETCH.state(f).part.get()), bytes, s.got, s.all_) }
+}
+/// What there was to tell, which is told now.
+fn empty(f: Option<objc.Id>, fresh: Option<objc.Id>) -> Fetch needs { host.side.All, std.Unsafe } {
+    let s = FETCH.state(f)
+    FETCH.edit(f, { mut s => s.due = false; s.new_sent = false; s.held = false; if s.new_part { s.new_part = false; s.body = objc.strong(fresh) } })
+    if s.held { apple.Foundation.resume(s.task.get()) }
+    s
+}
+fn tell_end(f: Option<objc.Id>, why: Option<objc.Id>) needs { host.side.All, std.Unsafe } {
+    if !FETCH.state(f).whole { flush(f) }
+    objc.call_vo(objc.hold(FETCH.state(f).end.get()), why)
+    quiet(f)
+}
+
+// Requests
+
+/// A request to a web address, with its headers; nil when it is none.
+pub fn request(url: Option<objc.Id>, headers: Option<objc.Id>, schemes: Option<objc.Id>) -> Option<objc.Id> needs { host.side.All } {
+    let u = apple.Foundation.url_with_string(apple.NSURL(), url)
+    let scheme = apple.Foundation.lowercase_string(apple.Foundation.scheme(u))
+    if apple.Foundation.length(apple.Foundation.host(u)) == 0 || scheme is .None || !apple.Foundation.contains_object(schemes, scheme) { return .None }
+    let q = apple.Foundation.request_with_url(apple.NSMutableURLRequest(), u)
+    for i in 0..apple.Foundation.count(headers) {
+        let h = apple.Foundation.object_at_index(headers, i)
+        apple.Foundation.add_value_for_http_header_field(q, apple.Foundation.object_at_index(h, 1), apple.Foundation.object_at_index(h, 0))
+    }
+    q
+}
+/// `http` and `https`.
+pub fn web() -> Option<objc.Id> needs { host.side.All, std.Unsafe } { host.shared.system.small.both(host.shared.system.small.one(objc.lit(c"http")), objc.lit(c"https")) }
+
+fn wrong(what: std.ffi.CStr, which: Option<objc.Id>) -> Option<objc.Id> needs { host.side.All, std.Unsafe } { host.shared.system.small.wrong(objc.lit(c"vein"), 1, host.shared.system.small.join(objc.lit(what), which)) }
+
+fn made(mut a: host.Reader, whole: bool, mut e: Option<objc.Id>) -> Option<objc.Id> needs { host.side.All, std.Unsafe } {
+    let (url, verb, from, into) = (host.C.VrStr(mut a), host.C.VrStr(mut a), host.C.VrStr(mut a), host.C.VrStr(mut a))
+    let patience = host.C.VrU32(mut a)
+    let follow = host.C.VrBool(mut a)
+    let q = request(url, host.C.VrPairs(mut a), web())
+    let body = host.C.VrData(mut a)
+    if q is .None { e = wrong(c"not a web address: ", url); return .None }
+    let (source, place): (Option<objc.Id>, Option<objc.Id>) = (.None, .None)
+    if apple.Foundation.length(from) > 0 {
+        source = host.shared.system.files.file(from)
+        if source is .None { e = wrong(c"no such place: ", from); return .None }
+    }
+    if apple.Foundation.length(into) > 0 {
+        place = host.shared.system.files.file(into)
+        if place is .None { e = wrong(c"no such place: ", into); return .None }
+    }
+    if !(source is .None) && !apple.Foundation.check_resource_is_reachable_and_return_error(source, mut e) { return .None }
+    let sends = apple.Foundation.length(body) > 0
+    apple.Foundation.set_http_method(q, if apple.Foundation.length(verb) > 0 { verb } else if sends || !(source is .None) { objc.lit(c"POST") } else { objc.lit(c"GET") })
+    apple.Foundation.set_timeout_interval(q, (if patience == 0 { 60000.0 } else { patience.to_f64() }) / 1000.0)
+    if sends { apple.Foundation.set_http_body(q, body) }
+    let f = make(q, whole)
+    FETCH.edit(f, { mut s => s.stays = !follow; s.from = objc.strong(source); s.into = objc.strong(place) })
+    f
+}
+/// The head of the answer, for system's reply.blood.
+fn answer(f: Option<objc.Id>) -> Option<objc.Id> needs { host.side.All, std.Unsafe } {
+    let (d, r, lines) = (host.C.VeinBytes(), response(f), "")
+    let fields = apple.Foundation.all_header_fields(r)
+    let names = apple.Foundation.all_keys(fields)
+    for i in 0..apple.Foundation.count(names) {
+        let name = apple.Foundation.object_at_index(names, i)
+        lines.push("${objc.words(name)}: ${objc.words(apple.Foundation.object_for_key(fields, name))}\n")
+    }
+    host.C.VwU32(d, apple.Foundation.status_code(r).to_u32())
+    host.C.VwStr(d, apple.Foundation.absolute_string(apple.Foundation.url(r)))
+    host.C.VwStr(d, objc.ns(lines))
+    d
+}
+
+fn http(request: u32, args: host.Reader) needs { host.side.All, std.Unsafe } {
+    let (a, e): (host.Reader, Option<objc.Id>) = (args, .None)
+    let (key, named) = (host.C.VrStr(mut a), NAMED.get().get())
+    cancel(apple.Foundation.object_for_key(named, key))
+    apple.Foundation.remove_object_for_key(named, key)
+    let f = made(mut a, true, mut e)
+    if f is .None { host.C.VeinEnd(request, e); return }
+    let (weak, name) = (objc.weak(f), objc.strong(key))
+    hear(f, .None, .None, objc.once(objc.Once.vo({ e => fetched(request, weak.get(), name.get(), e) })))
+    if apple.Foundation.length(key) > 0 { apple.Foundation.set_object_for_key(named, f, key) }
+    start(f)
+}
+fn fetched(request: u32, f: Option<objc.Id>, key: Option<objc.Id>, e: Option<objc.Id>) needs { host.side.All, std.Unsafe } {
+    let named = NAMED.get().get()
+    if !(f is .None) && apple.Foundation.object_for_key(named, key) == f { apple.Foundation.remove_object_for_key(named, key) }
+    if !(e is .None) { host.C.VeinEnd(request, e); return }
+    let d = answer(f)
+    host.C.VwData(d, if f is .None { .None } else { FETCH.state(f).body.get() })
+    host.C.VeinReply(request, host.DONE, d)
+}
+fn stop(args: host.Reader) needs { host.side.All, std.Unsafe } { let a = args; cancel(apple.Foundation.object_for_key(NAMED.get().get(), host.C.VrStr(mut a))) }
+
+fn source(slot: u32, args: host.Reader) -> Option<objc.Id> needs { host.side.All, std.Unsafe } {
+    let (a, e): (host.Reader, Option<objc.Id>) = (args, .None)
+    let f = made(mut a, false, mut e)
+    if f is .None { lost(slot, e); return .None }
+    let weak = objc.weak(f)
+    hear(f, objc.many(objc.Many.v({ => say_head(slot, weak.get()) })), objc.many(objc.Many.vouu({ bytes, got, all => say_part(slot, bytes, got, all) })), objc.once(objc.Once.vo({ e => say_end(slot, e) })))
+    let sent = objc.strong(objc.object(objc.many(objc.Many.vuu({ done, all => say_sent(slot, done, all) }))))
+    FETCH.edit(f, { mut s => s.sent = sent })
+    start(f)
+    let kept = objc.strong(f)
+    objc.object(objc.many(objc.Many.v({ => drop(kept.get()) })))
+}
+fn lost(slot: u32, e: Option<objc.Id>) needs { host.side.All } {
+    let d = host.C.VeinBytes()
+    host.C.VwU32(d, host.C.VeinOutcome(e).to_u32())
+    host.C.VwStr(d, apple.Foundation.localized_description(e))
+    host.C.VeinEmit(slot, ON_LOST, 0.0, d)
+}
+fn say_head(slot: u32, f: Option<objc.Id>) needs { host.side.All, std.Unsafe } { let d = answer(f); host.C.VwU32(d, 0); host.C.VeinEmit(slot, ON_HEAD, 0.0, d) }
+fn say_sent(slot: u32, done: u64, all: u64) needs { host.side.All } { let d = host.C.VeinBytes(); host.C.VwU64(d, done); host.C.VwU64(d, all); host.C.VeinEmit(slot, ON_SENT, 0.0, d) }
+fn say_part(slot: u32, bytes: Option<objc.Id>, got: u64, all: u64) needs { host.side.All } { let d = host.C.VeinBytes(); host.C.VwU64(d, got); host.C.VwU64(d, all); host.C.VwData(d, bytes); host.C.VeinEmit(slot, ON_PART, 0.0, d) }
+fn say_end(slot: u32, e: Option<objc.Id>) needs { host.side.All } { if e is .None { host.C.VeinEmit(slot, ON_DONE, 0.0, .None) } else { lost(slot, e) } }

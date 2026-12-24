@@ -1,0 +1,474 @@
+/// The loop: hands events to the app's Blood and carries out the operations it answers, for the platform's main.blood.
+/// Also the few requests that every app has, and the scripts that drive an app (VEIN_SCRIPT).
+namespace host.shared.loop
+
+/// `events` waits for the next round, `ops` is room for the answer. `cpu` to `worst_apply` are what `stats` tells of.
+@derive(Copy) struct Loop {
+    app: u64, platform: objc.Strong, views: objc.Strong, events: objc.Strong, ops: objc.Strong, pumping: bool, started: bool,
+    script: objc.Strong, line: u64, left: i64,
+    cpu: f64, wall: f64, first: f64, spent: u64, batches: u64, worst: u64, bytes: u64, applied: u64, worst_apply: u64,
+}
+const NOW: objc.Fixed<Loop> = objc.fixed("shared.loop.now")
+/// What other files send messages to: `host.C.VeinLoop()`.
+@derive(Copy) struct Face { none: u64 }
+const FACE: objc.Kind<Face> = objc.kind("Vein")
+const ONE: objc.Fixed<objc.Strong> = objc.fixed("shared.loop.one")
+
+/// Whether `main` started the process, and it is no other app's.
+const OWN: objc.Fixed<bool> = objc.fixed("shared.loop.own")
+/// How many canvases, charts and shaders were drawn.
+const DRAWN: objc.Fixed<u64> = objc.fixed("shared.loop.drawn")
+/// Whether the performance monitor hears of each round.
+const HEARD: objc.Fixed<bool> = objc.fixed("shared.loop.heard")
+
+/// `REFUSED` in vein/runtime.blood.
+pub const REFUSED: u64 = 0xffff_ffff_ffff_ffff
+const EVERY_MS: i64 = 1_000_000
+
+pub fn guest() -> bool needs { host.side.All, std.Unsafe } { !OWN.get() }
+/// `main` calls it before anything else.
+pub fn set_own() needs { host.side.All, std.Unsafe } { OWN.set(true) }
+pub fn drawn() -> u64 needs { host.side.All, std.Unsafe } { DRAWN.get() }
+pub fn count_drawn() needs { host.side.All, std.Unsafe } { DRAWN.set(DRAWN.get() + 1) }
+pub fn hear_rounds(on: bool) needs { host.side.All, std.Unsafe } { HEARD.set(on) }
+
+@export("VeinLoop") pub fn loop_c() -> Option<objc.Id> { provide { std.Unsafe } { provide { host.side.All } { face() } } }
+fn face() -> Option<objc.Id> needs { host.side.All, std.Unsafe } { ONE.get().get() }
+pub fn platform() -> Option<objc.Id> needs { host.side.All, std.Unsafe } { NOW.get().platform.get() }
+/// By slot; NSNull when free.
+pub fn views() -> Option<objc.Id> needs { host.side.All, std.Unsafe } { NOW.get().views.get() }
+pub fn set_platform(p: Option<objc.Id>) needs { host.side.All, std.Unsafe } {
+    let kept = objc.strong(p)
+    NOW.edit({ mut n => n.platform = kept })
+}
+
+// ---- What the process is
+
+fn variable(name: std.ffi.CStr) -> Option<objc.Id> needs { host.side.All, std.Unsafe } {
+    apple.Foundation.object_for_key(apple.Foundation.environment(apple.Foundation.process_info(apple.NSProcessInfo())), objc.lit(name))
+}
+const HOME: objc.Fixed<objc.Strong> = objc.fixed("shared.loop.home")
+@export("VeinHome") pub fn home_c() -> Option<objc.Id> { provide { std.Unsafe } { provide { host.side.All } { home() } } }
+/// Where the app's own files are, and its Info.plist: its bundle, or as a guest its framework.
+pub fn home() -> Option<objc.Id> needs { host.side.All, std.Unsafe } {
+    if !guest() { return apple.Foundation.main_bundle(apple.NSBundle()) }
+    if HOME.get().get() is .None {
+        // A class made while the app runs does not know its image, so the framework is found by the place of its code.
+        let place = apple.DlInfo { path: 0, base: 0, name: 0, at: 0 }
+        let _ = apple.C.dladdr(apple.__dso_handle(), mut place)
+        let path = apple.Foundation.string_with_utf8_string(apple.NSString(), place.path)
+        while apple.Foundation.length(path) > 1 && !apple.Foundation.has_suffix(path, objc.lit(c".framework")) { path = apple.Foundation.string_by_deleting_last_path_component(path) }
+        let bundle = objc.strong(apple.Foundation.bundle_with_path(apple.NSBundle(), path))
+        HOME.set(bundle)
+    }
+    HOME.get().get()
+}
+@export("VeinOwnName") pub fn own_name_c() -> Option<objc.Id> { provide { std.Unsafe } { provide { host.side.All } { own_name() } } }
+/// The folder, under the system's for such things, and the keychain service that are the app's.
+pub fn own_name() -> Option<objc.Id> needs { host.side.All, std.Unsafe } {
+    let id = apple.Foundation.bundle_identifier(apple.Foundation.main_bundle(apple.NSBundle()))
+    let name = if id is .None { objc.lit(c"vein") } else { id }
+    if !guest() { return name }
+    let mine = apple.Foundation.bundle_identifier(home())
+    objc.ns("${objc.words(name)}.${if mine is .None { "(null)" } else { objc.words(mine) }}")
+}
+@export("VeinDefaultTitle") pub fn default_title_c() -> Option<objc.Id> { provide { std.Unsafe } { provide { host.side.All } { default_title() } } }
+pub fn default_title() -> Option<objc.Id> needs { host.side.All, std.Unsafe } {
+    let name = apple.Foundation.object_for_key(apple.Foundation.info_dictionary(home()), objc.lit(c"CFBundleDisplayName"))
+    if name is .None { apple.Foundation.process_name(apple.Foundation.process_info(apple.NSProcessInfo())) } else { name }
+}
+
+// ---- What the app is told of its surroundings
+
+const EMOJI: objc.Fixed<u32> = objc.fixed("shared.loop.emoji")
+/// The newest Emoji version the system draws. What each system came with is known; a later one may draw those of 18.0.
+fn newest_emoji() -> u32 needs { host.side.All, std.Unsafe } {
+    if objc.since(27, 0) {
+        let font = objc.own(apple.CoreText.CTFontCreateWithName(objc.lit(c"AppleColorEmoji"), 16.0, .None))
+        let cracking: [u16; 2] = [0xD83E, 0xDEEB]
+        let glyphs: [u16; 2] = [0, 0]
+        return if apple.CoreText.CTFontGetGlyphsForCharacters(font, .Some(cracking[..]), mut glyphs, 2) { 1800 } else { 1700 }
+    }
+    if objc.since(26, 4) { return 1700 }
+    let (mid, old) = host.side.loop.EMOJI
+    if objc.since(mid, 4) { 1600 } else if objc.since(old, 4) { 1501 } else { 1500 }
+}
+const FIXED: objc.Fixed<(bool, u64)> = objc.fixed("shared.loop.fixed")
+/// Milliseconds since 1970, or the time a scripted run wants it to be.
+fn now_ms() -> u64 needs { host.side.All, std.Unsafe } {
+    let (known, ms) = FIXED.get()
+    if !known {
+        let given = variable(c"VEIN_NOW_MS")
+        ms = if given is .None { 0 } else { apple.C.strtoull(apple.Foundation.utf8_string_with(given), 0, 10) }
+        FIXED.set((true, ms))
+    }
+    if ms != 0 { ms } else { wall_ms().to_u64() }
+}
+fn zone_minutes() -> i32 needs { host.side.All } { (apple.Foundation.seconds_from_gmt(apple.Foundation.local_time_zone(apple.NSTimeZone())) / 60).to_i32() }
+
+@derive(Copy) pub struct Room { pub size: objc.Size, pub left: f64, pub top: f64, pub right: f64, pub bottom: f64, pub dark: bool, pub platform: u32 }
+/// Where the app is shown, as vein/runtime.blood reads it.
+pub fn environment(r: Room) -> Option<objc.Id> needs { host.side.All, std.Unsafe } {
+    if EMOJI.get() == 0 { EMOJI.set(newest_emoji()) }
+    let rtl = apple.Foundation.character_direction_for_language(apple.NSLocale(), host.shared.short.first(host.C.VeinLanguages())) == apple.NSLocaleLanguageDirectionRightToLeft
+    let b = std.bytes.Bytes.new()
+    for n in [r.size.w, r.size.h, r.left, r.top, r.right, r.bottom] { b.push_u32_le(n.to_f32().to_bits()) }
+    b.push_u32_le(if r.dark { 1 } else { 0 })
+    b.push_u32_le(r.platform)
+    b.push_u64_le(now_ms())
+    b.push_u32_le(zone_minutes().to_u32())
+    b.push_u32_le(host.side.loop.text_scale().to_f32().to_bits())
+    b.push_u32_le(if rtl { 1 } else { 0 })
+    b.push_u32_le(EMOJI.get())
+    objc.data(b)
+}
+
+// ---- Measuring
+
+/// CPU time of every thread, drawing and compositing requests included.
+fn cpu_ms() -> f64 needs { host.side.All } {
+    let none = apple.Timeval { tv_sec: 0, tv_usec: 0 }
+    let u = apple.Rusage { ru_utime: none, ru_stime: none, ru_maxrss: 0, ru_ixrss: 0, ru_idrss: 0, ru_isrss: 0, ru_minflt: 0, ru_majflt: 0, ru_nswap: 0, ru_inblock: 0, ru_oublock: 0, ru_msgsnd: 0, ru_msgrcv: 0, ru_nsignals: 0, ru_nvcsw: 0, ru_nivcsw: 0 }
+    let _ = apple.C.getrusage(0, mut u)
+    (u.ru_utime.tv_sec + u.ru_stime.tv_sec).to_f64() * 1e3 + (u.ru_utime.tv_usec + u.ru_stime.tv_usec).to_f64() / 1e3
+}
+fn wall_ms() -> f64 needs { host.side.All } { apple.Foundation.time_interval_since1970(apple.Foundation.date(apple.NSDate())) * 1e3 }
+/// When the process began.
+fn born_ms() -> f64 needs { host.side.All, std.Unsafe } {
+    let what: [i32; 4] = [1, 14, 1, apple.C.getpid()] // CTL_KERN, KERN_PROC, KERN_PROC_PID
+    let size: u64 = 1024 // a `kinfo_proc` has 648 bytes, and begins with the time
+    let d = apple.Foundation.data_with_length(apple.NSMutableData(), size)
+    let at = apple.Foundation.mutable_bytes(d)
+    if apple.C.sysctl(what, 4, at, mut size, 0, 0) != 0 { return 0.0 }
+    let t = std.ffi.Ptr.from_raw<apple.Timeval>(at).read()
+    t.tv_sec.to_f64() * 1e3 + t.tv_usec.to_f64() / 1e3
+}
+fn clock() -> u64 needs { host.side.All } { apple.C.clock_gettime_nsec_np(apple._CLOCK_UPTIME_RAW) }
+fn larger(a: u64, b: u64) -> u64 { if a > b { a } else { b } }
+
+// ---- Rounds
+
+/// Opens the app and tells it where it is. The platform calls it once there is a view.
+pub fn start() needs { host.side.All, std.Unsafe } {
+    let app = host.shared.dev.open()
+    NOW.edit({ mut n => n.app = app; n.started = true })
+    event(host.EV_START, if variable(c"VEIN_RUN") is .None { 0 } else { 1 }, 0.0, 0.0, host.side.main.environment())
+    // Another day, or another offset, changes what a calendar shows.
+    for name in [apple.NSCalendarDayChangedNotification(), apple.NSSystemTimeZoneDidChangeNotification()] {
+        let _ = apple.Foundation.add_observer_for_name_object_queue_using_block(apple.Foundation.default_center(apple.NSNotificationCenter()), name, .None, apple.Foundation.main_queue(apple.NSOperationQueue()),
+            objc.many(objc.Many.vo({ _ =>
+                apple.Foundation.reset_system_time_zone(apple.NSTimeZone()) // the process keeps the zone it read first
+                environment_changed()
+            })))
+    }
+    let path = variable(c"VEIN_SCRIPT")
+    if path is .None { return }
+    let e: Option<objc.Id> = .None
+    let lines = objc.strong(apple.Foundation.components_separated_by_string(apple.Foundation.string_with_contents_of_file_encoding_error(apple.NSString(), path, 4, mut e), objc.lit(c"\n")))
+    NOW.edit({ mut n => n.script = lines })
+    objc.after(0.3, objc.Once.v({ => step() }))
+}
+pub fn environment_changed() needs { host.side.All, std.Unsafe } { if NOW.get().started { event(host.EV_ENV, 0, 0.0, 0.0, host.side.main.environment()) } }
+pub fn tell(kind: u32, slot: u32) needs { host.side.All, std.Unsafe } { event(kind, slot, 0.0, 0.0, .None) }
+
+pub fn event(kind: u32, slot: u32, a: f32, c: f32, body: Option<objc.Id>) needs { host.side.All, std.Unsafe } {
+    let s = NOW.get()
+    if !s.started { return }
+    let to = s.events.get()
+    let b = std.bytes.Bytes.new()
+    if apple.Foundation.length(to) == 0 { // a batch begins with the time: it says when its events came, and draws nothing
+        b.push_u32_le(host.EV_ENV)
+        b.push_u32_le(1)
+        b.push_u64_le(0)
+        b.push_u32_le(12)
+        b.push_u64_le(now_ms())
+        b.push_u32_le(zone_minutes().to_u32())
+    }
+    let n = apple.Foundation.length(body)
+    b.push_u32_le(kind)
+    b.push_u32_le(slot)
+    b.push_u32_le(a.to_bits())
+    b.push_u32_le(c.to_bits())
+    b.push_u32_le(n.to_u32())
+    apple.CoreFoundation.CFDataAppendBytes(to, b)
+    if n > 0 {
+        apple.Foundation.append_data(to, body)
+        if n % 4 != 0 { apple.Foundation.increase_length_by(to, 4 - n % 4) }
+    }
+    pump()
+}
+
+/// Runs Blood until it has nothing left to say. Views that report a change while operations are being applied add to the
+/// next round instead of coming in between.
+///
+/// An exception of AppKit's or UIKit's leaves the views half made. AppKit goes on after one, so the app would stay on
+/// screen without hearing anything: it says what happened and ends, as for a trap in Blood.
+fn pump() needs { host.side.All, std.Unsafe } {
+    if NOW.get().pumping { return }
+    NOW.edit({ mut n => n.pumping = true })
+    let e: Option<objc.Id> = .None
+    if objc.Rt.attempt({ _ => drain() }, 0, mut e) != 0 {
+        let thrown = objc.own(e)
+        if objc.is_kind(thrown, apple.NSException()) {
+            let calls = apple.Foundation.components_joined_by_string(apple.Foundation.call_stack_symbols(thrown), objc.lit(c"\n"))
+            host.log("${objc.words(apple.Foundation.name(thrown))}: ${objc.words(apple.Foundation.reason(thrown))}\n${objc.words(calls)}")
+        } else { host.log("something was thrown: ${objc.words(objc.Rt.description(thrown))}") }
+        apple.C.abort()
+    }
+    NOW.edit({ mut n => n.pumping = false })
+}
+fn drain() needs { host.side.All, std.Unsafe } { while apple.Foundation.length(NOW.get().events.get()) > 0 { round() } }
+fn round() needs { host.side.All, std.Unsafe } {
+    let s = NOW.get()
+    let batch = s.events.get()
+    let (fresh, held) = (objc.strong(host.shared.plug.bytes()), objc.hold(batch))
+    NOW.edit({ mut n => n.events = fresh })
+    let t0 = clock()
+    let n = host.shared.dev.send(s.app, apple.Foundation.bytes(held), apple.Foundation.length(held))
+    let ops = s.ops.get()
+    if n > apple.Foundation.length(ops) { apple.Foundation.set_length(ops, n * 2) }
+    if n > 0 { n = host.shared.dev.take(s.app, apple.Foundation.mutable_bytes(ops), apple.Foundation.length(ops)) }
+    let t1 = clock()
+    if n > 0 { apply(apple.Foundation.mutable_bytes(ops), n) }
+    let t2 = clock()
+    let first = if s.first == 0.0 && n > 0 { wall_ms() - born_ms() } else { s.first }
+    let (blood, applied) = (t1 - t0, t2 - t1)
+    NOW.edit({ mut l =>
+        l.spent += blood; l.worst = larger(l.worst, blood); l.batches += 1; l.bytes += n; l.first = first
+        l.applied += applied; l.worst_apply = larger(l.worst_apply, applied)
+    })
+    if HEARD.get() { host.shared.system.monitor.round(held, blood, applied, n) }
+}
+
+// ---- Operations
+
+/// A place or a size: one that is no number, as a share of nothing is, would make the system throw.
+fn place(mut r: host.Reader) -> f64 needs { std.Unsafe } { let v = host.shared.plug.float(mut r).to_f64(); if host.shared.short.is_finite(v) { v } else { 0.0 } }
+fn int(mut r: host.Reader) -> u32 needs { std.Unsafe } { host.shared.plug.int(mut r) }
+fn text(mut r: host.Reader) -> Option<objc.Id> needs { host.side.All, std.Unsafe } { host.shared.plug.text(mut r) }
+fn texts(mut r: host.Reader) -> Option<objc.Id> needs { host.side.All, std.Unsafe } {
+    let all = host.shared.short.array()
+    for _ in 0..int(mut r) { host.shared.short.push(all, text(mut r)) }
+    all
+}
+/// Room for a slot.
+fn grow(slot: u32) needs { host.side.All, std.Unsafe } { let all = views(); while host.shared.short.count(all) <= slot.to_u64() { host.shared.short.push(all, host.shared.short.null()) } }
+fn view_(slot: u32) -> Option<objc.Id> needs { host.side.All, std.Unsafe } { host.shared.short.at(views(), slot.to_u64()) }
+pub fn put(slot: u32, v: Option<objc.Id>) needs { host.side.All, std.Unsafe } { apple.Foundation.set_object_at_indexed_subscript(views(), host.shared.short.some(v), slot.to_u64()) }
+pub fn is_holder(v: Option<objc.Id>) -> bool needs { host.side.All } { apple.Foundation.conforms_to_protocol(v, objc.Rt.objc_getProtocol(c"VeinHolder")) }
+
+fn apply(at: u64, length: u64) needs { host.side.All, std.Unsafe } {
+    let r = host.Reader { at, end: at + length }
+    host.side.loop.begin()
+    host.shared.effect.coming(at, length)
+    while r.at < r.end { let op = int(mut r); if op < 14 { change(op, mut r) } else { ask(op, mut r) } }
+    host.side.main.committed()
+    host.shared.plug.run_committed()
+    host.side.loop.commit()
+}
+fn unknown(op: u32) needs { host.side.All, std.Unsafe } { host.log("unknown operation $op"); apple.C.abort() }
+/// What is about a view.
+fn change(op: u32, mut r: host.Reader) needs { host.side.All, std.Unsafe } {
+    let slot = int(mut r)
+    match op {
+        1 => { let kind = int(mut r); let parent = int(mut r); grow(slot); host.side.main.create(slot, kind, parent) }
+        2 => { let v = objc.hold(view_(slot)); if is_holder(v) { host.Own.vein_gone(v); put(slot, .None) } else { host.side.main.remove(slot) } }
+        3 => { let n = int(mut r); host.side.main.order(slot, r.at, n); r.at += n.to_u64() * 4 }
+        4 => {
+            let moves = int(mut r) != 0
+            let (x, y, w, h) = (place(mut r), place(mut r), place(mut r), place(mut r))
+            host.side.main.frame(slot, objc.Rect { x, y, w, h }, moves)
+        }
+        5 => { let p = std.ffi.Ptr.from_raw<host.Paint>(r.at).read(); r.at += std.mem.size_of<host.Paint>(); host.side.main.paint(slot, p) }
+        6 => host.side.main.text(slot, words(slot, mut r)),
+        7 => { let value = int(mut r); let off = int(mut r) != 0; host.side.main.value(slot, value, off) }
+        8 => { let (w, h) = (place(mut r), place(mut r)); host.side.main.content(slot, objc.Size { w, h }) }
+        9 => { let id = int(mut r); let (at, n) = host.shared.plug.run(mut r); host.shared.plug.facet_changed(slot, id, at, n) }
+        10 => { let id = int(mut r); host.shared.plug.facet_changed(slot, id, 0, 0) }
+        11 => {
+            let parent = int(mut r)
+            let name = text(mut r)
+            let (at, n) = host.shared.plug.run(mut r)
+            grow(slot)
+            host.side.main.add(host.shared.plug.native_make(slot, name, at, n), slot, parent)
+        }
+        12 => { let (at, n) = host.shared.plug.run(mut r); host.shared.plug.native_set(view_(slot), at, n) }
+        13 => {
+            let name = text(mut r)
+            let (at, n) = host.shared.plug.run(mut r)
+            grow(slot)
+            put(slot, host.shared.plug.source_start(slot, objc.hold(view_(slot)), name, at, n))
+        }
+        _ => unknown(op),
+    }
+}
+fn words(slot: u32, mut r: host.Reader) -> host.Text needs { std.Unsafe } {
+    let size = host.shared.plug.float(mut r)
+    let (weight, mono) = (int(mut r), int(mut r))
+    let fg = host.shared.plug.color(mut r)
+    let (align, lines) = (int(mut r), int(mut r))
+    let (text, text_len) = host.shared.plug.run(mut r)
+    let (data, data_len) = host.shared.plug.run(mut r)
+    host.Text { size, weight, mono, fg, align, lines, text, text_len, data, data_len, slot }
+}
+/// What is about the app, and requests.
+fn ask(op: u32, mut r: host.Reader) needs { host.side.All, std.Unsafe } {
+    match op {
+        20 => { let request = int(mut r); let args = texts(mut r); host.side.loop.exec(request, args, host.shared.plug.blob(mut r)) }
+        21 => { let request = int(mut r); load_file(request, text(mut r)) }
+        22 => { let name = text(mut r); save_file(name, host.shared.plug.blob(mut r)) }
+        23 => { let (request, ms) = (int(mut r), int(mut r)); objc.after(ms.to_f64() / 1000.0, objc.Once.v({ => reply(request, 0, .None) })) }
+        24 => host.side.main.haptic(int(mut r)),
+        25 => { let request = int(mut r); objc.on_main(objc.Once.v({ => host.side.main.pick_folder(request) })) }
+        26 => host.side.main.copy_text(text(mut r)),
+        27 => { let url = apple.Foundation.url_with_string(apple.NSURL(), text(mut r)); if !(url is .None) { host.side.main.open(url) } }
+        28 => { let slot = int(mut r); let _ = int(mut r); host.side.main.focus(slot) }
+        29 => { let slot = int(mut r); host.side.main.scroll(slot, place(mut r), true) }
+        30 => host.side.main.title(text(mut r)),
+        31 => { let slot = int(mut r); host.side.main.scroll(slot, place(mut r), false) }
+        32 => host.side.main.watch(texts(mut r)),
+        33 => { let name = text(mut r); let _ = apple.C.setenv(apple.Foundation.utf8_string_with(name), apple.Foundation.utf8_string_with(text(mut r)), 1) }
+        40 => { let request = int(mut r); let name = text(mut r); let (at, n) = host.shared.plug.run(mut r); host.shared.plug.called(request, name, at, n) }
+        _ => unknown(op),
+    }
+}
+
+// ---- Requests
+
+pub fn reply(request: u32, status: i32, body: Option<objc.Id>) needs { host.side.All, std.Unsafe } { event(host.EV_REPLY, request, status.to_f32(), 0.0, body) }
+
+/// A file of `c.save`, by the last part of its name.
+fn stored(name: Option<objc.Id>) -> Option<objc.Id> needs { host.side.All, std.Unsafe } {
+    let dir = variable(c"VEIN_DATA")
+    let files = apple.Foundation.default_manager(apple.NSFileManager())
+    let url = if dir is .None { apple.Foundation.url_by_appending_path_component(host.shared.short.first(apple.Foundation.ur_ls_for_directory_in_domains(files, 14, 1)), own_name()) } // NSApplicationSupportDirectory, NSUserDomainMask
+        else { apple.Foundation.file_url_with_path(apple.NSURL(), dir) }
+    let e: Option<objc.Id> = .None
+    let _ = apple.Foundation.create_directory_at_url_with_intermediate_directories_attributes_error(files, url, true, .None, mut e)
+    apple.Foundation.url_by_appending_path_component(url, apple.Foundation.last_path_component(name))
+}
+fn load_file(request: u32, name: Option<objc.Id>) needs { host.side.All, std.Unsafe } {
+    let url = objc.strong(stored(name))
+    objc.on_main(objc.Once.v({ => loaded(request, url.get()) }))
+}
+fn loaded(request: u32, url: Option<objc.Id>) needs { host.side.All, std.Unsafe } {
+    let d = apple.Foundation.data_with_contents_of_url(apple.NSData(), url)
+    reply(request, if d is .None { 1 } else { 0 }, d)
+}
+fn save_file(name: Option<objc.Id>, body: Option<objc.Id>) needs { host.side.All, std.Unsafe } {
+    let e: Option<objc.Id> = .None
+    if !apple.Foundation.write_to_url_options_error(body, stored(name), 1, mut e) { host.log("could not save ${objc.words(name)}: ${objc.words(objc.Rt.description(e))}") } // NSDataWritingAtomic
+}
+
+// ---- Scripts: VEIN_SCRIPT drives an app by the keys in its source
+
+fn named(verb: str) -> u32 {
+    match verb {
+        "tap" => host.EV_TAP, "text" => host.EV_TEXT, "toggle" => host.EV_TOGGLE, "pick" => host.EV_PICK, "submit" => host.EV_SUBMIT,
+        "drag" => host.EV_DRAG, "double" => host.EV_DOUBLE, "close" => host.EV_CLOSE, "menu" => host.EV_MENU, _ => 0,
+    }
+}
+fn say(line: str) needs { host.side.All } { let _ = objc.Rt.write(2, line[..]) }
+fn step() needs { host.side.All, std.Unsafe } {
+    while NOW.get().line < host.shared.short.count(NOW.get().script.get()) {
+        let line = host.shared.short.at(NOW.get().script.get(), NOW.get().line)
+        NOW.edit({ mut n => n.line += 1 })
+        if !carry_out(apple.Foundation.components_separated_by_string(line, objc.lit(c" "))) { return }
+    }
+}
+/// Whether the next line follows at once.
+fn carry_out(w: Option<objc.Id>) -> bool needs { host.side.All, std.Unsafe } {
+    let (n, verb) = (host.shared.short.count(w), objc.words(host.shared.short.at(w, 0)))
+    let key = apple.Foundation.string_by_replacing_occurrences_of_string_with_string(if n > 1 { host.shared.short.at(w, 1) } else { objc.lit(c"") }, objc.lit(c"_"), objc.lit(c" "))
+    let rest = if n > 2 { apple.Foundation.components_joined_by_string(apple.Foundation.subarray_with_range(w, objc.Range { at: 2, len: n - 2 }), objc.lit(c" ")) } else { objc.lit(c"") }
+    let kind = named(verb)
+    if kind != 0 {
+        let b = std.bytes.Bytes.new()
+        b.push_byte(kind.to_u8())
+        b.push_bytes(std.bytes.of_str(objc.words(key))[..])
+        b.push_byte(0)
+        b.push_bytes(std.bytes.of_str(objc.words(rest))[..])
+        event(host.EV_NAMED, 0, apple.Foundation.float_value(rest), 0.0, objc.data(b))
+        return true
+    }
+    match verb {
+        "wait" => { objc.after(apple.Foundation.int_value(key).to_f64() / 1000.0, objc.Once.v({ => step() })); return false }
+        "shot" => { let _ = apple.Foundation.write_to_file_atomically(host.side.main.snapshot(), host.shared.short.at(w, 1), true) }
+        "resetstats" => {
+            let (cpu, wall) = (cpu_ms(), wall_ms())
+            DRAWN.set(0)
+            NOW.edit({ mut l => l.spent = 0; l.worst = 0; l.applied = 0; l.worst_apply = 0; l.batches = 0; l.bytes = 0; l.cpu = cpu; l.wall = wall })
+        }
+        "stats" => {
+            let line = stats()
+            let e: Option<objc.Id> = .None
+            if n > 1 { let _ = apple.Foundation.write_to_file_atomically_encoding_error(objc.ns(line), host.shared.short.at(w, 1), true, 4, mut e) } else { say(line) }
+        }
+        "scrollbench" => { bench(apple.Foundation.int_value(key).to_i64(), apple.Foundation.float_value(rest).to_f64()); return false }
+        "quit" => apple.C.exit(0),
+        "say" => say("${objc.words(apple.Foundation.components_joined_by_string(apple.Foundation.subarray_with_range(w, objc.Range { at: 1, len: n - 1 }), objc.lit(c" ")))}\n"),
+        "calls" => calls(host.shared.short.at(w, 1)),
+        _ => if verb.len() > 0 && !host.C.VeinScriptVerb(w) { say("script: no verb $verb\n") },
+    }
+    true
+}
+/// Checks the messages with fixed types that a file lists, a line each: where, the selector and its letters, between
+/// tabs. `bin/vein check` writes it; objc/check.blood says what fits.
+fn calls(path: Option<objc.Id>) needs { host.side.All, std.Unsafe } {
+    let e: Option<objc.Id> = .None
+    let text = objc.words(apple.Foundation.string_with_contents_of_file_encoding_error(apple.NSString(), path, 4, mut e))
+    let all: Vec<objc.Sent> = []
+    for line in text.split("\n") {
+        let parts: Vec<str> = []
+        for p in line.split("\t") { parts.push(p.clone()) }
+        if parts.len() == 3 { all.push(objc.Sent { at: parts[0].clone(), name: parts[1].clone(), letters: parts[2].clone() }) }
+    }
+    let wrong = provide { std.mem.Arena } { objc.check_calls(all) }
+    for w in wrong { say("vein: call check: $w\n") }
+    say("calls: ${all.len()} checked, ${wrong.len()} wrong\n")
+}
+fn as_(format: std.ffi.CStr, n: f64) -> str needs { host.side.All } { host.shared.system.small.printed(format, n) }
+fn stats() -> str needs { host.side.All, std.Unsafe } {
+    let l = NOW.get()
+    let each = larger(l.batches, 1).to_f64() * 1e3
+    let (one, whole) = (c"%.1f", c"%.0f")
+    let took = "{\"batches\":${l.batches},\"blood_avg_us\":${as_(one, l.spent.to_f64() / each)},\"blood_worst_us\":${as_(one, l.worst.to_f64() / 1e3)},\"apply_avg_us\":${as_(one, l.applied.to_f64() / each)},\"apply_worst_us\":${as_(one, l.worst_apply.to_f64() / 1e3)}"
+    let since = if l.wall != 0.0 { l.wall } else { born_ms() }
+    "$took,\"op_bytes\":${l.bytes},\"views\":${host.shared.short.count(l.views.get())},\"canvases_drawn\":${DRAWN.get()},\"cpu_ms\":${as_(one, cpu_ms() - l.cpu)},\"wall_ms\":${as_(whole, wall_ms() - since)},\"first_frame_ms\":${as_(whole, l.first)}}\n"
+}
+/// Scrolls the tallest scroll view a fixed distance per tick and lets `stats` report the cost.
+fn bench(ticks: i64, points: f64) needs { host.side.All, std.Unsafe } {
+    let (best, tallest): (u32, f64) = (0, 0.0)
+    for i in 1..host.shared.short.count(views()) {
+        let h = host.side.loop.height(view_(i.to_u32()))
+        if h > tallest { tallest = h; best = i.to_u32() }
+    }
+    NOW.edit({ mut n => n.left = ticks })
+    let _ = apple.Foundation.scheduled_timer_with_time_interval_repeats_block(apple.NSTimer(), 1.0 / 120.0, true, objc.many(objc.Many.vo({ t => tick(t, best, ticks, points) })))
+}
+fn tick(t: Option<objc.Id>, best: u32, ticks: i64, points: f64) needs { host.side.All, std.Unsafe } {
+    let left = NOW.get().left
+    if left <= 0 { apple.Foundation.invalidate(t); step(); return }
+    NOW.edit({ mut n => n.left = left - 1 })
+    host.side.main.scroll(best, (ticks - left + 1).to_f64() * points, false)
+}
+
+pub fn load() needs { host.side.All, std.Unsafe } {
+    if !objc.first("shared.loop.load") { return }
+    let c = FACE.begin(c"Vein", objc.NSObject())
+    objc.Add.o(c, c"platform", { _, _ => platform() })
+    objc.Add.vo(c, c"setPlatform:", { _, _, p => set_platform(p) })
+    objc.Add.o(c, c"views", { _, _ => views() })
+    objc.Add.b(c, c"busy B@:", { _, _ => NOW.get().pumping })
+    objc.Add.v(c, c"start v@:", { _, _ => start() })
+    objc.Add.v(c, c"environmentChanged v@:", { _, _ => environment_changed() })
+    objc.Add.vkk(c, c"event:slot: v@:II", { _, _, kind, slot => tell(kind, slot) })
+    objc.Add.vkkggo(c, c"event:slot:a:b:body: v@:IIff@", { _, _, kind, slot, a, b, body => event(kind, slot, a, b, body) })
+    FACE.done(c)
+    let (one, all, events) = (objc.strong(FACE.make()), objc.strong(apple.Foundation.array_with_object(apple.NSMutableArray(), host.shared.short.null())), objc.strong(host.shared.plug.bytes()))
+    let ops = objc.strong(apple.Foundation.data_with_length(apple.NSMutableData(), 65536))
+    ONE.set(one)
+    NOW.edit({ mut n => n.views = all; n.events = events; n.ops = ops })
+    // What vein/twins.blood says in a development run.
+    host.C.VeinOnCall(objc.lit(c"vein.warn"), objc.many(host.Make.vkd({ _, move r => host.log(objc.words(host.shared.plug.string(r.at, (r.end - r.at).to_u32()))) })))
+}

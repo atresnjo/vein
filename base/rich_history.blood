@@ -1,0 +1,429 @@
+// Adapted from other work and changed; see THIRD_PARTY.md.
+/// Undo and redo on steps. Each transaction that history keeps leaves the steps that take it back; changes that it does
+/// not keep, such as a collaborator's, leave their maps, and what is undone later is carried over them. Typing joins
+/// the typing just before it, within `RichRules.undo_delay` and next to it.
+///
+/// And the steps a document shares with others: `sendable` gives those not confirmed yet, `receive` takes the steps
+/// all agree on, its own among them, and carries those not confirmed over the others'.
+namespace base
+
+/// A selection kept by positions, so that it can be carried through changes.
+@derive(Copy)
+pub struct RichBookmark { story: u32 = 0, anchor: u32 = 0, head: u32 = 0 }
+pub fn RichDoc.bookmark(d: RichDoc, s: RichSel) -> RichBookmark { RichBookmark { story: s.story, anchor: rich_flat(d.story(s.story), s.anchor), head: rich_flat(d.story(s.story), s.head) } }
+pub fn RichBookmark.map(b: RichBookmark, m: RichMapping) -> RichBookmark {
+    if m.gone_story(b.story) { return RichBookmark {} }
+    RichBookmark { story: b.story, anchor: m.map(b.story, b.anchor, 1), head: m.map(b.story, b.head, 1) }
+}
+/// The selection a bookmark keeps, held to the document.
+pub fn RichDoc.unmark(d: RichDoc, b: RichBookmark) -> RichSel {
+    let story = if b.story != 0 && d.home(b.story) is .None { 0 } else { b.story }
+    RichSel { story, anchor: rich_point(d.story(story), b.anchor), head: rich_point(d.story(story), b.head) }
+}
+
+/// One step of history: the map of a change, and the step that takes it back when history keeps it. The first of an
+/// event has the selection before it. `mirror` is how many items back the change it mirrors is.
+priv struct RichItem { map: RichMap, step: Option<RichStep> = .None, sel: Option<RichBookmark> = .None, mirror: Option<u64> = .None }
+/// What undo or redo can go back through.
+pub struct RichBranch { priv items: Vec<RichItem> = [], events: u64 = 0 }
+/// The two branches, and how the last change kept looked, to tell whether the next joins it.
+pub struct RichHistory {
+    done: RichBranch = RichBranch {}
+    undone: RichBranch = RichBranch {}
+    priv prev_time: u64 = 0
+    priv prev_typing: bool = false
+    priv prev_story: u32 = 0
+    priv prev_ranges: Vec<u32> = []
+    /// The last change kept was an undo (1) or a redo (2): what is appended to it goes with it.
+    priv last_undo: u32 = 0
+}
+
+priv const RICH_DEPTH_OVERFLOW: u64 = 20
+priv const RICH_MAX_EMPTY: u64 = 500
+
+priv fn rich_item_merge(last: RichItem, next: RichItem) -> Option<RichItem> {
+    if next.sel is .Some(_) { return .None }
+    if last.step is .Some(a) {
+        if next.step is .Some(b) {
+            let got = b.merge(a)
+            if move got is .Some(s) {
+                let m = RichMap { story: s.story, ranges: [s.from, s.to - s.from, if s.blocks.len() == 0 { 0 } else { rich_slice_size(s.blocks.view_of()) }] }
+                return .Some(RichItem { map: m.invert(), step: .Some(move s), sel: last.sel })
+            }
+        }
+    }
+    .None
+}
+
+priv fn RichBranch.remapping(b: RichBranch, from: u64, to: u64) -> RichMapping {
+    let maps = RichMapping {}
+    for i in from..std.num.min<u64>(to, b.items.len()) {
+        let item = b.items[i]
+        let mirror: Option<u64> = .None
+        if item.mirror is .Some(off) { if i >= from + off { mirror = .Some(maps.maps.len() - off) } }
+        maps.push(item.map.clone())
+        if mirror is .Some(m) { maps.set_mirror(maps.maps.len() - 1, m) }
+    }
+    maps
+}
+
+priv fn RichBranch.add_maps(mut b: RichBranch, maps: [RichMap]) {
+    if b.events == 0 { return }
+    for m in maps { b.items.push(RichItem { map: m.clone() }) }
+}
+
+/// Adds a transaction's steps, taken back: `sel` begins an event with them.
+priv fn RichBranch.add(mut b: RichBranch, t: RichTx, sel: Option<RichBookmark>, depth: u64, preserve: bool) {
+    let mark = sel
+    for i in 0..t.steps.len() {
+        let item = RichItem { map: t.steps[i].map.clone(), step: .Some(t.steps[i].back.clone()), sel: mark }
+        // Typing on joins the step before it.
+        if !preserve && b.items.len() > 0 {
+            let merged = rich_item_merge(b.items[b.items.len() - 1], item)
+            if move merged is .Some(m) { let last = b.items.len() - 1; b.items[last] = move m; if mark is .Some(_) { b.events += 1; mark = .None }; continue }
+        }
+        b.items.push(move item)
+        if mark is .Some(_) { b.events += 1; mark = .None }
+    }
+    if b.events > depth && b.events - depth > RICH_DEPTH_OVERFLOW {
+        let over = b.events - depth
+        let all = std.mem.take(mut b.items)
+        b.items = rich_cut_events(move all, over)
+        b.events -= over
+    }
+}
+/// Without its first `n` events.
+priv fn rich_cut_events(move items: Vec<RichItem>, n: u64) -> Vec<RichItem> {
+    let left = n
+    let cut = items.len()
+    for i in 0..items.len() { if items[i].sel is .Some(_) { if left == 0 { cut = i; break }; left -= 1 } }
+    let out: Vec<RichItem> = []
+    let i: u64 = 0
+    for x in move items { if i >= cut { out.push(move x) }; i += 1 }
+    out
+}
+
+/// After `receive` carried the last `count` steps of history over others: those steps as they are now.
+priv fn RichBranch.rebased(b: RichBranch, t: RichTx, count: u64) -> RichBranch {
+    if b.events == 0 { return b.clone() }
+    let start = if b.items.len() > count { b.items.len() - count } else { 0 }
+    let mapping = t.mapping()
+    let until = t.steps.len()
+    let events = b.events
+    for i in start..b.items.len() { if b.items[i].sel is .Some(_) { events -= 1 } }
+    let moved: Vec<RichItem> = []
+    let k = count
+    for i in start..b.items.len() {
+        let item = b.items[i]
+        if k == 0 { break }
+        k -= 1
+        let at: u64 = 0
+        if mapping.get_mirror(k) is .Some(x) { at = x } else { continue }
+        until = std.num.min<u64>(until, at)
+        let map = mapping.maps[at].clone()
+        if item.step is .Some(_) {
+            let sel: Option<RichBookmark> = .None
+            if item.sel is .Some(s) { sel = .Some(s.map(mapping.slice(k + 1, at))); events += 1 }
+            moved.push(RichItem { map, step: .Some(t.steps[at].back.clone()), sel })
+        } else { moved.push(RichItem { map }) }
+    }
+    let items: Vec<RichItem> = []
+    for i in 0..start { items.push(b.items[i].clone()) }
+    for i in count..until { items.push(RichItem { map: mapping.maps[i].clone() }) }
+    let kept = moved.len()
+    for x in move moved { items.push(move x) }
+    let o = RichBranch { items: move items, events }
+    if o.empty_items() > RICH_MAX_EMPTY { return o.compress(b.items.len() - kept) }
+    o
+}
+priv fn RichBranch.empty_items(b: RichBranch) -> u64 { let n: u64 = 0; for x in b.items { if x.step is .None { n += 1 } }; n }
+/// Folds the maps of changes from elsewhere into the steps before `upto`.
+priv fn RichBranch.compress(b: RichBranch, upto: u64) -> RichBranch {
+    let remap = b.remapping(0, upto)
+    let from = remap.maps.len()
+    let out: Vec<RichItem> = []
+    let events: u64 = 0
+    let i = b.items.len()
+    while i > 0 {
+        i -= 1
+        let item = b.items[i]
+        if i >= upto {
+            out.push(item.clone())
+            if item.sel is .Some(_) { events += 1 }
+        } else if item.step is .Some(st) {
+            let got = st.map(remap.slice_from(from))
+            from -= 1
+            if move got is .Some(s) {
+                let map = RichMap { story: s.story }
+                if s.kind is .Text { map.ranges = [s.from, s.to - s.from, if s.blocks.len() == 0 { 0 } else { rich_slice_size(s.blocks.view_of()) }] }
+                remap.push_mirrored(map.clone(), from)
+                let sel: Option<RichBookmark> = .None
+                if item.sel is .Some(x) { sel = .Some(x.map(remap.slice_from(from))); events += 1 }
+                out.push(RichItem { map: map.invert(), step: .Some(move s), sel })
+            }
+        } else { from -= 1 }
+    }
+    out.reverse()
+    RichBranch { items: move out, events }
+}
+
+// Applying history
+
+/// Whether undo would do something.
+pub fn RichDoc.can_undo(d: RichDoc) -> bool { d.hist.done.events > 0 && !d.read_only }
+pub fn RichDoc.can_redo(d: RichDoc) -> bool { d.hist.undone.events > 0 && !d.read_only }
+/// How many steps undo and redo can go.
+pub fn RichDoc.undo_depth(d: RichDoc) -> u64 { d.hist.done.events }
+pub fn RichDoc.redo_depth(d: RichDoc) -> u64 { d.hist.undone.events }
+pub fn RichDoc.undo(mut d: RichDoc) -> bool { d.go_back(false) }
+pub fn RichDoc.redo(mut d: RichDoc) -> bool { d.go_back(true) }
+/// Forgets what could be undone.
+pub fn RichDoc.forget(mut d: RichDoc) { d.hist = RichHistory {} }
+/// Forgets what could be redone.
+pub fn RichDoc.forget_redo(mut d: RichDoc) {
+    d.hist.undone = RichBranch {}
+    // An undo not committed yet brings its own.
+    if d.hist_pending is .Some(_) { let h = std.mem.replace(mut d.hist_pending, .None) ?? RichHistory {}; h.undone = RichBranch {}; d.hist_pending = .Some(move h) }
+}
+
+priv fn RichDoc.go_back(mut d: RichDoc, redo: bool) -> bool {
+    if d.depth > 0 || (if redo { !d.can_redo() } else { !d.can_undo() }) { return false }
+    // What the entry being handled did already goes into history first.
+    d.keep_queued()
+    if (if redo { !d.can_redo() } else { !d.can_undo() }) { return false }
+    let before = d.bookmark(d.sel)
+    d.by(.History, "")
+    d.begin(false, 0)
+    if d.tx is .Some(_) { let t = std.mem.replace(mut d.tx, .None) ?? RichTx {}; t.undo = if redo { 2 } else { 1 }; t.history = false; d.tx = .Some(move t) }
+    let got = d.pop_event(redo)
+    if move got is .Some(x) {
+        let (left, sel) = move x
+        let added = RichBranch {}
+        let depth = d.rules.undo_steps
+        let keep = d.collab.on
+        if d.tx is .Some(t) { added = if redo { d.hist.done.clone() } else { d.hist.undone.clone() }; added.add(t, .Some(before), depth, keep) }
+        d.hist_pending = .Some(if redo { RichHistory { done: move added, undone: move left } } else { RichHistory { done: move left, undone: move added } })
+        d.ruled = false
+        d.cells = .None
+        d.typing = .None
+        d.place(d.unmark(sel))
+    }
+    d.end()
+    true
+}
+
+/// Applies the last event of a branch in the transaction being made: the branch without it, and the selection before it.
+priv fn RichDoc.pop_event(mut d: RichDoc, redo: bool) -> Option<(RichBranch, RichBookmark)> {
+    let b = if redo { d.hist.undone.clone() } else { d.hist.done.clone() }
+    if b.events == 0 { return .None }
+    let preserve = d.collab.on
+    let end = b.items.len()
+    while end > 0 { end -= 1; if b.items[end].sel is .Some(_) { break } }
+    let remap: Option<RichMapping> = .None
+    let from: u64 = 0
+    if preserve { let r = b.remapping(end, b.items.len()); from = r.maps.len(); remap = .Some(move r) }
+    let after: Vec<RichItem> = []
+    let before: Vec<RichItem> = []
+    let i = b.items.len()
+    while i > 0 {
+        i -= 1
+        let item = b.items[i]
+        if item.step is .None {
+            if remap is .None { let r = b.remapping(end, i + 1); from = r.maps.len(); remap = .Some(move r) }
+            from -= 1
+            before.push(item.clone())
+            continue
+        }
+        let st = item.step.clone() ?? RichStep {}
+        if remap is .Some(_) {
+            let r = std.mem.replace(mut remap, .None) ?? RichMapping {}
+            before.push(RichItem { map: item.map.clone() })
+            let mapped = st.map(r.slice_from(from))
+            let map: Option<RichMap> = .None
+            if move mapped is .Some(m) { if d.step(move m) { map = .Some(d.last_map()) } }
+            if map is .Some(m) { after.push(RichItem { map: m.clone(), mirror: .Some(after.len() + before.len()) }) }
+            from -= 1
+            if move map is .Some(m) { r.push_mirrored(move m, from) }
+            remap = .Some(move r)
+        } else { let _ = d.step(move st) }
+        if item.sel is .Some(s) {
+            let sel = s
+            if remap is .Some(r) { sel = s.map(r.slice_from(from)) }
+            let left: Vec<RichItem> = []
+            for k in 0..end { left.push(b.items[k].clone()) }
+            before.reverse()
+            for x in move before { left.push(move x) }
+            for x in move after { left.push(move x) }
+            return .Some((RichBranch { items: move left, events: b.events - 1 }, sel))
+        }
+    }
+    .None
+}
+/// The map of the last step of the transaction being made.
+priv fn RichDoc.last_map(d: RichDoc) -> RichMap {
+    if d.tx is .Some(t) { if t.steps.len() > 0 { return t.steps[t.steps.len() - 1].map.clone() } }
+    RichMap {}
+}
+
+/// What history does with a transaction that stands.
+priv fn RichDoc.keep_history(mut d: RichDoc, t: RichTx) {
+    if t.undo > 0 {
+        let got = std.mem.replace(mut d.hist_pending, .None)
+        if move got is .Some(h) { d.hist = move h; d.hist.last_undo = t.undo }
+        return
+    }
+    if t.close { d.close_history() }
+    if t.steps.len() == 0 { return }
+    let maps: Vec<RichMap> = []
+    for s in t.steps { maps.push(s.map.clone()) }
+    let depth = d.rules.undo_steps
+    let keep = d.collab.on
+    if t.appended && d.hist.last_undo > 0 {
+        if d.hist.last_undo == 2 { d.hist.done.add(t, .None, depth, keep) } else { d.hist.undone.add(t, .None, depth, keep) }
+        return
+    }
+    d.hist.last_undo = 0
+    if t.history {
+        let near = d.hist.prev_ranges.len() > 0 && t.steps[0].step.story == d.hist.prev_story && rich_near(t.steps[0].map, d.hist.prev_ranges.view_of())
+        let fresh = d.hist.prev_time == 0 || (!t.appended && (!t.typing || !d.hist.prev_typing || d.hist.prev_time + d.rules.undo_delay < t.time || !near))
+        let sel: Option<RichBookmark> = if fresh { .Some(t.mark) } else { .None }
+        d.hist.done.add(t, sel, depth, keep)
+        d.hist.undone = RichBranch {}
+        let m = t.mapping()
+        d.hist.prev_ranges = if t.appended { rich_map_ranges(d.hist.prev_ranges.view_of(), d.hist.prev_story, m) } else { rich_ranges_for(maps.view_of()) }
+        if !t.appended { d.hist.prev_story = t.steps[t.steps.len() - 1].step.story; d.hist.prev_time = t.time; d.hist.prev_typing = t.typing }
+        return
+    }
+    let m = t.mapping()
+    if t.rebased > 0 {
+        d.hist.done = d.hist.done.rebased(t, t.rebased)
+        d.hist.undone = d.hist.undone.rebased(t, t.rebased)
+    } else {
+        d.hist.done.add_maps(maps.view_of())
+        d.hist.undone.add_maps(maps.view_of())
+    }
+    d.hist.prev_ranges = rich_map_ranges(d.hist.prev_ranges.view_of(), d.hist.prev_story, m)
+}
+/// The stretches the last step of maps changed, where they are now.
+priv fn rich_ranges_for(maps: [RichMap]) -> Vec<u32> {
+    let out: Vec<u32> = []
+    let i = maps.len()
+    while i > 0 && out.len() == 0 { i -= 1; maps[i].each() { _a, _b, from, to => out.push(from); out.push(to) } }
+    out
+}
+priv fn rich_near(m: RichMap, prev: [u32]) -> bool {
+    let near = false
+    m.each() { start, end, _c, _d =>
+        let i: u64 = 0
+        while i + 1 < prev.len() { if start <= prev[i + 1] && end >= prev[i] { near = true }; i += 2 }
+    }
+    near
+}
+priv fn rich_map_ranges(r: [u32], story: u32, m: RichMapping) -> Vec<u32> {
+    let out: Vec<u32> = []
+    let i: u64 = 0
+    while i + 1 < r.len() {
+        let from = m.map(story, r[i], 1)
+        let to = m.map(story, r[i + 1], -1)
+        if from <= to { out.push(from); out.push(to) }
+        i += 2
+    }
+    out
+}
+
+// Sharing steps
+
+/// What a document shares with others: the version all have agreed on, its own name among them, and its steps that are
+/// not confirmed yet.
+pub struct RichCollab { on: bool = false, version: u64 = 0, client: str = "", priv unconfirmed: Vec<RichApplied> = [] }
+
+/// Shares the document from `version` on, as `client`. Numbers it gives lists, items, atoms and cells from now on are
+/// its own, so that those of others do not meet them.
+pub fn RichDoc.share(mut d: RichDoc, version: u64, client: str, seat: u32) {
+    // Numbers given alone are plain; shared ones have the seat below them, and start above all of those.
+    if !d.collab.on { d.next = (d.next >> 8) + 1 }
+    d.collab = RichCollab { on: true, version, client: client.clone() }
+    d.seat = seat & 0xFF
+    d.next = std.num.max<u32>(d.next, rich_numbers_above(d.blocks.view_of()))
+}
+/// The version and the steps to send, when there are any.
+pub fn RichDoc.sendable(d: RichDoc) -> Option<(u64, Vec<RichStep>)> {
+    if !d.collab.on || d.collab.unconfirmed.len() == 0 { return .None }
+    let out: Vec<RichStep> = []
+    for s in d.collab.unconfirmed { out.push(s.step.clone()) }
+    .Some((d.collab.version, move out))
+}
+/// Takes steps that all have agreed on, each with the client that made it, in order: own steps among them are
+/// confirmed, and those not confirmed yet are carried over the others'. A transaction from `.Remote` that history does
+/// not keep. False when a step did not fit, so that this document is no longer what the others have: the app should
+/// load the agreed state again.
+pub fn RichDoc.receive(mut d: RichDoc, move steps: Vec<RichStep>, clients: [str]) -> bool {
+    if !d.collab.on { return false }
+    for s in steps { d.next = std.num.max<u32>(d.next, rich_numbers_above(s.blocks.view_of())) }
+    let ours: u64 = 0
+    while ours < clients.len() && ours < d.collab.unconfirmed.len() && clients[ours] == d.collab.client { ours += 1 }
+    d.collab.version += steps.len()
+    let left: Vec<RichApplied> = []
+    let k: u64 = 0
+    let all = std.mem.take(mut d.collab.unconfirmed)
+    for x in move all { if k >= ours { left.push(move x) }; k += 1 }
+    let theirs: Vec<RichStep> = []
+    k = 0
+    for x in move steps { if k >= ours { theirs.push(move x) }; k += 1 }
+    if theirs.len() == 0 { d.collab.unconfirmed = move left; return true }
+    let n = left.len()
+    d.by(.Remote, if clients.len() > ours { clients[ours] } else { "" })
+    d.begin(false, 0)
+    if d.tx is .Some(_) { let t = std.mem.replace(mut d.tx, .None) ?? RichTx {}; t.history = false; t.rebased = n; d.tx = .Some(move t) }
+    let sel = d.bookmark(d.sel)
+    let start = d.tx_steps()
+    let i = n
+    while i > 0 { i -= 1; let _ = d.step(left[i].back.clone()) }
+    let fits = true
+    for s in move theirs { if !d.step(move s) { fits = false } }
+    let again: Vec<RichApplied> = []
+    for i in 0..n {
+        let m = d.tx_mapping().slice_from(start + n - i)
+        let got = left[i].step.map(m)
+        if move got is .Some(s) {
+            if d.step(move s) {
+                let last = d.tx_steps() - 1
+                d.tx_mirror(start + n - i - 1, last)
+                if d.tx is .Some(t) { again.push(t.steps[last].clone()) }
+            }
+        }
+    }
+    d.collab.unconfirmed = move again
+    d.place(d.unmark(sel.map(d.tx_mapping().slice_from(start))))
+    d.end()
+    fits
+}
+priv fn RichDoc.tx_steps(d: RichDoc) -> u64 { if d.tx is .Some(t) { t.steps.len() } else { 0 } }
+priv fn RichDoc.tx_mapping(d: RichDoc) -> RichMapping { if d.tx is .Some(t) { t.mapping() } else { RichMapping {} } }
+priv fn RichDoc.tx_mirror(mut d: RichDoc, a: u64, b: u64) {
+    if d.tx is .None { return }
+    let t = std.mem.replace(mut d.tx, .None) ?? RichTx {}
+    t.mirrors.push(a)
+    t.mirrors.push(b)
+    d.tx = .Some(move t)
+}
+/// What a transaction that stands leaves for the others.
+priv fn RichDoc.keep_shared(mut d: RichDoc, t: RichTx) {
+    if !d.collab.on || t.origin is .Remote { return }
+    for s in t.steps { d.collab.unconfirmed.push(s.clone()) }
+}
+/// What a transaction that stands leaves: history, and steps to share.
+pub fn RichDoc.record(mut d: RichDoc, t: RichTx) { if t.kept { return }; d.keep_history(t); d.keep_shared(t) }
+/// Puts the transactions that wait to be committed into history now, before undo or redo reads it. One the plugins
+/// refuse later is taken back as a change history does not keep.
+pub fn RichDoc.keep_queued(mut d: RichDoc) {
+    if d.queue.len() == 0 { return }
+    let q = std.mem.take(mut d.queue)
+    for i in 0..q.len() { if !q[i].kept { d.record(q[i]); q[i].kept = true } }
+    d.queue = move q
+}
+/// History after a transaction it kept was taken back.
+pub fn RichDoc.unkeep(mut d: RichDoc, maps: [RichMap]) {
+    d.hist.done.add_maps(maps)
+    d.hist.undone.add_maps(maps)
+}

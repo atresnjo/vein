@@ -1,0 +1,396 @@
+/// What an app says about the text of a `Code`: problems, colors and labels, which stay on their text as it changes, and
+/// what could be typed next.
+namespace base
+
+@derive(Copy, Eq)
+pub enum CodeLevel { Error, Warning, Info, Hint }
+
+/// A problem in the text. An empty one marks the character after it, or the end of its line.
+pub struct CodeNote {
+    at: u64
+    to: u64
+    level: CodeLevel = .Error
+    text: str = ""
+    /// The code is not needed: it is faded. Or it should not be used any more: it is struck through. A hint that says
+    /// one of them has no line under it.
+    unused: bool = false
+    old: bool = false
+    /// What the app knows it by.
+    id: u64 = 0
+    /// Who found it, `clippy`; its number or name there, `E0382`; and the page about that.
+    source: str = ""
+    code: str = ""
+    link: str = ""
+    related: Vec<CodeRelated> = []
+}
+/// Another place that has to do with a problem, in this file or another. It stays as it was given while the text changes.
+pub struct CodeRelated { file: str = "", from: CodePoint, to: CodePoint, text: str }
+fn CodeNote.quiet(n: CodeNote) -> bool { n.level == .Hint && (n.unused || n.old) }
+
+/// The part of the strip beside the text that a mark is drawn in: a third of its width, or all of it.
+@derive(Copy, Eq)
+pub enum CodeLane { Left, Center, Right, Full }
+
+/// How some of the text looks. Colors that are not set change nothing.
+pub struct CodeMark {
+    at: u64
+    to: u64
+    /// Colored as this kind of code, in place of what highlighting found: a language server's tokens.
+    kind: SyntaxKind = .Plain
+    fg: vein.Color = vein.Color {}
+    bg: vein.Color = vein.Color {}
+    bold: bool = false
+    italic: bool = false
+    underline: bool = false
+    strike: bool = false
+    /// The font of the text, by its name or as in `Type.family`, and its size: a row with larger text is higher. "" and 0 are those around it.
+    font: str = ""
+    size: f32 = 0.0
+    /// Behind the whole lines it is on.
+    line: vein.Color = vein.Color {}
+    /// A bar before the numbers of its lines; with `between`, one across at the start of its first line, for lines
+    /// that are gone.
+    bar: vein.Color = vein.Color {}
+    between: bool = false
+    /// Where it is in the whole text, on the strip at the right edge.
+    strip: vein.Color = vein.Color {}
+    lane: CodeLane = .Center
+    /// Shown in the place of the text, which comes back while a caret touches it. For text within one line.
+    label: str = ""
+}
+fn code_set(c: vein.Color) -> bool { c != vein.Color {} }
+
+/// Some of the text is this: what `Code.set_kinds` takes. `syntax_kind` finds the kind of a tree-sitter or TextMate name.
+@derive(Copy, Eq)
+pub struct CodeToken { at: u64, to: u64, kind: SyntaxKind }
+
+// Marks stay on their text.
+
+/// Text put in at either end of a mark stays outside of it.
+fn code_carry(parts: [CodePart], at: u64, to: u64) -> CodeRange {
+    let a = code_map(parts, at, true)
+    let z = code_map(parts, to, false)
+    if z >= a { return CodeRange { at: a, to: z } }
+    let x = code_map(parts, at, false)
+    CodeRange { at: x, to: x }
+}
+fn Code.carry_marks(mut c: Code, parts: [CodePart]) {
+    for n in mut c.notes { let r = code_carry(parts, n.at, n.to); n.at = r.at; n.to = r.to }
+    for m in mut c.marks { let r = code_carry(parts, m.at, m.to); m.at = r.at; m.to = r.to }
+    for l in mut c.shown { let r = code_carry(parts, l.at, l.to); l.at = r.at; l.to = r.to }
+    for r in mut c.scope { r = code_carry(parts, r.at, r.to) }
+    // A press may go on while the app changes the text.
+    if c.drag.on { c.drag.from = CodeSelection { anchor: code_map(parts, c.drag.from.anchor, false), head: code_map(parts, c.drag.from.head, false) } }
+    if c.fonts { c.sized = c.find_sized() }
+    c.carry_kinds(parts)
+    c.reach()
+    c.link = CodeRange {}; c.link_word = CodeRange {}; c.link_asked = 0
+    // What the list and `Shrink` go back to.
+    c.list.from = code_map(parts, c.list.from, false)
+    c.grown.clear()
+}
+/// What is typed after a token is part of it, up to the end of its line.
+fn Code.carry_kinds(mut c: Code, parts: [CodePart]) {
+    if parts.len() == 0 || c.kinds.len() == 0 { return }
+    // `kinds_at` finds one that ends after a place, and the one that ends right there grows.
+    let n = c.kinds_at(parts[0].at - std.num.min(parts[0].at, 1))
+    for i in n..c.kinds.len() {
+        let t = c.kinds[i]
+        let at = code_map(parts, t.at, true)
+        let to = code_map(parts, t.to, true)
+        let tail = code_map(parts, t.to, false)
+        if to > tail { to = std.num.min(to, c.text.end(c.text.line_of(tail))) }
+        if to > at { c.kinds[n] = CodeToken { at, to, kind: t.kind }; n += 1 }
+    }
+    c.kinds.truncate(n)
+}
+/// The bytes of the longest one: marks that start earlier than that before a place do not reach it.
+fn Code.reach(mut c: Code) {
+    c.note_reach = 0
+    c.mark_reach = 0
+    for n in c.notes { c.note_reach = std.num.max(c.note_reach, n.to - n.at) }
+    for m in c.marks { c.mark_reach = std.num.max(c.mark_reach, m.to - m.at) }
+}
+/// The first of the notes that can reach `at`; and of the marks.
+fn Code.first_note(c: Code, at: u64) -> u64 {
+    let from = at - std.num.min(at, c.note_reach)
+    let lo: u64 = 0
+    let hi = c.notes.len()
+    while lo < hi { let mid = (lo + hi) / 2; if c.notes[mid].at < from { lo = mid + 1 } else { hi = mid } }
+    lo
+}
+fn Code.first_mark(c: Code, at: u64) -> u64 {
+    let from = at - std.num.min(at, c.mark_reach)
+    let lo: u64 = 0
+    let hi = c.marks.len()
+    while lo < hi { let mid = (lo + hi) / 2; if c.marks[mid].at < from { lo = mid + 1 } else { hi = mid } }
+    lo
+}
+/// The text a note is drawn on. Empty only at the end of a line.
+fn Code.noted(c: Code, n: CodeNote) -> CodeRange {
+    if n.to > n.at { return CodeRange { at: n.at, to: n.to } }
+    let b = c.text.view()
+    let at = std.num.min(n.at, b.len())
+    if at < b.len() && b[at] != '\n' { return CodeRange { at, to: code_next(b, at) } }
+    if at > 0 && b[at - 1] != '\n' { CodeRange { at: code_prev(b, at), to: at } } else { CodeRange { at, to: at } }
+}
+
+/// Shows the labels no caret touches, and lays out the lines where that changed.
+fn Code.show_labels(mut c: Code) {
+    if !c.labels && c.shown.len() == 0 { return }
+    let to: Vec<CodeShown> = []
+    if c.labels {
+        let end: u64 = 0
+        for i in 0..c.marks.len() {
+            let at = c.marks[i].at
+            let z = c.marks[i].to
+            if c.marks[i].label.is_empty() || z <= at || at < end || c.text.line_of(at) != c.text.line_of(z) { continue }
+            let touched = false
+            if c.focused { for s in c.pick.all { let r = s.range(); if r.at <= z && r.to >= at { touched = true; break } } }
+            if touched { continue }
+            to.push(CodeShown { at, to: z, mark: i, width: c.label_width(i) })
+            end = z
+        }
+    }
+    let was = std.mem.replace(mut c.shown, move to)
+    let i: u64 = 0
+    let k: u64 = 0
+    let last = CODE_OLD
+    while i < was.len() || k < c.shown.len() {
+        if i < was.len() && k < c.shown.len() && was[i] == c.shown[k] { i += 1; k += 1; continue }
+        let old = k == c.shown.len() || (i < was.len() && was[i].at <= c.shown[k].at)
+        let at = if old { was[i].at } else { c.shown[k].at }
+        if old { i += 1 } else { k += 1 }
+        let line = c.text.line_of(at)
+        if line == last || code_hiding(c.hidden, line) != CODE_OLD { continue }
+        last = line
+        c.lay(line, line + 1, line + 1)
+    }
+    if last != CODE_OLD { c.stack() }
+}
+
+// What could be typed.
+
+@derive(Copy, Eq)
+pub enum CodeKind {
+    Text, Method, Function, Constructor, Field, Variable, Class, Interface, Module, Property, Unit, Value, Enum, Keyword
+    Snippet, Color, File, Reference, Folder, Member, Constant, Struct, Event, Operator, TypeParameter
+}
+/// The few letters a list shows for it.
+pub fn CodeKind.short(k: CodeKind) -> str {
+    match k {
+        .Text => "abc", .Method | .Function => "fn", .Constructor => "new", .Field => "fld", .Variable => "var", .Class => "cls"
+        .Interface => "ifc", .Module => "mod", .Property => "prop", .Unit => "unit", .Value => "val", .Enum => "enum"
+        .Keyword => "kw", .Snippet => "snip", .Color => "clr", .File => "file", .Reference => "ref", .Folder => "dir"
+        .Member => "mem", .Constant => "const", .Struct => "st", .Event => "ev", .Operator => "op", .TypeParameter => "T"
+    }
+}
+
+/// Something that can be typed at the caret.
+pub struct CodeItem {
+    label: str
+    kind: Option<CodeKind> = .None
+    /// Its type or signature, and more about it, shown beside the list.
+    detail: str = ""
+    about: str = ""
+    /// What goes in; "" is the label.
+    text: str = ""
+    /// What is compared with the word at the caret, and what orders those that fit as well; "" is the label.
+    find: str = ""
+    order: str = ""
+    /// What it replaces; the default is the word before the caret.
+    over: Option<CodeRange> = .None
+    /// What the app knows it by.
+    id: u64 = 0
+}
+
+@derive(Copy, Eq)
+pub enum CodeWhy {
+    /// A word is typed, or one of `CodeSet.triggers` was.
+    Typing, Mark
+    /// The app or a key asked: `CodeCommand.Complete`, `.Definition`.
+    Asked
+    /// The pointer is on it with Command, or pressed it.
+    Hover, Press
+}
+
+/// An item that fits what was typed: how well, and which bytes of its label did, in `CodeList.spans`.
+@derive(Copy)
+struct CodeHit { item: u64, late: bool, gaps: u64, first: u64, cases: u64, span: u64, spans: u64 }
+struct CodeList {
+    /// It was asked for, and there is an answer with something in it.
+    on: bool = false
+    open: bool = false
+    id: u64 = 0
+    from: u64 = 0
+    why: CodeWhy = .Typing
+    /// The app knows more than it gave: it is asked again as the word grows.
+    more: bool = false
+    items: Vec<CodeItem> = []
+    hits: Vec<CodeHit> = []
+    spans: Vec<CodeRange> = []
+    /// Which of `hits` is taken by Return.
+    at: u64 = 0
+    chars: u64 = 0
+}
+
+/// How `q`, small letters or not, is in `text`: the shortest stretch that has all of it in order. `at` gets the places.
+fn code_fits(text: [u8], q: [u32], mut at: Vec<u64>) -> Option<CodeHit> {
+    at.clear()
+    if q.len() == 0 { return .Some(CodeHit { item: 0, late: false, gaps: 0, first: 0, cases: 0, span: 0, spans: 0 }) }
+    let best: Option<CodeHit> = .None
+    let tries: Vec<u64> = []
+    let i: u64 = 0
+    let first: u64 = 0
+    while i < text.len() && first < 256 {
+        if code_fold_case(code_char(text, i)) == code_fold_case(q[0]) {
+            tries.clear()
+            let k: u64 = 0
+            let cases: u64 = 0
+            let j = i
+            let passed: u64 = 0
+            while j < text.len() && k < q.len() && first + passed < 256 {
+                let c = code_char(text, j)
+                if code_fold_case(c) == code_fold_case(q[k]) { tries.push(j); k += 1; if c != q[k - 1] { cases += 1 } }
+                passed += 1
+                j += code_long(text[j])
+            }
+            // What does not fit from here fits from no later place.
+            if k < q.len() { break }
+            let gaps = passed - q.len()
+            if if best is .Some(was) { gaps < was.gaps } else { true } {
+                best = .Some(CodeHit { item: 0, late: first > 0 || gaps > 0, gaps, first, cases, span: 0, spans: 0 })
+                at.clear()
+                at.append_copy(tries)
+            }
+            if gaps == 0 { break }
+        }
+        i += code_long(text[i])
+        first += 1
+    }
+    best
+}
+/// Finds the items that fit `query`, the best first.
+fn CodeList.fit(mut l: CodeList, query: [u8]) {
+    let q: Vec<u32> = []
+    let i: u64 = 0
+    while i < query.len() { q.push(code_char(query, i)); i += code_long(query[i]) }
+    l.hits.clear(); l.spans.clear()
+    l.at = 0
+    let at: Vec<u64> = []
+    for k in 0..l.items.len() {
+        let own = l.items[k].find.is_empty()
+        let fit = if own { code_fits(l.items[k].label, q, mut at) } else { code_fits(l.items[k].find, q, mut at) }
+        if fit is .Some(hit) {
+            if !own { let _ = code_fits(l.items[k].label, q, mut at) }
+            hit.item = k
+            hit.span = l.spans.len()
+            for x in at {
+                let to = x + code_long(l.items[k].label.byte(x))
+                let n = l.spans.len()
+                if n > hit.span && l.spans[n - 1].to == x { l.spans[n - 1].to = to } else { l.spans.push(CodeRange { at: x, to }) }
+            }
+            hit.spans = l.spans.len() - hit.span
+            l.hits.push(hit)
+        }
+    }
+    let hits = std.mem.replace(mut l.hits, [])
+    hits.sort_by(|a: CodeHit, b: CodeHit| -> std.Ordering {
+        if a.late != b.late { return if b.late { .Less } else { .Greater } }
+        if a.gaps != b.gaps { return a.gaps.cmp(b.gaps) }
+        if a.first != b.first { return a.first.cmp(b.first) }
+        if a.cases != b.cases { return a.cases.cmp(b.cases) }
+        let x = if l.items[a.item].order.is_empty() { l.items[a.item].label } else { l.items[a.item].order }
+        let y = if l.items[b.item].order.is_empty() { l.items[b.item].label } else { l.items[b.item].order }
+        code_compare_any(x, y)
+    })
+    l.hits = move hits
+}
+/// In any case first, so that `string` is beside `String`.
+fn code_compare_any(a: [u8], b: [u8]) -> std.Ordering {
+    for i in 0..std.num.min(a.len(), b.len()) { let x = syn_lower(a[i]); let y = syn_lower(b[i]); if x != y { return x.cmp(y) } }
+    if a.len() != b.len() { a.len().cmp(b.len()) } else { code_compare(a, b) }
+}
+
+/// Whether only a word is between the start of what was asked for and the caret.
+fn Code.on_word(c: Code, from: u64) -> bool {
+    let s = c.pick.one()
+    if !s.is_empty() || s.head < from { return false }
+    let b = c.text.bytes.view_range(from, s.head)
+    let i: u64 = 0
+    while i < b.len() { if !code_wordy(code_class(code_char(b, i), c.lang().word)) { return false }; i += code_long(b[i]) }
+    true
+}
+fn Code.word_from(c: Code, at: u64) -> u64 {
+    let b = c.text.view()
+    let i = at
+    while i > 0 && b[i - 1] != '\n' { let k = code_back(b, i); if !code_wordy(code_class(code_char(b, k), c.lang().word)) { break }; i = k }
+    i
+}
+fn Code.ask(mut c: Code, from: u64, why: CodeWhy, again: bool) {
+    c.asked += 1
+    c.list.id = c.asked
+    if !again { c.list.on = true; c.list.open = false; c.list.from = from; c.list.why = why; c.list.items.clear(); c.list.hits.clear() }
+    c.tell(.Suggest { id: c.asked, at: c.pick.one().head, from, why })
+}
+fn Code.refine(mut c: Code) {
+    if !c.list.on || c.list.items.len() == 0 { return }
+    if c.list.from > c.pick.one().head { c.close_list(); return }
+    let query = code_own(c.text.bytes.view_range(c.list.from, c.pick.one().head))
+    c.list.fit(query)
+    c.list.open = c.list.hits.len() > 0
+}
+fn Code.close_list(mut c: Code) { if c.list.on { c.list = CodeList {} } }
+/// After typing `text`: goes on with the list, asks for one, or closes it.
+fn Code.suggest_typed(mut c: Code, text: [u8]) {
+    if !c.set.suggest || text.len() == 0 { return }
+    let s = c.pick.one()
+    if !s.is_empty() { c.close_list(); return }
+    let b = c.text.view()
+    let end = text[text.len() - 1]
+    for t in c.set.triggers.split(" ") {
+        let n = t.len()
+        if n > 0 && s.head >= n && t.byte(n - 1) == end && code_is(b[s.head - n..s.head], t) { c.ask(s.head, .Mark, false); return }
+    }
+    let word = code_wordy(code_class_before(b, s.head, c.lang().word))
+    if !word { c.close_list(); return }
+    if c.list.on && c.on_word(c.list.from) { if c.list.more { let (at, why) = (c.list.from, c.list.why); c.ask(at, why, true) }; c.refine(); return }
+    // Only at the end of a word: inside one it is being edited.
+    if code_wordy(code_class_at(b, s.head, c.lang().word)) { c.close_list() } else { c.ask(c.word_from(s.head), .Typing, false) }
+}
+/// After any other change or move: the list stays while the caret is on its word.
+fn Code.suggest_moved(mut c: Code, changed: bool) {
+    if !c.list.on { return }
+    if !c.on_word(c.list.from) || (c.list.why == .Typing && c.pick.one().head == c.list.from) { c.close_list(); return }
+    if changed && c.list.more { let (at, why) = (c.list.from, c.list.why); c.ask(at, why, true) }
+    c.refine()
+}
+/// Puts item `n` of the list in, at every caret with the same word before it.
+fn Code.accept(mut c: Code, n: u64) {
+    if !c.list.open || n >= c.list.hits.len() { return }
+    let list = std.mem.replace(mut c.list, CodeList {})
+    let item: view CodeItem = list.items[list.hits[n].item]
+    let head = c.pick.one().head
+    let over = if item.over is .Some(r) { CodeRange { at: c.text.clip(std.num.min(r.at, r.to)), to: c.text.clip(std.num.max(r.at, r.to)) } } else { CodeRange { at: std.num.min(list.from, head), to: head } }
+    c.put_in(over, if item.text.is_empty() { item.label } else { item.text })
+    c.tell(.Accepted { id: item.id, label: item.label.clone() })
+}
+fn Code.put_in(mut c: Code, over: CodeRange, given: str) {
+    let head = c.pick.one().head
+    let text = code_plain(given)
+    let p = CodePlan.new()
+    // What is replaced before and after the caret, where there is the same around the other carets.
+    let left = if over.at <= head && head <= over.to { head - over.at } else { 0 }
+    let right = if over.at <= head && head <= over.to { over.to - head } else { 0 }
+    let b = c.text.view()
+    for i in 0..c.pick.all.len() {
+        let s = c.pick.all[i]
+        if i == c.pick.main { let k = p.put(over.at, over.to, code_own(text)); p.caret(k, text.len()); continue }
+        let r = s.range()
+        if r.is_empty() && r.at >= left && r.to + right <= b.len() && left + right > 0 && code_is(b[r.at - left..r.to + right], b[over.at..over.to]) {
+            let k = p.put(r.at - left, r.to + right, code_own(text))
+            p.caret(k, text.len())
+        } else { p.keep(s) }
+    }
+    c.commit(move p, .Other)
+}

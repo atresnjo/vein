@@ -1,0 +1,1307 @@
+/// Loading, decoding and caching pictures, and the view that shows them. The main thread only keeps the books and
+/// assigns layer contents; reading, downloading and decoding happen on queues.
+namespace host.shared.image
+
+const ON_IMAGE: u32 = 2900
+const LONGEST: f64 = 4096.0
+const FRAMES: u64 = 400
+
+pub fn load() needs { host.side.All, std.Unsafe } {
+    let s = SRC.begin(c"VeinImageSrc", objc.NSObject())
+    objc.Add.oc(objc.meta(s), c"read: @@:^v", { _, _, r => read(std.ffi.MutPtr.from_raw<host.Reader>(r)) })
+    objc.Add.bo(s, c"same: B@:@", { me, _, o => same(me, o) })
+    objc.Add.of(s, c"ident: @@:d", { me, _, screen => ident(me, screen) })
+    objc.Add.k(s, c"kind I@:", { me, _ => SRC.state(me).kind })
+    objc.Add.o(s, c"text", { me, _ => SRC.state(me).text.get() })
+    objc.Add.o(s, c"bytes", { me, _ => SRC.state(me).bytes.get() })
+    objc.Add.u(s, c"key Q@:", { me, _ => SRC.state(me).key })
+    SRC.done(s)
+
+    let p = PIC.begin(c"VeinPic", objc.NSObject())
+    objc.Add.o(p, c"frames", { me, _ => PIC.state(me).frames.get() })
+    objc.Add.o(p, c"times", { me, _ => PIC.state(me).times.get() })
+    objc.Add.f(p, c"duration d@:", { me, _ => PIC.state(me).duration })
+    objc.Add.g(p, c"loops f@:", { me, _ => PIC.state(me).loops })
+    objc.Add.z(p, c"pixels {CGSize=dd}@:", { me, _ => PIC.state(me).pixels })
+    objc.Add.f(p, c"scale d@:", { me, _ => PIC.state(me).scale })
+    objc.Add.b(p, c"whole B@:", { me, _ => PIC.state(me).whole })
+    PIC.done(p)
+
+    let n = NET.begin(c"VeinImageNet", objc.NSObject())
+    objc.adopt(n, c"NSURLSessionTaskDelegate")
+    objc.Add.vooooo(n, c"URLSession:task:willPerformHTTPRedirection:newRequest:completionHandler:", { _, _, _s, t, _r, q, go => redirected(t, q, go) })
+    NET.done(n)
+
+    let d = DOWNLOAD.begin(c"VeinDownload", objc.NSObject())
+    DOWNLOAD.done(d)
+    let j = JOB.begin(c"VeinJob", objc.NSObject())
+    JOB.done(j)
+    let t = TICKET.begin(c"VeinTicket", objc.NSObject())
+    TICKET.done(t)
+
+    let c = IMAGE.begin(c"VeinImage", host.side.image.view())
+    objc.adopt(c, c"VeinNative")
+    objc.Add.or(c, c"initWithFrame:", { me, _, move r => made(me, r) })
+    host.Add.vd(c, c"veinSet:", { me, _, move a => set(me, a) })
+    host.Add.zdf(objc.meta(c), c"veinSize:width:", { _, _, move a, max => sized(a, max) })
+    objc.Add.v(c, c"veinGone", { me, _ => gone(me) })
+    objc.Add.o(c, c"clip", { me, _ => IMAGE.state(me).clip.get() })
+    objc.Add.v(c, c"placed", { me, _ => place(me); want(me) })
+    objc.Add.v(c, c"moved", { me, _ => moved(me) })
+    objc.Add.v(c, c"recolor", { me, _ => recolor(me) })
+    objc.Add.v(c, c"playState", { me, _ => play_state(me) })
+    IMAGE.done(c)
+
+    host.C.VeinOnNative(objc.lit(c"image"), IMAGE.find())
+    host.C.VeinOnCall(objc.lit(c"image.headers"), objc.many(host.Make.vkd({ _request, move a => headers(a) })))
+    host.C.VeinOnCall(objc.lit(c"image.prefetch"), objc.many(host.Make.vkd({ request, move a => bytes_of(read_from(a), request, PREFETCH) })))
+    host.C.VeinOnCall(objc.lit(c"image.size"), objc.many(host.Make.vkd({ request, move a => bytes_of(read_from(a), request, SIZE) })))
+    host.C.VeinOnCall(objc.lit(c"image.clear"), objc.many(host.Make.vkd({ request, move a => clear(request, a) })))
+}
+
+// The functions of image.h, by their names in C. C passes a `VeinWant` (40 bytes) by value, which on arm64 means the
+// address of a copy: hence `Ptr<host.Want>`.
+
+@export("VeinImageCached") pub fn cached_c(src: Option<objc.Id>, w: std.ffi.Ptr<host.Want>) -> Option<objc.Id> {
+    provide { std.Unsafe } { provide { host.side.All } { cached(src, w.read()) } }
+}
+@export("VeinImageLoad") pub fn load_c(src: Option<objc.Id>, w: std.ffi.Ptr<host.Want>, urgent: bool, got: Option<objc.Id>) -> Option<objc.Id> {
+    provide { std.Unsafe } { provide { host.side.All } { begin(src, w.read(), urgent, got) } }
+}
+@export("VeinImageTrim") pub fn trim_c() {
+    provide { std.Unsafe } { provide { host.side.All } { trim() } }
+}
+@export("VeinImageBucket") pub fn bucket_c(move points: objc.Size, scale: f64) -> objc.Size {
+    provide { std.Unsafe } { provide { host.side.All } { bucket(points, scale) } }
+}
+/// The notification posted when pictures of the web have to be loaded again, because a site has other headers now.
+@export("VeinImagesAgain") pub fn again_c() -> Option<objc.Id> {
+    provide { std.Unsafe } { provide { host.side.All } { objc.lit(c"VeinImagesAgain") } }
+}
+
+// Headers for a site
+
+/// Scheme, host and port of a web address, nil for any other; any thread.
+fn site_of(url: Option<objc.Id>) -> Option<objc.Id> needs { host.side.All, std.Unsafe } {
+    let scheme = apple.Foundation.lowercase_string(apple.Foundation.scheme(url))
+    let host_ = apple.Foundation.lowercase_string(apple.Foundation.host(url))
+    let safe = apple.Foundation.is_equal(scheme, objc.lit(c"https"))
+    if apple.Foundation.length(host_) == 0 || !(safe || apple.Foundation.is_equal(scheme, objc.lit(c"http"))) { return .None }
+    let port = apple.Foundation.port(url)
+    let n = if port is .None { if safe { 443 } else { 80 } } else { apple.Foundation.integer_value(port) }
+    objc.ns("${objc.words(scheme)}://${objc.words(host_)}:$n")
+}
+
+/// What a site is asked with now: an array of its headers (each a name and a value) and their number; nil for none.
+fn headers_for(url: Option<objc.Id>) -> Option<objc.Id> needs { host.side.All, std.Unsafe } {
+    let headed = BOOKS.get().headed.get()
+    if apple.Foundation.count(headed) == 0 { return .None }
+    let site = site_of(apple.Foundation.url_with_string(apple.NSURL(), url))
+    if site is .None { .None } else { apple.Foundation.object_for_key(headed, site) }
+}
+
+@derive(Copy) struct Net { priv none: u64 }
+const NET: objc.Kind<Net> = objc.kind("VeinImageNet")
+
+/// Lets a site's headers go no further than the site.
+fn redirected(t: Option<objc.Id>, q: Option<objc.Id>, go: Option<objc.Id>) needs { host.side.All, std.Unsafe } {
+    let first = apple.Foundation.original_request(t)
+    let a = site_of(apple.Foundation.url(first))
+    let home = !(a is .None) && apple.Foundation.is_equal(a, site_of(apple.Foundation.url(q)))
+    let next = objc.own(apple.Foundation.mutable_copy(q))
+    let fields = apple.Foundation.all_http_header_fields(first)
+    let names = apple.Foundation.all_keys(fields)
+    for i in 0..apple.Foundation.count(names) {
+        let name = apple.Foundation.object_at_index(names, i)
+        apple.Foundation.set_value_for_http_header_field(next, if home { apple.Foundation.object_for_key(fields, name) } else { .None }, name)
+    }
+    objc.call_vo(go, next)
+}
+
+// Sources and pictures
+
+/// Where a picture comes from, as `put_src` wrote it. `kind`: 0 none, 1 web, 2 file, 3 bundle, 4 bytes.
+@derive(Copy) struct Src { priv kind: u32, priv text: objc.Strong, priv bytes: objc.Strong, priv key: u64 }
+const SRC: objc.Kind<Src> = objc.kind("VeinImageSrc")
+
+fn read_from(args: host.Reader) -> Option<objc.Id> needs { host.side.All, std.Unsafe } {
+    let a = args
+    read_into(mut a)
+}
+fn read(r: std.ffi.MutPtr<host.Reader>) -> Option<objc.Id> needs { host.side.All, std.Unsafe } {
+    let a = r.read()
+    let s = read_into(mut a)
+    r.write(a)
+    s
+}
+fn read_into(mut a: host.Reader) -> Option<objc.Id> needs { host.side.All, std.Unsafe } {
+    let me = SRC.make()
+    let kind = host.C.VrU32(mut a)
+    let (bytes, text): (Option<objc.Id>, Option<objc.Id>) = if kind == 4 { (host.C.VrData(mut a), .None) } else { (.None, host.C.VrStr(mut a)) }
+    // A file is named as in system/files.blood: whole, or within one of the app's folders.
+    if kind == 2 && apple.Foundation.length(text) > 0 {
+        let path = if apple.Foundation.has_prefix(text, objc.lit(c"file:")) {
+            let p = apple.Foundation.path(apple.Foundation.url_with_string(apple.NSURL(), text))
+            if p is .None { text } else { p }
+        } else { apple.Foundation.string_by_expanding_tilde_in_path(text) }
+        let file = apple.Foundation.path(host.C.VeinFile(path))
+        text = if file is .None { objc.lit(c"") } else { file }
+    }
+    let lo = host.C.VrU32(mut a).to_u64()
+    let hi = host.C.VrU32(mut a).to_u64()
+    let (b, t) = (objc.strong(bytes), objc.strong(text))
+    SRC.edit(me, { mut s => s.kind = kind; s.bytes = b; s.text = t; s.key = lo | hi << 32 })
+    me
+}
+
+fn same(me: Option<objc.Id>, o: Option<objc.Id>) -> bool needs { host.side.All, std.Unsafe } {
+    if o is .None || me is .None { return false }
+    let (a, b) = (SRC.state(me), SRC.state(o))
+    a.kind == b.kind && a.key == b.key
+}
+
+/// Its name in the caches, for a screen of that scale. It changes with the headers its site is asked with. A bundle's
+/// depends on the screen, which picks its file.
+fn ident(me: Option<objc.Id>, screen: f64) -> Option<objc.Id> needs { host.side.All, std.Unsafe } {
+    let s = SRC.state(me)
+    let text = objc.words(s.text.get())
+    match s.kind {
+        1 => {
+            let h = headers_for(s.text.get())
+            if h is .None { objc.ns("w$text") } else { objc.ns("w${apple.Foundation.unsigned_int_value(apple.Foundation.object_at_index(h, 1))} $text") }
+        },
+        2 => objc.ns("f$text"),
+        3 => objc.ns("b$screen:$text"),
+        _ => objc.ns("d${s.key}"),
+    }
+}
+
+/// A decoded picture: one image, or the frames of an animation.
+@derive(Copy) struct Pic {
+    priv frames: objc.Strong, // CGImageRef
+    priv times: objc.Strong,  // where each frame starts, 0..1, and 1
+    priv duration: f64,
+    priv loops: f32,          // 0 forever
+    priv pixels: objc.Size,   // the source's own size
+    priv scale: f64,          // its pixels a point
+    priv whole: bool          // decoded at its own size
+}
+const PIC: objc.Kind<Pic> = objc.kind("VeinPic")
+
+fn cost_of(p: Option<objc.Id>) -> u64 needs { host.side.All, std.Unsafe } {
+    let frames = PIC.state(p).frames.get()
+    let n: u64 = 0
+    for i in 0..apple.Foundation.count(frames) {
+        let f = apple.Foundation.object_at_index(frames, i)
+        n += apple.CoreGraphics.CGImageGetBytesPerRow(f) * apple.CoreGraphics.CGImageGetHeight(f)
+    }
+    n
+}
+
+/// The pixel size wanted for a box of `points` on a screen of `scale`, rounded up so small changes decode nothing new.
+fn bucket(points: objc.Size, scale: f64) -> objc.Size needs { host.side.All } {
+    let w = apple.C.ceil(points.w * scale / 32.0) * 32.0
+    let h = apple.C.ceil(points.h * scale / 32.0) * 32.0
+    if w > 0.0 && h > 0.0 { objc.Size { w, h } } else { objc.Size { w: 0.0, h: 0.0 } }
+}
+
+// Caches and queues
+
+/// What the C version kept in `static` variables; the main thread's.
+@derive(Copy) struct Books {
+    priv pics: objc.Strong,     // decoded, by source and how they were wanted
+    priv raw: objc.Strong,      // downloaded bytes, by source
+    priv hashes: objc.Strong,   // placeholders drawn from hashes
+    priv work: objc.Strong,
+    priv disk: objc.Strong,
+    priv session: objc.Strong,
+    priv headed_session: objc.Strong,
+    priv headed: objc.Strong,   // by site
+    priv number: u32,           // of the headers given last
+    priv fetches: objc.Strong,
+    priv jobs: objc.Strong,
+    priv animated: objc.Strong,
+    priv watching: objc.Strong
+}
+const BOOKS: objc.Fixed<Books> = objc.fixed("shared.image.books")
+
+fn prepare() needs { host.side.All, std.Unsafe } {
+    if !(BOOKS.get().pics.get() is .None) { return }
+    let pics = objc.make(apple.NSCache())
+    let memory = apple.Foundation.physical_memory(apple.Foundation.process_info(apple.NSProcessInfo()))
+    apple.Foundation.set_total_cost_limit(pics, std.num.min(memory / 8, 512u64 << 20))
+    let raw = objc.make(apple.NSCache())
+    apple.Foundation.set_total_cost_limit(raw, 48u64 << 20)
+    let hashes = objc.make(apple.NSCache())
+    apple.Foundation.set_count_limit(hashes, 200)
+    let work = objc.make(apple.NSOperationQueue())
+    apple.Foundation.set_name(work, objc.lit(c"vein.images"))
+    let cores = apple.Foundation.active_processor_count(apple.Foundation.process_info(apple.NSProcessInfo())).to_i64()
+    apple.Foundation.set_max_concurrent_operation_count(work, std.num.max(2i64, std.num.min(6i64, cores - 1)))
+    apple.Foundation.set_quality_of_service(work, apple.NSQualityOfServiceUserInitiated)
+    let caches = apple.Foundation.first_object(apple.Foundation.ur_ls_for_directory_in_domains(apple.Foundation.default_manager(apple.NSFileManager()), apple.NSCachesDirectory, apple.NSUserDomainMask))
+    let folder = apple.Foundation.url_by_appending_path_component(apple.Foundation.url_by_appending_path_component(caches, host.C.VeinOwnName()), objc.lit(c"images"))
+    let disk = objc.own(apple.Foundation.init_with_memory_capacity_disk_capacity_directory_url(objc.alloc(apple.NSURLCache()), 0, 256u64 << 20, folder))
+    let c = apple.Foundation.default_session_configuration(apple.NSURLSessionConfiguration())
+    apple.Foundation.set_url_cache(c, disk)
+    apple.Foundation.set_request_cache_policy(c, apple.NSURLRequestUseProtocolCachePolicy)
+    apple.Foundation.set_http_maximum_connections_per_host(c, 6)
+    let session = apple.Foundation.session_with_configuration(apple.NSURLSession(), c)
+    let made = Books {
+        pics: objc.strong(pics), raw: objc.strong(raw), hashes: objc.strong(hashes), work: objc.strong(work), disk: objc.strong(disk),
+        session: objc.strong(session), headed_session: objc.strong(.None), headed: objc.strong(objc.make(apple.NSMutableDictionary())), number: 0,
+        fetches: objc.strong(objc.make(apple.NSMutableDictionary())), jobs: objc.strong(objc.make(apple.NSMutableDictionary())),
+        animated: objc.strong(apple.Foundation.weak_objects_hash_table(apple.NSHashTable())), watching: objc.strong(.None)
+    }
+    BOOKS.set(made)
+}
+
+/// For sites with headers. It keeps nothing: the system's cache tells neither accounts apart nor leaves the headers out
+/// of its file. Nor does it take cookies, which would outlive the headers they were given for.
+fn headed_session() -> Option<objc.Id> needs { host.side.All, std.Unsafe } {
+    let have = BOOKS.get().headed_session.get()
+    if !(have is .None) { return have }
+    let c = apple.Foundation.default_session_configuration(apple.NSURLSessionConfiguration())
+    apple.Foundation.set_url_cache(c, .None)
+    apple.Foundation.set_request_cache_policy(c, apple.NSURLRequestReloadIgnoringLocalCacheData)
+    apple.Foundation.set_http_cookie_accept_policy(c, apple.NSHTTPCookieAcceptPolicyNever)
+    apple.Foundation.set_http_maximum_connections_per_host(c, 6)
+    let s = apple.Foundation.session_with_configuration_delegate_delegate_queue(apple.NSURLSession(), c, NET.make(), .None)
+    let kept = objc.strong(s)
+    BOOKS.edit({ mut b => b.headed_session = kept })
+    s
+}
+
+/// Forgets every decoded picture and download held in memory.
+fn trim() needs { host.side.All, std.Unsafe } {
+    let b = BOOKS.get()
+    apple.Foundation.remove_all_objects(b.pics.get())
+    apple.Foundation.remove_all_objects(b.raw.get())
+    apple.Foundation.remove_all_objects(b.hashes.get())
+}
+
+// Downloads
+
+/// One download, shared by everything that waits for the same URL. `kept`: asked the disk cache alone, after the
+/// network failed.
+@derive(Copy) struct Download { priv task: objc.Strong, priv waiting: objc.Strong, priv kept: bool }
+const DOWNLOAD: objc.Kind<Download> = objc.kind("VeinDownload")
+
+/// A kept copy may stand in when the network fails, unless the server said it must not.
+fn kept_usable(req: Option<objc.Id>) -> bool needs { host.side.All, std.Unsafe } {
+    let c = apple.Foundation.cached_response_for_request(BOOKS.get().disk.get(), req)
+    let r = apple.Foundation.response(c)
+    if !objc.is_kind(r, apple.NSHTTPURLResponse()) { return false }
+    let cc = apple.Foundation.lowercase_string(apple.Foundation.value_for_http_header_field(r, objc.lit(c"Cache-Control")))
+    !apple.Foundation.contains_string(cc, objc.lit(c"must-revalidate")) && !apple.Foundation.contains_string(cc, objc.lit(c"no-cache"))
+}
+
+/// A download and where it goes.
+@derive(Copy) struct Fetch { priv f: objc.Strong, priv key: objc.Strong, priv req: objc.Strong, priv on: objc.Strong, priv urgent: bool }
+
+fn start_fetch(job: Fetch) needs { host.side.All, std.Unsafe } {
+    let task = apple.Foundation.data_task_with_request_completion_handler(job.on.get(), job.req.get(), objc.once(objc.Once.vooo({ d, r, e => arrived(job, d, r, e) })))
+    let kept = objc.strong(task)
+    DOWNLOAD.edit(job.f.get(), { mut s => s.task = kept })
+    apple.Foundation.set_priority(task, if job.urgent { apple.NSURLSessionTaskPriorityHigh() } else { apple.NSURLSessionTaskPriorityDefault() })
+    apple.Foundation.resume(task)
+}
+
+/// On the session's queue.
+fn arrived(job: Fetch, d: Option<objc.Id>, r: Option<objc.Id>, e: Option<objc.Id>) needs { host.side.All, std.Unsafe } {
+    let (bytes, response, error) = (objc.strong(d), objc.strong(r), objc.strong(e))
+    objc.on_main(objc.Once.v({ => fetched(job, bytes.get(), response.get(), error.get()) }))
+}
+
+fn fetched(job: Fetch, d: Option<objc.Id>, r: Option<objc.Id>, e: Option<objc.Id>) needs { host.side.All, std.Unsafe } {
+    let b = BOOKS.get()
+    let f = job.f.get()
+    if apple.Foundation.object_for_key(b.fetches.get(), job.key.get()) != f { return }
+    let status = if objc.is_kind(r, apple.NSHTTPURLResponse()) { apple.Foundation.status_code(r) } else { 200 }
+    let req = job.req.get()
+    if (!(e is .None) || status >= 500) && !DOWNLOAD.state(f).kept && job.on.get() == b.session.get() && kept_usable(req) {
+        let again = objc.own(apple.Foundation.mutable_copy(req))
+        apple.Foundation.set_cache_policy(again, apple.NSURLRequestReturnCacheDataDontLoad)
+        DOWNLOAD.edit(f, { mut s => s.kept = true })
+        start_fetch(Fetch { req: objc.strong(again), ..job })
+        return
+    }
+    apple.Foundation.remove_object_for_key(b.fetches.get(), job.key.get())
+    let error: Option<objc.Id> = if !(e is .None) { apple.Foundation.localized_description(e) }
+        else if status >= 400 { objc.ns("HTTP $status") }
+        else if apple.Foundation.length(d) > 0 { .None }
+        else { objc.lit(c"The response was empty.") }
+    if error is .None { apple.Foundation.set_object_for_key_cost(b.raw.get(), d, job.key.get(), apple.Foundation.length(d)) }
+    let waiting = DOWNLOAD.state(f).waiting.get()
+    for i in 0..apple.Foundation.count(waiting) { objc.call_voo(apple.Foundation.object_at_index(waiting, i), if error is .None { d } else { .None }, error) }
+}
+
+/// Downloads a URL, or joins its download; answers on the main thread. The token cancels.
+fn fetch_web(src: Option<objc.Id>, urgent: bool, got: Option<objc.Id>) -> Option<objc.Id> needs { host.side.All, std.Unsafe } {
+    let fetches = BOOKS.get().fetches.get()
+    let key = ident(src, 1.0)
+    let token = objc.own(apple.Foundation.copy(got))
+    let have = apple.Foundation.object_for_key(fetches, key)
+    if !(have is .None) {
+        apple.Foundation.add_object(DOWNLOAD.state(have).waiting.get(), token)
+        if urgent { apple.Foundation.set_priority(DOWNLOAD.state(have).task.get(), apple.NSURLSessionTaskPriorityHigh()) }
+        return token
+    }
+    let text = SRC.state(src).text.get()
+    let url = apple.Foundation.url_with_string(apple.NSURL(), text)
+    if apple.Foundation.scheme(url) is .None {
+        let kept = objc.strong(token)
+        objc.on_main(objc.Once.v({ => objc.call_voo(kept.get(), .None, objc.lit(c"This is not a URL.")) }))
+        return token
+    }
+    let f = DOWNLOAD.make()
+    let waiting = objc.strong(apple.Foundation.array_with_object(apple.NSMutableArray(), token))
+    DOWNLOAD.edit(f, { mut s => s.waiting = waiting })
+    apple.Foundation.set_object_for_key(fetches, f, key)
+    let h = headers_for(text)
+    let q = apple.Foundation.request_with_url(apple.NSMutableURLRequest(), url)
+    let all = apple.Foundation.object_at_index(h, 0)
+    for i in 0..apple.Foundation.count(all) {
+        let one = apple.Foundation.object_at_index(all, i)
+        let name = apple.Foundation.object_at_index(one, 0)
+        apple.Foundation.add_value_for_http_header_field(q, apple.Foundation.object_at_index(one, 1), name)
+        // Or the system's take its place.
+        if apple.Foundation.case_insensitive_compare(name, objc.lit(c"Cookie")) == 0 { apple.Foundation.set_http_should_handle_cookies(q, false) }
+    }
+    let on = if h is .None { BOOKS.get().session.get() } else { headed_session() }
+    start_fetch(Fetch { f: objc.strong(f), key: objc.strong(key), req: objc.strong(q), on: objc.strong(on), urgent })
+    token
+}
+
+fn fetch_cancel(key: Option<objc.Id>, token: Option<objc.Id>) needs { host.side.All, std.Unsafe } {
+    let fetches = BOOKS.get().fetches.get()
+    let f = apple.Foundation.object_for_key(fetches, key)
+    if f is .None { return }
+    let waiting = DOWNLOAD.state(f).waiting.get()
+    apple.Foundation.remove_object_identical_to(waiting, token)
+    if apple.Foundation.count(waiting) == 0 {
+        apple.Foundation.cancel(DOWNLOAD.state(f).task.get())
+        apple.Foundation.remove_object_for_key(fetches, key)
+    }
+}
+
+// Files
+
+/// Pixels a point a file's name says: `logo@2x.png` is 2.
+fn suffix_scale(path: Option<objc.Id>) -> f64 needs { host.side.All, std.Unsafe } {
+    let name = apple.Foundation.string_by_deleting_path_extension(apple.Foundation.last_path_component(path))
+    let at = apple.Foundation.range_of_string_options(name, objc.lit(c"@"), apple.NSBackwardsSearch)
+    if at.at == objc.NOWHERE || !apple.Foundation.has_suffix(name, objc.lit(c"x")) { return 1.0 }
+    let n = apple.Foundation.double_value(apple.Foundation.substring_with_range(name, objc.Range { at: at.at + 1, len: apple.Foundation.length(name) - at.at - 2 }))
+    if n > 0.0 { n } else { 1.0 }
+}
+
+/// The file of a bundle picture: the smallest of its `@Nx` files at least as dense as the screen, else the densest.
+fn bundle_file(name: Option<objc.Id>, screen: f64, mut scale: f64) -> Option<objc.Id> needs { host.side.All, std.Unsafe } {
+    let root = apple.Foundation.resource_path(host.C.VeinHome())
+    let path = apple.Foundation.string_by_appending_path_component(root, name)
+    scale = suffix_scale(name)
+    if scale > 1.0 { return path }
+    let base = objc.words(apple.Foundation.string_by_appending_path_component(root, apple.Foundation.string_by_deleting_path_extension(name)))
+    let ext = objc.words(apple.Foundation.path_extension(name))
+    let dot = if ext.len() > 0 { "." } else { "" }
+    let best: Option<objc.Id> = .None
+    let files = apple.Foundation.default_manager(apple.NSFileManager())
+    let steps: [f64; 5] = [1.0, 1.5, 2.0, 3.0, 4.0]
+    let names: [str; 5] = ["1", "1.5", "2", "3", "4"]
+    for i in 0..5u64 {
+        let s = steps[i]
+        let p = if s == 1.0 { path } else { objc.ns("$base@${names[i]}x$dot$ext") }
+        if !apple.Foundation.file_exists_at_path(files, p) { continue }
+        best = p
+        scale = s
+        if s >= screen { break }
+    }
+    if best is .None { path } else { best }
+}
+
+/// The bytes of a picture that needs no download; any thread.
+fn read_local(src: Option<objc.Id>, screen: f64, mut scale: f64, mut error: Option<objc.Id>) -> Option<objc.Id> needs { host.side.All, std.Unsafe } {
+    let s = SRC.state(src)
+    scale = 1.0
+    if s.kind == 4 { return s.bytes.get() }
+    let path = s.text.get()
+    if s.kind == 3 { path = bundle_file(s.text.get(), screen, mut scale) } else { scale = suffix_scale(path) }
+    let e: Option<objc.Id> = .None
+    let d = apple.Foundation.data_with_contents_of_file_options_error(apple.NSData(), path, apple.NSDataReadingMappedIfSafe, mut e)
+    if d is .None {
+        let words = apple.Foundation.localized_description(e)
+        error = if words is .None { objc.lit(c"The file cannot be read.") } else { words }
+    }
+    d
+}
+
+// Decoding
+
+fn is_pdf(d: Option<objc.Id>) -> bool needs { host.side.All, std.Unsafe } {
+    if apple.Foundation.length(d) <= 5 { return false }
+    let head = objc.copied(apple.Foundation.bytes(d), 5)
+    head[0] == '%' && head[1] == 'P' && head[2] == 'D' && head[3] == 'F' && head[4] == '-'
+}
+
+/// How much of its own size a picture is decoded at: `own` is pixels for bitmaps, points for drawings.
+fn factor(own: objc.Size, scale: f64, w: host.Want) -> f64 {
+    if own.w <= 0.0 || own.h <= 0.0 { return 1.0 }
+    let natural = w.screen / scale
+    if w.px.w <= 0.0 || w.px.h <= 0.0 { return natural }
+    let sx = w.px.w / own.w
+    let sy = w.px.h / own.h
+    match w.fit {
+        1 => std.num.min(sx, sy),
+        3 => natural,
+        4 => std.num.min(natural, std.num.min(sx, sy)),
+        _ => std.num.max(sx, sy),
+    }
+}
+
+/// A bitmap context to draw a picture of `own` into at `f`, and the scale it draws at; nil when there is none.
+@derive(Copy) struct Canvas { priv c: Option<objc.Id>, priv sx: f64, priv sy: f64 }
+
+fn canvas(own: objc.Size, factor: f64) -> Canvas needs { host.side.All, std.Unsafe } {
+    let f = std.num.min(factor, LONGEST / std.num.max(own.w, own.h))
+    let w = std.num.max(1.0, apple.C.ceil(own.w * f)).to_u64()
+    let h = std.num.max(1.0, apple.C.ceil(own.h * f)).to_u64()
+    let cs = objc.own(apple.CoreGraphics.CGColorSpaceCreateWithName(apple.kCGColorSpaceSRGB()))
+    // kCGImageAlphaPremultipliedLast
+    let c = objc.own(apple.CoreGraphics.CGBitmapContextCreate(0, w, h, 8, 0, cs, 1))
+    Canvas { c, sx: w.to_f64() / own.w, sy: h.to_f64() / own.h }
+}
+/// What was drawn, held by the pool.
+fn painted(k: Canvas) -> Option<objc.Id> needs { host.side.All } { objc.own(apple.CoreGraphics.CGBitmapContextCreateImage(k.c)) }
+
+fn still(img: Option<objc.Id>, own: objc.Size, scale: f64, whole: bool) -> Option<objc.Id> needs { host.side.All, std.Unsafe } {
+    if img is .None { return .None }
+    let p = PIC.make()
+    let frames = objc.strong(apple.Foundation.array_with_object(apple.NSArray(), img))
+    PIC.edit(p, { mut s => s.frames = frames; s.pixels = own; s.scale = scale; s.whole = whole })
+    p
+}
+
+fn gzip_skip(b: Vec<u8>, from: u64) -> u64 {
+    let at = from
+    while at < b.len() {
+        let c = b[at]
+        at += 1
+        if c == 0 { break }
+    }
+    at
+}
+
+/// The XML of an SVG file, inflated when it is gzipped (`.svgz`); nil for anything else.
+fn svg_of(data: Option<objc.Id>) -> Option<objc.Id> needs { host.side.All, std.Unsafe } {
+    let d = data
+    let len = apple.Foundation.length(d)
+    let head = objc.copied(apple.Foundation.bytes(d), std.num.min(len, 12))
+    if len > 18 && head[0] == 0x1f && head[1] == 0x8b && head[2] == 8 {
+        let b = objc.bytes(d)
+        let at: u64 = 10
+        let flags = b[3]
+        if flags & 4 != 0 { at += 2 + (b[10].to_u64() | b[11].to_u64() << 8) }
+        if flags & 8 != 0 { at = gzip_skip(b, at) }
+        if flags & 16 != 0 { at = gzip_skip(b, at) }
+        if flags & 2 != 0 { at += 2 }
+        if at >= len - 8 { return .None }
+        let none: Option<objc.Id> = .None
+        d = apple.Foundation.decompressed_data_using_algorithm_error(apple.Foundation.subdata_with_range(d, objc.Range { at, len: len - 8 - at }), apple.NSDataCompressionAlgorithmZlib, mut none)
+    }
+    let n = std.num.min(apple.Foundation.length(d), 4096)
+    let c = objc.copied(apple.Foundation.bytes(d), n)
+    let i: u64 = 0
+    if n >= 3 && c[0] == 0xEF && c[1] == 0xBB && c[2] == 0xBF { i = 3 }
+    while i < n && (c[i] == ' ' || c[i] == '\t' || c[i] == '\r' || c[i] == '\n') { i += 1 }
+    if i >= n || c[i] != '<' { return .None }
+    let text = objc.own(apple.Foundation.init_with_data_encoding(objc.alloc(apple.NSString()), objc.data(c[i..]), apple.NSISOLatin1StringEncoding))
+    if apple.Foundation.range_of_string_options(text, objc.lit(c"<svg"), apple.NSCaseInsensitiveSearch).at != objc.NOWHERE { d } else { .None }
+}
+
+/// Drawn anew at the size wanted, by NSImage or, as UIKit has no public API that reads an SVG file, by ios/svg.
+fn decode_svg(d: Option<objc.Id>, w: host.Want, mut error: Option<objc.Id>) -> Option<objc.Id> needs { host.side.All, std.Unsafe } {
+    let svg = host.side.image.svg(d)
+    if svg is .None { error = objc.lit(c"The SVG cannot be read."); return .None }
+    let own = host.side.image.svg_size(svg)
+    let k = canvas(own, factor(own, 1.0, w))
+    if k.c is .None { return .None }
+    host.side.image.svg_draw(svg, k.c, own, k.sx, k.sy)
+    still(painted(k), own, 1.0, false)
+}
+
+fn decode_pdf(d: Option<objc.Id>, w: host.Want, mut error: Option<objc.Id>) -> Option<objc.Id> needs { host.side.All, std.Unsafe } {
+    let dp = objc.own(apple.CoreGraphics.CGDataProviderCreateWithCFData(d))
+    let doc = objc.own(apple.CoreGraphics.CGPDFDocumentCreateWithProvider(dp))
+    let pages = if doc is .None { 0 } else { apple.CoreGraphics.CGPDFDocumentGetNumberOfPages(doc) }
+    if pages == 0 { error = objc.lit(c"The PDF cannot be read."); return .None }
+    let page = apple.CoreGraphics.CGPDFDocumentGetPage(doc, std.num.min(w.page.to_u64() + 1, pages))
+    let r = apple.CoreGraphics.CGPDFPageGetBoxRect(page, apple.kCGPDFCropBox)
+    let own = if apple.CoreGraphics.CGPDFPageGetRotationAngle(page) % 180 != 0 { objc.Size { w: r.h, h: r.w } } else { objc.Size { w: r.w, h: r.h } }
+    let k = canvas(own, factor(own, 1.0, w))
+    if k.c is .None { return .None }
+    apple.CoreGraphics.CGContextSetRGBFillColor(k.c, 1.0, 1.0, 1.0, 1.0)
+    apple.CoreGraphics.CGContextFillRect(k.c, objc.Rect { x: 0.0, y: 0.0, w: own.w * k.sx, h: own.h * k.sy })
+    apple.CoreGraphics.CGContextScaleCTM(k.c, k.sx, k.sy)
+    apple.CoreGraphics.CGContextConcatCTM(k.c, apple.CoreGraphics.CGPDFPageGetDrawingTransform(page, apple.kCGPDFCropBox, objc.Rect { x: 0.0, y: 0.0, w: own.w, h: own.h }, 0, true))
+    apple.CoreGraphics.CGContextDrawPDFPage(k.c, page)
+    still(painted(k), own, 1.0, false)
+}
+
+/// The dictionary and keys ImageIO keeps an animation's timing under, by type.
+@derive(Copy) struct Timing { priv dict: Option<objc.Id>, priv unclamped: Option<objc.Id>, priv delay: Option<objc.Id>, priv loops: Option<objc.Id> }
+
+fn timing(kind: Option<objc.Id>) -> Option<Timing> needs { host.side.All, std.Unsafe } {
+    if apple.Foundation.is_equal(kind, objc.lit(c"com.compuserve.gif")) {
+        return .Some(Timing { dict: apple.kCGImagePropertyGIFDictionary(), unclamped: apple.kCGImagePropertyGIFUnclampedDelayTime(), delay: apple.kCGImagePropertyGIFDelayTime(), loops: apple.kCGImagePropertyGIFLoopCount() })
+    }
+    if apple.Foundation.is_equal(kind, objc.lit(c"public.png")) {
+        return .Some(Timing { dict: apple.kCGImagePropertyPNGDictionary(), unclamped: apple.kCGImagePropertyAPNGUnclampedDelayTime(), delay: apple.kCGImagePropertyAPNGDelayTime(), loops: apple.kCGImagePropertyAPNGLoopCount() })
+    }
+    if apple.Foundation.is_equal(kind, objc.lit(c"org.webmproject.webp")) {
+        return .Some(Timing { dict: apple.kCGImagePropertyWebPDictionary(), unclamped: apple.kCGImagePropertyWebPUnclampedDelayTime(), delay: apple.kCGImagePropertyWebPDelayTime(), loops: apple.kCGImagePropertyWebPLoopCount() })
+    }
+    if apple.Foundation.is_equal(kind, objc.lit(c"public.heics")) {
+        return .Some(Timing { dict: apple.kCGImagePropertyHEICSDictionary(), unclamped: apple.kCGImagePropertyHEICSUnclampedDelayTime(), delay: apple.kCGImagePropertyHEICSDelayTime(), loops: apple.kCGImagePropertyHEICSLoopCount() })
+    }
+    .None
+}
+
+/// One Core Image context for all of them, made once; any thread.
+const BLUR: objc.Fixed<objc.Strong> = objc.fixed("shared.image.blur")
+
+fn blurred(img: Option<objc.Id>, radius: f64) -> Option<objc.Id> needs { host.side.All, std.Unsafe } {
+    let ctx = objc.locked(PIC.find(), { => context() })
+    let input = apple.CoreImage.image_with_cg_image(apple.CIImage(), img)
+    let extent = apple.CoreImage.extent(input)
+    let out = apple.CoreImage.image_by_cropping_to_rect(apple.CoreImage.image_by_applying_gaussian_blur_with_sigma(apple.CoreImage.image_by_clamping_to_extent(input), radius / 2.0), extent)
+    objc.own(apple.CoreImage.create_cg_image_from_rect(ctx, out, extent))
+}
+fn context() -> Option<objc.Id> needs { host.side.All, std.Unsafe } {
+    let have = BLUR.get().get()
+    if !(have is .None) { return have }
+    let made = apple.CoreImage.context_with_options(apple.CIContext(), .None)
+    BLUR.set(objc.strong(made))
+    made
+}
+
+fn number(d: Option<objc.Id>, key: Option<objc.Id>) -> f64 needs { host.side.All } { apple.Foundation.double_value(apple.Foundation.object_for_key(d, key)) }
+
+/// The source's own size in pixels, turned as its orientation says.
+fn own_size(props: Option<objc.Id>) -> objc.Size needs { host.side.All, std.Unsafe } {
+    let own = objc.Size { w: number(props, apple.kCGImagePropertyPixelWidth()), h: number(props, apple.kCGImagePropertyPixelHeight()) }
+    if apple.Foundation.int_value(apple.Foundation.object_for_key(props, apple.kCGImagePropertyOrientation())) >= 5 { objc.Size { w: own.h, h: own.w } } else { own }
+}
+
+/// Decodes at the size it is wanted, never above its own: ImageIO's thumbnails for bitmaps, every frame of an
+/// animation when it may play, the primary image of a file of several; any thread.
+fn decode(d: Option<objc.Id>, w: host.Want, scale: f64, mut error: Option<objc.Id>) -> Option<objc.Id> needs { host.side.All, std.Unsafe } {
+    if is_pdf(d) { return decode_pdf(d, w, mut error) }
+    let svg = svg_of(d)
+    if !(svg is .None) { return decode_svg(svg, w, mut error) }
+    let no = apple.Foundation.number_with_bool(apple.NSNumber(), false)
+    let yes = apple.Foundation.number_with_bool(apple.NSNumber(), true)
+    let s = objc.own(apple.ImageIO.CGImageSourceCreateWithData(d, apple.Foundation.dictionary_with_object_for_key(apple.NSDictionary(), no, apple.kCGImageSourceShouldCache())))
+    if s is .None { error = objc.lit(c"This is not a picture this system can read."); return .None }
+    let count = apple.ImageIO.CGImageSourceGetCount(s)
+    let first = apple.ImageIO.CGImageSourceGetPrimaryImageIndex(s)
+    let props = objc.own(apple.ImageIO.CGImageSourceCopyPropertiesAtIndex(s, first, .None))
+    let own = own_size(props)
+    let keys: Option<Timing> = if w.frames && count > 1 { timing(apple.ImageIO.CGImageSourceGetType(s)) } else { .None }
+    let moving = keys is .Some(_)
+    let k = keys ?? Timing { dict: .None, unclamped: .None, delay: .None, loops: .None }
+    let n = if moving { std.num.min(count, FRAMES) } else { 1 }
+    let f = std.num.min(1.0, factor(own, scale, w))
+    let longest = std.num.max(own.w, own.h) * f
+    // An animation's frames together stay under 192 MiB.
+    if n > 1 { longest = std.num.min(longest, apple.C.sqrt((192u64 << 20).to_f64() / (4.0 * n.to_f64()))) }
+    longest = std.num.min(longest, LONGEST)
+    let whole = longest >= std.num.max(own.w, own.h)
+    let opts = objc.make(apple.NSMutableDictionary())
+    apple.Foundation.set_object_for_key(opts, yes, apple.kCGImageSourceCreateThumbnailFromImageAlways())
+    apple.Foundation.set_object_for_key(opts, yes, apple.kCGImageSourceCreateThumbnailWithTransform())
+    apple.Foundation.set_object_for_key(opts, yes, apple.kCGImageSourceShouldCacheImmediately())
+    if !whole { apple.Foundation.set_object_for_key(opts, apple.Foundation.number_with_double(apple.NSNumber(), apple.C.ceil(longest)), apple.kCGImageSourceThumbnailMaxPixelSize()) }
+    let frames = apple.Foundation.array_with_capacity(apple.NSMutableArray(), n)
+    let starts: Vec<f64> = Vec.new()
+    let total = 0.0
+    for i in 0..n {
+        let at = if moving { i } else { first }
+        let img = objc.own(apple.ImageIO.CGImageSourceCreateThumbnailAtIndex(s, at, opts))
+        if img is .None { break }
+        if w.blur > 0.0 {
+            let b = blurred(img, w.blur.to_f64())
+            if !(b is .None) { img = b }
+        }
+        apple.Foundation.add_object(frames, img)
+        if !moving { break }
+        let fp = apple.Foundation.object_for_key(objc.own(apple.ImageIO.CGImageSourceCopyPropertiesAtIndex(s, at, .None)), k.dict)
+        let t = number(fp, k.unclamped)
+        if t == 0.0 { t = number(fp, k.delay) }
+        starts.push(total)
+        total += if t < 0.011 { 0.1 } else { t }
+    }
+    if apple.Foundation.count(frames) == 0 { error = objc.lit(c"The picture cannot be decoded."); return .None }
+    let p = PIC.make()
+    let one = apple.Foundation.first_object(frames)
+    let pixels = if own.w > 0.0 { own } else { objc.Size { w: apple.CoreGraphics.CGImageGetWidth(one).to_f64(), h: apple.CoreGraphics.CGImageGetHeight(one).to_f64() } }
+    let (times, duration, loops): (Option<objc.Id>, f64, f32) = if apple.Foundation.count(frames) > 1 {
+        let times = apple.Foundation.array_with_capacity(apple.NSMutableArray(), apple.Foundation.count(frames) + 1)
+        for t in starts { apple.Foundation.add_object(times, apple.Foundation.number_with_double(apple.NSNumber(), t / total)) }
+        apple.Foundation.add_object(times, apple.Foundation.number_with_integer(apple.NSNumber(), 1))
+        let all = apple.Foundation.object_for_key(objc.own(apple.ImageIO.CGImageSourceCopyProperties(s, .None)), k.dict)
+        let count_ = apple.Foundation.object_for_key(all, k.loops)
+        let loops = if !(count_ is .None) { apple.Foundation.float_value(count_) } else if apple.Foundation.is_equal(k.dict, apple.kCGImagePropertyGIFDictionary()) { 1.0 } else { 0.0 }
+        (times, total, loops)
+    } else { (.None, 0.0, 0.0) }
+    let (kept, at) = (objc.strong(frames), objc.strong(times))
+    PIC.edit(p, { mut s => s.pixels = pixels; s.scale = scale; s.whole = whole; s.frames = kept; s.times = at; s.duration = duration; s.loops = loops })
+    p
+}
+
+/// A picture's own size from its header, without decoding it; any thread.
+fn measure(d: Option<objc.Id>, scale: f64) -> Option<objc.Id> needs { host.side.All, std.Unsafe } {
+    let e: Option<objc.Id> = .None
+    let tiny = host.Want { px: objc.Size { w: 1.0, h: 1.0 }, fit: 1, blur: 0.0, page: 0, frames: false, screen: 1.0 }
+    if is_pdf(d) || !(svg_of(d) is .None) { return decode(d, tiny, 1.0, mut e) }
+    let s = objc.own(apple.ImageIO.CGImageSourceCreateWithData(d, .None))
+    if s is .None { return .None }
+    let props = objc.own(apple.ImageIO.CGImageSourceCopyPropertiesAtIndex(s, apple.ImageIO.CGImageSourceGetPrimaryImageIndex(s), .None))
+    let own = own_size(props)
+    if !(own.w > 0.0) { return .None }
+    let p = PIC.make()
+    PIC.edit(p, { mut s => s.pixels = own; s.scale = scale })
+    p
+}
+
+// Loads
+
+/// One load of a picture, which every ticket for the same picture waits for. `fetching`: the name of the download it
+/// waits for.
+@derive(Copy) struct Job {
+    priv key: objc.Strong, priv src: objc.Strong, priv want: host.Want, priv urgent: bool, priv tickets: objc.Strong, priv op: objc.Weak,
+    priv fetch: objc.Strong, priv fetching: objc.Strong
+}
+const JOB: objc.Kind<Job> = objc.kind("VeinJob")
+
+@derive(Copy) struct Ticket { priv job: objc.Weak, priv got: objc.Strong }
+const TICKET: objc.Kind<Ticket> = objc.kind("VeinTicket")
+
+fn key_of(src: Option<objc.Id>, w: host.Want) -> Option<objc.Id> needs { host.side.All, std.Unsafe } {
+    objc.ns("${objc.words(ident(src, w.screen))}|${w.px.w}x${w.px.h}|${w.fit}|${w.blur}|${w.page}|${w.frames}")
+}
+
+/// A picture from memory, or nil.
+fn cached(src: Option<objc.Id>, w: host.Want) -> Option<objc.Id> needs { host.side.All, std.Unsafe } {
+    prepare()
+    apple.Foundation.object_for_key(BOOKS.get().pics.get(), key_of(src, w))
+}
+
+fn finish(job: Option<objc.Id>, pic: Option<objc.Id>, error: Option<objc.Id>) needs { host.side.All, std.Unsafe } {
+    let b = BOOKS.get()
+    let j = JOB.state(job)
+    if !(pic is .None) { apple.Foundation.set_object_for_key_cost(b.pics.get(), pic, j.key.get(), cost_of(pic)) }
+    if apple.Foundation.object_for_key(b.jobs.get(), j.key.get()) != job { return }
+    apple.Foundation.remove_object_for_key(b.jobs.get(), j.key.get())
+    let tickets = j.tickets.get()
+    for i in 0..apple.Foundation.count(tickets) { objc.call_voo(TICKET.state(apple.Foundation.object_at_index(tickets, i)).got.get(), pic, error) }
+}
+
+/// What a decoding on the queue needs.
+@derive(Copy) struct Decoding { priv op: objc.Weak, priv job: objc.Strong, priv src: objc.Strong, priv want: host.Want, priv bytes: objc.Strong }
+
+fn decode_later(job: Option<objc.Id>, bytes: Option<objc.Id>) needs { host.side.All, std.Unsafe } {
+    let j = JOB.state(job)
+    let op = objc.make(apple.NSBlockOperation())
+    let work = Decoding { op: objc.weak(op), job: objc.strong(job), src: j.src, want: j.want, bytes: objc.strong(bytes) }
+    apple.Foundation.add_execution_block(op, objc.once(objc.Once.v({ => decoding(work) })))
+    apple.Foundation.set_queue_priority(op, if j.urgent { apple.NSOperationQueuePriorityHigh } else { apple.NSOperationQueuePriorityNormal })
+    let weak = objc.weak(op)
+    JOB.edit(job, { mut s => s.op = weak })
+    apple.Foundation.add_operation(BOOKS.get().work.get(), op)
+}
+
+/// On the queue of pictures.
+fn decoding(work: Decoding) needs { host.side.All, std.Unsafe } {
+    if apple.Foundation.is_cancelled(work.op.get()) { return }
+    let error: Option<objc.Id> = .None
+    let scale = 1.0
+    let given = work.bytes.get()
+    let d = if given is .None { read_local(work.src.get(), work.want.screen, mut scale, mut error) } else { given }
+    let pic: Option<objc.Id> = if d is .None { .None } else { decode(d, work.want, scale, mut error) }
+    let (p, e) = (objc.strong(pic), objc.strong(error))
+    objc.on_main(objc.Once.v({ => finish(work.job.get(), p.get(), e.get()) }))
+}
+
+/// Loads a picture off the main thread, joining a load of the same picture, and answers once on the main thread
+/// unless the ticket it returns is cancelled. `urgent` goes first: what is on screen.
+fn begin(src: Option<objc.Id>, w: host.Want, urgent: bool, got: Option<objc.Id>) -> Option<objc.Id> needs { host.side.All, std.Unsafe } {
+    prepare()
+    let b = BOOKS.get()
+    let key = key_of(src, w)
+    let t = TICKET.make()
+    let kept = objc.strong(objc.own(apple.Foundation.copy(got)))
+    TICKET.edit(t, { mut s => s.got = kept })
+    let job = apple.Foundation.object_for_key(b.jobs.get(), key)
+    if !(job is .None) {
+        if urgent && !JOB.state(job).urgent {
+            JOB.edit(job, { mut s => s.urgent = true })
+            apple.Foundation.set_queue_priority(JOB.state(job).op.get(), apple.NSOperationQueuePriorityHigh)
+            let f = apple.Foundation.object_for_key(b.fetches.get(), ident(src, 1.0))
+            if !(f is .None) { apple.Foundation.set_priority(DOWNLOAD.state(f).task.get(), apple.NSURLSessionTaskPriorityHigh()) }
+        }
+    } else {
+        job = JOB.make()
+        let made = Job { key: objc.strong(key), src: objc.strong(src), want: w, urgent, tickets: objc.strong(objc.make(apple.NSMutableArray())), op: objc.weak(.None), fetch: objc.strong(.None), fetching: objc.strong(.None) }
+        JOB.edit(job, { mut s => s = made })
+        apple.Foundation.set_object_for_key(b.jobs.get(), job, key)
+        let web = SRC.state(src).kind == 1
+        let have: Option<objc.Id> = if web { apple.Foundation.object_for_key(b.raw.get(), ident(src, 1.0)) } else { .None }
+        if !web || !(have is .None) { decode_later(job, have) }
+        else {
+            let (j, k) = (objc.strong(job), objc.strong(key))
+            let name = objc.strong(ident(src, 1.0))
+            JOB.edit(job, { mut s => s.fetching = name })
+            let token = fetch_web(src, urgent, objc.object(objc.many(objc.Many.voo({ d, e => downloaded(j.get(), k.get(), d, e) }))))
+            let held = objc.strong(token)
+            JOB.edit(job, { mut s => s.fetch = held })
+        }
+    }
+    let weak = objc.weak(job)
+    TICKET.edit(t, { mut s => s.job = weak })
+    apple.Foundation.add_object(JOB.state(job).tickets.get(), t)
+    t
+}
+
+fn downloaded(job: Option<objc.Id>, key: Option<objc.Id>, d: Option<objc.Id>, e: Option<objc.Id>) needs { host.side.All, std.Unsafe } {
+    JOB.edit(job, { mut s => s.fetch = objc.strong(.None) })
+    if apple.Foundation.object_for_key(BOOKS.get().jobs.get(), key) != job { return }
+    if !(d is .None) { decode_later(job, d) } else { finish(job, .None, e) }
+}
+
+fn cancel(ticket: Option<objc.Id>) needs { host.side.All, std.Unsafe } {
+    if ticket is .None { return }
+    let job = TICKET.state(ticket).job.get()
+    if job is .None { return }
+    let j = JOB.state(job)
+    apple.Foundation.remove_object_identical_to(j.tickets.get(), ticket)
+    if apple.Foundation.count(j.tickets.get()) > 0 { return }
+    apple.Foundation.cancel(j.op.get())
+    if !(j.fetch.get() is .None) { fetch_cancel(j.fetching.get(), j.fetch.get()) }
+    JOB.edit(job, { mut s => s.fetch = objc.strong(.None) })
+    let jobs = BOOKS.get().jobs.get()
+    if apple.Foundation.object_for_key(jobs, j.key.get()) == job { apple.Foundation.remove_object_for_key(jobs, j.key.get()) }
+}
+
+const PREFETCH: u32 = 1
+const SIZE: u32 = 2
+
+/// The bytes of any source, downloaded or read; then `then` with the request.
+fn bytes_of(src: Option<objc.Id>, request: u32, then: u32) needs { host.side.All, std.Unsafe } {
+    prepare()
+    let b = BOOKS.get()
+    let kind = SRC.state(src).kind
+    let have: Option<objc.Id> = if kind == 1 { apple.Foundation.object_for_key(b.raw.get(), ident(src, 1.0)) } else { .None }
+    if !(have is .None) { got_bytes(request, then, have, 1.0, .None); return }
+    if kind == 1 {
+        let _ = fetch_web(src, false, objc.object(objc.many(objc.Many.voo({ d, e => got_bytes(request, then, d, 1.0, e) }))))
+        return
+    }
+    let screen = host.side.image.screen_scale()
+    let from = objc.strong(src)
+    apple.Foundation.add_operation_with_block(b.work.get(), objc.once(objc.Once.v({ => read_queued(from.get(), screen, request, then) })))
+}
+fn read_queued(src: Option<objc.Id>, screen: f64, request: u32, then: u32) needs { host.side.All, std.Unsafe } {
+    let e: Option<objc.Id> = .None
+    let scale = 1.0
+    let d = read_local(src, screen, mut scale, mut e)
+    let (bytes, error) = (objc.strong(d), objc.strong(e))
+    objc.on_main(objc.Once.v({ => got_bytes(request, then, bytes.get(), scale, error.get()) }))
+}
+
+fn utf8(s: Option<objc.Id>) -> Option<objc.Id> needs { host.side.All } { apple.Foundation.data_using_encoding(s, apple.NSUTF8StringEncoding) }
+
+fn got_bytes(request: u32, then: u32, d: Option<objc.Id>, scale: f64, e: Option<objc.Id>) needs { host.side.All, std.Unsafe } {
+    if then == PREFETCH { host.C.VeinReply(request, if d is .None { 1 } else { 0 }, if d is .None { utf8(e) } else { .None }); return }
+    if d is .None { host.C.VeinReply(request, 1, utf8(e)); return }
+    let bytes = objc.strong(d)
+    apple.Foundation.add_operation_with_block(BOOKS.get().work.get(), objc.once(objc.Once.v({ => measured(request, bytes.get(), scale) })))
+}
+fn measured(request: u32, d: Option<objc.Id>, scale: f64) needs { host.side.All, std.Unsafe } {
+    let p = objc.strong(measure(d, scale))
+    objc.on_main(objc.Once.v({ => sized_reply(request, p.get()) }))
+}
+fn sized_reply(request: u32, p: Option<objc.Id>) needs { host.side.All, std.Unsafe } {
+    if p is .None { host.C.VeinReply(request, 1, utf8(objc.lit(c"This is not a picture this system can read."))); return }
+    let s = PIC.state(p)
+    let out = host.C.VeinBytes()
+    host.C.VwF32(out, s.pixels.w.to_f32())
+    host.C.VwF32(out, s.pixels.h.to_f32())
+    host.C.VwF32(out, s.scale.to_f32())
+    host.C.VeinReply(request, 0, out)
+}
+
+/// A ThumbHash or BlurHash drawn small, answered on the main thread.
+fn hash(thumb: Option<objc.Id>, blur: Option<objc.Id>, got: Option<objc.Id>) needs { host.side.All, std.Unsafe } {
+    prepare()
+    let key = if apple.Foundation.length(thumb) > 0 { apple.Foundation.string_by_appending_string(objc.lit(c"t"), thumb) } else { apple.Foundation.string_by_appending_string(objc.lit(c"b"), blur) }
+    let have = apple.Foundation.object_for_key(BOOKS.get().hashes.get(), key)
+    if !(have is .None) { objc.call_vo(got, have); return }
+    let (t, b, k, g) = (objc.strong(thumb), objc.strong(blur), objc.strong(key), objc.strong(objc.own(apple.Foundation.copy(got))))
+    apple.Foundation.add_operation_with_block(BOOKS.get().work.get(), objc.once(objc.Once.v({ => drawn_hash(t.get(), b.get(), k.get(), g.get()) })))
+}
+fn drawn_hash(thumb: Option<objc.Id>, blur: Option<objc.Id>, key: Option<objc.Id>, got: Option<objc.Id>) needs { host.side.All, std.Unsafe } {
+    let n = apple.Foundation.length(thumb)
+    let padded = apple.Foundation.string_by_padding_to_length_with_string_starting_at_index(thumb, (n + 3) / 4 * 4, objc.lit(c"="), 0)
+    let bytes: Option<objc.Id> = if n > 0 { objc.own(apple.Foundation.init_with_base64_encoded_string_options(objc.alloc(apple.NSData()), padded, apple.NSDataBase64DecodingIgnoreUnknownCharacters)) } else { .None }
+    let img: Option<objc.Id> = if !(bytes is .None) { objc.own(host.C.VeinThumbHash(bytes)) } else if apple.Foundation.length(blur) > 0 { objc.own(host.C.VeinBlurHash(blur)) } else { .None }
+    if img is .None { return }
+    let (image, k, g) = (objc.strong(img), objc.strong(key), objc.strong(got))
+    objc.on_main(objc.Once.v({ => hash_arrived(image.get(), k.get(), g.get()) }))
+}
+fn hash_arrived(image: Option<objc.Id>, key: Option<objc.Id>, got: Option<objc.Id>) needs { host.side.All, std.Unsafe } {
+    apple.Foundation.set_object_for_key(BOOKS.get().hashes.get(), image, key)
+    objc.call_vo(got, image)
+}
+
+// The view
+
+/// Animations play only on screen: a slow look at the animated images there are, while there are any.
+fn watch_animated(v: Option<objc.Id>, on: bool) needs { host.side.All, std.Unsafe } {
+    prepare()
+    let b = BOOKS.get()
+    let animated = b.animated.get()
+    if on { apple.Foundation.add_object(animated, v) } else { apple.Foundation.remove_object(animated, v) }
+    if !on || !(b.watching.get() is .None) { return }
+    let timer = apple.Foundation.timer_with_time_interval_repeats_block(apple.NSTimer(), 0.3, true, objc.many(objc.Many.vo({ _t => look_animated() })))
+    let kept = objc.strong(timer)
+    BOOKS.edit({ mut s => s.watching = kept })
+    apple.Foundation.add_timer_for_mode(apple.Foundation.main_run_loop(apple.NSRunLoop()), timer, apple.NSRunLoopCommonModes())
+}
+fn look_animated() needs { host.side.All, std.Unsafe } {
+    let all = apple.Foundation.all_objects(BOOKS.get().animated.get())
+    for i in 0..apple.Foundation.count(all) { play_state(apple.Foundation.object_at_index(all, i)) }
+    if apple.Foundation.count(all) == 0 {
+        apple.Foundation.invalidate(BOOKS.get().watching.get())
+        BOOKS.edit({ mut s => s.watching = objc.strong(.None) })
+    }
+}
+
+fn rounded_path(r: objc.Rect, c: [f32; 4]) -> Option<objc.Id> needs { host.side.All, std.Unsafe } {
+    let p = objc.own(apple.CoreGraphics.CGPathCreateMutable())
+    let m = std.num.min(r.w, r.h) / 2.0
+    let tl = std.num.min(c[0].to_f64(), m)
+    let tr = std.num.min(c[1].to_f64(), m)
+    let br = std.num.min(c[2].to_f64(), m)
+    let bl = std.num.min(c[3].to_f64(), m)
+    let (x0, y0, x1, y1) = (r.x, r.y, r.x + r.w, r.y + r.h)
+    apple.CoreGraphics.CGPathMoveToPoint(p, .None, x0 + tl, y0)
+    apple.CoreGraphics.CGPathAddArcToPoint(p, .None, x1, y0, x1, y1, tr)
+    apple.CoreGraphics.CGPathAddArcToPoint(p, .None, x1, y1, x0, y1, br)
+    apple.CoreGraphics.CGPathAddArcToPoint(p, .None, x0, y1, x0, y0, bl)
+    apple.CoreGraphics.CGPathAddArcToPoint(p, .None, x0, y0, x1, y0, tl)
+    apple.CoreGraphics.CGPathCloseSubpath(p)
+    p
+}
+
+/// The view: a clipping layer, the placeholder and the picture. Each system's image file gives it its window, scale
+/// and colors, and calls `placed`, `moved` and `recolor`.
+@derive(Copy) struct View {
+    priv src: objc.Strong, priv fallback: objc.Strong,
+    priv fit: u32, priv retries: u32, priv attempt: u32, priv page: u32,
+    priv fx: f32, priv fy: f32, priv corners: [f32; 4], priv blur: f32, priv fade: f32,
+    priv tint: host.Color, priv placeholder: host.Color,
+    priv thumb: objc.Strong, priv blurhash: objc.Strong, priv error: objc.Strong,
+    priv play: bool, priv pixelated: bool, priv tell: bool,
+    priv clip: objc.Strong, priv hash: objc.Strong, priv pic: objc.Strong, priv art: objc.Strong, priv shape: objc.Strong,
+    priv shown: objc.Strong, priv shown_src: objc.Strong, priv shown_want: host.Want, priv asked: host.Want,
+    priv ticket: objc.Strong, priv asked_src: objc.Strong,
+    priv tries: u32, priv waits: u32,
+    priv failed: bool, priv queued: bool, priv paused: bool, priv moving: bool
+}
+const IMAGE: objc.Kind<View> = objc.kind("VeinImage")
+
+fn plain_layer() -> Option<objc.Id> needs { host.side.All, std.Unsafe } {
+    let l = apple.QuartzCore.layer_(apple.CALayer())
+    let none = apple.Foundation.null(apple.NSNull())
+    let actions = objc.make(apple.NSMutableDictionary())
+    for name in [c"contents", c"bounds", c"position", c"hidden", c"backgroundColor", c"cornerRadius"] { apple.Foundation.set_object_for_key(actions, none, objc.lit(name)) }
+    apple.QuartzCore.set_actions(l, actions)
+    l
+}
+
+fn made(it: Option<objc.Id>, r: objc.Rect) -> Option<objc.Id> needs { host.side.All, std.Unsafe } {
+    let me = apple.Kit.super_init_with_frame(it, IMAGE.cls(), r)
+    if me is .None { return .None }
+    host.side.image.made(me)
+    let clip = plain_layer()
+    apple.QuartzCore.set_masks_to_bounds(clip, true)
+    apple.QuartzCore.set_corner_curve(clip, apple.kCACornerCurveContinuous())
+    let hash = plain_layer()
+    apple.QuartzCore.set_contents_gravity(hash, apple.kCAGravityResizeAspectFill())
+    apple.QuartzCore.set_hidden(hash, true)
+    let pic = plain_layer()
+    let art = plain_layer()
+    apple.QuartzCore.add_sublayer(clip, hash)
+    apple.QuartzCore.add_sublayer(clip, pic)
+    apple.QuartzCore.add_sublayer(pic, art)
+    apple.QuartzCore.add_sublayer(apple.Kit.layer_(me), clip)
+    let (c, h, p, a) = (objc.strong(clip), objc.strong(hash), objc.strong(pic), objc.strong(art))
+    IMAGE.edit(me, { mut s => s.clip = c; s.hash = h; s.pic = p; s.art = a; s.play = true })
+    me
+}
+
+fn same_color(a: host.Color, b: host.Color) -> bool { a.light == b.light && a.dark == b.dark }
+fn text_or_empty(s: Option<objc.Id>) -> Option<objc.Id> needs { host.side.All, std.Unsafe } { if s is .None { objc.lit(c"") } else { s } }
+
+fn set(me: Option<objc.Id>, args: host.Reader) needs { host.side.All, std.Unsafe } {
+    let a = args
+    let src = read_into(mut a)
+    let fallback = read_into(mut a)
+    let fit = host.C.VrU32(mut a)
+    let fx = host.C.VrF32(mut a)
+    let fy = host.C.VrF32(mut a)
+    let corners: [f32; 4] = [host.C.VrF32(mut a), host.C.VrF32(mut a), host.C.VrF32(mut a), host.C.VrF32(mut a)]
+    let tint = host.C.VrColor(mut a)
+    let blur = host.C.VrF32(mut a)
+    let fade = host.C.VrF32(mut a)
+    let placeholder = host.C.VrColor(mut a)
+    let thumb = host.C.VrStr(mut a)
+    let blurhash = host.C.VrStr(mut a)
+    let retries = host.C.VrU32(mut a)
+    let attempt = host.C.VrU32(mut a)
+    let play = host.C.VrBool(mut a)
+    let page = host.C.VrU32(mut a)
+    let pixelated = host.C.VrBool(mut a)
+    let tell = host.C.VrBool(mut a)
+    let label = host.C.VrStr(mut a)
+    let heard = host.C.VrF32(mut a) != 0.0
+
+    let s = IMAGE.state(me)
+    let new_src = !same(src, s.src.get())
+    let again = new_src || attempt != s.attempt
+    let new_fallback = !same(fallback, s.fallback.get())
+    let redo = again || new_fallback || fit != s.fit || blur != s.blur || page != s.page
+    let look = fx != s.fx || fy != s.fy || corners[0] != s.corners[0] || corners[1] != s.corners[1] || corners[2] != s.corners[2] || corners[3] != s.corners[3] || fit != s.fit
+    let paint = !same_color(tint, s.tint) || !same_color(placeholder, s.placeholder) || pixelated != s.pixelated
+    let hashed = !apple.Foundation.is_equal(thumb, text_or_empty(s.thumb.get())) || !apple.Foundation.is_equal(blurhash, text_or_empty(s.blurhash.get()))
+    let (src_, fallback_, thumb_, blurhash_) = (objc.strong(src), objc.strong(fallback), objc.strong(thumb), objc.strong(blurhash))
+    IMAGE.edit(me, { mut v =>
+        v.fade = fade
+        v.retries = retries
+        v.tell = tell
+        if new_src { v.src = src_ }
+        if new_fallback { v.fallback = fallback_ }
+        v.fit = fit; v.fx = fx; v.fy = fy; v.corners = corners
+        v.tint = tint; v.blur = blur; v.placeholder = placeholder; v.thumb = thumb_; v.blurhash = blurhash_; v.attempt = attempt; v.page = page; v.play = play; v.pixelated = pixelated
+    })
+    host.Own.vein_label(me, label)
+    if again {
+        IMAGE.edit(me, { mut v => v.tries = 0; v.failed = false; v.waits += 1 })
+        forget(me)
+    }
+    if paint || again { recolor(me); set_contents(me) }
+    if hashed || again { load_hash(me) }
+    if look { place(me) }
+    play_state(me)
+    if redo { want_soon(me) }
+    let now = IMAGE.state(me)
+    if !again && !heard && now.failed { emit(me, 2.0, .None, now.error.get()) }
+    if !again && !heard && !now.failed && !(now.shown.get() is .None) && same(now.src.get(), now.shown_src.get()) { emit(me, 1.0, now.shown.get(), .None) }
+}
+
+fn sized(args: host.Reader, max: f64) -> objc.Size needs { host.side.All } {
+    if args.end - args.at < 8 { return objc.Size { w: 0.0, h: 0.0 } }
+    let tail = host.Reader { at: args.end - 8, end: args.end }
+    let w = host.C.VrF32(mut tail).to_f64()
+    let h = host.C.VrF32(mut tail).to_f64()
+    if w <= 0.0 || h <= 0.0 { return objc.Size { w: 0.0, h: 0.0 } }
+    if w > max { objc.Size { w: max, h: h * max / w } } else { objc.Size { w, h } }
+}
+
+fn gone(me: Option<objc.Id>) needs { host.side.All, std.Unsafe } {
+    cancel(IMAGE.state(me).ticket.get())
+    IMAGE.edit(me, { mut v => v.ticket = objc.strong(.None); v.waits += 1 })
+    watch_animated(me, false)
+}
+
+/// Shows nothing of the source before, for one that differs.
+fn forget(me: Option<objc.Id>) needs { host.side.All, std.Unsafe } {
+    let s = IMAGE.state(me)
+    cancel(s.ticket.get())
+    IMAGE.edit(me, { mut v => v.ticket = objc.strong(.None); v.asked_src = objc.strong(.None); v.shown = objc.strong(.None); v.shown_src = objc.strong(.None) })
+    apple.QuartzCore.remove_animation_for_key(s.art.get(), objc.lit(c"frames"))
+    apple.QuartzCore.remove_animation_for_key(s.pic.get(), objc.lit(c"fade"))
+    apple.QuartzCore.set_contents_with(s.art.get(), .None)
+    watch_animated(me, false)
+}
+
+/// A site has other headers: what it had of this picture was loaded, or refused, with those before.
+fn again(me: Option<objc.Id>, site: Option<objc.Id>) needs { host.side.All, std.Unsafe } {
+    let s = IMAGE.state(me)
+    let mine = false
+    for o in [s.src.get(), s.fallback.get()] {
+        if !(o is .None) && SRC.state(o).kind == 1 && apple.Foundation.is_equal(site_of(apple.Foundation.url_with_string(apple.NSURL(), SRC.state(o).text.get())), site) { mine = true }
+    }
+    if !mine { return }
+    IMAGE.edit(me, { mut v => v.tries = 0; v.failed = false; v.waits += 1 })
+    forget(me)
+    recolor(me)
+    set_contents(me)
+    load_hash(me)
+    want_soon(me)
+}
+
+fn want_soon(me: Option<objc.Id>) needs { host.side.All, std.Unsafe } {
+    if IMAGE.state(me).queued { return }
+    IMAGE.edit(me, { mut v => v.queued = true })
+    let weak = objc.weak(me)
+    host.C.VeinAfterCommit(objc.once(objc.Once.v({ => want_now(weak.get()) })))
+}
+fn want_now(me: Option<objc.Id>) needs { host.side.All, std.Unsafe } { if !(me is .None) { want(me) } }
+
+fn moved(me: Option<objc.Id>) needs { host.side.All, std.Unsafe } {
+    play_state(me)
+    if !(apple.Kit.window(me) is .None) { want(me) }
+}
+
+fn same_way(a: host.Want, b: host.Want) -> bool { a.fit == b.fit && a.blur == b.blur && a.page == b.page && a.frames == b.frames && a.screen == b.screen }
+fn covers(have: objc.Size, want: objc.Size) -> bool { have.w >= want.w && have.h >= want.h }
+
+fn want(me: Option<objc.Id>) needs { host.side.All, std.Unsafe } {
+    IMAGE.edit(me, { mut v => v.queued = false })
+    let s = IMAGE.state(me)
+    let fallback_kind = if s.fallback.get() is .None { 0 } else { SRC.state(s.fallback.get()).kind }
+    let src = if s.failed && fallback_kind != 0 { s.fallback.get() } else { s.src.get() }
+    let kind = if src is .None { 0 } else { SRC.state(src).kind }
+    if kind == 0 || (s.failed && fallback_kind == 0) { return }
+    let scale = host.Own.vein_scale(me)
+    let px = bucket(objc.Size { w: apple.Kit.bounds(me).w, h: apple.Kit.bounds(me).h }, scale)
+    if px.w <= 0.0 && !s.tell { return } // its size comes from Blood: wait for it
+    let w = host.Want { px, fit: s.fit, blur: s.blur * scale.to_f32(), page: s.page, frames: true, screen: scale }
+    if !(s.ticket.get() is .None) && same(src, s.asked_src.get()) && same_way(s.asked, w) && covers(s.asked.px, px) { return }
+    let shown = s.shown.get()
+    if !(shown is .None) && same(src, s.shown_src.get()) && same_way(s.shown_want, w) && (PIC.state(shown).whole || covers(s.shown_want.px, px)) { return }
+    cancel(s.ticket.get())
+    IMAGE.edit(me, { mut v => v.ticket = objc.strong(.None) })
+    let now = cached(src, w)
+    if !(now is .None) { show(me, now, src, w, false); return }
+    let asked = objc.strong(src)
+    IMAGE.edit(me, { mut v => v.asked = w; v.asked_src = asked })
+    let (weak, from) = (objc.weak(me), objc.strong(src))
+    let ticket = begin(src, w, host.Own.vein_visible(me), objc.object(objc.many(objc.Many.voo({ pic, error => got(weak.get(), pic, error, from.get(), w) }))))
+    let held = objc.strong(ticket)
+    IMAGE.edit(me, { mut v => v.ticket = held })
+}
+
+fn got(me: Option<objc.Id>, pic: Option<objc.Id>, error: Option<objc.Id>, src: Option<objc.Id>, w: host.Want) needs { host.side.All, std.Unsafe } {
+    if me is .None { return }
+    IMAGE.edit(me, { mut v => v.ticket = objc.strong(.None) })
+    if !(pic is .None) { show(me, pic, src, w, true); return }
+    let s = IMAGE.state(me)
+    if !same(src, s.src.get()) { return }
+    if SRC.state(src).kind == 1 && s.tries < s.retries {
+        let waits = s.waits + 1
+        let seconds = (1u64 << s.tries.to_u64()).to_f64()
+        IMAGE.edit(me, { mut v => v.waits = waits; v.tries += 1 })
+        let weak = objc.weak(me)
+        objc.after(seconds, objc.Once.v({ => retry(weak.get(), waits) }))
+        return
+    }
+    let e = objc.strong(error)
+    IMAGE.edit(me, { mut v => v.failed = true; v.error = e })
+    emit(me, 2.0, .None, error)
+    if !(s.fallback.get() is .None) && SRC.state(s.fallback.get()).kind != 0 { want(me) }
+}
+
+fn retry(me: Option<objc.Id>, waits: u32) needs { host.side.All, std.Unsafe } {
+    if me is .None { return }
+    let s = IMAGE.state(me)
+    if waits == s.waits && !s.failed { want(me) }
+}
+
+fn emit(me: Option<objc.Id>, what: f32, pic: Option<objc.Id>, error: Option<objc.Id>) needs { host.side.All, std.Unsafe } {
+    let s = IMAGE.state(me)
+    if !s.tell { return }
+    let key = if s.src.get() is .None { 0 } else { SRC.state(s.src.get()).key }
+    let p = if pic is .None { Pic { frames: objc.strong(.None), times: objc.strong(.None), duration: 0.0, loops: 0.0, pixels: objc.Size { w: 0.0, h: 0.0 }, scale: 0.0, whole: false } } else { PIC.state(pic) }
+    let d = host.C.VeinBytes()
+    host.C.VwU32(d, (key & 0xffff_ffff).to_u32())
+    host.C.VwU32(d, (key >> 32).to_u32())
+    host.C.VwF32(d, p.pixels.w.to_f32())
+    host.C.VwF32(d, p.pixels.h.to_f32())
+    host.C.VwF32(d, if pic is .None { 0.0 } else { p.scale.to_f32() })
+    host.C.VwStr(d, text_or_empty(error))
+    host.C.VeinEmit(host.C.VeinSlotOf(me), ON_IMAGE, what, d)
+}
+
+fn show(me: Option<objc.Id>, pic: Option<objc.Id>, src: Option<objc.Id>, w: host.Want, fade: bool) needs { host.side.All, std.Unsafe } {
+    let fresh = !same(src, IMAGE.state(me).shown_src.get())
+    let (p, from) = (objc.strong(pic), objc.strong(src))
+    IMAGE.edit(me, { mut v => v.shown = p; v.shown_src = from; v.shown_want = w })
+    set_contents(me)
+    place(me)
+    recolor(me)
+    let s = IMAGE.state(me)
+    apple.QuartzCore.set_hidden(s.hash.get(), true)
+    if fresh && fade && s.fade > 0.0 && !host.C.VeinReduced() {
+        let a = apple.QuartzCore.animation_with_key_path(apple.CABasicAnimation(), objc.lit(c"opacity"))
+        apple.QuartzCore.set_from_value(a, apple.Foundation.number_with_integer(apple.NSNumber(), 0))
+        apple.QuartzCore.set_to_value(a, apple.Foundation.number_with_integer(apple.NSNumber(), 1))
+        apple.QuartzCore.set_duration(a, s.fade.to_f64())
+        apple.QuartzCore.add_animation_for_key(s.pic.get(), a, objc.lit(c"fade"))
+    }
+    if fresh && same(src, s.src.get()) { emit(me, 1.0, pic, .None) }
+}
+
+fn set_contents(me: Option<objc.Id>) needs { host.side.All, std.Unsafe } {
+    let s = IMAGE.state(me)
+    let tinted = !(host.Own.vein_color(me, s.tint) is .None)
+    let shown = s.shown.get()
+    let frames: Option<objc.Id> = if shown is .None { .None } else { PIC.state(shown).frames.get() }
+    let (art, pic) = (s.art.get(), s.pic.get())
+    apple.QuartzCore.remove_animation_for_key(art, objc.lit(c"frames"))
+    apple.QuartzCore.set_contents_with(art, apple.Foundation.first_object(frames))
+    apple.QuartzCore.set_magnification_filter(art, if s.pixelated { apple.kCAFilterNearest() } else { apple.kCAFilterLinear() })
+    if tinted && apple.QuartzCore.mask(pic) != art { apple.QuartzCore.remove_from_superlayer(art); apple.QuartzCore.set_mask(pic, art) }
+    if !tinted && apple.QuartzCore.superlayer(art) != pic { apple.QuartzCore.set_mask(pic, .None); apple.QuartzCore.add_sublayer(pic, art) }
+    let moving = apple.Foundation.count(frames) > 1
+    IMAGE.edit(me, { mut v => v.moving = moving })
+    watch_animated(me, moving)
+    if !moving { return }
+    let p = PIC.state(shown)
+    let a = apple.QuartzCore.animation_with_key_path(apple.CAKeyframeAnimation(), objc.lit(c"contents"))
+    apple.QuartzCore.set_values(a, frames)
+    apple.QuartzCore.set_key_times(a, p.times.get())
+    apple.QuartzCore.set_duration(a, p.duration)
+    apple.QuartzCore.set_calculation_mode(a, apple.kCAAnimationDiscrete())
+    apple.QuartzCore.set_repeat_count(a, if p.loops > 0.0 { p.loops } else { std.f32.INFINITY })
+    apple.QuartzCore.set_removed_on_completion(a, false)
+    apple.QuartzCore.set_fill_mode(a, apple.kCAFillModeForwards())
+    apple.QuartzCore.set_speed(art, 1.0)
+    apple.QuartzCore.set_time_offset(art, 0.0)
+    apple.QuartzCore.set_begin_time(art, 0.0)
+    IMAGE.edit(me, { mut v => v.paused = false })
+    apple.QuartzCore.add_animation_for_key(art, a, objc.lit(c"frames"))
+    play_state(me)
+}
+
+fn play_state(me: Option<objc.Id>) needs { host.side.All, std.Unsafe } {
+    let s = IMAGE.state(me)
+    if !s.moving { return }
+    let run = s.play && !host.C.VeinReduced() && host.Own.vein_visible(me)
+    if run == !s.paused { return }
+    IMAGE.edit(me, { mut v => v.paused = !run })
+    let art = s.art.get()
+    if !run {
+        let t = apple.QuartzCore.convert_time_from_layer(art, apple.QuartzCore.CACurrentMediaTime(), .None)
+        apple.QuartzCore.set_speed(art, 0.0)
+        apple.QuartzCore.set_time_offset(art, t)
+    } else {
+        let was = apple.QuartzCore.time_offset(art)
+        apple.QuartzCore.set_speed(art, 1.0)
+        apple.QuartzCore.set_time_offset(art, 0.0)
+        apple.QuartzCore.set_begin_time(art, 0.0)
+        apple.QuartzCore.set_begin_time(art, apple.QuartzCore.convert_time_from_layer(art, apple.QuartzCore.CACurrentMediaTime(), .None) - was)
+    }
+}
+
+fn place(me: Option<objc.Id>) needs { host.side.All, std.Unsafe } {
+    let b = apple.Kit.bounds(me)
+    let s = IMAGE.state(me)
+    apple.QuartzCore.begin(apple.CATransaction())
+    apple.QuartzCore.set_disable_actions(apple.CATransaction(), true)
+    let clip = s.clip.get()
+    apple.QuartzCore.set_frame(clip, b)
+    apple.QuartzCore.set_frame(s.hash.get(), b)
+    let c = s.corners
+    let even = c[0] == c[1] && c[1] == c[2] && c[2] == c[3]
+    apple.QuartzCore.set_corner_radius(clip, if even { std.num.min(c[0].to_f64(), std.num.min(b.w, b.h) / 2.0) } else { 0.0 })
+    if even { apple.QuartzCore.set_mask(clip, .None) }
+    else {
+        let shape = s.shape.get()
+        if shape is .None {
+            shape = apple.QuartzCore.layer_(apple.CAShapeLayer())
+            let kept = objc.strong(shape)
+            IMAGE.edit(me, { mut v => v.shape = kept })
+        }
+        apple.QuartzCore.set_path(shape, rounded_path(b, c))
+        apple.QuartzCore.set_frame(shape, b)
+        apple.QuartzCore.set_mask(clip, shape)
+    }
+    let shown = s.shown.get()
+    if !(shown is .None) {
+        let p = PIC.state(shown)
+        let n = objc.Size { w: p.pixels.w / p.scale, h: p.pixels.h / p.scale }
+        let size = objc.Size { w: b.w, h: b.h }
+        if n.w > 0.0 && n.h > 0.0 && s.fit != 2 {
+            let sx = b.w / n.w
+            let sy = b.h / n.h
+            let k = if s.fit == 0 { std.num.max(sx, sy) } else if s.fit == 1 { std.num.min(sx, sy) } else if s.fit == 3 { 1.0 } else { std.num.min(1.0, std.num.min(sx, sy)) }
+            size = objc.Size { w: n.w * k, h: n.h * k }
+        }
+        let pic = s.pic.get()
+        apple.QuartzCore.set_frame(pic, objc.Rect { x: (b.w - size.w) * s.fx.to_f64(), y: (b.h - size.h) * s.fy.to_f64(), w: size.w, h: size.h })
+        apple.QuartzCore.set_frame(s.art.get(), apple.QuartzCore.bounds(pic))
+    }
+    apple.QuartzCore.commit(apple.CATransaction())
+}
+
+fn recolor(me: Option<objc.Id>) needs { host.side.All, std.Unsafe } {
+    let s = IMAGE.state(me)
+    apple.QuartzCore.set_background_color(s.clip.get(), if s.shown.get() is .None { host.Own.vein_color(me, s.placeholder) } else { .None })
+    apple.QuartzCore.set_background_color(s.pic.get(), host.Own.vein_color(me, s.tint))
+}
+
+fn load_hash(me: Option<objc.Id>) needs { host.side.All, std.Unsafe } {
+    let s = IMAGE.state(me)
+    apple.QuartzCore.set_hidden(s.hash.get(), true)
+    let (thumb, blur) = (s.thumb.get(), s.blurhash.get())
+    if !(s.shown.get() is .None) || (apple.Foundation.length(thumb) == 0 && apple.Foundation.length(blur) == 0) { return }
+    let (weak, t, b) = (objc.weak(me), objc.strong(thumb), objc.strong(blur))
+    hash(thumb, blur, objc.object(objc.many(objc.Many.vo({ image => hashed(weak.get(), image, t.get(), b.get()) }))))
+}
+
+fn hashed(me: Option<objc.Id>, image: Option<objc.Id>, thumb: Option<objc.Id>, blur: Option<objc.Id>) needs { host.side.All, std.Unsafe } {
+    if me is .None { return }
+    let s = IMAGE.state(me)
+    if !(s.shown.get() is .None) || !apple.Foundation.is_equal(thumb, s.thumb.get()) || !apple.Foundation.is_equal(blur, s.blurhash.get()) { return }
+    apple.QuartzCore.set_contents_with(s.hash.get(), image)
+    apple.QuartzCore.set_hidden(s.hash.get(), false)
+}
+
+// Services
+
+fn headers(args: host.Reader) needs { host.side.All, std.Unsafe } {
+    let a = args
+    let site = site_of(apple.Foundation.url_with_string(apple.NSURL(), host.C.VrStr(mut a)))
+    let all = host.C.VrPairs(mut a)
+    if site is .None { return }
+    prepare()
+    let headed = BOOKS.get().headed.get()
+    let had = apple.Foundation.object_for_key(headed, site)
+    let before = if had is .None { apple.Foundation.array(apple.NSArray()) } else { apple.Foundation.object_at_index(had, 0) }
+    if apple.Foundation.is_equal(before, all) { return }
+    let number = BOOKS.get().number + 1
+    BOOKS.edit({ mut b => b.number = number })
+    if apple.Foundation.count(all) > 0 {
+        let h = objc.make(apple.NSMutableArray())
+        apple.Foundation.add_object(h, all)
+        apple.Foundation.add_object(h, apple.Foundation.number_with_unsigned_int(apple.NSNumber(), number))
+        apple.Foundation.set_object_for_key(headed, h, site)
+    } else { apple.Foundation.remove_object_for_key(headed, site) }
+    let views = objc.own(apple.Foundation.copy(host.Own.views(host.C.VeinLoop())))
+    for i in 0..apple.Foundation.count(views) {
+        let v = apple.Foundation.object_at_index(views, i)
+        if IMAGE.has(v) { again(v, site) }
+    }
+    apple.Foundation.post_notification_name_object(apple.Foundation.default_center(apple.NSNotificationCenter()), objc.lit(c"VeinImagesAgain"), .None)
+}
+
+fn clear(request: u32, args: host.Reader) needs { host.side.All, std.Unsafe } {
+    let a = args
+    prepare()
+    trim()
+    if host.C.VrBool(mut a) { apple.Foundation.remove_all_cached_responses(BOOKS.get().disk.get()) }
+    host.C.VeinReply(request, 0, .None)
+}

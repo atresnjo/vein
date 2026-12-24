@@ -1,0 +1,226 @@
+/// The app as a whole: policy, launching, opening files, recent documents, quitting.
+namespace host.mac.desktop.app
+
+pub fn load() needs { host.mac.All, std.Unsafe } {
+    let e = EVENTS.begin(c"VeinAppEvents", objc.NSObject())
+    objc.Add.voo(e, c"open:reply:", { _, _, event, _reply => opened(event) })
+    objc.Add.vo(e, c"again:", { _, _, n => again(n) })
+    EVENTS.done(e)
+    let m = objc.cls(c"VeinMac")
+    objc.Add.bo(m, c"applicationShouldTerminateAfterLastWindowClosed:", { _, _, _a => !APP.get().keeps })
+    objc.Add.bob(m, c"applicationShouldHandleReopen:hasVisibleWindows:", { me, _, _a, _any => reopen(me) })
+    objc.Add.uo(m, c"applicationShouldTerminate:", { _, _, _a => terminate() })
+    let opener = objc.strong(EVENTS.make())
+    let launched = objc.strong(objc.make(apple.NSMutableArray()))
+    APP.edit({ mut s => s.opener = opener; s.launched = launched })
+    // By now AppKit has set its own handler, which this one takes the place of. Links have theirs in system/app.m:
+    // an `application:openURLs:` would take both.
+    host.C.VeinAtLaunch(objc.many(objc.Many.v({ => launching() })))
+    host.C.VeinOnMail(objc.lit(c"opened"))
+    host.C.VeinOnMail(objc.lit(c"launched again"))
+    host.C.VeinOnSource(objc.lit(c"reopened"), objc.many(host.Make.okd({ slot, move _r => hear(REOPENING, slot) })))
+    host.C.VeinOnSource(objc.lit(c"quitting"), objc.many(host.Make.okd({ slot, move _r => hear(QUITTING, slot) })))
+    host.C.VeinOnCall(objc.lit(c"app policy"), objc.many(host.Make.vkd({ _request, move r => policy(r) })))
+    host.C.VeinOnCall(objc.lit(c"app activate"), objc.many(host.Make.vkd({ _request, move _r => if !quiet() { mac.AppKit.activate(mac.NSApp()) } })))
+    host.C.VeinOnCall(objc.lit(c"app hide"), objc.many(host.Make.vkd({ _request, move _r => mac.AppKit.hide(mac.NSApp(), .None) })))
+    host.C.VeinOnCall(objc.lit(c"app keep"), objc.many(host.Make.vkd({ _request, move r => keep(r) })))
+    host.C.VeinOnCall(objc.lit(c"app quit"), objc.many(host.Make.vkd({ _request, move _r => quit() })))
+    host.C.VeinOnCall(objc.lit(c"app relaunch"), objc.many(host.Make.vkd({ _request, move _r => after_exit(.None, true) })))
+    host.C.VeinOnCall(objc.lit(c"app single"), objc.many(host.Make.vkd({ _request, move _r => single() })))
+    host.C.VeinOnCall(objc.lit(c"login get"), objc.many(host.Make.vkd({ request, move _r => login(request) })))
+    host.C.VeinOnCall(objc.lit(c"login set"), objc.many(host.Make.vkd({ request, move r => login_set(request, r) })))
+    host.C.VeinOnCall(objc.lit(c"login settings"), objc.many(host.Make.vkd({ _request, move _r => mac.ServiceManagement.open_system_settings_login_items(mac.SMAppService()) })))
+    host.C.VeinOnCall(objc.lit(c"recents note"), objc.many(host.Make.vkd({ _request, move r => note(r) })))
+    host.C.VeinOnCall(objc.lit(c"recents clear"), objc.many(host.Make.vkd({ _request, move _r => mac.AppKit.clear_recent_documents(documents(), .None) })))
+    host.C.VeinOnCall(objc.lit(c"recents get"), objc.many(host.Make.vkd({ request, move _r => recents(request) })))
+}
+
+fn quiet() -> bool needs { host.mac.All } { host.mac.Own.quiet(host.mac.C.VeinTheMac()) }
+fn documents() -> Option<objc.Id> needs { host.mac.All } { mac.AppKit.shared_document_controller(mac.NSDocumentController()) }
+
+/// What the C version kept in `static` variables. `reopening` and `quitting` are slots, 0 when nobody listens;
+/// `leaving`: without asking; `keeps`: goes on without windows; `launched`: files the app was opened with, while it launches.
+@derive(Copy) struct App { priv reopening: u32, priv quitting: u32, priv leaving: bool, priv keeps: bool, priv launched: objc.Strong, priv opener: objc.Strong, priv turns: objc.Strong }
+const APP: objc.Fixed<App> = objc.fixed("mac.desktop.app")
+const REOPENING: u32 = 0
+const QUITTING: u32 = 1
+
+/// For a source there is one of, which starts again when its arguments change: `gone` runs only when it does not.
+@export("VeinClaim") pub fn claim_c(name: Option<objc.Id>, gone: Option<objc.Id>) -> Option<objc.Id> {
+    provide { std.Unsafe } { provide { host.mac.All } { claim(name, gone) } }
+}
+pub fn claim(name: Option<objc.Id>, gone: Option<objc.Id>) -> Option<objc.Id> needs { host.mac.All, std.Unsafe } {
+    if APP.get().turns.get() is .None {
+        let made = objc.strong(objc.make(apple.NSMutableDictionary()))
+        APP.edit({ mut s => s.turns = made })
+    }
+    let turns = APP.get().turns.get()
+    let turn = apple.Foundation.number_with_integer(apple.NSNumber(), apple.Foundation.integer_value(apple.Foundation.object_for_key(turns, name)) + 1)
+    apple.Foundation.set_object_for_key(turns, turn, name)
+    let (n, t, g) = (objc.strong(name), objc.strong(turn), objc.strong(gone))
+    objc.object(objc.many(objc.Many.v({ => stopped(n, t, g) })))
+}
+fn stopped(name: objc.Strong, turn: objc.Strong, gone: objc.Strong) needs { host.mac.All, std.Unsafe } {
+    host.C.VeinAfterCommit(objc.once(objc.Once.v({ => settled(name.get(), turn.get(), gone.get()) })))
+}
+fn settled(name: Option<objc.Id>, turn: Option<objc.Id>, gone: Option<objc.Id>) needs { host.mac.All, std.Unsafe } {
+    if apple.Foundation.is_equal(apple.Foundation.object_for_key(APP.get().turns.get(), name), turn) { objc.call_v(gone) }
+}
+
+/// Files to open with the app, told to `opened`, now or once it listens.
+@export("VeinOpenFiles") pub fn open_files_c(paths: Option<objc.Id>) {
+    provide { std.Unsafe } { provide { host.mac.All } { open_files(paths) } }
+}
+pub fn open_files(paths: Option<objc.Id>) needs { host.mac.All, std.Unsafe } {
+    if apple.Foundation.count(paths) == 0 { return }
+    apple.Foundation.add_objects_from_array(APP.get().launched.get(), paths)
+    host.C.VeinMail(objc.lit(c"opened"), host.C.VeinList(paths))
+}
+
+/// One listener for the slot of `which`, which it leaves at 0 unless another took over.
+fn hear(which: u32, with: u32) -> Option<objc.Id> needs { host.mac.All, std.Unsafe } {
+    APP.edit({ mut s => if which == REOPENING { s.reopening = with } else { s.quitting = with } })
+    objc.object(objc.many(objc.Many.v({ => unheard(which, with) })))
+}
+fn unheard(which: u32, with: u32) needs { host.mac.All, std.Unsafe } {
+    APP.edit({ mut s =>
+        if which == REOPENING { if s.reopening == with { s.reopening = 0 } }
+        else if s.quitting == with { s.quitting = 0 }
+    })
+}
+
+@derive(Copy) struct Events { priv none: u64 }
+const EVENTS: objc.Kind<Events> = objc.kind("VeinAppEvents")
+
+fn opened(e: Option<objc.Id>) needs { host.mac.All, std.Unsafe } {
+    let all = apple.Foundation.param_descriptor_for_keyword(e, mac.keyDirectObject)
+    let paths = objc.make(apple.NSMutableArray())
+    let n = std.num.max(apple.Foundation.number_of_items(all), 1i64)
+    for i in 1..(n + 1) {
+        let one = apple.Foundation.descriptor_at_index(all, i)
+        let path = apple.Foundation.path(apple.Foundation.file_url_value(if one is .None { all } else { one }))
+        if !(path is .None) { apple.Foundation.add_object(paths, path) }
+    }
+    open_files(paths)
+}
+fn again(n: Option<objc.Id>) needs { host.mac.All, std.Unsafe } {
+    let info = apple.Foundation.user_info(n)
+    mac.AppKit.activate(mac.NSApp())
+    host.C.VeinMail(objc.lit(c"launched again"), host.C.VeinList(apple.Foundation.object_for_key(info, objc.lit(c"arguments"))))
+    open_files(apple.Foundation.object_for_key(info, objc.lit(c"files")))
+}
+
+fn reopen(me: Option<objc.Id>) -> bool needs { host.mac.All, std.Unsafe } {
+    let slot = APP.get().reopening
+    if slot != 0 { host.C.VeinEmit(slot, host.ON_REOPEN, 0.0, .None); return false }
+    let w = apple.Kit.window(me)
+    if !mac.AppKit.is_visible(w) && !mac.AppKit.is_miniaturized(w) { mac.AppKit.make_key_and_order_front(w, .None) }
+    true
+}
+fn terminate() -> u64 needs { host.mac.All, std.Unsafe } {
+    let s = APP.get()
+    if s.leaving || s.quitting == 0 { return mac.NSTerminateNow }
+    host.C.VeinEmit(s.quitting, host.ON_QUITTING, 0.0, .None)
+    mac.NSTerminateCancel
+}
+
+fn launching() needs { host.mac.All, std.Unsafe } {
+    apple.Foundation.set_event_handler_and_selector_for_event_class_and_event_id(apple.Foundation.shared_apple_event_manager(mac.NSAppleEventManager()), APP.get().opener.get(), objc.sel(c"open:reply:"), mac.kCoreEventClass, mac.kAEOpenDocuments)
+    objc.on_main(objc.Once.v({ => APP.edit({ mut s => s.launched = objc.strong(.None) }) }))
+}
+
+// Launching
+
+/// Once this process is gone, removes `trash` and opens the app again, for which it quits now.
+@export("VeinAfterExit") pub fn after_exit_c(trash: Option<objc.Id>, open: bool) {
+    provide { std.Unsafe } { provide { host.mac.All } { after_exit(trash, open) } }
+}
+pub fn after_exit(trash: Option<objc.Id>, open: bool) needs { host.mac.All, std.Unsafe } {
+    let t = objc.make(apple.NSTask())
+    apple.Foundation.set_executable_url(t, apple.Foundation.file_url_with_path(apple.NSURL(), objc.lit(c"/bin/sh")))
+    let args = objc.make(apple.NSMutableArray())
+    apple.Foundation.add_object(args, objc.lit(c"-c"))
+    apple.Foundation.add_object(args, objc.lit(c"while kill -0 $1 2>/dev/null; do sleep 0.1; done; [ -z \"$2\" ] || /bin/rm -rf \"$2\"; [ -z \"$3\" ] || exec /usr/bin/open -n \"$3\""))
+    apple.Foundation.add_object(args, objc.lit(c"sh"))
+    apple.Foundation.add_object(args, objc.ns("${apple.C.getpid()}"))
+    apple.Foundation.add_object(args, if trash is .None { objc.lit(c"") } else { trash })
+    apple.Foundation.add_object(args, if open { apple.Foundation.bundle_path(apple.Foundation.main_bundle(apple.NSBundle())) } else { objc.lit(c"") })
+    apple.Foundation.set_arguments(t, args)
+    let none: Option<objc.Id> = .None
+    if !apple.Foundation.launch_and_return_error(t, mut none) || !open { return }
+    APP.edit({ mut s => s.leaving = true })
+    host.mac.C.VeinSoon(objc.once(objc.Once.v({ => mac.AppKit.terminate(mac.NSApp(), .None) })))
+}
+
+/// The first copy holds a lock for as long as it runs. Later ones hand it what they were launched with, and end.
+fn single() needs { host.mac.All, std.Unsafe } {
+    let name = apple.Foundation.bundle_identifier(apple.Foundation.main_bundle(apple.NSBundle()))
+    if name is .None || quiet() { return }
+    let m = apple.Foundation.default_manager(apple.NSFileManager())
+    let dir = apple.Foundation.url_by_appending_path_component(apple.Foundation.first_object(apple.Foundation.ur_ls_for_directory_in_domains(m, apple.NSApplicationSupportDirectory, apple.NSUserDomainMask)), name)
+    let none: Option<objc.Id> = .None
+    let _ = apple.Foundation.create_directory_at_url_with_intermediate_directories_attributes_error(m, dir, true, .None, mut none)
+    let path = apple.Foundation.file_system_representation(apple.Foundation.url_by_appending_path_component(dir, objc.lit(c".running"))) ?? ""
+    let lock = provide { std.mem.Arena } { apple.C.open(std.ffi.CStr.from_str(path) catch { _ => c"" }, apple.O_CREAT | apple.O_RDWR | apple.O_CLOEXEC, 0o600) }
+    let c = apple.Foundation.default_center(apple.NSDistributedNotificationCenter())
+    let again = apple.Foundation.string_by_appending_string(name, objc.lit(c".launched"))
+    if lock < 0 || apple.C.flock(lock, apple.LOCK_EX | apple.LOCK_NB) == 0 || std.ffi.Ptr.from_raw<i32>(apple.C.__error()).read() != apple.EWOULDBLOCK {
+        apple.Foundation.add_observer_selector_name_object_suspension_behavior(c, APP.get().opener.get(), objc.sel(c"again:"), again, .None, apple.NSNotificationSuspensionBehaviorDeliverImmediately)
+        return
+    }
+    let args = apple.Foundation.arguments(apple.Foundation.process_info(apple.NSProcessInfo()))
+    let info = objc.make(apple.NSMutableDictionary())
+    apple.Foundation.set_object_for_key(info, apple.Foundation.subarray_with_range(args, objc.Range { at: 1, len: apple.Foundation.count(args) - 1 }), objc.lit(c"arguments"))
+    let launched = APP.get().launched.get()
+    apple.Foundation.set_object_for_key(info, if launched is .None { objc.make(apple.NSArray()) } else { launched }, objc.lit(c"files"))
+    apple.Foundation.post_notification_name_object_user_info_options(c, again, .None, info, apple.NSDistributedNotificationDeliverImmediately)
+    let all = mac.AppKit.running_applications_with_bundle_identifier(mac.NSRunningApplication(), name)
+    for i in 0..apple.Foundation.count(all) {
+        let a = apple.Foundation.object_at_index(all, i)
+        if mac.AppKit.process_identifier(a) != apple.C.getpid() { let _ = mac.AppKit.activate_with_options(a, mac.NSApplicationActivateAllWindows) }
+    }
+    // The notification is on its way.
+    let _ = apple.C.usleep(100000)
+    apple.C.exit(0)
+}
+
+fn login(request: u32) needs { host.mac.All } {
+    let s = mac.ServiceManagement.status(mac.ServiceManagement.main_app_service(mac.SMAppService()))
+    let d = host.C.VeinBytes()
+    host.C.VwU32(d, if s == mac.SMAppServiceStatusEnabled { 1 } else if s == mac.SMAppServiceStatusRequiresApproval { 2 } else { 0 })
+    host.C.VeinReply(request, 0, d)
+}
+/// What became of it is in the status: asking for what already is so is an error, too.
+fn login_set(request: u32, args: host.Reader) needs { host.mac.All, std.Unsafe } {
+    let r = args
+    let service = mac.ServiceManagement.main_app_service(mac.SMAppService())
+    let none: Option<objc.Id> = .None
+    let _ = if host.C.VrBool(mut r) { mac.ServiceManagement.register_and_return_error(service, mut none) } else { mac.ServiceManagement.unregister_and_return_error(service, mut none) }
+    login(request)
+}
+
+fn policy(args: host.Reader) needs { host.mac.All, std.Unsafe } {
+    if quiet() { return }
+    let r = args
+    let p = std.num.min(host.C.VrU32(mut r), 2u32).to_i64()
+    let back = p == mac.NSApplicationActivationPolicyRegular && mac.AppKit.is_active(mac.NSApp())
+    let _ = mac.AppKit.set_activation_policy(mac.NSApp(), p)
+    // Else its menu bar does not come.
+    if back { mac.AppKit.activate(mac.NSApp()) }
+}
+fn keep(args: host.Reader) needs { host.mac.All, std.Unsafe } {
+    let r = args
+    let keeps = host.C.VrBool(mut r)
+    APP.edit({ mut s => s.keeps = keeps })
+}
+fn quit() needs { host.mac.All, std.Unsafe } {
+    APP.edit({ mut s => s.leaving = true })
+    host.mac.C.VeinSoon(objc.once(objc.Once.v({ => mac.AppKit.terminate(mac.NSApp(), .None) })))
+}
+fn note(args: host.Reader) needs { host.mac.All, std.Unsafe } {
+    let r = args
+    mac.AppKit.note_new_recent_document_url(documents(), apple.Foundation.file_url_with_path(apple.NSURL(), host.C.VrStr(mut r)))
+}
+fn recents(request: u32) needs { host.mac.All, std.Unsafe } {
+    host.C.VeinReply(request, 0, host.C.VeinList(apple.Foundation.value_for_key(mac.AppKit.recent_document_ur_ls(documents()), objc.lit(c"path"))))
+}

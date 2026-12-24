@@ -1,0 +1,681 @@
+/// Containers that scroll: a scroll view with a border, and one that pages, snaps, zooms, runs from right to left and
+/// lets its rows be swiped and dragged. What it does like the iPhone's is in host/shared/scroll.blood.
+namespace host.mac.scroll
+
+pub const DOCUMENT: objc.Kind<u64> = objc.kind("VeinDocument")
+pub const MATERIAL: objc.Kind<u64> = objc.kind("VeinMaterial")
+const CLIP: objc.Kind<u64> = objc.kind("VeinClip")
+
+/// A border, which AppKit takes off the layer of a scroll view whenever it draws one.
+@derive(Copy) pub struct Edge { color: host.Color, wide: f64 }
+pub const EDGED: objc.Kind<Edge> = objc.kind("VeinEdged")
+
+/// How a scroll view zooms, and a zoom from code on its way.
+@derive(Copy) struct Zoom {
+    wide: f64,            // how much of the content's width is content
+    asked: f64, due: f64, // the scale the app set, and one not gone to yet
+    last: f64,            // the scale reported last
+    flags: u32,
+    settling: bool, animates: bool, scaling: bool,
+    from_: f64, to: f64,
+    a: objc.Point, b: objc.Point, // the content's point in the middle at the start and at the end
+    began: f64,
+    link: objc.Strong,
+}
+
+@derive(Copy) pub struct Scroll {
+    slot: u32,
+    content: objc.Size,
+    rtl: bool, // it starts at its right end, and Blood's x counts from there
+    flags: u32, align: u32, snap: f64,
+    inset: objc.Insets,
+    pass: bool, swiping: bool, side: bool, wide: bool,
+    began: objc.Point,
+    spinner: objc.Strong, drag: objc.Strong, edge: objc.Strong,
+    drag_at: objc.Point,
+    start: f64, span: f64, // right to left: how far it is from its right end, and how far it can be
+    zooms: bool, zoom: Zoom,
+    glides: u32,    // counts the scrolls from code that animate, 0 when none is on its way
+    to: objc.Point, // where that goes
+}
+pub const SCROLL: objc.Kind<Scroll> = objc.kind("VeinScroll")
+const GLIDES: objc.Fixed<u32> = objc.fixed("mac.scroll.glides")
+
+fn point(x: f64, y: f64) -> objc.Point { objc.Point { x, y } }
+fn state(me: Option<objc.Id>) -> Scroll needs { host.mac.All, std.Unsafe } { SCROLL.state(me) }
+fn clip(me: Option<objc.Id>) -> Option<objc.Id> needs { host.mac.All } { mac.AppKit.content_view(me) }
+fn doc(me: Option<objc.Id>) -> Option<objc.Id> needs { host.mac.All } { mac.AppKit.document_view(me) }
+fn room(me: Option<objc.Id>) -> objc.Rect needs { host.mac.All } { mac.AppKit.frame(doc(me)) }
+fn origin(me: Option<objc.Id>) -> objc.Point needs { host.mac.All } { let b = mac.AppKit.bounds(clip(me)); point(b.x, b.y) }
+fn scale(me: Option<objc.Id>) -> f64 needs { host.mac.All } { mac.AppKit.magnification(me) }
+/// Shows the content from `p` on, at once.
+fn put_at(me: Option<objc.Id>, p: objc.Point) needs { host.mac.All } { mac.AppKit.scroll_to_point(clip(me), p); mac.AppKit.reflect_scrolled_clip_view(me, clip(me)) }
+fn center() -> Option<objc.Id> needs { host.mac.All } { apple.Foundation.default_center(apple.NSNotificationCenter()) }
+/// With Reduce Motion, and in a scripted run, whose window is on no screen: there AppKit's animation of a scroll never ends.
+fn still() -> bool needs { host.mac.All } {
+    mac.AppKit.accessibility_display_should_reduce_motion(mac.AppKit.shared_workspace(mac.NSWorkspace())) || host.mac.Own.quiet(host.mac.C.VeinTheMac())
+}
+
+pub fn outline(me: Option<objc.Id>, color: host.Color, wide: f64) needs { host.mac.All, std.Unsafe } { EDGED.edit(me, { mut e => e.color = color; e.wide = wide }); edge(me) }
+fn edge(me: Option<objc.Id>) needs { host.mac.All, std.Unsafe } {
+    let (e, l) = (EDGED.state(me), objc.strong(mac.AppKit.layer_(me)))
+    host.C.VeinDressed(me, objc.once(objc.Once.v({ =>
+        apple.QuartzCore.set_border_width(l.get(), e.wide)
+        apple.QuartzCore.set_border_color(l.get(), mac.AppKit.cg_color(host.C.VeinOrClear(e.color)))
+    })))
+}
+
+fn made(it: Option<objc.Id>, r: objc.Rect) -> Option<objc.Id> needs { host.mac.All, std.Unsafe } {
+    let me = mac.AppKit.super_init_with_frame(it, SCROLL.cls(), r)
+    if me is .None { return me }
+    mac.AppKit.set_draws_background(me, false)
+    mac.AppKit.set_has_vertical_scroller(me, true)
+    mac.AppKit.set_autohides_scrollers(me, true)
+    mac.AppKit.set_automatically_adjusts_content_insets(me, false)
+    mac.AppKit.set_scroller_style(me, mac.NSScrollerStyleOverlay) // layout gives rows the full width
+    let c = objc.own(mac.AppKit.init_with_frame(objc.alloc(CLIP.find()), mac.AppKit.frame(clip(me))))
+    mac.AppKit.set_draws_background(c, false)
+    mac.AppKit.set_content_view(me, c)
+    let d = DOCUMENT.make()
+    mac.AppKit.set_wants_layer(d, true)
+    mac.AppKit.set_document_view(me, d)
+    mac.AppKit.set_posts_bounds_changed_notifications(clip(me), true)
+    apple.Foundation.add_observer_selector_name_object(center(), me, objc.sel(c"moved"), mac.NSViewBoundsDidChangeNotification(), clip(me))
+    apple.Foundation.add_observer_selector_name_object(center(), me, objc.sel(c"rested"), mac.NSScrollViewDidEndLiveScrollNotification(), me)
+    apple.Foundation.add_observer_selector_name_object(center(), me, objc.sel(c"started"), mac.NSScrollViewWillStartLiveScrollNotification(), me)
+    me
+}
+
+fn gone(me: Option<objc.Id>) needs { host.mac.All, std.Unsafe } {
+    apple.Foundation.remove_observer(center(), me)
+    stop_edge(me)
+    stop_link(me)
+    SCROLL.edit(me, { mut s => s.zooms = false })
+}
+fn stop_edge(me: Option<objc.Id>) needs { host.mac.All, std.Unsafe } {
+    let e = state(me).edge.get()
+    if e is .None { return }
+    apple.Foundation.invalidate(e)
+    SCROLL.edit(me, { mut s => s.edge = objc.strong(.None) })
+}
+fn stop_link(me: Option<objc.Id>) needs { host.mac.All, std.Unsafe } {
+    let l = state(me).zoom.link.get()
+    if l is .None { return }
+    apple.QuartzCore.invalidate(l)
+    SCROLL.edit(me, { mut s => s.zoom.link = objc.strong(.None) })
+}
+
+/// What shows of the content, in the content's own points, which zooming changes.
+fn see(me: Option<objc.Id>) -> objc.Size needs { host.mac.All, std.Unsafe } {
+    if !state(me).zooms { return mac.AppKit.content_size(me) }
+    let b = mac.AppKit.bounds(clip(me))
+    objc.Size { w: b.w, h: b.h }
+}
+
+pub fn set_slot(me: Option<objc.Id>, slot: u32) needs { host.mac.All, std.Unsafe } { SCROLL.edit(me, { mut s => s.slot = slot }) }
+pub fn set_content(me: Option<objc.Id>, size: objc.Size) needs { host.mac.All, std.Unsafe } { SCROLL.edit(me, { mut s => s.content = size }) }
+pub fn fit(me: Option<objc.Id>) needs { host.mac.All, std.Unsafe } {
+    let s = state(me)
+    if s.zooms { resize(me); return }
+    let (wide, bare, stiff) = (s.content.w > mac.AppKit.frame(me).w + 0.5, s.flags & host.shared.scroll.BARE != 0, s.flags & host.shared.scroll.STIFF != 0)
+    SCROLL.edit(me, { mut t => t.wide = wide })
+    if mac.AppKit.has_horizontal_scroller(me) != (wide && !bare) { mac.AppKit.set_has_horizontal_scroller(me, wide && !bare) }
+    mac.AppKit.set_has_vertical_scroller(me, !bare && !(wide && s.content.h <= mac.AppKit.content_size(me).h + 0.5))
+    mac.AppKit.set_horizontal_scroll_elasticity(me, if wide && !stiff { mac.NSScrollElasticityAutomatic } else { mac.NSScrollElasticityNone })
+    mac.AppKit.set_vertical_scroll_elasticity(me, if stiff { mac.NSScrollElasticityNone } else { mac.NSScrollElasticityAutomatic })
+    let v = mac.AppKit.content_size(me)
+    mac.AppKit.set_frame_size(doc(me), objc.Size { w: if wide { s.content.w } else { v.w }, h: s.content.h.max(v.h) })
+    if s.rtl { hold(me) }
+}
+
+// --- Zooming
+
+/// Text and canvases are drawn again for the scale they are seen at.
+fn sharpen(v: Option<objc.Id>, to: f64) needs { host.mac.All, std.Unsafe } {
+    let all = mac.AppKit.subviews(v)
+    let ink = objc.cls(c"VeinInk")
+    for i in 0..apple.Foundation.count(all) {
+        let k = apple.Foundation.object_at_index(all, i)
+        if objc.is_kind(k, ink) { host.mac.Own.set_zoom(k, to) } else { sharpen(k, to) }
+    }
+}
+
+fn zooming(me: Option<objc.Id>, r: host.Reader) needs { host.mac.All, std.Unsafe } {
+    let .Some(z) = host.shared.scroll.read_zooming(r) else { unzoom(me); return }
+    let fresh = !state(me).zooms
+    if fresh {
+        SCROLL.edit(me, { mut s => s.zooms = true; s.zoom.last = 1.0 })
+        apple.Foundation.add_observer_selector_name_object(center(), me, objc.sel(c"pinched"), mac.NSScrollViewDidEndLiveMagnifyNotification(), me)
+    }
+    mac.AppKit.set_allows_magnification(me, true)
+    mac.AppKit.set_min_magnification(me, z.low)
+    mac.AppKit.set_max_magnification(me, z.high)
+    SCROLL.edit(me, { mut s =>
+        s.zoom.wide = z.wide
+        s.zoom.flags = z.flags
+        if z.to > 0.0 && z.to != s.zoom.asked { s.zoom.due = z.to; s.zoom.animates = !fresh && z.flags & host.shared.scroll.GLIDES != 0 }
+        s.zoom.asked = z.to
+    })
+    settle_later(me)
+}
+fn unzoom(me: Option<objc.Id>) needs { host.mac.All, std.Unsafe } {
+    if !state(me).zooms { return }
+    stop_link(me)
+    apple.Foundation.remove_observer_name_object(center(), me, mac.NSScrollViewDidEndLiveMagnifyNotification(), me)
+    mac.AppKit.set_min_magnification(me, mac.AppKit.min_magnification(me).min(1.0))
+    mac.AppKit.set_max_magnification(me, mac.AppKit.max_magnification(me).max(1.0))
+    mac.AppKit.set_magnification(me, 1.0)
+    mac.AppKit.set_allows_magnification(me, false)
+    sharpen(doc(me), 1.0)
+    SCROLL.edit(me, { mut s =>
+        s.zooms = false
+        s.zoom = Zoom { wide: 0.0, asked: 0.0, due: 0.0, last: 0.0, flags: 0, settling: false, animates: false, scaling: false, from_: 0.0, to: 0.0, a: point(0.0, 0.0), b: point(0.0, 0.0), began: 0.0, link: objc.strong(.None) }
+    })
+    mac.AppKit.set_bounds_origin(doc(me), point(0.0, 0.0))
+    fit(me)
+    moved(me)
+}
+/// Once its content is in place: its size, the scale the app asked for, and sharp text in what came.
+fn settle_later(me: Option<objc.Id>) needs { host.mac.All, std.Unsafe } {
+    let s = state(me)
+    if !s.zooms || s.zoom.settling { return }
+    SCROLL.edit(me, { mut t => t.zoom.settling = true })
+    let weak = objc.weak(me)
+    host.C.VeinAfterCommit(objc.once(objc.Once.v({ => settle(weak.get()) })))
+}
+fn settle(me: Option<objc.Id>) needs { host.mac.All, std.Unsafe } {
+    if me is .None || !state(me).zooms { return }
+    SCROLL.edit(me, { mut s => s.zoom.settling = false })
+    resize(me)
+    let z = state(me).zoom
+    SCROLL.edit(me, { mut s => s.zoom.due = 0.0; s.zoom.animates = false })
+    if z.due > 0.0 { zoom(me, z.due, .None, z.animates) }
+    else if z.link.get() is .None && scale(me) != limited(me, scale(me)) { zoom(me, scale(me), .None, false) }
+    else if scale(me) != 1.0 { sharpen(doc(me), scale(me)) }
+    if scale(me) != 1.0 { settle_later(me) } // what the next frames bring is sharp, too
+}
+fn limited(me: Option<objc.Id>, to: f64) -> f64 needs { host.mac.All } { to.min(mac.AppKit.max_magnification(me)).max(mac.AppKit.min_magnification(me)) }
+
+fn resize(me: Option<objc.Id>) needs { host.mac.All, std.Unsafe } {
+    let s = state(me)
+    if !s.zooms { return }
+    let shown = s.flags & host.shared.scroll.BARE == 0
+    let elastic = if s.flags & host.shared.scroll.STIFF != 0 { mac.NSScrollElasticityNone } else { mac.NSScrollElasticityAutomatic }
+    mac.AppKit.set_has_vertical_scroller(me, shown)
+    mac.AppKit.set_has_horizontal_scroller(me, shown)
+    mac.AppKit.set_vertical_scroll_elasticity(me, elastic)
+    mac.AppKit.set_horizontal_scroll_elasticity(me, elastic)
+    let w = if s.zoom.flags & host.shared.scroll.CENTERS != 0 && s.zoom.wide > 0.0 { s.zoom.wide } else { s.content.w }
+    let (d, f) = (doc(me), room(me))
+    if f.w != w || f.h != s.content.h { mac.AppKit.set_frame_size(d, objc.Size { w, h: s.content.h }) }
+    let x = if s.rtl { s.content.w - w } else { 0.0 }
+    let has = mac.AppKit.bounds(d)
+    if has.x != x || has.y != 0.0 { mac.AppKit.set_bounds_origin(d, point(x, 0.0)) }
+    let b = mac.AppKit.bounds(clip(me))
+    let at = mac.AppKit.constrain_bounds_rect(clip(me), b)
+    if at.x != b.x || at.y != b.y { put_at(me, point(at.x, at.y)) }
+    if s.rtl { hold(me) }
+}
+/// Where what shows goes along each way it has more room than the content: around it, or after it.
+fn seated(me: Option<objc.Id>, rect: objc.Rect) -> objc.Rect needs { host.mac.All, std.Unsafe } {
+    let s = state(me)
+    if !s.zooms { return rect }
+    let r = rect
+    let (m, d, in_) = (scale(me), room(me), mac.AppKit.content_insets(me))
+    let x = r.w - (in_.left + in_.right) / m - d.w
+    let y = r.h - (in_.top + in_.bottom) / m - d.h
+    let middle = s.zoom.flags & host.shared.scroll.CENTERS != 0
+    if x > 0.0 { r.x = -in_.left / m - (if middle { x / 2.0 } else if s.rtl { x } else { 0.0 }) }
+    if y > 0.0 { r.y = -in_.top / m - (if middle { y / 2.0 } else { 0.0 }) }
+    r
+}
+/// At the scale `to`, with the content's point `p` at a share of what shows.
+fn put(me: Option<objc.Id>, to: f64, p: objc.Point, share: objc.Point) needs { host.mac.All, std.Unsafe } {
+    let c = clip(me)
+    SCROLL.edit(me, { mut s => s.zoom.scaling = true })
+    mac.AppKit.set_magnification(me, to)
+    let b = mac.AppKit.bounds(c)
+    let q = mac.AppKit.convert_point_from_view(c, p, doc(me))
+    let at = mac.AppKit.constrain_bounds_rect(c, objc.Rect { x: q.x - share.x * b.w, y: q.y - share.y * b.h, w: b.w, h: b.h })
+    put_at(me, point(at.x, at.y))
+    SCROLL.edit(me, { mut s => s.zoom.scaling = false })
+    moved(me)
+}
+/// Zooms to `to` with the content's point `p` in the middle of the view, or what is there now.
+fn zoom(me: Option<objc.Id>, to: f64, p: Option<objc.Point>, animated: bool) needs { host.mac.All, std.Unsafe } {
+    if !state(me).zooms { return }
+    stop_link(me)
+    let goal = limited(me, to)
+    let b = mac.AppKit.bounds(clip(me))
+    let now = mac.AppKit.convert_point_from_view(doc(me), point(b.x + b.w / 2.0, b.y + b.h / 2.0), clip(me))
+    let end = p ?? now
+    if animated && !(mac.AppKit.window(me) is .None) && !still() {
+        let (from_, began) = (scale(me), apple.QuartzCore.CACurrentMediaTime())
+        let link = objc.strong(mac.AppKit.display_link_with_target_selector(me, me, objc.sel(c"zoomTick:")))
+        SCROLL.edit(me, { mut s => s.zoom.from_ = from_; s.zoom.to = goal; s.zoom.a = now; s.zoom.b = end; s.zoom.began = began; s.zoom.link = link })
+        apple.QuartzCore.add_to_run_loop_for_mode(link.get(), apple.Foundation.main_run_loop(apple.NSRunLoop()), apple.NSRunLoopCommonModes())
+        return
+    }
+    put(me, goal, end, point(0.5, 0.5))
+    pinched(me)
+}
+fn zoom_tick(me: Option<objc.Id>, link: Option<objc.Id>) needs { host.mac.All, std.Unsafe } {
+    let z = state(me).zoom
+    if link != z.link.get() { apple.QuartzCore.invalidate(link); return }
+    let t = ((apple.QuartzCore.CACurrentMediaTime() - z.began) / 0.3).min(1.0)
+    let k = t * t * (3.0 - 2.0 * t)
+    // The points go along as fast as the scale lets them, so that what is seen moves evenly.
+    let now = z.from_ + (z.to - z.from_) * k
+    let on = if now > 0.0 { k * z.to / now } else { k }
+    put(me, now, point(z.a.x + (z.b.x - z.a.x) * on, z.a.y + (z.b.y - z.a.y) * on), point(0.5, 0.5))
+    if t < 1.0 { return }
+    stop_link(me)
+    pinched(me)
+}
+/// It rests at its scale: text and canvases are drawn again for it.
+fn pinched(me: Option<objc.Id>) needs { host.mac.All, std.Unsafe } {
+    if !state(me).zooms { return }
+    let rests = limited(me, scale(me)) // past the limits it springs back
+    sharpen(doc(me), rests)
+    if rests != 1.0 { settle_later(me) }
+}
+/// The `zoom` service.
+fn zoom_to(me: Option<objc.Id>, z: host.shared.scroll.Zoom) needs { host.mac.All, std.Unsafe } {
+    if !state(me).zooms { return }
+    SCROLL.edit(me, { mut s => s.zoom.due = 0.0 })
+    resize(me)
+    let s = state(me)
+    let x = if s.rtl { s.content.w - z.x - z.w } else { z.x }
+    let to = z.scale
+    if z.kind == 2 {
+        if z.w <= 0.0 || z.h <= 0.0 { return }
+        let v = mac.AppKit.content_size(me)
+        to = (v.w / z.w).min(v.h / z.h)
+    }
+    zoom(me, to, if z.kind != 0 { .Some(point(x + z.w / 2.0, z.y + z.h / 2.0)) } else { .None }, z.animated)
+}
+/// Zooms by `factor` around the pointer, no further than the limits.
+fn step(me: Option<objc.Id>, factor: f64, e: Option<objc.Id>) needs { host.mac.All, std.Unsafe } {
+    stop_link(me)
+    let c = clip(me)
+    let b = mac.AppKit.bounds(c)
+    let p = mac.AppKit.convert_point_from_view(c, mac.AppKit.location_in_window(e), .None)
+    put(me, limited(me, scale(me) * factor), mac.AppKit.convert_point_from_view(doc(me), p, c), point((p.x - b.x) / b.w, (p.y - b.y) / b.h))
+}
+fn magnify(me: Option<objc.Id>, e: Option<objc.Id>) needs { host.mac.All, std.Unsafe } {
+    let s = state(me)
+    if !s.zooms || s.zoom.flags & host.shared.scroll.USER == 0 { mac.AppKit.magnify_with_event(mac.AppKit.next_responder(me), e); return }
+    stop_link(me)
+    if s.zoom.flags & host.shared.scroll.BOUNCES != 0 { mac.AppKit.super_magnify_with_event(me, SCROLL.cls(), e); return }
+    if mac.AppKit.phase(e) & (mac.NSEventPhaseEnded | mac.NSEventPhaseCancelled) != 0 { pinched(me) } else { step(me, 1.0 + mac.AppKit.magnification(e), e) }
+}
+
+// --- Right to left
+
+/// An x of its bounds from left to right as Blood has it, and back.
+fn mirrored(me: Option<objc.Id>, x: f64) -> f64 needs { host.mac.All, std.Unsafe } { if state(me).rtl { room(me).w - see(me).w - x } else { x } }
+
+/// It stays as far from its right end as it was when the content or the view gets another width.
+fn hold(me: Option<objc.Id>) needs { host.mac.All, std.Unsafe } {
+    let span = mirrored(me, 0.0)
+    let (s, at, m) = (state(me), origin(me), scale(me))
+    let x = (span - s.start).min(span + s.inset.right / m).max(-s.inset.left / m)
+    if s.zooms && span < 0.0 { x = at.x } // all of it shows
+    SCROLL.edit(me, { mut t => t.span = span; t.start = span - x })
+    if (x - at.x).abs() < 0.01 { return }
+    put_at(me, point(x, at.y))
+}
+
+/// AppKit puts the scrollers where the whole app's direction has them; here they follow this view's.
+fn tile(me: Option<objc.Id>) needs { host.mac.All, std.Unsafe } {
+    mac.AppKit.super_tile(me, SCROLL.cls())
+    let (up, side) = (mac.AppKit.vertical_scroller(me), mac.AppKit.horizontal_scroller(me))
+    if up is .None || mac.AppKit.superview(up) != me { return }
+    let (r, w, rtl) = (mac.AppKit.frame(up), mac.AppKit.bounds(me).w, state(me).rtl)
+    let x = if rtl { 0.0 } else { w - r.w }
+    if (r.x - x).abs() < 0.5 { return }
+    mac.AppKit.set_frame_origin(up, point(x, r.y))
+    if !(side is .None) && !mac.AppKit.is_hidden(up) {
+        let f = mac.AppKit.frame(side)
+        mac.AppKit.set_frame_origin(side, point(if rtl { w - f.w } else { 0.0 }, f.y))
+    }
+}
+fn set_rtl(me: Option<objc.Id>, rtl: bool) needs { host.mac.All, std.Unsafe } {
+    let s = state(me)
+    if rtl == s.rtl { return }
+    let at = origin(me)
+    let x = if s.rtl { s.start } else { at.x }
+    SCROLL.edit(me, { mut t => t.rtl = rtl })
+    mac.AppKit.set_user_interface_layout_direction(me, if rtl { mac.NSUserInterfaceLayoutDirectionRightToLeft } else { mac.NSUserInterfaceLayoutDirectionLeftToRight })
+    mac.AppKit.tile(me)
+    SCROLL.edit(me, { mut t => t.start = x })
+    if rtl { hold(me) } else { go(me, point(x, at.y), false) }
+}
+
+fn moved(me: Option<objc.Id>) needs { host.mac.All, std.Unsafe } {
+    let s = state(me)
+    if s.zooms && s.zoom.scaling { return }
+    let (b, m) = (mac.AppKit.bounds(clip(me)), scale(me))
+    let (span, start) = (s.span, s.start)
+    let x = b.x
+    if s.zooms && m != s.zoom.last { span = mirrored(me, 0.0); SCROLL.edit(me, { mut t => t.zoom.last = m; t.span = span }) }
+    if s.rtl {
+        // A width that changed moves it before `fit` puts it back: that is no scroll.
+        if (mirrored(me, 0.0) - span).abs() < 0.01 { start = span - b.x; SCROLL.edit(me, { mut t => t.start = start }) }
+        x = start
+    }
+    host.mac.C.VeinRepick(0.12)
+    host.shared.scroll.pin(doc(me))
+    if !s.swiping { host.shared.scroll.scrolled() }
+    let d = host.shared.plug.bytes()
+    host.shared.plug.put_float(d, (x * m).to_f32())
+    host.shared.plug.put_float(d, (b.w * m).to_f32())
+    if s.zooms { host.shared.plug.put_float(d, m.to_f32()) }
+    host.Own.event_slot_a_b_body(host.C.VeinLoop(), host.EV_SCROLL, s.slot, (b.y * m).to_f32(), (b.h * m).to_f32(), d)
+}
+
+// --- The wheel and the trackpad
+
+/// A scroll along an axis it cannot scroll goes on to the scroll view around it; a sideways one on an item
+/// with actions swipes it; a pull past the top refreshes.
+fn wheel(me: Option<objc.Id>, e: Option<objc.Id>) needs { host.mac.All, std.Unsafe } {
+    let s = state(me)
+    let (dx, dy, precise) = (mac.AppKit.scrolling_delta_x(e), mac.AppKit.scrolling_delta_y(e), mac.AppKit.has_precise_scrolling_deltas(e))
+    if s.zooms && s.zoom.flags & host.shared.scroll.USER != 0 && mac.AppKit.modifier_flags(e) & mac.NSEventModifierFlagControl != 0 && !precise {
+        step(me, std.f64.pow(1.1, dy), e)
+        apple.Foundation.cancel_previous_perform_requests_with_target_selector_object(apple.NSObject(), me, objc.sel(c"pinched"), .None)
+        apple.Foundation.perform_selector_with_object_after_delay(me, objc.sel(c"pinched"), .None, 0.2)
+        return
+    }
+    let (phase, momentum) = (mac.AppKit.phase(e), mac.AppKit.momentum_phase(e))
+    let begins = phase == mac.NSEventPhaseBegan
+    if begins || (phase == 0 && momentum == 0) {
+        let sideways = dx.abs() > dy.abs()
+        let (d, v) = (room(me), see(me))
+        let can = if sideways { d.w > v.w + 0.5 } else { d.h > v.h + 0.5 }
+        let row: Option<objc.Id> = if begins && sideways { host.shared.scroll.swipeable(doc(me), mac.AppKit.convert_point_from_view(doc(me), mac.AppKit.location_in_window(e), .None)) } else { .None }
+        let swipes = !(row is .None)
+        SCROLL.edit(me, { mut t => t.swiping = swipes })
+        if swipes { host.shared.scroll.begin(row) }
+        SCROLL.edit(me, { mut t => t.pass = !swipes && (t.flags & host.shared.scroll.LOCKED != 0 || !can) })
+    }
+    s = state(me)
+    if s.swiping {
+        if momentum != 0 { return }
+        if phase & (mac.NSEventPhaseEnded | mac.NSEventPhaseCancelled) != 0 { SCROLL.edit(me, { mut t => t.swiping = false }); host.shared.scroll.end(0.0) }
+        else { host.shared.scroll.by(dx) }
+        return
+    }
+    if s.pass { mac.AppKit.scroll_wheel(mac.AppKit.next_responder(me), e); return }
+    mac.AppKit.super_scroll_wheel(me, SCROLL.cls(), e)
+    s = state(me)
+    if s.flags & host.shared.scroll.REFRESH != 0 && s.flags & host.shared.scroll.REFRESHING == 0 && phase & mac.NSEventPhaseEnded != 0 && origin(me).y * scale(me) < -s.inset.top - 60.0 {
+        host.shared.plug.emit(s.slot, 3100, 0.0, .None)
+    }
+}
+
+/// The step from one place it rests at to the next, 0 when it rests anywhere, where they start, and along which axis.
+fn stops(me: Option<objc.Id>) -> (f64, f64, bool) needs { host.mac.All, std.Unsafe } {
+    let (s, v) = (state(me), mac.AppKit.content_size(me))
+    let side = s.wide && s.content.h <= v.h + 0.5
+    if s.zooms { return (0.0, 0.0, side) }
+    let all = if side { v.w } else { v.h }
+    let step = if s.flags & host.shared.scroll.PAGING != 0 { all } else { s.snap }
+    (step, if s.align == 1 { (all - step) / 2.0 } else if s.align == 2 { all - step } else { 0.0 }, side)
+}
+/// Which stop it rests at. At either end that is the one past it, which the end keeps it from.
+fn stop_at(me: Option<objc.Id>, at: objc.Point, step: f64, lead: f64, side: bool) -> f64 needs { host.mac.All, std.Unsafe } {
+    let (d, v) = (room(me), see(me))
+    let p = if side { mirrored(me, at.x) } else { at.y }
+    let k = (p + lead) / step
+    if p <= 0.5 { (k + 0.01).floor() } else if p >= (if side { d.w - v.w } else { d.h - v.h }) - 0.5 { (k - 0.01).ceil() } else { apple.C.round(k) }
+}
+fn started(me: Option<objc.Id>) needs { host.mac.All, std.Unsafe } {
+    let at = origin(me)
+    SCROLL.edit(me, { mut s => s.began = at })
+    stay(me)
+}
+/// Paging and snapping: once a scroll comes to rest it glides to the nearest stop.
+fn rested(me: Option<objc.Id>) needs { host.mac.All, std.Unsafe } {
+    let (step, lead, side) = stops(me)
+    if step <= 0.0 { return }
+    let (s, at) = (state(me), origin(me))
+    let k = stop_at(me, at, step, lead, side)
+    if s.flags & host.shared.scroll.ONE_STOP != 0 { let from_ = stop_at(me, s.began, step, lead, side); k = k.min(from_ + 1.0).max(from_ - 1.0) }
+    let to = k * step - lead
+    go(me, if side { point(mirrored(me, to), at.y) } else { point(at.x, to) }, true)
+}
+
+/// Moves the content by AppKit's animation, which lasts `secs`.
+fn animate(me: Option<objc.Id>, p: objc.Point, secs: f64, done: Option<objc.Block<fn() -> ()>>) needs { host.mac.All, std.Unsafe } {
+    let c = objc.strong(clip(me))
+    let change = objc.once(objc.Once.vo({ x => mac.AppKit.set_duration(x, secs); mac.AppKit.set_bounds_origin(mac.AppKit.animator(c.get()), p) }))
+    if done is .None { mac.AppKit.run_animation_group(mac.NSAnimationContext(), change) } else { mac.AppKit.run_animation_group_completion_handler(mac.NSAnimationContext(), change, done) }
+}
+/// Ends a glide: AppKit's animation would go on over every other scroll until its time is up.
+fn stay(me: Option<objc.Id>) needs { host.mac.All, std.Unsafe } {
+    if state(me).glides == 0 { return }
+    SCROLL.edit(me, { mut s => s.glides = 0 })
+    animate(me, origin(me), 0.0, .None)
+}
+
+pub fn go(me: Option<objc.Id>, to: objc.Point, animated: bool) needs { host.mac.All, std.Unsafe } {
+    let (s, d, v, m) = (state(me), room(me), see(me), scale(me))
+    let p = point(to.x.min(d.w - v.w + s.inset.right / m).max(-s.inset.left / m), to.y.min(d.h - v.h + s.inset.bottom / m).max(-s.inset.top / m))
+    if s.zooms { let r = seated(me, objc.Rect { x: p.x, y: p.y, w: v.w, h: v.h }); p = point(r.x, r.y) }
+    stay(me)
+    let at = origin(me)
+    if !animated || (p.x == at.x && p.y == at.y) || still() { put_at(me, p); return }
+    let mine = GLIDES.get() + 1
+    GLIDES.set(mine)
+    SCROLL.edit(me, { mut t => t.glides = mine; t.to = p })
+    let it = objc.strong(me)
+    animate(me, p, 0.25, objc.once(objc.Once.v({ => glided(it.get(), mine) })))
+}
+
+fn glided(me: Option<objc.Id>, which: u32) needs { host.mac.All, std.Unsafe } { SCROLL.edit(me, { mut s => if s.glides == which { s.glides = 0 } }) }
+
+/// Moves by `d` at once, and a glide goes on to where it was going.
+fn shift(me: Option<objc.Id>, d: objc.Point) needs { host.mac.All, std.Unsafe } {
+    let (o, s) = (origin(me), state(me))
+    go(me, point(o.x + d.x, o.y + d.y), false)
+    if s.glides != 0 { go(me, s.to, true) }
+}
+
+// --- Facets
+
+fn scrolling(me: Option<objc.Id>, r: host.Reader) needs { host.mac.All, std.Unsafe } {
+    let a = r
+    let flags = host.shared.plug.int(mut a)
+    let snap = host.shared.scroll.float(mut a)
+    let align = host.shared.plug.int(mut a)
+    let (l, t, right, b) = (host.shared.scroll.float(mut a), host.shared.scroll.float(mut a), host.shared.scroll.float(mut a), host.shared.scroll.float(mut a))
+    SCROLL.edit(me, { mut s =>
+        s.flags = flags
+        s.snap = snap
+        s.align = align
+        if s.rtl && s.start == -s.inset.right { s.start = -right } // still at its start
+        s.inset = objc.Insets { top: t, left: l, bottom: b, right }
+    })
+    let spin = flags & host.shared.scroll.REFRESH != 0 && flags & host.shared.scroll.REFRESHING != 0
+    let has = objc.hold(state(me).spinner.get())
+    if spin && has is .None {
+        has = objc.make(mac.NSProgressIndicator())
+        mac.AppKit.set_style_with(has, mac.NSProgressIndicatorStyleSpinning)
+        mac.AppKit.set_control_size(has, mac.NSControlSizeSmall)
+        let held = objc.strong(has)
+        SCROLL.edit(me, { mut s => s.spinner = held })
+        mac.AppKit.add_subview(me, has)
+        mac.AppKit.start_animation(has, .None)
+    } else if !spin && !(has is .None) {
+        mac.AppKit.remove_from_superview(has)
+        SCROLL.edit(me, { mut s => s.spinner = objc.strong(.None) })
+    }
+    let in_ = objc.Insets { top: if spin { t + 36.0 } else { t }, left: l, bottom: b, right }
+    if spin { mac.AppKit.set_frame(has, objc.Rect { x: (mac.AppKit.bounds(me).w - 16.0) / 2.0, y: t + 10.0, w: 16.0, h: 16.0 }) }
+    mac.AppKit.set_content_insets(me, in_)
+    fit(me)
+}
+
+fn list(me: Option<objc.Id>, r: host.Reader) needs { host.mac.All, std.Unsafe } {
+    let a = r
+    let flags = if r.at != 0 { host.shared.plug.int(mut a) } else { 0 }
+    let (drags, has) = (flags & 2 != 0, objc.hold(state(me).drag.get()))
+    SCROLL.edit(me, { mut s => s.side = flags & 1 != 0 })
+    if drags && has is .None {
+        let g = objc.strong(objc.own(mac.AppKit.init_with_target_action(objc.alloc(mac.NSPanGestureRecognizer()), me, objc.sel(c"dragged:"))))
+        mac.AppKit.set_delays_primary_mouse_button_events(g.get(), false) // a row would hear of a press after its end
+        SCROLL.edit(me, { mut s => s.drag = g })
+        mac.AppKit.add_gesture_recognizer(doc(me), g.get())
+    } else if !drags && !(has is .None) {
+        mac.AppKit.remove_gesture_recognizer(doc(me), has)
+        SCROLL.edit(me, { mut s => s.drag = objc.strong(.None) })
+    }
+}
+
+// --- Dragging items
+
+fn dragged(me: Option<objc.Id>, g: Option<objc.Id>) needs { host.mac.All, std.Unsafe } {
+    let at = mac.AppKit.location_in_view(g, doc(me))
+    SCROLL.edit(me, { mut s => s.drag_at = at })
+    let now = mac.AppKit.state(g)
+    if now == mac.NSGestureRecognizerStateBegan {
+        if !host.shared.scroll.lift(doc(me), at, state(me).side) { mac.AppKit.set_state(g, mac.NSGestureRecognizerStateCancelled); return }
+        host.mac.C.VeinCancelPointer(mac.AppKit.window(me))
+    }
+    else if now == mac.NSGestureRecognizerStateChanged { host.shared.scroll.lift_move(at); edge_check(me) }
+    else { stop_edge(me); host.shared.scroll.lift_end(now == mac.NSGestureRecognizerStateEnded) }
+}
+
+/// Near an edge the list scrolls on by itself, and the item with it.
+fn edge_check(me: Option<objc.Id>) needs { host.mac.All, std.Unsafe } {
+    let (s, v) = (state(me), mac.AppKit.bounds(clip(me)))
+    let p = if s.side { s.drag_at.x - v.x } else { s.drag_at.y - v.y }
+    let by: f64 = if p < 30.0 { -8.0 } else if p > (if s.side { v.w } else { v.h }) - 30.0 { 8.0 } else { 0.0 }
+    if by == 0.0 { stop_edge(me); return }
+    if !(s.edge.get() is .None) { return }
+    let weak = objc.weak(me)
+    let t = objc.strong(apple.Foundation.scheduled_timer_with_time_interval_repeats_block(apple.NSTimer(), 1.0 / 60.0, true, objc.many(objc.Many.vo({ timer => edge_tick(weak.get(), timer, by) }))))
+    SCROLL.edit(me, { mut u => u.edge = t })
+}
+fn edge_tick(me: Option<objc.Id>, timer: Option<objc.Id>, by: f64) needs { host.mac.All, std.Unsafe } {
+    if me is .None { apple.Foundation.invalidate(timer); return }
+    let o = origin(me)
+    let at = SCROLL.edit(me, { mut s => if s.side { s.drag_at.x += by } else { s.drag_at.y += by }; s.drag_at })
+    if state(me).side { o.x += by } else { o.y += by }
+    go(me, o, false)
+    host.shared.scroll.lift_move(at)
+}
+
+// --- For others
+
+/// The width of a list's content when it runs from right to left, 0 otherwise. `c` is the content.
+pub fn flip(c: Option<objc.Id>) -> f64 needs { host.mac.All, std.Unsafe } {
+    let s = mac.AppKit.enclosing_scroll_view(c)
+    if SCROLL.has(s) && doc(s) == c && state(s).rtl { mac.AppKit.frame(c).w } else { 0.0 }
+}
+/// Where what shows of `c` starts, sideways counted from where the list does.
+pub fn top(c: Option<objc.Id>) -> objc.Point needs { host.mac.All, std.Unsafe } {
+    let s = mac.AppKit.enclosing_scroll_view(c)
+    if s is .None { return point(0.0, 0.0) }
+    let (o, in_, w) = (origin(s), mac.AppKit.content_insets(s), flip(c))
+    point(if w != 0.0 { w - o.x - mac.AppKit.content_size(s).w + in_.right } else { o.x + in_.left }, o.y + in_.top)
+}
+/// The keyboard scrolled a scroll view to its end (or its start): a list follows its real end from then on.
+@export("VeinScrollKeyed") pub fn keyed_c(s: Option<objc.Id>, end: bool) { provide { std.Unsafe } { provide { host.mac.All } { keyed(s, end) } } }
+pub fn keyed(s: Option<objc.Id>, end: bool) needs { host.mac.All, std.Unsafe } { if SCROLL.has(s) { host.shared.plug.emit(state(s).slot, 3105, if end { 1.0 } else { 0.0 }, .None) } }
+
+fn to_end(me: Option<objc.Id>, end: bool) needs { host.mac.All, std.Unsafe } {
+    let far = room(me).h
+    go(me, point(origin(me).x, if end { far } else { -far }), false)
+    keyed(me, end)
+}
+
+/// The `scroll` service.
+fn scroll(me: Option<objc.Id>, c: host.shared.scroll.Scroll) needs { host.mac.All, std.Unsafe } {
+    let (o, d, v, m, in_, rtl) = (origin(me), room(me), see(me), scale(me), mac.AppKit.content_insets(me), state(me).rtl)
+    let (x, y) = (c.x / m, c.y / m)
+    if c.op == 4 { if state(me).glides != 0 { go(me, point(mirrored(me, x), y), true) }; return }
+    let across = if rtl { -x } else { x }
+    if c.op == 0 && !c.animated { shift(me, point(across, y)); return }
+    go(me, if c.op == 0 { point(o.x + across, o.y + y) }
+        else if c.op == 1 { point(mirrored(me, x), y) }
+        else if c.op == 2 { point(o.x, d.h - v.h + in_.bottom / m) }
+        else { point(if rtl { -in_.left / m } else { d.w - v.w + in_.right / m }, o.y) }, c.animated)
+}
+
+pub fn load() needs { host.mac.All, std.Unsafe } {
+    if !objc.first("mac.scroll.load") { return }
+    let d = DOCUMENT.begin(c"VeinDocument", mac.NSView())
+    objc.Add.b(d, c"isFlipped", { _, _ => true })
+    DOCUMENT.done(d)
+    let m = MATERIAL.begin(c"VeinMaterial", mac.NSVisualEffectView())
+    objc.Add.b(m, c"isFlipped", { _, _ => true })
+    MATERIAL.done(m)
+    // Keeps content that is zoomed smaller than the view where it belongs.
+    let c = CLIP.begin(c"VeinClip", mac.NSClipView())
+    objc.Add.rr(c, c"constrainBoundsRect:", { me, _, move r =>
+        let at = mac.AppKit.super_constrain_bounds_rect(me, CLIP.cls(), r)
+        let s = mac.AppKit.superview(me)
+        if SCROLL.has(s) { seated(s, at) } else { at }
+    })
+    CLIP.done(c)
+    let e = EDGED.begin(c"VeinEdged", mac.NSScrollView())
+    objc.Add.v(e, c"updateLayer", { me, _ => mac.AppKit.super_update_layer(me, EDGED.cls()); if EDGED.state(me).wide > 0.0 { edge(me) } })
+    objc.Add.v(e, c"viewDidChangeEffectiveAppearance", { me, _ => mac.AppKit.super_view_did_change_effective_appearance(me, EDGED.cls()); if EDGED.state(me).wide > 0.0 { edge(me) } })
+    EDGED.done(e)
+    let s = SCROLL.begin(c"VeinScroll", EDGED.find())
+    looks(s)
+    acts(s)
+    SCROLL.done(s)
+    host.C.VeinOnFacet(12, objc.many(host.Make.vkod({ _, v, move r => if SCROLL.has(v) { scrolling(v, r) } })))
+    host.C.VeinOnFacet(210, objc.many(host.Make.vkod({ _, v, move r => if SCROLL.has(v) { list(v, r) } })))
+    host.C.VeinOnFacet(600, objc.many(host.Make.vkod({ _, v, move r => if SCROLL.has(v) { zooming(v, r) } })))
+    host.C.VeinOnCall(objc.lit(c"zoom"), objc.many(host.Make.vkd({ _, move r => let a = r; let v = host.shared.plug.at(host.shared.plug.int(mut a)); if SCROLL.has(v) { zoom_to(v, host.shared.scroll.read_zoom(mut a)) } })))
+    host.C.VeinOnCall(objc.lit(c"scroll"), objc.many(host.Make.vkd({ _, move r => let a = r; let v = host.shared.plug.at(host.shared.plug.int(mut a)); if SCROLL.has(v) { scroll(v, host.shared.scroll.read_scroll(mut a)) } })))
+}
+/// What the platform and other files ask of it.
+fn looks(s: Option<objc.Id>) needs { host.mac.All, std.Unsafe } {
+    objc.adopt(s, c"VeinDirected")
+    objc.Add.k(s, c"slot I@:", { me, _ => state(me).slot })
+    objc.Add.vk(s, c"setSlot: v@:I", { me, _, slot => set_slot(me, slot) })
+    objc.Add.z(s, c"content", { me, _ => state(me).content })
+    objc.Add.vz(s, c"setContent:", { me, _, move z => set_content(me, z) })
+    objc.Add.b(s, c"locked B@:", { me, _ => state(me).flags & host.shared.scroll.LOCKED != 0 })
+    objc.Add.b(s, c"rtl B@:", { me, _ => state(me).rtl })
+    objc.Add.vb(s, c"setRtl: v@:B", { me, _, on => set_rtl(me, on) })
+    objc.Add.ff(s, c"mirrored:", { me, _, x => mirrored(me, x) })
+    objc.Add.v(s, c"fit", { me, _ => fit(me) })
+    objc.Add.z(s, c"see", { me, _ => see(me) })
+    objc.Add.fcc(s, c"stops:side:", { me, _, lead, side =>
+        let (step, at, across) = stops(me)
+        std.ffi.MutPtr.from_raw<f64>(lead).write(at)
+        std.ffi.MutPtr.from_raw<bool>(side).write(across)
+        step
+    })
+    objc.Add.vpb(s, c"go:animated:", { me, _, move p, animated => go(me, p, animated) })
+    objc.Add.vk(s, c"veinDirection:", { me, _, dir => set_rtl(me, dir == 2) })
+    objc.Add.v(s, c"veinGone", { me, _ => gone(me) })
+}
+/// What AppKit asks of it and tells it.
+fn acts(s: Option<objc.Id>) needs { host.mac.All, std.Unsafe } {
+    objc.Add.or(s, c"initWithFrame:", { me, _, move r => made(me, r) })
+    // A list has the focus for its rows; AppKit would ask the content, which has none.
+    objc.Add.b(s, c"acceptsFirstResponder", { me, _ => host.mac.C.VeinFocusable(me) })
+    objc.Add.b(s, c"becomeFirstResponder", { me, _ => host.mac.C.VeinFocusable(me) })
+    objc.Add.vo(s, c"keyDown:", { me, _, e => if mac.AppKit.first_responder(mac.AppKit.window(me)) != me || !host.mac.C.VeinTyped(me, e) { mac.AppKit.super_key_down(me, SCROLL.cls(), e) } })
+    // AppKit sets the system's style again when a mouse comes or goes. The other one takes room that layout gave to rows.
+    objc.Add.vi(s, c"setScrollerStyle:", { me, _, _ => mac.AppKit.super_set_scroller_style(me, SCROLL.cls(), mac.NSScrollerStyleOverlay) })
+    objc.Add.v(s, c"tile", { me, _ => tile(me) })
+    objc.Add.v(s, c"moved", { me, _ => moved(me) })
+    objc.Add.v(s, c"rested", { me, _ => rested(me) })
+    objc.Add.v(s, c"started", { me, _ => started(me) })
+    objc.Add.v(s, c"pinched", { me, _ => pinched(me) })
+    objc.Add.vo(s, c"zoomTick:", { me, _, link => zoom_tick(me, link) })
+    objc.Add.vo(s, c"dragged:", { me, _, g => dragged(me, g) })
+    objc.Add.vo(s, c"magnifyWithEvent:", { me, _, e => magnify(me, e) })
+    objc.Add.vo(s, c"scrollWheel:", { me, _, e => wheel(me, e) })
+    // The keyboard goes to an end. NSScrollView has no such methods itself.
+    objc.Add.vo(s, c"scrollToEndOfDocument:", { me, _, _ => to_end(me, true) })
+    objc.Add.vo(s, c"scrollToBeginningOfDocument:", { me, _, _ => to_end(me, false) })
+}
