@@ -60,6 +60,6 @@ void showPart(Node *n, Rect r) { VeinShowPart(n, &r); }
 bool scrollBy(Node *n, Point by) { return VeinScrollBy(n, plain::of(by)); }
 
 bool wheel(Node *scroll, Point delta, bool precise) { return VeinWheel(scroll, plain::of(delta), precise); }
-bool scrollKey(Win &w, UINT vk, uint32_t mods) { return VeinScrollKey(&w, vk, mods); }
+bool scrollKey(Window &w, UINT vk, uint32_t mods) { return VeinScrollKey(&w, vk, mods); }
 void scrollLetGo(Node *scroll) { VeinScrollLetGo(scroll); }
 }

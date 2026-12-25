@@ -171,25 +171,7 @@ Matrix VeinDrawnAt(const Node *n) { return drawnAt(*n); }
 
 // ---- Windows
 
-HWND VeinWindowHwnd(const Window *w) { return w->hwnd(); }
-float VeinWindowScale(const Window *w) { return w->scale(); }
-Node *VeinWindowRoot(const Window *w) { return w->root(); }
-plain::Size VeinWindowSize(const Window *w) { return plain::of(w->size()); }
-void VeinWindowRedraw(Window *w) { w->redraw(); }
-Node *VeinWindowFocused(const Window *w) { return w->focused(); }
-void VeinWindowFocus(Window *w, Node *n, uint32_t how) { w->focus(n, Focused(how)); }
-void VeinWindowSeeThrough(Window *w, bool on) { w->seeThrough(on); }
-IDCompositionVisual *VeinWindowLayer(Window *w) { return w->layer(); }
-POINT VeinWindowScreen(const Window *w, plain::Point p) { return w->screen(p); }
-plain::Point VeinWindowFromScreen(const Window *w, POINT p) { return plain::of(w->fromScreen(p)); }
-bool VeinWindowPanel(const Window *w) { return w->panel(); }
-Window *VeinWindowOwner(const Window *w) { return w->owner(); }
-bool VeinWindowFrosted(const Window *w) { return w->frosted(); }
-bool VeinWindowOpen(const Window *w) { return w->open(); }
-bool VeinWindowActive(const Window *w) { return w->active(); }
-float VeinWindowTitleBar(const Window *w) { return w->titleBar(); }
-float VeinWindowTitleButtons(const Window *w) { return w->titleButtons(); }
-Node *VeinWindowToolbar(const Window *w) { return w->toolbar(); }
+// The methods of a window are window.blood's.
 Window *const *VeinWindows(uint32_t *count) { const auto &all = windows(); *count = uint32_t(all.size()); return all.data(); }
 
 // ---- Keys. The pointer and fingers are pointer.blood's

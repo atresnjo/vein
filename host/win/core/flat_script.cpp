@@ -8,8 +8,6 @@ static plain::Reader lent(Bytes &b) { return lend(std::move(b.b)); }
 
 extern "C" {
 
-bool VeinWindowShows(const Window *w) { Win *one = w ? winOf(w->hwnd()) : nullptr; return one && one->visible; }
-
 plain::Reader VeinWordsType(access::Words *w, uint32_t at) {
     access::Type y;
     const access::Range r = w->type(at, y);
