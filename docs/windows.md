@@ -267,7 +267,7 @@ example of what exactly happens.
 | 7 | Clipboard, drag and drop | `drop/*` | system, desktop, lists, pointer |
 | 8 | Touch, pen and list gestures | `touch/*` | pointer, lists, direction |
 | 9 | Files and dialogs | `system/files*`, `system/dialogs*`, `system/watch.cpp` | system, places, desktop |
-| 10 | Network | `system/http.cpp`, `socket.cpp`, `tcp.cpp`, `network.blood` | system, translations |
+| 10 | Network | `system/http_win.blood`, `socket.cpp`, `tcp_win.blood`, `network.blood` | system, translations |
 | 11 | The app on the desktop | `desktop/*`, `system/settings.cpp`, `settings_hello.blood`, `notices*.blood`, `device.blood`, `cookies.blood` | desktop, system |
 | 12 | Web, video, sound, recording | `media/*`, `media/use/*` | media, mobile, system |
 | 13 | Controls with the system's look | `controls/*` | controls, pickers |
@@ -502,7 +502,8 @@ while it is open; those that hold up the window come one after the other. In a s
 
 What other parts need to know:
 
-- **`system/dialogs.h`** opens the color panel, the font panel and the share sheet, prints, and has `ask` for a dialog of a part's own.
+- **`system/dialogs.h`** opens the color panel, the font panel and the share sheet, and has `ask` for a dialog of a part's own; from Blood
+  `host.win.system.dialogs.ask(state, { over, s => … })`.
   Part 13's `color`, `font` and `share` controls go through it.
 - **`sys::owner`** is the window a dialog goes over: never a panel, and NULL when none is on the screen.
 - **`sys::claim`** is for a source that shows something there is only one of, such as a panel: when Blood describes it anew, it stays.
@@ -525,9 +526,10 @@ What differs from the Mac, or is left out:
 
 Mac: `host/shared/system/http.blood`, `socket.blood`, `tcp.blood`, `network.blood`.
 
-Written, and tried as [State](#state) says: `system/http.cpp`, `socket.cpp`, `tcp.cpp`, `network.blood`. Certificates are checked as Windows
-does it by itself, and no option here changes that. Other parts load with `sys::fetch` of `system/http.h`: it has the app's one
-session with its cookies and the user's proxies, follows redirects, and saves into a file. `sys::offline` is in `system/network.h`.
+Written, and tried as [State](#state) says: `system/http_win.blood`, `socket.cpp`, `tcp_win.blood`, `network.blood`. Certificates are checked as Windows
+does it by itself, and no option here changes that. Other parts load with `fetch` of `system/http_win.blood`,
+and the C++ that is left with `sys::fetch` of `system/http.h`: it has the app's one session with its cookies and the user's proxies, follows
+redirects, and saves into a file. `sys::offline` is in `system/network.h`.
 
 What differs from the Mac, or is left out:
 
