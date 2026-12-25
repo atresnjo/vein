@@ -1,0 +1,323 @@
+/// How the rows of a terminal are drawn, with DirectWrite and Direct2D: its font, and the letters of each row, which are kept for as long
+/// as the row looks the same. Where each letter goes is in rows.blood.
+///
+/// A `Font` is not in a state but on the heap, with the terminal, and has objects of COM's in its lists: each is counted here where it is
+/// put in, and `release` lets go of all.
+namespace host.win.term.rows_win
+
+/// Letters of one stretch, ready to be drawn from the left end of the row on its baseline. `steps`, `moved` and `glyphs` are where
+/// those lie, in one piece of memory that begins with `steps`. Or the picture of a letter, an emoji's: a layout, and how far its
+/// baseline is from its top.
+@derive(Copy) pub struct Ink {
+    pub run: u32, x: f32,
+    face: win.IDWriteFontFace, size: f32, count: u32, steps: u64, moved: u64, glyphs: u64,
+    layout: win.IDWriteTextLayout, up: f32,
+}
+
+/// The font of a terminal in its four faces: plain, bold, italic, both.
+pub struct Font {
+    families: str, size: f32, pub scale: f32, // in points, and the pixels in one
+    pub name: str, pub metrics: host.win.term.rows.Metrics,
+    faces: [win.IDWriteFontFace; 4], formats: [win.IDWriteTextFormat; 4],
+    plain: win.IDWriteTypography, // without ligatures, which would leave their cells
+    glyphs: Vec<Vec<u16>>, // of each face those of ASCII, from the blank on
+    setter: win.IDWriteTextRenderer,
+    /// By the place of a row in `Rows.all`, and whether they were found yet.
+    rows: Vec<Vec<Ink>>, found: Vec<bool>,
+    open: win.IDWriteTextLayout, // what is being composed
+}
+pub fn none() -> Font {
+    Font {
+        families: "", size: 0.0, scale: 0.0, name: "", metrics: host.win.term.rows.Metrics {},
+        faces: [win.IDWriteFontFace { raw: 0 }; 4], formats: [win.IDWriteTextFormat { raw: 0 }; 4], plain: win.IDWriteTypography { raw: 0 },
+        glyphs: [], setter: win.IDWriteTextRenderer { raw: 0 }, rows: [], found: [], open: win.IDWriteTextLayout { raw: 0 },
+    }
+}
+pub fn Font.has(f: Font) -> bool { f.faces[0].raw != 0 }
+
+pub fn Font.release(mut f: Font) needs { host.win.All, std.Unsafe } {
+    f.shut()
+    f.clear()
+    for i in 0..4 { win.let_loose(f.faces[i].raw); win.let_loose(f.formats[i].raw) }
+    win.let_loose(f.plain.raw)
+    win.let_loose(f.setter.raw)
+    f = none()
+}
+
+/// Finds the font, unless it is the one that is there. False when there is no such font at all.
+pub fn Font.make(mut f: Font, wanted: str, points: f32, dots: f32) -> bool needs { host.win.All, std.Unsafe } {
+    if f.has() && wanted == f.families && points == f.size && dots == f.scale { return true }
+    f.families = wanted.clone(); f.size = points; f.scale = dots
+    let dwrite = host.gfx().dwrite
+    let at: u64 = 0
+    f.name = host.C.VeinFontFamily(host.of(wanted), true, points, mut at).rest()
+    let from: win.Own<win.IDWriteFontCollection> = win.owned(at)
+    defer from.release()
+    let system = win.none<win.IDWriteFontCollection>()
+    if from.empty() { let _ = dwrite.GetSystemFontCollection(mut system, 0) }
+    defer system.release()
+    let all = if from.empty() { system.it() } else { from.it() }
+    let (index, there): (u32, i32) = (0, 0)
+    if all.FindFamilyName(win.w(f.name), mut index, mut there) < 0 { return f.has() }
+    let family = win.none<win.IDWriteFontFamily>()
+    let hr = all.GetFontFamily(if there != 0 { index } else { 0 }, mut family)
+    defer family.release()
+    if hr < 0 { return f.has() }
+    // What was drawn is in the old one.
+    f.clear()
+    f.shut()
+    let letters: Vec<u32> = Vec.from_fn(95, { i => ' ' + i.to_u32() })
+    let glyphs: Vec<Vec<u16>> = []
+    for i in 0..4 {
+        let weight = if i & 1 != 0 { win.DWRITE_FONT_WEIGHT_BOLD } else { win.DWRITE_FONT_WEIGHT_NORMAL }
+        let style = if i & 2 != 0 { win.DWRITE_FONT_STYLE_ITALIC } else { win.DWRITE_FONT_STYLE_NORMAL }
+        // What the family lacks DirectWrite makes from what it has.
+        let face = face_of(family.it(), weight, style)
+        if face == 0 && i > 0 { face = f.faces[0].raw; win.held(face) }
+        if face != 0 { let old = f.faces[i].raw; f.faces[i] = win.IDWriteFontFace { raw: face }; win.let_loose(old) }
+        if f.faces[i].raw == 0 { return false }
+        let its = Vec.filled(95, 0u16)
+        let _ = f.faces[i].GetGlyphIndicesW(letters, 95, mut its)
+        glyphs.push(its)
+        let format = win.none<win.IDWriteTextFormat>()
+        let _ = dwrite.CreateTextFormat(win.w(f.name), from.it(), weight, style, win.DWRITE_FONT_STRETCH_NORMAL, points, win.w(""), mut format)
+        if !format.empty() { let _ = format.it().SetWordWrapping(win.DWRITE_WORD_WRAPPING_NO_WRAP) }
+        let old = f.formats[i].raw
+        f.formats[i] = win.IDWriteTextFormat { raw: format.give() }
+        win.let_loose(old)
+    }
+    f.glyphs = glyphs
+    if f.plain.raw == 0 { f.plain = plain() }
+    if f.setter.raw == 0 { f.setter = setter() }
+    SETTER.edit(f.setter, { mut s => s.scale = dots })
+    let m = win.DWRITE_FONT_METRICS {}
+    f.faces[0].GetMetrics(mut m)
+    let em = Vec.filled(1, win.DWRITE_GLYPH_METRICS {})
+    let wide: [u16; 1] = [f.glyphs[0]['M' - ' ']]
+    let _ = f.faces[0].GetDesignGlyphMetrics(wide, 1, mut em, 0)
+    f.metrics = host.win.term.rows.measure(points, dots, m.designUnitsPerEm.to_u32(), m.ascent.to_u32(), m.descent.to_u32(), m.xHeight.to_u32(), em[0].advanceWidth)
+    true
+}
+/// A face to be let go of, 0 for none.
+priv fn face_of(family: win.IDWriteFontFamily, weight: u32, style: u32) -> u64 needs { host.win.All, std.Unsafe } {
+    let font = win.none<win.IDWriteFont>()
+    let _ = family.GetFirstMatchingFont(weight, win.DWRITE_FONT_STRETCH_NORMAL, style, mut font)
+    defer font.release()
+    let face = win.none<win.IDWriteFontFace>()
+    let _ = font.it().CreateFontFace(mut face)
+    face.give()
+}
+priv fn plain() -> win.IDWriteTypography needs { host.win.All, std.Unsafe } {
+    let t = win.none<win.IDWriteTypography>()
+    let _ = host.gfx().dwrite.CreateTypography(mut t)
+    for tag in [win.DWRITE_FONT_FEATURE_TAG_STANDARD_LIGATURES, win.DWRITE_FONT_FEATURE_TAG_CONTEXTUAL_LIGATURES, win.DWRITE_FONT_FEATURE_TAG_CONTEXTUAL_ALTERNATES] {
+        let _ = t.it().AddFontFeature(win.DWRITE_FONT_FEATURE { nameTag: tag, parameter: 0 })
+    }
+    win.IDWriteTypography { raw: t.give() }
+}
+
+/// A line of text in one of the faces. Empty when there is no font.
+priv fn Font.line(f: Font, text: [u16], face: u32) -> win.Own<win.IDWriteTextLayout> needs { host.win.All, std.Unsafe } {
+    let l = win.none<win.IDWriteTextLayout>()
+    if f.formats[face].raw == 0 { return l }
+    let n = text.len().to_u32()
+    let _ = host.gfx().dwrite.CreateTextLayout(text, n, f.formats[face], 0.0, 0.0, mut l)
+    if l.empty() { return l }
+    if f.plain.raw != 0 { let _ = l.it().SetTypography(f.plain, win.DWRITE_TEXT_RANGE { startPosition: 0, length: n }) }
+    host.C.VeinPaintEmoji(l.it(), text)
+    l
+}
+/// From the top of a layout of one line to its baseline.
+priv fn baseline(l: win.IDWriteTextLayout) -> f32 needs { host.win.All, std.Unsafe } {
+    let m = win.cell(win.DWRITE_LINE_METRICS {})
+    defer m.release()
+    let n: u32 = 0
+    let _ = l.GetLineMetrics(m.at(), 1, mut n)
+    m.get().baseline
+}
+
+// ---- The letters of a row
+
+/// Forgets what the rows at these places were drawn with.
+pub fn Font.forget(mut f: Font, places: [u32]) needs { host.win.All, std.Unsafe } {
+    for at in places {
+        if at >= f.rows.len() { continue }
+        let row: Vec<Ink> = []
+        std.mem.swap(mut row, mut f.rows[at])
+        f.found[at] = false
+        lose(row)
+    }
+}
+priv fn Font.clear(mut f: Font) needs { host.win.All, std.Unsafe } {
+    for row in std.mem.replace(mut f.rows, []) { lose(row) }
+    f.found.clear()
+}
+priv fn lose(row: [Ink]) needs { host.win.All, std.Unsafe } {
+    for i in row { win.let_loose(i.face.raw); win.let_loose(i.layout.raw); if i.steps != 0 { win.Rt.free(i.steps) } }
+}
+
+/// Finds the letters of a row, unless they are there. `place` is that of the row in `Rows.all`.
+pub fn Font.find(mut f: Font, r: host.win.term.rows.Row, place: u32) needs { host.win.All, std.Unsafe } {
+    while f.rows.len() <= place { f.rows.push([]); f.found.push(false) }
+    if !f.found[place] { let all = f.set(r); f.rows[place] = all; f.found[place] = true }
+}
+/// Then draws them from `x` on, with the baseline at `y`. `ink` answers the color of a run; none when it is clear.
+pub fn Font.draw(
+    f: Font, dc: win.ID2D1DeviceContext, r: host.win.term.rows.Row, place: u32, x: f32, y: f32, ink: host.win.term.rows.Cells -> Option<win.D2D1_COLOR_F>,
+) needs { host.win.All, std.Unsafe } {
+    for i in f.rows[place] { if ink(r.runs[i.run]) is .Some(c) { i.draw(dc, x, y, host.brush(c)) } }
+}
+priv fn Ink.draw(i: Ink, dc: win.ID2D1DeviceContext, x: f32, y: f32, b: win.ID2D1Brush) needs { host.win.All, std.Unsafe } {
+    if i.layout.raw != 0 {
+        dc.DrawTextLayout(win.D2D1_POINT_2F { x: x + i.x, y: y - i.up }, i.layout, b, win.D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT)
+        return
+    }
+    let g = win.DWRITE_GLYPH_RUN { fontFace: i.face, fontEmSize: i.size, glyphCount: i.count, glyphIndices: i.glyphs, glyphAdvances: i.steps, glyphOffsets: i.moved }
+    dc.DrawGlyphRun(win.D2D1_POINT_2F { x: x + i.x, y }, g, b, win.DWRITE_MEASURING_MODE_NATURAL)
+}
+/// Finds the glyphs of all its runs, and where they go.
+priv fn Font.set(f: Font, r: host.win.term.rows.Row) -> Vec<Ink> needs { host.win.All, std.Unsafe } {
+    let all: Vec<Ink> = []
+    for i in 0..r.runs.len() {
+        let (run, c) = (i.to_u32(), r.runs[i])
+        if c.style & host.win.term.rows.HIDDEN != 0 { continue }
+        let face = c.face()
+        if r.units.len() == 0 {
+            if r.ascii(run, f.glyphs[face], f.metrics.cell) is .Some(ink) { all.push(packed(ink, f.faces[face], f.size)) }
+            continue
+        }
+        if r.stretch(run) is .Some(s) { f.stretch(r.text[s.from..s.to], face, run, s.clone(), mut all) }
+    }
+    all
+}
+/// One that DirectWrite lays out: `SETTER` gets the glyphs.
+priv fn Font.stretch(f: Font, text: [u16], face: u32, run: u32, move s: host.win.term.rows.Stretch, mut all: Vec<Ink>) needs { host.win.All, std.Unsafe } {
+    let l = f.line(text, face)
+    defer l.release()
+    if l.empty() { return }
+    let work = SETTER.state(f.setter).work
+    work.edit({ mut w => w.stretch = .Some(s); w.cell = f.metrics.cell; w.out.clear() })
+    let _ = l.it().Draw(0, f.setter, 0.0, 0.0)
+    for one in work.edit({ mut w => w.stretch = .None; std.mem.replace(mut w.out, []) }) {
+        // A letter with colors of its own is drawn as a text.
+        for p in one.pictures {
+            let its = f.line(text[p.from..p.to], face)
+            if its.empty() { its.release(); continue }
+            let up = baseline(its.it())
+            all.push(Ink { layout: win.IDWriteTextLayout { raw: its.give() }, up, ..nothing(run, p.x) })
+        }
+        if one.ink is .Some(ink) { all.push(packed(ink, one.face, one.size)) }
+        win.let_loose(one.face.raw)
+    }
+}
+priv fn nothing(run: u32, x: f32) -> Ink {
+    Ink { run, x, face: win.IDWriteFontFace { raw: 0 }, size: 0.0, count: 0, steps: 0, moved: 0, glyphs: 0, layout: win.IDWriteTextLayout { raw: 0 }, up: 0.0 }
+}
+/// In memory that Direct2D reads it from, each time the row is drawn.
+priv fn packed(i: host.win.term.rows.Ink, face: win.IDWriteFontFace, size: f32) -> Ink needs { host.win.All, std.Unsafe } {
+    let (n, places) = (i.glyphs.len(), i.moved.len())
+    let steps = win.Rt.calloc(n * 6 + places * 8, 1)
+    let moved = steps + n * 4
+    let glyphs = moved + places * 8
+    for k in 0..n {
+        std.ffi.MutPtr.from_raw<f32>(steps).write_at(k, i.steps[k])
+        std.ffi.MutPtr.from_raw<u16>(glyphs).write_at(k, i.glyphs[k])
+    }
+    for k in 0..places { std.ffi.MutPtr.from_raw<host.win.term.rows.Offset>(moved).write_at(k, i.moved[k]) }
+    win.held(face.raw)
+    Ink { face, size, count: n.to_u32(), steps, moved: if places > 0 { moved } else { 0 }, glyphs, ..nothing(i.run, i.x) }
+}
+
+// ---- What is being composed, in the plain face
+
+/// Lays it out, unless it is.
+pub fn Font.lay(mut f: Font, text: [u16]) needs { host.win.All, std.Unsafe } {
+    if f.open.raw == 0 && f.has() { let l = f.line(text, 0); f.open = win.IDWriteTextLayout { raw: l.give() } }
+}
+/// It is another one now.
+pub fn Font.shut(mut f: Font) needs { host.win.All, std.Unsafe } { let old = f.open.raw; f.open = win.IDWriteTextLayout { raw: 0 }; win.let_loose(old) }
+/// How wide it is, and where one of its places is.
+pub fn Font.wide(f: Font) -> f32 needs { host.win.All, std.Unsafe } {
+    let m = win.DWRITE_TEXT_METRICS {}
+    let _ = f.open.GetMetrics(mut m)
+    m.widthIncludingTrailingWhitespace
+}
+pub fn Font.x_of(f: Font, place: u32) -> f32 needs { host.win.All, std.Unsafe } {
+    let (x, y): (f32, f32) = (0.0, 0.0)
+    let m = win.DWRITE_HIT_TEST_METRICS {}
+    let _ = f.open.HitTestTextPosition(place, 0, mut x, mut y, mut m)
+    x
+}
+/// The place nearest to `x`; none when nothing is laid out.
+pub fn Font.hit(f: Font, x: f32, y: f32) -> Option<u32> needs { host.win.All, std.Unsafe } {
+    if f.open.raw == 0 { return .None }
+    let (after, inside): (i32, i32) = (0, 0)
+    let m = win.DWRITE_HIT_TEST_METRICS {}
+    let _ = f.open.HitTestPoint(x, y, mut after, mut inside, mut m)
+    .Some(m.textPosition + (if after != 0 { m.length } else { 0 }))
+}
+/// Draws it with its baseline at `y`.
+pub fn Font.draw_open(f: Font, dc: win.ID2D1DeviceContext, x: f32, y: f32, c: win.D2D1_COLOR_F) needs { host.win.All, std.Unsafe } {
+    if f.open.raw == 0 { return }
+    dc.DrawTextLayout(win.D2D1_POINT_2F { x, y: y - baseline(f.open) }, f.open, host.brush(c), win.D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT)
+}
+
+// ---- What DirectWrite draws a layout with: it takes the glyphs, each set of letters to its own cells
+
+/// What one run of glyphs came to. Its face is held.
+struct Set { ink: Option<host.win.term.rows.Ink>, pictures: Vec<host.win.term.rows.Picture>, face: win.IDWriteFontFace, size: f32 }
+struct Work { stretch: Option<host.win.term.rows.Stretch>, cell: f32, out: Vec<Set> }
+@derive(Copy) struct Setter { scale: f32, work: host.win.code.kept.Kept<fn(Work) -> ()> }
+const SETTER: win.Kind<Setter> = win.kind("host.win.term.rows_win.setter")
+
+pub fn load() needs { host.win.All, std.Unsafe } {
+    SETTER.begin()
+    let t: win.IDWriteTextRenderer = SETTER.face()
+    win.IDWriteTextRenderer_on.IsPixelSnappingDisabled(t, { _, _, off => still(off) })
+    win.IDWriteTextRenderer_on.GetCurrentTransform(t, { _, _, m => upright(m) })
+    win.IDWriteTextRenderer_on.GetPixelsPerDip(t, { me, _, n => pixels(me, n) })
+    win.IDWriteTextRenderer_on.DrawGlyphRun(t, { me, _, _, _, _, run, about, _ => took(me, run, about) })
+    // The lines are drawn by cells.
+    win.IDWriteTextRenderer_on.DrawUnderline(t, { _, _, _, _, _, _ => win.S_OK })
+    win.IDWriteTextRenderer_on.DrawStrikethrough(t, { _, _, _, _, _, _ => win.S_OK })
+    win.IDWriteTextRenderer_on.DrawInlineObject(t, { _, _, _, _, _, _, _, _ => win.S_OK })
+    win.IDWriteTextRenderer_on.last(t, { me => ended(me) })
+    SETTER.done()
+}
+priv fn setter() -> win.IDWriteTextRenderer needs { host.win.All, std.Unsafe } {
+    let t: win.Own<win.IDWriteTextRenderer> = SETTER.make()
+    let work = host.win.code.kept.of(Work { stretch: .None, cell: 0.0, out: [] })
+    SETTER.edit(t.it(), { mut s => s.work = work })
+    win.IDWriteTextRenderer { raw: t.give() }
+}
+priv fn ended(me: win.IDWriteTextRenderer) needs { host.win.All, std.Unsafe } { SETTER.state(me).work.drop() }
+priv fn still(off: win.OutI32) -> i32 needs { host.win.All, std.Unsafe } { off.set(1); win.S_OK }
+priv fn upright(m: win.OutDWRITE_MATRIX) -> i32 needs { host.win.All, std.Unsafe } { m.set(win.DWRITE_MATRIX { m11: 1.0, m22: 1.0 }); win.S_OK }
+priv fn pixels(me: win.IDWriteTextRenderer, n: win.OutF32) -> i32 needs { host.win.All, std.Unsafe } { n.set(SETTER.state(me).scale); win.S_OK }
+
+priv fn took(me: win.IDWriteTextRenderer, run: u64, about: u64) -> i32 needs { host.win.All, std.Unsafe } {
+    if run == 0 || about == 0 { return win.S_OK }
+    let (g, a) = (win.nth<win.DWRITE_GLYPH_RUN>(run, 0), win.nth<win.DWRITE_GLYPH_RUN_DESCRIPTION>(about, 0))
+    if g.glyphCount == 0 || a.clusterMap == 0 || a.stringLength == 0 { return win.S_OK }
+    let n = g.glyphCount.to_u64()
+    let (clusters, glyphs) = (win.units_at(a.clusterMap, a.stringLength.to_u64()), win.units_at(g.glyphIndices, n))
+    let steps: Vec<f32> = listed(g.glyphAdvances, n)
+    let moved: Vec<host.win.term.rows.Offset> = listed(g.glyphOffsets, n)
+    let two: win.Own<win.IDWriteFontFace2> = win.query(g.fontFace)
+    let colored = !two.empty() && two.it().IsColorFont() != 0
+    two.release()
+    win.held(g.fontFace.raw)
+    SETTER.state(me).work.edit({ mut w =>
+        let one = Set { ink: .None, pictures: [], face: g.fontFace, size: g.fontEmSize }
+        let all = host.win.term.rows.Glyphs { at: a.textPosition, clusters, glyphs, steps, moved, back: g.bidiLevel & 1 != 0 }
+        if w.stretch is .Some(s) { one.ink = s.set(all, w.cell, colored, mut one.pictures) }
+        w.out.push(one)
+    })
+    win.S_OK
+}
+/// The values at an address; nothing for none.
+priv fn listed<T: std.Copy>(at: u64, n: u64) -> Vec<T> needs { host.win.All, std.Unsafe } {
+    let all: Vec<T> = Vec.with_capacity(if at == 0 { 0 } else { n })
+    if at != 0 { for i in 0..n { all.push(win.nth<T>(at, i)) } }
+    all
+}

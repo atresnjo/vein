@@ -163,6 +163,9 @@ fn enter(me: win.IDropTarget, data: win.IDataObject, at: win.POINTL, effect: win
   `let r = win.cell(rect)`, then `r.at()`. The dashes of `CreateStrokeStyle` are `.None` or `.Some([…])`. The compiler names each place.
 - What Windows writes to after the call, or reads while something lives, is an address too: `WinHttpReadData` and `WinHttpWriteData`,
   `GetOverlappedResult`, `IWICStream.InitializeFromMemory`. The memory has to be there for as long.
+- **A list ends with its last use**, and `win.Rt.of_units`, `of_bytes` and `Wide.at` can be that: the address is of memory that is given back
+  already, before the call that gets it. Only a parameter stays until its function is back. So the function that calls Windows takes the list as
+  one: `fn request(why: win.Wide) -> win.HANDLE { … why.at() … }`.
 - Two states of the same name (`win.kind`, `win.fixed`, `host.side`) are refused by the build. A lock may have the name of what it guards.
 - `LINE.edit(…)` and `LINE.in_box(…)` change what several threads share. `load` runs before `VeinHookInstead` is asked.
 - `host.thread` for a loop on a thread of its own; `VeinAppTrap`, `VeinAppTrapMessage` and `VeinAppThreadLeave` for who runs code of the app's.

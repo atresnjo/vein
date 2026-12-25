@@ -1,5 +1,6 @@
-/// Two fingers in numbers: how much they pinch and turn, the scale of a scroll view that zooms with them, its way to a
-/// scale the app asks for, and the wheel with Ctrl. zoom.cpp hears the fingers and the facets.
+/// Two fingers: `View.on_pinch` and `on_turn` (facets 112, 113), and scroll views that zoom (facet 600, the service `zoom`).
+/// The wheel with Ctrl zooms as well, which is also what a touchpad makes of two fingers. finger.cpp tells it of the fingers
+/// through touch.h.
 namespace host.win.touch.zoom
 
 /// Facet 600's flags: the user zooms, it bounces past its limits, small content is in the middle, it glides to a scale.
@@ -8,7 +9,7 @@ pub const BOUNCES: u32 = 2
 pub const CENTERS: u32 = 4
 pub const GLIDES: u32 = 8
 
-/// Degrees in a radian, as zoom.cpp counts them.
+/// Degrees in a radian.
 const DEGREES: f64 = 57.29578
 
 /// Where two fingers are, in the window's points.
@@ -87,3 +88,300 @@ pub fn limits(low: f64, high: f64) -> bool { low > 0.0 && high > low }
 pub fn wheel(delta: f64) -> f64 { 1.1f64.pow(delta / 120.0) }
 /// A pinch by the wheel ends when it was still so long.
 pub const WHEEL_END_MS: f64 = 150.0
+
+// ---- What a node keeps
+
+/// Facets 112 and 113: it hears of pinches, of turns.
+@derive(Copy) struct Twists { pinch: bool, turn: bool }
+const TWISTS: host.Side<Twists> = host.side("host.win.touch.zoom.twists")
+
+/// Facet 600 on a scroll view: its limits, the scale the app asked for and the one it is to go to once the batch is in,
+/// whether it glides there, whether it was set before, and whether it waits for the batch. On the way to a scale, `ticket`
+/// and `way`, which keeps the content's point at `place` of the view.
+@derive(Copy) struct Zooms {
+    low: f64, high: f64, asked: f64, wide: f64, due: f64, flags: u32,
+    glides: bool, known: bool, waits: bool,
+    ticket: u64, way: Way, place: host.Point,
+}
+const ZOOMS: host.Side<Zooms> = host.side("host.win.touch.zoom.zooms")
+
+fn pinches(n: host.Node) -> bool needs { host.win.All, std.Unsafe } { match TWISTS.find(n) { .Some(t) => t.pinch, .None => false } }
+fn twists(n: host.Node) -> bool needs { host.win.All, std.Unsafe } { match TWISTS.find(n) { .Some(t) => t.pinch || t.turn, .None => false } }
+fn user(n: host.Node) -> bool needs { host.win.All, std.Unsafe } { match ZOOMS.find(n) { .Some(z) => (z.flags & USER) != 0, .None => false } }
+
+fn point(x: f64, y: f64) -> host.Point { host.Point { x: x.to_f32(), y: y.to_f32() } }
+const NOBODY: host.Ref = host.Ref { slot: 0, id: 0 }
+
+// ---- A scroll view's scale
+
+fn scale_of(n: host.Node) -> f64 needs { host.win.All } { host.C.VeinScrolled(n).zoom.to_f64() }
+/// The content's point that is at `place` of the view.
+fn content_in(n: host.Node, place: host.Point) -> host.Point needs { host.win.All, std.Unsafe } {
+    let f = host.its().inside(n).frame()
+    let (x, y) = content_at(place.x.to_f64(), place.y.to_f64(), f.x.to_f64(), f.y.to_f64(), scale_of(n))
+    point(x, y)
+}
+fn half(n: host.Node) -> host.Point needs { std.Unsafe } { let f = n.frame(); host.Point { x: f.w / 2.0, y: f.h / 2.0 } }
+
+fn put(n: host.Node, scale: f64, of: host.Point, place: host.Point) needs { host.win.All, std.Unsafe } {
+    let .Some(z) = ZOOMS.find(n) else { return }
+    let to = host.Zoomed { scale: scale.to_f32(), wide: z.wide.to_f32(), centers: (z.flags & CENTERS) != 0 }
+    host.C.VeinScrollZoom(n, to, of, place)
+}
+fn stop(n: host.Node) needs { host.win.All, std.Unsafe } {
+    let .Some(z) = ZOOMS.find(n) else { return }
+    host.stop_frames(z.ticket)
+    ZOOMS.edit(n, { mut s => s.ticket = 0 })
+}
+
+fn zoom_to(n: host.Node, scale: f64, of: host.Point, place: host.Point, animated: bool) needs { host.win.All, std.Unsafe } {
+    let .Some(z) = ZOOMS.find(n) else { return }
+    stop(n)
+    let to = held(scale, z.low, z.high, false)
+    if !animated || host.C.VeinReduceMotion() { put(n, to, of, place); return }
+    let a = content_in(n, place)
+    let way = Way { from: scale_of(n), to, ax: a.x.to_f64(), ay: a.y.to_f64(), bx: of.x.to_f64(), by: of.y.to_f64(), began: host.now() }
+    ZOOMS.edit(n, { mut s => s.way = way; s.place = place })
+    let ticket = host.frames(n.keep(), { ms, r => step(r, ms) })
+    ZOOMS.edit(n, { mut s => s.ticket = ticket })
+}
+fn step(r: host.Ref, ms: f64) -> bool needs { host.win.All, std.Unsafe } {
+    let n = r.get()
+    if n.empty() { return false }
+    let .Some(z) = ZOOMS.find(n) else { return false }
+    if z.ticket == 0 { return false }
+    let at = z.way.at(ms)
+    if at.done { ZOOMS.edit(n, { mut s => s.ticket = 0 }) }
+    put(n, at.scale, point(at.x, at.y), z.place)
+    !at.done
+}
+
+fn zooming(n: host.Node, bytes: host.Reader) needs { host.win.All, std.Unsafe } {
+    let r = bytes
+    let has = r.has()
+    let low = r.f32().to_f64()
+    let high = r.f32().to_f64()
+    let to = r.f32().to_f64()
+    let flags = r.u32()
+    let wide = r.f32().to_f64()
+    if !has || !limits(low, high) {
+        if ZOOMS.on(n) { stop(n); ZOOMS.drop(n); host.C.VeinScrollZoomEnd(n) }
+        return
+    }
+    let waits = ZOOMS.edit(n, { mut z =>
+        z.low = low
+        z.high = high
+        z.wide = wide
+        z.flags = flags
+        if to > 0.0 && to != z.asked { z.due = to; z.glides = z.known && (flags & GLIDES) != 0 }
+        z.asked = to
+        z.known = true
+        let was = z.waits
+        z.waits = true
+        was
+    })
+    if waits { return }
+    // Once its content is in place.
+    host.after_commit(n.keep(), { r => committed(r) })
+}
+fn committed(r: host.Ref) needs { host.win.All, std.Unsafe } {
+    let n = r.get()
+    if n.empty() { return }
+    let .Some(z) = ZOOMS.find(n) else { return }
+    ZOOMS.edit(n, { mut s => s.waits = false; s.due = 0.0 })
+    let is = scale_of(n)
+    let mid = half(n)
+    let start = content_in(n, host.ZERO)
+    let middle = content_in(n, mid)
+    if z.due > 0.0 {
+        put(n, is, start, host.ZERO)
+        zoom_to(n, z.due, middle, mid, z.glides)
+    } else if z.ticket == 0 {
+        let within = held(is, z.low, z.high, false)
+        if is == within { put(n, is, start, host.ZERO) } else { put(n, within, middle, mid) }
+    }
+}
+
+/// What the service asked: around the middle (0), a point (1) or a rectangle (2) of the content.
+@derive(Copy) struct Asked { on: host.Ref, kind: u32, scale: f32, x: f32, y: f32, w: f32, h: f32, animated: bool }
+
+/// The service: slot, what the scale goes around, scale, x, y, w, h, animated.
+fn asked(args: host.Reader) needs { host.win.All, std.Unsafe } {
+    let r = args
+    let slot = r.u32()
+    let kind = r.u32()
+    let scale = r.f32()
+    let x = r.f32()
+    let y = r.f32()
+    let w = r.f32()
+    let h = r.f32()
+    let animated = r.flag()
+    host.after_commit(Asked { on: host.at(slot).keep(), kind, scale, x, y, w, h, animated }, { a => zoom_by(a) })
+}
+fn zoom_by(a: Asked) needs { host.win.All, std.Unsafe } {
+    let n = a.on.get()
+    if n.empty() || !ZOOMS.on(n) { return }
+    ZOOMS.edit(n, { mut s => s.due = 0.0 })
+    let x = a.x
+    if n.rtl() { x = host.its().inside(n).frame().w - x - a.w }
+    let scale = a.scale.to_f64()
+    if a.kind == 2 {
+        let f = n.frame()
+        let .Some(s) = fit(f.w.to_f64(), f.h.to_f64(), a.w.to_f64(), a.h.to_f64()) else { return }
+        scale = s
+    }
+    let mid = half(n)
+    let of = if a.kind != 0 { host.Point { x: x + a.w / 2.0, y: a.y + a.h / 2.0 } } else { content_in(n, mid) }
+    zoom_to(n, scale, of, mid, a.animated)
+}
+
+// ---- Two fingers
+
+/// What two fingers on `n` pinch or turn, or none.
+pub fn twisted(n: host.Node) -> host.Node needs { host.win.All, std.Unsafe } {
+    let at = n
+    while !at.empty() {
+        if host.its().pinch(at, 0, host.ZERO, 1.0) || twists(at) || user(at) { return at }
+        at = at.parent()
+    }
+    host.NONE
+}
+
+fn tell(n: host.Node, code: u32, phase: u32, p: host.Point, by: f32) needs { host.win.All, std.Unsafe } {
+    let b = host.bytes()
+    b.u32(phase)
+    b.f32(p.x)
+    b.f32(p.y)
+    b.u32(host.C.VeinMods())
+    b.f32(n.frame().w)
+    n.emit(code, by, b.all())
+}
+
+/// The fingers that are on `on`, and the content's point between them when they came.
+@derive(Copy) struct Fingers { on: host.Ref, twist: Twist, of: host.Point }
+const FINGERS: win.Fixed<Fingers> = win.fixed("host.win.touch.zoom.fingers")
+
+/// The fingers are at `a` and `b` of the window; `host.P_DOWN`, `P_MOVE`, `P_UP` or `P_CANCEL`.
+pub fn twist(n: host.Node, phase: u32, a: host.Point, b: host.Point) needs { host.win.All, std.Unsafe } {
+    let t = Two { ax: a.x.to_f64(), ay: a.y.to_f64(), bx: b.x.to_f64(), by: b.y.to_f64() }
+    let (mx, my) = middle(t)
+    let p = n.local(point(mx, my))
+    if phase == host.P_DOWN {
+        let zooms = ZOOMS.on(n)
+        if zooms { stop(n) }
+        let twist = begin(t, if zooms { scale_of(n) } else { 1.0 })
+        let of = if zooms { content_in(n, p) } else { host.ZERO }
+        let on = n.keep()
+        FINGERS.set(Fingers { on, twist, of })
+    }
+    let f = FINGERS.get()
+    if f.on.id != n.id() { return }
+    let w = f.twist
+    let turned = w.step(t)
+    FINGERS.edit({ mut s => s.twist = w })
+    let ends = (phase & (host.P_UP | host.P_CANCEL)) != 0
+    if host.its().pinch(n, 0, p, 1.0) {
+        let _ = host.its().pinch(n, phase, p, turned.wider.to_f32())
+    } else if twists(n) {
+        told(n, phase, p, turned)
+    } else if ZOOMS.on(n) {
+        follow(n, ends, turned.scale, f.of, p)
+    }
+    if ends { FINGERS.edit({ mut s => s.on = NOBODY }) }
+}
+/// One that hears of pinches and turns: events 7 and 8.
+fn told(n: host.Node, phase: u32, p: host.Point, turned: Turned) needs { host.win.All, std.Unsafe } {
+    let .Some(heard) = TWISTS.find(n) else { return }
+    let still = n.keep()
+    if heard.pinch { tell(n, 7, phase, p, (turned.wider - 1.0).to_f32()) }
+    let m = still.get()
+    if heard.turn && !m.empty() { tell(m, 8, phase, p, turned.degrees.to_f32()) }
+}
+/// A scroll view under the fingers: they went to `scale`, with the content's point `of` between them at `p`.
+fn follow(n: host.Node, ends: bool, scale: f64, of: host.Point, p: host.Point) needs { host.win.All, std.Unsafe } {
+    let .Some(z) = ZOOMS.find(n) else { return }
+    if !ends { put(n, held(scale, z.low, z.high, (z.flags & BOUNCES) != 0), of, p); return }
+    // Past the limits it springs back around where the fingers were.
+    let is = scale_of(n)
+    if is != held(is, z.low, z.high, false) { zoom_to(n, is, content_in(n, p), p, true) }
+}
+
+// ---- The wheel with Ctrl
+
+/// A pinch of the wheel: on what, where on the window, and the timer that ends it.
+@derive(Copy) struct Turning { on: host.Ref, at: host.Point, ends: u64 }
+const TURNING: win.Fixed<Turning> = win.fixed("host.win.touch.zoom.turning")
+
+fn turned() needs { host.win.All, std.Unsafe } {
+    let was = TURNING.get()
+    TURNING.edit({ mut s => s.ends = 0; s.on = NOBODY })
+    let n = was.on.get()
+    if !n.empty() { tell(n, 7, host.P_UP, n.local(was.at), 0.0) }
+}
+
+/// The 16 bits of `v` from `at`, as a signed number.
+fn short(v: i64, at: i64) -> i32 { let s = ((v >> at) & 0xffff).to_i32(); if s >= 0x8000 { s - 0x10000 } else { s } }
+
+fn wheeled(w: host.Window, message: u32, keys: u64, place: i64, mut result: i64) -> bool needs { host.win.All, std.Unsafe } {
+    if message != win.WM_MOUSEWHEEL || (keys & win.MK_CONTROL.to_u64()) == 0 || host.C.VeinMenuOpen() { return false }
+    let p = w.from_screen(win.POINT { x: short(place, 0), y: short(place, 16) })
+    let n = TURNING.get().on.get()
+    let one = if n.empty() { w.under(p) } else { host.NONE }
+    while !one.empty() && n.empty() {
+        // One that does it itself, a map or a canvas.
+        if host.its().drags(one, one.local(p)) == 3 && !host.C.VeinIsScroll(one) { return false }
+        if pinches(one) || user(one) { n = one }
+        one = one.parent()
+    }
+    if n.empty() { return false }
+    result = 0
+    let factor = wheel(short((keys & 0xffff_ffff).to_i64(), 16).to_f64())
+    if !pinches(n) {
+        let place = n.local(p)
+        let of = content_in(n, place)
+        // It does not hear of pinches any more.
+        let .Some(z) = ZOOMS.find(n) else { TURNING.edit({ mut s => s.on = NOBODY }); return false }
+        stop(n)
+        put(n, held(scale_of(n) * factor, z.low, z.high, false), of, place)
+        return true
+    }
+    let begins = TURNING.get().on.get().empty()
+    host.cancel(TURNING.get().ends)
+    let on = n.keep()
+    let ends = host.after(WHEEL_END_MS / 1000.0, 0u32, { _ => turned() })
+    TURNING.edit({ mut s => s.on = on; s.at = p; s.ends = ends })
+    if begins { tell(n, 7, host.P_DOWN, n.local(p), 0.0) }
+    let still = on.get()
+    if !still.empty() { tell(still, 7, host.P_MOVE, still.local(p), (factor - 1.0).to_f32()) }
+    true
+}
+
+// ---- Registering
+
+pub fn load() needs { host.win.All, std.Unsafe } {
+    host.on_facet(112, { _, n, move bytes => heard_pinch(n, bytes) })
+    host.on_facet(113, { _, n, move bytes => heard_turn(n, bytes) })
+    host.on_facet(600, { _, n, move bytes => heard_zoom(n, bytes) })
+    host.on_call("zoom", { _, move args => asked(args) })
+    host.C.VeinHookMessage({ w, message, keys, place, mut result => wheeled(w, message, keys, place, mut result) })
+}
+fn heard_pinch(n: host.Node, bytes: host.Reader) needs { host.win.All, std.Unsafe } {
+    if n.empty() { return }
+    let has = bytes.has()
+    TWISTS.edit(n, { mut s => s.pinch = has })
+    n.set_heeds(has)
+}
+fn heard_turn(n: host.Node, bytes: host.Reader) needs { host.win.All, std.Unsafe } {
+    if n.empty() { return }
+    let has = bytes.has()
+    TWISTS.edit(n, { mut s => s.turn = has })
+    if has { n.set_heeds(true) }
+}
+fn heard_zoom(n: host.Node, bytes: host.Reader) needs { host.win.All, std.Unsafe } {
+    if !n.empty() && host.C.VeinIsScroll(n) { zooming(n, bytes) }
+}
+
+@export("VeinTwisted") pub fn c_twisted(n: host.Node) -> u64 { provide { std.Unsafe } { provide { host.win.All } { twisted(n).raw } } }
+@export("VeinTwist") pub fn c_twist(n: host.Node, phase: u32, move a: host.Point, move b: host.Point) {
+    provide { std.Unsafe } { provide { host.win.All } { twist(n, phase, a, b) } }
+}

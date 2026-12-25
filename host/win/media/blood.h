@@ -28,8 +28,7 @@ void VeinMediaDrop(uint64_t fetch);
 /// `IXAudio2::CreateSourceVoice` for a wave format of any length, at an address; Blood would hand on the first part of it alone.
 /// `told` is an `IXAudio2VoiceCallback`, and what comes back an `IXAudio2SourceVoice` or 0.
 uint64_t VeinMediaVoice(IUnknown *engine, uint64_t format, uint64_t told, int32_t *hr);
-/// `menu::isOpen` and `access::nameOf`.
-bool VeinMenuIsOpen();
+/// `access::nameOf`.
 plain::Reader VeinNameOf(Node *n);
 
 /// Where the user is, in degrees, and within how many meters: `f` hears it on the main thread, never from within this call, each time
