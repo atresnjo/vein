@@ -97,8 +97,9 @@ static void kind(uint32_t request, const std::string &bytes) {
 
 // ---- A canvas drawn into a picture
 
-static Paint &painting() { static auto &p = *new Paint; return p; }
-void onPaint(Paint p) { painting() = std::move(p); }
+/// draw/canvas.blood: draws the operations of a canvas into `d`, whose `dc` belongs to `gfx().d2d` and is not the shared one, `size`
+/// points large. Colors are `argb(color, dark)`; there is no window (`d.window` is null). Without `kept` it waits for pictures.
+extern "C" void VeinArtCanvas(Draw *d, const uint8_t *ops, uint64_t length, plain::Size size, int32_t dark, IUnknown *kept);
 
 static std::string brief(float n) { char s[32]; snprintf(s, sizeof s, "%g", double(n)); return s; }
 static uint32_t beingDrawn;
@@ -116,12 +117,10 @@ static void paint(uint32_t request, Reader r) {
     if (across > SIDE || down > SIDE || across * down > double(WHOLE))
         return reply(request, sys::FAILED, std::to_string(uint64_t(across)) + " × " + std::to_string(uint64_t(down)) + " pixels are more than a picture may have: 16384 a side, " + std::to_string(WHOLE) + " in all");
     if (beingDrawn >= MOST) return reply(request, sys::FAILED, std::to_string(MOST) + " pictures are being drawn already");
-    if (!painting()) { notYet("service picture"); return reply(request, sys::UNSUPPORTED, "canvases cannot be drawn into pictures here yet"); }
     beingDrawn++;
     // The device is the main thread's, and so is the drawing; each has a round of its own, and the files are made elsewhere.
     post([=, ops = std::string(reinterpret_cast<const char *>(r.at), r.at && r.at < r.end ? size_t(r.end - r.at) : 0)] {
-        const auto *at = reinterpret_cast<const uint8_t *>(ops.data());
-        const auto p = drawn({w, h}, scale, [&](Draw &d) { painting()(d, Reader{at, at + ops.size()}, {w, h}, dark); });
+        const auto p = drawn({w, h}, scale, [&](Draw &d) { VeinArtCanvas(&d, reinterpret_cast<const uint8_t *>(ops.data()), ops.size(), {w, h}, dark, nullptr); });
         if (!p) {
             beingDrawn--;
             return reply(request, sys::FAILED, "no memory for " + std::to_string(uint64_t(across)) + " × " + std::to_string(uint64_t(down)) + " pixels");
