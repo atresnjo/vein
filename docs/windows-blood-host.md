@@ -25,8 +25,8 @@ new one. [blood-host.md](blood-host.md) tells the same of the Mac and iOS; what 
 - Two states of the same name (`win.kind`, `win.fixed`, `host.side`) are refused by the build. A lock may have the name of what it guards.
 - `LINE.edit(…)` and `LINE.in_box(…)` change what several threads share. `load` runs before `VeinHookInstead` is asked.
 - `host.apart` is Blood now and ends the host when Windows has no thread for it, as `host.thread` does. `VeinApart` is gone.
-- **Updates and the installation are Blood.** `desktop/registry_win.blood` reads and
-  writes the user's registry; `VeinPackaged`, `VeinStartNext`, `VeinRegOpens` and `VeinIconOfApp` are what they take of `desktop`.
+- **Updates and the installation are Blood.** `desktop/registry.blood` reads and
+  writes the user's registry; `host.win.desktop.app.packaged` and `start_next`, `registry.opens` and `icon.of_app` are what they take of `desktop`.
 - **Requests are Blood.** `host.win.system.http_win.fetch(ask, state, { s, e => … })` gets something from the web and tells it on the UI thread;
   `answer(e.fetch)` is the head, `drop` ends it. `VeinFetch` is gone.
 - **Alerts and printing are Blood.** A dialog of a part's own goes through `host.win.system.dialogs.ask(state, { over, s => … })`: on a thread of
@@ -47,11 +47,14 @@ new one. [blood-host.md](blood-host.md) tells the same of the Mac and iOS; what 
 - **The conversation with the app is Blood**: `host.win.core.loop` has `event`, `at`, `put_away`, `tell`, `environment_changed`, `start`, `use_code`
   and the rest of what `loop.cpp` was. `host.at`, `host.emit`, `host.reply`, `host.on_facet` and the others are as they were. The hooks for
   `exec`, `pickFolder`, `copy`, `watch`, `round`, `coming` and `settled` are its own now, only as `VeinHook…`: `hooks()` has them no more.
-  `Code` is given with `VeinUseCode`, and `VeinStartLoop`, `VeinStarted`, `VeinHandling` and `VeinWhenIdle` are exports. Its messages go on
-  with `host.win.core.loop.handling(true)` before one and `handling(false)` after it.
-- **A `VEIN_LOAD` runs with the `load`s** in `vein_host_load`, no longer before `wWinMain`. Nothing before that may touch the tree,
-  the registry, `hooks()` or a timer.
+  A message is handled between `host.win.core.loop.handling(true)` and `handling(false)`; `vein dev` comes in between with `VeinUseCode`.
+- **A `VEIN_LOAD` runs when the host's Blood is ready**, right before the first `load`, no longer before `wWinMain`. Nothing before that may
+  touch the tree, the registry, `hooks()` or a timer.
 - `win.Two64`, for a field that lies where Blood cannot put it: `hwndParent: win.two64(w.raw)`, and `x.hwndParent.whole()`.
+
+- **The start, the loop and time are Blood**: `core/main.blood` and `core/time.blood`. `host.win.core.main.variable("NAME")` reads the environment and
+  `host.file` finds a path, in place of `VeinVariable` and `VeinFile`; `VeinPost`, `VeinAfter`, `VeinFrames` and the like are exports of theirs.
+- **What only `vein dev` has** is the part `dev`, in `core/use`: `--dev` names it as an app names one in `USES`.
 
 ## What is where
 
@@ -137,14 +140,13 @@ it the call answers `win.MISSING`, a failed `HRESULT`, or 0 for functions with o
 
 ### What the bridge has no name for
 
-It goes through one small function in the part's `blood.h` and `flat.cpp`:
+A GUID that a header makes of braces, as softpub.h does `WINTRUST_ACTION_GENERIC_VERIFY_V2`, is a `const` with the header's numbers:
+`GENERIC_VERIFY_V2` in `update/trust.blood`. The rest goes through one small function in the part's `blood.h` and `flat.cpp`:
 
-- **A constant that a header makes of braces**, as softpub.h does `WINTRUST_ACTION_GENERIC_VERIFY_V2`: a function that gives its address.
-  `VeinTrustAction` in `update/blood.h` is one.
 - **A function that no header declares**, as `RtlGetVersion`: a function that looks it up with `GetProcAddress` and calls it.
 - **A C++ function that takes a `std::function`**: its view takes a plain function with an `IUnknown *data` last, and `data` itself.
   `held<void>(f, data)` in `core/flat.cpp`, or a lambda with a `Com<IUnknown>` of `data`, makes the `std::function` of them and keeps the state for
-  as long as that lives. `VeinAfter` is written so. In Blood `data` is `win.boxed(state)`, released after the call, and the
+  as long as that lives. `VeinAfterCommit` is written so. In Blood `data` is `win.boxed(state)`, released after the call, and the
   function begins with `win.unboxed<T>(box)`.
 - **A helper of yours that takes a closure and hands it to C** is `@inline`. Without that it passes `bin/vein host`, and the build for Windows refuses it.
 
@@ -557,7 +559,6 @@ changes. Two things go through it: what they call, and what they override.
 | The class has | What to do |
 |---|---|
 | only methods to override: `access::Speaks`, `access::Words` | nothing. The bridge is there |
-| methods to override, and another class that calls them: `text::Typed` and `text::Typing` | the other class becomes thin, as below |
 | both in one: `text::Editor`, `board::Held`, `controls::Control` | as below |
 | no methods, only functions: `text::set` | one line each |
 
@@ -672,12 +673,12 @@ fn letters(n: host.Node) -> u32 needs { host.win.All, std.Unsafe } {
 answers `host.C.VeinWordsMake(calls)`, which is kept in the state and given to `VeinWordsFree` in `gone`: it holds the object, and the two would
 never go. They are freed after what runs now, for whoever has them may still ask. The methods of `WordsCalls` get no node, so the object keeps a `host.Ref` to it.
 
-### `text::Typed`
+### What input methods type in
 
-It has only methods to override, and `text::Typing` calls them. So `TypedCalls` is made of `Typed`, and `Typing` is the class that keeps an `Asked`,
-made from the `Typed &` it is given, and the object of Blood: `VeinTypingMake(&asked)`, `VeinTypingFocus`, `VeinTypingChanged`. A `Shown` or a
-`Composed` crosses as a plain struct with addresses and lengths for its texts, good during the call. A node in Blood that is typed in is
-an object with `TypedCalls`, and uses the Blood of `Typing` itself.
+No C++ is typed in any more. A node that is has an object with `host.TypedTextCalls` besides `host.NodeCalls`, and calls `host.win.text.input`: `made`
+gives it a store for its state, `focus`, `changed`, `placed`, `finish` and `renewed` say what happened, and `close` lets go of it in `last`. The store
+does not hold the object, and the methods get no node: the object keeps a `host.Ref` to it. `shown` answers with `input.show`, and
+`type_` reads the parts of a step with `input.clauses`. `host/win/controls/entry.blood` is the smallest of these.
 
 ### `text::set` and other functions
 
@@ -718,7 +719,7 @@ So never keep the offset of a field, or a `Node *` as something else than a `hos
 
 `host/win/drop` shows it whole: `drop.blood` is a window procedure and an object that Windows calls, `promised.blood` reads what other apps
 give and works on a thread of its own, `board.blood` is the clipboard, `formats.blood` what of it needs no Windows and has tests on any
-computer. `blood.h` has the interface that C++ gives too, `drag.h` and `clipboard.h` are what is left for the C++ that uses them.
+computer. `blood.h` has the interface that nodes of other parts give, from which `tools/windows/bind` makes `host.TakesCalls`.
 
 1. Create `X.blood` beside `X.cpp`, with the same functions. Everything of the C++ host it calls is in `host.C` or a method of
    `host.Node`; add what is missing to the part's `blood.h`, and its body to `flat.cpp` beside it. Structs that cross by value are
@@ -757,6 +758,6 @@ Blood already keeps its header with thin functions. The order in the last column
 
 - One part has one owner. Another part's file is changed only for a `blood.h` line, and its owner hears of it.
 - A file moves whole or not at all, and the Gallery works after each.
-- Within a part, begin with files that nobody derives from. `text::Typed`, `text::Editor`, `access::Speaks` and `access::Words` are
+- Within a part, begin with files that nobody derives from. `text::Editor`, `access::Speaks` and `access::Words` are
   derived from in other parts: their headers go when the last of those moved.
 - Nothing is kept in both languages for longer than the header needs.

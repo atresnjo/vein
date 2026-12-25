@@ -13,64 +13,15 @@
 namespace vein {
 class Win;
 
-// ---- main.cpp
+// ---- main.blood and time.blood, through flat_main.cpp
 
 /// Ends the process after saying why, as a trap in Blood does.
 [[noreturn]] void die(const char *format, ...);
-/// Writes to where the log goes, without its "vein: ".
-void sayPlainly(std::string text);
 /// Of the environment, UTF-8; empty when there is none.
 std::string variable(const char *name);
 /// The frame clock draws what asked for it.
 void wakeFrames();
-/// The app's windows are gone, or it was asked to end: asks `mayQuit` first.
-void maybeQuit();
 bool quitting();
-/// Ends the process before it returns: Windows waits for nothing more once it was answered that the session may end.
-[[noreturn]] void quitNow();
-
-// ---- loop.blood; host.h's functions that it has are in flat_loop.cpp
-
-/// The app's Blood as the core calls it. `vein dev` puts itself in between (dev.cpp) with `useCode`; every other build has it as it is.
-struct Code {
-    uint64_t (*open)();
-    /// Both answer ~0 when the app cannot go on: `endTrapped` says why.
-    uint64_t (*send)(uint64_t app, const uint8_t *events, uint64_t length);
-    uint64_t (*take)(uint64_t app, uint8_t *out, uint64_t length);
-    /// The code that knows a job which is asked for now, and that code at work with one, on any thread: what it made, or
-    /// ~0 for nothing.
-    uint64_t (*now)();
-    uint64_t (*work)(uint64_t code, const uint8_t *said, uint64_t length);
-    /// Events are heard again after a trap, so what they name has to stay.
-    bool kept;
-};
-}
-extern "C" {
-void VeinUseCode(uint64_t (*open)(), uint64_t (*send)(uint64_t, const uint8_t *, uint64_t), uint64_t (*take)(uint64_t, uint8_t *, uint64_t), uint64_t (*now)(),
-                 uint64_t (*work)(uint64_t, const uint8_t *, uint64_t), bool kept);
-void VeinEndTrapped();
-void VeinStartLoop();
-bool VeinStarted();
-void VeinHandling(bool on);
-uint64_t VeinNowMs();
-int32_t VeinZoneMinutes();
-}
-namespace vein {
-inline void useCode(const Code &c) { VeinUseCode(c.open, c.send, c.take, c.now, c.work, c.kept); }
-/// Ends the process with why the app's code stopped.
-[[noreturn]] inline void endTrapped() { VeinEndTrapped(); std::abort(); }
-
-/// Opens the app and tells it where it is; a window is there already.
-inline void startLoop() { VeinStartLoop(); }
-inline bool started() { return VeinStarted(); }
-/// A message of a window, or something posted, is being handled for as long as this lives. Nodes that left are destroyed only
-/// when none is: what told Blood of a press may be such a node itself, and is still at work.
-struct Handling { Handling() { VeinHandling(true); } ~Handling() { VeinHandling(false); } };
-/// The same for something else that a message may still be at work with, a window.
-void whenIdle(std::function<void()> f);
-/// Milliseconds since 1970, or VEIN_NOW_MS.
-inline uint64_t nowMs() { return VeinNowMs(); }
-inline int32_t zoneMinutes() { return VeinZoneMinutes(); }
 
 // ---- script.blood
 
@@ -90,13 +41,6 @@ vein::Node *VeinHit(vein::Node *n, float x, float y);
 namespace vein {
 /// The node a press at `p` (in the points of `n`'s parent) belongs to, `n` or one in it.
 inline Node *hit(Node &n, Point p) { return VeinHit(&n, p.x, p.y); }
-
-// ---- draw.blood; host.h's functions for devices and drawing are in flat_draw.cpp
-
-extern "C" {
-void VeinStartDevices();
-}
-inline void startDevices() { VeinStartDevices(); }
 
 // ---- paint.blood
 
@@ -139,6 +83,8 @@ public:
     void moved() { VeinPaintMoved(code.Get()); }
     void drop() { VeinPaintDrop(code.Get()); }
     IDCompositionVisual *above() const { return VeinPaintAbove(code.Get()); }
+    /// The object of paint.blood, lent: window.blood calls it.
+    IUnknown *object() const { return code.Get(); }
     bool wantsGlass = false; // a node in it shows the system's backdrop
 
 private:
@@ -162,24 +108,26 @@ struct Working {
 /// Something new shows in it.
 inline void windowDrew(Window &w) { frameShown(); VeinMonitorDrew(&w); }
 
-// ---- window.cpp
+// ---- window.blood. flat_window.cpp has host.h's functions for windows and panels, and what Blood asks of a `Win`.
 
-void startWindows();
-/// Makes the app's first window and shows it, once Blood has drawn into it.
-void openMain();
-void showMain();
+}
+extern "C" {
+void VeinWindowsCommitted();
+void VeinSetTitle(const char *text, uint64_t length);
+void VeinTitleBarsFollow();
+void VeinWindowNodeGone(vein::Node *n);
+}
+namespace vein {
 /// Windows changed in this batch: shows new ones, takes up their sizes.
-void windowsCommitted();
-/// Draws the windows that asked. Answers whether one did.
-bool drawWindows();
-void redrawAll();
+inline void windowsCommitted() { VeinWindowsCommitted(); }
 Win *mainWindow();
 /// What Blood is told of where it is.
 std::string environment();
-void setTitle(std::string_view title);
-void closeAll();
+inline void setTitle(std::string_view title) { VeinSetTitle(title.data(), title.size()); }
 /// Title bars are light or dark as the app is.
-void titleBarsFollow();
+inline void titleBarsFollow() { VeinTitleBarsFollow(); }
+/// `n` leaves for good: what it said of its window goes with it.
+inline void windowGone(Node &n) { VeinWindowNodeGone(&n); }
 
 // ---- pointer.blood: below, once `Win` is there
 

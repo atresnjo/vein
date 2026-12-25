@@ -7,9 +7,6 @@ namespace vein {
 
 // ---- What loop.blood has, for the C++
 
-static auto &loads() { static auto &all = *new std::vector<void (*)()>; return all; }
-Loader::Loader(void (*f)()) { loads().push_back(f); }
-
 void onFacet(uint32_t id, FacetFn fn) {
     VeinOnFacetHeld(id, [](uint32_t slot, Node *n, plain::Reader r, void *f) { (*static_cast<FacetFn *>(f))(slot, n, r); }, new FacetFn(std::move(fn)));
 }
@@ -54,7 +51,6 @@ void onSource(std::string_view name, SourceFn fn) {
     }, Held::run, new SourceFn(std::move(fn)));
 }
 void afterCommit(std::function<void()> fn) { VeinAfterCommit(Held::run, held(std::move(fn)).Get()); }
-void whenIdle(std::function<void()> fn) { VeinWhenIdle(Held::run, held(std::move(fn)).Get()); }
 
 bool tell(std::string_view service, std::string_view args) { return VeinTell(service.data(), service.size(), reinterpret_cast<const uint8_t *>(args.data()), args.size()); }
 void reply(uint32_t request, int32_t status, std::string_view body) { VeinReply(request, status, reinterpret_cast<const uint8_t *>(body.data()), body.size()); }
@@ -87,15 +83,9 @@ void Node::undecorate(Extra *d) {
 using namespace vein;
 
 extern "C" {
-void VeinLoads() { for (auto f : loads()) f(); }
-Node *VeinNodeNew() { return new Node; }
 void VeinNodeDelete(Node *n) { delete n; }
 void VeinNodePutChild(Node *n, uint32_t at, Node *child) { n->children.insert(n->children.begin() + at, child); }
 void VeinNodeTakeChild(Node *n, Node *child) { auto &all = n->children; all.erase(std::remove(all.begin(), all.end(), child), all.end()); }
 void VeinNodeSetChildren(Node *n, const uint64_t *all, uint64_t count) { auto *first = reinterpret_cast<Node *const *>(all); n->children.assign(first, first + count); }
 void VeinExtrasGone(Node *n) { for (size_t i = 0; i < n->extras.size(); i++) n->extras[i].second->gone(*n); }
-void VeinWinLeft(Window *w, Node *n) { Win *one = static_cast<Win *>(w); one->painter.left(*n); one->wake(); }
-plain::Reader VeinEnvironment() { return lend(environment()); }
-void VeinSetTitle(const char *title, uint64_t length) { setTitle({title, size_t(length)}); }
-void VeinWindowsCommitted() { windowsCommitted(); }
 }
