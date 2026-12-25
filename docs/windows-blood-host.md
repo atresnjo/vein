@@ -25,7 +25,7 @@ new one. [blood-host.md](blood-host.md) tells the same of the Mac and iOS; what 
 - Two states of the same name (`win.kind`, `win.fixed`, `host.side`) are refused by the build. A lock may have the name of what it guards.
 - `LINE.edit(…)` and `LINE.in_box(…)` change what several threads share. `load` runs before `VeinHookInstead` is asked.
 - `host.apart` is Blood now and ends the host when Windows has no thread for it, as `host.thread` does. `VeinApart` is gone.
-- **Updates and the installation are Blood.** `desktop/registry_win.blood` reads and
+- **Updates and the installation are Blood.** `desktop/registry.blood` reads and
   writes the user's registry; `VeinPackaged`, `VeinStartNext`, `VeinRegOpens` and `VeinIconOfApp` are what they take of `desktop`.
 - **Requests are Blood.** `host.win.system.http_win.fetch(ask, state, { s, e => … })` gets something from the web and tells it on the UI thread;
   `answer(e.fetch)` is the head, `drop` ends it. `VeinFetch` is gone.
