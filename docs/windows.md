@@ -84,7 +84,7 @@ Every `.cpp` in `host/win/*/` is compiled into the app. A file names the librari
 | `host/win/drop/` | `clipboard.h`: the clipboard and what a drag carries, in every format; `drag.h`: drops, and dragging out |
 | `host/win/media/` | `media.h`: media views by their key, addresses, what the user allows, pictures loaded in the background; `sound.blood`: short sounds and the voice; `mobile.blood`: "not supported"; `use/`: web, video, map, camera, recorder, dictation, the place |
 | `host/win/motion/` | `motion.h`: curves, springs, a number on its way (`clock.blood`), exits, scroll views by their id, drags that are followed |
-| `host/win/controls/` | In Blood: `look.blood` and `paint.blood`, Windows 11's look (colors, shapes, words, glyphs), for every part that draws one; `control.blood`: what all controls do alike; `button.blood`, `menus.blood`: buttons, and menus at a control; `flyout.blood`: a panel beside a control. In C++ `entry.h`: a line that is typed in, inside a control |
+| `host/win/controls/` | In Blood: `look.blood` and `paint.blood`, Windows 11's look (colors, shapes, words, glyphs), for every part that draws one; `control.blood`: what all controls do alike; `button.blood`, `menus.blood`: buttons, and menus at a control; `flyout.blood`: a panel beside a control. `entry.blood`: a line that is typed in, inside a control |
 | `host/win/nav/` | In Blood: `room.blood`, what pages, tabs and columns share; `stack.blood`, `tabs.blood`, `split.blood`, `toolbar.blood` |
 | `host/win/term/` | `launch.h`: starting programs that end with the app; `process.cpp`: what they write and read; `rows.h`: a terminal's rows and how they are drawn; `term.cpp`: the terminal |
 | `host/win/code/` | The code editor: `sheet.h`, its text, rows and places; `laid.cpp`, the letters of a row; `ink.cpp`, drawing; `code.cpp`, the node. `diff.cpp`: selecting in a diff view |
@@ -637,7 +637,7 @@ What other parts build on, all in `host/win/controls/`:
 - **Words**: `Label` for a short text, `Caption` for a symbol with words, as `title_of` reads them; `glyph` for Windows' own symbols.
 - **Menus** (`menus.blood`): `entries` reads a menu that the app wrote, `open` opens it at a control.
 - **Panels** (`flyout.blood`): one at a time, for what is no menu. The keyboard stays with the control, and its keys go to the panel first.
-- **Typing** (`entry.h`, C++ until text's `Editor` and `Typing` are Blood): an `Entry` is a line in a control, with input methods, undo and the clipboard; the control hands its events on.
+- **Typing** (`entry.blood`): a line in a control, with input methods, undo and the clipboard; the control hands its events on.
 
 The core has for it, and for others: `contrast()` and `contrastColor`, `textScale()`, `hooks().unused` (a key that nothing took: Return for the
 main button), and `seat` (a slot for a node of the host's own, so that it lies among Blood's and not above them). In a contrast theme a box
