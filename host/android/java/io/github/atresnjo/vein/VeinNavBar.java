@@ -179,8 +179,11 @@ final class VeinNavBar {
                     it.setActionView(sv);
                     boolean always = (i.flags & VeinNavItem.ALWAYS) != 0;
                     it.setShowAsAction(always ? MenuItem.SHOW_AS_ACTION_ALWAYS : MenuItem.SHOW_AS_ACTION_IF_ROOM | MenuItem.SHOW_AS_ACTION_COLLAPSE_ACTION_VIEW);
+                    boolean typing = sv.hasFocus();
                     if (always) sv.setIconified(false);
                     else if (!i.title.isEmpty()) it.expandActionView();
+                    // Both take the focus and bring up the keyboard; a field that is only shown open leaves them be.
+                    if (!typing) sv.clearFocus();
                     break;
                 }
                 default: break; // room between items, and the Mac's sidebar items
@@ -298,8 +301,10 @@ final class VeinNavBar {
                     case VeinNavItem.SEGMENTS: v = segments(c, i); lp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, VeinNav.dp(40)); break;
                     case VeinNavItem.SEARCH: {
                         SearchView sv = search(i);
+                        boolean typing = sv.hasFocus();
                         if (sv.getParent() instanceof ViewGroup) ((ViewGroup) sv.getParent()).removeView(sv);
                         sv.setIconified(false);
+                        if (!typing) sv.clearFocus(); // as above: open, without the keyboard
                         v = sv;
                         lp = new LinearLayout.LayoutParams(0, VeinNav.dp(48), 1);
                         break;
