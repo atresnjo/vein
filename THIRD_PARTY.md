@@ -46,7 +46,7 @@ They were translated and changed: to Blood, and for the Windows host to C++. The
 `host/win/media/use/video_screen.blood`, `host/win/media/use/web.blood`, `host/win/media/use/web_going.blood`,
 `host/win/media/use/web_files.blood`, `host/win/media/use/web_input.blood`,
 `host/win/term/launch_win.blood`, `host/win/term/process_pipe.blood`, `host/win/term/process_win.blood`,
-`host/win/update/swap.h`, `host/win/desktop/launch.blood`, `host/win/desktop/registry.blood`, `host/win/desktop/status.blood`,
+`host/win/desktop/launch.blood`, `host/win/desktop/registry.blood`, `host/win/desktop/registry_win.blood`, `host/win/desktop/status.blood`,
 `host/win/desktop/hotkey.blood`, `host/win/desktop/icon.blood`, `host/win/system/notices.blood`, `host/win/system/notices_plan.blood`, `host/win/system/notices_win.blood`,
 `host/win/system/dialogs_share.blood`, `host/win/update/swap.blood`, `host/win/update/swap_win.blood`.
 

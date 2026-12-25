@@ -1,0 +1,443 @@
+/// The updater's work, as desktop/update.blood asks for it: fetching the feed, downloading, and replacing the app. The app's Blood
+/// checks the signature of the feed; the feed names the archive by its SHA-256; and what is in the archive has to be this app, in
+/// the version the feed says, by the maker of the one that runs. Only then anything is put in its place.
+/// What is decided is in fetch.blood, archive.blood and swap.blood.
+namespace host.win.update.update_win
+
+const ON_UPDATE: u32 = 3309
+const GONE_WRONG: i32 = 1
+const STOPPED: i32 = 2
+
+/// The slot of `update progress`, 0 when nobody listens.
+const LISTENING: win.Fixed<u32> = win.fixed("host.win.update.listening")
+
+pub fn load() needs { host.win.All, std.Unsafe } {
+    host.on_source("update progress", { slot, move _ => LISTENING.set(slot); slot }, { slot => if LISTENING.get() == slot { LISTENING.set(0) } })
+    host.on_call("update check", { request, move args => let r = args; check(request, r.str()) })
+    host.on_call("update download", { request, move args => download(request, args) })
+    host.on_call("update stop", { _, move _ => end(LOADING.get().turn, STOPPED, "") })
+    host.on_call("update install", { request, move args => install(request, args) })
+    host.at_launch({ => begun(); true })
+    host.at_end({ => put_waiting() })
+}
+fn answer(request: u32, status: i32, words: str) needs { host.win.All } { host.reply(request, status, host.of(words)[..]) }
+fn tongue() -> u64 needs { host.win.All, std.Unsafe } { host.C.VeinSpeaksIn().to_u64() }
+fn program() -> str needs { host.win.All, std.Unsafe } { host.win.desktop.common.program() }
+fn program_folder() -> str needs { host.win.All, std.Unsafe } { host.win.system.files.folder_of(program()) }
+fn deep(path: str) -> win.Wide { win.w(host.win.system.files.long(path)) }
+fn is_open(f: win.HANDLE) -> bool { f.raw != 0 && f != win.INVALID_HANDLE_VALUE }
+fn close(f: win.HANDLE) needs { host.win.All, std.Unsafe } { if is_open(f) { let _ = win.CloseHandle(f) } }
+
+// ---- Addresses and files
+
+fn updates() -> str needs { host.win.All, std.Unsafe } { "${host.cache_folder()}\\updates" }
+fn archive_of(sha: str) -> str needs { host.win.All, std.Unsafe } { "${updates()}\\${sha}" }
+
+/// The file, open, when it has `size` bytes, or that is 0, and that SHA-256; none otherwise. Off the main thread, for it may be
+/// large. Nobody else writes to it while it is open.
+fn matching(path: str, sha: str, size: u64) -> win.HANDLE needs { host.win.All, std.Unsafe } {
+    let f = win.CreateFileW(deep(path), win.GENERIC_READ, win.FILE_SHARE_READ, 0, win.OPEN_EXISTING, win.FILE_FLAG_SEQUENTIAL_SCAN, win.HANDLE { raw: 0 })
+    if !is_open(f) { return win.HANDLE { raw: 0 } }
+    let n = win.LARGE_INTEGER {}
+    if win.GetFileSizeEx(f, mut n) != 0 && (size == 0 || n.QuadPart.to_u64() == size) {
+        if host.win.update.fetch.matches(digest(f)[..], n.QuadPart.to_u64(), sha, size) { return f }
+    }
+    close(f)
+    win.HANDLE { raw: 0 }
+}
+fn matches(path: str, sha: str, size: u64) -> bool needs { host.win.All, std.Unsafe } {
+    let f = matching(path, sha, size)
+    close(f)
+    is_open(f)
+}
+/// The SHA-256 of all that is in it, made by Windows; empty when that fails.
+fn digest(f: win.HANDLE) -> Vec<u8> needs { host.win.All, std.Unsafe } {
+    let hash: u64 = 0
+    if win.BCryptCreateHash(win.BCRYPT_SHA256_ALG_HANDLE, mut hash, 0, 0, .None, 0, 0) < 0 { return [] }
+    let size: u32 = 1 << 20
+    let room = win.Rt.calloc(size.to_u64(), 1)
+    let n = win.cell(0u32)
+    let ok = room != 0
+    while ok {
+        ok = win.ReadFile(f, room, size, n.at(), 0) != 0
+        if !ok || n.get() == 0 { break }
+        ok = win.BCryptHashData(hash, room, n.get(), 0) >= 0
+    }
+    let sum: Vec<u8> = Vec.filled(32, 0u8)
+    ok = win.BCryptFinishHash(hash, mut sum[..], 32, 0) >= 0 && ok
+    let _ = win.BCryptDestroyHash(hash)
+    n.release()
+    win.Rt.free(room)
+    if ok { sum } else { [] }
+}
+/// Whether the app's files can be replaced by the user who runs it.
+fn replaceable() -> bool needs { host.win.All, std.Unsafe } {
+    if host.C.VeinPackaged() { return false }
+    let at = "${program_folder()}\\${host.win.update.swap.trial(win.GetCurrentProcessId())}"
+    let f = win.CreateFileW(deep(at), win.GENERIC_WRITE | win.DELETE, 0, 0, win.CREATE_ALWAYS, win.FILE_FLAG_DELETE_ON_CLOSE | win.FILE_ATTRIBUTE_HIDDEN, win.HANDLE { raw: 0 })
+    close(f)
+    is_open(f)
+}
+
+// ---- The feed
+
+/// The two files of one check: the feed, and its signature.
+@derive(Copy) struct Checking { request: u32, left: u32, feed: win.Text, signature: win.Text, wrong: win.Text }
+/// One of them on its way, after so many redirects.
+@derive(Copy) struct Getting { check: win.Strong<win.IUnknown>, signature: bool, at: win.Text, hops: u32 }
+
+fn check(request: u32, feed: str) needs { host.win.All, std.Unsafe } {
+    let .Some(at) = host.win.update.fetch.address(feed) else { return answer(request, GONE_WRONG, host.win.update.fetch.FEED_UNSAFE) }
+    let beside = at.clone()
+    beside.path = host.win.update.fetch.signature_path(at.path)
+    let none = win.kept("")
+    let both = win.boxed(Checking { request, left: 2, feed: none, signature: none, wrong: none })
+    defer both.release()
+    get(Getting { check: win.strong(both.it()), signature: false, at: win.kept(at.whole()), hops: 0 })
+    get(Getting { check: win.strong(both.it()), signature: true, at: win.kept(beside.whole()), hops: 0 })
+}
+fn get(g: Getting) needs { host.win.All, std.Unsafe } {
+    let headers = host.bytes()
+    headers.u32(1); headers.str("Cache-Control"); headers.str("no-cache")
+    let box = win.boxed(g)
+    defer box.release()
+    let why = host.Reader { at: 0, end: 0 }
+    let on = host.C.VeinFetch(host.of(g.at.get()), headers.all(), 30000, true, { what, move with, _, _, box => got(win.unboxed<Getting>(box), what, with) }, box.it(), mut why)
+    if on == 0 { missed(g, why.rest()) }
+}
+fn got(g: Getting, what: u32, with: host.Reader) needs { host.win.All, std.Unsafe } {
+    if what == host.FETCH_FAILED { return missed(g, with.rest()) }
+    if what != host.FETCH_END { return }
+    let r = with
+    let status = r.u32()
+    let link = r.str()
+    if host.win.update.fetch.onward(g.at.get(), status, link, g.hops) is .Some(to) {
+        return get(Getting { check: g.check, signature: g.signature, at: win.kept(to), hops: g.hops + 1 })
+    }
+    if status != 200 { return missed(g, host.win.update.fetch.feed_answered(g.signature, status)) }
+    let body = win.kept_bytes(r.data()[..])
+    checked(g.check.get(), win.in_box(g.check.get(), { mut c: Checking => if g.signature { c.signature = body } else { c.feed = body }; c.left -= 1; c }))
+}
+fn missed(g: Getting, why: str) needs { host.win.All, std.Unsafe } {
+    let words = win.kept(why)
+    checked(g.check.get(), win.in_box(g.check.get(), { mut c: Checking => c.wrong = words; c.left -= 1; c }))
+}
+fn checked(box: win.IUnknown, c: Checking) needs { host.win.All, std.Unsafe } {
+    if c.left > 0 { return }
+    if !c.wrong.empty() { return answer(c.request, GONE_WRONG, c.wrong.get()) }
+    host.work(c, { c =>
+        let may = replaceable()
+        let b = host.bytes()
+        b.data(c.feed.bytes()[..])
+        b.data(c.signature.bytes()[..])
+        b.str(host.app_id())
+        let version = host.C.VeinAppText(host.APP_VERSION).rest()
+        b.str(if version == "" { "0" } else { version })
+        b.str(host.win.update.fetch.platform(host.C.VeinIsArm()))
+        b.u32(if may { 1 } else { 0 })
+        host.later(Checking { request: c.request, left: 0, feed: win.kept_bytes(b.all()), signature: c.signature, wrong: c.wrong }, { c => host.reply(c.request, 0, c.feed.bytes()[..]) })
+    })
+}
+
+// ---- Downloading
+
+/// The one download there is, which goes on where it stopped: after a dropped connection, and also after the app quit. Each has a
+/// turn of its own, so that what comes late for one that ended does nothing.
+@derive(Copy) struct Loading {
+    turn: u64, on: bool, request: u32,
+    from: win.Text, sha: win.Text, size: u64,
+    done: u64, // bytes that are there
+    fetch: u64, file: win.HANDLE, timer: u64,
+    told: f64, // when progress was told last
+    tries: u32, again: bool,
+}
+const LOADING: win.Fixed<Loading> = win.fixed("host.win.update.loading")
+/// The download `turn` asking for `at`, after so many redirects.
+@derive(Copy) struct Asking { turn: u64, at: win.Text, hops: u32 }
+/// Work with its file, off the main thread, and what came of it.
+@derive(Copy) struct Work { turn: u64, sha: win.Text, size: u64, tongue: u64 }
+@derive(Copy) struct Worked { turn: u64, ok: bool, wrong: win.Text }
+
+fn runs(turn: u64) -> bool needs { host.win.All, std.Unsafe } { let s = LOADING.get(); s.on && s.turn == turn }
+
+fn download(request: u32, args: host.Reader) needs { host.win.All, std.Unsafe } {
+    end(LOADING.get().turn, STOPPED, "")
+    let r = args
+    let from = host.win.update.fetch.address(r.str())
+    let sha = host.win.system.address.lower(r.str())
+    let size = r.u64()
+    let .Some(at) = from else { return answer(request, GONE_WRONG, host.win.update.fetch.DOWNLOAD_UNSAFE) }
+    if !host.win.update.fetch.is_sum(sha) { return answer(request, GONE_WRONG, host.win.update.fetch.DOWNLOAD_UNSAFE) }
+    let (address, sum) = (win.kept(at.whole()), win.kept(sha))
+    let turn = LOADING.edit({ mut s =>
+        s = Loading { turn: s.turn + 1, on: true, request, from: address, sha: sum, size, done: 0, fetch: 0, file: win.HANDLE { raw: 0 }, timer: 0, told: 0.0, tries: 0, again: false }
+        s.turn
+    })
+    let _ = host.win.system.files.make_folder(updates())
+    host.win.system.files.disk(Work { turn, sha: sum, size, tongue: 0 }, { w =>
+        let sha = w.sha.get()
+        host.later(Worked { turn: w.turn, ok: matches(archive_of(sha), sha, w.size), wrong: win.kept("") }, { w => looked(w) })
+    })
+}
+/// Whether it was there already.
+fn looked(w: Worked) needs { host.win.All, std.Unsafe } {
+    if w.ok { end(w.turn, 0, "") } else if runs(w.turn) { go(Asking { turn: w.turn, at: LOADING.get().from, hops: 0 }) }
+}
+fn part_of(sha: str) -> str needs { host.win.All, std.Unsafe } { "${archive_of(sha)}.part" }
+
+fn go(a: Asking) needs { host.win.All, std.Unsafe } {
+    if !runs(a.turn) { return }
+    let s = LOADING.get()
+    close(s.file)
+    LOADING.edit({ mut s => s.file = win.HANDLE { raw: 0 }; s.timer = 0 })
+    let f = win.CreateFileW(deep(part_of(s.sha.get())), win.GENERIC_WRITE, win.FILE_SHARE_READ, 0, win.OPEN_ALWAYS, win.FILE_ATTRIBUTE_NORMAL, win.HANDLE { raw: 0 })
+    if !is_open(f) { return end(a.turn, GONE_WRONG, host.win.system.files.words(win.GetLastError())) }
+    LOADING.edit({ mut s => s.file = f })
+    let place = win.cell(win.LARGE_INTEGER {})
+    defer place.release()
+    if win.SetFilePointerEx(f, win.LARGE_INTEGER {}, place.at(), win.FILE_END) == 0 { return end(a.turn, GONE_WRONG, host.win.system.files.words(win.GetLastError())) }
+    let done = place.get().QuadPart.to_u64()
+    LOADING.edit({ mut s => s.done = done })
+    if s.size != 0 && done >= s.size { return finish(a.turn) }
+    LOADING.edit({ mut s => s.again = false })
+    let headers = host.bytes()
+    if host.win.update.fetch.range(done) is .Some(rest) { headers.u32(1); headers.str("Range"); headers.str(rest) } else { headers.u32(0) }
+    let box = win.boxed(a)
+    defer box.release()
+    let why = host.Reader { at: 0, end: 0 }
+    let on = host.C.VeinFetch(host.of(a.at.get()), headers.all(), 60000, false, { what, move with, got, all, box => heard(win.unboxed<Asking>(box), what, with, got, all) }, box.it(), mut why)
+    if on == 0 { return end(a.turn, GONE_WRONG, why.rest()) }
+    LOADING.edit({ mut s => s.fetch = on })
+}
+fn heard(a: Asking, what: u32, with: host.Reader, got: u64, all: u64) needs { host.win.All, std.Unsafe } {
+    if !runs(a.turn) { return }
+    if what == host.FETCH_HEAD { headed(a, with) }
+    else if what == host.FETCH_PART { came(a.turn, with, got, all) }
+    else if what == host.FETCH_FAILED { failed(a.turn, with.rest()) }
+    else { finish(a.turn) }
+}
+/// Without the fetch that is on now.
+fn leave() needs { host.win.All, std.Unsafe } {
+    let f = LOADING.edit({ mut s => let f = s.fetch; s.fetch = 0; f })
+    if f != 0 { host.C.VeinFetchDrop(f) }
+}
+fn headed(a: Asking, with: host.Reader) needs { host.win.All, std.Unsafe } {
+    let r = with
+    let status = r.u32()
+    if host.win.update.fetch.onward(a.at.get(), status, r.str(), a.hops) is .Some(to) {
+        leave()
+        host.later(Asking { turn: a.turn, at: win.kept(to), hops: a.hops + 1 }, { a => go(a) })
+        return
+    }
+    let how = host.win.update.fetch.head(status)
+    if how == .All || how == .Anew { // from the start
+        let f = LOADING.get().file
+        let _ = win.SetFilePointerEx(f, win.LARGE_INTEGER {}, 0, win.FILE_BEGIN)
+        let _ = win.SetEndOfFile(f)
+        LOADING.edit({ mut s => s.done = 0 })
+    }
+    if how == .All || how == .Rest { return }
+    leave()
+    if how == .Fails { return end(a.turn, GONE_WRONG, host.win.update.words.answered(tongue(), status)) }
+    LOADING.edit({ mut s => s.again = true })
+    failed(a.turn, "")
+}
+fn came(turn: u64, with: host.Reader, got: u64, all: u64) needs { host.win.All, std.Unsafe } {
+    let s = LOADING.get()
+    if s.fetch == 0 { return }
+    let size = with.end - with.at
+    let n = win.cell(0u32)
+    defer n.release()
+    if win.WriteFile(s.file, with.at, size.to_u32(), n.at(), 0) == 0 || n.get().to_u64() != size { return end(turn, GONE_WRONG, host.win.system.files.words(win.GetLastError())) }
+    let done = s.done + size
+    LOADING.edit({ mut s => s.done = done; if size > 0 { s.tries = 0 } })
+    if s.size != 0 && done > s.size { leave(); return finish(turn) }
+    let now = host.now()
+    if now - s.told <= 100.0 { return }
+    LOADING.edit({ mut s => s.told = now })
+    tell(done, host.win.update.fetch.total(s.size, done, got, all))
+}
+/// It is tried again, a little later each time, unless that failed too often.
+fn failed(turn: u64, words: str) needs { host.win.All, std.Unsafe } {
+    let s = LOADING.edit({ mut s => s.fetch = 0; s.tries += 1; s })
+    let .Some(wait) = host.win.update.fetch.pause(s.tries) else {
+        return end(turn, GONE_WRONG, if s.again { host.win.update.words.say(host.win.update.words.SILENT, tongue(), "") } else { words.clone() })
+    }
+    let timer = host.after(wait.to_f64() / 1000.0, turn, { turn => if runs(turn) { go(Asking { turn, at: LOADING.get().from, hops: 0 }) } })
+    LOADING.edit({ mut s => s.timer = timer })
+}
+/// It comes last in a function: the app may stop the download when it hears that.
+fn tell(done: u64, all: u64) needs { host.win.All, std.Unsafe } {
+    let slot = LISTENING.get()
+    if slot == 0 { return }
+    let b = host.bytes()
+    b.u64(done); b.u64(all)
+    host.emit(slot, ON_UPDATE, 0.0, b.all())
+}
+/// All of it is there: what it is decides whether it is kept.
+fn finish(turn: u64) needs { host.win.All, std.Unsafe } {
+    let s = LOADING.edit({ mut s => let was = s; s.fetch = 0; s.file = win.HANDLE { raw: 0 }; was })
+    close(s.file)
+    host.win.system.files.disk(Work { turn, sha: s.sha, size: s.size, tongue: tongue() }, { w =>
+        let wrong = win.kept(settled(w.sha.get(), w.size, w.tongue))
+        host.later(Worked { turn: w.turn, ok: wrong.empty(), wrong }, { w => end(w.turn, if w.ok { 0 } else { GONE_WRONG }, w.wrong.get()) })
+    })
+    tell(s.done, s.done)
+}
+/// Gives the part its name when it is what the feed describes, else takes it away. What is wrong, or "".
+fn settled(sha: str, size: u64, tongue: u64) -> str needs { host.win.All, std.Unsafe } {
+    let at = part_of(sha)
+    if !matches(at, sha, size) {
+        let _ = win.DeleteFileW(deep(at))
+        return host.win.update.words.say(host.win.update.words.OTHER_FILE, tongue, "")
+    }
+    let e = host.C.VeinMoveOver(host.of(at), host.of(archive_of(sha)))
+    if e == 0 { "" } else { host.win.system.files.words(e) }
+}
+/// Ends the download `turn`, unless it ended already.
+fn end(turn: u64, status: i32, words: str) needs { host.win.All, std.Unsafe } {
+    if !runs(turn) { return }
+    let s = LOADING.edit({ mut s => let was = s; s.on = false; s.timer = 0; s.file = win.HANDLE { raw: 0 }; was })
+    host.cancel(s.timer)
+    leave()
+    close(s.file)
+    answer(s.request, status, words)
+}
+
+// ---- Installing
+
+/// An update that was unpacked and found right: what is in `fresh` takes the app's place, by way of the workshop `shop`. `wrong`
+/// says why there is none.
+struct Prepared { shop: str = "", fresh: str = "", wrong: str = "" }
+/// The same for the main thread, with what was asked.
+@derive(Copy) struct Ready { request: u32, sha: win.Text, at_quit: bool, shop: win.Text, fresh: win.Text, wrong: win.Text }
+@derive(Copy) struct Installing { request: u32, sha: win.Text, size: u64, version: win.Text, at_quit: bool, tongue: u64 }
+const BUSY: win.Fixed<bool> = win.fixed("host.win.update.busy")
+/// Where the update lies that takes the app's place as it quits; none when `shop` is empty.
+@derive(Copy) struct Waiting { shop: win.Text, fresh: win.Text }
+const WAITING: win.Fixed<Waiting> = win.fixed("host.win.update.waiting")
+
+fn install(request: u32, args: host.Reader) needs { host.win.All, std.Unsafe } {
+    let r = args
+    let sha = win.kept(host.win.system.address.lower(r.str()))
+    let size = r.u64()
+    let version = win.kept(r.str())
+    let at_quit = r.flag()
+    if BUSY.get() { return answer(request, GONE_WRONG, host.win.update.fetch.INSTALLING) }
+    BUSY.set(true)
+    let before = take_waiting()
+    if !before.shop.empty() { let _ = host.win.update.swap_win.erase(before.shop.get()) }
+    host.apart(Installing { request, sha, size, version, at_quit, tongue: tongue() }, { i =>
+        let r = if host.C.VeinPackaged() { Prepared { wrong: host.win.update.fetch.PACKAGED } } else { prepare(i.sha.get(), i.size, i.version.get(), i.tongue) }
+        if r.wrong != "" && r.shop != "" { let _ = host.win.update.swap_win.erase(r.shop) }
+        host.later(Ready { request: i.request, sha: i.sha, at_quit: i.at_quit, shop: win.kept(r.shop), fresh: win.kept(r.fresh), wrong: win.kept(r.wrong) }, { r => prepared(r) })
+    })
+}
+fn take_waiting() -> Waiting needs { host.win.All, std.Unsafe } {
+    let none = win.kept("")
+    WAITING.edit({ mut w => let was = w; w = Waiting { shop: none, fresh: none }; was })
+}
+
+/// Unpacks the archive in a workshop and looks at everything about it, in this order. Nothing of the app is touched.
+fn prepare(sha: str, size: u64, version: str, tongue: u64) -> Prepared needs { host.win.All, std.Unsafe } {
+    let shop = host.win.update.swap_win.workshop(program_folder()) catch { host.win.update.swap_win.Lost { code } => return Prepared { wrong: host.win.system.files.words(code) } }
+    let fresh = unpacked(shop, sha, size) catch { Refused { why } => return Prepared { shop, wrong: why.words(tongue) } }
+    let found = looked_at(fresh, version) catch { Refused { why } => return Prepared { shop, wrong: why.words(tongue) } }
+    // Shortcuts and Windows know the one that runs by its name.
+    if host.win.update.archive.renamed(found, host.win.system.files.name_of(program())) is .Some(ours) {
+        if win.MoveFileExW(deep("${fresh}\\${found}"), deep("${fresh}\\${ours}"), 0) == 0 { return Prepared { shop, wrong: host.win.system.files.words(win.GetLastError()) } }
+    }
+    Prepared { shop, fresh }
+}
+struct Refused { why: host.win.update.archive.Refusal }
+/// The folder of the app in what was unpacked.
+fn unpacked(shop: str, sha: str, size: u64) -> str needs { host.win.All, std.Unsafe } fails { Refused } {
+    // The one that is unpacked is the one that is looked at: nobody writes to it in between.
+    let copy = "${shop}\\${host.win.update.swap.ARCHIVE}"
+    if win.CopyFileW(deep(archive_of(sha)), deep(copy), 1) == 0 { fail Refused { why: .Again } }
+    let held = matching(copy, sha, size)
+    if !is_open(held) { fail Refused { why: .Again } }
+    let whole = host.win.update.swap_win.unpack(shop)
+    close(held)
+    if !whole { fail Refused { why: .Packed } }
+    let _ = win.DeleteFileW(deep(copy))
+    let new = "${shop}\\${host.win.update.swap.NEW}"
+    let all: Vec<host.win.update.archive.Entry> = []
+    for name in host.win.update.swap_win.names_in(new) { all.push(host.win.update.archive.Entry { folder: host.win.update.swap_win.is_folder("${new}\\${name}"), name: name.clone() }) }
+    match host.win.update.archive.top(all[..]) { .Ok(one) => "${new}\\${one}", .Err(why) => fail Refused { why } }
+}
+/// The name of the app's program in `fresh`, when it is the one the feed describes.
+fn looked_at(fresh: str, version: str) -> str needs { host.win.All, std.Unsafe } fails { Refused } {
+    let all: Vec<host.win.update.archive.Program> = []
+    for name in host.win.update.swap_win.names_in(fresh) {
+        if !host.win.update.archive.is_program(name) { continue }
+        let at = "${fresh}\\${name}"
+        let says = host.win.update.swap_win.settings_in(at)
+        let id = host.win.update.swap.setting(says[..], "id")
+        if id == "" { continue }
+        all.push(host.win.update.archive.Program { name: name.clone(), id, version: host.win.update.swap.setting(says[..], "version"), machine: machine_of(at) })
+    }
+    let want = host.win.update.archive.Wanted { id: host.app_id(), version: version.clone(), machine: host.win.update.archive.machine_for(host.C.VeinIsArm()) }
+    let found = match host.win.update.archive.look(all[..], want) { .Ok(i) => all[i].name.clone(), .Err(why) => fail Refused { why } }
+    if !host.win.update.trust.ours(win.w("${fresh}\\${found}").units()) { fail Refused { why: .OtherMaker } }
+    found
+}
+/// The kind of program, 0 when Windows could not start it.
+fn machine_of(program: str) -> u16 needs { host.win.All, std.Unsafe } {
+    let f = win.CreateFileW(deep(program), win.GENERIC_READ, win.FILE_SHARE_READ, 0, win.OPEN_EXISTING, 0, win.HANDLE { raw: 0 })
+    if !is_open(f) { return 0 }
+    let kind = if host.win.update.archive.pe_at(read_at(f, 0, host.win.update.archive.DOS_SIZE)[..]) is .Some(at) { host.win.update.archive.machine(read_at(f, at, host.win.update.archive.PE_SIZE)[..]) } else { 0u16 }
+    close(f)
+    kind
+}
+/// Those bytes of a file, or none when it has not that many there.
+fn read_at(f: win.HANDLE, at: u64, size: u64) -> Vec<u8> needs { host.win.All, std.Unsafe } {
+    let room = win.cells(Vec.filled(size, 0u8)[..])
+    defer room.release()
+    let n = win.cell(0u32)
+    defer n.release()
+    if win.SetFilePointerEx(f, win.LARGE_INTEGER { QuadPart: at.to_i64() }, 0, win.FILE_BEGIN) == 0 { return [] }
+    if win.ReadFile(f, room.at(), size.to_u32(), n.at(), 0) == 0 || n.get().to_u64() != size { return [] }
+    win.bytes_at(room.at(), size)
+}
+
+fn prepared(r: Ready) needs { host.win.All, std.Unsafe } {
+    BUSY.set(false)
+    if !r.wrong.empty() { return answer(r.request, GONE_WRONG, r.wrong.get()) }
+    if r.at_quit {
+        WAITING.set(Waiting { shop: r.shop, fresh: r.fresh })
+        return answer(r.request, 0, "")
+    }
+    let e = put_in_place(r.shop.get(), r.fresh.get())
+    if e != 0 { return answer(r.request, GONE_WRONG, host.win.system.files.words(e)) }
+    let _ = win.DeleteFileW(deep(archive_of(r.sha.get())))
+    if host.C.VeinStartNext() { host.C.VeinQuit() } else { answer(r.request, 0, "") }
+}
+/// The error, or 0. When it fails the app is as it was.
+fn put_in_place(shop: str, fresh: str) -> u32 needs { host.win.All, std.Unsafe } {
+    host.win.update.swap_win.replace(program_folder(), fresh, "${shop}\\${host.win.update.swap.OLD}") catch { host.win.update.swap_win.Lost { code } => {
+        let _ = host.win.update.swap_win.erase(shop)
+        return code
+    } }
+    // What runs still goes at a later start.
+    let _ = host.win.update.swap_win.erase("${shop}\\${host.win.update.swap.NEW}")
+    0
+}
+
+/// As the app starts: what an update before left, and the version Windows shows.
+fn begun() needs { host.win.All, std.Unsafe } {
+    if host.C.VeinScripted() || host.C.VeinPackaged() { return }
+    host.work(0u32, { _ =>
+        let com = win.CoInitializeEx(0, win.COINIT_MULTITHREADED) // for what Windows loads to look at a signature
+        host.win.update.swap_win.tidy(program_folder())
+        host.win.update.setup_win.refresh()
+        if com >= 0 { win.CoUninitialize() }
+    })
+}
+/// As the app quits.
+fn put_waiting() needs { host.win.All, std.Unsafe } {
+    let w = take_waiting()
+    if w.shop.empty() { return }
+    let e = put_in_place(w.shop.get(), w.fresh.get())
+    if e != 0 { host.log("the update could not be put in place: ${host.win.system.files.words(e)}") }
+}
