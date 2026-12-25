@@ -13,7 +13,6 @@ static plain::Reader lent(Bytes &b) { return lend(std::move(b.b)); }
 
 extern "C" {
 
-Window *VeinMainWindow() { return mainWindow(); }
 bool VeinWindowShows(const Window *w) { Win *one = w ? winOf(w->hwnd()) : nullptr; return one && one->visible; }
 
 bool VeinScriptVerb(const uint8_t *words, uint64_t length) {

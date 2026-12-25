@@ -49,21 +49,10 @@ class Window;
 
 // ---- The app
 
-/// Who the app is, from the resource `VEIN` the build puts in its program: a line `KEY=VALUE` each. Without it the
-/// program's name, and `vein.NAME` as the id.
-struct App {
-    std::string id, name, version, build;
-    std::vector<std::string> schemes, languages; // of its links; of its own texts
-    std::vector<std::string> files; // the types of files it opens, as extensions or by Apple's names
-    float width = 1000, height = 680, minWidth = 480, minHeight = 360; // its first window, in points
-};
-const App &app();
 /// Where the app keeps its own files (`VEIN_DATA`, else %LOCALAPPDATA%\\ID), what it may lose, and what came with it.
 const std::wstring &dataFolder();
 const std::wstring &cacheFolder();
 const std::wstring &resourceFolder();
-/// A path Blood gives: whole as it is, else among what came with the app.
-std::wstring file(std::string_view path);
 /// Run by `vein run`, which shows what an app logs.
 bool developing();
 /// Runs once on the UI thread, when the app ends. Not from a `VEIN_LOAD`.
@@ -555,8 +544,6 @@ Key keyFor(std::string_view chord);
 void actOnFront(uint32_t what);
 /// `Cmds.tell` from the host: false when nobody offers the service.
 bool tell(std::string_view service, std::string_view args = {});
-/// Driven by a script: its windows are off the screen, it opens nothing outside and asks nobody.
-bool scripted();
 /// Moves the focus to the next stop of Tab after (before) `from`.
 void focusNext(Node *from, bool forward);
 /// Where on the screen the pointer is: the finger or pen that pressed last, or the mouse once that moved.
@@ -757,10 +744,9 @@ Hooks &hooks();
 void post(std::function<void()> fn);
 /// Milliseconds on a clock that only goes forward.
 double now();
-/// Timers on the UI thread; `cancel` before the thing they touch goes.
+/// A timer on the UI thread, once.
 using Timer = uint64_t;
 Timer after(uint32_t ms, std::function<void()> fn);
-void cancel(Timer t);
 /// What is called before each composition, by a number: `host.frames` in Blood.
 using Ticket = uint64_t;
 

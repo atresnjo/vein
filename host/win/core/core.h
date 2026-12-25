@@ -13,7 +13,7 @@
 namespace vein {
 class Win;
 
-// ---- main.cpp
+// ---- main.blood and time.blood, through flat_main.cpp
 
 /// Ends the process after saying why, as a trap in Blood does.
 [[noreturn]] void die(const char *format, ...);
@@ -21,11 +21,7 @@ class Win;
 std::string variable(const char *name);
 /// The frame clock draws what asked for it.
 void wakeFrames();
-/// The app's windows are gone, or it was asked to end: asks `mayQuit` first.
-void maybeQuit();
 bool quitting();
-/// Ends the process before it returns: Windows waits for nothing more once it was answered that the session may end.
-[[noreturn]] void quitNow();
 
 // ---- loop.cpp
 
@@ -137,6 +133,8 @@ public:
     void moved() { VeinPaintMoved(code.Get()); }
     void drop() { VeinPaintDrop(code.Get()); }
     IDCompositionVisual *above() const { return VeinPaintAbove(code.Get()); }
+    /// The object of paint.blood, lent: window.blood calls it.
+    IUnknown *object() const { return code.Get(); }
     bool wantsGlass = false; // a node in it shows the system's backdrop
 
 private:
@@ -162,24 +160,40 @@ struct Working {
 /// Something new shows in it.
 inline void windowDrew(Window &w) { frameShown(); VeinMonitorDrew(&w); }
 
-// ---- window.cpp
+// ---- window.blood. flat_window.cpp has host.h's functions for windows and panels, and what Blood asks of a `Win`.
 
-void startWindows();
+}
+extern "C" {
+void VeinWindowsStart();
+void VeinWindowsOpenMain();
+void VeinWindowsShowMain();
+void VeinWindowsCommitted();
+bool VeinWindowsDraw();
+void VeinRedrawAll();
+void VeinSetTitle(const char *text, uint64_t length);
+void VeinWindowsCloseAll();
+void VeinTitleBarsFollow();
+void VeinWindowNodeGone(vein::Node *n);
+}
+namespace vein {
+inline void startWindows() { VeinWindowsStart(); }
 /// Makes the app's first window and shows it, once Blood has drawn into it.
-void openMain();
-void showMain();
+inline void openMain() { VeinWindowsOpenMain(); }
+inline void showMain() { VeinWindowsShowMain(); }
 /// Windows changed in this batch: shows new ones, takes up their sizes.
-void windowsCommitted();
+inline void windowsCommitted() { VeinWindowsCommitted(); }
 /// Draws the windows that asked. Answers whether one did.
-bool drawWindows();
-void redrawAll();
+inline bool drawWindows() { return VeinWindowsDraw(); }
+inline void redrawAll() { VeinRedrawAll(); }
 Win *mainWindow();
 /// What Blood is told of where it is.
 std::string environment();
-void setTitle(std::string_view title);
-void closeAll();
+inline void setTitle(std::string_view title) { VeinSetTitle(title.data(), title.size()); }
+inline void closeAll() { VeinWindowsCloseAll(); }
 /// Title bars are light or dark as the app is.
-void titleBarsFollow();
+inline void titleBarsFollow() { VeinTitleBarsFollow(); }
+/// `n` leaves for good: what it said of its window goes with it.
+inline void windowGone(Node &n) { VeinWindowNodeGone(&n); }
 
 // ---- pointer.blood: below, once `Win` is there
 
