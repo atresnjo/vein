@@ -1,0 +1,188 @@
+// Adapted from other work and changed; see THIRD_PARTY.md.
+/// Carries out swap.blood: the folder of an app, its workshops, and the exchange of an old version for a new one. The app and its
+/// installer (tools/windows/installer.blood) share this, so it needs the bridge alone and nothing of the host. Any thread.
+namespace host.win.update.swap_win
+
+/// Windows' code for why something could not be done.
+@derive(Copy, Eq) pub struct Lost { pub code: u32 }
+
+priv fn attributes(path: str) -> u32 needs { win.Kit, std.Unsafe } { win.GetFileAttributesW(win.w(host.win.update.swap.deep(path))) }
+pub fn there(path: str) -> bool needs { win.Kit, std.Unsafe } { attributes(path) != win.INVALID_FILE_ATTRIBUTES }
+/// A folder, and not a link to one.
+pub fn is_folder(path: str) -> bool needs { win.Kit, std.Unsafe } { real_folder(attributes(path)) }
+priv fn real_folder(kind: u32) -> bool {
+    kind != win.INVALID_FILE_ATTRIBUTES && kind & win.FILE_ATTRIBUTE_DIRECTORY != 0 && kind & win.FILE_ATTRIBUTE_REPARSE_POINT == 0
+}
+pub fn names_in(folder: str) -> Vec<str> needs { win.Kit, std.Unsafe } {
+    let all: Vec<str> = []
+    let f = win.WIN32_FIND_DATAW {}
+    let h = win.FindFirstFileW(win.w(host.win.update.swap.deep("${folder}\\*")), mut f)
+    if h == win.INVALID_HANDLE_VALUE { return all }
+    loop {
+        let name = win.words(f.cFileName[..])
+        if name != "." && name != ".." { all.push(name) }
+        if win.FindNextFileW(h, mut f) == 0 { break }
+    }
+    let _ = win.FindClose(h)
+    all
+}
+
+/// Deletes a file, or a folder with all in it. Links go, what they lead to stays. False when something is in use, which stays.
+pub fn erase(path: str) -> bool needs { win.Kit, std.Unsafe } {
+    let kind = attributes(path)
+    if kind == win.INVALID_FILE_ATTRIBUTES { return true }
+    let deep = host.win.update.swap.deep(path)
+    if kind & win.FILE_ATTRIBUTE_READONLY != 0 { let _ = win.SetFileAttributesW(win.w(deep), kind & ~win.FILE_ATTRIBUTE_READONLY) }
+    if kind & win.FILE_ATTRIBUTE_DIRECTORY == 0 { return win.DeleteFileW(win.w(deep)) != 0 }
+    let all = true
+    if real_folder(kind) { for name in names_in(path) { all = erase("${path}\\${name}") && all } }
+    win.RemoveDirectoryW(win.w(deep)) != 0 && all
+}
+
+/// Makes a folder and those around it.
+pub fn make(folder: str) needs { win.Kit, std.Unsafe } fails { Lost } {
+    if is_folder(folder) { return }
+    let e = made(folder)
+    if e == 0 { return }
+    let cut = folder.rfind("\\") catch { NotFound { .. } => 0 }
+    if e != win.ERROR_PATH_NOT_FOUND || cut < 3 { fail Lost { code: e } }
+    make(folder[0..cut])?
+    let again = made(folder)
+    if again != 0 && again != win.ERROR_ALREADY_EXISTS { fail Lost { code: again } }
+}
+priv fn made(folder: str) -> u32 needs { win.Kit, std.Unsafe } {
+    if win.CreateDirectoryW(win.w(host.win.update.swap.deep(folder)), 0) != 0 { 0 } else { win.GetLastError() }
+}
+
+/// A new hidden folder in the app's own, on whose disk things can be moved.
+pub fn workshop(app: str) -> str needs { win.Kit, std.Unsafe } fails { Lost } {
+    let pid = win.GetCurrentProcessId()
+    for n in 0..host.win.update.swap.WORKSHOPS {
+        let at = "${app}\\${host.win.update.swap.workshop(pid, n)}"
+        let e = made(at)
+        if e == 0 {
+            let _ = win.SetFileAttributesW(win.w(host.win.update.swap.deep(at)), win.FILE_ATTRIBUTE_HIDDEN)
+            return at
+        }
+        if e != win.ERROR_ALREADY_EXISTS { fail Lost { code: e } }
+    }
+    fail Lost { code: win.ERROR_ALREADY_EXISTS }
+}
+/// Takes away the workshops of processes that are gone.
+pub fn tidy(app: str) needs { win.Kit, std.Unsafe } {
+    for name in names_in(app) {
+        let .Some(pid) = host.win.update.swap.owner(name) else { continue }
+        if pid == win.GetCurrentProcessId() || runs(pid) { continue }
+        let _ = erase("${app}\\${name}")
+    }
+}
+priv fn runs(pid: u32) -> bool needs { win.Kit, std.Unsafe } {
+    let h = win.OpenProcess(win.SYNCHRONIZE, 0, pid)
+    if h.raw == 0 { return false }
+    let waits = win.WaitForSingleObject(h, 0) == win.WAIT_TIMEOUT
+    let _ = win.CloseHandle(h)
+    waits
+}
+
+/// Starts the program `exe` in the folder `within`, with the whole command `line`; `how` is as `dwCreationFlags`. The process is for the
+/// caller to close.
+pub fn start(exe: str, line: str, within: str, how: u32) -> win.PROCESS_INFORMATION needs { win.Kit, std.Unsafe } fails { Lost } {
+    let words = win.wide(line) // Windows may write into it
+    defer words.release()
+    let s = win.cell(win.STARTUPINFOW { cb: win.size_STARTUPINFOW })
+    defer s.release()
+    let p = win.PROCESS_INFORMATION {}
+    if win.CreateProcessW(win.w(exe), words.at(), 0, 0, 0, how, 0, win.w(within), s.at(), mut p) == 0 { fail Lost { code: win.GetLastError() } }
+    let _ = win.CloseHandle(p.hThread)
+    p
+}
+/// Waits until it ends, closes it, and gives its exit code.
+pub fn ended(process: win.HANDLE) -> u32 needs { win.Kit, std.Unsafe } {
+    let _ = win.WaitForSingleObject(process, win.INFINITE)
+    let code: u32 = 1
+    let _ = win.GetExitCodeProcess(process, mut code)
+    let _ = win.CloseHandle(process)
+    code
+}
+/// Unpacks `shop`\a, a .zip or .tar.gz, into the new folder `shop`\new with Windows' own tar, which lets nothing out of there.
+pub fn unpack(shop: str) -> bool needs { win.Kit, std.Unsafe } {
+    let into = "${shop}\\${host.win.update.swap.NEW}"
+    make(into) catch { _ => return false }
+    let system = system_folder()
+    if system == "" { return false }
+    let p = start("${system}\\tar.exe", host.win.update.swap.unpack_line(system), into, win.CREATE_NO_WINDOW) catch { _ => return false }
+    ended(p.hProcess) == 0
+}
+/// Windows' own folder of programs, "" when it does not say.
+pub fn system_folder() -> str needs { win.Kit, std.Unsafe } {
+    let room = win.cells(Vec.filled(260, 0u16)[..])
+    defer room.release()
+    let n = win.GetSystemDirectoryW(room.at(), 260)
+    if n == 0 || n >= 260 { "" } else { win.text_of(room.at(), n.to_u64()) }
+}
+
+/// Puts what is in `fresh` into the folder `app`, and what was there into `old`, all on one disk. When it fails all is as it was.
+pub fn replace(app: str, fresh: str, old: str) needs { win.Kit, std.Unsafe } fails { Lost } {
+    let done: Vec<host.win.update.swap.Moved> = []
+    let e = exchange(app, fresh, old, true, mut done)
+    if e == 0 { return }
+    for m in host.win.update.swap.undo(done[..]) { let _ = renamed(m.from, m.to) }
+    fail Lost { code: e }
+}
+priv fn renamed(from: str, to: str) -> u32 needs { win.Kit, std.Unsafe } {
+    if win.MoveFileExW(win.w(host.win.update.swap.deep(from)), win.w(host.win.update.swap.deep(to)), 0) != 0 { 0 } else { win.GetLastError() }
+}
+priv fn exchange(app: str, fresh: str, old: str, top: bool, mut done: Vec<host.win.update.swap.Moved>) -> u32 needs { win.Kit, std.Unsafe } {
+    make(old) catch { Lost { code } => return code }
+    let coming: Vec<host.win.update.swap.Coming> = []
+    for name in names_in(fresh) {
+        let is = attributes("${app}\\${name}")
+        let here: host.win.update.swap.Here = if is == win.INVALID_FILE_ATTRIBUTES { .Absent } else if real_folder(is) { .Folder } else { .Other }
+        let folder = is_folder("${fresh}\\${name}")
+        coming.push(host.win.update.swap.Coming { name: name.clone(), folder, here })
+    }
+    let e = carry_out(host.win.update.swap.arrivals(app, fresh, old, coming[..]), mut done)
+    if e != 0 || top { return e }
+    let now = names_in(app)
+    carry_out(host.win.update.swap.leftovers(app, old, coming[..], now[..], { a, b => win.CompareStringOrdinal(win.w(a), -1, win.w(b), -1, 1) == win.CSTR_EQUAL.to_i32() }), mut done)
+}
+priv fn carry_out(steps: Vec<host.win.update.swap.Step>, mut done: Vec<host.win.update.swap.Moved>) -> u32 needs { win.Kit, std.Unsafe } {
+    for step in steps {
+        let e = match step {
+            .Into { app, fresh, old } => exchange(app, fresh, old, false, mut done)
+            .Move { from, to } => {
+                let e = renamed(from, to)
+                if e == 0 { done.push(host.win.update.swap.Moved { from: from.clone(), to: to.clone() }) }
+                e
+            }
+        }
+        if e != 0 { return e }
+    }
+    0
+}
+/// Whether the program at `exe` runs, or something else holds it.
+pub fn in_use(exe: str) -> bool needs { win.Kit, std.Unsafe } {
+    let h = win.CreateFileW(win.w(host.win.update.swap.deep(exe)), win.GENERIC_READ | win.GENERIC_WRITE, 0, 0, win.OPEN_EXISTING, 0, win.HANDLE { raw: 0 })
+    if h == win.INVALID_HANDLE_VALUE {
+        let e = win.GetLastError()
+        return e != win.ERROR_FILE_NOT_FOUND && e != win.ERROR_PATH_NOT_FOUND
+    }
+    let _ = win.CloseHandle(h)
+    false
+}
+
+/// The resource `VEIN` of a program, for `archive.setting`; empty when it has none. `HMODULE { raw: 0 }` is this one.
+pub fn settings(of: win.HMODULE) -> Vec<u8> needs { win.Kit, std.Unsafe } {
+    let r = win.FindResourceW(of, win.w("VEIN"), win.numbered(DATA))
+    if r.raw == 0 { return [] }
+    win.bytes_at(win.LockResource(win.LoadResource(of, r)), win.SizeofResource(of, r).to_u64())
+}
+pub const DATA: u64 = 10 // RT_RCDATA
+/// The same of a program on the disk, which is opened to look at; nothing of it runs.
+pub fn settings_in(path: str) -> Vec<u8> needs { win.Kit, std.Unsafe } {
+    let lib = win.LoadLibraryExW(win.w(path), win.HANDLE { raw: 0 }, win.LOAD_LIBRARY_AS_DATAFILE | win.LOAD_LIBRARY_AS_IMAGE_RESOURCE)
+    if lib.raw == 0 { return [] }
+    let all = settings(lib)
+    let _ = win.FreeLibrary(lib)
+    all
+}
