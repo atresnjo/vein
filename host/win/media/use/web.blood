@@ -1,0 +1,360 @@
+// Adapted from other work and changed; see THIRD_PARTY.md.
+
+/// Web pages with WebView2: native/media.blood's `web`, and the files a page brings.
+namespace host.win.media.use.web
+
+const W_SCRIPTS: u32 = 1
+const W_SCROLL: u32 = 2
+const W_ZOOM: u32 = 4
+const W_SWIPES: u32 = 8
+const W_INCOGNITO: u32 = 16
+const W_DECIDE: u32 = 32
+const W_SAVE: u32 = 64
+const W_ASK: u32 = 128
+
+/// As media.blood reads them. The last three are why it was cancelled: the app did, nobody answered, downloads were turned off.
+const DOWN_OFFERED: u32 = 0
+const DOWN_STARTED: u32 = 1
+const DOWN_FINISHED: u32 = 2
+const DOWN_FAILED: u32 = 3
+const DOWN_CANCELLED: u32 = 4
+const DOWN_LATE: u32 = 5
+const DOWN_OFF: u32 = 6
+
+/// Where a page is said to be that was written by the app and has a folder for its pictures and styles: WebView2 lets no
+/// page be at a `file:` address that is not the file's own text. Only this view answers for it.
+const FOLDER: str = "https://vein-files.invalid/"
+const BRIDGE: str = "window.vein={postMessage:function(t){window.chrome.webview.postMessage(String(t))}};"
+
+// Addresses
+
+fn without_fragment(url: str) -> view str { url[..url.find("#") ?? url.len()] }
+
+/// As browsers count: `https://a.b` is `https://a.b/`.
+fn same_document(a: str, b: str) -> bool { plain(a) == plain(b) }
+
+fn plain(url: str) -> str {
+    let s = without_fragment(url)
+    let at = s.find("://") catch { NotFound {} => return s.to_owned() }
+    let path = s.skip_bytes(at + 3, { c => c != '/' && c != '?' })
+    let server = std.text.ascii_lower_str(s[..path].clone())
+    if path == s.len() { "$server/" } else { "$server${s[path..]}" }
+}
+
+/// The address as the app knows it: `folder` is the `file:` address of what `FOLDER` stands for, "" for none.
+fn shown_as(uri: str, folder: str, html: str) -> str {
+    if uri.starts_with(FOLDER) && !folder.is_empty() { return "$folder${uri[FOLDER.len()..]}" }
+    // The address WebView2 makes up for a text it is given.
+    if uri.starts_with("data:text/html;charset=utf-8;base64,") && !html.is_empty() { return "about:blank" }
+    uri.clone()
+}
+
+/// The file below its folder that an address at `FOLDER` asks for; "" for none. It may still lead out of the folder.
+fn file_at(uri: str) -> str {
+    if !uri.starts_with(FOLDER) { return "" }
+    let rest = uri[FOLDER.len()..]
+    let name = ""
+    std.enc.push_percent_decode_lossy(mut name, rest[..rest.find("?") ?? rest.len()])
+    name = name.replace("/", "\\")
+    name[..name.find("\0") ?? name.len()].clone()
+}
+
+const TYPES: [(str, str); 27] = [
+    (".html", "text/html; charset=utf-8"), (".htm", "text/html; charset=utf-8"), (".css", "text/css"), (".js", "text/javascript")
+    (".mjs", "text/javascript"), (".json", "application/json"), (".svg", "image/svg+xml"), (".png", "image/png")
+    (".jpg", "image/jpeg"), (".jpeg", "image/jpeg"), (".gif", "image/gif"), (".webp", "image/webp"), (".avif", "image/avif")
+    (".ico", "image/x-icon"), (".woff", "font/woff"), (".woff2", "font/woff2"), (".ttf", "font/ttf"), (".otf", "font/otf")
+    (".wasm", "application/wasm"), (".mp4", "video/mp4"), (".webm", "video/webm"), (".mp3", "audio/mpeg"), (".m4a", "audio/mp4")
+    (".wav", "audio/wav"), (".pdf", "application/pdf"), (".txt", "text/plain; charset=utf-8"), (".xml", "text/xml")
+]
+
+/// What a file is, by its ending.
+fn type_of(file: str) -> str {
+    let end = file[file.rfind(".") ?? file.len()..]
+    for t in TYPES { if std.text.eq_ignore_ascii_case(t.0, end) { return t.1.clone() } }
+    "application/octet-stream"
+}
+
+/// How a page the app wrote itself is shown: as a text without an address, at the address it is said to be at, or at
+/// `FOLDER`.
+@derive(Copy, Eq) enum Written { Text, Web, Folder }
+
+/// WebView2 takes no text longer than two megabytes. `scheme` is that of the address the app gave.
+fn written(scheme: str, size: u64) -> Written {
+    if scheme == "http" || scheme == "https" { .Web } else if scheme == "file" || size >= 1_500_000 { .Folder } else { .Text }
+}
+
+/// What `FOLDER` stands for, and the page's own address there.
+@derive(Eq) struct Stands { folder: str, at: str }
+
+/// For a page said to be at `file`, whose `file:` address is `link`; "" for no file.
+fn stands(file: str, is_folder: bool, link: str) -> Stands {
+    let folder: view str = if is_folder { file } else { file[..file.len() - last_part(file).len()] }
+    Stands {
+        folder: folder[..folder.rskip_bytes(folder.len(), { c => c == '\\' })].clone()
+        at: if is_folder { FOLDER.clone() } else { "$FOLDER${link[link.rskip_bytes(link.len(), { c => c != '/' })..]}" }
+    }
+}
+
+fn last_part(path: str) -> view str { path[path.rskip_bytes(path.len(), { c => c != '/' && c != '\\' })..] }
+
+/// The lines of a request for the headers the app gave, without those that are none or would bring others along.
+fn header_lines(headers: [str]) -> str {
+    let lines = ""
+    for h in headers {
+        let colon = h.find(":") catch { NotFound {} => continue }
+        if h.contains("\r") || h.contains("\n") { continue }
+        lines.push("${bare(h[..colon])}: ${bare(h[colon + 1..])}\r\n")
+    }
+    lines
+}
+fn bare(s: str) -> str { s.trim_bytes({ c => c == ' ' || c == '\t' }) }
+
+/// The number of the history's entry with this address that is nearest to where the page is, from what
+/// `Page.getNavigationHistory` answers.
+fn history_entry(answer: str, uri: str) -> Option<i32> {
+    let o = std.json.Value.parse(answer) catch { std.json.Bad { .. } => return .None }
+    let .Some(now) = number(o, "currentIndex") else { return .None }
+    let .Some(all) = o.get_view("entries") else { return .None }
+    let found: Option<i32> = .None
+    let best = std.i64.MAX
+    for i in 0..all.len() {
+        // What is not as it should be ends the search with what it has.
+        let .Some(one) = all.at_view(i) else { break }
+        if !one.is_object() { break }
+        let far = i.to_i64() - now.to_i64()
+        if far == 0 { continue }
+        let .Some(url) = one.get_view("url") else { break }
+        let .Some(url) = url.as_str_view() else { break }
+        if far < 0 { far = -far }
+        if url != uri || far >= best { continue }
+        let .Some(id) = number(one, "id") else { break }
+        best = far
+        found = .Some(id)
+    }
+    if found is .Some(id) && id < 0 { .None } else { found }
+}
+fn number(o: std.json.Value, name: str) -> Option<i32> {
+    let .Some(v) = o.get_view(name) else { return .None }
+    let .Some(n) = v.as_f64() else { return .None }
+    .Some(n.to_i32_sat())
+}
+
+/// Text as JavaScript writes it, which is JSON too.
+fn quoted(s: str) -> str {
+    let all = "\""
+    for c in s.chars() {
+        // The last two end a line in older engines.
+        if c < ' ' || c == '<' || c == 0x2028 || c == 0x2029 {
+            all.push("\\u")
+            for shift in [12u32, 8, 4, 0] { all.push_byte(std.enc.hex_digit_lower((c >> shift).to_u64() & 15)) }
+        } else {
+            if c == '"' || c == '\\' { all.push("\\") }
+            all.push_scalar(c)
+        }
+    }
+    all.push("\"")
+    all
+}
+
+// Going somewhere
+
+/// COREWEBVIEW2_NAVIGATION_KIND
+const GOES_RELOAD: u32 = 0
+const GOES_HISTORY: u32 = 1
+const GOES_NEW: u32 = 2
+
+/// The page is about to go to an address.
+@derive(Copy) struct Start {
+    flags: u32, kind: u32, redirected: bool
+    /// The user did it, on the page.
+    user: bool
+    /// This view asked for it, and it has not begun yet.
+    own: bool
+    /// The app has allowed this address.
+    passes: bool
+    /// Something goes along with it, a form's: it has a `Content-Type`.
+    sends: bool
+}
+/// It begins, it waits at its request, or it is cancelled and goes once that is allowed. `how` is as ON_WEB_ASK has it: 1 for
+/// the page itself, not a frame in it, 2 for what the user chose there.
+@derive(Copy, Eq) enum Goes { Begin, Hold { how: u32 }, Ask { how: u32 } }
+
+/// With `W_DECIDE` the app is asked first. What is sent along with a form would be lost by cancelling, so such a one goes on
+/// and waits at its request.
+fn Start.goes(s: Start, uri: str) -> Goes {
+    if s.flags & W_DECIDE == 0 || s.passes { return .Begin }
+    // Where a server leads to is not what was asked for.
+    let mine = s.own && !s.redirected
+    let how: u32 = if s.kind == GOES_NEW && s.user && !mine { 3 } else { 1 }
+    if s.sends && !mine && uri.starts_with("http") { .Hold(how) } else { .Ask(how) }
+}
+/// Whether a frame that goes somewhere waits at its request, and `how`. What comes from no server, the page has made itself.
+fn frame_holds(flags: u32, user: bool, uri: str) -> Option<u32> {
+    if flags & W_DECIDE == 0 || !uri.starts_with("http") { .None } else { .Some(if user { 2 } else { 0 }) }
+}
+
+/// COREWEBVIEW2_WEB_ERROR_STATUS
+const WRONG_UNKNOWN: u32 = 0
+const WRONG_ABORTED: u32 = 9
+const WRONG_CANCELLED: u32 = 14
+const WRONG: [str; 19] = [
+    "the page could not be loaded", "the certificate is for another server", "the certificate has expired"
+    "the certificate of this computer has errors", "the certificate was revoked", "the certificate is not valid"
+    "the server cannot be reached", "the server took too long", "the server's answer is not valid"
+    "the connection was broken off", "the connection was reset", "there is no internet connection"
+    "the server cannot be connected to", "there is no server with this name", "", "the server led to a place that is none"
+    "the page could not be loaded", "the server wants to know who asks", "the proxy wants to know who asks"
+]
+/// None for what is no failure: the page went elsewhere before it was there.
+fn wrong(status: u32) -> Option<str> {
+    if status == WRONG_CANCELLED { .None } else { .Some(WRONG[if status.to_u64() < WRONG.len() { status.to_u64() } else { 0 }].clone()) }
+}
+
+/// How going somewhere ended.
+@derive(Eq) enum Ended { Loaded, Failed { why: str }, Elsewhere
+    /// Broken off, or the page became a file, which may be known only later.
+    Broken
+}
+fn ended(good: bool, status: u32, http: i32) -> Ended {
+    // The page a server sends to say that there is none is one too.
+    if good || (status == WRONG_UNKNOWN && http >= 400) { return .Loaded }
+    if status == WRONG_ABORTED { return .Broken }
+    if wrong(status) is .Some(why) { .Failed(why) } else { .Elsewhere }
+}
+
+// Files
+
+/// COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON
+const STOPPED_SHORT: u32 = 10
+const STOPPED_CHANGED: u32 = 11
+const STOPPED_NO_RANGE: u32 = 18
+const STOPPED_PAUSED: u32 = 28
+const STOPPED: [str; 30] = [
+    "the download was interrupted", "the file could not be written", "access to the file was denied", "the disk is full"
+    "the file's name is too long", "the file is too large", "the file was found to be harmful", "the file is in use"
+    "a rule of this computer blocks the file", "the file failed a security check", "the file was too short"
+    "the file is not what the server promised", "the network failed", "the server took too long"
+    "the internet connection was lost", "the server is down", "the request was not valid", "the server failed"
+    "the server cannot go on with the file", "the server sent something else", "the server wants to know who asks"
+    "the server's certificate is not good", "the server refused", "the server gave an answer nobody expected"
+    "the file has another length than the server said", "the server led to another one", "the download was cancelled"
+    "the app is ending", "the download was paused", "the browser process ended"
+]
+fn why_stopped(reason: u32) -> str { STOPPED[if reason.to_u64() < STOPPED.len() { reason.to_u64() } else { 0 }].clone() }
+
+/// Whether a download is cancelled at once: WebView2 goes on by itself after some, so nobody could tell when it is over.
+fn given_up(reason: u32) -> bool {
+    reason == STOPPED_NO_RANGE || reason == STOPPED_CHANGED || reason == STOPPED_SHORT || reason == STOPPED_PAUSED
+}
+
+const DEVICES: [str; 6] = ["CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$"]
+const PORTS: [str; 13] = ["0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "¹", "²", "³"]
+
+/// A device of Windows, which no file may be called, whatever its ending: `con`, `COM1.txt`.
+fn is_device(name: str) -> bool {
+    let stem = name[..name.find(".") ?? name.len()]
+    stem = stem[..stem.rskip_bytes(stem.len(), { c => c == ' ' })]
+    for d in DEVICES { if std.text.eq_ignore_ascii_case(stem, d) { return true } }
+    if stem.len() < 4 || !stem.is_char_boundary(3) { return false }
+    if !std.text.eq_ignore_ascii_case(stem[..3], "COM") && !std.text.eq_ignore_ascii_case(stem[..3], "LPT") { return false }
+    for p in PORTS { if stem[3..] == p { return true } }
+    false
+}
+
+/// The most bytes of a name, and of the ending that is kept when it is cut.
+const NAME: u64 = 200
+const ENDING: u64 = 100
+
+/// The last part of a name a server gave, without what could lead elsewhere, hide it or turn its letters around.
+fn safe_name(from: str) -> str {
+    let s = ""
+    for c in last_part(from).chars() { if stays(c) { s.push_scalar(c) } }
+    s = trimmed(s).to_owned()
+    if s.len() > NAME {
+        let dot = s.rfind(".") ?? s.len()
+        if s.len() - dot > ENDING { dot = s.len() }
+        let end = s[dot..]
+        s = "${trimmed(s[..s.floor_char_boundary(std.num.min(dot, NAME - end.len()))])}$end"
+    }
+    if is_device(s) { s = "_$s" }
+    if s.is_empty() { "download" } else { s }
+}
+
+/// Whether a character may be in a name: no control character, no mark for the direction of text, none Windows forbids.
+fn stays(c: u32) -> bool {
+    match c {
+        '<' | '>' | ':' | '"' | '|' | '?' | '*' => false
+        0x061c | 0x200e | 0x200f => false
+        _ => c >= ' ' && !(c >= 0x7f && c < 0xa0) && !(c >= 0x202a && c <= 0x202e) && !(c >= 0x2066 && c <= 0x206f)
+    }
+}
+
+/// Without dots and spaces at both ends.
+fn trimmed(s: str) -> view str {
+    let from = s.len()
+    let to: u64 = 0
+    let at: u64 = 0
+    while at < s.len() {
+        let d = std.text.decode_char(s, at)
+        if d.c != '.' && !is_space(d.c) {
+            if from == s.len() { from = at }
+            to = at + d.len
+        }
+        at += d.len
+    }
+    if from < to { s[from..to] } else { "" }
+}
+
+/// What `iswspace` counts.
+fn is_space(c: u32) -> bool {
+    (c >= 9 && c <= 13) || c == ' ' || c == 0x85 || c == 0xa0 || c == 0x1680 || (c >= 0x2000 && c <= 0x200a) || c == 0x2028 || c == 0x2029
+        || c == 0x202f || c == 0x205f || c == 0x3000
+}
+
+// The pointer and the keyboard
+
+/// Phases of the pointer, as host.h has them.
+const P_DOWN: u32 = 1
+const P_MOVE: u32 = 2
+const P_UP: u32 = 4
+const P_CANCEL: u32 = 8
+const P_HOVER: u32 = 16
+const P_LEAVE: u32 = 64
+
+/// COREWEBVIEW2_MOUSE_EVENT_KIND, which has the numbers of Windows' messages. Each button has three: down, up, clicked twice.
+const MOUSE_MOVE: u32 = 0x200
+const MOUSE_LEFT: u32 = 0x201
+const MOUSE_LEAVE: u32 = 0x2a3
+
+/// What the page is told of the pointer; none for a wheel, which has two ways.
+fn mouse_kind(button: u32, phase: u32, clicks: u32) -> Option<u32> {
+    let down = MOUSE_LEFT + 3 * std.num.min(button, 2)
+    match phase {
+        P_DOWN => .Some(if clicks > 0 && clicks % 2 == 0 { down + 2 } else { down })
+        P_UP | P_CANCEL => .Some(down + 1)
+        P_MOVE | P_HOVER => .Some(MOUSE_MOVE)
+        P_LEAVE => .Some(MOUSE_LEAVE)
+        _ => .None
+    }
+}
+
+/// A way in pixels, in the finer units of a device: `device` and `display` are how long a side of it is in both.
+fn fine(way: i32, device: i32, display: i32) -> i32 {
+    let k: f32 = if display > 0 { device.to_f32() / display.to_f32() } else { 1.0 }
+    (way.to_f32() * k).to_i32_sat()
+}
+
+const M_CTRL: u32 = 2
+const M_ALT: u32 = 4
+const KEY_ESCAPE: u32 = 0x1b
+const KEY_F1: u32 = 0x70
+const KEY_F24: u32 = 0x87
+
+/// Whether a key is the page's alone, and no shortcut of the app hears of it.
+fn page_keeps(key: u32, mods: u32, right_alt: bool) -> bool {
+    // What the page needs itself to edit a text, and what writes a letter with the right Alt key.
+    if mods == M_CTRL && (key == 'A' || key == 'C' || key == 'V' || key == 'X' || key == 'Y' || key == 'Z') { return true }
+    if right_alt && mods & M_CTRL != 0 { return true }
+    mods & (M_CTRL | M_ALT) == 0 && !(key >= KEY_F1 && key <= KEY_F24) && key != KEY_ESCAPE
+}
