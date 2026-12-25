@@ -1,11 +1,10 @@
 // What stays C++ of `vein dev` (dev.blood): the end of a trap in the app's code, which only that code's own runtime knows, and what
-// has to be there before the host's Blood is loaded. Only what bin/vein builds with --dev has this file.
+// loop.cpp calls in place of the app's code. Only what bin/vein builds with --dev has this file.
 #include "../core.h"
 
 extern "C" {
 void __blood_trap_guard_reset(void);
 bool VeinDevInstead();
-void VeinDevLaunched();
 uint64_t VeinDevOpen();
 uint64_t VeinDevSend(uint64_t app, const uint8_t *events, uint64_t length);
 uint64_t VeinDevTake(uint64_t app, uint8_t *out, uint64_t length);
@@ -18,6 +17,5 @@ namespace vein {
 VEIN_LOAD {
     code = {VeinDevOpen, VeinDevSend, VeinDevTake, VeinDevNow, VeinDevWork, true};
     hooks().instead = VeinDevInstead;
-    atLaunch([] { VeinDevLaunched(); return true; });
 }
 }

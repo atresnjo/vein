@@ -66,12 +66,8 @@ const std::wstring &resourceFolder();
 std::wstring file(std::string_view path);
 /// Run by `vein run`, which shows what an app logs.
 bool developing();
-/// Runs once on the UI thread, before the first window. When one answers false, the app ends at once.
-void atLaunch(std::function<bool()> fn);
-/// Runs once on the UI thread, when the app ends.
+/// Runs once on the UI thread, when the app ends. Not from a `VEIN_LOAD`.
 void atEnd(std::function<void()> fn);
-/// Ends the app without asking.
-void quit();
 /// Opens a link, a file or a folder as Explorer would. The error, or 0.
 DWORD openOutside(const std::wstring &what);
 
@@ -756,12 +752,10 @@ double now();
 /// Timers on the UI thread; `cancel` before the thing they touch goes.
 using Timer = uint64_t;
 Timer after(uint32_t ms, std::function<void()> fn);
-Timer every(uint32_t ms, std::function<void()> fn);
 void cancel(Timer t);
-/// Calls `tick` before each composition with `now()` until it answers false or is cancelled.
+/// Calls `tick` before each composition with `now()` until it answers false.
 using Ticket = uint64_t;
 Ticket frames(std::function<bool(double ms)> tick);
-void stopFrames(Ticket t);
 
 // ---- The environment
 

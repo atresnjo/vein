@@ -1,0 +1,866 @@
+/// The UI Automation provider: an object for each element somebody asks about, which finds its node again for every
+/// question, and answers with what tree.blood says of it. UI Automation calls it on the main thread: the providers say
+/// `ProviderOptions_UseComThreading`.
+namespace host.win.access
+
+// ---- An element as a provider keeps it
+
+/// A node may be gone when it is asked again, and a window too. `root` is the id of its window's root when it is the
+/// window itself; else `key` is what it is.
+@derive(Copy) pub struct Handle { pub root: u64 = 0, pub key: Key = Key {} }
+
+/// The one of an element of a window, which UI Automation knows from now on.
+pub fn handle_for(w: host.Window, a: At) -> Handle needs { host.win.All, std.Unsafe } {
+    remember(w)
+    if !a.empty() { return Handle { key: key_of(a) } }
+    let root = w.root()
+    Handle { root: if root.empty() { 0 } else { root.id() } }
+}
+pub fn Handle.same(h: Handle, o: Handle) -> bool { h.root == o.root && h.key.id == o.key.id && h.key.part == o.key.part }
+
+/// What a handle finds: its window and the element, none for the window itself. `ok` is false when it is gone, or no
+/// longer in a window.
+@derive(Copy) pub struct Found { pub ok: bool, pub w: host.Window, pub a: At }
+
+pub fn Handle.open(h: Handle) -> Found needs { host.win.All, std.Unsafe } {
+    if h.root != 0 { let w = window_of(h.root); return Found { ok: !w.empty(), w, a: At {} } }
+    let a = h.key.get()
+    if a.empty() { return Found { ok: false, w: no_window(), a } }
+    let w = a.node.window()
+    if w.empty() || hidden_in(a.node) { return Found { ok: false, w, a } }
+    if is_caption(a.part) { return Found { ok: lists_caption(w), w, a } }
+    if a.part >= ACTION {
+        let n = if said_of(a.node) is .Some(s) { s.actions.len() } else { 0 }
+        return Found { ok: (a.part - ACTION).to_u64() < n, w, a }
+    }
+    Found { ok: true, w, a }
+}
+
+// The failures UI Automation knows.
+priv fn gone() -> i32 { win.signed(win.UIA_E_ELEMENTNOTAVAILABLE) }
+priv fn off() -> i32 { win.signed(win.UIA_E_ELEMENTNOTENABLED) }
+priv fn cannot() -> i32 { win.signed(win.UIA_E_NOTSUPPORTED) }
+pub fn wrong() -> i32 { win.signed(win.UIA_E_INVALIDOPERATION) }
+pub fn element_gone() -> i32 { gone() }
+
+// ---- The values COM passes
+
+/// A text as COM has it, for the caller to free; 0 when there is no memory.
+pub fn bstr(s: str) -> u64 needs { host.win.All, std.Unsafe } { let wide = win.w(s); let n = wide.len().to_u32(); win.SysAllocStringLen(wide, n) }
+pub fn bstr_of(units: [u16]) -> u64 needs { host.win.All, std.Unsafe } {
+    let n = units.len().to_u32()
+    win.lent_units(units, { at => win.Dll.SysAllocStringLen(at, n) })
+}
+/// The text of one that comes in.
+pub fn units_of_bstr(b: u64) -> Vec<u16> needs { host.win.All, std.Unsafe } { if b == 0 { [] } else { win.units_at(b, win.Dll.SysStringLen(b).to_u64()) } }
+
+pub fn v_bool(on: bool) -> win.VARIANT { win.VARIANT { vt: win.VT_BOOL.to_u16(), ullVal: if on { 0xFFFF } else { 0 } } }
+pub fn v_int(n: i32) -> win.VARIANT { win.VARIANT { vt: win.VT_I4.to_u16(), ullVal: win.unsigned(n).to_u64() } }
+pub fn v_real(x: f64) -> win.VARIANT { win.VARIANT { vt: win.VT_R8.to_u16(), ullVal: x.to_bits() } }
+pub fn v_text(s: str) -> win.VARIANT needs { host.win.All, std.Unsafe } {
+    let b = bstr(s)
+    win.VARIANT { vt: (if b == 0 { win.VT_EMPTY } else { win.VT_BSTR }).to_u16(), ullVal: b }
+}
+/// One that holds a reference that comes with it.
+pub fn v_unknown(raw: u64) -> win.VARIANT { win.VARIANT { vt: win.VT_UNKNOWN.to_u16(), ullVal: raw } }
+/// Lets go of what one holds.
+pub fn cleared(move v: win.VARIANT) needs { host.win.All, std.Unsafe } { let x = v; let _ = win.VariantClear(mut x) }
+
+/// A text as the answer of a property: none when it is empty.
+priv fn told_text(out: win.OutVARIANT, s: str) -> i32 needs { host.win.All, std.Unsafe } {
+    if s.is_empty() { return win.S_OK }
+    let v = v_text(s)
+    out.set(v)
+    if v.vt == win.VT_EMPTY.to_u16() { win.E_OUTOFMEMORY } else { win.S_OK }
+}
+
+/// An array of COM's with one value after the other, which the caller lets go of; 0 when there is no memory.
+pub fn array_of(kind: u32, n: u64) -> u64 needs { host.win.All, std.Unsafe } { win.SafeArrayCreateVector(kind.to_u16(), 0, n.to_u32()) }
+/// Where its values lie.
+pub fn data_of(array: u64) -> u64 needs { host.win.All, std.Unsafe } { win.get_at<win.SAFEARRAY>(array).pvData }
+
+// ---- The objects
+
+/// The window itself, and an element in it. Both are the same but for what they answer to: a window is a fragment root,
+/// an element has the patterns, and `GetPatternProvider` says which of them it has.
+@derive(Copy) struct Element { h: Handle }
+const ROOT: win.Kind<Element> = win.kind("host.win.access.root")
+const ELEMENT: win.Kind<Element> = win.kind("host.win.access.element")
+
+priv fn handle<I: win.Interface>(me: I) -> Handle needs { host.win.All, std.Unsafe } { if ROOT.has(me) { ROOT.state(me).h } else { ELEMENT.state(me).h } }
+
+/// The provider of an element by one of its interfaces; of the window when it is none.
+priv fn made_as<I: win.Interface>(w: host.Window, a: At) -> win.Own<I> needs { host.win.All, std.Unsafe } {
+    let h = handle_for(w, a)
+    if h.root != 0 {
+        let o: win.Own<I> = ROOT.make()
+        ROOT.edit(o.it(), { mut s => s.h = h })
+        return o
+    }
+    let o: win.Own<I> = ELEMENT.make()
+    ELEMENT.edit(o.it(), { mut s => s.h = h })
+    o
+}
+pub fn provider_of(w: host.Window, a: At) -> win.Own<win.IRawElementProviderSimple2> needs { host.win.All, std.Unsafe } { made_as(w, a) }
+priv fn fragment(w: host.Window, a: At) -> win.Own<win.IRawElementProviderFragment> needs { host.win.All, std.Unsafe } { made_as(w, a) }
+/// The plain interface of a provider, for the functions of UI Automation.
+pub fn simple(p: win.IRawElementProviderSimple2) -> win.IRawElementProviderSimple { win.IRawElementProviderSimple { raw: p.raw } }
+
+/// Several elements of a window, as an array that the caller lets go of; 0 for none, as UI Automation wants it.
+pub fn several(w: host.Window, all: [At]) -> u64 needs { host.win.All, std.Unsafe } {
+    if all.is_empty() { return 0 }
+    let found = array_of(win.VT_UNKNOWN, all.len())
+    if found == 0 { return 0 }
+    let data = data_of(found)
+    // The array holds each from here on.
+    for i in 0..all.len() { win.set_at<u64>(data + i * 8, provider_of(w, all[i]).give()) }
+    found
+}
+
+/// The element a provider of ours is for; none for one of somebody else.
+pub fn handle_of(provider: win.IRawElementProviderSimple) -> Option<Handle> needs { host.win.All, std.Unsafe } {
+    let mine: win.Own<host.AccessElementCalls> = win.query(provider)
+    defer mine.release()
+    if mine.empty() { .None } else { .Some(handle(mine.it())) }
+}
+
+// ---- What it says of an element
+
+/// What a node reads and edits, or none.
+pub fn words_of(a: At) -> host.Words needs { host.win.All, std.Unsafe } {
+    if a.empty() || a.part != 0 || !host.C.VeinSpeaks(a.node) { host.Words { raw: 0 } } else { host.C.VeinAnySpeaks().axWords(a.node) }
+}
+/// The methods of words, for as long as what comes back is held.
+pub fn calls_of(w: host.Words) -> win.Own<host.WordsCalls> needs { host.win.All, std.Unsafe } { win.owned(host.C.VeinWordsCalls(w).raw) }
+pub fn words_edit(w: host.Words) -> bool needs { host.win.All, std.Unsafe } { let c = calls_of(w); defer c.release(); c.it().edits() }
+pub fn words_secret(w: host.Words) -> bool needs { host.win.All, std.Unsafe } { let c = calls_of(w); defer c.release(); c.it().secret() }
+
+priv fn has_range(b: About) -> bool { b.max > b.min || b.steps || b.sets }
+priv fn is_typed(a: At, b: About) -> bool needs { host.win.All, std.Unsafe } { in_set(b.role, TYPED) || words_edit(words_of(a)) }
+/// One of several that are chosen from, or a row that is chosen by a press.
+priv fn can_be_chosen(b: About) -> bool {
+    if in_set(b.role, bit(R_OPTION) | bit(R_TREE_ITEM) | bit(R_TAB) | bit(R_RADIO) | bit(R_MENU_RADIO)) { return true }
+    in_set(b.role, CHOSEN) && (b.selected || (b.presses && in_set(b.role, bit(R_ROW) | bit(R_LIST_ITEM))))
+}
+priv fn can_expand(b: About) -> bool { b.expanded != 0 || (b.popup && b.presses) || b.role == R_COMBO }
+priv fn is_toggled(b: About) -> bool { b.checked != 0 && !in_set(b.role, bit(R_RADIO) | bit(R_TAB) | bit(R_MENU_RADIO)) }
+
+priv fn has_pattern(a: At, b: About, pattern: u32) -> bool needs { host.win.All, std.Unsafe } {
+    if pattern == win.UIA_InvokePatternId { return b.presses && !is_toggled(b) && !in_set(b.role, bit(R_RADIO) | bit(R_TAB) | bit(R_CHECKBOX) | bit(R_SWITCH)) }
+    if pattern == win.UIA_TogglePatternId { return is_toggled(b) }
+    if pattern == win.UIA_ExpandCollapsePatternId { return can_expand(b) }
+    if pattern == win.UIA_SelectionItemPatternId { return can_be_chosen(b) }
+    if pattern == win.UIA_SelectionPatternId || pattern == win.UIA_SelectionPattern2Id {
+        return in_set(b.role, bit(R_RADIO_GROUP) | bit(R_TAB_LIST) | bit(R_LIST_BOX) | bit(R_TREE) | bit(R_CALENDAR)) || (in_set(b.role, CHOOSING) && !chosen_in(a).is_empty())
+    }
+    if pattern == win.UIA_RangeValuePatternId { return has_range(b) }
+    if pattern == win.UIA_ValuePatternId { return is_typed(a, b) || !b.value.is_empty() }
+    if pattern == win.UIA_ScrollPatternId { return a.part == 0 && host.C.VeinIsScroll(a.node) }
+    if pattern == win.UIA_ScrollItemPatternId { return !host.C.VeinScrollAround(a.node.parent()).empty() }
+    if pattern == win.UIA_GridPatternId || pattern == win.UIA_TablePatternId { return in_set(b.role, TABLES) && !rows_of(a).is_empty() }
+    if pattern == win.UIA_GridItemPatternId || pattern == win.UIA_TableItemPatternId { return in_set(b.role, CELLS) && !around(a, TABLES).empty() }
+    if pattern == win.UIA_TextPatternId || pattern == win.UIA_TextPattern2Id { return words_of(a).raw != 0 }
+    if pattern == win.UIA_TextEditPatternId { return words_edit(words_of(a)) }
+    false
+}
+
+priv fn get_options(out: win.OutU32) -> i32 needs { std.Unsafe } {
+    out.set(win.ProviderOptions_ServerSideProvider | win.ProviderOptions_UseComThreading)
+    win.S_OK
+}
+priv fn get_pattern(me: win.IRawElementProviderSimple2, id: i32, out: win.OutObject) -> i32 needs { host.win.All, std.Unsafe } {
+    out.none()
+    let h = handle(me)
+    let f = h.open()
+    if !f.ok { return gone() }
+    let p = win.unsigned(id)
+    if f.a.empty() || !has_pattern(f.a, about_at(f.a), p) { return win.S_OK }
+    if p == win.UIA_TextPatternId || p == win.UIA_TextPattern2Id || p == win.UIA_TextEditPatternId { out.give(text_pattern(h)) }
+    // Whatever pattern it is, UI Automation asks the object for the interface it needs.
+    else { out.give(win.own(me)) }
+    win.S_OK
+}
+
+/// A number of the app's, as large as Windows takes one.
+fn int_of(n: i64) -> i32 { std.num.clamp(n, -0x7fff_ffff, 0x7fff_ffff).to_i32() }
+/// The control type of an element.
+pub fn control_type(a: At, b: About) -> i32 needs { host.win.All, std.Unsafe } { control_of(b.role, b.steps || b.sets, { => !rows_of(a).is_empty() }).to_i32() }
+
+priv fn get_property(me: win.IRawElementProviderSimple2, id: i32, out: win.OutVARIANT) -> i32 needs { host.win.All, std.Unsafe } {
+    out.set(win.VARIANT {})
+    let f = handle(me).open()
+    if !f.ok { return gone() }
+    let p = win.unsigned(id)
+    if p == win.UIA_FrameworkIdPropertyId || p == win.UIA_ProviderDescriptionPropertyId { return told_text(out, "Vein") }
+    // The rest of a window, Windows says itself.
+    if f.a.empty() { return win.S_OK }
+    let (w, a) = (f.w, f.a)
+    let b = about_at(a)
+    let said: Option<Held> = if a.part != 0 { .None } else { said_of(a.node) }
+    if p == win.UIA_ControlTypePropertyId { out.set(v_int(control_type(a, b))); return win.S_OK }
+    if p == win.UIA_LocalizedControlTypePropertyId { return told_text(out, called_for(b.role, host.C.VeinSpeaksIn())) }
+    if p == win.UIA_NamePropertyId { return told_text(out, name_of(a)) }
+    if p == win.UIA_HelpTextPropertyId { return told_text(out, b.hint) }
+    if p == win.UIA_FullDescriptionPropertyId { return told_text(out, more_of(a)) }
+    if p == win.UIA_AutomationIdPropertyId { return told_text(out, b.test_id) }
+    if p == win.UIA_AcceleratorKeyPropertyId { return told_text(out, b.keys) }
+    if p == win.UIA_IsEnabledPropertyId { out.set(v_bool(!b.disabled)); return win.S_OK }
+    if p == win.UIA_IsControlElementPropertyId || p == win.UIA_IsContentElementPropertyId { out.set(v_bool(true)); return win.S_OK }
+    if p == win.UIA_IsKeyboardFocusablePropertyId { out.set(v_bool(!b.disabled && a.part < ACTION && host.C.VeinCanFocus(a.node))); return win.S_OK }
+    if p == win.UIA_HasKeyboardFocusPropertyId { let (_, now) = focus_now(); out.set(v_bool(now == a)); return win.S_OK }
+    if p == win.UIA_IsOffscreenPropertyId {
+        if !w.open() { out.set(v_bool(true)); return win.S_OK }
+        let r = shown_of(a.node, place_of(a))
+        out.set(v_bool(r.w <= 0.0 || r.h <= 0.0))
+        return win.S_OK
+    }
+    if p == win.UIA_IsPasswordPropertyId { out.set(v_bool(words_secret(words_of(a)))); return win.S_OK }
+    if p == win.UIA_IsDialogPropertyId { out.set(v_bool(b.role == R_DIALOG || b.role == R_ALERT_DIALOG)); return win.S_OK }
+    if p == win.UIA_ItemStatusPropertyId { return if b.busy { told_text(out, "busy") } else { win.S_OK } }
+    if p == win.UIA_IsDataValidForFormPropertyId { out.set(v_bool(!b.invalid)); return win.S_OK }
+    if p == win.UIA_LiveSettingPropertyId {
+        let live = if said is .Some(s) { s.live } else { LIVE_AUTO }
+        if live == LIVE_NOW || (live == LIVE_AUTO && b.role == R_ALERT) { out.set(v_int(win.Assertive.to_i32())) }
+        else if live == LIVE_POLITE || (live == LIVE_AUTO && b.role == R_STATUS) { out.set(v_int(win.Polite.to_i32())) }
+        return win.S_OK
+    }
+    if p == win.UIA_HeadingLevelPropertyId {
+        if b.role == R_HEADING { out.set(v_int((win.HeadingLevel1 + std.num.clamp(b.level, 1, 9) - 1).to_i32())) }
+        return win.S_OK
+    }
+    if p == win.UIA_LevelPropertyId {
+        if b.level != 0 && b.role != R_HEADING { out.set(v_int(int_of(b.level.to_i64()))) }
+        return win.S_OK
+    }
+    if p == win.UIA_PositionInSetPropertyId || p == win.UIA_SizeOfSetPropertyId {
+        if b.row < 0 || in_set(b.role, CELLS | bit(R_ROW)) { return win.S_OK }
+        let list = around(a, HOLDING & ~bit(R_GROUP))
+        let n = if list.empty() { 0 } else { about_at(list).rows }
+        if n <= 0 { return win.S_OK }
+        out.set(v_int(int_of((if p == win.UIA_PositionInSetPropertyId { b.row + 1 } else { n }))))
+        return win.S_OK
+    }
+    if p == win.UIA_OrientationPropertyId {
+        if !in_set(b.role, bit(R_SLIDER) | bit(R_SCROLL_BAR) | bit(R_SEPARATOR) | bit(R_PROGRESS)) { return win.S_OK }
+        let r = place_of(a)
+        // A thumb says nothing of the way it goes: what is around it does.
+        let up = a.node.parent()
+        let o = if b.role == R_SLIDER && !up.empty() && a.part == 0 { place_in(up, host.Rect { w: up.frame().w, h: up.frame().h }) } else { r }
+        out.set(v_int((if o.h > o.w { win.OrientationType_Vertical } else { win.OrientationType_Horizontal }).to_i32()))
+        return win.S_OK
+    }
+    if p == win.UIA_ControllerForPropertyId { if said is .Some(s) { to_one(out, w, tagged(s.controls)) }; return win.S_OK }
+    if p == win.UIA_DescribedByPropertyId { if said is .Some(s) { to_one(out, w, tagged(s.about)) }; return win.S_OK }
+    if p == win.UIA_AriaRolePropertyId { return told_text(out, aria_of(b.role)) }
+    if p == win.UIA_AriaPropertiesPropertyId {
+        let current = if said is .Some(s) { s.current } else { 0 }
+        return told_text(out, aria_states(b.invalid, b.busy, b.popup, current))
+    }
+    if p == win.UIA_CulturePropertyId {
+        let language = host.C.VeinLanguage().rest()
+        if language.is_empty() { return win.S_OK }
+        let l = win.LocaleNameToLCID(win.w(language), win.LOCALE_ALLOW_NEUTRAL_NAMES)
+        if l != 0 { out.set(v_int((l & 0xFFFF).to_i32())) }
+        return win.S_OK
+    }
+    win.S_OK
+}
+/// What one node is read as, as an array of one.
+priv fn to_one(out: win.OutVARIANT, w: host.Window, n: host.Node) needs { host.win.All, std.Unsafe } {
+    let e = if !n.empty() && n.window() == w { element_of(n) } else { host.NONE }
+    if e.empty() { return }
+    let all: Vec<At> = [whole(e)]
+    let array = several(w, all[..])
+    if array != 0 { out.set(win.VARIANT { vt: (win.VT_ARRAY | win.VT_UNKNOWN).to_u16(), ullVal: array }) }
+}
+
+priv fn get_host(me: win.IRawElementProviderSimple2, out: win.OutObject) -> i32 needs { host.win.All, std.Unsafe } {
+    out.none()
+    let h = handle(me)
+    if h.root == 0 { return win.S_OK }
+    let w = window_of(h.root)
+    if w.empty() { gone() } else { win.UiaHostProviderFromHwnd(w.hwnd(), out.raw) }
+}
+
+/// Finds it for something the user does: what failed, or `S_OK`.
+priv fn usable_at(h: Handle) -> (i32, Found) needs { host.win.All, std.Unsafe } {
+    let f = h.open()
+    if !f.ok { return (gone(), f) }
+    if f.a.empty() { return (cannot(), f) }
+    (if about_at(f.a).disabled { off() } else { win.S_OK }, f)
+}
+priv fn show_menu(me: win.IRawElementProviderSimple2) -> i32 needs { host.win.All, std.Unsafe } {
+    let (hr, f) = usable_at(handle(me))
+    if hr < 0 { return hr }
+    if open_menu(f.a) { win.S_OK } else { cannot() }
+}
+
+// ---- Where it is in the tree
+
+priv fn navigate(me: win.IRawElementProviderFragment, way: u32, out: win.OutObject) -> i32 needs { host.win.All, std.Unsafe } {
+    out.none()
+    let f = handle(me).open()
+    if !f.ok { return gone() }
+    let (w, a) = (f.w, f.a)
+    if way == win.NavigateDirection_FirstChild || way == win.NavigateDirection_LastChild {
+        let all = if a.empty() { window_children(w) } else { children_of(a) }
+        if !all.is_empty() { out.give(fragment(w, if way == win.NavigateDirection_FirstChild { all[0] } else { all[all.len() - 1] })) }
+        return win.S_OK
+    }
+    // What is around a window is Windows' own.
+    if a.empty() { return win.S_OK }
+    let up = parent_of(a)
+    if way == win.NavigateDirection_Parent { out.give(fragment(w, up)); return win.S_OK }
+    let all = if up.empty() { window_children(w) } else { children_of(up) }
+    let .Some(i) = all.find_index({ c => c == a }) else { return win.S_OK }
+    if way == win.NavigateDirection_NextSibling { if i + 1 < all.len() { out.give(fragment(w, all[i + 1])) } }
+    else if i > 0 { out.give(fragment(w, all[i - 1])) }
+    win.S_OK
+}
+priv fn runtime_id(me: win.IRawElementProviderFragment, out: win.OutU64) -> i32 needs { host.win.All, std.Unsafe } {
+    out.set(0)
+    let h = handle(me)
+    // The window's is Windows' own.
+    if h.root != 0 { return win.S_OK }
+    let array = array_of(win.VT_I4, 4)
+    if array == 0 { return win.E_OUTOFMEMORY }
+    let data = data_of(array)
+    let id: [u32; 4] = [win.UiaAppendRuntimeId, (h.key.id & 0xFFFF_FFFF).to_u32(), (h.key.id >> 32).to_u32(), h.key.part]
+    for i in 0..4 { win.set_at<u32>(data + i * 4, id[i]) }
+    out.set(array)
+    win.S_OK
+}
+/// A place in a window's points on the screen, in pixels; and a point on the screen in the window's points.
+pub fn screen_of(w: host.Window, r: host.Rect) -> host.Rect needs { host.win.All, std.Unsafe } {
+    let k = w.scale()
+    let o = w.screen(host.ZERO)
+    host.Rect { x: o.x.to_f32() + r.x * k, y: o.y.to_f32() + r.y * k, w: r.w * k, h: r.h * k }
+}
+pub fn window_point(w: host.Window, x: f64, y: f64) -> host.Point needs { host.win.All, std.Unsafe } {
+    let o = w.screen(host.ZERO)
+    let k = w.scale().to_f64()
+    host.Point { x: ((x - o.x.to_f64()) / k).to_f32(), y: ((y - o.y.to_f64()) / k).to_f32() }
+}
+priv fn bounds(me: win.IRawElementProviderFragment, out: win.OutUiaRect) -> i32 needs { host.win.All, std.Unsafe } {
+    out.set(win.UiaRect {})
+    let f = handle(me).open()
+    if !f.ok { return gone() }
+    // The window's is Windows' own.
+    if f.a.empty() { return win.S_OK }
+    let r = screen_of(f.w, place_of(f.a))
+    out.set(win.UiaRect { left: r.x.to_f64(), top: r.y.to_f64(), width: r.w.to_f64(), height: r.h.to_f64() })
+    win.S_OK
+}
+priv fn no_roots(out: win.OutU64) -> i32 needs { std.Unsafe } { out.set(0); win.S_OK }
+priv fn set_focus(me: win.IRawElementProviderFragment) -> i32 needs { host.win.All, std.Unsafe } {
+    let f = handle(me).open()
+    if !f.ok { return gone() }
+    if !f.a.empty() { let _ = focus_at(f.a); return win.S_OK }
+    let _ = win.SetForegroundWindow(f.w.hwnd())
+    win.S_OK
+}
+priv fn get_root(me: win.IRawElementProviderFragment, out: win.OutObject) -> i32 needs { host.win.All, std.Unsafe } {
+    out.none()
+    let f = handle(me).open()
+    if !f.ok { return gone() }
+    let root: win.Own<win.IRawElementProviderFragmentRoot> = made_as(f.w, At {})
+    out.give(root)
+    win.S_OK
+}
+priv fn from_point(me: win.IRawElementProviderFragmentRoot, x: f64, y: f64, out: win.OutObject) -> i32 needs { host.win.All, std.Unsafe } {
+    out.none()
+    let f = handle(me).open()
+    if !f.ok { return gone() }
+    out.give(fragment(f.w, element_under(f.w, window_point(f.w, x, y))))
+    win.S_OK
+}
+priv fn get_focus(me: win.IRawElementProviderFragmentRoot, out: win.OutObject) -> i32 needs { host.win.All, std.Unsafe } {
+    out.none()
+    let f = handle(me).open()
+    if !f.ok { return gone() }
+    let at = focus_in(f.w)
+    if !at.empty() { out.give(fragment(f.w, at)) }
+    win.S_OK
+}
+
+// ---- Pressing, switching, opening
+
+priv fn invoke(me: win.IInvokeProvider) -> i32 needs { host.win.All, std.Unsafe } {
+    let h = handle(me)
+    let (hr, _) = usable_at(h)
+    if hr < 0 { return hr }
+    // It returns before the press does anything: that may open a dialog, which would keep the caller waiting.
+    host.later(h, { h => invoked(h) })
+    win.S_OK
+}
+priv fn invoked(h: Handle) needs { host.win.All, std.Unsafe } {
+    let f = h.open()
+    if !f.ok || !press(f.a, 0) { return }
+    let still = h.open()
+    if !listening() || !still.ok { return }
+    let p = provider_of(still.w, still.a)
+    defer p.release()
+    let _ = win.UiaRaiseAutomationEvent(simple(p.it()), win.UIA_Invoke_InvokedEventId.to_i32())
+}
+priv fn toggle(me: win.IToggleProvider) -> i32 needs { host.win.All, std.Unsafe } {
+    let (hr, f) = usable_at(handle(me))
+    if hr < 0 { return hr }
+    if press(f.a, 0) { win.S_OK } else { wrong() }
+}
+/// What is asked of what an element is now, or that it is gone.
+priv fn about_now(h: Handle) -> Option<About> needs { host.win.All, std.Unsafe } { let f = h.open(); if f.ok { .Some(about_at(f.a)) } else { .None } }
+priv fn toggle_state(me: win.IToggleProvider, out: win.OutU32) -> i32 needs { host.win.All, std.Unsafe } {
+    out.set(win.ToggleState_Off)
+    let .Some(b) = about_now(handle(me)) else { return gone() }
+    out.set(win.unsigned(toggle_of(b.checked)))
+    win.S_OK
+}
+priv fn expand_state(me: win.IExpandCollapseProvider, out: win.OutU32) -> i32 needs { host.win.All, std.Unsafe } {
+    out.set(win.ExpandCollapseState_Collapsed)
+    let .Some(b) = about_now(handle(me)) else { return gone() }
+    out.set(if b.expanded == 2 { win.ExpandCollapseState_Expanded } else if b.expanded == 1 || can_expand(b) { win.ExpandCollapseState_Collapsed } else { win.ExpandCollapseState_LeafNode })
+    win.S_OK
+}
+priv fn expand_to(me: win.IExpandCollapseProvider, open: bool) -> i32 needs { host.win.All, std.Unsafe } {
+    let (hr, f) = usable_at(handle(me))
+    if hr < 0 { return hr }
+    let a = f.a
+    let b = about_at(a)
+    if !can_expand(b) { return wrong() }
+    if (b.expanded == 2) == open { return win.S_OK }
+    if a.part == 0 && taps(a.node) { return if press(a, 0) { win.S_OK } else { wrong() } }
+    asking()
+    defer asked_done()
+    if host.C.VeinSpeaks(a.node) && host.C.VeinAnySpeaks().axExpand(a.node, a.part, open) { win.S_OK } else { wrong() }
+}
+
+// ---- Choosing
+
+priv fn choose_it(me: win.ISelectionItemProvider, on: bool, alone: bool) -> i32 needs { host.win.All, std.Unsafe } {
+    let (hr, f) = usable_at(handle(me))
+    if hr < 0 { return hr }
+    let a = f.a
+    let is = is_chosen(a)
+    let role = about_at(a).role
+    if !on && !is { return win.S_OK }
+    if !on && in_set(role, bit(R_RADIO) | bit(R_TAB) | bit(R_MENU_RADIO)) { return wrong() }
+    if on && is && (!alone || chosen_in(around(a, CHOOSING)).len() < 2) { return win.S_OK }
+    if a.part == 0 && taps(a.node) {
+        // With Ctrl a press adds to what is chosen, or takes one out of it.
+        let others = !alone && !chosen_in(around(a, CHOOSING)).is_empty()
+        return if press(a, if !on || others { host.M_CTRL } else { 0 }) { win.S_OK } else { wrong() }
+    }
+    asking()
+    defer asked_done()
+    if host.C.VeinSpeaks(a.node) && host.C.VeinAnySpeaks().axSelect(a.node, a.part, on, alone) { win.S_OK } else { wrong() }
+}
+priv fn is_selected(me: win.ISelectionItemProvider, out: win.OutI32) -> i32 needs { host.win.All, std.Unsafe } {
+    out.set(0)
+    let f = handle(me).open()
+    if !f.ok { return gone() }
+    out.set(if is_chosen(f.a) { 1 } else { 0 })
+    win.S_OK
+}
+priv fn container(me: win.ISelectionItemProvider, out: win.OutObject) -> i32 needs { host.win.All, std.Unsafe } {
+    out.none()
+    let f = handle(me).open()
+    if !f.ok { return gone() }
+    let holder = around(f.a, CHOOSING)
+    if !holder.empty() { out.give(provider_of(f.w, holder)) }
+    win.S_OK
+}
+priv fn selection(me: win.ISelectionProvider2, out: win.OutU64) -> i32 needs { host.win.All, std.Unsafe } {
+    out.set(0)
+    let f = handle(me).open()
+    if !f.ok { return gone() }
+    out.set(several(f.w, chosen_in(f.a)[..]))
+    win.S_OK
+}
+/// Blood does not say whether more than one can be chosen; more than one that is chosen does.
+priv fn selects_more(me: win.ISelectionProvider2, out: win.OutI32) -> i32 needs { host.win.All, std.Unsafe } {
+    out.set(0)
+    let f = handle(me).open()
+    if !f.ok { return gone() }
+    out.set(if chosen_in(f.a).len() > 1 { 1 } else { 0 })
+    win.S_OK
+}
+priv fn selection_required(me: win.ISelectionProvider2, out: win.OutI32) -> i32 needs { host.win.All, std.Unsafe } {
+    out.set(0)
+    let .Some(b) = about_now(handle(me)) else { return gone() }
+    out.set(if b.role == R_TAB_LIST { 1 } else { 0 })
+    win.S_OK
+}
+priv fn chosen_at(me: win.ISelectionProvider2, last: bool, out: win.OutObject) -> i32 needs { host.win.All, std.Unsafe } {
+    out.none()
+    let f = handle(me).open()
+    if !f.ok { return gone() }
+    let all = chosen_in(f.a)
+    if !all.is_empty() { out.give(provider_of(f.w, if last { all[all.len() - 1] } else { all[0] })) }
+    win.S_OK
+}
+priv fn chosen_now(me: win.ISelectionProvider2, out: win.OutObject) -> i32 needs { host.win.All, std.Unsafe } {
+    out.none()
+    let f = handle(me).open()
+    if !f.ok { return gone() }
+    let at = focus_in(f.w)
+    if !at.empty() { for one in chosen_in(f.a) { if one == at { out.give(provider_of(f.w, one)); return win.S_OK } } }
+    chosen_at(me, false, out)
+}
+priv fn chosen_count(me: win.ISelectionProvider2, out: win.OutI32) -> i32 needs { host.win.All, std.Unsafe } {
+    out.set(0)
+    let f = handle(me).open()
+    if !f.ok { return gone() }
+    out.set(chosen_in(f.a).len().to_i32())
+    win.S_OK
+}
+
+// ---- Values
+
+priv fn set_number(me: win.IRangeValueProvider, to: f64) -> i32 needs { host.win.All, std.Unsafe } { set_number_of(handle(me), to) }
+priv fn set_number_of(h: Handle, to: f64) -> i32 needs { host.win.All, std.Unsafe } {
+    let (hr, f) = usable_at(h)
+    if hr < 0 { return hr }
+    let b = about_at(f.a)
+    if to != to || (b.max > b.min && (to < b.min.to_f64() || to > b.max.to_f64())) { return win.E_INVALIDARG }
+    if set_to(f.a, to) { win.S_OK } else { wrong() }
+}
+priv fn number(me: win.IRangeValueProvider, out: win.OutF64) -> i32 needs { host.win.All, std.Unsafe } {
+    out.set(0.0)
+    let .Some(b) = about_now(handle(me)) else { return gone() }
+    out.set(b.now.to_f64())
+    win.S_OK
+}
+/// For both RangeValue and Value.
+priv fn read_only(h: Handle, out: win.OutI32) -> i32 needs { host.win.All, std.Unsafe } {
+    out.set(1)
+    let f = h.open()
+    if !f.ok { return gone() }
+    let b = about_at(f.a)
+    out.set(if b.disabled || !(b.steps || b.sets || words_edit(words_of(f.a))) { 1 } else { 0 })
+    win.S_OK
+}
+priv fn finite(x: f64) -> bool { x - x == 0.0 }
+priv const LARGEST: f64 = 1.7976931348623157e308
+priv fn bound(me: win.IRangeValueProvider, upper: bool, out: win.OutF64) -> i32 needs { host.win.All, std.Unsafe } {
+    out.set(0.0)
+    let .Some(b) = about_now(handle(me)) else { return gone() }
+    let v = (if upper { b.max } else { b.min }).to_f64()
+    out.set(if b.max > b.min && finite(v) { v } else if upper { LARGEST } else { -LARGEST })
+    win.S_OK
+}
+priv fn step_of(b: About) -> f64 {
+    if b.step > 0.0 { return b.step.to_f64() }
+    let all = b.max.to_f64() - b.min.to_f64()
+    if all > 0.0 && finite(all) { all / 20.0 } else { 1.0 }
+}
+priv fn change(me: win.IRangeValueProvider, large: bool, out: win.OutF64) -> i32 needs { host.win.All, std.Unsafe } {
+    out.set(0.0)
+    let .Some(b) = about_now(handle(me)) else { return gone() }
+    out.set(if large { 5.0 * step_of(b) } else { step_of(b) })
+    win.S_OK
+}
+/// A number as `wcstod` reads all of a text, after the spaces before it; none when something else is there.
+priv fn number_in(s: str) -> Option<f64> {
+    let t = s.trim_start()
+    if t.is_empty() { return .None }
+    try { .Some(std.num.parse_f64(t)?) } catch { std.Malformed { .. } => .None }
+}
+priv fn set_text(me: win.IValueProvider, to: u64) -> i32 needs { host.win.All, std.Unsafe } {
+    let h = handle(me)
+    let (hr, f) = usable_at(h)
+    if hr < 0 { return hr }
+    if to == 0 { return win.E_INVALIDARG }
+    let words = words_of(f.a)
+    if words_edit(words) {
+        let c = calls_of(words)
+        defer c.release()
+        let text = win.units_at(to, win.Rt.wcslen(to))
+        asking()
+        defer asked_done()
+        return if c.it().write(0, c.it().length(), text[..]) { win.S_OK } else { wrong() }
+    }
+    let .Some(n) = number_in(win.text(to)) else { return wrong() }
+    if has_range(about_at(f.a)) { set_number_of(h, n) } else { wrong() }
+}
+priv fn text_value(me: win.IValueProvider, out: win.OutU64) -> i32 needs { host.win.All, std.Unsafe } {
+    out.set(0)
+    let f = handle(me).open()
+    if !f.ok { return gone() }
+    let words = words_of(f.a)
+    let units: Vec<u16> = if words_edit(words) {
+        if words_secret(words) { [] } else { let c = calls_of(words); defer c.release(); slice_units(words, 0, c.it().length()) }
+    } else { std.utf16.utf8_to_utf16(about_at(f.a).value) }
+    let b = bstr_of(units[..])
+    out.set(b)
+    if b == 0 { win.E_OUTOFMEMORY } else { win.S_OK }
+}
+/// The UTF-16 units of a range of words, as they are.
+pub fn slice_units(w: host.Words, at: u32, length: u32) -> Vec<u16> needs { host.win.All, std.Unsafe } {
+    let r = host.C.VeinAccessSlice(w, at, length)
+    win.units_at(r.at, (r.end - r.at) / 2)
+}
+
+// ---- Scrolling
+
+priv fn scroller(h: Handle) -> (i32, At) needs { host.win.All, std.Unsafe } {
+    let f = h.open()
+    if !f.ok { return (gone(), f.a) }
+    if f.a.empty() || !host.C.VeinIsScroll(f.a.node) { return (cannot(), f.a) }
+    (win.S_OK, f.a)
+}
+priv fn by_amount(how: u32, view: f32) -> f32 {
+    if how == win.ScrollAmount_LargeDecrement { -0.875 * view } else if how == win.ScrollAmount_SmallDecrement { -40.0 }
+    else if how == win.ScrollAmount_LargeIncrement { 0.875 * view } else if how == win.ScrollAmount_SmallIncrement { 40.0 } else { 0.0 }
+}
+priv fn scroll(me: win.IScrollProvider, across: u32, down: u32) -> i32 needs { host.win.All, std.Unsafe } {
+    let (hr, a) = scroller(handle(me))
+    if hr < 0 { return hr }
+    let s = host.C.VeinScrolled(a.node)
+    let ways = host.C.VeinScrollWays(a.node)
+    if (across != win.ScrollAmount_NoAmount && ways & 1 == 0) || (down != win.ScrollAmount_NoAmount && ways & 2 == 0) { return wrong() }
+    host.C.VeinScrollTo(a.node, host.Point { x: s.at.x + by_amount(across, s.view_.w), y: s.at.y + by_amount(down, s.view_.h) }, false)
+    win.S_OK
+}
+priv const NO_SCROLL: f64 = -1.0
+priv fn placed_at(to: f64, now: f32, least: f32, most: f32) -> f32 { if to == NO_SCROLL { now } else { least + (to / 100.0).to_f32() * std.num.max(most - least, 0.0) } }
+priv fn scroll_to(me: win.IScrollProvider, across: f64, down: f64) -> i32 needs { host.win.All, std.Unsafe } {
+    let (hr, a) = scroller(handle(me))
+    if hr < 0 { return hr }
+    let s = host.C.VeinScrolled(a.node)
+    let ways = host.C.VeinScrollWays(a.node)
+    let refused = percent_refused(across, ways & 1 != 0)
+    if refused < 0 { return refused }
+    let refused_down = percent_refused(down, ways & 2 != 0)
+    if refused_down < 0 { return refused_down }
+    let x = placed_at(across, s.at.x, -s.inset[0], s.content.w - s.view_.w + s.inset[2])
+    let y = placed_at(down, s.at.y, -s.inset[1], s.content.h - s.view_.h + s.inset[3])
+    host.C.VeinScrollTo(a.node, host.Point { x, y }, false)
+    win.S_OK
+}
+/// Why a percent cannot be scrolled to that way, or `S_OK`.
+priv fn percent_refused(to: f64, way: bool) -> i32 {
+    if to == NO_SCROLL { return win.S_OK }
+    if !way { return wrong() }
+    if to >= 0.0 && to <= 100.0 { win.S_OK } else { win.E_INVALIDARG }
+}
+priv fn scroll_value(me: win.IScrollProvider, across: bool, size: bool, out: win.OutF64) -> i32 needs { host.win.All, std.Unsafe } {
+    out.set(if size { 100.0 } else { NO_SCROLL })
+    let (hr, a) = scroller(handle(me))
+    if hr < 0 { return hr }
+    let ways = host.C.VeinScrollWays(a.node)
+    if ways & (if across { 1u32 } else { 2u32 }) == 0 { return win.S_OK }
+    let s = host.C.VeinScrolled(a.node)
+    let before = s.inset[if across { 0 } else { 1 }]
+    let after = s.inset[if across { 2 } else { 3 }]
+    let at = (if across { s.at.x } else { s.at.y }) + before
+    let view = if across { s.view_.w } else { s.view_.h }
+    let whole = (if across { s.content.w } else { s.content.h }) + before + after
+    let v = if size { std.num.clamp(if whole > 0.0 { view.to_f64() / whole.to_f64() * 100.0 } else { 100.0 }, 0.0, 100.0) }
+        else if whole > view { std.num.clamp(at.to_f64() / (whole - view).to_f64() * 100.0, 0.0, 100.0) } else { 0.0 }
+    out.set(v)
+    win.S_OK
+}
+priv fn scrolls(me: win.IScrollProvider, across: bool, out: win.OutI32) -> i32 needs { host.win.All, std.Unsafe } {
+    out.set(0)
+    let (hr, a) = scroller(handle(me))
+    if hr < 0 { return hr }
+    out.set(if host.C.VeinScrollWays(a.node) & (if across { 1u32 } else { 2u32 }) != 0 { 1 } else { 0 })
+    win.S_OK
+}
+priv fn into_view(me: win.IScrollItemProvider) -> i32 needs { host.win.All, std.Unsafe } {
+    let f = handle(me).open()
+    if !f.ok { return gone() }
+    if f.a.empty() { return cannot() }
+    host.C.VeinScrollIntoView(f.a.node)
+    win.S_OK
+}
+
+// ---- Tables
+
+priv fn grid_item(me: win.IGridProvider, row: i32, col: i32, out: win.OutObject) -> i32 needs { host.win.All, std.Unsafe } {
+    out.none()
+    let f = handle(me).open()
+    if !f.ok { return gone() }
+    if row < 0 || col < 0 || row.to_i64() >= row_count(f.a) || col.to_i64() >= col_count(f.a) { return win.E_INVALIDARG }
+    // One that is scrolled away is not described, and so is not there.
+    let c = cell_at(f.a, row.to_i64(), col.to_i64())
+    if !c.empty() { out.give(provider_of(f.w, c)) }
+    win.S_OK
+}
+priv fn counted(me: win.IGridProvider, cols: bool, out: win.OutI32) -> i32 needs { host.win.All, std.Unsafe } {
+    out.set(0)
+    let f = handle(me).open()
+    if !f.ok { return gone() }
+    out.set(int_of((if cols { col_count(f.a) } else { row_count(f.a) })))
+    win.S_OK
+}
+priv fn cell_place(me: win.IGridItemProvider, row: bool, out: win.OutI32) -> i32 needs { host.win.All, std.Unsafe } {
+    out.set(0)
+    let f = handle(me).open()
+    if !f.ok { return gone() }
+    let a = f.a
+    let b = about_at(a)
+    if row && b.row >= 0 { out.set(int_of(b.row)); return win.S_OK }
+    if !row && b.col >= 0 { out.set(int_of(b.col)); return win.S_OK }
+    let (r, table) = (around(a, bit(R_ROW)), around(a, TABLES))
+    if !r.empty() { out.set((if row { if table.empty() { 0 } else { row_at(r, table) } } else { col_at(a, r) }).to_i32()) }
+    win.S_OK
+}
+priv fn one_span(out: win.OutI32) -> i32 needs { std.Unsafe } { out.set(1); win.S_OK }
+priv fn containing(me: win.IGridItemProvider, out: win.OutObject) -> i32 needs { host.win.All, std.Unsafe } {
+    out.none()
+    let f = handle(me).open()
+    if !f.ok { return gone() }
+    let table = around(f.a, TABLES)
+    if !table.empty() { out.give(provider_of(f.w, table)) }
+    win.S_OK
+}
+priv fn column_headers(me: win.ITableProvider, out: win.OutU64) -> i32 needs { host.win.All, std.Unsafe } {
+    out.set(0)
+    let f = handle(me).open()
+    if !f.ok { return gone() }
+    out.set(several(f.w, inside_of(f.a, bit(R_COLUMN_HEADER), TABLES)[..]))
+    win.S_OK
+}
+priv fn row_major(out: win.OutU32) -> i32 needs { std.Unsafe } { out.set(win.RowOrColumnMajor_RowMajor); win.S_OK }
+priv fn headers_of(me: win.ITableItemProvider, out: win.OutU64) -> i32 needs { host.win.All, std.Unsafe } {
+    out.set(0)
+    let f = handle(me).open()
+    if !f.ok { return gone() }
+    let a = f.a
+    let (row, table) = (around(a, bit(R_ROW)), around(a, TABLES))
+    if row.empty() || table.empty() || about_at(a).role == R_COLUMN_HEADER { return win.S_OK }
+    let col = col_at(a, row)
+    let found: Vec<At> = []
+    for h in inside_of(table, bit(R_COLUMN_HEADER), TABLES) { if col_at(h, around(h, bit(R_ROW))) == col { found.push(h) } }
+    out.set(several(f.w, found[..]))
+    win.S_OK
+}
+
+// ---- Windows
+
+/// Answers WM_GETOBJECT for a window, from its root.
+pub fn answer(w: host.Window, wp: u64, lp: i64) -> i64 needs { host.win.All, std.Unsafe } {
+    // The object's id is the lower half, whatever the upper one holds.
+    let id = win.signed((lp & 0xFFFF_FFFF).to_u32())
+    if id != win.UiaRootObjectId || w.root().empty() { return win.DefWindowProcW(w.hwnd(), win.WM_GETOBJECT, wp, lp) }
+    let root = provider_of(w, At {})
+    defer root.release()
+    notice_soon()
+    win.UiaReturnRawElementProvider(w.hwnd(), wp, lp, simple(root.it()))
+}
+/// UI Automation lets go of all it knows of a window while that is still there.
+priv fn destroyed(w: host.Window, message: u32) -> bool needs { host.win.All, std.Unsafe } {
+    if message == win.WM_DESTROY { let _ = win.UiaReturnRawElementProvider(w.hwnd(), 0, 0, win.IRawElementProviderSimple { raw: 0 }) }
+    false
+}
+
+// ---- The tables of the objects
+
+priv fn simple_methods(t: win.IRawElementProviderSimple2) needs { host.win.All, std.Unsafe } {
+    win.IRawElementProviderSimple2_on.get_ProviderOptions(t, { _, out => get_options(out) })
+    win.IRawElementProviderSimple2_on.GetPatternProvider(t, { me, id, out => get_pattern(me, id, out) })
+    win.IRawElementProviderSimple2_on.GetPropertyValue(t, { me, id, out => get_property(me, id, out) })
+    win.IRawElementProviderSimple2_on.get_HostRawElementProvider(t, { me, out => get_host(me, out) })
+    win.IRawElementProviderSimple2_on.ShowContextMenu(t, { me => show_menu(me) })
+}
+priv fn fragment_methods(t: win.IRawElementProviderFragment) needs { host.win.All, std.Unsafe } {
+    win.IRawElementProviderFragment_on.Navigate(t, { me, way, out => navigate(me, way, out) })
+    win.IRawElementProviderFragment_on.GetRuntimeId(t, { me, out => runtime_id(me, out) })
+    win.IRawElementProviderFragment_on.get_BoundingRectangle(t, { me, out => bounds(me, out) })
+    win.IRawElementProviderFragment_on.GetEmbeddedFragmentRoots(t, { _, out => no_roots(out) })
+    win.IRawElementProviderFragment_on.SetFocus(t, { me => set_focus(me) })
+    win.IRawElementProviderFragment_on.get_FragmentRoot(t, { me, out => get_root(me, out) })
+}
+
+/// Pressing, switching, opening and choosing.
+priv fn using_methods() needs { host.win.All, std.Unsafe } {
+    let i: win.IInvokeProvider = ELEMENT.face()
+    win.IInvokeProvider_on.Invoke(i, { me => invoke(me) })
+    let t: win.IToggleProvider = ELEMENT.face()
+    win.IToggleProvider_on.Toggle(t, { me => toggle(me) })
+    win.IToggleProvider_on.get_ToggleState(t, { me, out => toggle_state(me, out) })
+    let e: win.IExpandCollapseProvider = ELEMENT.face()
+    win.IExpandCollapseProvider_on.Expand(e, { me => expand_to(me, true) })
+    win.IExpandCollapseProvider_on.Collapse(e, { me => expand_to(me, false) })
+    win.IExpandCollapseProvider_on.get_ExpandCollapseState(e, { me, out => expand_state(me, out) })
+    let si: win.ISelectionItemProvider = ELEMENT.face()
+    win.ISelectionItemProvider_on.Select(si, { me => choose_it(me, true, true) })
+    win.ISelectionItemProvider_on.AddToSelection(si, { me => choose_it(me, true, false) })
+    win.ISelectionItemProvider_on.RemoveFromSelection(si, { me => choose_it(me, false, false) })
+    win.ISelectionItemProvider_on.get_IsSelected(si, { me, out => is_selected(me, out) })
+    win.ISelectionItemProvider_on.get_SelectionContainer(si, { me, out => container(me, out) })
+    let s: win.ISelectionProvider2 = ELEMENT.face()
+    win.ISelectionProvider2_on.GetSelection(s, { me, out => selection(me, out) })
+    win.ISelectionProvider2_on.get_CanSelectMultiple(s, { me, out => selects_more(me, out) })
+    win.ISelectionProvider2_on.get_IsSelectionRequired(s, { me, out => selection_required(me, out) })
+    win.ISelectionProvider2_on.get_FirstSelectedItem(s, { me, out => chosen_at(me, false, out) })
+    win.ISelectionProvider2_on.get_LastSelectedItem(s, { me, out => chosen_at(me, true, out) })
+    win.ISelectionProvider2_on.get_CurrentSelectedItem(s, { me, out => chosen_now(me, out) })
+    win.ISelectionProvider2_on.get_ItemCount(s, { me, out => chosen_count(me, out) })
+}
+/// Values, scrolling and tables.
+priv fn value_methods() needs { host.win.All, std.Unsafe } {
+    let rv: win.IRangeValueProvider = ELEMENT.face()
+    win.IRangeValueProvider_on.SetValue(rv, { me, to => set_number(me, to) })
+    win.IRangeValueProvider_on.get_Value(rv, { me, out => number(me, out) })
+    win.IRangeValueProvider_on.get_IsReadOnly(rv, { me, out => read_only(handle(me), out) })
+    win.IRangeValueProvider_on.get_Maximum(rv, { me, out => bound(me, true, out) })
+    win.IRangeValueProvider_on.get_Minimum(rv, { me, out => bound(me, false, out) })
+    win.IRangeValueProvider_on.get_LargeChange(rv, { me, out => change(me, true, out) })
+    win.IRangeValueProvider_on.get_SmallChange(rv, { me, out => change(me, false, out) })
+    let v: win.IValueProvider = ELEMENT.face()
+    win.IValueProvider_on.SetValue(v, { me, to => set_text(me, to) })
+    win.IValueProvider_on.get_Value(v, { me, out => text_value(me, out) })
+    win.IValueProvider_on.get_IsReadOnly(v, { me, out => read_only(handle(me), out) })
+    let sc: win.IScrollProvider = ELEMENT.face()
+    win.IScrollProvider_on.Scroll(sc, { me, across, down => scroll(me, across, down) })
+    win.IScrollProvider_on.SetScrollPercent(sc, { me, across, down => scroll_to(me, across, down) })
+    win.IScrollProvider_on.get_HorizontalScrollPercent(sc, { me, out => scroll_value(me, true, false, out) })
+    win.IScrollProvider_on.get_VerticalScrollPercent(sc, { me, out => scroll_value(me, false, false, out) })
+    win.IScrollProvider_on.get_HorizontalViewSize(sc, { me, out => scroll_value(me, true, true, out) })
+    win.IScrollProvider_on.get_VerticalViewSize(sc, { me, out => scroll_value(me, false, true, out) })
+    win.IScrollProvider_on.get_HorizontallyScrollable(sc, { me, out => scrolls(me, true, out) })
+    win.IScrollProvider_on.get_VerticallyScrollable(sc, { me, out => scrolls(me, false, out) })
+    let item: win.IScrollItemProvider = ELEMENT.face()
+    win.IScrollItemProvider_on.ScrollIntoView(item, { me => into_view(me) })
+    let g: win.IGridProvider = ELEMENT.face()
+    win.IGridProvider_on.GetItem(g, { me, row, col, out => grid_item(me, row, col, out) })
+    win.IGridProvider_on.get_RowCount(g, { me, out => counted(me, false, out) })
+    win.IGridProvider_on.get_ColumnCount(g, { me, out => counted(me, true, out) })
+    let gi: win.IGridItemProvider = ELEMENT.face()
+    win.IGridItemProvider_on.get_Row(gi, { me, out => cell_place(me, true, out) })
+    win.IGridItemProvider_on.get_Column(gi, { me, out => cell_place(me, false, out) })
+    win.IGridItemProvider_on.get_RowSpan(gi, { _, out => one_span(out) })
+    win.IGridItemProvider_on.get_ColumnSpan(gi, { _, out => one_span(out) })
+    win.IGridItemProvider_on.get_ContainingGrid(gi, { me, out => containing(me, out) })
+    let tb: win.ITableProvider = ELEMENT.face()
+    win.ITableProvider_on.GetRowHeaders(tb, { _, out => no_roots(out) })
+    win.ITableProvider_on.GetColumnHeaders(tb, { me, out => column_headers(me, out) })
+    win.ITableProvider_on.get_RowOrColumnMajor(tb, { _, out => row_major(out) })
+    let ti: win.ITableItemProvider = ELEMENT.face()
+    win.ITableItemProvider_on.GetRowHeaderItems(ti, { _, out => no_roots(out) })
+    win.ITableItemProvider_on.GetColumnHeaderItems(ti, { me, out => headers_of(me, out) })
+}
+
+pub fn load_provider() needs { host.win.All, std.Unsafe } {
+    ROOT.begin()
+    simple_methods(ROOT.face())
+    fragment_methods(ROOT.face())
+    let r: win.IRawElementProviderFragmentRoot = ROOT.face()
+    win.IRawElementProviderFragmentRoot_on.ElementProviderFromPoint(r, { me, x, y, out => from_point(me, x, y, out) })
+    win.IRawElementProviderFragmentRoot_on.GetFocus(r, { me, out => get_focus(me, out) })
+    let _: host.AccessElementCalls = ROOT.face()
+    ROOT.done()
+
+    ELEMENT.begin()
+    simple_methods(ELEMENT.face())
+    fragment_methods(ELEMENT.face())
+    using_methods()
+    value_methods()
+    let _: host.AccessElementCalls = ELEMENT.face()
+    ELEMENT.done()
+
+    host.C.VeinHookObject({ w, wp, lp => answer(w, wp, lp) })
+    host.C.VeinHookMessage({ w, message, _, _, _ => destroyed(w, message) })
+}
