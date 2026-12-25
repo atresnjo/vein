@@ -567,7 +567,7 @@ Written, and tried as [State](#state) says. For others in it:
 
 - **`desktop/app.blood`**: the app to the front, whether a window shows, whether it is packaged, icons from drawings, and
   `start_next`, which opens another copy that waits until this one is gone (for updates).
-- **`sealed`** of `system/settings_win.blood`: bytes only this user of this computer can read.
+- **`sealed`, `kept` and `keep`** of `system/settings_win.blood`: bytes only this user of this computer can read, and small things by name.
 - **One copy.** The first one of an app has a mutex and a title on its hidden window by which others find it. One started with
   links, files or a task of the jump list hands them over and ends. One started with nothing does so when the app wants a single
   copy (`app single`), or when the first one shows no window; else it goes on beside it.
