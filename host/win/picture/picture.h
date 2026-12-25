@@ -3,6 +3,8 @@
 #pragma once
 #include "../host.h"
 
+namespace vein { struct OutText; }
+
 namespace vein::pics {
 
 // ---- Pixels
@@ -18,22 +20,35 @@ struct Pixels {
     size_t size() const { return row() * h; }
 };
 using PixelsRef = std::shared_ptr<const Pixels>;
+class Pic;
+
+// pixels.blood. Pixels go in as their bytes, and come back as pixels for a `shared_ptr`, null for none.
+extern "C" {
+HRESULT VeinEncoded(const uint8_t *bits, uint64_t size, uint32_t w, uint32_t h, uint32_t format, float quality, OutText *out);
+Pixels *VeinDrawn(float w, float h, float scale, const void *paint);
+HBITMAP VeinBitmapOf(const uint8_t *bits, uint64_t size, uint32_t w, uint32_t h);
+ID2D1Bitmap1 *VeinUpload(const uint8_t *bits, uint64_t size, uint32_t w, uint32_t h); // the caller releases it
+ID2D1Bitmap1 *VeinPicBitmap(const Pic *p, uint64_t frame);
+void VeinPicGone(const Pic *p);
+uint64_t VeinFrameAt(const double *starts, uint64_t count, double duration, uint32_t loops, double seconds);
+}
+inline uint64_t bitsSize(const Pixels &p) { return p.bits ? p.size() : 0; }
 
 /// Decodes the first picture of any file Windows can read, upright, no side longer than `longest` (0 for no limit). Null
 /// when it cannot; `why` then says it. Any thread that has COM.
 PixelsRef decoded(std::string_view file, uint32_t longest = 0, std::string *why = nullptr);
 /// Files of them, empty when that fails. Any thread that has COM. What is clear becomes white in a JPEG.
-std::string png(const Pixels &p);
-std::string jpeg(const Pixels &p, float quality);
-/// Draws `image` (as `vein::picture(node)` gives one) at `scale` pixels a point into `size` points. Waits for the device.
-PixelsRef drawn(ID2D1Image *image, Size size, float scale);
-/// The same for whatever `draw` draws, on nothing.
-PixelsRef drawn(Size size, float scale, const std::function<void(Draw &)> &draw);
+inline std::string png(const Pixels &p) { std::string f; VeinEncoded(p.bits.get(), bitsSize(p), p.w, p.h, 0, 1, reinterpret_cast<OutText *>(&f)); return f; }
+inline std::string jpeg(const Pixels &p, float quality) { std::string f; VeinEncoded(p.bits.get(), bitsSize(p), p.w, p.h, 1, quality, reinterpret_cast<OutText *>(&f)); return f; }
+/// The same for whatever `draw` draws, on nothing: at `scale` pixels a point into `size` points. Waits for the device.
+inline PixelsRef drawn(Size size, float scale, const std::function<void(Draw &)> &draw) { return PixelsRef(VeinDrawn(size.w, size.h, scale, &draw)); }
+/// Draws `image` (as `vein::picture(node)` gives one).
+inline PixelsRef drawn(ID2D1Image *image, Size size, float scale) { return image ? drawn(size, scale, [&](Draw &d) { d.dc->DrawImage(image); }) : nullptr; }
 /// For the shell's drag image: 32 bits, top down, its colors not multiplied by the alpha, for `IDragSourceHelper` does that
 /// itself. `AlphaBlend` and layered windows want them multiplied. The caller's to delete. Any thread.
-HBITMAP bitmapOf(const Pixels &p);
+inline HBITMAP bitmapOf(const Pixels &p) { return p.bits ? VeinBitmapOf(p.bits.get(), p.size(), p.w, p.h) : nullptr; }
 /// A bitmap of today's device, for as long as `gfx().generation` stays the same.
-Com<ID2D1Bitmap1> upload(const Pixels &p);
+inline Com<ID2D1Bitmap1> upload(const Pixels &p) { Com<ID2D1Bitmap1> b; if (p.bits) b.Attach(VeinUpload(p.bits.get(), p.size(), p.w, p.h)); return b; }
 
 // ---- Where a picture comes from
 
@@ -73,21 +88,17 @@ public:
     float scale = 1;               // its pixels a point
     bool whole = false;            // decoded at its own size: no larger one is to be had
 
-    ~Pic();
+    ~Pic() { VeinPicGone(this); }
     /// Its own size in points.
     Size points() const { return {pixels.w / scale, pixels.h / scale}; }
     /// The frame to show so many seconds after it began.
-    size_t frameAt(double seconds) const;
+    size_t frameAt(double seconds) const { return frames.size() < 2 ? 0 : size_t(VeinFrameAt(starts.data(), starts.size(), duration, loops, seconds)); }
     /// A frame as a bitmap of today's device: made when it is first asked for, dropped when nothing asked for a while, so
     /// ask in each drawing and keep nothing. Its DPI is 96: draw it into the rectangle it is to fill. Null while there is none.
-    ID2D1Bitmap1 *bitmap(size_t frame = 0) const;
+    /// For the main thread.
+    ID2D1Bitmap1 *bitmap(size_t frame = 0) const { return VeinPicBitmap(this, frame); }
     /// Bytes of its frames.
-    size_t cost() const;
-private:
-    struct Made { Com<ID2D1Bitmap1> bitmap; double used = 0; };
-    mutable std::vector<Made> made;
-    mutable uint32_t generation = 0;
-    friend void sweep();
+    size_t cost() const { size_t n = 0; for (auto &f : frames) n += f->size(); return n; }
 };
 using PicRef = std::shared_ptr<const Pic>;
 
