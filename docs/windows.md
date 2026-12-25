@@ -91,7 +91,7 @@ Every `.cpp` in `host/win/*/` is compiled into the app. A file names the librari
 | `host/win/rich/` | The rich text editor, in Blood: `story.blood`, its text, read paragraph by paragraph and set only where it changed, and where everything in it is; `story_win.blood` and `draw_win.blood`, setting it with DirectWrite and drawing it; `editor.blood`, `hands.blood`, `reads.blood`, `board.blood`, what the document says and hears, keys and the pointer, assistive technology, copying, pasting and RTF, none of which knows Windows; `node.blood` with `node_talk.blood`, `node_hands.blood`, `node_reads.blood` and `board_win.blood`, the same asked of Windows. `blood.h`: what it needs of parts that are C++ still |
 | `host/win/touch/` | `finger.cpp`: what a finger or a pen is for; `slide.cpp`: scroll views under it; `roll.blood`: what scrolls itself; `zoom.blood`, `swipe.cpp`, `lift.cpp`, `refresh.blood`: two fingers, and what a list does with one; `blood.h`, `flat.cpp`: what their Blood uses of the C++ beside it. Nothing for other parts: what they need is in `host.h` |
 | `host/win/core/dev.cpp` | only with `--dev`: the line to the Mac of `vein dev`, taking new code, and the bar that shows errors |
-| `host/win/update/` | `trust.blood`: whose signature a program has, which `update.h` asks; `update.cpp`: feeds, downloads and installing; `swap.h`: putting a new version in the place of the old, for the app and its installer; `setup.cpp`: installing and removing; `words.h`: the installer's words |
+| `host/win/update/` | `trust.blood`: whose signature a program has, which `update.h` asks; `update.cpp`: feeds, downloads and installing; `swap.h`: putting a new version in the place of the old; `setup.cpp`: installing and removing; `words.h`: what the uninstaller says. The installer is Blood: `tools/windows/installer.blood`, a program of its own, with `installer.blood`, what it decides, `swap.blood` and `swap_win.blood`, the same as `swap.h`, and `words.blood` |
 | `host/win/access/` | `access.h`: how a node describes itself to screen readers; `tree.cpp`: which elements there are; `provider.cpp`, `range.cpp`: UI Automation's questions about them and their text; `notice.cpp`: what is told without a question |
 
 ## How it starts and ends
@@ -268,7 +268,7 @@ example of what exactly happens.
 | 8 | Touch, pen and list gestures | `touch/*` | pointer, lists, direction |
 | 9 | Files and dialogs | `system/files*`, `system/dialogs*`, `system/watch.cpp` | system, places, desktop |
 | 10 | Network | `system/http.cpp`, `socket.cpp`, `tcp.cpp`, `network.blood` | system, translations |
-| 11 | The app on the desktop | `desktop/*`, `system/settings*`, `notices.cpp`, `device.cpp`, `cookies.blood` | desktop, system |
+| 11 | The app on the desktop | `desktop/*`, `system/settings*`, `notices.cpp`, `device.blood`, `cookies.blood` | desktop, system |
 | 12 | Web, video, sound, recording | `media/*`, `media/use/*` | media, mobile, system |
 | 13 | Controls with the system's look | `controls/*` | controls, pickers |
 | 14 | Navigation with the system's look | `nav/*` | navigation, layouts |
@@ -814,7 +814,8 @@ them, and what an update has to pass, is in [windows-build.md](windows-build.md)
   app with it (`endTrapped`).
 - **An uninstaller has to know what is written.** Who writes something more for the app into the registry, or a file outside of its data folder, takes
   it away in `forgetApp` in `update/setup.cpp`.
-- **`update/swap.h`** needs Windows alone, because the installer is built from it too.
+- **The installer** has the bridge in it and the files of `update/` that `INSTALLER` in `bin/vein` names. They must not need anything else of the
+  host. `swap_win.blood` is one of them; the app takes it too, in place of `swap.h`, when its update and removal are Blood.
 - `hooks().instead` runs before OLE, windows and the single copy. Arguments that begin with `--vein-` are the host's.
 
 What differs from the Mac, or is left out:

@@ -199,3 +199,343 @@ pub fn power(ok: bool, ac_line: u8, battery: u8, percent: u8, saver: u8) -> Powe
         saving: saver == 1
     }
 }
+
+// ---- What Windows says, and the services
+
+pub fn load() needs { host.win.All, std.Unsafe } {
+    host.on_call("locale", { request, move args => host.reply(request, 0, now_of(LOCALE)[..]) })
+    host.on_source("locale", { slot, move args => listen(slot, LOCALE) }, { l => unlisten(l) })
+    host.C.VeinOnEar(win.WM_SETTINGCHANGE, { wp, lp, result => setting_changed(lp) })
+    host.C.VeinOnEar(win.WM_TIMECHANGE, { wp, lp, result => changed(LOCALE) })
+    // The app sets its language with an operation of the core's.
+    host.C.VeinHookSettled({ => settled() })
+    host.on_call("locale.dates", { request, move args => dates_asked(request, args) })
+
+    host.on_call("power", { request, move args => host.reply(request, 0, now_of(POWER)[..]) })
+    host.on_source("power", { slot, move args => listen(slot, POWER) }, { l => unlisten(l) })
+    host.C.VeinOnEar(win.WM_POWERBROADCAST, { wp, lp, result => power_changed(wp) })
+
+    host.on_call("about", { request, move args => about(request) })
+    host.on_call("open", { request, move args => open_asked(request, args) })
+
+    // Of the phone's services those a computer has, too; the rest is media/'s.
+    host.on_call("mobile.browse", { request, move args => open_asked(request, args) })
+    host.on_call("mobile.awake", { request, move args => keep_awake(args) })
+    host.on_call("mobile.settings", { request, move args => outside(privacy()) })
+    host.on_call("mobile.review", { request, move args => to_review() })
+}
+
+// ---- Who listens
+
+const LOCALE: u32 = 0
+const POWER: u32 = 1
+
+/// Those who listen to the locale and to power, by slot, with what they were told last. On the UI thread.
+@derive(Copy) struct Heard { locale: win.Table<win.Text>, power: win.Table<win.Text>, asked: bool, settled: bool, was: win.Text }
+const HEARD: win.Fixed<Heard> = win.fixed("host.win.system.device.heard")
+
+@derive(Copy) struct Listener { slot: u32, which: u32 }
+
+fn now_of(which: u32) -> Vec<u8> needs { host.win.All, std.Unsafe } { if which == LOCALE { place() } else { power_now() } }
+
+fn listen(slot: u32, which: u32) -> Listener needs { host.win.All, std.Unsafe } {
+    let d = now_of(which)
+    host.emit(slot, 0, 0.0, d[..])
+    let kept = win.kept_bytes(d[..])
+    HEARD.edit({ mut h => if which == LOCALE { h.locale.set(slot.to_u64(), kept) } else { h.power.set(slot.to_u64(), kept) } })
+    // The ear hears what Windows tells all windows; `WM_POWERBROADCAST` says by itself when the plug comes or goes, but not each percent.
+    if which == LOCALE { let _ = host.C.VeinEar() } else { ask_power() }
+    Listener { slot, which }
+}
+fn unlisten(l: Listener) needs { host.win.All, std.Unsafe } {
+    HEARD.edit({ mut h => if l.which == LOCALE { h.locale.remove(l.slot.to_u64()) } else { h.power.remove(l.slot.to_u64()) } })
+}
+fn ask_power() needs { host.win.All, std.Unsafe } {
+    if HEARD.get().asked { return }
+    HEARD.edit({ mut h => h.asked = true })
+    let ear = win.HANDLE { raw: host.C.VeinEar().raw }
+    for what in [win.GUID_BATTERY_PERCENTAGE_REMAINING, win.GUID_ACDC_POWER_SOURCE, win.GUID_POWER_SAVING_STATUS] {
+        let _ = win.RegisterPowerSettingNotification(ear, what, win.DEVICE_NOTIFY_WINDOW_HANDLE)
+    }
+}
+
+/// Tells those who listen what is new, and nothing to those who know it.
+fn changed(which: u32) -> bool needs { host.win.All, std.Unsafe } {
+    let h = HEARD.get()
+    let all = if which == LOCALE { h.locale } else { h.power }
+    for slot in all.keys() {
+        let d = now_of(which)
+        let .Some(last) = all.get(slot) else { continue }
+        if last.bytes() == d { continue }
+        let kept = win.kept_bytes(d[..])
+        HEARD.edit({ mut h => if which == LOCALE { h.locale.set(slot, kept) } else { h.power.set(slot, kept) } })
+        host.emit(slot.to_u32(), 0, 0.0, d[..])
+    }
+    false
+}
+fn setting_changed(lp: i64) -> bool needs { host.win.All, std.Unsafe } {
+    if lp != 0 && std.text.eq_ignore_ascii_case(win.text(lp.to_u64()), "intl") { let _ = changed(LOCALE) }
+    false
+}
+fn power_changed(wp: u64) -> bool needs { host.win.All, std.Unsafe } {
+    if wp == win.PBT_APMPOWERSTATUSCHANGE.to_u64() || wp == win.PBT_POWERSETTINGCHANGE.to_u64() { let _ = changed(POWER) }
+    false
+}
+fn settled() needs { host.win.All, std.Unsafe } {
+    let now = host.C.VeinLanguage().rest()
+    let h = HEARD.get()
+    if h.settled && h.was.get() == now { return }
+    let kept = win.kept(now)
+    let first = !h.settled
+    HEARD.edit({ mut h => h.settled = true; h.was = kept })
+    if !first { let _ = changed(LOCALE) }
+}
+
+// ---- Language and region
+
+/// What Windows knows of a locale; `win.no_text()` is the user's own one, with what they changed in it.
+fn told(locale: win.Wide, what: u32) -> str needs { host.win.All, std.Unsafe } {
+    let n = win.GetLocaleInfoEx(locale, what, 0, 0)
+    if n <= 0 { return "" }
+    let room = win.cells(Vec.filled(n.to_u64(), 0u16)[..])
+    defer room.release()
+    let got = win.GetLocaleInfoEx(locale, what, room.at(), n)
+    if got <= 0 { "" } else { win.text_of(room.at(), (got - 1).to_u64()) }
+}
+fn number(locale: win.Wide, what: u32) -> u32 needs { host.win.All, std.Unsafe } {
+    let n = win.cell(0u32)
+    defer n.release()
+    let _ = win.GetLocaleInfoEx(locale, what | win.LOCALE_RETURN_NUMBER, n.at(), 2)
+    n.get()
+}
+fn user_tag() -> str needs { host.win.All, std.Unsafe } {
+    let room = Vec.filled(win.LOCALE_NAME_MAX_LENGTH.to_u64(), 0u16)
+    if win.GetUserDefaultLocaleName(mut room, win.LOCALE_NAME_MAX_LENGTH.to_i32()) != 0 { win.words(room[..]) } else { "en-US" }
+}
+/// "US": where the user says they are.
+fn geo() -> str needs { host.win.All, std.Unsafe } {
+    let room = Vec.filled(16, 0u16)
+    if win.GetUserDefaultGeoName(mut room, 16) != 0 { win.words(room[..]) } else { "" }
+}
+/// A text for ICU, with a zero at its end.
+fn c_text(s: str) -> win.Cell<u8> needs { host.win.All, std.Unsafe } {
+    let b = std.bytes.of_str(s)
+    b.push(0u8)
+    win.cells(b[..])
+}
+/// Windows names time zones its own way.
+fn zone(place: str) -> str needs { host.win.All, std.Unsafe } {
+    let z = win.DYNAMIC_TIME_ZONE_INFORMATION {}
+    if win.GetDynamicTimeZoneInformation(mut z) == win.TIME_ZONE_ID_INVALID { return "UTC" }
+    let at = c_text(place)
+    defer at.release()
+    let name = win.cells(Vec.filled(128, 0u16)[..])
+    defer name.release()
+    let e = win.cell(0i32)
+    defer e.release()
+    let n = win.ucal_getTimeZoneIDForWindowsID(win.w(win.words(z.TimeZoneKeyName[..])), -1, at.at(), name.at(), 128, e.at())
+    if e.get() <= 0 && n > 0 { win.text_of(name.at(), n.to_u64()) } else { "UTC" }
+}
+fn place() -> Vec<u8> needs { host.win.All, std.Unsafe } {
+    // The clock, the week and the units stay the user's when the app sets a language.
+    let tag = host.C.VeinLocaleTag().rest()
+    let at = geo()
+    let languages = host.C.VeinLanguages()
+    let all = languages.strs()
+    let own = tag == user_tag()
+    let first: str = if all.len() > 0 { all[0].clone() } else { tag.clone() }
+    let p = Place {
+        twelve: twelve(told(win.no_text(), win.LOCALE_SSHORTTIME))
+        first_day: first_day(number(win.no_text(), win.LOCALE_IFIRSTDAYOFWEEK))
+        units: units(number(win.no_text(), win.LOCALE_IMEASURE), at)
+        fahrenheit: fahrenheit(at)
+        rtl: number(win.w(first), win.LOCALE_IREADINGLAYOUT) == 1
+        point: sign(told(if own { win.no_text() } else { win.w(tag) }, win.LOCALE_SDECIMAL))
+        group: sign(told(if own { win.no_text() } else { win.w(tag) }, win.LOCALE_STHOUSAND))
+        tag: tag.clone()
+        zone: zone(at)
+        languages: move all
+    }
+    let b = host.bytes()
+    b.u32(flag(p.twelve)); b.u32(p.first_day); b.u32(p.units); b.u32(flag(p.fahrenheit)); b.u32(flag(p.rtl)); b.u32(p.point); b.u32(p.group)
+    b.str(p.tag); b.str(p.zone)
+    for one in p.languages { b.str(one) }
+    b.all().to_vec()
+}
+fn flag(on: bool) -> u32 { if on { 1 } else { 0 } }
+
+// ---- The words and patterns of dates
+
+fn pattern_of(locale: u64, date: i32, time: i32) -> str needs { host.win.All, std.Unsafe } {
+    let e = win.cell(0i32)
+    defer e.release()
+    let f = win.udat_open(time, date, locale, win.no_text(), 0, win.no_text(), 0, e.at())
+    let s = win.cells(Vec.filled(256, 0u16)[..])
+    defer s.release()
+    let n = if e.get() <= 0 { win.udat_toPattern(f, 0, s.at(), 256, e.at()) } else { 0 }
+    if f != 0 { win.udat_close(f) }
+    if e.get() <= 0 && n > 0 && n <= 256 { win.text_of(s.at(), n.to_u64()) } else { "" }
+}
+fn names(f: u64, kind: u32, from: i32, count: i32) -> Vec<str> needs { host.win.All, std.Unsafe } {
+    let out: Vec<str> = Vec.new()
+    let s = win.cells(Vec.filled(128, 0u16)[..])
+    defer s.release()
+    let bad = win.cell(0i32)
+    defer bad.release()
+    for i in from..from + count {
+        win.set_at(bad.at(), 0i32)
+        let n = if f == 0 { 0 } else { win.udat_getSymbols(f, kind, i, s.at(), 128, bad.at()) }
+        out.push(if bad.get() <= 0 && n > 0 && n <= 128 { win.text_of(s.at(), n.to_u64()) } else { "" })
+    }
+    out
+}
+/// For the Gregorian calendar, as base's `Date` is, also where the user has another one.
+fn dates(asked: str) -> str needs { host.win.All, std.Unsafe } {
+    let tag = if asked.is_empty() { host.C.VeinLocaleTag().rest() } else { asked.clone() }
+    let own = tag == user_tag()
+    let room = Vec.filled(win.ULOC_FULLNAME_CAPACITY.to_u64() + 32, 0u8)
+    room[0] = 'e'
+    room[1] = 'n'
+    let locale = win.cells(room[..])
+    defer locale.release()
+    let wanted = c_text(tag)
+    defer wanted.release()
+    let e = win.cell(0i32)
+    defer e.release()
+    let _ = win.uloc_forLanguageTag(wanted.at(), locale.at(), win.ULOC_FULLNAME_CAPACITY.to_i32(), 0, e.at())
+    win.set_at(e.at(), 0i32)
+    let key = c_text("calendar")
+    defer key.release()
+    let value = c_text("gregorian")
+    defer value.release()
+    let _ = win.uloc_setKeywordValue(key.at(), value.at(), locale.at(), (win.ULOC_FULLNAME_CAPACITY + 32).to_i32(), e.at())
+
+    let at = locale.at()
+    win.set_at(e.at(), 0i32)
+    let f = win.udat_open(win.UDAT_LONG, win.UDAT_LONG, at, win.no_text(), 0, win.no_text(), 0, e.at())
+    let ampm = names(f, win.UDAT_AM_PMS, 0, 2)
+    let d = Dates {
+        short: pattern_of(at, win.UDAT_SHORT, win.UDAT_NONE)
+        medium: pattern_of(at, win.UDAT_MEDIUM, win.UDAT_NONE)
+        long: pattern_of(at, win.UDAT_LONG, win.UDAT_NONE)
+        time: pattern_of(at, win.UDAT_NONE, win.UDAT_SHORT)
+        months: names(f, win.UDAT_MONTHS, 0, 12)
+        standalone_months: names(f, win.UDAT_STANDALONE_MONTHS, 0, 12)
+        short_months: names(f, win.UDAT_SHORT_MONTHS, 0, 12)
+        // From 1 for Sunday.
+        weekdays: names(f, win.UDAT_WEEKDAYS, 1, 7)
+        short_weekdays: names(f, win.UDAT_SHORT_WEEKDAYS, 1, 7)
+        narrow_weekdays: names(f, win.UDAT_NARROW_WEEKDAYS, 1, 7)
+        am: ampm[0].clone()
+        pm: ampm[1].clone()
+    }
+    if f != 0 { win.udat_close(f) }
+    win.set_at(e.at(), 0i32)
+    let c = win.ucal_open(win.no_text(), 0, at, win.UCAL_GREGORIAN, e.at())
+    if c != 0 {
+        if e.get() <= 0 { d.first = (win.ucal_getAttribute(c, win.UCAL_FIRST_DAY_OF_WEEK) - 1).to_i64(); d.least = win.ucal_getAttribute(c, win.UCAL_MINIMAL_DAYS_IN_FIRST_WEEK).to_i64() }
+        win.ucal_close(c)
+    }
+    // What the user chose in the settings of Windows goes before what is usual. Their calendar may be another one.
+    if own {
+        let gregorian = number(win.no_text(), win.LOCALE_ICALENDARTYPE) == win.CAL_GREGORIAN
+        d.users(told(win.no_text(), win.LOCALE_SSHORTDATE), gregorian, told(win.no_text(), win.LOCALE_SSHORTTIME),
+            number(win.no_text(), win.LOCALE_IFIRSTDAYOFWEEK), number(win.no_text(), win.LOCALE_IFIRSTWEEKOFYEAR))
+    }
+    d.text()
+}
+fn dates_asked(request: u32, args: host.Reader) needs { host.win.All, std.Unsafe } {
+    let r = args
+    host.reply(request, 0, host.of(dates(r.str()))[..])
+}
+
+// ---- What it is
+
+fn about(request: u32) needs { host.win.All, std.Unsafe } {
+    // The manifest says the program knows this Windows, so it is told the version it really has.
+    let v = win.OSVERSIONINFOW { dwOSVersionInfoSize: win.size_OSVERSIONINFOW }
+    let _ = win.GetVersionExW(mut v)
+    let kilobytes: u64 = 0
+    let built_in: Option<u64> = if win.GetPhysicallyInstalledSystemMemory(mut kilobytes) != 0 { .Some(kilobytes) } else { .None }
+    let usable: Option<u64> = .None
+    if built_in.is_none() {
+        let m = win.MEMORYSTATUSEX { dwLength: win.size_MEMORYSTATUSEX }
+        if win.GlobalMemoryStatusEx(mut m) != 0 { usable = .Some(m.ullTotalPhys) }
+    }
+    let model = win.cells(Vec.filled(256, 0u16)[..])
+    defer model.release()
+    let size = win.cell(512u32)
+    defer size.release()
+    let _ = win.RegGetValueW(win.HKEY_LOCAL_MACHINE, win.w("HARDWARE\\DESCRIPTION\\System\\BIOS"), win.w("SystemProductName"), win.RRF_RT_REG_SZ, 0, model.at(), size.at())
+    let a = About {
+        cores: win.GetActiveProcessorCount(win.ALL_PROCESSOR_GROUPS.to_u16())
+        memory: memory(built_in, usable)
+        name: host.app_name()
+        id: host.app_id()
+        version: host.C.VeinAppText(host.APP_VERSION).rest()
+        build: host.C.VeinAppText(host.APP_BUILD).rest()
+        model: win.text(model.at())
+        system: system(v.dwMajorVersion, v.dwMinorVersion, v.dwBuildNumber)
+        folder: host.C.VeinFileOf(host.of("")).rest()
+        cache: host.C.VeinFileOf(host.of("cache:")).rest()
+    }
+    let b = host.bytes()
+    b.u32(a.kind); b.u32(a.cores); b.u32((a.memory & 0xffff_ffff).to_u32()); b.u32((a.memory >> 32).to_u32())
+    b.str(a.name); b.str(a.id); b.str(a.version); b.str(a.build); b.str(a.model); b.str(a.system); b.str(a.folder); b.str(a.cache)
+    host.reply(request, 0, b.all())
+}
+
+// ---- Addresses
+
+/// Opens an address in the app it belongs to.
+fn open_asked(request: u32, args: host.Reader) needs { host.win.All, std.Unsafe } {
+    let r = args
+    let url = r.str()
+    let s = scheme(url)
+    if !may_open(s) { host.reply(request, host.win.system.outcome.Outcome.Denied.code(), host.of(refused_words())[..]); return }
+    let safe = quoted(url)
+    if host.C.VeinScripted() { host.log("open: $safe"); host.reply(request, 0, []); return }
+    host.apart(Opening { request, url: win.kept(safe), scheme: win.kept(s) }, { o => opening(o) })
+}
+@derive(Copy) struct Opening { request: u32, url: win.Text, scheme: win.Text }
+fn opening(o: Opening) needs { host.win.All, std.Unsafe } {
+    // Windows would offer its store to the user, and say that all is well.
+    let scheme = o.scheme.get()
+    let size: u32 = 0
+    let taken = win.AssocQueryStringW(win.ASSOCF_IS_PROTOCOL, win.ASSOCSTR_PROGID, win.w(scheme), win.no_text(), 0, mut size) >= 0 && size > 1
+    if !taken && win.unsigned(win.RegGetValueW(win.HKEY_CLASSES_ROOT, win.w(scheme), win.w("URL Protocol"), win.RRF_RT_REG_SZ, 0, 0, 0)) != win.ERROR_SUCCESS {
+        answer(o.request, host.win.system.outcome.Outcome.Nothing.code(), unopened_words())
+        return
+    }
+    let e = host.C.VeinOpenOutside(host.of(o.url.get()))
+    answer(o.request, host.win.system.outcome.of(e).code(), if e == 0 { "" } else { host.C.VeinFailureWords(e).rest() })
+}
+/// A reply from another thread, on the UI thread.
+fn answer(request: u32, status: i32, words: str) needs { host.win.All, std.Unsafe } {
+    host.later(Answer { request, status, words: win.kept(words) }, { a => host.reply(a.request, a.status, a.words.bytes()[..]) })
+}
+@derive(Copy) struct Answer { request: u32, status: i32, words: win.Text }
+
+fn outside(what: str) needs { host.win.All, std.Unsafe } { let _ = host.C.VeinOpenOutside(host.of(what)) }
+fn keep_awake(args: host.Reader) needs { host.win.All, std.Unsafe } {
+    let r = args
+    let _ = win.SetThreadExecutionState(awake(r.flag()))
+}
+/// Only the store has reviews.
+fn to_review() needs { host.win.All, std.Unsafe } {
+    let size = win.PACKAGE_FAMILY_NAME_MAX_LENGTH + 1
+    let family = win.cells(Vec.filled(size.to_u64(), 0u16)[..])
+    defer family.release()
+    if win.unsigned(win.GetCurrentPackageFamilyName(mut size, family.at())) == win.ERROR_SUCCESS { outside(review(win.text(family.at()))) }
+}
+
+// ---- Power
+
+fn power_now() -> Vec<u8> needs { host.win.All, std.Unsafe } {
+    let s = win.SYSTEM_POWER_STATUS {}
+    let ok = win.GetSystemPowerStatus(mut s) != 0
+    let p = power(ok, s.ACLineStatus, s.BatteryFlag, s.BatteryLifePercent, s.SystemStatusFlag)
+    let b = host.bytes()
+    b.f32(p.level); b.u32(p.charge); b.u32(flag(p.saving)); b.u32(p.heat)
+    b.all().to_vec()
+}
