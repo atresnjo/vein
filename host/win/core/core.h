@@ -59,9 +59,11 @@ struct Handling { Handling(); ~Handling(); };
 void whenIdle(std::function<void()> f);
 /// A node without a slot is no longer one that a `Ref` finds.
 void forgotten(const Node &n);
-/// A window is being drawn: what Blood hears waits until it is done.
-bool drawing();
-struct Drawing { Drawing(); ~Drawing(); };
+extern "C" {
+bool VeinDrawing();
+}
+/// A window is being drawn: what Blood hears waits until it is done. draw.blood counts them.
+inline bool drawing() { return VeinDrawing(); }
 /// Milliseconds since 1970, or VEIN_NOW_MS.
 uint64_t nowMs();
 int32_t zoneMinutes();
@@ -71,13 +73,10 @@ int32_t zoneMinutes();
 }
 extern "C" {
 void VeinScriptStart(const uint8_t *path, uint64_t length);
-void VeinScriptCanvas();
 void VeinScriptFrame();
 }
 namespace vein {
 inline void startScript(const std::string &path) { VeinScriptStart(reinterpret_cast<const uint8_t *>(path.data()), path.size()); }
-/// Counted for its `stats`.
-inline void canvasDrawn() { VeinScriptCanvas(); }
 inline void frameShown() { VeinScriptFrame(); }
 
 // ---- node.cpp
@@ -106,23 +105,12 @@ struct Ring { float width = 0; VeinColor color{}; uint32_t line = 0; float gap =
 struct Shown { D2D1_COLOR_F bg, border; float width, opacity, scale; Ring ring; };
 Shown shown(Node &n);
 
-// ---- draw.cpp
+// ---- draw.blood; host.h's functions for devices and drawing are in flat_draw.cpp
 
-void startDevices();
-/// Something said the device is gone: makes all of them again, and has every window draw.
-void lostDevice(HRESULT why);
-inline bool isLost(HRESULT hr) { return hr == DXGI_ERROR_DEVICE_REMOVED || hr == DXGI_ERROR_DEVICE_RESET || hr == D2DERR_RECREATE_TARGET || hr == DXGI_ERROR_DRIVER_INTERNAL_ERROR; }
-void drawTree(Draw &d, Node &root, Rect visible);
-/// The box around `r` once `m` moved it, and what two have in common.
-Rect boxOf(const Matrix &m, Rect r);
-Rect overlap(Rect a, Rect b);
-inline bool straight(const Matrix &m) { return m._12 == 0 && m._21 == 0; }
-/// How a node is drawn now, `around` being the points it lies in: its own opacity and points, and how far it goes outside.
-struct Stand { Shown shown; float own; Matrix at; float reach; };
-/// False when neither it nor anything in it is drawn. `alone`: without its place and opacity.
-bool stand(Node &n, const Matrix &around, bool alone, Stand &out);
-/// What the window shows, as a PNG, without the visuals of other devices.
-std::string picture(Win &w);
+extern "C" {
+void VeinStartDevices();
+}
+inline void startDevices() { VeinStartDevices(); }
 
 // ---- paint.blood
 
