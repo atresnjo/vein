@@ -58,8 +58,6 @@ plain::Reader VeinAlertTyped(HWND over, const char *title, uint64_t titleLength,
                              const char *hint, uint64_t hintLength, const char *check, uint64_t checkLength, int32_t *button, bool *checked);
 
 // network: socket.blood, http.blood
-/// Windows knows that there is no way out. network.cpp
-bool VeinOffline();
 /// What a request of `VeinHttpFetch` hears, on the UI thread and never from within a call.
 MIDL_INTERFACE("6b1f0a52-3c1e-4d0c-9a51-7d1be5a10031") FetchCalls : public IUnknown {
     /// The answer is there, also of a request that wants all of it at the end: its status, its address after redirects, and

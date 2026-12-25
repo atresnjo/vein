@@ -4,7 +4,6 @@
 #include "settings.h"
 #include "dialogs.h"
 #include "http.h"
-#include "network.h"
 
 namespace vein {
 extern "C" bool VeinMakeFolder(const char *path, uint64_t n) { return sys::makeFolder(wide({path, n})); }
@@ -49,6 +48,4 @@ extern "C" void VeinShareSheet(HWND over, const char *text, uint64_t textLength,
     sys::share(over, std::move(s), [end, held](int32_t status, const std::string &words) { end(status, words.data(), words.size(), held.Get()); });
 }
 
-// network: socket.blood, http.blood
-extern "C" bool VeinOffline() { return sys::offline(); }
 }
