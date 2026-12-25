@@ -76,7 +76,7 @@ Every `.cpp` in `host/win/*/` is compiled into the app. A file names the librari
 | `host/win/core/monitor.blood`, `crash.cpp` | the performance monitor and its panel; what is left of an app that crashed |
 | `host/win/core/core.h` | what these files share. Other folders use `host.h` alone |
 | `host/win/text/` | `layout.h`: setting a text in its room, measuring and drawing it; text nodes; fonts. `edit.h`: letters, selection, undo and keys of a text that is edited, without a look; `sheet.h`: such a text as it is set, a paragraph at a time; `input.h`: input methods; `field.h`: fields and areas, their menu, who Edit > Copy is for; `select.h`: selecting text nobody types in; `spell.h`: misspelled words |
-| `host/win/overlay/` | `menu.h`: the host's own menus, for every part that opens one; `overlay.h`: what floats above a window; `words.h`: Windows' words for menus and keys |
+| `host/win/overlay/` | In Blood: `menu.blood`, the host's own menus, for every part that opens one; `overlay.blood`: what floats above a window; `words.blood`: Windows' words for menus and keys. `menu.h`, `overlay.h` and `words.h` are what C++ has of them |
 | `host/win/system/` | `system.h`: outcomes, file work off the main thread, states and mail, files and their places, one part for each thing that shows; `http.h`: requests, for every part that loads something; `dialogs.h`: the color and font panels, sharing and printing, for controls and menus |
 | `host/win/picture/` | `picture.h`: pictures by where they come from, pixels to files and back, drawing into a picture, symbols. `web.cpp`, `load.cpp`: downloads and what is kept; `decode.cpp`, `svg*.cpp`, `hash.blood`: files to pixels; `image.cpp`: the component; `symbol*.cpp`: symbols |
 | `host/win/draw/` | `draw.h`: paths, pens, gradients, recordings of what a node draws, words; `canvas.cpp`, `pictures.cpp`, `glyph.cpp`: canvases; `looks.h`: what decorates a box; `filter.cpp`: filters and backdrops; `hlsl.h`, `shader.h`: the apps' shaders; `effect.h`: shaders over nodes, windows, and what comes and goes; `plot.cpp`: charts; `shade.blood`: the fields of color pickers |
@@ -84,8 +84,8 @@ Every `.cpp` in `host/win/*/` is compiled into the app. A file names the librari
 | `host/win/drop/` | `clipboard.h`: the clipboard and what a drag carries, in every format; `drag.h`: drops, and dragging out |
 | `host/win/media/` | `media.blood`: media views by their key, addresses, what the user allows, pictures loaded in the background; `media.h`: what speech and location need of it as long as they are C++; `sound.blood`: short sounds and the voice; `mobile.blood`: "not supported"; `use/`: web, video, map, camera, recorder, dictation, the place |
 | `host/win/motion/` | `motion.h`: curves, springs, a number on its way (`clock.blood`), exits, scroll views by their id, drags that are followed |
-| `host/win/controls/` | `control.h`: Windows 11's look (colors, shapes, words, glyphs) and the control others are made from, for every part that draws one; `button.h`: buttons, and menus at a control; `flyout.h`: a panel beside a control; `entry.h`: a line that is typed in, inside a control; `fields.h`, `segments.h`: the search field and the segments |
-| `host/win/nav/` | `nav.h`: what pages, tabs and columns share, and the changes of pages another part draws; `stack.cpp`, `tabs.cpp`, `split.cpp`, `toolbar.cpp` |
+| `host/win/controls/` | In Blood: `look.blood` and `paint.blood`, Windows 11's look (colors, shapes, words, glyphs), for every part that draws one; `control.blood`: what all controls do alike; `button.blood`, `menus.blood`: buttons, and menus at a control; `flyout.blood`: a panel beside a control; `entry.blood`: a line that is typed in, inside a control |
+| `host/win/nav/` | In Blood: `room.blood`, what pages, tabs and columns share; `stack.blood`, `tabs.blood`, `split.blood`, `toolbar.blood` |
 | `host/win/term/` | `launch.blood`, `launch_win.blood`: what is started and how, in a job that ends with the app; `process_win.blood`: the threads of programs, with `process_run.blood`, which says what each does next, and `process_pipe.blood`; `term.blood`: what the terminal shows and does, with `rows.blood`, `keys.blood` and `compose.blood`, all without a call to Windows; `term_win.blood`: its node; `rows_win.blood`: how its rows are drawn |
 | `host/win/code/` | The code editor, in Blood. Without Windows: `mirror.blood`, the text; `laid.blood`, the letters of a row; `sheet.blood`, rows and places; `ink.blood`, what is drawn; `code.blood`, keys, the pointer and what is told; `typing.blood`, input methods; `words.blood`, assistive technology; `diff.blood`, selecting in a diff view. With it: `code_win.blood`, the node, and `laid_win`, `ink_win`, `words_win` and `diff_win` for the others. `kept.blood`: what a node remembers when it has lists. `flat.cpp`: what the C++ around it gives to Blood |
 | `host/win/rich/` | The rich text editor, in Blood: `story.blood`, its text, read paragraph by paragraph and set only where it changed, and where everything in it is; `story_win.blood` and `draw_win.blood`, setting it with DirectWrite and drawing it; `editor.blood`, `hands.blood`, `reads.blood`, `board.blood`, what the document says and hears, keys and the pointer, assistive technology, copying, pasting and RTF, none of which knows Windows; `node.blood` with `node_talk.blood`, `node_hands.blood`, `node_reads.blood` and `board_win.blood`, the same asked of Windows. `blood.h`: what it needs of parts that are C++ still |
@@ -410,11 +410,11 @@ What other parts need to know, all in `motion/motion.h`:
 
 ### 6. Overlays, menus, sheets, tooltips
 
-Written. `overlay.cpp` has `K_OVERLAY`, `sheet.cpp` `K_SHEET`, `frost.cpp` acrylic within a window, `context.cpp` the context
-menu of `F_MENU`, `bar.cpp` the menu bar and the reading of described menus, `menu.cpp` the menus themselves.
+Written, in Blood. `overlay.blood` has `K_OVERLAY`, `sheet.blood` `K_SHEET`, `frost.blood` acrylic within a window, `context.blood` the
+context menu of `F_MENU`, `bar.blood` the menu bar and the reading of described menus, `menu.blood` the menus themselves.
 
 - **Overlays.** Blood's node is the *plate*. It lies in a *box* that the host places, in a layer at the top of the window or, with
-  `DETACH`, in a *panel*, and it leaves from there with its own motion. `over::around(node)` finds it, `over::topModal(window)` the
+  `DETACH`, in a *panel*, and it leaves from there with its own motion. `around(node)` finds it, `top_modal(window)` the
   one that lets nothing under it be used, and `cover` is its backdrop: what an effect that takes the whole overlay along needs.
   They are placed before each frame of their window (`hooks().drawing`), so nobody has to say that an anchor moved.
 - **Panels** (`openPanel`, `placePanel`, `closePanel` in `host.h`) are windows without a frame. They are in `windows()`, and
@@ -628,16 +628,16 @@ the user's accent and text size, from right to left too, and described to assist
 
 What other parts build on, all in `host/win/controls/`:
 
-- **The look** (`control.h`): `palette()` has every color for the appearance that is on, `look(kind, state)` the fill, words and edges of
+- **The look** (`paint.blood`): `palette()` has every color for the appearance that is on, `look(kind, state)` the fill, words and edges of
   a button in a state; `plate`, `ring`, `check`, `spin` and others draw. In a contrast theme `palette().plain` is set and nothing is see-through.
   Ask for them in each `draw`, and keep none: they change with the appearance.
-- **A control**: a class from `Control` says which part a point is on (`partAt`) and what a part does (`act`). Hovering, pressing, Space
-  and Return, repeating, the ring of the focus and small labels (`tip`) are done for it; `how(part)` is the state to draw. `fade` has a color
+- **A control** (`control.blood`): an object with `ControlCalls` says which part a point is on (`partAt`) and what a part does (`act`). Hovering, pressing, Space
+  and Return, repeating, the ring of the focus and small labels (`tip`) are done for it; `how(node, part)` is the state to draw. `fade` has a color
   change over a few frames, `glide` a number.
-- **Words**: `Label` for a short text, `Caption` for a symbol with words, as `titleOf` reads them; `glyph` for Windows' own symbols.
-- **Menus** (`button.h`): `entries` reads a menu that Blood wrote, `openMenu` opens it at a control.
-- **Panels** (`flyout.h`): one at a time, for what is no menu. The keyboard stays with the control, and its keys go to the panel first.
-- **Typing** (`entry.h`): an `Entry` is a line in a control, with input methods, undo and the clipboard; the control hands its events on.
+- **Words**: `Label` for a short text, `Caption` for a symbol with words, as `title_of` reads them; `glyph` for Windows' own symbols.
+- **Menus** (`menus.blood`): `entries` reads a menu that the app wrote, `open` opens it at a control.
+- **Panels** (`flyout.blood`): one at a time, for what is no menu. The keyboard stays with the control, and its keys go to the panel first.
+- **Typing** (`entry.blood`): a line in a control, with input methods, undo and the clipboard; the control hands its events on.
 
 The core has for it, and for others: `contrast()` and `contrastColor`, `textScale()`, `hooks().unused` (a key that nothing took: Return for the
 main button), and `seat` (a slot for a node of the host's own, so that it lies among Blood's and not above them). In a contrast theme a box
