@@ -68,7 +68,7 @@ Every `.cpp` in `host/win/*/` is compiled into the app. A file names the librari
 | `host/win/host.h` | the contract: nodes, drawing, input, registering, threads, the app |
 | `host/win/core/main.cpp` | `wWinMain`, the message loop, timers, `post`, the frame clock, the app's name and folders, the log |
 | `host/win/core/loop.cpp` | the conversation with Blood: events in, operations out; slots; what the parts registered |
-| `host/win/core/node.cpp`, `color.blood`, `draw.cpp` | boxes, their looks and hit testing; colors; devices and drawing the tree |
+| `host/win/core/node.cpp`, `color.blood`, `draw.blood` | boxes, their looks and hit testing; colors; devices and drawing the tree (`flat_draw.cpp` has host.h's functions for them, a line each) |
 | `host/win/core/paint.blood` | what a window shows: which part is drawn again, and the sheets around visuals of other devices (`Painter` of `core.h` holds a window's; `flat_paint.cpp` has what it asks of the C++, and `Node`'s destructor) |
 | `host/win/core/window.cpp` | windows, their title bar, places, full screen, screens, the environment |
 | `host/win/core/pointer.blood`, `focus.blood`, `keys.blood`, `scroll.blood` | the mouse, fingers and pens; focus and Tab; keys and shortcuts; scroll views and their bars (`flat_pointer.cpp`, `flat_focus.cpp` and `flat_scroll.cpp` have host.h's functions for them, a line each) |
