@@ -872,6 +872,38 @@ final class VeinGestureScroll extends VeinScroll {
         int ime = root.getHeight() - in.getInsets(WindowInsets.Type.ime()).bottom;
         if (at[1] + e.getY() >= ime) dismissKeyboard();
     }
+    /**
+     * The keyboard came or grew to `keyTop` pixels from the window's top: the view with the focus comes into sight above
+     * it, by the scroll views around it, as on Apple. The safe area, which the page leaves room for, grew already; this
+     * runs after the layout that follows. All of the view when it fits, else a field's caret, or the top of another.
+     */
+    static void aboveKeyboard(int keyTop) {
+        View f = VeinGesture.focused();
+        if (f == null || f.getWindowToken() == null) return;
+        android.graphics.Rect r = new android.graphics.Rect();
+        f.getDrawingRect(r);
+        if (f instanceof EditText && r.height() > keyTop / 3) f.getFocusedRect(r);
+        int[] at = new int[2];
+        f.getLocationInWindow(at);
+        r.offset(at[0] - f.getScrollX(), at[1] - f.getScrollY());
+        int margin = Math.round(8 * dp());
+        for (ViewParent p = f.getParent(); p instanceof View; p = p.getParent()) {
+            if (!(p instanceof VeinGestureScroll)) continue;
+            VeinGestureScroll s = (VeinGestureScroll) p;
+            if (!s.tall()) continue;
+            int[] sat = new int[2];
+            s.getLocationInWindow(sat);
+            int top = sat[1] + s.inT, bottom = Math.min(sat[1] + s.getHeight() - s.inB, keyTop) - margin;
+            if (bottom <= top) continue;
+            int by = r.height() > bottom - top ? r.top - top : r.bottom > bottom ? r.bottom - bottom : 0;
+            if (by <= 0) return;
+            int y = Math.min(s.maxY(), s.getScrollY() + by);
+            if (y <= s.getScrollY()) continue;
+            r.offset(0, -(y - s.getScrollY()));
+            s.go(s.getScrollX(), y, true);
+            if (r.bottom <= bottom) return;
+        }
+    }
     /** When the phone turns or the room above the keyboard changes, what is typed in stays in sight. */
     private void keepTyping() {
         View f = VeinGesture.focused();

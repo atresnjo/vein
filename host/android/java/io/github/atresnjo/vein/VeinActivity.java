@@ -107,9 +107,11 @@ public class VeinActivity extends Activity {
         float[] now = { root.getWidth(), root.getHeight(), l, t, r, b, dark() ? 1 : 0, c.fontScale,
             c.getLayoutDirection() == View.LAYOUT_DIRECTION_RTL ? 1 : 0, zone, Build.VERSION.SDK_INT, Vein.density };
         if (java.util.Arrays.equals(now, last)) return;
+        boolean grew = last != null && b > last[5]; // the keyboard came, or a bar on it
         last = now;
         if (laidAt != Vein.density) { if (laidAt != 0) resized(getWindow().getDecorView()); laidAt = Vein.density; }
         Vein.room(now);
+        if (grew) { int top = Math.round(root.getHeight() - b); root.post(() -> root.post(() -> VeinGestureScroll.aboveKeyboard(top))); }
     }
     /** The density the views are laid out in, of whichever activity: the next one takes them over. */
     private static float laidAt;
