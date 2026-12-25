@@ -365,7 +365,7 @@ VEIN_LOAD {
         s.b += list(files).b;
         HWND over = nullptr;
         if (auto i = anchors.find(at); i != anchors.end()) if (Node *n = i->second.get()) if (Window *w = hostOf(n->window())) over = w->hwnd();
-        VeinShare(over, request, reinterpret_cast<const uint8_t *>(s.b.data()), s.b.size());
+        VeinShareSheet(over, request, reinterpret_cast<const uint8_t *>(s.b.data()), s.b.size());
     });
 }
 }
