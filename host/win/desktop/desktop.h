@@ -1,6 +1,7 @@
 // The app among the others on the desktop: what the files of this folder share, and what updates and packaging need of it.
 #pragma once
 #include "../system/system.h"
+#include "../picture/picture.h"
 #include <shobjidl.h>
 
 namespace vein::desk {
@@ -56,18 +57,28 @@ inline void taskChosen(const std::string &task) { VeinTaskChosen(task.data(), ta
 /// What comes before it on the command line: `TASK` of taskbar.blood.
 inline const wchar_t *const TASK = L"--vein-task=";
 
-// ---- Icons. icon.cpp
+// ---- Icons. icon.blood
 
+}
+extern "C" HICON VeinIconOfPixels(const uint8_t *bits, uint32_t w, uint32_t h, int32_t side);
+extern "C" HICON VeinIconOfFile(const wchar_t *path, int32_t side, const D2D1_COLOR_F *ink);
+extern "C" HICON VeinIconOfApp(int32_t side);
+extern "C" bool VeinIconToFile(int32_t side, const wchar_t *path);
+extern "C" void VeinLettersIn(vein::Draw *d, const wchar_t *text, uint64_t units, const vein::Rect *box, float size, const D2D1_COLOR_F *ink);
+namespace vein::desk {
 /// The caller's to destroy, as all of these. `draw` paints into so many points each way, a pixel each, on nothing. Null when
 /// nothing was painted.
-HICON iconDrawn(int side, const std::function<void(Draw &)> &draw);
+inline HICON iconDrawn(int side, const std::function<void(Draw &)> &draw) {
+    const auto p = side > 0 ? pics::drawn({float(side), float(side)}, 1, draw) : nullptr;
+    return p && p->bits ? VeinIconOfPixels(p->bits.get(), p->w, p->h, side) : nullptr;
+}
 /// The picture of a file, as large as it fits; its shape in `ink` when there is one. Null when it cannot be read.
-HICON iconOfFile(const std::wstring &path, int side, const D2D1_COLOR_F *ink);
+inline HICON iconOfFile(const std::wstring &path, int side, const D2D1_COLOR_F *ink) { return VeinIconOfFile(path.c_str(), side, ink); }
 /// The app's own.
-HICON iconOfApp(int side);
+inline HICON iconOfApp(int side) { return VeinIconOfApp(side); }
 /// A PNG of it, for what wants a file. Any thread that has COM.
-bool iconToFile(int side, const std::wstring &path);
+inline bool iconToFile(int side, const std::wstring &path) { return VeinIconToFile(side, path.c_str()); }
 /// A few letters in the middle of `box`, smaller when they do not fit.
-void lettersIn(Draw &d, const std::wstring &text, Rect box, float size, D2D1_COLOR_F ink);
+inline void lettersIn(Draw &d, const std::wstring &text, Rect box, float size, D2D1_COLOR_F ink) { VeinLettersIn(&d, text.data(), text.size(), &box, size, &ink); }
 
 }
