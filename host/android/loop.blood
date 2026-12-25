@@ -1,0 +1,181 @@
+/// The loop: events go to the app's Blood in batches, and the operations it answers are applied to the views. All of it
+/// runs on the main thread, inside a native method that Java called.
+namespace host.android.loop
+
+/// `app`: the handle `vein_open` gave. `open`, `send`, `take`, `trap`, `said`: the addresses of the app's functions.
+/// `pumping`: a batch is being sent or applied, and events wait for the next round.
+@derive(Copy) struct Now { app: u64, open: u64, send: u64, take: u64, trap: u64, said: u64, started: bool, pumping: bool, batches: u64 }
+const NOW: jvm.Fixed<Now> = jvm.fixed("android.loop.now")
+const EVENTS: jvm.Buffer = jvm.buffer("android.loop.events")
+const OPS: jvm.Buffer = jvm.buffer("android.loop.ops")
+
+/// Finds the app's functions in its library, which Java loaded after the host's.
+pub fn find_app() -> bool needs { host.android.All, std.Unsafe } {
+    let h = jvm.Rt.dlopen(c"libveinapp.so", 2) // RTLD_NOW
+    if h == 0 { host.log("there is no libveinapp.so"); return false }
+    let (open, send, take) = (jvm.Rt.dlsym(h, c"vein_open"), jvm.Rt.dlsym(h, c"vein_send"), jvm.Rt.dlsym(h, c"vein_take"))
+    let (trap, said) = (jvm.Rt.dlsym(h, c"vein_app_last_trap_code"), jvm.Rt.dlsym(h, c"vein_app_last_trap_msg"))
+    if open == 0 || send == 0 || take == 0 { host.log("libveinapp.so has no vein_open, vein_send and vein_take"); return false }
+    NOW.edit({ mut n => n.open = open; n.send = send; n.take = take; n.trap = trap; n.said = said })
+    true
+}
+
+/// Opens the app and tells it where it is. Once, when the activity has its views and knows its size.
+pub fn start() needs { host.android.All, std.Unsafe } {
+    let s = NOW.get()
+    if s.started || s.open == 0 { return }
+    let app = host.android.App.open(s.open)
+    trapped()
+    NOW.edit({ mut n => n.app = app; n.started = true })
+    let env = host.android.env.bytes()
+    event(host.EV_START, 0, 0.0, 0.0, env[..])
+}
+pub fn started() -> bool needs { host.android.All, std.Unsafe } { NOW.get().started }
+
+/// A trap in the app's Blood ends the app, after it said what happened: it would go on with zeros.
+fn trapped() needs { host.android.All, std.Unsafe } {
+    let s = NOW.get()
+    if s.trap == 0 { return }
+    let code = host.android.App.last_trap(s.trap)
+    if code == 0 { return }
+    let at = if s.said == 0 { 0 } else { host.android.App.trap_message(s.said) }
+    let said = jvm.c_text(at)
+    jvm.halt("the app trapped: $code $said")
+}
+
+/// The environment changed: size, safe area, light or dark, text size, direction.
+pub fn environment_changed() needs { host.android.All, std.Unsafe } {
+    if !NOW.get().started { return }
+    let env = host.android.env.bytes()
+    event(host.EV_ENV, 0, 0.0, 0.0, env[..])
+}
+/// An event without a body.
+pub fn tell(kind: u32, slot: u32) needs { host.android.All, std.Unsafe } { event(kind, slot, 0.0, 0.0, []) }
+/// `EV_CUSTOM` of a slot: `code` is the `ON_*` of what happened.
+pub fn emit(slot: u32, code: u32, b: f32, body: [u8]) needs { host.android.All, std.Unsafe } { event(host.EV_CUSTOM, slot, code.to_f32(), b, body) }
+/// The answer to a request of `Cmds.call` or an operation; none for request 0.
+pub fn reply(request: u32, status: i32, body: [u8]) needs { host.android.All, std.Unsafe } { if request != 0 { event(host.EV_REPLY, request, status.to_f32(), 0.0, body) } }
+pub fn reply_text(request: u32, status: i32, text: str) needs { host.android.All, std.Unsafe } { let b: [u8] = text; reply(request, status, b) }
+
+/// Adds an event to the batch and sends the batch, unless one is being applied: then it goes with the next round.
+pub fn event(kind: u32, slot: u32, a: f32, b: f32, body: [u8]) needs { host.android.All, std.Unsafe } {
+    if !NOW.get().started { return }
+    let head = std.bytes.Bytes.new()
+    if EVENTS.len() == 0 { // a batch begins with the time: it says when its events came, and draws nothing
+        head.push_u32_le(host.EV_ENV); head.push_u32_le(1); head.push_u64_le(0); head.push_u32_le(12)
+        head.push_u64_le(host.android.env.now_ms()); head.push_u32_le(host.android.env.zone_minutes().to_u32())
+    }
+    head.push_u32_le(kind); head.push_u32_le(slot); head.push_u32_le(a.to_bits()); head.push_u32_le(b.to_bits())
+    head.push_u32_le(body.len().to_u32())
+    EVENTS.push(head.view_of())
+    EVENTS.push(body)
+    let pad: [u8; 3] = [0, 0, 0]
+    let n = body.len() % 4
+    if n != 0 { EVENTS.push(pad[0..4 - n]) }
+    pump()
+}
+
+/// Runs the app's Blood until it has nothing left to say.
+fn pump() needs { host.android.All, std.Unsafe } {
+    if NOW.get().pumping { return }
+    NOW.edit({ mut n => n.pumping = true })
+    while EVENTS.len() > 0 { round() }
+    NOW.edit({ mut n => n.pumping = false })
+}
+fn round() needs { host.android.All, std.Unsafe } {
+    let s = NOW.get()
+    let (at, length) = EVENTS.take()
+    let n = host.android.App.send(s.send, s.app, at, length)
+    trapped()
+    jvm.Rt.free(at)
+    if n == 0 { return }
+    let out = OPS.room(n)
+    let got = host.android.App.take(s.take, s.app, out, n)
+    trapped()
+    NOW.edit({ mut l => l.batches += 1 })
+    if got > 0 { apply(out, got) }
+}
+
+// ---- Operations
+
+fn int(mut r: host.Reader) -> u32 needs { std.Unsafe } { host.android.plug.int(mut r) }
+/// A place or a size; one that is no number counts as 0.
+fn place(mut r: host.Reader) -> f32 needs { std.Unsafe } { let v = host.android.plug.float(mut r); if v != v { 0.0 } else { v } }
+
+fn apply(at: u64, length: u64) needs { host.android.All, std.Unsafe } {
+    let r = host.Reader { at, end: at + length }
+    while r.at < r.end {
+        let op = int(mut r)
+        jvm.frame(32, { => if op < 14 { change(op, mut r) } else { ask(op, mut r) } })
+    }
+    host.android.plug.run_committed()
+}
+fn unknown(op: u32) needs { host.android.All, std.Unsafe } { jvm.halt("unknown operation $op") }
+
+/// What is about a node.
+fn change(op: u32, mut r: host.Reader) needs { host.android.All, std.Unsafe } {
+    let slot = int(mut r)
+    match op {
+        1 => { let kind = int(mut r); let parent = int(mut r); host.android.node.create(slot, kind, parent) }
+        2 => host.android.node.remove(slot),
+        3 => { let n = int(mut r); host.android.node.order(slot, r.at, n); r.at += n.to_u64() * 4 }
+        4 => {
+            let moves = int(mut r) != 0
+            let (x, y, w, h) = (place(mut r), place(mut r), place(mut r), place(mut r))
+            host.android.node.frame_moving(slot, x, y, w, h, moves)
+        }
+        5 => { let p = std.ffi.Ptr.from_raw<host.Paint>(r.at).read(); r.at += std.mem.size_of<host.Paint>(); host.android.node.paint(slot, p) }
+        6 => host.android.plug.text_op(slot, words(mut r)),
+        7 => { let value = int(mut r); let off = int(mut r) != 0; host.android.plug.value_op(slot, value, off) }
+        8 => { let (w, h) = (place(mut r), place(mut r)); host.android.node.content(slot, w, h) }
+        9 => { let id = int(mut r); let (at, n) = host.android.plug.run(mut r); host.android.plug.facet(slot, id, at, n) }
+        10 => { let id = int(mut r); host.android.plug.facet(slot, id, 0, 0) }
+        11 => {
+            let parent = int(mut r)
+            let name = host.android.plug.text(mut r)
+            let (at, n) = host.android.plug.run(mut r)
+            host.android.node.native(slot, parent, name, at, n)
+        }
+        12 => { let (at, n) = host.android.plug.run(mut r); host.android.node.native_set(slot, at, n) }
+        13 => { let name = host.android.plug.text(mut r); let (at, n) = host.android.plug.run(mut r); host.android.node.listen(slot, name, at, n) }
+        _ => unknown(op),
+    }
+}
+fn words(mut r: host.Reader) -> host.Text needs { std.Unsafe } {
+    let size = host.android.plug.float(mut r)
+    let (weight, mono) = (int(mut r), int(mut r))
+    let fg = host.android.plug.color(mut r)
+    let (align, lines) = (int(mut r), int(mut r))
+    let (text, text_len) = host.android.plug.run(mut r)
+    let (data, data_len) = host.android.plug.run(mut r)
+    host.Text { size, weight, mono, fg, align, lines, text, text_len, data, data_len }
+}
+
+/// What is about the app, and requests.
+fn ask(op: u32, mut r: host.Reader) needs { host.android.All, std.Unsafe } {
+    let j = host.android.java()
+    let vein = host.android.vein()
+    match op {
+        20 => { let request = int(mut r); host.android.plug.not_yet("running programs"); reply_text(request, 127, "no programs on Android") ; skip_exec(mut r) }
+        21 => { let request = int(mut r); let name = host.android.plug.text(mut r); host.android.files.load(request, name) }
+        22 => { let name = host.android.plug.text(mut r); let body = host.android.plug.bytes(mut r); host.android.files.save(name, body[..]) }
+        23 => { let (request, ms) = (int(mut r), int(mut r)); host.android.time.after(request, ms) }
+        24 => { let kind = int(mut r); jvm.static_v(vein, j.haptic, [jvm.uint(kind)][..]) }
+        25 => { let request = int(mut r); host.android.plug.not_yet("picking a folder"); reply(request, 1, []) }
+        26 => { let text = host.android.plug.text(mut r); jvm.static_v(vein, j.copy, [jvm.obj(jvm.string(text))][..]) }
+        27 => { let url = host.android.plug.text(mut r); let _ = jvm.static_z(vein, j.open, [jvm.obj(jvm.string(url))][..]) }
+        28 => { let slot = int(mut r); let _ = int(mut r); jvm.static_v(vein, j.focus, [jvm.obj(host.android.node.view(slot))][..]) }
+        29 => { let slot = int(mut r); let y = place(mut r); host.android.scroll.to(slot, y, true) }
+        30 => { let text = host.android.plug.text(mut r); jvm.static_v(vein, j.title, [jvm.obj(jvm.string(text))][..]) }
+        31 => { let slot = int(mut r); let y = place(mut r); host.android.scroll.to(slot, y, false) }
+        32 => { let n = int(mut r); for _ in 0..n { let _ = host.android.plug.run(mut r) }; host.android.plug.not_yet("watching folders") }
+        33 => { let _ = host.android.plug.run(mut r); let _ = host.android.plug.run(mut r); host.android.plug.not_yet("environment variables") }
+        40 => { let request = int(mut r); let name = host.android.plug.text(mut r); let (at, n) = host.android.plug.run(mut r); host.android.plug.call(request, name, at, n) }
+        _ => unknown(op),
+    }
+}
+fn skip_exec(mut r: host.Reader) needs { std.Unsafe } {
+    let n = int(mut r)
+    for _ in 0..n { let _ = host.android.plug.run(mut r) }
+    let _ = host.android.plug.run(mut r)
+}

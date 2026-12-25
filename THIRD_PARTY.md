@@ -5,14 +5,15 @@ app made with Vein contains the parts it uses, so whoever ships one probably has
 
 | What | Where | From | License |
 |---|---|---|---|
-| Parts of the code, see [below](#nsh) | files in `vein/`, `plot/` and `base/` | [nsh](https://github.com/longbridge/nsh) | Apache License 2.0 |
+| Parts of the code, see [below](#nsh) | files in `vein/`, `plot/`, `base/`, `host/android/` and `tools/android/` | [nsh](https://github.com/longbridge/nsh) | Apache License 2.0 |
 | Emoji, their groups, versions and skin tones | `base/emoji.blood`, written by `tools/emoji` | [emojibase-data](https://github.com/milesj/emojibase) 18.0 | MIT |
 | Names and keywords of the emoji | `base/emoji.blood` | [Unicode CLDR](https://cldr.unicode.org) | Unicode License v3 |
 | Rules for plural forms | `i18n/words.blood` | [Unicode CLDR](https://cldr.unicode.org) | Unicode License v3 |
 | HTML's named characters | `base/md_entities.blood` | [WHATWG HTML Standard](https://html.spec.whatwg.org/multipage/named-characters.html) | BSD 3-Clause |
 | Measures of the font STIX Two Math; the font itself is not here | `base/math_font.blood`, written by `tools/math_font` | [STIX Fonts](https://github.com/stipub/stixfonts) 2.13 | SIL Open Font License 1.1 |
-| ThumbHash | `host/shared/image_hash.blood` | [ThumbHash](https://github.com/evanw/thumbhash) | MIT |
-| BlurHash | `host/shared/image_hash.blood` | [BlurHash](https://github.com/woltapp/blurhash) | MIT |
+| ThumbHash | `host/shared/image_hash.blood`, `host/android/java/io/github/atresnjo/vein/VeinImageHash.java` | [ThumbHash](https://github.com/evanw/thumbhash) | MIT |
+| BlurHash | `host/shared/image_hash.blood`, `host/android/java/io/github/atresnjo/vein/VeinImageHash.java` | [BlurHash](https://github.com/woltapp/blurhash) | MIT |
+| Paths of the symbols on Android | `host/android/java/io/github/atresnjo/vein/VeinImageSymbols.java`, `host/android/draw/symbols/extra_paths.txt` | [Fluent UI System Icons](https://github.com/microsoft/fluentui-system-icons) | MIT |
 | Ticks of a scale | `plot/scale.blood` | [d3-array](https://github.com/d3/d3-array) | ISC |
 | Squarified treemap | `plot/tree.blood` | [d3-hierarchy](https://github.com/d3/d3-hierarchy) | ISC |
 | Layout of flows between nodes | `plot/flow.blood` | [d3-sankey](https://github.com/d3/d3-sankey) | BSD 3-Clause |
@@ -28,12 +29,17 @@ The Gallery loads sample pictures, sounds and videos from the web while it runs.
 ## nsh
 
 Parts of Vein are translated from nsh (https://github.com/longbridge/nsh), Copyright 2026 Longbridge, Apache License 2.0.
-They were translated to Blood and changed. They are in these files:
+They were translated to Blood, or for Android to Java and the shell, and changed. They are in these files:
 
 `vein/motion.blood`, `plot/flow.blood`, `plot/tree.blood`, `base/md_stream.blood`, `base/diff.blood`,
 `base/diff_patch.blood`, `base/code_edit.blood`, `base/code_text.blood`, `base/languages.blood`, `base/syntax.blood`,
 `base/grid.blood`, `base/color.blood`, `base/pagination.blood`, `base/emoji.blood`, `base/rich_history.blood`,
-`base/rich_step.blood`, `base/rich_schema.blood`, `base/rich_rules.blood`.
+`base/rich_step.blood`, `base/rich_schema.blood`, `base/rich_rules.blood`, `host/android/java/io/github/atresnjo/vein/VeinBox.java`,
+`host/android/java/io/github/atresnjo/vein/VeinActivity.java`, `host/android/java/io/github/atresnjo/vein/VeinSystemAsk.java`,
+`host/android/java/io/github/atresnjo/vein/VeinTextHandle.java`, `host/android/java/io/github/atresnjo/vein/VeinFieldEntry.java`,
+`host/android/java/io/github/atresnjo/vein/VeinFieldConnection.java`, `host/android/java/io/github/atresnjo/vein/VeinSystemFiles.java`,
+`host/android/java/io/github/atresnjo/vein/VeinImageBlur.java`,
+`tools/android/vein.sh`, `tools/android/commands.sh`.
 
 Single comments and samples of the Gallery elsewhere come from it too.
 
@@ -267,6 +273,10 @@ For shadcn/ui:
 For Tailwind CSS:
 
     Copyright (c) Tailwind Labs, Inc.
+
+For Fluent UI System Icons:
+
+    Copyright (c) 2020 Microsoft Corporation
 
 For Visual Studio Code:
 

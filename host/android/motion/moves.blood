@@ -1,0 +1,813 @@
+/// Motion of a node: how its frame, colors and opacity get from one value to the next, its transform, how it comes and
+/// goes, shared elements, and who hears that all of it settled (vein/facet.blood, vein/motion.blood). The host's own
+/// clock moves it, one frame of the display at a time: the frame by the view's layout, the transform by its translation,
+/// scale and turns, opacity and colors through `VeinMotion`. What leaves is the view itself, kept where it was until its
+/// exit is over.
+namespace host.android.motion.moves
+
+/// The form of a node, where it is drawn: moved, scaled, turned about the point `ox`, `oy` of its size, about the axes
+/// (`rx`, `ry`) and slanted (`kx`, `ky`), all in degrees. `back`: it hides when turned away.
+@derive(Copy) pub struct Pose {
+    pub x: f64 = 0.0, pub y: f64 = 0.0, pub sx: f64 = 1.0, pub sy: f64 = 1.0, pub turn: f64 = 0.0, pub ox: f64 = 0.5, pub oy: f64 = 0.5
+    pub rx: f64 = 0.0, pub ry: f64 = 0.0, pub kx: f64 = 0.0, pub ky: f64 = 0.0, pub back: bool = false
+}
+pub fn rest() -> Pose { Pose {} }
+pub fn read_pose(mut r: host.Reader) -> Pose needs { std.Unsafe } {
+    if r.at == 0 || r.at >= r.end { return Pose {} }
+    let p = Pose {}
+    p.x = num(mut r); p.y = num(mut r); p.sx = num(mut r); p.sy = num(mut r); p.turn = num(mut r); p.ox = num(mut r); p.oy = num(mut r)
+    p.rx = num(mut r); p.ry = num(mut r)
+    p
+}
+fn num(mut r: host.Reader) -> f64 needs { std.Unsafe } { let v = host.android.plug.float(mut r).to_f64(); if v != v { 0.0 } else { v } }
+fn mix(a: f64, b: f64, t: f64) -> f64 { a + (b - a) * t }
+/// Every part of a pose for itself, so that a turn goes through all its angles.
+pub fn blend(a: Pose, b: Pose, t: f64) -> Pose {
+    Pose {
+        x: mix(a.x, b.x, t), y: mix(a.y, b.y, t), sx: mix(a.sx, b.sx, t), sy: mix(a.sy, b.sy, t), turn: mix(a.turn, b.turn, t)
+        ox: mix(a.ox, b.ox, t), oy: mix(a.oy, b.oy, t), rx: mix(a.rx, b.rx, t), ry: mix(a.ry, b.ry, t), kx: mix(a.kx, b.kx, t), ky: mix(a.ky, b.ky, t)
+        back: b.back
+    }
+}
+/// One pose after the other, as the view's properties can show them: the moves add up, the scales multiply, the turns add.
+pub fn after(a: Pose, b: Pose) -> Pose {
+    Pose {
+        x: a.x + b.x, y: a.y + b.y, sx: a.sx * b.sx, sy: a.sy * b.sy, turn: a.turn + b.turn, ox: a.ox, oy: a.oy
+        rx: a.rx + b.rx, ry: a.ry + b.ry, kx: a.kx + b.kx, ky: a.ky + b.ky, back: a.back
+    }
+}
+fn parts(p: Pose) -> [f64; 8] { [p.x, p.y, p.sx, p.sy, p.turn / 57.3, p.rx / 57.3, p.ry / 57.3, (p.kx + p.ky) / 57.3] }
+fn same(a: Pose, b: Pose) -> bool {
+    let (u, v) = (parts(a), parts(b))
+    for i in 0..8 { if u[i] != v[i] { return false } }
+    a.ox == b.ox && a.oy == b.oy
+}
+fn still(p: Pose) -> bool { let u = parts(p); u[0] == 0.0 && u[1] == 0.0 && u[2] == 1.0 && u[3] == 1.0 && u[4] == 0.0 && u[5] == 0.0 && u[6] == 0.0 && u[7] == 0.0 }
+/// `p` with its turns less than half a turn from those of `to`, so that it goes the short way.
+fn near_to(p: Pose, to: Pose) -> Pose {
+    let out = p
+    out.turn = near(p.turn, to.turn); out.rx = near(p.rx, to.rx); out.ry = near(p.ry, to.ry)
+    out
+}
+fn near(a: f64, b: f64) -> f64 { let d = (b - a).rem_euclid(360.0); b - (if d > 180.0 { d - 360.0 } else { d }) }
+/// The same pose about another fixed point, given in shares of a size `w`, `h`.
+fn around(p: Pose, ox: f64, oy: f64, w: f64, h: f64) -> Pose {
+    if p.ox == ox && p.oy == oy { return p }
+    // Where the new fixed point goes under the old pose, with the scale and the turn about the old one.
+    let (px, py) = (p.ox * w, p.oy * h)
+    let (qx, qy) = (ox * w - px, oy * h - py)
+    let (c, s) = (std.f64.cos(p.turn * 0.017453292519943295), std.f64.sin(p.turn * 0.017453292519943295))
+    let (x, y) = (qx * p.sx, qy * p.sy)
+    let (tx, ty) = (px + p.x + x * c - y * s, py + p.y + x * s + y * c)
+    let out = p
+    out.ox = ox; out.oy = oy
+    out.x = tx - ox * w; out.y = ty - oy * h
+    out
+}
+
+// ---- Values on their way
+
+@derive(Copy) struct Num { from: f64 = 0.0, to: f64 = 0.0, k: host.android.motion.clock.Clock = host.android.motion.clock.Clock {}, began: f64 = 0.0, on: bool = false }
+@derive(Copy) struct Turn { from: Pose = Pose {}, to: Pose = Pose {}, k: host.android.motion.clock.Clock = host.android.motion.clock.Clock {}, began: f64 = 0.0, on: bool = false }
+@derive(Copy) struct Tint { from: u32 = 0, to: u32 = 0, k: host.android.motion.clock.Clock = host.android.motion.clock.Clock {}, began: f64 = 0.0, on: bool = false }
+
+fn left_of(on: bool, began: f64, k: host.android.motion.clock.Clock, ms: f64) -> f64 { if on { began + k.secs * 1000.0 - ms } else { 0.0 } }
+fn share_of(began: f64, k: host.android.motion.clock.Clock, ms: f64) -> f64 { host.android.motion.clock.at(k, (ms - began) / 1000.0) }
+/// The speed along a new way of what still went along an old one, as far as both point the same way.
+fn carried(on: bool, began: f64, k: host.android.motion.clock.Clock, w: host.android.motion.clock.Way, ms: f64, dot: f64, length: f64) -> f64 {
+    let t = (ms - began) / 1000.0
+    if !on || w.delay > 0.0 || t <= 0.0 || t >= k.secs || length < 1e-10 { return 0.0 }
+    dot / length * host.android.motion.clock.pace(k, t)
+}
+fn num_at(n: Num, ms: f64) -> f64 { if left_of(n.on, n.began, n.k, ms) <= 0.0 { n.to } else { mix(n.from, n.to, share_of(n.began, n.k, ms)) } }
+/// Answers whether there was a way to go, even when it takes no time.
+fn num_go(mut n: Num, start: f64, end: f64, w: host.android.motion.clock.Way, ms: f64) -> bool {
+    if start == end || !host.android.motion.clock.lasts(w) { n.on = false; n.from = end; n.to = end; return start != end }
+    let speed = carried(n.on, n.began, n.k, w, ms, (n.to - n.from) * (end - start), (end - start) * (end - start))
+    n.k = host.android.motion.clock.of(w, speed)
+    n.from = start; n.to = end
+    n.began = ms + w.delay * 1000.0
+    n.on = true
+    true
+}
+fn turn_at(n: Turn, ms: f64) -> Pose { if left_of(n.on, n.began, n.k, ms) <= 0.0 { n.to } else { blend(n.from, n.to, share_of(n.began, n.k, ms)) } }
+fn turn_go(mut n: Turn, start: Pose, end: Pose, w: host.android.motion.clock.Way, ms: f64) -> bool {
+    let there = same(start, end)
+    if there || !host.android.motion.clock.lasts(w) { n.on = false; n.from = end; n.to = end; return !there }
+    let (a, b, u, v) = (parts(start), parts(end), parts(n.from), parts(n.to))
+    let (dot, length): (f64, f64) = (0.0, 0.0)
+    for i in 0..8 { dot += (v[i] - u[i]) * (b[i] - a[i]); length += (b[i] - a[i]) * (b[i] - a[i]) }
+    let speed = carried(n.on, n.began, n.k, w, ms, dot, length)
+    n.k = host.android.motion.clock.of(w, speed)
+    n.from = start; n.to = end
+    n.began = ms + w.delay * 1000.0
+    n.on = true
+    true
+}
+fn tint_at(n: Tint, to: u32, ms: f64) -> u32 {
+    if !n.on || left_of(n.on, n.began, n.k, ms) <= 0.0 { return to }
+    host.android.color.blend(n.from, to, share_of(n.began, n.k, ms).max(0.0).min(1.0).to_f32())
+}
+fn tint_go(mut n: Tint, start: u32, end: u32, w: host.android.motion.clock.Way, ms: f64) -> bool {
+    if start == end || !host.android.motion.clock.lasts(w) { n.on = false; n.from = end; n.to = end; return start != end }
+    n.k = host.android.motion.clock.of(w, 0.0)
+    n.from = start; n.to = end
+    n.began = ms + w.delay * 1000.0
+    n.on = true
+    true
+}
+
+// ---- The state of a node
+
+/// `slot`: its node, 0 once it left. `view`: kept while it leaves. `posed`: the pose it had when last looked at, `pose_now`
+/// the one its facets give it in this batch. `drawn`: the frame shown, `frame` the one Blood gave. `seen_*`: its colors
+/// and opacity as last shown. `within`: the state of what waits for its exit, `waits` how many exits it waits for.
+@derive(Copy) struct Moves {
+    used: bool = false, slot: u32 = 0, view: jvm.Global = jvm.none(), next_free: u32 = 0
+    move_: host.android.motion.clock.Way = host.android.motion.clock.Way {}
+    enter: host.android.motion.clock.Way = host.android.motion.clock.Way {}
+    exit: host.android.motion.clock.Way = host.android.motion.clock.Way {}
+    resizing: host.android.motion.clock.Way = host.android.motion.clock.Way {}
+    start: Pose = Pose {}, end: Pose = Pose {}, initial: f64 = 0.0, final_: f64 = 0.0
+    present: bool = false, fresh: bool = false, pending: bool = false, faded: bool = false, named: bool = false, leaving: bool = false
+    posed: Pose = Pose {}, pose_now: Pose = Pose {}
+    x: Num = Num {}, y: Num = Num {}, w: Num = Num {}, h: Num = Num {}, opacity: Num = Num {}, coming: Num = Num {}
+    pose: Turn = Turn {}, entering: Turn = Turn {}
+    bg: Tint = Tint {}, border: Tint = Tint {}
+    framed: bool = false, drawn: [f64; 4] = [0.0; 4], frame: [f64; 4] = [0.0; 4]
+    seen_bg: u32 = 0, seen_border: u32 = 0, seen_opacity: f64 = 1.0, seen: bool = false, painting: bool = false
+    paint: host.Paint = host.Paint { bg: host.Color { light: 0, dark: 0 }, hover: host.Color { light: 0, dark: 0 }, border: host.Color { light: 0, dark: 0 }, border_width: 0.0, radius: 0.0, opacity: 1.0, flags: 0 }
+    drive: u32 = 0
+    veils: bool = false, full: f64 = 0.0, clear: f64 = 0.0
+    asks: bool = false, went: bool = false, stale: bool = false, dragged: bool = false, rested: f64 = 0.0, settles: f64 = 0.0
+    awake: bool = false
+    name: u64 = 0
+    within: u32 = 0, waits: u32 = 0, done: bool = false
+    // What Java was told last.
+    shown: Pose = Pose {}, shown_alpha: f32 = -1.0, shown_factor: f32 = -1.0, colored: bool = false, posed_once: bool = false
+}
+const POOL: jvm.Table<Moves> = jvm.table("android.motion.moves")
+@derive(Copy) struct Index { i: u32 }
+const OF: jvm.Table<Index> = jvm.table("android.motion.moves.of")
+@derive(Copy) struct Count { n: u32, free: u32, names: u32, armed: bool, ticking: bool }
+const COUNT: jvm.Fixed<Count> = jvm.fixed("android.motion.moves.count")
+/// The states that move now, and those to finish after the batch.
+const AWAKE: jvm.Table<Index> = jvm.table("android.motion.moves.awake")
+const PENDING: jvm.Table<Index> = jvm.table("android.motion.moves.pending")
+@derive(Copy) struct Lists { awake: u64, pending: u64 }
+const LISTS: jvm.Fixed<Lists> = jvm.fixed("android.motion.moves.lists")
+
+fn get(i: u32) -> Moves needs { host.android.All, std.Unsafe } { POOL.at(i.to_u64()) }
+fn put(i: u32, m: Moves) needs { host.android.All, std.Unsafe } { POOL.edit(i.to_u64(), { mut s => s = m }) }
+/// The state of a slot's node, 0 for none. One whose view is not the node's any more is of a node that went.
+pub fn index(slot: u32) -> u32 needs { host.android.All, std.Unsafe } {
+    if slot == 0 { return 0 }
+    let i = OF.at(slot.to_u64()).i
+    if i == 0 { return 0 }
+    let m = get(i)
+    if !m.used || m.slot != slot { OF.clear(slot.to_u64()); return 0 }
+    i
+}
+pub fn has(slot: u32) -> bool needs { host.android.All, std.Unsafe } { index(slot) != 0 }
+
+fn view_of(m: Moves) -> Option<jvm.Obj> needs { host.android.All, std.Unsafe } { m.view.get() }
+fn java() -> host.android.motion.java.Java needs { host.android.All, std.Unsafe } { host.android.motion.java.get() }
+fn vm() -> Option<jvm.Obj> needs { host.android.All, std.Unsafe } { host.android.motion.java.motion() }
+
+/// A state for the slot's node, made the first time; it is finished after the batch.
+fn prepare(slot: u32) -> u32 needs { host.android.All, std.Unsafe } {
+    let i = index(slot)
+    if i == 0 {
+        let v = host.android.node.view(slot)
+        if v is .None { return 0 }
+        let c = COUNT.get()
+        i = if c.free != 0 { c.free } else { c.n + 1 }
+        let was = get(i)
+        COUNT.edit({ mut k => if k.free == i { k.free = was.next_free } else { k.n = i } })
+        let n = host.android.node.at(slot)
+        let m = Moves {}
+        m.used = true
+        m.slot = slot
+        m.view = jvm.keep(v)
+        // Facets come before the first frame: one that has none yet was made in this batch.
+        m.fresh = n.x == 0.0 && n.y == 0.0 && n.w == 0.0 && n.h == 0.0
+        m.paint = n.paint
+        if !n.painted { m.paint.opacity = 1.0 }
+        m.seen_opacity = m.paint.opacity.to_f64()
+        m.frame = [n.x.to_f64(), n.y.to_f64(), n.w.to_f64(), n.h.to_f64()]
+        m.drawn = m.frame
+        put(i, m)
+        OF.edit(slot.to_u64(), { mut x => x.i = i })
+        jvm.static_v(vm(), java().track, [jvm.obj(v), jvm.uint(slot)][..])
+    }
+    let m = get(i)
+    if m.pending { return i }
+    POOL.edit(i.to_u64(), { mut s => s.pending = true })
+    let at = LISTS.edit({ mut l => l.pending += 1; l.pending - 1 })
+    PENDING.edit(at, { mut x => x.i = i })
+    arm()
+    i
+}
+/// Once a batch: everything prepared in it is finished after it.
+fn arm() needs { host.android.All, std.Unsafe } {
+    if COUNT.get().armed { return }
+    COUNT.edit({ mut c => c.armed = true })
+    host.android.plug.after_commit(host.android.Hooks.slot({ _ => committed() }), 0)
+}
+fn committed() needs { host.android.All, std.Unsafe } {
+    COUNT.edit({ mut c => c.armed = false })
+    stay_all()
+    let n = LISTS.get().pending
+    LISTS.edit({ mut l => l.pending = 0 })
+    let all: Vec<u32> = Vec.with_capacity(n)
+    for k in 0..n { all.push(PENDING.at(k).i) }
+    for i in all { if get(i).used { finish(i) } }
+    ORIGIN_COUNT.set(Origins { n: 0 })
+    host.android.motion.drive.look_again_now()
+}
+fn release(i: u32) needs { host.android.All, std.Unsafe } {
+    let m = get(i)
+    if !m.used { return }
+    if m.name != 0 { COUNT.edit({ mut c => c.names -= 1 }) }
+    if m.drive != 0 { host.android.motion.drive.drop(m.drive) }
+    if m.slot != 0 && OF.at(m.slot.to_u64()).i == i { OF.clear(m.slot.to_u64()) }
+    jvm.let_go(m.view)
+    let free = COUNT.get().free
+    let gone = Moves {}
+    gone.next_free = free
+    put(i, gone)
+    COUNT.edit({ mut c => c.free = i })
+}
+
+/// Has it moved by the clock from now on.
+fn wake(i: u32) needs { host.android.All, std.Unsafe } {
+    let m = get(i)
+    if m.awake { return }
+    POOL.edit(i.to_u64(), { mut s => s.awake = true })
+    let at = LISTS.edit({ mut l => l.awake += 1; l.awake - 1 })
+    AWAKE.edit(at, { mut x => x.i = i })
+    if !COUNT.get().ticking {
+        COUNT.edit({ mut c => c.ticking = true })
+        host.android.time.want_frames(KEY, host.android.Hooks.tick({ nanos => tick(nanos) }))
+    }
+}
+pub fn wake_slot(slot: u32) needs { host.android.All, std.Unsafe } { let i = index(slot); if i != 0 { wake(i) } }
+const KEY: u64 = 0x6d6f_7665_7300_0001
+
+// ---- Each frame
+
+fn tick(_nanos: i64) needs { host.android.All, std.Unsafe } {
+    let ms = host.android.motion.clock.now()
+    let reduced = host.android.motion.clock.reduced()
+    let n = LISTS.get().awake
+    let all: Vec<u32> = Vec.with_capacity(n)
+    for k in 0..n { all.push(AWAKE.at(k).i) }
+    LISTS.edit({ mut l => l.awake = 0 })
+    let rest: Vec<u32> = Vec.new()
+    let left: Vec<u32> = Vec.new()
+    for i in all {
+        let m = get(i)
+        if !m.used || !m.awake { continue }
+        let on = step(i, mut m, ms, reduced)
+        if m.settles > 0.0 && ms >= m.settles { m.settles = 0.0; rest.push(i) }
+        if m.leaving && !m.done && exit_left(m, ms) <= 0.0 { m.done = true; left.push(i) }
+        m.awake = on || (m.leaving && !m.done)
+        put(i, m)
+        if m.awake { let at = LISTS.edit({ mut l => l.awake += 1; l.awake - 1 }); AWAKE.edit(at, { mut x => x.i = i }) }
+    }
+    if LISTS.get().awake == 0 {
+        COUNT.edit({ mut c => c.ticking = false })
+        host.android.time.stop_frames(KEY)
+    }
+    // From here on nodes may come, go and start to move.
+    for i in left { gone_now(i) }
+    for i in rest { settled(i) }
+}
+
+/// Milliseconds until the last of its own motion is over.
+fn left(m: Moves, ms: f64) -> f64 {
+    let most: f64 = 0.0
+    for t in [m.x, m.y, m.w, m.h, m.opacity, m.coming] { most = most.max(left_of(t.on, t.began, t.k, ms)) }
+    for t in [m.pose, m.entering] { most = most.max(left_of(t.on, t.began, t.k, ms)) }
+    for t in [m.bg, m.border] { most = most.max(left_of(t.on, t.began, t.k, ms)) }
+    most
+}
+fn exit_left(m: Moves, ms: f64) -> f64 { left_of(m.entering.on, m.entering.began, m.entering.k, ms).max(left_of(m.coming.on, m.coming.began, m.coming.k, ms)).max(0.0) }
+fn pose_now(m: Moves, ms: f64) -> Pose { if m.pose.on { turn_at(m.pose, ms) } else { m.posed } }
+
+/// Shows where it is at `ms`. True while it goes on.
+fn step(i: u32, mut m: Moves, ms: f64, reduced: bool) -> bool needs { host.android.All, std.Unsafe } {
+    let v = view_of(m)
+    if v is .None { return false }
+    if m.framed {
+        let f = m.frame
+        let (x, y, w, h) = (part(mut m.x, f[0], ms), part(mut m.y, f[1], ms), part(mut m.w, f[2], ms).max(0.0), part(mut m.h, f[3], ms).max(0.0))
+        m.drawn = [x, y, w, h]
+        m.framed = m.x.on || m.y.on || m.w.on || m.h.on
+        let d = host.android.env.density()
+        jvm.static_v(host.android.vein(), host.android.java().frame, [jvm.obj(v), jvm.int(px(x, d)), jvm.int(px(y, d)), jvm.int(px(x + w, d)), jvm.int(px(y + h, d))][..])
+    }
+    if m.pose.on && left_of(m.pose.on, m.pose.began, m.pose.k, ms) <= 0.0 { m.pose.on = false }
+    if m.entering.on && left_of(m.entering.on, m.entering.began, m.entering.k, ms) <= 0.0 && !m.leaving { m.entering.on = false }
+    let t = ms / 1000.0
+    let d = host.android.motion.drive.look(m.drive, t, reduced)
+    let shown = pose_now(m, ms)
+    if m.entering.on || !still(m.entering.to) { shown = after(shown, turn_at(m.entering, ms)) }
+    if d.applies && d.moves { shown = after(shown, d.pose) }
+    send_pose(mut m, v, shown)
+    // Colors and opacity: from what was seen to what the paint says now.
+    let p = m.paint
+    let base = if m.opacity.on && left_of(m.opacity.on, m.opacity.began, m.opacity.k, ms) > 0.0 { mix(m.opacity.from, p.opacity.to_f64(), share_of(m.opacity.began, m.opacity.k, ms)) } else { p.opacity.to_f64() }
+    let (bg, border) = (tint_at(m.bg, host.android.color.argb(p.bg), ms), tint_at(m.border, host.android.color.argb(p.border), ms))
+    let tinted = (m.bg.on || m.border.on) && left(m, ms) > 0.0
+    m.seen_bg = bg; m.seen_border = border; m.seen_opacity = base; m.seen = true
+    let factor: f64 = if m.coming.on || m.leaving { num_at(m.coming, ms) } else { 1.0 }
+    if d.applies && host.android.motion.drive.mask(m.drive) & host.android.motion.clock.OPACITY != 0 { factor *= d.opacity }
+    let colored = tinted
+    if d.applies && host.android.motion.drive.mask(m.drive) & host.android.motion.clock.COLOR != 0 { bg = d.bg; border = d.border; colored = true }
+    send_alpha(mut m, v, base.max(0.0).min(1.0).to_f32(), factor.max(0.0).min(1.0).to_f32())
+    if colored || m.colored {
+        jvm.static_v(vm(), java().colors, [jvm.obj(v), jvm.uint(bg), jvm.uint(border), jvm.bool(colored)][..])
+        m.colored = colored
+    }
+    if m.drive != 0 && m.veils {
+        let at = host.android.motion.drive.input_at(m.drive, t)
+        if at == at { backdrop(v, if m.clear == m.full { 1.0 } else { 1.0 - ((at - m.full) / (m.clear - m.full)).max(0.0).min(1.0) }) }
+    }
+    let over = left(m, ms)
+    if over <= 0.0 {
+        m.opacity.on = false
+        if !m.leaving { m.coming.on = false }
+        m.bg.on = false; m.border.on = false
+    }
+    over > 0.0 || host.android.motion.drive.runs(m.drive, t) || m.settles > 0.0 || (m.leaving && !m.done)
+}
+fn px(p: f64, d: f32) -> i32 { host.android.node.px(p.to_f32(), d) }
+fn part(mut k: Num, goal: f64, ms: f64) -> f64 {
+    if !k.on { return goal }
+    if left_of(k.on, k.began, k.k, ms) <= 0.0 { k.on = false; k.from = goal; k.to = goal; return goal }
+    num_at(k, ms)
+}
+fn send_pose(mut m: Moves, v: Option<jvm.Obj>, p: Pose) needs { host.android.All, std.Unsafe } {
+    if m.posed_once && same(p, m.shown) && p.back == m.shown.back { return }
+    m.shown = p
+    m.posed_once = true
+    let d = host.android.env.density().to_f64()
+    jvm.static_v(vm(), java().pose, [
+        jvm.obj(v), jvm.float((p.x * d).to_f32()), jvm.float((p.y * d).to_f32()), jvm.float(p.sx.to_f32()), jvm.float(p.sy.to_f32()), jvm.float(p.turn.to_f32())
+        jvm.float(p.ox.to_f32()), jvm.float(p.oy.to_f32()), jvm.float(p.rx.to_f32()), jvm.float(p.ry.to_f32()), jvm.float(p.kx.to_f32()), jvm.float(p.ky.to_f32()), jvm.bool(p.back)
+    ][..])
+}
+fn send_alpha(mut m: Moves, v: Option<jvm.Obj>, base: f32, factor: f32) needs { host.android.All, std.Unsafe } {
+    if base == m.shown_alpha && factor == m.shown_factor { return }
+    m.shown_alpha = base; m.shown_factor = factor
+    jvm.static_v(vm(), java().alpha, [jvm.obj(v), jvm.float(base), jvm.float(factor)][..])
+}
+fn backdrop(v: Option<jvm.Obj>, share: f64) needs { host.android.All, std.Unsafe } {
+    jvm.static_v(vm(), java().backdrop, [jvm.obj(v), jvm.float(share.to_f32())][..])
+}
+
+// ---- Changes, as the core tells of them
+
+/// The frame of a node is about to change to `x`, `y`, `w`, `h`; the node has the old one still. True when motion
+/// draws it.
+fn framing(slot: u32, x: f32, y: f32, w: f32, h: f32, moves: bool) -> bool needs { host.android.All, std.Unsafe } {
+    let mine = index(slot)
+    let n = host.android.node.at(slot)
+    let up = index(n.parent)
+    let way = host.android.motion.clock.Way {}
+    if up != 0 { way = get(up).resizing }
+    if way.what == 0 && mine != 0 && get(mine).move_.what & host.android.motion.clock.FRAME != 0 { way = get(mine).move_ }
+    if way.what == 0 && moves { way = host.android.motion.clock.ANIMATE }
+    if mine == 0 && way.what == 0 { return false }
+    let first = n.x == 0.0 && n.y == 0.0 && n.w == 0.0 && n.h == 0.0
+    let resize = w != n.w || h != n.h
+    let i = prepare(slot)
+    if i == 0 { return false }
+    let m = get(i)
+    let to: [f64; 4] = [x.to_f64(), y.to_f64(), w.to_f64(), h.to_f64()]
+    m.frame = to
+    let play = way.what != 0 && !first && !m.fresh && attached(m)
+    if play && host.android.motion.clock.reduced() { put(i, m); dissolve(i); m = get(i); play = false }
+    if play && resize { m.resizing = way }
+    if !play {
+        m.x.on = false; m.y.on = false; m.w.on = false; m.h.on = false
+        m.framed = false
+        m.stale = true
+        m.drawn = to
+        put(i, m)
+        return false
+    }
+    let ms = host.android.motion.clock.now()
+    let wp = host.android.motion.clock.paced(way)
+    let was = if m.framed { m.drawn } else { [n.x.to_f64(), n.y.to_f64(), n.w.to_f64(), n.h.to_f64()] }
+    let any = num_go(mut m.x, was[0], to[0], wp, ms)
+    any = num_go(mut m.y, was[1], to[1], wp, ms) || any
+    any = num_go(mut m.w, was[2], to[2], wp, ms) || any
+    any = num_go(mut m.h, was[3], to[3], wp, ms) || any
+    m.framed = true
+    m.went = m.went || any
+    m.drawn = was
+    put(i, m)
+    wake(i)
+    true
+}
+fn attached(m: Moves) -> bool needs { host.android.All, std.Unsafe } { jvm.static_z(vm(), java().shown, [jvm.obj(view_of(m))][..]) }
+
+/// The paint of a node was applied: what moves travels from what was seen to it.
+fn painted(slot: u32) needs { host.android.All, std.Unsafe } {
+    host.android.motion.looks.painted(slot)
+    let p = host.android.node.at(slot).paint
+    if index(slot) == 0 && p.flags & host.F_ANIMATE == 0 { return }
+    let i = prepare(slot)
+    if i != 0 { POOL.edit(i.to_u64(), { mut m => m.painting = true }) }
+}
+fn paint_changed(mut m: Moves, reduced: bool, ms: f64) needs { host.android.All, std.Unsafe } {
+    let p = host.android.node.at(m.slot).paint
+    let was = m.paint
+    m.paint = p
+    let (bg, border, opacity) = (was.bg != p.bg, was.border != p.border, was.opacity != p.opacity)
+    m.shown_alpha = -1.0 // the core set the paint's own opacity
+    if m.fresh || !m.seen { return } // nothing to travel from before it was seen
+    let own = m.move_
+    if own.what & (host.android.motion.clock.COLOR | host.android.motion.clock.OPACITY) == 0 && p.flags & host.F_ANIMATE != 0 { own = host.android.motion.clock.ANIMATE_PAINT }
+    let way = host.android.motion.clock.paced(if reduced { host.android.motion.clock.FADE } else { own })
+    if own.what & host.android.motion.clock.COLOR != 0 {
+        if bg { m.went = tint_go(mut m.bg, m.seen_bg, host.android.color.argb(p.bg), way, ms) || m.went }
+        if border { m.went = tint_go(mut m.border, m.seen_border, host.android.color.argb(p.border), way, ms) || m.went }
+    } else { if bg { m.bg.on = false }; if border { m.border.on = false } }
+    if opacity {
+        if own.what & host.android.motion.clock.OPACITY != 0 { m.went = num_go(mut m.opacity, m.seen_opacity, p.opacity.to_f64(), way, ms) || m.went } else { m.opacity.on = false }
+    }
+}
+
+/// After the batch: what changed starts to move.
+fn finish(i: u32) needs { host.android.All, std.Unsafe } {
+    let m = get(i)
+    if m.leaving || m.slot == 0 { return }
+    let reduced = host.android.motion.clock.reduced()
+    let ms = host.android.motion.clock.now()
+    let n = host.android.node.at(m.slot)
+    // The node may have a new view, of another kind: what was kept goes with the old one.
+    let v = host.android.node.view(m.slot)
+    if !jvm.same(v, view_of(m)) { jvm.let_go(m.view); m.view = jvm.keep(v); m.posed_once = false; m.shown_alpha = -1.0 }
+    m.resizing = host.android.motion.clock.Way {}
+    m.frame = [n.x.to_f64(), n.y.to_f64(), n.w.to_f64(), n.h.to_f64()]
+    if !m.framed { m.drawn = m.frame }
+    if m.painting { m.painting = false; paint_changed(mut m, reduced, ms) }
+    let to = m.pose_now
+    if !same(to, m.posed) || to.back != m.posed.back || to.kx != m.posed.kx || to.ky != m.posed.ky {
+        let animate = !m.fresh && m.move_.what & host.android.motion.clock.TRANSFORM != 0 && attached(m)
+        if animate && reduced { put(i, m); dissolve(i); m = get(i) }
+        if animate && !reduced {
+            let from = around(pose_now(m, ms), to.ox, to.oy, m.drawn[2], m.drawn[3])
+            // One that hides its back goes through every angle, so that it is gone from the moment it is on edge.
+            if !to.back { from = near_to(from, to) }
+            from.back = to.back
+            m.went = turn_go(mut m.pose, from, to, host.android.motion.clock.paced(m.move_), ms) || m.went
+        } else { m.pose.on = false; m.stale = true }
+        m.posed = to
+    }
+    put(i, m)
+    let shared = m.named && m.name != 0 && arrive(i)
+    m = get(i)
+    if !shared && m.fresh && m.present {
+        let w = host.android.motion.clock.paced(if reduced { host.android.motion.clock.FADE } else { m.enter })
+        if !reduced { m.went = turn_go(mut m.entering, m.start, Pose {}, w, ms) || m.went }
+        m.went = num_go(mut m.coming, if reduced { 0.0 } else { m.initial }, 1.0, w, ms) || m.went
+    }
+    m.pending = false; m.fresh = false; m.named = false; m.faded = false
+    put(i, m)
+    if m.drive != 0 { host.android.motion.drive.bind(m.drive) }
+    // What is drawn next shows it where it begins already.
+    m = get(i)
+    let on = step(i, mut m, ms, reduced)
+    put(i, m)
+    if on || m.leaving { wake(i) }
+    watch(i)
+}
+
+// ---- Settling
+
+/// Starts a round of who hears that it settled: any change starts a new one, and only the last is told.
+pub fn watch(i: u32) needs { host.android.All, std.Unsafe } {
+    let m = get(i)
+    if !m.went && !m.stale { return }
+    let moved = m.went
+    m.went = false; m.stale = false; m.settles = 0.0
+    if !m.asks { put(i, m); return }
+    let ms = host.android.motion.clock.now()
+    let over = left(m, ms).max(host.android.motion.drive.left(m.drive, ms / 1000.0) * 1000.0)
+    if !moved && over <= 0.0 { put(i, m); return }
+    m.settles = (ms + over).max(1.0)
+    put(i, m)
+    wake(i)
+}
+fn settled(i: u32) needs { host.android.All, std.Unsafe } {
+    let m = get(i)
+    if !m.used || !m.asks || m.settles > 0.0 || m.slot == 0 { return }
+    let dragged = m.dragged
+    POOL.edit(i.to_u64(), { mut s => s.dragged = false })
+    let b = std.bytes.Bytes.new()
+    b.push_u32_le(if dragged { 1 } else { 0 })
+    let slot = m.slot
+    let drive = m.drive
+    host.android.loop.emit(slot, 2300, if dragged { m.rested.to_f32() } else { 0.0 }, b.view_of())
+    if dragged && drive != 0 && get(i).used && get(i).drive == drive { host.android.motion.drive.heard(drive) }
+}
+
+// ---- For the drives
+
+/// What a drive tells of its node: it went somewhere, a drag came to rest at `at`, or it is caught.
+pub fn drove(i: u32, went: bool, dragged: bool, rested: f64, stale: bool) needs { host.android.All, std.Unsafe } {
+    POOL.edit(i.to_u64(), { mut m =>
+        if went { m.went = true }
+        if dragged { m.dragged = true; m.rested = rested }
+        if stale { m.dragged = false; m.stale = true }
+    })
+}
+/// Its node's own motion, for a drive that springs back by it.
+pub fn way_of(i: u32) -> host.android.motion.clock.Way needs { host.android.All, std.Unsafe } { get(i).move_ }
+pub fn pending(i: u32) -> bool needs { host.android.All, std.Unsafe } { get(i).pending }
+pub fn slot_of(i: u32) -> u32 needs { host.android.All, std.Unsafe } { get(i).slot }
+pub fn view_at(i: u32) -> Option<jvm.Obj> needs { host.android.All, std.Unsafe } { view_of(get(i)) }
+pub fn wake_index(i: u32) needs { host.android.All, std.Unsafe } { wake(i) }
+/// Steps it at once: a scroll view moves in the frame about to be drawn.
+pub fn step_now(i: u32) needs { host.android.All, std.Unsafe } {
+    let m = get(i)
+    if !m.used { return }
+    let on = step(i, mut m, host.android.motion.clock.now(), host.android.motion.clock.reduced())
+    put(i, m)
+    if on { wake(i) }
+}
+
+// ---- Reduce Motion: a picture of what it showed goes, while the new comes
+
+fn dissolve(i: u32) needs { host.android.All, std.Unsafe } {
+    let m = get(i)
+    if m.faded { return }
+    POOL.edit(i.to_u64(), { mut s => s.faded = true; s.went = true })
+    let secs = host.android.motion.clock.FADE.secs.to_f32()
+    jvm.static_v(vm(), java().dissolve, [jvm.obj(view_of(m)), jvm.float(secs)][..])
+}
+pub fn dissolve_slot(slot: u32) needs { host.android.All, std.Unsafe } { let i = index(slot); if i != 0 { dissolve(i) } }
+
+// ---- Shared elements: a diff may add the destination before removing the source, or drop a whole ancestor
+
+@derive(Copy) struct Origin { name: u64, x: f64, y: f64, w: f64, h: f64, batch: u64 }
+const ORIGINS: jvm.Table<Origin> = jvm.table("android.motion.moves.origins")
+@derive(Copy) struct Origins { n: u64 }
+const ORIGIN_COUNT: jvm.Fixed<Origins> = jvm.fixed("android.motion.moves.origin_count")
+
+fn hash(name: [u8]) -> u64 {
+    let h: u64 = 0xcbf2_9ce4_8422_2325
+    for b in name { h = wrapped(h ^ b.to_u64()) }
+    h | 1
+}
+@overflow(wrap) fn wrapped(h: u64) -> u64 { h * 0x0000_0100_0000_01b3 }
+/// Where it is in the window, in points: x, y, w, h.
+fn in_window(v: Option<jvm.Obj>) -> [f64; 4] needs { host.android.All, std.Unsafe } {
+    let a = jvm.floats_of(jvm.static_o(vm(), java().where_, [jvm.obj(v)][..]))
+    let d = host.android.env.density().to_f64()
+    if a.len() < 4 { return [0.0; 4] }
+    [a[0].to_f64() / d, a[1].to_f64() / d, a[2].to_f64() / d, a[3].to_f64() / d]
+}
+/// It gives its name up as it leaves: who takes it over in this batch comes from where it is.
+fn give_up(i: u32) needs { host.android.All, std.Unsafe } {
+    let m = get(i)
+    if m.name == 0 { return }
+    COUNT.edit({ mut c => c.names -= 1 })
+    POOL.edit(i.to_u64(), { mut s => s.name = 0 })
+    if !attached(m) { return }
+    let r = in_window(view_of(m))
+    let batch = host.android.motion.clock.now().to_bits()
+    let n = ORIGIN_COUNT.get().n
+    ORIGINS.edit(n, { mut o => o.name = m.name; o.x = r[0]; o.y = r[1]; o.w = r[2]; o.h = r[3]; o.batch = batch })
+    ORIGIN_COUNT.set(Origins { n: n + 1 })
+    arm()
+}
+fn arrive(i: u32) -> bool needs { host.android.All, std.Unsafe } {
+    let m = get(i)
+    let n = ORIGIN_COUNT.get().n
+    let found: u64 = n
+    for k in 0..n { if ORIGINS.at(k).name == m.name { found = k } }
+    if found == n { return false }
+    let o = ORIGINS.at(found)
+    ORIGINS.edit(found, { mut x => x.name = 0 })
+    let node = host.android.node.at(m.slot)
+    if o.w <= 0.0 || o.h <= 0.0 || node.w <= 0.0 || node.h <= 0.0 { return false }
+    let up = in_window(host.android.node.view(node.parent))
+    let ms = host.android.motion.clock.now()
+    if host.android.motion.clock.reduced() {
+        m.went = num_go(mut m.coming, 0.0, 1.0, host.android.motion.clock.FADE, ms) || m.went
+        put(i, m)
+        return true
+    }
+    let p = Pose {}
+    p.ox = 0.0; p.oy = 0.0
+    p.x = o.x - up[0] - node.x.to_f64(); p.y = o.y - up[1] - node.y.to_f64()
+    p.sx = o.w / node.w.to_f64(); p.sy = o.h / node.h.to_f64()
+    m.pose.on = false
+    let w = if m.move_.what != 0 { m.move_ } else { host.android.motion.clock.SPRINGY }
+    m.went = turn_go(mut m.pose, around(p, m.posed.ox, m.posed.oy, node.w.to_f64(), node.h.to_f64()), m.posed, host.android.motion.clock.paced(w), ms) || m.went
+    put(i, m)
+    true
+}
+
+// ---- Leaving
+
+fn exits(m: Moves) -> bool needs { host.android.All, std.Unsafe } {
+    m.used && !m.leaving && m.present && host.android.motion.clock.lasts(m.exit) && m.drawn[2] > 0.0 && m.drawn[3] > 0.0 && attached(m)
+}
+/// A node goes: names go to who takes them over, and what a finger or a scroll view drives stays as it is. Its own exit,
+/// or else those of the nodes in it, keep its view where it was until they are over.
+fn removing(slot: u32) needs { host.android.All, std.Unsafe } {
+    let root = host.android.node.view(slot)
+    if root is .None { return }
+    let slots = jvm.ints_of(jvm.static_o(vm(), java().gone, [jvm.obj(root)][..]))
+    let mine = index(slot)
+    let inner: Vec<u32> = Vec.new()
+    for s in slots {
+        let i = index(s.to_u32())
+        if i == 0 { continue }
+        give_up(i)
+        let m = get(i)
+        if m.drive != 0 { host.android.motion.drive.deafen(m.drive) }
+        POOL.edit(i.to_u64(), { mut x => x.asks = false; x.settles = 0.0 })
+        if i != mine { inner.push(i) }
+    }
+    let leaves = mine != 0 && exits(get(mine))
+    let waiting: Vec<u32> = Vec.new()
+    if !leaves {
+        // What holds others, as an overlay does, waits for the exits of those directly in it.
+        for i in inner { let m = get(i); if exits(m) && host.android.node.at(m.slot).parent == slot { waiting.push(i) } }
+    }
+    let keeps = leaves || waiting.len() > 0
+    if !keeps {
+        for i in inner { release(i) }
+        if mine != 0 { release(mine) }
+        return
+    }
+    if !jvm.static_z(vm(), java().leaving, [jvm.obj(root)][..]) {
+        for i in inner { release(i) }
+        if mine != 0 { release(mine) }
+        return
+    }
+    let holder = mine
+    if holder == 0 {
+        // A state of its own, to hold the view while what is in it leaves.
+        holder = prepare(slot)
+        if holder == 0 { return }
+    }
+    let ms = host.android.motion.clock.now()
+    let reduced = host.android.motion.clock.reduced()
+    if leaves { go_away(holder, ms, reduced) }
+    for i in waiting { go_away(i, ms, reduced); POOL.edit(i.to_u64(), { mut x => x.within = holder; x.slot = 0 }) }
+    for i in inner { if !waiting.contains(i) { release(i) } }
+    POOL.edit(holder.to_u64(), { mut x => x.leaving = true; x.done = false; x.slot = 0; x.pending = false; x.waits = waiting.len().to_u32() })
+    OF.clear(slot.to_u64())
+    // The core takes the view out with the batch; it goes back where it was after it.
+    let kept = jvm.keep(root)
+    arm()
+    let n = STAYS.get().n
+    STAY.edit(n, { mut s => s.view = kept })
+    STAYS.set(Count2 { n: n + 1 })
+    wake(holder)
+}
+@derive(Copy) struct Stay { view: jvm.Global }
+const STAY: jvm.Table<Stay> = jvm.table("android.motion.moves.stay")
+@derive(Copy) struct Count2 { n: u64 }
+const STAYS: jvm.Fixed<Count2> = jvm.fixed("android.motion.moves.stays")
+fn stay_all() needs { host.android.All, std.Unsafe } {
+    let n = STAYS.get().n
+    STAYS.set(Count2 { n: 0 })
+    for k in 0..n {
+        let s = STAY.at(k)
+        jvm.static_v(vm(), java().stay, [jvm.obj(s.view.get())][..])
+        jvm.let_go(s.view)
+    }
+}
+fn go_away(i: u32, ms: f64, reduced: bool) needs { host.android.All, std.Unsafe } {
+    let m = get(i)
+    m.leaving = true
+    m.done = false
+    let w = host.android.motion.clock.paced(if reduced { host.android.motion.clock.FADE } else { m.exit })
+    if !reduced { let _ = turn_go(mut m.entering, around(turn_at(m.entering, ms), m.end.ox, m.end.oy, m.drawn[2], m.drawn[3]), m.end, w, ms) }
+    let now: f64 = if m.coming.on { num_at(m.coming, ms) } else { 1.0 }
+    let _ = num_go(mut m.coming, now, if reduced { 0.0 } else { m.final_ }, w, ms)
+    m.coming.on = true
+    put(i, m)
+    wake(i)
+}
+/// Its exit is over: it hides, and goes once what it is in waits for nobody else.
+fn gone_now(i: u32) needs { host.android.All, std.Unsafe } {
+    let m = get(i)
+    if !m.used { return }
+    if m.within != 0 {
+        let h = m.within
+        jvm.static_v(vm(), java().alpha, [jvm.obj(view_of(m)), jvm.float(0.0), jvm.float(0.0)][..])
+        release(i)
+        let left_ = POOL.edit(h.to_u64(), { mut x => if x.waits > 0 { x.waits -= 1 }; x.waits })
+        if left_ == 0 && get(h).used && get(h).leaving { leave_now(h) }
+        return
+    }
+    if m.waits > 0 { return } // what is in it is still on its way
+    leave_now(i)
+}
+fn leave_now(i: u32) needs { host.android.All, std.Unsafe } {
+    let m = get(i)
+    jvm.static_v(vm(), java().left, [jvm.obj(view_of(m))][..])
+    release(i)
+}
+/// How many milliseconds the exits in the view of `slot`, or in what it holds, still take: for the shadow or backdrop
+/// of an overlay, which fades along.
+pub fn exit_ms(v: Option<jvm.Obj>) -> f64 needs { host.android.All, std.Unsafe } {
+    let ms = host.android.motion.clock.now()
+    let most: f64 = 0.0
+    for k in 1..(COUNT.get().n.to_u64() + 1) {
+        let m = POOL.at(k)
+        if m.used && m.leaving && (jvm.same(view_of(m), v) || (m.within != 0 && jvm.same(view_of(get(m.within)), v))) { most = most.max(exit_left(m, ms)) }
+    }
+    most
+}
+
+// ---- What the app says
+
+@inline fn edit(slot: u32, r: host.Reader, f: (mut Moves, host.Reader) -> ()) needs { host.android.All, std.Unsafe } {
+    let i = prepare(slot)
+    if i == 0 { return }
+    let m = get(i)
+    f(mut m, r)
+    put(i, m)
+}
+fn has_bytes(r: host.Reader) -> bool { r.at != 0 && r.at < r.end }
+fn motion(mut m: Moves, r: host.Reader) needs { std.Unsafe } {
+    let a = r
+    m.move_ = if has_bytes(r) { host.android.motion.clock.read(mut a) } else { host.android.motion.clock.Way {} }
+}
+fn presence(mut m: Moves, r: host.Reader) needs { std.Unsafe } {
+    let a = r
+    m.present = has_bytes(r)
+    m.start = read_pose(mut a); m.initial = num(mut a)
+    m.end = read_pose(mut a); m.final_ = num(mut a)
+    m.enter = if a.at < a.end { host.android.motion.clock.read(mut a) } else { host.android.motion.clock.Way {} }
+    m.exit = if a.at < a.end { host.android.motion.clock.read(mut a) } else { host.android.motion.clock.Way {} }
+}
+fn transform(mut m: Moves, r: host.Reader) needs { std.Unsafe } {
+    let a = r
+    let p = read_pose(mut a)
+    p.kx = m.pose_now.kx; p.ky = m.pose_now.ky; p.back = m.pose_now.back
+    m.pose_now = p
+}
+fn skew(mut m: Moves, r: host.Reader) needs { std.Unsafe } {
+    let a = r
+    let on = has_bytes(r)
+    m.pose_now.kx = if on { num(mut a).max(-89.0).min(89.0) } else { 0.0 }
+    m.pose_now.ky = if on { num(mut a).max(-89.0).min(89.0) } else { 0.0 }
+}
+fn back(mut m: Moves, r: host.Reader) needs { std.Unsafe } { let a = r; m.pose_now.back = has_bytes(r) && host.android.plug.flag(mut a) }
+fn settles(mut m: Moves, r: host.Reader) { m.asks = has_bytes(r) }
+fn fades(mut m: Moves, r: host.Reader) needs { std.Unsafe } {
+    let a = r
+    m.veils = has_bytes(r)
+    if m.veils { m.full = num(mut a); m.clear = num(mut a) }
+}
+fn named(slot: u32, r: host.Reader) needs { host.android.All, std.Unsafe } {
+    let i = prepare(slot)
+    if i == 0 { return }
+    give_up(i)
+    let a = r
+    let (at, n) = host.android.plug.run(mut a)
+    let name = if at == 0 || n == 0 { 0u64 } else { let b = jvm.copied(at, n.to_u64()); hash(b[..]) }
+    if name != 0 { COUNT.edit({ mut c => c.names += 1 }) }
+    POOL.edit(i.to_u64(), { mut m => m.name = name; m.named = true })
+}
+fn drives(slot: u32, r: host.Reader) needs { host.android.All, std.Unsafe } {
+    let i = prepare(slot)
+    if i == 0 { return }
+    let m = get(i)
+    let kept = host.android.motion.drive.take(i, m.drive, r)
+    if kept != m.drive || !has_bytes(r) { POOL.edit(i.to_u64(), { mut s => s.drive = kept; s.stale = true }) }
+}
+
+/// The drive of a slot's node, 0 for none.
+pub fn drive_of(slot: u32) -> u32 needs { host.android.All, std.Unsafe } { let i = index(slot); if i == 0 { 0 } else { get(i).drive } }
+
+pub fn load() needs { host.android.All, std.Unsafe } {
+    host.android.plug.on_frame(host.android.Hooks.frame({ slot, x, y, w, h, moves => framing(slot, x, y, w, h, moves) }))
+    host.android.plug.on_paint(host.android.Hooks.slot({ slot => painted(slot) }))
+    host.android.plug.on_remove(host.android.Hooks.slot({ slot => removing(slot) }))
+    host.android.plug.on_facet(6, host.android.Hooks.facet({ slot, _v, move r => edit(slot, r, { mut m, a => motion(mut m, a) }) }))
+    host.android.plug.on_facet(7, host.android.Hooks.facet({ slot, _v, move r => edit(slot, r, { mut m, a => transform(mut m, a) }) }))
+    host.android.plug.on_facet(11, host.android.Hooks.facet({ slot, _v, move r => edit(slot, r, { mut m, a => presence(mut m, a) }) }))
+    host.android.plug.on_facet(15, host.android.Hooks.facet({ slot, _v, move r => drives(slot, r) }))
+    host.android.plug.on_facet(130, host.android.Hooks.facet({ slot, _v, move r => named(slot, r) }))
+    host.android.plug.on_facet(131, host.android.Hooks.facet({ slot, _v, move r => edit(slot, r, { mut m, a => settles(mut m, a) }) }))
+    // `base.fades_backdrop`: the inputs of the node's drive at which the backdrop is whole, and gone.
+    host.android.plug.on_facet(412, host.android.Hooks.facet({ slot, v, move r =>
+        edit(slot, r, { mut m, a => fades(mut m, a) })
+        if !has_bytes(r) { backdrop(v, 1.0) }
+    }))
+    host.android.plug.on_facet(613, host.android.Hooks.facet({ slot, _v, move r => edit(slot, r, { mut m, a => skew(mut m, a) }) }))
+    host.android.plug.on_facet(614, host.android.Hooks.facet({ slot, _v, move r => edit(slot, r, { mut m, a => back(mut m, a) }) }))
+}

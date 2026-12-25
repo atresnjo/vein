@@ -73,7 +73,7 @@ Seen with Blood 0.0.19:
 ## Before a change goes in
 
 ```sh
-bin/vein host                   # checks the host for both systems, in about a second
+bin/vein host                   # checks the host for the Mac, iOS and Android, in a few seconds
 bin/vein build gallery          # finds what a check does not, such as a missing symbol
 bin/vein build gallery --ios
 bin/vein test                   # logic without a window; tests are in *_tests.blood beside the code

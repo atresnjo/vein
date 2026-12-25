@@ -1,0 +1,192 @@
+/// How motion goes over time on Android: curves, springs, and a number on its way. The motion of nodes
+/// (host/android/motion/moves.blood) goes by it, and so can other parts: the pages and sheets of host/android/nav run a
+/// `Number` inside `host.android.time.want_frames` (docs/android.md, "Motion for other parts").
+namespace host.android.motion.clock
+
+/// What of a node a motion moves.
+pub const FRAME: u32 = 1
+pub const COLOR: u32 = 2
+pub const OPACITY: u32 = 4
+pub const TRANSFORM: u32 = 8
+pub const ALL: u32 = 15
+/// How it runs.
+pub const LINEAR: u32 = 0
+pub const CURVE: u32 = 1
+pub const SPRING: u32 = 2
+
+/// How a change travels, as `put_motion` writes it (vein/motion.blood): along a curve through the points `a, b` and
+/// `c, d` in `secs`, or as a spring that takes `a` seconds with a bounce of `b`. `delay` is in seconds too.
+@derive(Copy) pub struct Way { pub what: u32 = 0, pub kind: u32 = 0, pub a: f64 = 0.0, pub b: f64 = 0.0, pub c: f64 = 1.0, pub d: f64 = 1.0, pub secs: f64 = 0.0, pub delay: f64 = 0.0 }
+/// Whether it takes time at all.
+pub fn lasts(w: Way) -> bool { if w.kind == SPRING { w.a > 0.0 } else { w.secs > 0.0 } }
+pub fn spring(secs: f64, bounce: f64) -> Way { Way { what: ALL, kind: SPRING, a: secs, b: bounce, c: 0.0, d: 0.0, secs: 0.0, delay: 0.0 } }
+pub fn curve(a: f64, b: f64, c: f64, d: f64, secs: f64) -> Way { Way { what: ALL, kind: CURVE, a, b, c, d, secs, delay: 0.0 } }
+/// Out fast and slowly to rest, as what comes in; and what leaves.
+pub fn comes(secs: f64) -> Way { curve(0.0, 0.0, 0.0, 1.0, secs) }
+pub fn goes(secs: f64) -> Way { curve(1.0, 0.0, 1.0, 1.0, secs) }
+/// What goes on from a speed it has already, and a fade.
+pub const SPRINGY: Way = Way { what: 15, kind: 2, a: 0.35, b: 0.0, c: 0.0, d: 0.0, secs: 0.0, delay: 0.0 }
+pub const FADE: Way = Way { what: 15, kind: 1, a: 0.42, b: 0.0, c: 0.58, d: 1.0, secs: 0.16, delay: 0.0 }
+/// What `Style.animate` travels with, as UIKit's spring on iOS.
+pub const ANIMATE: Way = Way { what: 15, kind: 2, a: 0.45, b: 0.18, c: 0.0, d: 0.0, secs: 0.0, delay: 0.0 }
+pub const ANIMATE_PAINT: Way = Way { what: 6, kind: 1, a: 0.42, b: 0.0, c: 0.58, d: 1.0, secs: 0.25, delay: 0.0 }
+
+fn float(mut r: host.Reader) -> f64 needs { std.Unsafe } { let v = host.android.plug.float(mut r).to_f64(); if v != v { 0.0 } else { v } }
+/// A motion as `put_motion` wrote it: what, kind, the four numbers, seconds, delay.
+pub fn read(mut r: host.Reader) -> Way needs { std.Unsafe } {
+    let what = host.android.plug.int(mut r)
+    let kind = host.android.plug.int(mut r)
+    let (a, b, c, d) = (float(mut r), float(mut r), float(mut r), float(mut r))
+    let secs = float(mut r)
+    let delay = float(mut r).max(0.0)
+    Way { what, kind, a, b, c, d, secs, delay }
+}
+
+// ---- The clock
+
+/// How far along a motion is: 0 at its start, 1 at its end, beyond for a spring that overshoots. `w`, `z` and `v` are a
+/// spring's angular speed, damping and speed at the start in ways a second; `a` to `d` the points of a curve.
+@derive(Copy) pub struct Clock { pub springs: bool = false, pub w: f64 = 0.0, pub z: f64 = 0.0, pub v: f64 = 0.0, pub a: f64 = 0.0, pub b: f64 = 0.0, pub c: f64 = 1.0, pub d: f64 = 1.0, pub secs: f64 = 0.0 }
+
+const TURN: f64 = 6.283185307179586
+
+fn cubic(a: f64, b: f64, t: f64) -> f64 { let u = 1.0 - t; 3.0 * u * u * t * a + 3.0 * u * t * t * b + t * t * t }
+pub fn ease(a: f64, b: f64, c: f64, d: f64, x: f64) -> f64 {
+    let (low, high): (f64, f64) = (0.0, 1.0)
+    for _ in 0..24 {
+        let mid = (low + high) * 0.5
+        if cubic(a, c, mid) < x { low = mid } else { high = mid }
+    }
+    cubic(b, d, (low + high) * 0.5)
+}
+/// The response of a damped spring let go one way from its rest, with a speed.
+fn response(k: Clock, t: f64) -> f64 {
+    let b = k.z - k.v
+    let f = (k.w * k.w - k.z * k.z).abs().sqrt()
+    if f < 0.00001 { return 1.0 - std.f64.exp(-k.z * t) * (1.0 + b * t) }
+    if k.z < k.w { return 1.0 - std.f64.exp(-k.z * t) * (std.f64.cos(f * t) + b * std.f64.sin(f * t) / f) }
+    1.0 - 0.5 * ((1.0 + b / f) * std.f64.exp((f - k.z) * t) + (1.0 - b / f) * std.f64.exp((-f - k.z) * t))
+}
+/// How far from its rest it can still get after `t`.
+fn strays(k: Clock, t: f64) -> f64 {
+    let b = k.z - k.v
+    let f = (k.w * k.w - k.z * k.z).abs().sqrt()
+    if f < 0.00001 { return std.f64.exp(-k.z * t) * (1.0 + b.abs() * t) }
+    if k.z < k.w { return std.f64.exp(-k.z * t) * (1.0 + b * b / (f * f)).sqrt() }
+    0.5 * ((1.0 + b / f).abs() * std.f64.exp((f - k.z) * t) + (1.0 - b / f).abs() * std.f64.exp((-f - k.z) * t))
+}
+/// Where the clock is `t` seconds after it began.
+pub fn at(k: Clock, t: f64) -> f64 {
+    if t >= k.secs { return 1.0 }
+    if t <= 0.0 { return 0.0 }
+    if k.springs { response(k, t) } else { ease(k.a, k.b, k.c, k.d, t / k.secs) }
+}
+/// The clock of `w` that starts with `speed`, in ways a second; the user's animation speed (`ANIMATOR_DURATION_SCALE`)
+/// stretches it.
+pub fn of(w: Way, speed: f64) -> Clock {
+    let k = Clock {}
+    if w.kind == SPRING {
+        let secs = w.a.max(0.001)
+        let bounce = w.b.max(-1.0).min(0.99)
+        k.springs = true
+        k.w = TURN / secs
+        // No bounce is just damped enough; below 0 it is more than that.
+        k.z = if bounce >= 0.0 { k.w * (1.0 - bounce) } else { k.w / (1.0 + bounce).max(0.01) }
+        k.v = speed
+        let (low, high): (f64, f64) = (0.0, secs)
+        while strays(k, high) > 0.001 && high < 60.0 { low = high; high *= 2.0 }
+        for _ in 0..20 {
+            let mid = (low + high) * 0.5
+            if strays(k, mid) > 0.001 { low = mid } else { high = mid }
+        }
+        k.secs = high
+        return k
+    }
+    k.a = w.a; k.b = w.b; k.c = w.c; k.d = w.d
+    k.secs = w.secs.max(0.0)
+    if w.kind == LINEAR { k.a = 0.0; k.b = 0.0; k.c = 1.0; k.d = 1.0 }
+    if speed != 0.0 {
+        // It leaves its start in the direction it is going already.
+        if !(k.a > 0.0) { k.a = 0.2 }
+        k.b = speed * k.a * k.secs
+    }
+    k
+}
+/// The share of `w` done `secs` after it was asked for, its delay included.
+pub fn share(w: Way, secs: f64) -> f64 {
+    if !lasts(w) { return if secs < w.delay { 0.0 } else { 1.0 } }
+    at(of(w, 0.0), secs - w.delay)
+}
+/// The speed of a clock at `t`, in ways a second.
+pub fn pace(k: Clock, t: f64) -> f64 {
+    if t <= 0.0 || t >= k.secs { return 0.0 }
+    let step = t.min(0.0005)
+    (at(k, t) - at(k, t - step)) / step
+}
+
+// ---- Time and the user's settings
+
+/// Milliseconds of the device's clock, which the display's frames go by.
+pub fn now() -> f64 needs { host.android.All, std.Unsafe } { jvm.uptime_ms() }
+
+@derive(Copy) struct Speed { known: bool, scale: f32 }
+const SPEED: jvm.Fixed<Speed> = jvm.fixed("android.motion.clock.speed")
+/// The user's animation speed: 1 as made, 0.5 twice as fast, 0 for none ("Remove animations"), which is Vein's Reduce
+/// Motion.
+pub fn scale() -> f32 needs { host.android.All, std.Unsafe } {
+    let s = SPEED.get()
+    if s.known { return s.scale }
+    let n = jvm.static_f(host.android.motion.java.motion(), host.android.motion.java.get().scale, [])
+    if n < 0.0 { return 1.0 } // no activity yet
+    SPEED.set(Speed { known: true, scale: n })
+    n
+}
+/// Reduce Motion: motion becomes a fade; drags still follow the finger.
+pub fn reduced() -> bool needs { host.android.All, std.Unsafe } { scale() <= 0.0 }
+/// The settings changed: asked again next time.
+pub fn forget() needs { host.android.All, std.Unsafe } { SPEED.set(Speed { known: false, scale: 1.0 }) }
+/// `w` at the user's speed.
+pub fn paced(w: Way) -> Way needs { host.android.All, std.Unsafe } {
+    let s = scale().to_f64()
+    if s <= 0.0 || s == 1.0 { return w }
+    let out = w
+    if w.kind == SPRING { out.a = w.a * s } else { out.secs = w.secs * s }
+    out.delay = w.delay * s
+    out
+}
+
+// ---- A number on its way
+
+/// A number on its way, for what a part moves by itself: a page, a sheet, a thumb. Sent elsewhere it goes on from where
+/// it is, with the speed it has. Ask `at(n, clock.now())` in each frame of `host.android.time.want_frames`, for as long
+/// as `moves`. It does not look at Reduce Motion: `set` it then.
+@derive(Copy) pub struct Number { pub from: f64 = 0.0, pub to: f64 = 0.0, pub began: f64 = 0.0, pub on: bool = false, pub k: Clock = Clock {} }
+pub fn number(value: f64) -> Number { Number { from: value, to: value, began: 0.0, on: false, k: Clock {} } }
+pub fn moves(n: Number, ms: f64) -> bool { n.on && ms < ends(n) }
+pub fn ends(n: Number) -> f64 { if n.on { n.began + n.k.secs * 1000.0 } else { 0.0 } }
+pub fn value(n: Number, ms: f64) -> f64 { if moves(n, ms) { n.from + (n.to - n.from) * at(n.k, (ms - n.began) / 1000.0) } else { n.to } }
+/// In units a second.
+pub fn speed(n: Number, ms: f64) -> f64 { if !moves(n, ms) { 0.0 } else { (n.to - n.from) * pace(n.k, (ms - n.began) / 1000.0) } }
+pub fn set(mut n: Number, v: f64) { n.from = v; n.to = v; n.on = false }
+/// Goes to `v` along `w`, from where it is and with the speed it has.
+pub fn go(mut n: Number, v: f64, w: Way, ms: f64) {
+    let here = value(n, ms)
+    let fast = speed(n, ms)
+    if here == v || !lasts(w) { set(mut n, v); return }
+    n.k = of(w, if w.delay > 0.0 { 0.0 } else { fast / (v - here) })
+    n.from = here
+    n.to = v
+    n.began = ms + w.delay * 1000.0
+    n.on = true
+}
+/// Goes to `v` along `w` with `fast` units a second at the start, as a finger lets go of it.
+pub fn fling(mut n: Number, v: f64, fast: f64, w: Way, ms: f64) {
+    let here = value(n, ms)
+    if !lasts(w) || (here == v && fast == 0.0) { set(mut n, v); return }
+    let way = if (v - here).abs() < 0.0001 { if fast < 0.0 { -0.0001 } else { 0.0001 } } else { v - here }
+    n.k = of(w, fast / way)
+    n.from = v - way
+    n.to = v
+    n.began = ms
+    n.on = true
+}

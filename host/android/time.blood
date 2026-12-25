@@ -1,0 +1,127 @@
+/// Time: timers of `Cmds.after` and the source `every`, frames of the display for what moves, and the life of the
+/// activity, all on the main thread through `Vein.after`, `Vein.frames` and the natives `timer`, `frame` and `life`.
+namespace host.android.time
+
+/// A timer: `request` is answered when it fires; a `slot` of `every` hears it and it starts again after `ms`.
+@derive(Copy) struct Timer { id: u32, request: u32, slot: u32, ms: u32 }
+const TIMERS: jvm.Table<Timer> = jvm.table("android.time.timers")
+@derive(Copy) struct Next { id: u32 }
+const NEXT: jvm.Fixed<Next> = jvm.fixed("android.time.next")
+const ROOM: u64 = 4096
+
+fn arm(request: u32, slot: u32, ms: u32) -> u32 needs { host.android.All, std.Unsafe } {
+    // An id whose place is free: a long timer beside a fast `every` keeps its place until it fires.
+    let id: u32 = 0
+    for _ in 0..ROOM {
+        id = NEXT.edit({ mut n => n.id += 1; if n.id == 0 { n.id = 1 }; n.id })
+        if TIMERS.at(id.to_u64() % ROOM).id == 0 { break }
+    }
+    TIMERS.edit(id.to_u64() % ROOM, { mut t => t.id = id; t.request = request; t.slot = slot; t.ms = ms })
+    jvm.static_v(host.android.vein(), host.android.java().after, [jvm.uint(id), jvm.uint(ms)][..])
+    id
+}
+/// Op 23, `Cmds.after`.
+pub fn after(request: u32, ms: u32) needs { host.android.All, std.Unsafe } { let _ = arm(request, 0, ms) }
+/// Java's timer `id` fired.
+pub fn fired(id: u32) needs { host.android.All, std.Unsafe } {
+    let t = TIMERS.at(id.to_u64() % ROOM)
+    if t.id != id { return }
+    TIMERS.clear(id.to_u64() % ROOM)
+    if t.slot != 0 {
+        if EVERY.at(t.slot.to_u64()).id != id { return } // it stopped, or started again
+        if ASLEEP.get().on { EVERY.edit(t.slot.to_u64(), { mut e => e.late = t.ms }); return }
+        let again = arm(0, t.slot, t.ms)
+        EVERY.edit(t.slot.to_u64(), { mut e => e.id = again })
+        host.android.loop.emit(t.slot, 0, 0.0, [])
+        return
+    }
+    host.android.loop.reply(t.request, 0, [])
+}
+
+/// The source `every`: its slot hears code 0 every `ms` milliseconds until its node goes.
+/// `late`: its milliseconds, once it was due while the app slept.
+@derive(Copy) struct Every { id: u32, late: u32 }
+const EVERY: jvm.Table<Every> = jvm.table("android.time.every")
+fn every(slot: u32, r: host.Reader) needs { host.android.All, std.Unsafe } {
+    let a = r
+    let ms = host.android.plug.int(mut a)
+    let id = arm(0, slot, if ms == 0 { 1 } else { ms })
+    EVERY.edit(slot.to_u64(), { mut e => e.id = id; e.late = 0 })
+}
+/// Asleep in the background no `every` fires. One that was due there waits, and is heard once when the app is awake again.
+@derive(Copy) struct Asleep { on: bool }
+const ASLEEP: jvm.Fixed<Asleep> = jvm.fixed("android.time.asleep")
+fn sleeps(on: bool) needs { host.android.All, std.Unsafe } {
+    ASLEEP.set(Asleep { on })
+    if on { return }
+    for i in 1..EVERY.len() {
+        let late = EVERY.at(i).late
+        if late == 0 { continue }
+        let id = arm(0, i.to_u32(), late)
+        EVERY.edit(i, { mut e => e.id = id; e.late = 0 })
+        host.android.loop.emit(i.to_u32(), 0, 0.0, [])
+    }
+}
+fn every_gone(slot: u32) needs { host.android.All, std.Unsafe } { EVERY.clear(slot.to_u64()) }
+
+// ---- Frames
+
+/// Up to 32 that want to hear every frame of the display, by a key of their own.
+@derive(Copy) struct Ticker { key: u64, code: u64 }
+const TICKERS: jvm.Table<Ticker> = jvm.table("android.time.tickers")
+@derive(Copy) struct Ticking { n: u32 }
+const TICKING: jvm.Fixed<Ticking> = jvm.fixed("android.time.ticking")
+/// `code`, a `Hooks.tick`, hears the time of each frame in nanoseconds until `stop_frames(key)`.
+pub fn want_frames(key: u64, code: u64) needs { host.android.All, std.Unsafe } {
+    let free: u64 = 99
+    for i in 0..32u64 {
+        let t = TICKERS.at(i)
+        if t.key == key { TICKERS.edit(i, { mut s => s.code = code }); return }
+        if t.key == 0 && free == 99 { free = i }
+    }
+    if free == 99 { host.log("too many want frames"); return }
+    TICKERS.edit(free, { mut s => s.key = key; s.code = code })
+    if TICKING.edit({ mut n => n.n += 1; n.n }) == 1 { jvm.static_v(host.android.vein(), host.android.java().frames, [jvm.bool(true)][..]) }
+}
+pub fn stop_frames(key: u64) needs { host.android.All, std.Unsafe } {
+    for i in 0..32u64 {
+        if TICKERS.at(i).key == key {
+            TICKERS.clear(i)
+            if TICKING.edit({ mut n => n.n -= 1; n.n }) == 0 { jvm.static_v(host.android.vein(), host.android.java().frames, [jvm.bool(false)][..]) }
+            return
+        }
+    }
+}
+/// A frame of the display.
+pub fn tick(nanos: i64) needs { host.android.All, std.Unsafe } {
+    for i in 0..32u64 { let t = TICKERS.at(i); if t.key != 0 { host.android.Run.tick(t.code, nanos) } }
+}
+
+// ---- The activity's life
+
+/// 1 resumed, 2 paused, 3 stopped, 4 low on memory, 5 asleep, 6 awake again.
+@derive(Copy) struct Life { now: u32 }
+const LIFE: jvm.Fixed<Life> = jvm.fixed("android.time.life")
+@derive(Copy) struct Hearing { on: bool }
+const HEARING: jvm.Table<Hearing> = jvm.table("android.time.hearing")
+fn code(what: u32) -> u32 { if what == 1 { host.android.ON_ACTIVE } else if what == 2 { host.android.ON_INACTIVE } else { host.android.ON_BACKGROUND } }
+pub fn life(what: u32) needs { host.android.All, std.Unsafe } {
+    if what == 5 || what == 6 { sleeps(what == 5) }
+    if what > 3 { return }
+    LIFE.set(Life { now: what })
+    for i in 1..HEARING.len() { if HEARING.at(i).on { host.android.loop.emit(i.to_u32(), code(what), 0.0, []) } }
+}
+fn live(slot: u32) needs { host.android.All, std.Unsafe } {
+    HEARING.edit(slot.to_u64(), { mut h => h.on = true })
+    let now = LIFE.get().now
+    host.android.loop.emit(slot, code(if now == 0 { 1 } else { now }), 0.0, [])
+}
+
+pub fn load() needs { host.android.All, std.Unsafe } {
+    host.android.plug.on_source("every", host.android.plug.Source {
+        start: host.android.Hooks.source({ slot, move r => every(slot, r) }), gone: host.android.Hooks.slot({ slot => every_gone(slot) }),
+    })
+    host.android.plug.on_source("life", host.android.plug.Source {
+        start: host.android.Hooks.source({ slot, move _r => live(slot) }), gone: host.android.Hooks.slot({ slot => HEARING.clear(slot.to_u64()) }),
+    })
+}

@@ -1,0 +1,62 @@
+package io.github.atresnjo.vein;
+
+import android.content.Context;
+import android.graphics.Rect;
+import android.view.KeyEvent;
+import android.view.View;
+import android.view.inputmethod.EditorInfo;
+import android.view.inputmethod.InputConnection;
+import android.widget.EditText;
+
+/** An area of the app: lines of text in an `EditText` that scrolls past its height. What it does is `VeinFieldEntry`'s, which a field shares. */
+public class VeinArea extends EditText {
+    final int slot;
+    final VeinFieldEntry entry;
+
+    VeinArea(Context c, int slot) {
+        super(c);
+        this.slot = slot;
+        this.entry = new VeinFieldEntry(this, slot, false);
+    }
+    /** The view of a node of its kind. */
+    static View make(int slot) { return new VeinArea(Vein.context, slot); }
+
+    /** `OP_PAINT`, by way of `Vein.paint`. */
+    void paint(int bg, int hover, int border, float borderPx, float radiusPx, int flags) { entry.paint(bg, hover, border, borderPx, radiusPx, flags); }
+
+    @Override public boolean onCheckIsTextEditor() { return !entry.readOnly() && super.onCheckIsTextEditor(); }
+    @Override public InputConnection onCreateInputConnection(EditorInfo info) {
+        if (entry.readOnly()) return null;
+        return entry.connect(super.onCreateInputConnection(info), info);
+    }
+    @Override protected void onSelectionChanged(int start, int end) {
+        super.onSelectionChanged(start, end);
+        if (entry != null) entry.moved(); // TextView calls it while it is made, before `entry` is there
+    }
+    @Override protected void onScrollChanged(int l, int t, int ol, int ot) { super.onScrollChanged(l, t, ol, ot); if (entry != null) entry.moved(); }
+    @Override protected void onFocusChanged(boolean now, int direction, Rect from) {
+        super.onFocusChanged(now, direction, from);
+        if (entry != null) entry.focused(now);
+    }
+    @Override public boolean onTextContextMenuItem(int id) {
+        if (entry.readOnly() && (id == android.R.id.paste || id == android.R.id.pasteAsPlainText || id == android.R.id.cut)) return true;
+        if ((id == android.R.id.paste || id == android.R.id.pasteAsPlainText) && entry.paste(id)) return true;
+        return super.onTextContextMenuItem(id);
+    }
+    private boolean tookEnter;
+    @Override public boolean onKeyDown(int code, KeyEvent e) {
+        if (code == KeyEvent.KEYCODE_ENTER || code == KeyEvent.KEYCODE_NUMPAD_ENTER) {
+            tookEnter = entry.enter(e.isShiftPressed() || e.isAltPressed(), e.isCtrlPressed() || e.isMetaPressed());
+            if (tookEnter) return true;
+        }
+        return super.onKeyDown(code, e);
+    }
+    @Override public boolean onKeyUp(int code, KeyEvent e) {
+        if ((code == KeyEvent.KEYCODE_ENTER || code == KeyEvent.KEYCODE_NUMPAD_ENTER) && tookEnter) { tookEnter = false; return true; }
+        return super.onKeyUp(code, e);
+    }
+    @Override public void getFocusedRect(Rect r) {
+        // Android's search for the next view to focus measures by this; an unfocused field is all of itself, not its caret.
+        if (isFocused()) super.getFocusedRect(r); else getDrawingRect(r);
+    }
+}
