@@ -1,7 +1,7 @@
 # Changing Vein
 
 For whoever adds to Vein itself. The [README](../README.md) tells how to make an app with it, and
-[How the host works](blood-host.md) has the details of the native half.
+[How the host works](blood-host.md) has the details of the native half, and [the Windows host in Blood](windows-blood-host.md) those of Windows.
 
 Everything is [Blood](https://blood-lang.org), also the host on the Mac and iOS; the one for [Windows](windows.md) is C++. An app has a `State`, a `Msg`, `view(s, mut v)` and
 `on(mut s, msg, mut c)`, as `apps/counter` shows.
