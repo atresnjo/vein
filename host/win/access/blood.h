@@ -22,8 +22,8 @@ extern "C" {
 void VeinAccessLooks(access::Type *type, const LetterLooks *how, const char *family, uint64_t length, const char *link, uint64_t linkLength);
 /// For `WordsCalls::slice`: as `VeinPutWide`, of a text that is UTF-16 already.
 void VeinPutUnits(OutWide *o, const wchar_t *text, uint64_t units);
-/// What `axPieces` of `s`, a node's own, answers of it or its part, 16 bytes each: the part, 4 bytes of nothing, the node. While
-/// what it answers into is a C++ vector (`OutPieces`, `VeinPutPiece`).
+/// What `axPieces` of `s`, a node's own, answers of it or its part, 16 bytes each: the part, 4 bytes of nothing, the node.
+/// speakers.blood's, until it asks again.
 plain::Reader VeinAccessPieces(SpeaksCalls *s, Node *n, uint32_t part);
 /// The UTF-16 units of a range of words, and the rectangles of its lines, four floats each.
 plain::Reader VeinAccessSlice(access::Words *w, uint32_t at, uint32_t length);

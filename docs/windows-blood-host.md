@@ -53,6 +53,10 @@ new one. [blood-host.md](blood-host.md) tells the same of the Mac and iOS; what 
 - **A `VEIN_LOAD` runs when the host's Blood is ready**, right before the first `load`, no longer before `wWinMain`. Nothing before that may
   touch the tree, the registry, `hooks()` or a timer.
 - `win.Two64`, for a field that lies where Blood cannot put it: `hwndParent: win.two64(w.raw)`, and `x.hwndParent.whole()`.
+- **A node's children, `from`, motion's `way` and the core's `last` are read and written by node.blood** where they lie: `n.child_list()`,
+  `put_child`, `take_child`, `set_children`, `put_before`; `n.from()` and `set_from`; `n.way(rests)`, `set_way`, `end_way`; `n.covered()` and
+  `set_covered`. The children are a `win.List` that the node holds. What `axPieces` answers into is a `win.List<host.Piece>`, and
+  `VeinAccessPieces` is Blood's. `VeinNodeChildren`, `VeinNodeWay`, `VeinCoveredOf` and the like are gone.
 
 - **The start, the loop and time are Blood**: `core/main.blood` and `core/time.blood`. `host.win.core.main.variable("NAME")` reads the environment and
   `host.file` finds a path, in place of `VeinVariable` and `VeinFile`; `VeinPost`, `VeinAfter`, `VeinFrames` and the like are exports of theirs.

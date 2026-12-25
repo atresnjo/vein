@@ -37,12 +37,11 @@ plain::Reader lend(const std::vector<std::string> &all); // how many, and each
 struct OutText;   // a std::string
 struct OutWide;   // a std::wstring
 struct OutRects;  // a std::vector<Rect>
-struct OutPieces; // a std::vector<access::Piece>
+struct OutPieces; // a Blood list, `win.List<host.Piece>` of node.blood: only Blood answers into it
 struct OutNodes;  // a std::vector<Node *>
 inline OutText *out(std::string &s) { return reinterpret_cast<OutText *>(&s); }
 inline OutWide *out(std::wstring &s) { return reinterpret_cast<OutWide *>(&s); }
 inline OutRects *out(std::vector<Rect> &s) { return reinterpret_cast<OutRects *>(&s); }
-inline OutPieces *out(std::vector<access::Piece> &s) { return reinterpret_cast<OutPieces *>(&s); }
 inline OutNodes *out(std::vector<Node *> &s) { return reinterpret_cast<OutNodes *>(&s); }
 
 // ---- A node made in Blood
@@ -237,6 +236,7 @@ void VeinPutText(OutText *o, const char *text, uint64_t length);
 /// UTF-16 of a text in UTF-8.
 void VeinPutWide(OutWide *o, const char *text, uint64_t length);
 void VeinPutRect(OutRects *o, const Rect *r);
+/// Blood's, in access/speakers.blood.
 void VeinPutPiece(OutPieces *o, uint32_t part, Node *node);
 void VeinPutNode(OutNodes *o, Node *n);
 
@@ -299,15 +299,6 @@ bool VeinTint(const Node *n, VeinColor *out);
 Node *VeinAt(uint32_t slot);
 /// A `Ref`: null when that node is gone.
 Node *VeinRef(uint32_t slot, uint64_t id);
-/// Null too when nothing is described around it.
-Node *VeinNodeFrom(const Node *n);
-void VeinNodeSetFrom(Node *n, Node *from);
-/// Its children lie there, `count` of them, until the tree changes.
-Node *const *VeinNodeChildren(const Node *n, uint32_t *count);
-/// `Node::way`, or `rests`; false for none.
-bool VeinNodeWay(const Node *n, bool rests, Matrix *out);
-void VeinNodeSetWay(Node *n, bool rests, const Matrix *m);
-void VeinNodeEndWay(Node *n, bool rests);
 Window *VeinNodeWindow(const Node *n);
 void VeinNodeRedraw(Node *n);
 Matrix VeinNodeToWindow(const Node *n);

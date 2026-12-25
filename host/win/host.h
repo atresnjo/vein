@@ -286,7 +286,10 @@ public:
     Node *parent = nullptr;   // the node it lies in: what `inside()` answered of the one Blood put it in
     Ref from;                 // for a kind that floats (a window, a sheet, a menu's item): the node it is described in
     Window *host = nullptr;   // on a window's root: the window
-    std::vector<Node *> children; // in drawing order, the last on top; owned by the core
+    /// A list of Blood's, `win.List` of win/list.blood: zeros for none, and the node holds it. Its items are nodes.
+    struct BloodList { uint64_t held = 0, raw = 0; };
+    BloodList children;       // in drawing order, the last on top; owned by the core, read and written by node.blood
+    uint64_t spare = 0;
     Rect frame;               // in the parent's inside
     Rect drawn;               // where it is drawn: `frame`, or on the way there
     Point pinned;             // moved by this much while it sticks to the edge of a scroll view
@@ -295,8 +298,10 @@ public:
     VeinPaint paint{};        // opacity 1 until Blood says otherwise
     Pose pose;
     bool posed = false;       // it has a transform; its skew and `back` count without it
-    // Motion's: what stands in for the matrix of its pose, while it is drawn, and for the pointer and `toWindow`.
-    std::optional<Matrix> way, rests;
+    // Motion's: what stands in for the matrix of its pose, while it is drawn, and for the pointer and `toWindow`. node.blood
+    // reads and writes them.
+    struct Way { Matrix at; bool has; };
+    Way way{}, rests{};
     bool leaving = false;     // Blood removed it, and it is on its way out: it takes nothing and tells nothing
     float corners[4] = {};    // top left, top right, bottom right, bottom left; facet 8 or `paint.radius`
     bool smooth = true;       // continuous corners
