@@ -26,7 +26,7 @@ extern "C" plain::Reader VeinUnsealed(const uint8_t *b, uint64_t size) { return 
 // notices: notices_win.blood
 extern "C" plain::Reader VeinKeptPairs(const char *file, uint64_t n) {
     Bytes b;
-    const Pairs all = sys::keptPairs(wide({file, n}).c_str());
+    const sys::Pairs all = sys::keptPairs(wide({file, n}).c_str());
     b.u32(uint32_t(all.size()));
     for (auto &[name, value] : all) { b.str(name); b.str(value); }
     return lend(b.b);
