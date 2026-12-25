@@ -938,10 +938,16 @@ final class VeinGestureScroll extends VeinScroll {
         if (!s.stickies.isEmpty() && s.pinning == null) {
             VeinGestureScroll me = s;
             s.pinning = () -> { me.pin(); return true; };
-            s.getViewTreeObserver().addOnPreDrawListener(s.pinning);
-        } else if (s.stickies.isEmpty() && s.pinning != null) { s.getViewTreeObserver().removeOnPreDrawListener(s.pinning); s.pinning = null; }
+            if (s.isAttachedToWindow()) s.getViewTreeObserver().addOnPreDrawListener(s.pinning);
+        } else if (s.stickies.isEmpty() && s.pinning != null) {
+            if (s.isAttachedToWindow()) s.getViewTreeObserver().removeOnPreDrawListener(s.pinning);
+            s.pinning = null;
+        }
         s.pin();
     }
+    // The window's observer is shared: one left on it after the list went would keep the list and all in it.
+    @Override protected void onAttachedToWindow() { super.onAttachedToWindow(); if (pinning != null) getViewTreeObserver().addOnPreDrawListener(pinning); }
+    @Override protected void onDetachedFromWindow() { if (pinning != null) getViewTreeObserver().removeOnPreDrawListener(pinning); super.onDetachedFromWindow(); }
     /** Each header sticks to the start of what shows, between its own place and the next header's. */
     private void pin() {
         if (stickies.isEmpty()) return;
