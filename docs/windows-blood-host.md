@@ -7,21 +7,37 @@
 
 **Changed since the first draft:**
 
-- **No C++ of the host is left but `crash.cpp`.** `core.h`, `access.h`, `text/field.h` and every `flat….cpp` are gone. `host.h` and the `blood.h` files are
-  read by `tools/windows/bind` and by nothing else; no `.cpp` includes them. **An app's own C++ can no longer register anything with the host**: `onNative`, `onCall`,
+- **`crash.cpp` and `crash.h` are the only C++ in `host/win`.** `host.h` and every `blood.h` are gone, and no header is read for the host. Its structs and
+  numbers are in `host/win/types.blood`, with the names they had. **There is no `host.C` any more.** What was `host.C.VeinX(…)` is a function of
+  its file, called by its name. Where they went:
+
+  | It was | It is |
+  |---|---|
+  | `VeinHookX({ … })`, `VeinAskX`, `VeinToldX` | `host.win.core.hooks.on_x({ … })`, `ask_x`, `tell_x`; for the loop's own `host.win.core.loop.on_exec`, `on_pick_folder`, `on_copy`, `on_watch`, `on_round`, `on_coming`, `on_settled` |
+  | `VeinBusy()`, `VeinUseCode(…)`, `VeinPutIn(…)` and the rest of the loop | `host.win.core.loop.busy()`, `use_code(Code { … })`, `seat(…)` |
+  | `VeinAppTrap()`, `VeinAppTrapMessage()`, `VeinAppAgain()`, `VeinAppThreadLeave()` | `host.win.core.loop.Theirs.trap()`, `host.win.core.loop.trap_message()`, `Theirs.again()`, `Theirs.leave()` |
+  | `VeinAfter`, `VeinEvery`, `VeinCancel`, `VeinFrames` | `host.win.core.time.after(300, { me => … }, box.it())`, `every`, `cancel`, `frames`; mostly `host.after` and the others beside it do |
+  | `VeinPlainSpeaks()`, `VeinPlainWords()`, `VeinAboutText(…)` | `host.win.access.speakers.plain()`, `host.win.access.words.plain()`, `host.win.access.about.text(…)` |
+  | `VeinPressText`, `VeinSelectText`, `VeinTextMenu` and the others of select.blood | `Selecting.press`, `select`, `menu`… of `host/win/text/select.blood` |
+
+- **A closure becomes the address of a function with `host.Fun`**, `host.Fun.held({ box => … })`, where a file keeps functions in a list to call later. See "What another part has".
+- **An export nobody calls by its name in C is refused**, and so is one whose caller goes by other types (`tools/windows/exports.pl`).
+- **`vein dev` looks at its start whether the fields of a node, a `Draw` and a key lie where `node.blood` says**, on the processor it runs on, and stops with the
+  name of the one that does not. `bin/vein host` does the same on the Mac.
+- **No C++ calls into the host any more.** `core.h`, `access.h`, `text/field.h` and every `flat….cpp` are gone. **An app's own C++ can no longer register anything with the host**: `onNative`, `onCall`,
   `onSource`, `onFacet`, `onVerb`, `hooks()` and the class `Node` are gone. What it can still do is in [building](windows-build.md#functions-in-c-of-an-app).
 - **A node is a struct of node.blood**, `NodeBox`, whose fields lie where they did. Its first word is the object that answers for it. **Every node has
   one**: a plain one, a box without a part behind it, has the object of `host.plain()`. What a part keeps on a node (`host.Side`) and what decorates it are lists of its own.
 - `host.NodeCalls` and `host.DecorCalls` are traits in `core/calls.blood`, with what each method is for; `SpeaksCalls` and `ActsCalls` in `access/speakers.blood`,
-  `WordsCalls` in `access/words.blood`. `host.plain_decor()` is what `host.C.VeinPlainDecor()` was, and `host.no_pose()` is a `Pose` that changes nothing.
+  `WordsCalls` in `access/words.blood`. `host.plain_decor()` answers for a decoration what a plain one does, and `host.no_pose()` is a `Pose` that changes nothing.
 - **A key that nobody pressed** is made by `host.with_key(vk, scan, down, repeat, mods, chord, { k => … })`, and is there only as long as the closure
   runs. `VeinKeyNew` and `VeinKeyFree` are gone.
 - **A `host.Window` is the address of its state** in `core/window.blood`. The state goes once the loop is idle after the window closed:
   what outlives a window keeps its `HWND` and asks `host.window_of`.
-- **Who listens to what goes on in every window** is kept by `core/hooks.blood`. The `VeinHook…`, `VeinAsk…` and `VeinTold…` functions are as they were.
+- **Who listens to what goes on in every window** is kept by `core/hooks.blood`.
 - `OutPieces.push` and `OutNodes.push` put into lists of Blood; `done` takes the list. `OutText`, `OutWide` and `OutRects` are gone, as nothing answers so any more.
 - **Colors, drawing, nodes, windows, keys, the pointer, scrolling and the environment are called by their name in Blood**, `host.win.core.color.shown(c)`,
-  `host.win.core.node.outward(n)`, and no longer as `host.C.Vein…`.
+  `host.win.core.node.outward(n)`.
 - **An interface between Blood and Blood is a trait in Blood**, not a class in a header: see "An interface of the host's own". The `blood.h` of controls,
   drop, media, overlay and system, and `blood_edit.h`, `blood_fonts.h` and `blood_input.h` of text are gone. `host.TakesCalls` and the others are
   as they were.
@@ -41,20 +57,19 @@
   `let r = win.cell(rect)`, then `r.at()`. The dashes of `CreateStrokeStyle` are `.None` or `.Some([…])`. The compiler names each place.
 - What Windows writes to after the call, or reads while something lives, is an address too: `WinHttpReadData` and `WinHttpWriteData`,
   `GetOverlappedResult`, `IWICStream.InitializeFromMemory`. The memory has to be there for as long.
-- The build holds each `@export("Vein…")` against its declaration in a `blood.h` (`tools/windows/exports.pl`) and names what differs: a struct by value on
-  one side and its address on the other, a missing argument, another size. By value go structs of numbers, `Point` or Windows' own.
+- The build holds each `@export("Vein…")` against who calls it by that name (`tools/windows/exports.pl`) and names what differs: a struct by value on
+  one side and its address on the other, a missing argument, another size.
 - Two states of the same name (`win.kind`, `win.fixed`, `host.side`) are refused by the build. A lock may have the name of what it guards.
-- `LINE.edit(…)` and `LINE.in_box(…)` change what several threads share. `load` runs before `VeinHookInstead` is asked.
-- `host.apart` is Blood now and ends the host when Windows has no thread for it, as `host.thread` does. `VeinApart` is gone.
+- `LINE.edit(…)` and `LINE.in_box(…)` change what several threads share. `load` runs before the hook `instead` is asked.
+- `host.apart` is Blood now and ends the host when Windows has no thread for it, as `host.thread` does.
 - **Updates and the installation are Blood.** `desktop/registry.blood` reads and
   writes the user's registry; `host.win.desktop.app.packaged` and `start_next`, `registry.opens` and `icon.of_app` are what they take of `desktop`.
 - **Requests are Blood.** `host.win.system.http_win.fetch(ask, state, { s, e => … })` gets something from the web and tells it on the UI thread;
-  `answer(e.fetch)` is the head, `drop` ends it. `VeinFetch` is gone.
+  `answer(e.fetch)` is the head, `drop` ends it.
 - **Alerts and printing are Blood.** A dialog of a part's own goes through `host.win.system.dialogs.ask(state, { over, s => … })`: on a thread of
   its own, one after the other.
 - **WinRT** is there: `win.factory`, `win.activated`, `win.wait`, and `….of(state, { … })` for events and ends. See "WinRT" below.
-- `host.thread` for a loop on a thread of its own; `VeinAppTrap`, `VeinAppTrapMessage`, `VeinAppAgain` and `VeinAppThreadLeave` for who runs code of the app's.
-  They are Blood now; the name `"vein_app.NAME"` in an `extern service` is a function of the app's runtime.
+- `host.thread` for a loop on a thread of its own; `host.win.core.loop.Theirs` for who runs code of the app's. The name `"vein_app.NAME"` in an `extern service` is a function of the app's runtime.
 - **`crash.cpp` stays C++**, and is the only file that does. See "Why `crash.cpp` stays C++" below.
 - **Memory that is free goes back to Windows when the outermost callback of a thread is over**, no longer after each one that Windows
   calls from inside a call of yours. A loop that runs for long and waits calls `win.give_back()` before the wait: see "Threads".
@@ -62,21 +77,18 @@
   `List.put` read and write a whole list at once.
 - When the build says no more than "the request is invalid", `bin/vein` tells now what that has meant so far, and names the longest functions.
 - **The clipboard and dragging out are Blood**: `host.win.drop.board` and `host.win.drop.carry`; docs/windows.md, section 7, tells which
-  function is for what. `VeinBoard…`, `VeinHeld…`, `VeinCarryText`, `VeinDropTakes`, `VeinDropFilesWanted`, `VeinKeepPicture`,
-  `VeinRichCopy`, `VeinMediaCarried`, `VeinClipboard` and `VeinSetClipboard` are not in `host.C` any more. `TakesCalls` is in
-  `drop/drop.blood` and has a fourth method, `carried`, in place of the function that `VeinCarryText` got: whoever has `TakesCalls` gives it.
+  function is for what. `TakesCalls` is in `drop/drop.blood` and has a fourth method, `carried`: whoever has `TakesCalls` gives it.
 - **The conversation with the app is Blood**: `host.win.core.loop` has `event`, `at`, `put_away`, `tell`, `environment_changed`, `start`, `use_code`
   and the rest of what `loop.cpp` was. `host.at`, `host.emit`, `host.reply`, `host.on_facet` and the others are as they were. The hooks for
-  `exec`, `pickFolder`, `copy`, `watch`, `round`, `coming` and `settled` are its own now, only as `VeinHook…`.
-  A message is handled between `host.win.core.loop.handling(true)` and `handling(false)`; `vein dev` comes in between with `VeinUseCode`.
+  `exec`, `pickFolder`, `copy`, `watch`, `round`, `coming` and `settled` are its own.
+  A message is handled between `host.win.core.loop.handling(true)` and `handling(false)`; `vein dev` comes in between with `use_code`.
 - `win.Two64`, for a field that lies where Blood cannot put it: `hwndParent: win.two64(w.raw)`, and `x.hwndParent.whole()`.
 - **A node's children, `from`, motion's `way` and the core's `last` are read and written by node.blood** where they lie: `n.child_list()`,
   `put_child`, `take_child`, `set_children`, `put_before`; `n.from()` and `set_from`; `n.way(rests)`, `set_way`, `end_way`; `n.covered()` and
-  `set_covered`. The children are a `win.List` that the node holds. What `axPieces` answers into is a `win.List<host.Piece>`, and
-  `VeinAccessPieces` is Blood's. `VeinNodeChildren`, `VeinNodeWay`, `VeinCoveredOf` and the like are gone.
+  `set_covered`. The children are a `win.List` that the node holds. What `axPieces` answers into is a `win.List<host.Piece>`.
 
 - **The start, the loop and time are Blood**: `core/main.blood` and `core/time.blood`. `host.win.core.main.variable("NAME")` reads the environment and
-  `host.file` finds a path, in place of `VeinVariable` and `VeinFile`; `VeinPost`, `VeinAfter`, `VeinFrames` and the like are exports of theirs.
+  `host.file` finds a path.
 - **What only `vein dev` has** is the part `dev`, in `core/use`: `--dev` names it as an app names one in `USES`.
 
 ## What is where
@@ -86,20 +98,20 @@
 | `win/*.blood` | the bridge, namespace `win`: interfaces, objects made in Blood, state, memory, text, failures |
 | `win/api/*.blood` | what the host uses of Windows, namespace `win`: functions, interfaces, structs, constants. **Generated**; never edit it |
 | `win/api/list` | the names that are generated |
-| `tools/windows/bind` | writes `win/api` and `host/win/api.blood` from Microsoft's headers and the host's own |
+| `tools/windows/bind` | writes `win/api` from Microsoft's headers, and `host/win/api.blood` from the host's traits |
 | `host/win/**/*.blood` | the host's own code, namespace by its path: `host/win/drop/drop.blood` is `host.win.drop.drop` |
 | `host/win/<part>/use/NAME.blood`, `NAME_….blood` | the same, only in apps that name `NAME` in `USES` |
 | `host/win/blood.blood` | what is the same for all of it: `host.win.All`, `host.later`, `host.work` |
-| `host/win/api.blood` | the host's functions with C names, `host.C`, its structs and interfaces. **Generated** from `host/win/host.h` and each `blood.h`, and from the traits in `host/win` whose names end in `Calls` |
-| `host/win/blood.h`, `host/win/<part>/blood.h` | the functions named `Vein…` that one file offers the others, as declarations. Their bodies are `@export("Vein…")` in Blood |
+| `host/win/api.blood` | the host's interfaces, `host.FooCalls`. **Generated** from the traits in `host/win` whose names end in `Calls` |
+| `host/win/types.blood` | the structs and numbers that all of the host uses, namespace `host`: `host.Point`, `host.Paint`, `host.K_BOX`, `host.EV_ENV`… |
 | `host/win/core/crash.cpp`, `crash.h` | the only C++: what is left of an app that crashed |
-| `host/win/node.blood` | nodes, windows, drawing: `host.Node`, `host.Window`, `host.Draw`, `host.Reader`, `host.Point` |
+| `host/win/node.blood` | nodes, windows, drawing: `host.Node`, `host.Window`, `host.Draw`, `host.Reader` |
 
 | Command | |
 |---|---|
 | `bin/vein host` | checks all Blood of the host, for Windows too, and runs the tests in `host/win` (`NAME_tests.blood`) on the Mac. Run it all the time |
-| `tools/windows/bind` | after a change of `win/api/list`, `host/win/host.h` or a `blood.h`, or of a trait whose name ends in `Calls` |
-| `tools/windows/bind --check` | whether the generated files are what the headers say |
+| `tools/windows/bind` | after a change of `win/api/list`, or of a trait whose name ends in `Calls` |
+| `tools/windows/bind --check` | whether the generated files are what the headers and traits say |
 | `bin/vein build gallery --windows`, `--windows --x64` | finds what the check does not: a C symbol that is missing |
 
 Every function that talks to Windows or to the rest of the host says `needs { host.win.All, std.Unsafe }`.
@@ -349,7 +361,7 @@ safely to where it is used. The closures capture nothing.
 - The UI thread is a single-threaded apartment: its objects are only called there. A thread of the pool that uses COM begins with
   `win.CoInitializeEx` and ends with `win.CoUninitialize`.
 - Blood runs on any thread that Windows calls it on, with the same code.
-- `load` runs before everything else, also before COM and the UI thread's messages, so that it can answer for `VeinHookInstead`: it
+- `load` runs before everything else, also before COM and the UI thread's messages, so that it can answer for the hook `instead`: it
   registers, and makes nothing of Windows'. What the app needs at its start is made in `host.at_launch`.
 - An object that Windows calls on several threads locks what it shares. `KIND.agile()` says that it may be called on any thread.
 - **A thread's memory** needs no care. Each runtime of Blood, the host's and the app's, gives back what it had for a thread when that
@@ -359,9 +371,9 @@ safely to where it is used. The closures capture nothing.
   wait that may take long, as `work` of text/spell.blood does. Not while there is more to do, for what is
   given back has to be got again: `labor` of picture/workers.blood asks first whether it would have to wait.
 - **The app's Blood** is reached by the C names it exports (`vein_open`, `vein_send`, `vein_take`), in an `extern service`. What it has of
-  its runtime has the same names as the host's own, so those are `host.C.VeinAppTrap()`, `VeinAppTrapMessage()` and `VeinAppThreadLeave()`: a trap
+  its runtime has the same names as the host's own, so those are `trap()` and `leave()` of `host.win.core.loop.Theirs`, and `trap_message()` beside it: a trap
   in the app's code is not one of the host's, and the call answers 0. Ask on the same thread, right after the call. The last one gives
-  the thread's memory back before it ends, for one that lies idle. `VeinAppAgain()` is for code that is tried out, as in `vein dev`: after a
+  the thread's memory back before it ends, for one that lies idle. `again()` is for code that is tried out, as in `vein dev`: after a
   trap the app may be called again. Another function of the app's runtime is `"vein_app.NAME"` in an `extern service`. A thread that runs code of the app's has 8 MB of stack.
 - **What takes long** has a thread of its own, `host.apart` or `host.thread`: `host.work` lends one of a pool that others wait for.
 - **A loop on a thread** has a way out, or Blood refuses it: `if win.WaitForSingleObject(s.wanted, win.INFINITE) != 0 { break }`.
@@ -413,15 +425,14 @@ a `let`. Where Windows wants no address in asynchronous use, the argument is a `
 is Blood. Code of Blood's needs a stack, sound memory and its runtime. After a crash any of these may be what broke, or the thread that
 crashed may hold a lock that the runtime waits for. The report would then be lost for the worst crashes, where it is needed most.
 
-So the file stands on its own. It includes `crash.h` and what comes with Windows and C++, never `host.h`, and calls nothing of the
+So the file stands on its own. It includes `crash.h` and what comes with Windows and C++, and calls nothing of the
 rest of the host. What a report says of the app it is told at the start, by `VeinCrashReports`. Two ways lead into it from Blood:
 `VeinTrapped`, where a trap ends, and `VeinHalt`, which `win.halt` calls. Whoever adds something to it keeps it that way.
 
 ## The rest of the host, seen from Blood
 
 What another file has is called by its name: `host.win.core.scroll.around(n)`, `host.win.core.app.reduce_motion()`,
-`host.win.core.color.dark()`, `host.win.core.window.open_panel(…)`. `host.C.Vein…` are functions with a C name, for what is handed to
-C as a plain function and for what the start and the hooks need. `host/win/node.blood` and `host/win/blood.blood` have what you use most:
+`host.win.core.color.dark()`, `host.win.core.window.open_panel(…)`. `host/win/node.blood` and `host/win/blood.blood` have what you use most:
 
 | | |
 |---|---|
@@ -450,7 +461,7 @@ fn answer(request: u32, args: host.Reader) needs { host.win.All, std.Unsafe } {
 ```
 
 `host.on_kind`, `on_native`, `on_sized`, `on_source`, `on_verb`, `at_launch` and `at_end` register the same way. The hooks are
-`host.C.VeinHook…`, and to ask or tell those who listen, `VeinAsk…` and `VeinTold…`.
+`host.win.core.hooks.on_…`, and to ask or tell those who listen, `ask_…` and `tell_…`; those about operations are in `host.win.core.loop`.
 
 **A closure that is handed to C calls one named function.** No closure and no block of several lines inside of it: what happens is in
 the function, which has a name in a crash report and its `needs` written down. A function that calls itself again later, through
@@ -496,20 +507,34 @@ fn draw(me: host.NodeCalls, n: host.Node, d: host.Draw) needs { host.win.All, st
 
 ### What another part has
 
-A `pub fn` of its file, called by its name. No declaration is needed, and no `host.C.` in between. Two cases need a function with a C name: one
-that is given to C as a plain address, and one that `crash.cpp` or the start of the program calls. It is declared in a `blood.h`, from which
-`tools/windows/bind` makes `host.C.VeinX`, and written as `@export("VeinX")`:
+A `pub fn` of its file, called by its name. No declaration is needed.
+
+- A text or a list comes back as one of Blood's, or as a `Reader`. For one `Reader` there is room: read it before you ask for the next.
+- An interface that is handed over as a number is one the caller releases: say so in the comment, and `win.owned(….raw)` it.
+
+**A function that is kept and called later** is an address. `host.Fun` makes it of a closure, with one member for each kind of function: `host.Fun.held` takes
+the state it was given, `host.Fun.plain` nothing. Who takes the closure from another file is `@inline` and does no more than hand it on:
 
 ```blood
-@export("VeinAfter") pub fn c_after(ms: u32, f: u64, data: u64) -> u64 { provide { std.Unsafe } { provide { host.win.All } { after(ms, f, data) } } }
+@inline pub fn on_closing(f: (host.Window) -> ()) needs { host.win.All, std.Unsafe } { hear_closing(host.Fun.window({ w => f(w) })) }
+pub fn hear_closing(f: u64) needs { host.win.All, std.Unsafe } { HOOKS.edit({ mut h => h.closing.push(f) }) }
 ```
 
-- An export gives itself what it needs, in these two steps.
-- A text or bytes go in as an address and a `uint64_t`: one `[u8]` in Blood, `host.of("…")`.
-- A text or a list comes back as a `Reader`; one text is `.rest()`, a list `.strs()`. There is room for one: read it before you ask for the
-  next, and `host.app_name()` and the folders ask too.
-- By value only a struct of numbers, as `Point`.
-- An interface that is handed over is one the caller releases: say so in the comment, and `win.owned(….raw)` it.
+To call one, Blood has to know its type: hooks.blood and loop.blood have an `extern service` with a line for each, `@indirect fn window(code: u64, w: host.Window);`, and call
+`Hears.window(f, w)`.
+
+**Few functions have a name in C**, `@export("VeinX")`, with `fn x(…) = "VeinX"` in an `extern service` of who calls it. `tools/windows/exports.pl` holds the two against
+each other, and refuses an export that nobody calls so. They are:
+
+| | why |
+|---|---|
+| `VeinHalt`, `VeinCrashReports`, `VeinTrapped` | crash.cpp has them |
+| `VeinLog`, `VeinPost` | the package `win` calls them, and it does not know the host |
+| `vein_host_…` | the app's own Blood calls them while it lays out |
+| the eight of `Selecting` in text/select.blood | they need the layer `Nodes`, and Blood lets only an entry of the program provide one |
+| `wWinMain` | Windows starts the program there |
+
+An export gives itself what it needs, in two steps: `{ provide { std.Unsafe } { provide { host.win.All } { … } } }`.
 
 ## A node made in Blood
 
@@ -553,7 +578,7 @@ fn key(me: host.NodeCalls, n: host.Node, k: host.Key) -> bool needs { host.win.A
 - `host.its()` does what *a* node does, whoever made it: `host.its().inside(n)`.
 - `n.has(BELL)` tells whether a node is of this kind, and `BELL.state(n.calls())` is then its state.
 - `gone` is called when the node goes. What the state holds is let go by itself.
-- While `make` runs the node has no slot yet, and `n.keep()` refers to nothing. It does from the first `args` on, or after `VeinPutIn`.
+- While `make` runs the node has no slot yet, and `n.keep()` refers to nothing. It does from the first `args` on, or after `host.win.core.loop.seat`.
 - For a kind of node instead of a component: `host.on_kind(host.K_SWITCH, { slot, parent => host.made(SWITCH) })`.
 
 **What it says of itself**, and what an Edit menu does with it, are further interfaces of the same object, before `done`. access/speakers.blood
@@ -563,7 +588,7 @@ finds them by asking the object:
     let s: host.SpeaksCalls = BELL.face()
     host.SpeaksCalls_on.axAbout(s, { me, _, _, mut says, texts => about(me, mut says, texts) })
     host.SpeaksCalls_on.axPress(s, { me, n, _ => pressed(n) })
-    win.like(s, host.C.VeinPlainSpeaks())
+    win.like(s, host.win.access.speakers.plain())
 
 fn about(me: host.SpeaksCalls, mut says: host.Says, texts: host.About) needs { host.win.All, std.Unsafe } {
     let s = BELL.state(me)
@@ -613,7 +638,7 @@ of Windows. The trait itself is only the declaration: nothing implements or name
 
 ### What a node says, and its words
 
-A node made in Blood says what it is with `host.SpeaksCalls` beside its `host.NodeCalls` (`win.like(s, host.C.VeinPlainSpeaks())`), and has an Edit
+A node made in Blood says what it is with `host.SpeaksCalls` beside its `host.NodeCalls` (`win.like(s, host.win.access.speakers.plain())`), and has an Edit
 menu with `host.ActsCalls`. access/speakers.blood finds them by asking the node's object. Others ask every node the same way:
 
 ```blood
@@ -625,7 +650,7 @@ fn letters(n: host.Node) -> u32 needs { host.win.All, std.Unsafe } {
 ```
 
 `host.win.access.speakers.speaks(n)` tells whether it says anything. For `axAbout`, begin with `host.says()` and `host.win.access.about.made()` (and `free`), and read a text
-with `host.C.VeinAboutText(texts, host.ABOUT_NAME).rest()`. Words are a face `host.WordsCalls` of an object made in Blood, `win.like(t, host.C.VeinPlainWords())`,
+with `host.win.access.about.text(texts, host.ABOUT_NAME)`. Words are a face `host.WordsCalls` of an object made in Blood, `win.like(t, host.win.access.words.plain())`,
 and `axWords` lends it: the node's own object, `X.as(me)`, or one the node's state holds as a `win.Strong`. Who asks holds them while asking
 (`words.held`), for what is asked may take the node away. Their answers go into boxes of access/words.blood: `put_units`, `put_rect` and `tell` fill
 them, `slice`, `rects` and `looks` read them. The methods of `WordsCalls` get no node, so an object of its own keeps a `host.Ref` to it.
@@ -639,8 +664,9 @@ does not hold the object, and the methods get no node: the object keeps a `host.
 
 ## Where things lie
 
-`node.blood` is the only file that knows where a field of a node, a `Draw` or a `Key` lies. `host/win/node_tests.blood` compares its numbers with the
-structs `NodeBox`, `DrawGiven` and `KeyBox`, so whoever adds a field there adds its number and `bin/vein host` says when they differ. No other file keeps an
+`node.blood` is the only file that knows where a field of a node, a `Draw` or a `Key` lies. `host/win/core/use/dev_layout.blood` compares its numbers with the
+structs `NodeBox`, `DrawGiven` and `KeyBox`, so whoever adds a field there adds its number. `bin/vein host` says when they differ on the Mac, and an app built with
+`--dev` when it starts, on x64 or ARM64. No other file keeps an
 offset, or the address of a node as something else than a `host.Node`.
 
 After a change: `bin/vein host`, both builds, and use the part in the Gallery. Never two builds at once in one clone: they take each other's files
