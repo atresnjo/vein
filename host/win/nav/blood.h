@@ -14,8 +14,6 @@ bool VeinNavAbove(Node *n, const Node *under);
 
 // ---- Drawing
 
-/// All of a picture, at 0, 0.
-void VeinNavImage(Draw *d, ID2D1Image *image);
 /// `art::passes`, `art::passThrough` with one node to leave out, and `art::endPassage`: pages that change through a shader.
 bool VeinNavPasses(Node *page);
 void VeinNavPassThrough(Node *page, Node *at, Node *without, bool back, void (*done)(IUnknown *), IUnknown *data);

@@ -21,9 +21,6 @@ extern "C" {
 /// One line of text that is set, for the caller to release, and what it takes. The unit at `mark` is underlined, -1 for none.
 IUnknown *VeinOverLine(const char *text, uint64_t length, float size, uint32_t weight, float width, int mark, plain::Size *takes);
 void VeinOverLineDraw(IUnknown *line, Draw *d, plain::Point at, uint32_t argb);
-/// The window that says what the app is. It comes back when the user closed it, and all else goes on meanwhile. Its struct is a packed
-/// one, which Blood cannot have.
-void VeinOverAbout(HWND over, const char *title, uint64_t titleLength, const char *name, uint64_t nameLength, const char *version, uint64_t versionLength);
 /// The files opened last, a list; opens one of them; forgets them.
 plain::Reader VeinOverRecentFiles();
 void VeinOverOpened(const char *path, uint64_t length);
