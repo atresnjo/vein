@@ -3,11 +3,15 @@
 `host/win` moves from C++ to Blood, file by file, and the app works after each. This is for whoever moves a file or writes a
 new one. [blood-host.md](blood-host.md) tells the same of the Mac and iOS; what is said there about Blood itself holds here too.
 
-> **Draft.** All of this builds and links, and the Gallery runs with it. Few files use it yet, so some of it may still change:
-> which names `win/api/list` has (add yours), WinRT, some names in `node.blood`, and what the first files that move show to be missing.
-> A change is made here in the same commit, and named below.
+> **Young.** The drop target (`host/win/drop/drop.blood`) works with all of this in Windows, on both processors. WinRT is still to come,
+> and the next files that move will show what is missing. A change is made here in the same commit, and named below.
 
-**Changed since the draft:** nothing yet.
+**Changed since the first draft:**
+
+- `win/api/list` has all that the C++ uses today; its first lines tell how to write a name. Add one on the line of its kind.
+- `win.RECT {}` in place of `win.zero_RECT()`; every field has a default.
+- `win.cell(v)` for a pointer that may be 0. `win.query` takes its type from the variable: `let o: win.Own<win.IStream> = win.query(i)`.
+- `win.Two64`, for a field that lies where Blood cannot put it: `hwndParent: win.two64(w.raw)`, and `x.hwndParent.whole()`.
 
 ## What is where
 
@@ -95,7 +99,7 @@ fn drawn(target: win.ID2D1RenderTarget) needs { host.win.All, std.Unsafe } fails
 | `o.it()` | the interface, to call it or to pass it on |
 | `o.release()` | gives it back. Write it as a `defer` right after the call that filled it |
 | `win.own(i)` | one more reference to an object that another holds |
-| `win.query<J>(i)` | the object by another interface; `empty()` when it has none |
+| `let o: win.Own<win.IStream> = win.query(i)` | the object by another interface; `empty()` when it has none |
 | `win.strong(i)` | to put it in a state: the state counts it itself, so the `Own` is still released |
 
 **A state holds objects** with `win.Strong<I>`, as a member that is a `ComPtr`. States are the `T` of an object made in Blood, a
@@ -216,7 +220,8 @@ fn answer(request: u32, args: host.Reader) needs { host.win.All, std.Unsafe } {
 `host.C.VeinHook…`, and to ask or tell those who listen, `VeinAsk…` and `VeinTold…`.
 
 **A closure that is handed to C calls one named function.** No closure and no block of several lines inside of it: what happens is in
-the function, which has a name in a crash report and its `needs` written down.
+the function, which has a name in a crash report and its `needs` written down. A function that calls itself again later, through
+`host.after` or `host.later`, does it by a second one: `{ t => again(t) }`.
 
 **A `Point`, `Size` or `Rect` by value is `move p`** in a closure for C++. Without it the compiler refuses the closure. In an `@export` it
 says nothing: `p: host.Point` there is an address, and the function reads rubbish. Write `move p: host.Point`.
@@ -458,7 +463,7 @@ fn letters(n: host.Node) -> u32 needs { host.win.All, std.Unsafe } {
 }
 ```
 
-`host.C.VeinSpeaks(n)` tells whether it says anything. For `axAbout`, begin with `host.Says {}` and `host.C.VeinAboutNew()`, and read a text with
+`host.C.VeinSpeaks(n)` tells whether it says anything. For `axAbout`, begin with `host.says()` and `host.C.VeinAboutNew()`, and read a text with
 `host.C.VeinAboutText(texts, host.ABOUT_NAME).rest()`. Words made in Blood are an object with `host.WordsCalls`, `win.like(t, host.C.VeinPlainWords())`; `axWords`
 answers `host.C.VeinWordsMake(calls)`, which is kept in the state and given to `VeinWordsFree` in `gone`.
 
@@ -485,6 +490,9 @@ a line for each method. Blood that sets a text calls the Blood function and neve
 
 ## One file moves
 
+`host/win/drop` shows it whole: `drop.blood` is a window procedure and an object that Windows calls, `promised.blood` reads what other apps
+give and works on a thread of its own, `blood.h` and `flat.cpp` are what it uses of the C++, `drag.h` what is left for the C++ that uses it.
+
 1. Create `X.blood` beside `X.cpp`, with the same functions. Everything of the C++ host it calls is in `host.C` or a method of
    `host.Node`; add what is missing to the part's `blood.h`, and its body to `flat.cpp` beside it. Structs that cross by value are
    those of `vein::plain`; `tools/windows/bind` refuses others.
@@ -510,7 +518,7 @@ Blood already keeps its header with thin functions. The order in the last column
 | Animation | `motion` | 1,400 | |
 | Text, input methods | `text` | 4,800 | |
 | Accessibility | `access` | 2,800 | `text` for what it reads of it |
-| Drag and drop, the clipboard | `drop` | 1,200 | |
+| The clipboard, dragging out | `drop`, without the drops, which are Blood | 900 | |
 | Controls | `controls` | 4,800 | `text`, `overlay` |
 | Menus, sheets, popovers | `overlay` | 2,200 | |
 | Navigation, toolbars | `nav` | 1,600 | `controls`, `overlay` |
