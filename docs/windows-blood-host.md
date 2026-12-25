@@ -232,6 +232,8 @@ fn enter(me: win.IDropTarget, data: win.IDataObject, at: win.POINTL, effect: win
 
 - `load` runs once at the start of the app, before there is a window. A file with a `load` needs to be named nowhere.
 - Mark the interface in the list with `+` to get its `…_on`. `QueryInterface`, `AddRef` and `Release` are there by themselves.
+  There may be as many as you like: their methods are all in one `extern service`. A service of its own is another matter: Blood has room
+  for about 120 in a bundle, and with more `blood build` says only `the request is invalid`, while `blood check` is content.
 - **Several interfaces:** `let u: win.ITfInputScope = KIND.face()` and its methods. The object answers for each, and for what each
   inherits from. The first is its identity. `KIND.as<win.ITfInputScope>(me)` is the same object by another of them.
 - **The closures capture nothing.** They are C functions; what they need is in the state. The build refuses one that captures.
