@@ -123,3 +123,268 @@ pub fn Jumps.take(mut j: Jumps) -> Option<u64> {
 }
 /// The app no longer describes it: the list is written empty.
 pub fn Jumps.gone(mut j: Jumps) { j.described = false; j.tasks.clear() }
+
+// ---- With Windows
+
+/// A task as a state keeps it.
+@derive(Copy) struct Kept { title: win.Text, n: u64, line: bool }
+fn kept(t: Task) -> Kept needs { host.win.All, std.Unsafe } { Kept { title: win.kept(t.title), n: t.n, line: t.line } }
+fn task_of(k: Kept) -> Task needs { host.win.All, std.Unsafe } { Task { title: k.title.get(), n: k.n, line: k.line } }
+
+/// The button of each window, the badge and progress shown on all of them, and the jump list.
+@derive(Copy) struct Bar {
+    list: win.Strong<win.ITaskbarList3>, tried: bool,
+    hidden: bool, // the windows have no buttons
+    badge: win.Text, progress: f32,
+    icons: win.Table<u64>, // the badge as an icon, by its size
+    made: u32, // the message that Windows made a button
+    slot: u32, tasks: win.List<Kept>, described: bool, pending: win.Text,
+    turn: u64, // of `dock`: what a source that stops takes away only when no newer one began
+}
+const BAR: win.Fixed<Bar> = win.fixed("host.win.desktop.taskbar.bar")
+
+/// The jump list is written on a thread of its own: the newest one wins, whatever thread is faster.
+@derive(Copy) struct Job { tasks: win.List<Kept>, turn: u32, documents: bool }
+const NEWEST: win.Fixed<u32> = win.fixed("host.win.desktop.taskbar.newest")
+const TURN: win.Lock = win.lock("host.win.desktop.taskbar.turn")
+const WRITING: win.Lock = win.lock("host.win.desktop.taskbar.writing")
+
+pub fn load() needs { host.win.All, std.Unsafe } {
+    BAR.edit({ mut s => s.progress = -1.0 })
+    host.on_source("dock", { slot, move args => docked(slot, args) }, { turn => undocked(turn) })
+    // Each time Windows makes a button: for a new window, and for all of them when Explorer starts again.
+    host.C.VeinHookMessage({ w, m, _, _, mut _ => button_made(w, m) })
+}
+
+fn bar() -> win.ITaskbarList3 needs { host.win.All, std.Unsafe } {
+    let s = BAR.get()
+    if s.tried { return s.list.get() }
+    let made = win.none<win.ITaskbarList3>()
+    let hr = win.CoCreateInstance(win.CLSID_TaskbarList, win.IUnknown { raw: 0 }, win.CLSCTX_INPROC_SERVER, mut made)
+    defer made.release()
+    let fine = hr >= 0 && made.it().HrInit() >= 0
+    BAR.edit({ mut s => { s.tried = true; if fine { s.list = win.strong(made.it()) } } })
+    BAR.get().list.get()
+}
+
+// Badge and progress
+
+/// The state of a badge's drawing.
+@derive(Copy) struct Badge { side: i32, letters: win.Text }
+
+fn badge_of(side: i32) -> win.HICON needs { host.win.All, std.Unsafe } {
+    let s = BAR.get()
+    if s.icons.get(side.to_u64()) is .Some(known) { return win.HICON { raw: known } }
+    let box = win.boxed(Badge { side, letters: win.kept(badge_letters(s.badge.get())) })
+    defer box.release()
+    let icon = host.win.desktop.icon.drawn(host.C.VeinPixelsDrawn(side, { d, b => badge_drawn(d, b) }, box.it()), side)
+    BAR.edit({ mut s => s.icons.set(side.to_u64(), icon.raw) })
+    icon
+}
+fn badge_drawn(d: host.Draw, box: win.IUnknown) needs { host.win.All, std.Unsafe } {
+    let b = win.unboxed<Badge>(box)
+    let side = b.side.to_f32()
+    let r = side / 2.0
+    // 0xC42B1C
+    let red = win.D2D1_COLOR_F { r: 196.0 / 255.0, g: 43.0 / 255.0, b: 28.0 / 255.0, a: 1.0 }
+    d.dc().FillEllipse(win.D2D1_ELLIPSE { point: win.D2D1_POINT_2F { x: r, y: r }, radiusX: r, radiusY: r }, host.brush(red))
+    let white = win.D2D1_COLOR_F { r: 1.0, g: 1.0, b: 1.0, a: 1.0 }
+    host.win.desktop.icon.letters_in(d, b.letters.get(), host.Rect { x: side * 0.09, y: 0.0, w: side * 0.82, h: side }, side * 0.72, white)
+}
+
+fn dress(h: win.HWND) needs { host.win.All, std.Unsafe } {
+    let list = bar()
+    if list.raw == 0 || host.C.VeinScripted() { return }
+    let s = BAR.get()
+    if s.hidden { let _ = list.DeleteTab(h); return }
+    let badge = s.badge.get()
+    let icon = if badge.is_empty() { win.HICON { raw: 0 } } else { badge_of(win.GetSystemMetricsForDpi(win.SM_CXSMICON.to_i32(), win.GetDpiForWindow(h))) }
+    let _ = list.SetOverlayIcon(h, icon, win.w(badge))
+    let _ = list.SetProgressState(h, if s.progress < 0.0 { win.TBPF_NOPROGRESS } else { win.TBPF_NORMAL })
+    if s.progress >= 0.0 { let _ = list.SetProgressValue(h, progress_value(s.progress), 1000) }
+}
+fn dress_all() needs { host.win.All, std.Unsafe } { for w in host.windows() { if !w.panel() { dress(w.hwnd()) } } }
+
+fn show(words: str, done: f32) needs { host.win.All, std.Unsafe } {
+    let done = progress(done)
+    let s = BAR.get()
+    let badge = s.badge.get()
+    if words == badge && done == s.progress { return }
+    if words != badge {
+        for side in s.icons.keys() {
+            let icon = s.icons.get(side) ?? 0
+            if icon != 0 { let _ = win.DestroyIcon(win.HICON { raw: icon }) }
+            s.icons.remove(side)
+        }
+    }
+    let kept = win.kept(words)
+    BAR.edit({ mut s => { s.badge = kept; s.progress = done } })
+    dress_all()
+}
+
+fn button_made(w: host.Window, m: u32) -> bool needs { host.win.All, std.Unsafe } {
+    if BAR.get().made == 0 {
+        let made = win.RegisterWindowMessageW(win.w("TaskbarButtonCreated"))
+        BAR.edit({ mut s => s.made = made })
+    }
+    let s = BAR.get()
+    if m == s.made && !w.panel() && (s.hidden || !s.badge.get().is_empty() || s.progress >= 0.0) { dress(w.hwnd()) }
+    false
+}
+
+// The jump list
+
+fn jumps() -> Jumps needs { host.win.All, std.Unsafe } {
+    let s = BAR.get()
+    let tasks: Vec<Task> = []
+    for i in 0..s.tasks.len() { tasks.push(task_of(s.tasks.get(i))) }
+    Jumps { tasks, described: s.described, pending: s.pending.get() }
+}
+fn keep(j: Jumps) needs { host.win.All, std.Unsafe } {
+    let tasks: win.List<Kept> = win.List.new()
+    for t in j.tasks { tasks.push(kept(t)) }
+    let pending = win.kept(j.pending)
+    BAR.edit({ mut s => { s.tasks = tasks; s.described = j.described; s.pending = pending } })
+}
+
+fn docked(slot: u32, args: host.Reader) -> u64 needs { host.win.All, std.Unsafe } {
+    let r = args
+    let words = r.str()
+    show(words, r.f32())
+    let entries: Vec<Entry> = []
+    while r.at != 0 && r.at < r.end {
+        let (kind, flags) = (r.u32(), r.u32())
+        let title = r.str()
+        let _ = r.str() // its shortcut
+        entries.push(Entry { kind, flags, title })
+    }
+    let settings = host.win.overlay.words.own(.Settings, host.C.VeinSpeaksIn())
+    let j = jumps()
+    let write = j.describe(tasks(entries[..], settings))
+    let wanted = !j.pending.is_empty()
+    let list = if write { j.tasks.clone() } else { [] }
+    keep(j)
+    let turn = BAR.edit({ mut s => { s.slot = slot; s.turn += 1; s.turn } })
+    if write { keep_list(list) }
+    // Not while the batch is applied that describes it.
+    if wanted { host.soon({ => choose() }) }
+    turn
+}
+/// What it showed goes once the operations that stopped it are in, when no newer one began.
+fn undocked(turn: u64) needs { host.win.All, std.Unsafe } { host.after_commit(turn, { t => gone(t) }) }
+fn gone(turn: u64) needs { host.win.All, std.Unsafe } {
+    if BAR.get().turn != turn { return }
+    show("", -1.0)
+    let j = jumps()
+    j.gone()
+    keep(j)
+    keep_list([])
+}
+
+fn choose() needs { host.win.All, std.Unsafe } {
+    let j = jumps()
+    let found = j.take()
+    keep(j)
+    if found is .Some(n) { host.emit(BAR.get().slot, ON_MENU, n.to_f32(), []) }
+}
+fn chosen_task(task: str) needs { host.win.All, std.Unsafe } {
+    let j = jumps()
+    j.want(task)
+    keep(j)
+    choose()
+}
+
+fn keep_list(tasks: Vec<Task>) needs { host.win.All, std.Unsafe } {
+    if host.C.VeinScripted() { return }
+    let kept_tasks: win.List<Kept> = win.List.new()
+    for t in tasks { kept_tasks.push(kept(t)) }
+    let turn = TURN.edit(NEWEST, { mut n => n += 1 })
+    let files = host.C.VeinAppList(host.APP_FILES)
+    let documents = files.strs().len() > 0
+    host.apart(Job { tasks: kept_tasks, turn, documents }, { j => written(j) })
+}
+fn written(j: Job) needs { host.win.All, std.Unsafe } {
+    WRITING.with({ => write_newest(j) })
+}
+fn write_newest(j: Job) needs { host.win.All, std.Unsafe } {
+    if TURN.edit(NEWEST, { mut _ => () }) != j.turn { return }
+    let hr = write(j)
+    if hr < 0 { host.log("no jump list: ${host.win.desktop.common.failure(win.unsigned(hr)).words}") }
+}
+
+fn write(j: Job) -> i32 needs { host.win.All, std.Unsafe } {
+    let id = win.w(host.app_id())
+    let list = win.none<win.ICustomDestinationList>()
+    let made = win.CoCreateInstance(win.CLSID_DestinationList, win.IUnknown { raw: 0 }, win.CLSCTX_INPROC_SERVER, mut list)
+    defer list.release()
+    if made < 0 { return made }
+    let l = list.it()
+    // Without a list of ours Windows makes one with the documents alone.
+    if j.tasks.len() == 0 { return l.DeleteList(id) }
+    let named = l.SetAppID(id)
+    if named < 0 { return named }
+    let room = 0u32
+    let removed = win.none<win.IObjectArray>()
+    let begun = l.BeginList(mut room, mut removed)
+    defer removed.release()
+    if begun < 0 { return begun }
+    let all = win.none<win.IObjectCollection>()
+    let made_all = win.CoCreateInstance(win.CLSID_EnumerableObjectCollection, win.IUnknown { raw: 0 }, win.CLSCTX_INPROC_SERVER, mut all)
+    defer all.release()
+    if made_all < 0 { return made_all }
+    if j.documents { let _ = l.AppendKnownCategory(win.KDC_RECENT) }
+    let program = host.win.desktop.common.program()
+    for i in 0..j.tasks.len() {
+        let link = link_of(task_of(j.tasks.get(i)), program)
+        if !link.empty() { let _ = all.it().AddObject(win.IUnknown { raw: link.it().raw }) }
+        link.release()
+    }
+    let added = l.AddUserTasks(win.IObjectArray { raw: all.it().raw })
+    if added < 0 { let _ = l.AbortList(); return added }
+    l.CommitList()
+}
+fn link_of(t: Task, program: str) -> win.Own<win.IShellLinkW> needs { host.win.All, std.Unsafe } {
+    let link = win.none<win.IShellLinkW>()
+    let made = win.CoCreateInstance(win.CLSID_ShellLink, win.IUnknown { raw: 0 }, win.CLSCTX_INPROC_SERVER, mut link)
+    let store: win.Own<win.IPropertyStore> = win.query(link.it())
+    defer store.release()
+    if made < 0 || store.empty() { link.release(); return win.none() }
+    let v = win.PROPVARIANT {}
+    if t.line {
+        // VARIANT_TRUE in `boolVal`, which lies where `pwszVal` begins.
+        v.vt = win.VT_BOOL.to_u16()
+        v.pwszVal = 0xFFFF
+        let _ = store.it().SetValue(win.PKEY_AppUserModel_IsDestListSeparator, v)
+    } else {
+        let _ = link.it().SetPath(win.w(program))
+        let _ = link.it().SetArguments(win.w("$TASK${name_of(t)}"))
+        let _ = link.it().SetIconLocation(win.w(program), 0)
+        v.vt = win.VT_LPWSTR.to_u16()
+        v.pwszVal = win.given(t.title)
+        if v.pwszVal == 0 { link.release(); return win.none() }
+        let _ = store.it().SetValue(win.PKEY_Title, v)
+        let _ = win.PropVariantClear(mut v)
+    }
+    if store.it().Commit() < 0 { link.release(); return win.none() }
+    link
+}
+
+// What app.cpp asks and tells
+
+fn policy(on: bool) needs { host.win.All, std.Unsafe } {
+    if BAR.get().hidden == !on { return }
+    BAR.edit({ mut s => s.hidden = !on })
+    let list = bar()
+    if list.raw == 0 { return }
+    for w in host.windows() {
+        if w.panel() || win.IsWindowVisible(w.hwnd()) == 0 { continue }
+        if on { let _ = list.AddTab(w.hwnd()) }
+        dress(w.hwnd())
+    }
+}
+
+@export("VeinInTaskbar") pub fn c_in_taskbar() -> bool { provide { std.Unsafe } { provide { host.win.All } { !BAR.get().hidden } } }
+@export("VeinTaskbarPolicy") pub fn c_taskbar_policy(shown: bool) { provide { std.Unsafe } { provide { host.win.All } { policy(shown) } } }
+@export("VeinTaskChosen") pub fn c_task_chosen(task: u64, length: u64) {
+    provide { std.Unsafe } { provide { host.win.All } { chosen_task(std.text.from_utf8_lossy(win.bytes_at(task, length)[..])) } }
+}

@@ -66,12 +66,19 @@ struct Drawing { Drawing(); ~Drawing(); };
 uint64_t nowMs();
 int32_t zoneMinutes();
 
-// ---- script.cpp
+// ---- script.blood
 
-void startScript(const std::string &path);
+}
+extern "C" {
+void VeinScriptStart(const uint8_t *path, uint64_t length);
+void VeinScriptCanvas();
+void VeinScriptFrame();
+}
+namespace vein {
+inline void startScript(const std::string &path) { VeinScriptStart(reinterpret_cast<const uint8_t *>(path.data()), path.size()); }
 /// Counted for its `stats`.
-void canvasDrawn();
-void frameShown();
+inline void canvasDrawn() { VeinScriptCanvas(); }
+inline void frameShown() { VeinScriptFrame(); }
 
 // ---- node.cpp
 
@@ -265,9 +272,8 @@ bool focusShows();
 void clicked();
 void releaseKeys();
 
-// ---- scroll.cpp
+// ---- scroll.blood, through flat_scroll.cpp
 
-Node *makeScroll();
 /// A wheel at `scroll`; true when it, or one around it, moved or could have.
 bool wheel(Node *scroll, Point delta, bool precise);
 /// Keys that scroll the view the focus is in: true when one did.
@@ -278,14 +284,27 @@ void reveal(Node *scroll, float y);
 /// A press that moves content by hand let go.
 void scrollLetGo(Node *scroll);
 
+// ---- color.blood
+
+}
+extern "C" {
+/// `argb` of host.h, with a `VeinColor` in its two halves.
+uint32_t VeinColorArgb(uint32_t light, uint32_t dark);
+uint32_t VeinColorArgbIn(uint32_t light, uint32_t dark, bool night);
+void VeinForgetColors();
+void VeinPaperColors(bool on);
+bool VeinOnPaper();
+}
+namespace vein {
+/// The palette is read again: dark, the accent or the app's choice changed.
+inline void forgetColors() { VeinForgetColors(); }
+/// Everything is light while something is drawn for paper.
+inline void paperColors(bool on) { VeinPaperColors(on); }
+inline bool onPaper() { return VeinOnPaper(); }
+
 // ---- app.cpp
 
 std::optional<bool> chosenDark();
-/// The palette is read again: dark, the accent or the app's choice changed. color.cpp
-void forgetColors();
-/// Everything is light while something is drawn for paper. color.cpp
-void paperColors(bool on);
-bool onPaper();
 void lifeChanged(bool active);
 /// A window shows, or one went: the app may be in the background now.
 void lifeLooks();

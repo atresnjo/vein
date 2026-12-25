@@ -1,5 +1,6 @@
 // Requests to a server, for the parts of this host that load something. http.cpp
 #pragma once
+#include "blood.h"
 #include "system.h"
 #include <winhttp.h>
 
@@ -74,10 +75,23 @@ DWORD addHeaders(HINTERNET request, const Pairs &headers);
 /// The headers to send for these: each name once, without what would break out of its line, and with who asks, in which
 /// language. For the main thread.
 Pairs tidyHeaders(const Pairs &headers, const Address &to);
-/// The headers with the cookies the app has for that address. They stay between starts. Any thread. cookies.cpp
-Pairs withCookies(Pairs headers, const Address &to);
+extern "C" {
+/// cookies.blood: `headers` as `takePairs` reads them, and the same way back with the cookies for that server and path.
+void VeinWithCookies(const uint8_t *headers, uint64_t size, const char *host, uint64_t hostLength, const char *path, uint64_t pathLength, bool secure, OutText *out);
+void VeinTakeCookies(HINTERNET request, const char *host, uint64_t hostLength, const char *path, uint64_t pathLength, bool secure);
+}
+/// The headers with the cookies the app has for that address. They stay between starts. Any thread.
+inline Pairs withCookies(Pairs headers, const Address &to) {
+    Bytes b;
+    b.u32(uint32_t(headers.size()));
+    for (auto &[name, value] : headers) { b.str(name); b.str(value); }
+    std::string sent;
+    VeinWithCookies(reinterpret_cast<const uint8_t *>(b.b.data()), b.b.size(), to.host.data(), to.host.size(), to.path.data(), to.path.size(), to.secure, out(sent));
+    Reader r{reinterpret_cast<const uint8_t *>(sent.data()), reinterpret_cast<const uint8_t *>(sent.data() + sent.size())};
+    return takePairs(r);
+}
 /// Keeps those an answer of that address sets. Any thread.
-void takeCookies(const Address &from, HINTERNET request);
+inline void takeCookies(const Address &from, HINTERNET request) { VeinTakeCookies(request, from.host.data(), from.host.size(), from.path.data(), from.path.size(), from.secure); }
 /// Opens a request on a connection of its own. Both are closed by who asked, the request first.
 DWORD openRequest(const Address &to, const std::string &verb, HINTERNET &connection, HINTERNET &request, HINTERNET session = webSession());
 uint32_t statusOf(HINTERNET request);

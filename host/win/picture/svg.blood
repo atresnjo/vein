@@ -1,0 +1,753 @@
+/// Draws an SVG file with Direct2D, after host/ios/svg.blood. svg_read.blood reads it and svg_plan.blood says what is drawn; the words
+/// are in svg_text.blood and the filters in svg_filter.blood. A file may come from the web, so how much it may draw is bounded.
+///
+/// Clips, masks and opacities are layers of Direct2D. Where something in the file says how it mixes with what is behind it, they are
+/// bitmaps of their own instead, for what is behind can only be read where no layer is open.
+namespace host.win.picture.svg
+
+/// A file read into memory, as large as it is in points. `drawn` are the SVG files in it by their nodes, drawn already.
+struct Svg { file: host.win.picture.svg_read.File, size: host.win.picture.svg_plan.Size, drawn: Vec<Pixels> }
+/// The pixels of an `image` node; `it` is 0 for one that cannot be read. Who has them frees them.
+@derive(Copy) struct Pixels { node: u64, it: host.HeldPixels }
+
+/// What C++ has of a file: an object that holds it. It is used on the thread that read it.
+@derive(Copy) struct Held { svg: host.win.code.kept.Kept<fn(Svg) -> ()> }
+const HELD: win.Kind<Held> = win.kind("host.win.picture.svg")
+
+pub fn load() needs { host.win.All, std.Unsafe } {
+    HELD.begin()
+    let t: win.IUnknown = HELD.face()
+    win.Basis.last(t.raw, { me => gone(win.IUnknown { raw: me }) })
+    HELD.done()
+}
+fn gone(me: win.IUnknown) needs { host.win.All, std.Unsafe } {
+    let k = HELD.state(me).svg
+    if !k.empty() { close(k) }
+}
+fn close(k: host.win.code.kept.Kept<fn(Svg) -> ()>) needs { host.win.All, std.Unsafe } {
+    k.read({ s => for p in s.drawn { host.C.VeinPixelsFree(p.it) } })
+    k.drop()
+}
+
+// ---- What C++ calls; inside.h has them
+
+/// Reads a file, whose size in points goes to `size`; none for what is no SVG, or has no size and draws nothing. Any thread.
+@export("VeinSvgRead") pub fn c_read(xml: u64, n: u64, size: u64) -> u64 {
+    provide { std.Unsafe } { provide { host.win.All } { read(win.bytes_at(xml, n), size) } }
+}
+/// Its picture, `w` by `h` pixels; none when that fails. The caller frees it.
+@export("VeinSvgDraw") pub fn c_draw(svg: u64, w: u32, h: u32) -> u64 {
+    provide { std.Unsafe } { provide { host.win.All } { picture(HELD.state(win.IUnknown { raw: svg }).svg, w, h).raw } }
+}
+/// The `d` of a path as a geometry, which the caller releases.
+@export("VeinSvgPath") pub fn c_path(factory: u64, d: u64, n: u64) -> u64 {
+    provide { std.Unsafe } { provide { host.win.All } { outlined(win.ID2D1Factory { raw: factory }, host.win.picture.svg_path.path_of(win.bytes_at(d, n)), false).give() } }
+}
+
+fn read(xml: [u8], size: u64) -> u64 needs { host.win.All, std.Unsafe } {
+    let .Some(s) = opened(xml, 0) else { return 0 }
+    win.set_at<host.Size>(size, host.Size { w: s.size.w.to_f32(), h: s.size.h.to_f32() })
+    let o: win.Own<win.IUnknown> = HELD.make()
+    let k = host.win.code.kept.of(move s)
+    HELD.edit(o.it(), { mut h => h.svg = k })
+    o.give()
+}
+
+/// A file in another writing than UTF-8 says so in its first line.
+fn parsed(xml: [u8]) -> Option<host.win.picture.svg_read.File> needs { host.win.All, std.Unsafe } {
+    let page = host.win.picture.svg_read.page_of(xml)
+    if page != 0 && !xml.is_empty() {
+        let size = xml.len().to_i32()
+        let from = win.Rt.calloc(1, xml.len())
+        defer win.Rt.free(from)
+        win.put_bytes(from, xml)
+        let n = win.MultiByteToWideChar(page, 0, from, size, 0, 0)
+        if n > 0 {
+            let to = win.Rt.calloc(n.to_u64(), 2)
+            defer win.Rt.free(to)
+            let _ = win.MultiByteToWideChar(page, 0, from, size, to, n)
+            return host.win.picture.svg_read.parse(win.text_of(to, n.to_u64()))
+        }
+    }
+    host.win.picture.svg_read.parse(xml)
+}
+/// `deep`: how many files this one is in.
+fn opened(xml: [u8], deep: u64) -> Option<Svg> needs { host.win.All, std.Unsafe } {
+    let .Some(file) = parsed(xml) else { return .None }
+    let t = host.win.picture.svg_text.Fonts {}
+    let w = host.win.picture.svg_plan.Walk {}
+    let size = w.size_of(file, { mut w, n, s => t.outline(mut w, file, n, s) })
+    t.close()
+    let .Some(size) = size else { return .None }
+    let s = Svg { file, size, drawn: [] }
+    // Files in the file are drawn now, for there is only one easel. Those in one another end soon.
+    if deep < 3 {
+        for (node, at) in host.win.picture.svg_plan.svg_images(s.file) {
+            let base: [u8] = s.file.nodes[node].get("href")
+            let .Some(one) = opened(host.win.picture.hash.unbase64(base[at..]), deep + 1) else { continue }
+            let (wide, high) = host.win.picture.svg_plan.drawn_size(one.size)
+            let k = host.win.code.kept.of(move one)
+            let it = picture(k, wide, high)
+            close(k)
+            if it.raw != 0 { s.drawn.push(Pixels { node, it }) }
+        }
+    }
+    .Some(s)
+}
+
+// ---- What `svg_plan` says, with the words it asks for
+
+fn Drawing.bounds(mut r: Drawing, f: host.win.picture.svg_read.File, n: u64, up: host.win.picture.svg_read.Look) -> host.win.picture.svg_path.Rect needs { host.win.All, std.Unsafe } {
+    let t = std.mem.replace(mut r.fonts, host.win.picture.svg_text.Fonts {})
+    let b = r.walk.bounds(f, n, up, true, { mut w, k, s => t.outline(mut w, f, k, s) })
+    r.fonts = move t
+    b
+}
+fn Drawing.piece(mut r: Drawing, f: host.win.picture.svg_read.File, k: u64, s: host.win.picture.svg_read.Look, m: host.win.picture.svg_path.M) -> Option<host.win.picture.svg_plan.Piece> needs { host.win.All, std.Unsafe } {
+    let t = std.mem.replace(mut r.fonts, host.win.picture.svg_text.Fonts {})
+    let p = r.walk.piece(f, k, s, m, { mut w, n, s => t.outline(mut w, f, n, s) })
+    r.fonts = move t
+    p
+}
+fn Drawing.around(mut r: Drawing, f: host.win.picture.svg_read.File, n: u64, s: host.win.picture.svg_read.Look, m: host.win.picture.svg_path.M, soft: bool) -> Option<host.win.picture.svg_plan.Around> needs { host.win.All, std.Unsafe } {
+    let t = std.mem.replace(mut r.fonts, host.win.picture.svg_text.Fonts {})
+    let a = r.walk.around(f, n, s, m, soft, { mut w, k, s => t.outline(mut w, f, k, s) })
+    r.fonts = move t
+    a
+}
+
+// ---- The picture
+
+@derive(Copy) struct Asked { svg: host.win.code.kept.Kept<fn(Svg) -> ()>, w: u32, h: u32 }
+
+fn picture(svg: host.win.code.kept.Kept<fn(Svg) -> ()>, w: u32, h: u32) -> host.HeldPixels needs { host.win.All, std.Unsafe } {
+    if w == 0 || h == 0 { return host.HeldPixels { raw: 0 } }
+    let box = win.boxed(Asked { svg, w, h })
+    defer box.release()
+    host.C.VeinEaselPaint(w, h, { dc, device, factory, state => paint(dc, device, factory, win.unboxed<Asked>(state)) }, box.it())
+}
+fn paint(dc: win.ID2D1DeviceContext, device: win.ID2D1Device, factory: win.ID2D1Factory1, a: Asked) needs { host.win.All, std.Unsafe } {
+    a.svg.read({ s => all_of(s, dc, device, factory, a.w.to_f64(), a.h.to_f64()) })
+}
+fn all_of(s: Svg, dc: win.ID2D1DeviceContext, device: win.ID2D1Device, factory: win.ID2D1Factory1, w: f64, h: f64) needs { host.win.All, std.Unsafe } {
+    let f = s.file
+    let start = host.win.picture.svg_plan.frame(f, s.size, w, h)
+    let r = Drawing { factory, device, base: start.base }
+    r.walk.view = start.view
+    for p in s.drawn { r.pictures.insert(p.node, p.it) }
+    let look = host.win.picture.svg_read.inside(f, host.win.picture.svg_read.Look {}, f.root)
+    r.node(f, f.root, look, Easy { dc, m: start.m, clip: host.win.picture.svg_path.Rect { x: 0.0, y: 0.0, w, h } }, .Kids { n: f.root, s: look, m: host.win.picture.svg_path.M {}, view: .None }, false)
+    dc.SetTransform(matrix(host.win.picture.svg_path.M {}))
+    for it in r.read { host.C.VeinPixelsFree(it) }
+    r.fonts.close()
+}
+
+/// Where is drawn: the units of the node to pixels, and which of them can show.
+@derive(Copy) struct Easy { dc: win.ID2D1DeviceContext, m: host.win.picture.svg_path.M, clip: host.win.picture.svg_path.Rect }
+
+/// A drawing under way: a unit of the outermost picture is `base` pixels, and `layers` of them are aside now. `pictures` are the pixels of
+/// `image` nodes, of which it has `read` some itself and frees them.
+struct Drawing {
+    factory: win.ID2D1Factory1, device: win.ID2D1Device
+    walk: host.win.picture.svg_plan.Walk = host.win.picture.svg_plan.Walk {}
+    fonts: host.win.picture.svg_text.Fonts = host.win.picture.svg_text.Fonts {}
+    pictures: Map<u64, host.HeldPixels> = Map.new()
+    read: Vec<host.HeldPixels> = []
+    base: f64
+    layers: f64 = 0.0
+}
+
+/// What is drawn within something: the kids of `n`, which looks as `s`, through `m` and with percentages of `view`; the node `n` itself;
+/// or a picture from its pixels through `m`.
+@derive(Copy) enum What {
+    Kids { n: u64, s: host.win.picture.svg_read.Look, m: host.win.picture.svg_path.M, view: Option<host.win.picture.svg_plan.Size> }
+    Body { n: u64, s: host.win.picture.svg_read.Look }
+    Picture { it: win.ID2D1Bitmap1, m: host.win.picture.svg_path.M, w: f64, h: f64, how: u32 }
+}
+
+fn matrix(m: host.win.picture.svg_path.M) -> win.D2D1_MATRIX_3X2_F { win.D2D1_MATRIX_3X2_F { m11: m.a.to_f32(), m12: m.b.to_f32(), m21: m.c.to_f32(), m22: m.d.to_f32(), dx: m.e.to_f32(), dy: m.f.to_f32() } }
+fn rect(r: host.win.picture.svg_path.Rect) -> win.D2D1_RECT_F { win.D2D1_RECT_F { left: r.x.to_f32(), top: r.y.to_f32(), right: r.right().to_f32(), bottom: r.bottom().to_f32() } }
+fn point(p: host.win.picture.svg_path.P) -> win.D2D1_POINT_2F { win.D2D1_POINT_2F { x: p.x.to_f32(), y: p.y.to_f32() } }
+fn color(k: host.win.picture.svg_read.Ink) -> win.D2D1_COLOR_F { win.D2D1_COLOR_F { r: k.r.to_f32(), g: k.g.to_f32(), b: k.b.to_f32(), a: std.f64.clamp(k.a, 0.0, 1.0).to_f32() } }
+fn endless() -> win.D2D1_RECT_F { win.D2D1_RECT_F { left: -std.f32.MAX, top: -std.f32.MAX, right: std.f32.MAX, bottom: std.f32.MAX } }
+/// How a bitmap's pixels are; `how` is `D2D1_BITMAP_OPTIONS_TARGET` or `…_NONE`.
+fn pixels(how: u32) -> win.D2D1_BITMAP_PROPERTIES1 {
+    win.D2D1_BITMAP_PROPERTIES1 { pixelFormat: win.D2D1_PIXEL_FORMAT { format: win.DXGI_FORMAT_B8G8R8A8_UNORM, alphaMode: win.D2D1_ALPHA_MODE_PREMULTIPLIED }, dpiX: 96.0, dpiY: 96.0, bitmapOptions: how }
+}
+fn of_pixels(dc: win.ID2D1DeviceContext) needs { host.win.All, std.Unsafe } { dc.SetTransform(matrix(host.win.picture.svg_path.M {})) }
+
+/// An outline as a geometry of Direct2D; empty when that fails.
+fn outlined(factory: win.ID2D1Factory, p: host.win.picture.svg_path.Path, even_odd: bool) -> win.Own<win.ID2D1Geometry> needs { host.win.All, std.Unsafe } {
+    let g = win.none<win.ID2D1PathGeometry>()
+    let k = win.none<win.ID2D1GeometrySink>()
+    defer k.release()
+    if factory.CreatePathGeometry(mut g) < 0 || g.it().Open(mut k) < 0 { g.release(); return win.none() }
+    let to = k.it()
+    to.SetFillMode(if even_odd { win.D2D1_FILL_MODE_ALTERNATE } else { win.D2D1_FILL_MODE_WINDING })
+    let open = false
+    let begun = host.win.picture.svg_path.P {}
+    let i: u64 = 0
+    for s in p.steps {
+        if s == .Move || s == .Close {
+            if open { to.EndFigure(if s == .Move { win.D2D1_FIGURE_END_OPEN } else { win.D2D1_FIGURE_END_CLOSED }) }
+            open = false
+            if s == .Move { begun = p.points[i]; i += 1 }
+            continue
+        }
+        // After a close it goes on from where that figure began.
+        if !open { to.BeginFigure(point(begun), win.D2D1_FIGURE_BEGIN_FILLED); open = true }
+        if s == .Line { to.AddLine(point(p.points[i])); i += 1 }
+        else { to.AddBezier(win.D2D1_BEZIER_SEGMENT { point1: point(p.points[i]), point2: point(p.points[i + 1]), point3: point(p.points[i + 2]) }); i += 3 }
+    }
+    if open { to.EndFigure(win.D2D1_FIGURE_END_OPEN) }
+    if to.Close() < 0 { g.release(); return win.none() }
+    win.owned(g.give())
+}
+fn Drawing.geometry(r: Drawing, p: host.win.picture.svg_path.Path, even_odd: bool) -> win.Own<win.ID2D1Geometry> needs { host.win.All, std.Unsafe } { outlined(win.ID2D1Factory { raw: r.factory.raw }, p, even_odd) }
+
+// ---- Aside
+
+/// A bitmap over a part of another, `at` in its pixels, drawn into as if it were that one: through `easy` until `done`.
+@derive(Copy) struct Aside { easy: Easy, bitmap: win.ID2D1Bitmap1, at: host.win.picture.svg_path.Rect, drawing: bool }
+
+/// `area` is in the units of `c`. None when there is no room for it, or nothing of it shows. `drop` it afterwards.
+fn Drawing.aside(mut r: Drawing, area: host.win.picture.svg_path.Rect, c: Easy) -> Option<Aside> needs { host.win.All, std.Unsafe } {
+    let .Some(at) = host.win.picture.svg_plan.aside_place(area, c.m, c.clip, r.layers) else { return .None }
+    let dc = win.none<win.ID2D1DeviceContext>()
+    if r.device.CreateDeviceContext(win.D2D1_DEVICE_CONTEXT_OPTIONS_NONE, mut dc) < 0 { dc.release(); return .None }
+    let b = win.none<win.ID2D1Bitmap1>()
+    if dc.it().CreateBitmap_2(win.D2D1_SIZE_U { width: at.w.to_u32(), height: at.h.to_u32() }, 0, 0, pixels(win.D2D1_BITMAP_OPTIONS_TARGET), mut b) < 0 { b.release(); dc.release(); return .None }
+    let to = win.ID2D1DeviceContext { raw: dc.give() }
+    let bitmap = win.ID2D1Bitmap1 { raw: b.give() }
+    to.SetTarget(win.ID2D1Image { raw: bitmap.raw })
+    to.BeginDraw()
+    let clear = win.cell(win.D2D1_COLOR_F {})
+    to.Clear(clear.at())
+    clear.release()
+    r.layers += at.w * at.h
+    .Some(Aside { easy: Easy { dc: to, m: host.win.picture.svg_path.then(c.m, host.win.picture.svg_path.moved(-at.x, -at.y)), clip: host.win.picture.svg_path.Rect { x: 0.0, y: 0.0, w: at.w, h: at.h } }, bitmap, at, drawing: true })
+}
+/// Ends the drawing into it. The bitmap, which goes with it, or none when something failed.
+fn Aside.done(mut a: Aside) -> win.ID2D1Bitmap1 needs { host.win.All, std.Unsafe } {
+    if a.drawing {
+        a.drawing = false
+        if a.easy.dc.EndDraw(0, 0) < 0 { win.let_loose(a.bitmap.raw); a.bitmap = win.ID2D1Bitmap1 { raw: 0 } }
+        a.easy.dc.SetTarget(win.ID2D1Image { raw: 0 })
+    }
+    a.bitmap
+}
+fn Drawing.drop(mut r: Drawing, a0: Aside) needs { host.win.All, std.Unsafe } {
+    let a = a0
+    let _ = a.done()
+    win.let_loose(a.bitmap.raw)
+    win.let_loose(a.easy.dc.raw)
+    r.layers -= a.at.w * a.at.h
+}
+
+// ---- What lies around
+
+/// What goes around what is drawn, in pixels: a clip through `clip_at`, whose box is null without one, and a mask that lies at `mask_at`.
+/// Who made them releases them.
+@derive(Copy) struct Wrap {
+    clip: win.ID2D1Geometry = win.ID2D1Geometry { raw: 0 }
+    clip_at: host.win.picture.svg_path.M = host.win.picture.svg_path.M {}
+    clip_box: host.win.picture.svg_path.Rect = host.win.picture.svg_path.Rect {}
+    mask: win.ID2D1Image = win.ID2D1Image { raw: 0 }
+    mask_at: host.win.picture.svg_path.Rect = host.win.picture.svg_path.Rect {}
+    opacity: f64 = 1.0
+    blend: Option<host.win.picture.svg_plan.Blend> = .None
+}
+/// The filter something is drawn through, for a node that covers `b` and looks as `s`.
+struct Filtered { by: host.win.picture.svg_plan.Filter = .Nothing, b: host.win.picture.svg_path.Rect = host.win.picture.svg_path.Rect {}, s: host.win.picture.svg_read.Look = host.win.picture.svg_read.Look {} }
+
+/// Opens the layers for what is moved by `by`, and says how many.
+fn Wrap.open(a: Wrap, dc: win.ID2D1DeviceContext, by: host.win.picture.svg_path.P) -> u32 needs { host.win.All, std.Unsafe } {
+    let open: u32 = 0
+    if a.clip.raw != 0 {
+        of_pixels(dc)
+        dc.PushLayer_2(win.D2D1_LAYER_PARAMETERS1 {
+            contentBounds: endless(), geometricMask: a.clip, maskAntialiasMode: win.D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, maskTransform: matrix(host.win.picture.svg_path.then(a.clip_at, host.win.picture.svg_path.moved(by.x, by.y))), opacity: 1.0
+        }, win.ID2D1Layer { raw: 0 })
+        open += 1
+    }
+    if a.mask.raw != 0 || a.opacity < 1.0 {
+        let brush = win.none<win.ID2D1ImageBrush>()
+        defer brush.release()
+        let at = host.win.picture.svg_path.moved(by.x, by.y).box(a.mask_at)
+        if a.mask.raw != 0 {
+            let how = win.cell(win.D2D1_BRUSH_PROPERTIES { opacity: 1.0, transform: matrix(host.win.picture.svg_path.moved(at.x, at.y)) })
+            let from = win.D2D1_RECT_F { left: 0.0, top: 0.0, right: a.mask_at.w.to_f32(), bottom: a.mask_at.h.to_f32() }
+            let _ = dc.CreateImageBrush(a.mask, win.D2D1_IMAGE_BRUSH_PROPERTIES { sourceRectangle: from, extendModeX: win.D2D1_EXTEND_MODE_CLAMP, extendModeY: win.D2D1_EXTEND_MODE_CLAMP, interpolationMode: win.D2D1_INTERPOLATION_MODE_LINEAR }, how.at(), mut brush)
+            how.release()
+        }
+        of_pixels(dc)
+        dc.PushLayer_2(win.D2D1_LAYER_PARAMETERS1 {
+            contentBounds: if a.mask.raw != 0 { rect(at) } else { endless() }, maskAntialiasMode: win.D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, maskTransform: matrix(host.win.picture.svg_path.M {}), opacity: a.opacity.to_f32()
+            opacityBrush: win.ID2D1Brush { raw: brush.it().raw }
+        }, win.ID2D1Layer { raw: 0 })
+        open += 1
+    }
+    open
+}
+fn shut(dc: win.ID2D1DeviceContext, open: u32) needs { host.win.All, std.Unsafe } { for _ in 0..open { dc.PopLayer() } }
+fn image(dc: win.ID2D1DeviceContext, i: win.ID2D1Image, at: host.win.picture.svg_path.P, fine: u32, how: u32) needs { host.win.All, std.Unsafe } {
+    let to = win.cell(point(at))
+    dc.DrawImage(i, to.at(), 0, fine, how)
+    to.release()
+}
+/// A bitmap as it is, over what is there.
+fn over(dc: win.ID2D1DeviceContext, b: win.ID2D1Bitmap1, at: host.win.picture.svg_path.P) needs { host.win.All, std.Unsafe } {
+    of_pixels(dc)
+    image(dc, win.ID2D1Image { raw: b.raw }, at, win.D2D1_INTERPOLATION_MODE_LINEAR, win.D2D1_COMPOSITE_MODE_SOURCE_OVER)
+}
+
+/// Draws `what` with what lies around it.
+fn Drawing.through(mut r: Drawing, f: host.win.picture.svg_read.File, c: Easy, a: Wrap, what: What, filter: Filtered) needs { host.win.All, std.Unsafe } {
+    let to = c
+    if !a.clip_box.null() { to.clip = host.win.picture.svg_path.shared(to.clip, a.clip_box) }
+    if a.mask.raw != 0 { to.clip = host.win.picture.svg_path.shared(to.clip, a.mask_at) }
+    if to.clip.null() { return }
+    if !f.blends {
+        let open = a.open(c.dc, host.win.picture.svg_path.P {})
+        r.filtered(f, to, what, filter)
+        shut(c.dc, open)
+        return
+    }
+    // Apart, and then put onto what is there.
+    if to.m.area() < 1e-12 { return }
+    let back = to.m.inverse()
+    let .Some(whole) = r.aside(back.box(to.clip), to) else { return }
+    r.filtered(f, whole.easy, what, filter)
+    if whole.done().raw != 0 { r.put(c, to, a, back, whole) }
+    r.drop(whole)
+}
+/// Puts what was drawn aside onto what is there, with what lies around it.
+fn Drawing.put(mut r: Drawing, c: Easy, to: Easy, a: Wrap, back: host.win.picture.svg_path.M, whole: Aside) needs { host.win.All, std.Unsafe } {
+    let at = host.win.picture.svg_path.P { x: whole.at.x, y: whole.at.y }
+    let .Some(blend) = a.blend else {
+        let open = a.open(c.dc, host.win.picture.svg_path.P {})
+        over(c.dc, whole.bitmap, at)
+        shut(c.dc, open)
+        return
+    }
+    let .Some(cut) = r.aside(back.box(whole.at), to) else { return }
+    let corner = host.win.picture.svg_path.P { x: cut.at.x, y: cut.at.y }
+    let open = a.open(cut.easy.dc, host.win.picture.svg_path.P { x: -corner.x, y: -corner.y })
+    over(cut.easy.dc, whole.bitmap, host.win.picture.svg_path.P { x: at.x - corner.x, y: at.y - corner.y })
+    shut(cut.easy.dc, open)
+    let top = cut.done()
+    if top.raw != 0 { mixed(c.dc, top, cut.at, blend) }
+    r.drop(cut)
+}
+/// Mixes a bitmap that lies at `at` with what is behind it.
+fn mixed(dc: win.ID2D1DeviceContext, top: win.ID2D1Bitmap1, at: host.win.picture.svg_path.Rect, blend: host.win.picture.svg_plan.Blend) needs { host.win.All, std.Unsafe } {
+    of_pixels(dc)
+    let corner = host.win.picture.svg_path.P { x: at.x, y: at.y }
+    let .Some(mode) = host.win.picture.svg_filter.mode(blend) else {
+        image(dc, win.ID2D1Image { raw: top.raw }, corner, win.D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR, win.D2D1_COMPOSITE_MODE_PLUS)
+        return
+    }
+    let behind = win.none<win.ID2D1Bitmap1>()
+    defer behind.release()
+    let mix = win.none<win.ID2D1Effect>()
+    defer mix.release()
+    let zero = win.cell(win.D2D1_POINT_2U {})
+    defer zero.release()
+    let from = win.cell(win.D2D1_RECT_U { left: at.x.to_u32(), top: at.y.to_u32(), right: at.right().to_u32(), bottom: at.bottom().to_u32() })
+    defer from.release()
+    if dc.CreateBitmap_2(win.D2D1_SIZE_U { width: at.w.to_u32(), height: at.h.to_u32() }, 0, 0, pixels(win.D2D1_BITMAP_OPTIONS_NONE), mut behind) < 0
+        || behind.it().CopyFromRenderTarget(zero.at(), win.ID2D1RenderTarget { raw: dc.raw }, from.at()) < 0 || dc.CreateEffect(win.CLSID_D2D1Blend, mut mix) < 0 {
+        image(dc, win.ID2D1Image { raw: top.raw }, corner, win.D2D1_INTERPOLATION_MODE_LINEAR, win.D2D1_COMPOSITE_MODE_SOURCE_OVER)
+        return
+    }
+    mix.it().SetInput(0, win.ID2D1Image { raw: behind.it().raw }, 1)
+    mix.it().SetInput(1, win.ID2D1Image { raw: top.raw }, 1)
+    host.win.picture.svg_filter.put_u32(mix.it(), win.D2D1_BLEND_PROP_MODE, mode)
+    let out = win.none<win.ID2D1Image>()
+    defer out.release()
+    mix.it().GetOutput(mut out)
+    image(dc, out.it(), corner, win.D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR, win.D2D1_COMPOSITE_MODE_BOUNDED_SOURCE_COPY)
+}
+
+/// Draws `what` as far as a rectangle goes.
+fn Drawing.within(mut r: Drawing, f: host.win.picture.svg_read.File, c: Easy, area: host.win.picture.svg_path.Rect, what: What) needs { host.win.All, std.Unsafe } {
+    let to = c
+    let all = c.m.box(area)
+    to.clip = host.win.picture.svg_path.shared(c.clip, all)
+    if to.clip.null() { return }
+    if !f.blends && c.m.level() {
+        c.dc.SetTransform(matrix(c.m))
+        c.dc.PushAxisAlignedClip(rect(area), win.D2D1_ANTIALIAS_MODE_PER_PRIMITIVE)
+        r.draw(f, to, what)
+        c.dc.PopAxisAlignedClip()
+        return
+    }
+    // All of it shows anyway.
+    if host.win.picture.svg_plan.covers(area, c.m, c.clip) { r.draw(f, to, what); return }
+    let g = win.none<win.ID2D1RectangleGeometry>()
+    defer g.release()
+    if r.factory.CreateRectangleGeometry(rect(area), mut g) < 0 { return }
+    r.through(f, c, Wrap { clip: win.ID2D1Geometry { raw: g.it().raw }, clip_at: c.m, clip_box: all }, what, Filtered {})
+}
+
+/// Joins two geometries, or cuts one with the other; the first as it is when that fails.
+fn Drawing.joined(r: Drawing, move p: win.Own<win.ID2D1Geometry>, q: win.ID2D1Geometry, how: u32, finest: f64) -> win.Own<win.ID2D1Geometry> needs { host.win.All, std.Unsafe } {
+    let g = win.none<win.ID2D1PathGeometry>()
+    let k = win.none<win.ID2D1GeometrySink>()
+    defer k.release()
+    if r.factory.CreatePathGeometry(mut g) < 0 || g.it().Open(mut k) < 0 { g.release(); return p }
+    let done = p.it().CombineWithGeometry(q, how, 0, finest.to_f32(), win.ID2D1SimplifiedGeometrySink { raw: k.it().raw }) >= 0
+    if k.it().Close() < 0 || !done { g.release(); return p }
+    p.release()
+    win.owned(g.give())
+}
+/// What clip path `n` leaves open, in the space of what it clips, which covers `b`; none when it cannot be followed. `finest` is how
+/// large a step of its curves may be there.
+fn Drawing.clip(mut r: Drawing, f: host.win.picture.svg_read.File, n: u64, b: host.win.picture.svg_path.Rect, finest: f64) -> win.Own<win.ID2D1Geometry> needs { host.win.All, std.Unsafe } {
+    if !r.walk.enter(.Some(n)) { return win.none() }
+    let all = win.none<win.ID2D1Geometry>()
+    let (s, m) = host.win.picture.svg_plan.clip_base(f, n, b)
+    for k in f.nodes[n].kids {
+        let .Some(piece) = r.piece(f, k, s, m) else { continue }
+        let g = r.geometry(piece.path, piece.even_odd)
+        if g.empty() { g.release(); continue }
+        if host.win.picture.svg_plan.wanted(f, k, "clip-path", "clipPath") is .Some(more) {
+            let own = r.bounds(f, k, s)
+            let q = r.clip(f, more, own, finest)
+            // It is told in the units of the shape.
+            let there = win.none<win.ID2D1TransformedGeometry>()
+            if !q.empty() && r.factory.CreateTransformedGeometry(q.it(), matrix(piece.at), mut there) >= 0 {
+                g = r.joined(move g, win.ID2D1Geometry { raw: there.it().raw }, win.D2D1_COMBINE_MODE_INTERSECT, finest)
+            }
+            there.release()
+            q.release()
+        }
+        if all.empty() { all.put(g.give()) } else {
+            all = r.joined(move all, g.it(), win.D2D1_COMBINE_MODE_UNION, finest)
+            g.release()
+        }
+    }
+    if !all.empty() {
+        if host.win.picture.svg_plan.wanted(f, n, "clip-path", "clipPath") is .Some(more) {
+            let q = r.clip(f, more, b, finest)
+            if !q.empty() { all = r.joined(move all, q.it(), win.D2D1_COMBINE_MODE_INTERSECT, finest) }
+            q.release()
+        }
+    }
+    if all.empty() {
+        let nothing = r.geometry(host.win.picture.svg_path.Path {}, false)
+        all.put(nothing.give())
+    }
+    r.walk.leave(n)
+    all
+}
+
+/// The image that lets through what mask `n` is bright in, which the caller releases, and where it lies; none when nothing is left to draw.
+fn Drawing.mask(mut r: Drawing, f: host.win.picture.svg_read.File, n: u64, b: host.win.picture.svg_path.Rect, s: host.win.picture.svg_read.Look, c: Easy) -> Option<(win.ID2D1Image, host.win.picture.svg_path.Rect)> needs { host.win.All, std.Unsafe } {
+    let .Some(area) = r.walk.mask_box(f, n, b, s) else { return .None }
+    let .Some(a) = r.aside(area, c) else { return .None }
+    if r.walk.enter(.Some(n)) {
+        let m = if f.nodes[n].get("maskContentUnits") == "objectBoundingBox" { host.win.picture.svg_path.into(b) } else { host.win.picture.svg_path.M {} }
+        let what = What.Kids { n, s: host.win.picture.svg_read.natural(f, .Some(n)), m, view: .None }
+        if host.win.picture.svg_plan.wanted(f, n, "mask", "mask") is .Some(also) {
+            if r.mask(f, also, b, s, a.easy) is .Some(more) {
+                r.through(f, a.easy, Wrap { mask: more.0, mask_at: more.1 }, what, Filtered {})
+                win.let_loose(more.0.raw)
+            }
+        } else { r.through(f, a.easy, Wrap {}, what, Filtered {}) }
+        r.walk.leave(n)
+    }
+    let drawn = a.done()
+    let out = if drawn.raw == 0 { win.ID2D1Image { raw: 0 } } else if f.nodes[n].get("mask-type") == "alpha" { win.held(drawn.raw); win.ID2D1Image { raw: drawn.raw } } else { bright(c.dc, drawn) }
+    r.drop(a)
+    if out.raw == 0 { .None } else { .Some((out, a.at)) }
+}
+/// How bright a bitmap is, as it stands there, becomes how much shows.
+fn bright(dc: win.ID2D1DeviceContext, drawn: win.ID2D1Bitmap1) -> win.ID2D1Image needs { host.win.All, std.Unsafe } {
+    let light = win.none<win.ID2D1Effect>()
+    defer light.release()
+    if dc.CreateEffect(win.CLSID_D2D1ColorMatrix, mut light) < 0 { return win.ID2D1Image { raw: 0 } }
+    let x: [f32; 20] = [0.0f32; 20]
+    x[3] = 0.2126; x[7] = 0.7152; x[11] = 0.0722
+    light.it().SetInput(0, win.ID2D1Image { raw: drawn.raw }, 1)
+    host.win.picture.svg_filter.put(light.it(), win.D2D1_COLORMATRIX_PROP_COLOR_MATRIX, x[..])
+    host.win.picture.svg_filter.put_u32(light.it(), win.D2D1_COLORMATRIX_PROP_ALPHA_MODE, win.D2D1_COLORMATRIX_ALPHA_MODE_STRAIGHT)
+    let out = win.none<win.ID2D1Image>()
+    light.it().GetOutput(mut out)
+    win.ID2D1Image { raw: out.give() }
+}
+
+/// Draws `what` through a filter, or as it is without one.
+fn Drawing.filtered(mut r: Drawing, f: host.win.picture.svg_read.File, c: Easy, what: What, filter: Filtered) needs { host.win.All, std.Unsafe } {
+    match filter.by {
+        .Nothing => r.draw(f, c, what)
+        .In(n) => r.filter(f, c, what, f, n, filter)
+        .Own(own) => r.filter(f, c, what, own, own.nodes[own.root].kids[0], filter)
+    }
+}
+/// Draws `what` into a bitmap and shows it as filter `n` of `from` leaves it. A filter with a step not known here is not used.
+fn Drawing.filter(mut r: Drawing, f: host.win.picture.svg_read.File, c: Easy, what: What, from: host.win.picture.svg_read.File, n: u64, filter: Filtered) needs { host.win.All, std.Unsafe } {
+    let (b, s) = (filter.b, filter.s)
+    let place: Option<Aside> = if host.win.picture.svg_plan.known(from, n, b) { r.aside(r.walk.filter_box(from, n, b, s), c) } else { .None }
+    let .Some(a) = place else { r.draw(f, c, what); return }
+    r.draw(f, a.easy, what)
+    let drawn = a.done()
+    let all = host.win.picture.svg_path.Rect { x: 0.0, y: 0.0, w: a.at.w, h: a.at.h }
+    if drawn.raw != 0 && r.aside(all, Easy { dc: c.dc, m: host.win.picture.svg_path.M {}, clip: all }) is .Some(place) {
+        let out = place
+        host.win.picture.svg_filter.draw(out.easy.dc, drawn, a.at.w, a.at.h, from, n, b, s, c.m)
+        let done = out.done()
+        if done.raw != 0 { over(c.dc, done, host.win.picture.svg_path.P { x: a.at.x, y: a.at.y }) }
+        r.drop(out)
+    }
+    r.drop(a)
+}
+
+// ---- Paints
+
+fn solid(k: host.win.picture.svg_read.Ink, c: Easy) -> win.Own<win.ID2D1Brush> needs { host.win.All, std.Unsafe } {
+    let b = win.none<win.ID2D1SolidColorBrush>()
+    let _ = c.dc.CreateSolidColorBrush(color(k), 0, mut b)
+    win.owned(b.give())
+}
+fn graded(g: host.win.picture.svg_plan.Gradient, c: Easy) -> win.Own<win.ID2D1Brush> needs { host.win.All, std.Unsafe } {
+    let stops: Vec<win.D2D1_GRADIENT_STOP> = []
+    for one in g.stops { stops.push(win.D2D1_GRADIENT_STOP { position: one.at.to_f32(), color: color(one.ink) }) }
+    let extend = match g.spread { .Pad => win.D2D1_EXTEND_MODE_CLAMP, .Reflect => win.D2D1_EXTEND_MODE_MIRROR, .Repeat => win.D2D1_EXTEND_MODE_WRAP }
+    let all = win.none<win.ID2D1GradientStopCollection1>()
+    defer all.release()
+    if c.dc.CreateGradientStopCollection_2(stops[..], stops.len().to_u32(), win.D2D1_COLOR_SPACE_SRGB, win.D2D1_COLOR_SPACE_SRGB, win.D2D1_BUFFER_PRECISION_8BPC_UNORM, extend, win.D2D1_COLOR_INTERPOLATION_MODE_STRAIGHT, mut all) < 0 { return win.none() }
+    let from = win.ID2D1GradientStopCollection { raw: all.it().raw }
+    let how = win.cell(win.D2D1_BRUSH_PROPERTIES { opacity: 1.0, transform: matrix(g.m) })
+    defer how.release()
+    if g.round {
+        let b = win.none<win.ID2D1RadialGradientBrush>()
+        let _ = c.dc.CreateRadialGradientBrush(win.D2D1_RADIAL_GRADIENT_BRUSH_PROPERTIES {
+            center: point(g.to), gradientOriginOffset: point(host.win.picture.svg_path.P { x: g.from.x - g.to.x, y: g.from.y - g.to.y }), radiusX: g.radius.to_f32(), radiusY: g.radius.to_f32()
+        }, how.at(), from, mut b)
+        return win.owned(b.give())
+    }
+    let b = win.none<win.ID2D1LinearGradientBrush>()
+    let _ = c.dc.CreateLinearGradientBrush(win.D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES { startPoint: point(g.from), endPoint: point(g.to) }, how.at(), from, mut b)
+    win.owned(b.give())
+}
+/// One cell of a pattern as a bitmap, as sharp as it shows, again and again.
+fn Drawing.pattern(mut r: Drawing, f: host.win.picture.svg_read.File, n: u64, o: f64, s: host.win.picture.svg_read.Look, b: host.win.picture.svg_path.Rect, c: Easy) -> win.Own<win.ID2D1Brush> needs { host.win.All, std.Unsafe } {
+    let .Some(t) = r.walk.tile(f, n, s, b, c.m) else { return win.none() }
+    let all = host.win.picture.svg_path.Rect { x: 0.0, y: 0.0, w: t.w, h: t.h }
+    let .Some(a) = r.aside(all, Easy { dc: c.dc, m: host.win.picture.svg_path.M {}, clip: all }) else { return win.none() }
+    if r.walk.enter(.Some(t.kids)) {
+        r.draw(f, a.easy, .Kids { n: t.kids, s: host.win.picture.svg_read.natural(f, .Some(t.kids)), m: t.inner, view: .Some(t.view) })
+        r.walk.leave(t.kids)
+    }
+    let brush = win.none<win.ID2D1BitmapBrush1>()
+    let cell = a.done()
+    if cell.raw != 0 {
+        let how = win.cell(win.D2D1_BITMAP_BRUSH_PROPERTIES1 { extendModeX: win.D2D1_EXTEND_MODE_WRAP, extendModeY: win.D2D1_EXTEND_MODE_WRAP, interpolationMode: win.D2D1_INTERPOLATION_MODE_LINEAR })
+        let place = win.cell(win.D2D1_BRUSH_PROPERTIES { opacity: o.to_f32(), transform: matrix(t.place) })
+        let _ = c.dc.CreateBitmapBrush_2(win.ID2D1Bitmap { raw: cell.raw }, how.at(), place.at(), mut brush)
+        how.release()
+        place.release()
+    }
+    r.drop(a)
+    win.owned(brush.give())
+}
+/// The brush of a paint; empty when nothing is drawn.
+fn Drawing.brush(mut r: Drawing, f: host.win.picture.svg_read.File, p: host.win.picture.svg_read.Paint, o: f64, s: host.win.picture.svg_read.Look, b: host.win.picture.svg_path.Rect, c: Easy) -> win.Own<win.ID2D1Brush> needs { host.win.All, std.Unsafe } {
+    match host.win.picture.svg_plan.brush_of(f, p, o, s) {
+        .Nothing => win.none()
+        .Solid(k) => solid(k, c)
+        .Pattern(n) => r.pattern(f, n, o, s, b, c)
+        .Gradient(n) => match r.walk.gradient(f, n, o, s, b) {
+            .None => win.none()
+            .Some(.Solid(k)) => solid(k, c)
+            .Some(.Graded(g)) => graded(g, c)
+        }
+    }
+}
+fn Drawing.fill(mut r: Drawing, f: host.win.picture.svg_read.File, p: host.win.picture.svg_path.Path, even_odd: bool, by: host.win.picture.svg_read.Paint, o: f64, s: host.win.picture.svg_read.Look, b: host.win.picture.svg_path.Rect, c: Easy) needs { host.win.All, std.Unsafe } {
+    if p.is_empty() { return }
+    let brush = r.brush(f, by, o, s, b, c)
+    defer brush.release()
+    if brush.empty() { return }
+    let g = r.geometry(p, even_odd)
+    defer g.release()
+    if g.empty() { return }
+    c.dc.SetTransform(matrix(c.m))
+    c.dc.FillGeometry(g.it(), brush.it(), win.ID2D1Brush { raw: 0 })
+}
+fn Drawing.stroke(mut r: Drawing, f: host.win.picture.svg_read.File, p: host.win.picture.svg_path.Path, n: u64, s: host.win.picture.svg_read.Look, b: host.win.picture.svg_path.Rect, c: Easy) needs { host.win.All, std.Unsafe } {
+    let .Some(pen) = r.walk.pen(f, n, s, p, c.m, r.base) else { return }
+    let brush = r.brush(f, s.stroke, s.stroke_opacity, s, b, c)
+    defer brush.release()
+    if brush.empty() { return }
+    c.dc.SetTransform(matrix(pen.m))
+    if !pen.dots.is_empty() {
+        let g = r.geometry(pen.dots, false)
+        if !g.empty() { c.dc.FillGeometry(g.it(), brush.it(), win.ID2D1Brush { raw: 0 }) }
+        g.release()
+    }
+    if pen.path.is_empty() { return }
+    let g = r.geometry(pen.path, false)
+    defer g.release()
+    if g.empty() { return }
+    let dashes: Vec<f32> = []
+    for d in pen.dashes { dashes.push(d.to_f32()) }
+    let cap = match s.cap { .Flat => win.D2D1_CAP_STYLE_FLAT, .Round => win.D2D1_CAP_STYLE_ROUND, .Square => win.D2D1_CAP_STYLE_SQUARE }
+    let join = match s.join { .Miter => win.D2D1_LINE_JOIN_MITER_OR_BEVEL, .Round => win.D2D1_LINE_JOIN_ROUND, .Bevel => win.D2D1_LINE_JOIN_BEVEL }
+    let how = win.D2D1_STROKE_STYLE_PROPERTIES1 {
+        startCap: cap, endCap: cap, dashCap: cap, lineJoin: join, miterLimit: s.miter.to_f32(), dashOffset: pen.dash_at.to_f32()
+        dashStyle: if dashes.is_empty() { win.D2D1_DASH_STYLE_SOLID } else { win.D2D1_DASH_STYLE_CUSTOM }
+    }
+    let style = win.none<win.ID2D1StrokeStyle1>()
+    defer style.release()
+    let _ = r.factory.CreateStrokeStyle_2(how, if dashes.is_empty() { .None } else { .Some(dashes[..]) }, dashes.len().to_u32(), mut style)
+    c.dc.DrawGeometry(g.it(), brush.it(), pen.width.to_f32(), win.ID2D1StrokeStyle { raw: style.it().raw })
+}
+
+// ---- Nodes
+
+fn Drawing.draw(mut r: Drawing, f: host.win.picture.svg_read.File, c: Easy, what: What) needs { host.win.All, std.Unsafe } {
+    match what {
+        .Kids { n, s, m, view } => {
+            let was = r.walk.view
+            r.walk.view = view ?? was
+            r.kids(f, n, s, Easy { m: host.win.picture.svg_path.then(m, c.m), ..c })
+            r.walk.view = was
+        }
+        .Body { n, s } => r.body(f, n, s, c)
+        .Picture { it, m, w, h, how } => {
+            c.dc.SetTransform(matrix(host.win.picture.svg_path.then(m, c.m)))
+            let all = win.cell(win.D2D1_RECT_F { left: 0.0, top: 0.0, right: w.to_f32(), bottom: h.to_f32() })
+            c.dc.DrawBitmap_2(win.ID2D1Bitmap { raw: it.raw }, all.at(), 1.0, how, 0, 0)
+            all.release()
+        }
+    }
+}
+fn Drawing.kids(mut r: Drawing, f: host.win.picture.svg_read.File, n: u64, s: host.win.picture.svg_read.Look, c: Easy) needs { host.win.All, std.Unsafe } {
+    if r.walk.deep >= host.win.picture.svg_read.MOST_DEEP { return }
+    r.walk.deep += 1
+    for k in f.nodes[n].kids {
+        if r.walk.visits > host.win.picture.svg_plan.MOST_VISITS { break }
+        if !f.nodes[k].tag.is_empty() { r.one(f, k, s, c) }
+    }
+    r.walk.deep -= 1
+}
+fn Drawing.one(mut r: Drawing, f: host.win.picture.svg_read.File, n: u64, up: host.win.picture.svg_read.Look, c: Easy) needs { host.win.All, std.Unsafe } {
+    if !r.walk.step() || host.win.picture.svg_plan.skipped(f.nodes[n].tag) || f.nodes[n].get("display") == "none" { return }
+    let s = host.win.picture.svg_read.inside(f, up, n)
+    r.node(f, n, s, if f.nodes[n].has("transform") { Easy { m: host.win.picture.svg_path.then(host.win.picture.svg_path.transform_of(f.nodes[n].get("transform")), c.m), ..c } } else { c }, .Body { n, s }, true)
+}
+/// What goes for every node: its clip, mask, opacity, blending and, when `soft`, filter, around `what`.
+fn Drawing.node(mut r: Drawing, f: host.win.picture.svg_read.File, n: u64, s: host.win.picture.svg_read.Look, c: Easy, what: What, soft: bool) needs { host.win.All, std.Unsafe } {
+    let .Some(a) = r.around(f, n, s, c.m, soft) else { return }
+    if a.bare() { r.draw(f, c, what); return }
+    let w = Wrap { opacity: a.opacity, blend: a.blend }
+    let clip = if a.clip is .Some(by) { r.clip(f, by, a.b, 0.1 / c.m.area().sqrt()) } else { win.none() }
+    defer clip.release()
+    if !clip.empty() {
+        let open = win.D2D1_RECT_F {}
+        let m = win.cell(matrix(c.m))
+        let hr = clip.it().GetBounds(m.at(), mut open)
+        m.release()
+        // Nothing left open: nothing shows.
+        if hr < 0 || !(open.right > open.left) || !(open.bottom > open.top) { return }
+        w.clip = clip.it()
+        w.clip_at = c.m
+        w.clip_box = host.win.picture.svg_path.Rect { x: open.left.to_f64(), y: open.top.to_f64(), w: (open.right - open.left).to_f64(), h: (open.bottom - open.top).to_f64() }
+    }
+    if a.mask is .Some(by) {
+        let .Some(m) = r.mask(f, by, a.b, s, c) else { return }
+        w.mask = m.0
+        w.mask_at = m.1
+    }
+    r.through(f, c, w, what, Filtered { b: a.b, s, by: a.filter })
+    win.let_loose(w.mask.raw)
+}
+fn Drawing.body(mut r: Drawing, f: host.win.picture.svg_read.File, n: u64, s: host.win.picture.svg_read.Look, c: Easy) needs { host.win.All, std.Unsafe } {
+    let node = f.nodes[n]
+    if node.is("g") || node.is("a") { r.kids(f, n, s, c); return }
+    if node.is("use") {
+        let to = host.win.picture.svg_plan.href(f, n)
+        if !r.walk.enter(to) { return }
+        let k = to ?? 0
+        let there = r.moved(node, s, c)
+        if f.nodes[k].is("symbol") || f.nodes[k].is("svg") { r.nested(f, k, host.win.picture.svg_read.inside(f, s, k), node.get("width"), node.get("height"), there) } else { r.one(f, k, s, there) }
+        r.walk.leave(k)
+        return
+    }
+    if node.is("svg") { r.nested(f, n, s, "", "", r.moved(node, s, c)); return }
+    if node.is("switch") {
+        if host.win.picture.svg_plan.chosen(f, n) is .Some(k) {
+            r.walk.deep += 1
+            r.one(f, k, s, c)
+            r.walk.deep -= 1
+        }
+        return
+    }
+    if node.is("image") { if !s.hidden { r.picture(f, n, s, c) }; return }
+    if node.is("text") { r.words(f, n, s, c); return }
+    if s.hidden { return }
+    let .Some(p) = r.walk.shape(f, n, s, { mut _w, _n, _s => host.win.picture.svg_path.Path {} }) else { return }
+    let b = p.bounds()
+    if s.stroke_first { r.stroke(f, p, n, s, b, c) }
+    if !node.is("line") { r.fill(f, p, s.even_odd, s.fill, s.fill_opacity, s, b, c) }
+    if !s.stroke_first { r.stroke(f, p, n, s, b, c) }
+    let some = s.marker_start.to > s.marker_start.from || s.marker_mid.to > s.marker_mid.from || s.marker_end.to > s.marker_end.from
+    if some && (node.is("line") || node.is("path") || node.is("polyline") || node.is("polygon")) { r.markers(f, p, s, c) }
+}
+/// From where `x` and `y` of a node put it.
+fn Drawing.moved(r: Drawing, node: host.win.picture.svg_read.Node, s: host.win.picture.svg_read.Look, c: Easy) -> Easy { Easy { m: host.win.picture.svg_path.then(host.win.picture.svg_path.moved(r.walk.x(node, "x", s, 0.0), r.walk.y(node, "y", s, 0.0)), c.m), ..c } }
+
+fn Drawing.words(mut r: Drawing, f: host.win.picture.svg_read.File, n: u64, s: host.win.picture.svg_read.Look, c: Easy) needs { host.win.All, std.Unsafe } {
+    let all = r.fonts.line(mut r.walk, f, n, s)
+    for one in all.sets {
+        let t = one.look
+        if t.hidden { continue }
+        if t.stroke_first { r.stroke(f, one.path, n, t, all.bounds, c) }
+        r.fill(f, one.path, false, t.fill, t.fill_opacity, t, all.bounds, c)
+        if !t.stroke_first { r.stroke(f, one.path, n, t, all.bounds, c) }
+        for l in one.colored { r.fill(f, l.path, false, if l.plain { t.fill } else { host.win.picture.svg_read.Paint { kind: .Flat, ink: l.ink } }, t.fill_opacity, t, all.bounds, c) }
+    }
+}
+/// A nested picture, or a symbol where `use` puts it, as large as `wide` and `high` say, or as it says itself.
+fn Drawing.nested(mut r: Drawing, f: host.win.picture.svg_read.File, n: u64, s: host.win.picture.svg_read.Look, wide: [u8], high: [u8], c: Easy) needs { host.win.All, std.Unsafe } {
+    let .Some(t) = r.walk.nest(f, n, s, wide, high) else { return }
+    let what = What.Kids { n, s, m: t.inner, view: .Some(t.view) }
+    if t.clip { r.within(f, c, t.r, what) } else { r.draw(f, c, what) }
+}
+fn Drawing.markers(mut r: Drawing, f: host.win.picture.svg_read.File, p: host.win.picture.svg_path.Path, s: host.win.picture.svg_read.Look, c: Easy) needs { host.win.All, std.Unsafe } {
+    let all = host.win.picture.svg_path.bends(p)
+    for i in 0..all.len() {
+        let .Some(t) = r.walk.mark(f, s, all, i) else { continue }
+        if !r.walk.enter(.Some(t.node)) { continue }
+        if t.shows {
+            let to = Easy { m: host.win.picture.svg_path.then(t.m, c.m), ..c }
+            let what = What.Kids { n: t.node, s: t.look, m: t.inner, view: .None }
+            if t.clip { r.within(f, to, t.r, what) } else { r.draw(f, to, what) }
+        }
+        r.walk.leave(t.node)
+    }
+}
+
+/// The pixels of an `image` node, read when it is first drawn; 0 for one that cannot be read. What lies elsewhere is not loaded.
+fn Drawing.pixels(mut r: Drawing, f: host.win.picture.svg_read.File, n: u64) -> host.HeldPixels needs { host.win.All, std.Unsafe } {
+    if r.pictures.contains(n) { return r.pictures.get(n) ?? host.HeldPixels { raw: 0 } }
+    let h: [u8] = f.nodes[n].get("href")
+    let it = if host.win.picture.svg_plan.picture_data(h) is .Some(at) { host.C.VeinPixelsRead(host.win.picture.hash.unbase64(h[at..])) } else { host.HeldPixels { raw: 0 } }
+    r.pictures.insert(n, it)
+    if it.raw != 0 { r.read.push(it) }
+    it
+}
+fn Drawing.picture(mut r: Drawing, f: host.win.picture.svg_read.File, n: u64, s: host.win.picture.svg_read.Look, c: Easy) needs { host.win.All, std.Unsafe } {
+    let p = r.pixels(f, n)
+    if p.raw == 0 { return }
+    let (w, h): (u32, u32) = (0, 0)
+    let bits = host.C.VeinPixelsAt(p, mut w, mut h)
+    let .Some(at) = r.walk.placed(f, n, s, w.to_f64(), h.to_f64()) else { return }
+    let b = win.none<win.ID2D1Bitmap1>()
+    defer b.release()
+    if c.dc.CreateBitmap_2(win.D2D1_SIZE_U { width: w, height: h }, bits, w * 4, pixels(win.D2D1_BITMAP_OPTIONS_NONE), mut b) < 0 { return }
+    let how = if at.sharp { win.D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR } else { win.D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC }
+    r.within(f, c, at.r, .Picture { it: b.it(), m: at.m, w: w.to_f64(), h: h.to_f64(), how })
+}
