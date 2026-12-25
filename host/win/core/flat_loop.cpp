@@ -13,20 +13,6 @@ void onFacet(uint32_t id, FacetFn fn) {
 void onKind(uint32_t kind, MakeFn make) {
     VeinOnKindHeld(kind, [](uint32_t slot, uint32_t parent, void *f) { return (*static_cast<MakeFn *>(f))(slot, parent); }, new MakeFn(std::move(make)));
 }
-void onNative(std::string_view name, std::function<Node *()> make, SizeFn size) {
-    struct Both { std::function<Node *()> make; SizeFn size; };
-    const bool sized = bool(size);
-    VeinOnNativeHeld(name.data(), name.size(), [](void *f) { return static_cast<Both *>(f)->make(); },
-                     sized ? [](plain::Reader r, float w, void *f) { return plain::of(static_cast<Both *>(f)->size(r, w)); } : nullptr, new Both{std::move(make), std::move(size)});
-}
-void onVerb(std::string_view name, std::function<void(const std::vector<std::string> &)> fn) {
-    VeinOnVerbHeld(name.data(), name.size(), [](plain::Reader words, void *f) {
-        Reader r = words;
-        std::vector<std::string> all;
-        for (uint32_t n = r.u32(); n && r.at < r.end; n--) all.emplace_back(r.str());
-        (*static_cast<std::function<void(const std::vector<std::string> &)> *>(f))(all);
-    }, new std::function<void(const std::vector<std::string> &)>(std::move(fn)));
-}
 void onCall(std::string_view name, CallFn fn) {
     VeinOnCallHeld(name.data(), name.size(), [](uint32_t request, plain::Reader r, void *f) { (*static_cast<CallFn *>(f))(request, r); }, new CallFn(std::move(fn)));
 }
@@ -64,25 +50,4 @@ Node *Ref::get() const { return id ? VeinRef(slot, id) : nullptr; }
 bool Node::live() const { return VeinNodeLive(this); }
 void putIn(Node *n, Node *to) { VeinPutIn(n, to); }
 void putAway(Node *n) { VeinPutAway(n); }
-
-// ---- What a node has of C++'s own, for as long as `Node` is a class of it
-
-bool Node::leaves() { return parent && hooks().leaves && hooks().leaves(*this); }
-void Node::decorate(Extra *d) {
-    auto *one = dynamic_cast<Decor *>(d);
-    if (one && std::find(decors.begin(), decors.end(), one) == decors.end()) decors.push_back(one);
-    redraw();
-}
-void Node::undecorate(Extra *d) {
-    auto *one = dynamic_cast<Decor *>(d);
-    decors.erase(std::remove(decors.begin(), decors.end(), one), decors.end());
-    redraw();
-}
-}
-
-using namespace vein;
-
-extern "C" {
-void VeinNodeDelete(Node *n) { delete n; }
-void VeinExtrasGone(Node *n) { for (size_t i = 0; i < n->extras.size(); i++) n->extras[i].second->gone(*n); }
 }

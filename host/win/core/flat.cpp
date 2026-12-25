@@ -1,6 +1,8 @@
 // host.h for the host's Blood: what ../blood.h declares, a line each. flat_access.cpp has what assistive technology and the
-// menus of texts ask of a node.
+// menus of texts ask of a node. And what a node is in C++ for as long as `Node` is a class: its constructor and destructor, the
+// bodies of its own virtual methods, its extras and decorations.
 #include "../blood.h"
+#include "core.h"
 
 using namespace vein;
 
@@ -31,6 +33,15 @@ LIES(Draw, dc, 0); LIES(Draw, window, 8); LIES(Draw, scale, 16); LIES(Draw, opac
 LIES(Draw, picture, 48); LIES(Draw, paper, 49); LIES(Draw, sheet, 52); LIES(Draw, layers, 56);
 LIES(Key, vk, 0); LIES(Key, scan, 4); LIES(Key, down, 8); LIES(Key, repeat, 9); LIES(Key, mods, 12);
 
+namespace vein {
+extern "C" {
+// Exports of node.blood that only the methods of `Node` below call.
+void VeinNodeSetFrame(Node *n, plain::Rect r, bool animate);
+void VeinNodeSetPaint(Node *n, const VeinPaint *p);
+bool VeinNodeHits(Node *n, plain::Point p);
+}
+}
+
 namespace {
 thread_local std::string lent;
 plain::Reader readerOf(std::string_view s) { return {(const uint8_t *)s.data(), (const uint8_t *)s.data() + s.size()}; }
@@ -51,6 +62,7 @@ struct BloodExtra final : Extra {
     explicit BloodExtra(IUnknown *d) : data(d) {}
     const Com<IUnknown> data;
 };
+/// Every `Decor` is one of these: `VeinNodeDecorAt` counts on that.
 struct BloodDecor final : Decor {
     explicit BloodDecor(DecorCalls *c) : calls(c) {}
     const Com<DecorCalls> calls;
@@ -130,13 +142,39 @@ struct PlainDecor final : Standing<DecorCalls> {
 }
 
 namespace vein {
+// ---- What a node has of C++'s own, for as long as `Node` is a class of it
+
+static uint64_t lastId;
+Node::Node() : id(++lastId) { paint.opacity = 1; }
+Node::~Node() {
+    if (last.known) VeinPaintEnds(this);
+    VeinNodeForgotten(this);
+}
+void Node::setFrame(Rect r, bool animate) { VeinNodeSetFrame(this, plain::of(r), animate); }
+void Node::setPaint(const VeinPaint &p) { VeinNodeSetPaint(this, &p); }
+bool Node::hits(Point p) { return VeinNodeHits(this, plain::of(p)); }
+bool Node::leaves() { return parent && hooks().leaves && hooks().leaves(*this); }
+void Node::redraw() { if (Window *w = window()) w->redraw(*this); }
+void Node::decorate(Extra *d) {
+    auto *one = dynamic_cast<Decor *>(d);
+    if (one && std::find(decors.begin(), decors.end(), one) == decors.end()) decors.push_back(one);
+    redraw();
+}
+void Node::undecorate(Extra *d) {
+    auto *one = dynamic_cast<Decor *>(d);
+    decors.erase(std::remove(decors.begin(), decors.end(), one), decors.end());
+    redraw();
+}
+
 plain::Reader lend(std::string bytes) { lent = std::move(bytes); return readerOf(lent); }
 plain::Reader lend(const std::vector<std::string> &all) { return lend(listed(all).b); }
 
 extern "C" {
 
-// ---- Nodes made in Blood
+// ---- Nodes made in Blood, and those of no kind of their own: `new_node` and `free_node` of node.blood
 
+Node *VeinNodeNew() { return new Node; }
+void VeinNodeDelete(Node *n) { delete n; }
 NodeCalls *VeinNodeCalls(Node *n) { auto *b = dynamic_cast<BloodNode *>(n); return b ? b->calls.Get() : nullptr; }
 NodeCalls *VeinPlainNode() { static Methods<true> all; return &all; }
 NodeCalls *VeinAnyNode() { static Methods<false> all; return &all; }
@@ -155,6 +193,17 @@ DecorCalls *VeinNodeDecor(Node *n, uint64_t key) { auto *e = static_cast<BloodDe
 void VeinNodeSetDecor(Node *n, uint64_t key, DecorCalls *calls) {
     setExtra(n, key, calls ? std::make_unique<BloodDecor>(calls) : nullptr);
     if (calls) n->decorate(extraOf(n, key));
+}
+void VeinExtrasGone(Node *n) { for (size_t i = 0; i < n->extras.size(); i++) n->extras[i].second->gone(*n); }
+DecorCalls *VeinNodeDecorAt(const Node *n, uint32_t i) { return i < n->decors.size() ? static_cast<BloodDecor *>(n->decors[i])->calls.Get() : nullptr; }
+void VeinNodeDrawsDecor(Node *n, uint64_t key, bool on) {
+    auto *one = dynamic_cast<Decor *>(extraOf(n, key));
+    if (!one) return;
+    auto &all = n->decors;
+    if (on == (std::find(all.begin(), all.end(), one) != all.end())) return;
+    if (!on) { n->undecorate(one); return; }
+    n->decorate(one);
+    std::rotate(all.begin(), all.end() - 1, all.end());
 }
 bool VeinNodeLit(Node *n, VeinColor *words, VeinColor *on) { auto *l = n->get<Lit>(); if (l) { *words = l->words; *on = l->on; } return l; }
 void VeinNodeSetLit(Node *n, VeinColor words, VeinColor on) { auto &l = n->ensure<Lit>(); l.words = words; l.on = on; }

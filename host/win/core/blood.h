@@ -28,14 +28,7 @@ bool VeinQuitting();
 /// The app's first window, null before it is there.
 Window *VeinMainWindow();
 
-// ---- loop.blood. First what it asks of the C++
-
-/// The end of any node, once node.blood let go of its children's list; `VeinNodeNew` is below, for windows.
-void VeinNodeDelete(Node *n);
-/// Tells what the parts keep on a node that it leaves.
-void VeinExtrasGone(Node *n);
-
-// And what others ask of it.
+// ---- loop.blood
 
 /// A node without a slot that is destroyed is found no more.
 void VeinNodeForgotten(const Node *n);
@@ -46,10 +39,7 @@ void VeinOnFacetHeld(uint32_t id, void (*f)(uint32_t slot, Node *n, plain::Reade
 void VeinOnKindHeld(uint32_t kind, Node *(*make)(uint32_t slot, uint32_t parent, void *data), void *data);
 void VeinOnCallHeld(const char *name, uint64_t length, void (*f)(uint32_t request, plain::Reader args, void *data), void *data);
 void VeinOnSourceHeld(const char *name, uint64_t length, IUnknown *(*start)(uint32_t slot, plain::Reader args, void *data), void (*stop)(IUnknown *data), void *data);
-/// `make` and `size` get the same `data`; `size` may be null. `words` is a list, the verb first.
-void VeinOnNativeHeld(const char *name, uint64_t length, Node *(*make)(void *data), plain::Size (*size)(plain::Reader args, float maxW, void *data), void *data);
-void VeinOnVerbHeld(const char *name, uint64_t length, void (*f)(plain::Reader words, void *data), void *data);
-/// Does the verb of a script that was registered with `onVerb` or `host.on_verb`; false when none has that name. `words` is a list, the verb first.
+/// Does the verb of a script that was registered with `host.on_verb`; false when none has that name. `words` is a list, the verb first.
 bool VeinScriptVerb(const uint8_t *words, uint64_t length);
 /// `vein dev` puts itself between the host and the app's code, which without it is called as it is. `send` and `take` answer ~0 when the
 /// app cannot go on. `now` is the code that knows a job which is asked for now, and `work` that code at work with one, on any thread: what
@@ -80,14 +70,6 @@ void VeinTitleBarsFollow();
 Key *VeinKeyNew(uint32_t vk, uint32_t scan, bool down, bool repeat, uint32_t mods, const char *chord, uint64_t length);
 void VeinKeyFree(Key *k);
 
-// ---- paint.blood
-
-/// Its decorations: how many; how far around it the farthest reads what lies below, -1 for none; whether one draws over
-/// `part` (its own points) last.
-uint32_t VeinDecorCount(const Node *n);
-float VeinDecorsRead(Node *n);
-bool VeinDecorsTop(Node *n, const Rect *part);
-
 // ---- window.blood
 
 /// The C++ object that a window of the core's is for as long as `Window` of host.h is a class, `Win` of core.h: it holds the
@@ -96,8 +78,6 @@ Window *VeinWinShell(uint64_t state);
 void VeinWinShellFree(Window *w);
 /// `Window::redraw(Node &)`: what `n` covers draws again. The other methods of `Window` are in ../blood.h.
 void VeinWindowRedrawNode(Window *w, Node *n);
-/// A node of no kind of its own: the content of a window, the page of a view's window.
-Node *VeinNodeNew();
 /// Whether anybody answers WM_GETOBJECT. Where nobody does, Windows does.
 bool VeinObjectHeard();
 
@@ -108,19 +88,9 @@ bool VeinObjectHeard();
 struct DrawGiven { ID2D1DeviceContext *dc; Window *window; float scale, opacity; D2D1_MATRIX_3X2_F at; bool picture, paper; int32_t sheet, layers; };
 /// How a node looks now (`shown` of node.blood): its colors and border, its opacity and scale, and its ring.
 struct NodeShown { D2D1_COLOR_F bg, border; float width, opacity, scale, ringWidth; VeinColor ringColor; uint32_t ringLine; float ringGap; };
-/// What a decoration is asked to do, in the order it is asked.
-enum { DECOR_PUSH, DECOR_UNDER, DECOR_FILL, DECOR_FILLED, DECOR_OVER, DECOR_EDGE, DECOR_POP };
-
-/// The decorations of a node in the order they draw, there until they change; and what one of them does, DECOR_*. True where
-/// `fill` or `edge` drew by itself.
-Decor *const *VeinNodeDecors(const Node *n, uint32_t *count);
-bool VeinDecorDoes(Decor *decor, uint32_t what, Node *n, Draw *d);
-float VeinDecorReach(Decor *decor, Node *n);
 
 // ---- node.blood
 
-/// Whether a decoration leaves `p`, a point of the node's own, to be met: a cut or a hole answers no.
-bool VeinDecorReaches(Decor *decor, Node *n, plain::Point p);
 /// Calls `f(n, data)`: a function `bool (*)(Node *, IUnknown *)` that C++ handed over with its data, kept as a number.
 bool VeinRunWanted(uint64_t f, Node *n, IUnknown *data);
 }

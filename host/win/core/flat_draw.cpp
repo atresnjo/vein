@@ -28,23 +28,6 @@ Gfx const *VeinGfx();
 
 using namespace vein;
 
-extern "C" {
-Decor *const *VeinNodeDecors(const Node *n, uint32_t *count) { *count = uint32_t(n->decors.size()); return n->decors.data(); }
-bool VeinDecorDoes(Decor *decor, uint32_t what, Node *n, Draw *d) {
-    switch (what) {
-        case DECOR_PUSH: decor->push(*d, *n); return false;
-        case DECOR_UNDER: decor->under(*d, *n); return false;
-        case DECOR_FILL: return decor->fill(*d, *n);
-        case DECOR_FILLED: decor->filled(*d, *n); return false;
-        case DECOR_OVER: decor->over(*d, *n); return false;
-        case DECOR_EDGE: return decor->edge(*d, *n);
-        case DECOR_POP: decor->pop(*d, *n); return false;
-    }
-    return false;
-}
-float VeinDecorReach(Decor *decor, Node *n) { return decor->reach(*n); }
-}
-
 namespace vein {
 const Gfx &gfx() { return *VeinGfx(); }
 ID2D1SolidColorBrush *brush(D2D1_COLOR_F c) { return VeinBrush(&c); }

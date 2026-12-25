@@ -22,7 +22,6 @@ using namespace vein;
 extern "C" {
 Window *VeinWinShell(uint64_t state) { return new Win(state); }
 void VeinWinShellFree(Window *w) { delete static_cast<Win *>(w); }
-Node *VeinNodeNew() { return new Node; }
 bool VeinObjectHeard() { return bool(hooks().object); }
 }
 
