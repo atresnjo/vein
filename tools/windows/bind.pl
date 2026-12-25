@@ -660,7 +660,7 @@ sub write_made {
   if ($hears && winrt($r) && !grep { $_->{name} eq 'IInspectable' } chain($r)) {
     my @a = map { "a$_" } 0 .. $#{$hears->{in}};
     $text{code}{$n} = "    fn $n(f: (" . join(', ', $n, @{$hears->{in}}) . ") -> i32) -> u64 = \"vein_function\";\n";
-    $t .= "\@inline pub fn $n.of<T: std.Copy>(move state: T, f: (" . join(', ', 'T', @{$hears->{in}}) . ") -> ()) -> Own<$n> needs { Rt, Basis, Code, std.Unsafe } { delegate<$n, T>(Code.$n({ " . join(', ', 'me', @a) . " => { f(" . join(', ', 'delegate_state<T>(me.raw)', @a) . "); 0 } }), move state) }\n";
+    $t .= "\@inline pub fn $n.of<T: std.Copy + ${P}Held>(move state: T, f: (" . join(', ', 'T', @{$hears->{in}}) . ") -> ()) -> Own<$n> needs { Rt, Basis, Code, std.Unsafe } { delegate<$n, T>(Code.$n({ " . join(', ', 'me', @a) . " => { f(" . join(', ', 'delegate_state<T>(me.raw)', @a) . "); 0 } }), move state) }\n";
   }
   $text{made}{$n} = $t;
 }
@@ -901,7 +901,7 @@ sub windows {
   finish();
   probe();
   finish();
-  for (@order) { my ($k, $n, $r) = @$_; $k eq 'struct' ? write_struct($r, $n) : $k eq 'iface' ? write_iface($r) : $k eq 'handle' ? ($text{handles}{$n} = "\@derive(Copy, Eq) \@repr(transparent) pub struct $n { pub raw: u64 }\n") : 0 }
+  for (@order) { my ($k, $n, $r) = @$_; $k eq 'struct' ? write_struct($r, $n) : $k eq 'iface' ? write_iface($r) : $k eq 'handle' ? ($text{handles}{$n} = "\@derive(Copy, Eq, ${P}Held) \@repr(transparent) pub struct $n { pub raw: u64 }\n") : 0 }
   write_made($_) for values %made;
   for my $n (sort keys %outs) { my $b = $outs{$n};
     $text{outs}{$n} = "\@derive(Copy, Eq) \@repr(transparent) pub struct $n { pub raw: u64 }\npub fn $n.set(o: $n, v: $b) needs { std.Unsafe } { ${P}set_at<$b>(o.raw, v) }\npub fn $n.get(o: $n) -> $b needs { ${P}Rt, std.Unsafe } { ${P}get_at<$b>(o.raw) }\n" }

@@ -7,6 +7,10 @@
 
 **Changed since the first draft:**
 
+- **Every type a state is made of says what it holds: `@derive(Copy, win.Held)`**, on the `T` of a `win.Kind`, `win.Fixed`, `host.Side`, `win.List`,
+  `win.Table`, of `later`, `work` and `after`, and on the structs and enums inside that have a `win.Strong`, a `win.Text` or a list. Where it lacks, the
+  build stops and names the type. A generic function that takes a state has `T: std.Copy + win.Held`. In return a `win.Strong` may be inside an `Option` or
+  another enum. See "A state holds objects".
 - **`crash.cpp` and `crash.h` are the only C++ in `host/win`.** `host.h` and every `blood.h` are gone, and no header is read for the host. Its structs and
   numbers are in `host/win/types.blood`, with the names they had. **There is no `host.C` any more.** What was `host.C.VeinX(…)` is a function of
   its file, called by its name. Where they went:
@@ -213,6 +217,11 @@ fn drawn(target: win.ID2D1RenderTarget) needs { host.win.All, std.Unsafe } fails
 the old one is let go at once. So what you took out of a state with `get()` may be gone after an edit of it; `win.own(s.x.get())`
 where you need it longer. The same goes for a `win.Text` or an item of a `win.List`: read it before you take it out of the state or the list.
 
+What a state holds comes from its type: `@derive(Copy, win.Held)` writes a function that goes through the fields, and of an enum only through those of
+the variant that is set. So a `win.Strong` may be in an `Option`, an enum, a tuple, an array or a struct in there. The structs and enums inside need the derive
+too when they hold something; those of numbers alone, without an `Option`, do not. Without it the build stops with "no impl of `win.Held` for …". An interface as such, a
+`win.IUnknown` in a field, is an address that nothing counts.
+
 **Release only after the state is stored.** Until then a `win.strong` is an address and nothing more, and what nobody else holds is gone
 with the `release`, also with a `defer` before the function gives the state back:
 
@@ -232,14 +241,14 @@ with the `release`, also with a `defer` before the function gives the state back
 The compiler cannot tell. `tools/windows/held.pl` can: every build for Windows and `bin/vein host` run it, and it names the line. It
 follows an object through the names, structs and closures of one function; what goes on through another function it does not see.
 
-A state is a `Copy` struct that starts as zeros. A `Vec`, a `str` or a `Map` cannot be in it. In their place: `win.Text`,
+A state is a `Copy` struct that starts as zeros: an `Option` as `.None`, an enum as its first variant. A `Vec`, a `str` or a `Map` cannot be in it. In their place: `win.Text`,
 `win.List<T>`, `win.Table<T>`, which many can hold; `win.List` and `win.Table` are one list for all who hold it.
 
 **A thing that others know by its address**, for as long as it lives, is a box: a node, a window. Its handle is the address of its state, so a
 field that holds nothing is read and written where it lies, and what holds something goes through the box.
 
 ```blood
-@derive(Copy) @repr(C) struct Fields { calls: u64, slot: u32, kind: u32, …, children: win.List<host.Node>, … }
+@derive(Copy, win.Held) @repr(C) struct Fields { calls: u64, slot: u32, kind: u32, …, children: win.List<host.Node>, … }
 
 let n = host.Node { raw: win.state_of(win.IUnknown { raw: win.boxed(fields).give() }) }      // it lives until the last line
 win.set_at<u32>(n.raw + 8, slot)                                                             // a field alone
@@ -294,7 +303,7 @@ win.check(locator.it().add_PositionChanged(told.it(), mut token))?          // t
 ```blood
 namespace host.win.drop.door
 
-@derive(Copy) struct Door { window: win.HWND, over: win.Strong<win.IDataObject> }
+@derive(Copy, win.Held) struct Door { window: win.HWND, over: win.Strong<win.IDataObject> }
 const DOOR: win.Kind<Door> = win.kind("host.win.drop.door")
 
 pub fn load() needs { host.win.All, std.Unsafe } {
@@ -384,7 +393,7 @@ WinHTTP, the thread pool and others call on threads of their own, several at onc
 state goes along as the number that Windows passes on, a box that is counted as an object is:
 
 ```blood
-@derive(Copy) struct Asked { heard: u64, room: u64 }
+@derive(Copy, win.Held) struct Asked { heard: u64, room: u64 }
 priv const LINE: win.Lock = win.lock("host.win.system.asked")
 
     let box = win.boxed(Asked { heard: 0, room })
@@ -473,7 +482,7 @@ says nothing: `p: host.Point` there is an address, and the function reads rubbis
 ### What a part keeps on a node
 
 ```blood
-@derive(Copy) struct Look { times: u32, what: win.Text }
+@derive(Copy, win.Held) struct Look { times: u32, what: win.Text }
 const LOOK: host.Side<Look> = host.side("host.win.draw.look")
 
 fn looked(n: host.Node, bytes: host.Reader) needs { host.win.All, std.Unsafe } {
@@ -543,7 +552,7 @@ An object with `host.NodeCalls` is what a class derived from `Node` was. The nod
 ```blood
 namespace host.win.controls.bell
 
-@derive(Copy) struct Bell { said: win.Text, off: bool, held: bool, over: bool }
+@derive(Copy, win.Held) struct Bell { said: win.Text, off: bool, held: bool, over: bool }
 const BELL: win.Kind<Bell> = win.kind("host.win.controls.bell")
 
 pub fn load() needs { host.win.All, std.Unsafe } {

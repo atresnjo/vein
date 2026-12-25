@@ -6,7 +6,7 @@ use strict; use warnings; use File::Find;
 my ($host, $win) = @ARGV;
 sub file { local $/; open my $h, '<', $_[0] or die "$_[0]: $!\n"; <$h> }
 my (@blood, @c);
-find({ no_chdir => 1, wanted => sub { push @blood, $_ if /\.blood$/ } }, "$host/win", $win, 'vein');
+find({ no_chdir => 1, wanted => sub { push @blood, $_ if /\.blood$/ && !/_tests\.blood$/ } }, "$host/win", $win, 'vein');
 find({ no_chdir => 1, wanted => sub { push @c, $_ if /\.h$/ } }, 'host/win');
 
 # The arguments of a list, at its outer commas.
