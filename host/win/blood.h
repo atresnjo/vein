@@ -500,9 +500,8 @@ void VeinToldClosing(Window *w);
 
 // ---- Time. `VeinPost` is in core/blood.cpp
 
-/// On a thread of Windows' pool, and on one of its own with a COM apartment, as `sys::apart`.
+/// On a thread of Windows' pool.
 void VeinWork(void (*f)(uint64_t data), uint64_t data);
-void VeinApart(void (*f)(uint64_t data), uint64_t data);
 
 /// The app's Blood has a runtime beside the host's, with the same names, which is reached by these. The code of the trap that ended
 /// the last call into the app on this thread, or 0, and what it said; and that the thread needs none of the app's memory any more.
