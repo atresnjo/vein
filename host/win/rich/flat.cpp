@@ -6,7 +6,6 @@
 #include "../system/system.h"
 #include "../text/layout.h"
 #include "../text/select.h"
-#include "../text/spell.h"
 
 using namespace vein;
 
@@ -47,26 +46,6 @@ void VeinRichType(access::Type *t, const RichType *how, const char *families, ui
 void VeinSaysChanged(Node *n) { access::changed(n); }
 void VeinShowLink(Node *n, const char *link, uint64_t length) { text::showLink(n, std::string(view(link, length))); }
 
-void VeinSpell(const wchar_t *text, uint64_t units, void (*found)(IUnknown *, const wchar_t *, uint64_t, plain::Reader), IUnknown *data) {
-    const std::wstring words(text, size_t(units));
-    text::spell(words, [found, words, data = Com<IUnknown>(data)](const std::vector<std::pair<uint32_t, uint32_t>> &all) {
-        Bytes b;
-        b.u32(uint32_t(all.size()));
-        for (const auto &[at, length] : all) { b.u32(at); b.u32(length); }
-        found(data.Get(), words.data(), words.size(), lend(std::move(b.b)));
-    });
-}
-plain::Reader VeinCorrections(const wchar_t *word, uint64_t units) {
-    std::vector<std::string> all;
-    for (const std::wstring &one : text::corrections({word, size_t(units)})) all.push_back(narrow(one));
-    return lend(all);
-}
-void VeinLearn(const wchar_t *word, uint64_t units) { text::learn({word, size_t(units)}); }
-
-uint32_t VeinCodePage(uint32_t charset) {
-    CHARSETINFO info{};
-    return TranslateCharsetInfo(reinterpret_cast<DWORD *>(size_t(charset)), &info, TCI_SRCCHARSET) ? info.ciACP : 0;
-}
 void VeinRichCopy(uint32_t request, const char *text, uint64_t length, const char *html, uint64_t htmlLength, const char *kind, uint64_t kindLength,
                   const char *own, uint64_t ownLength) {
     board::Clip c;

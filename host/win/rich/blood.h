@@ -21,15 +21,6 @@ void VeinSaysChanged(Node *n);
 /// Shows where a link goes after a moment, a title after a line break; "" and no node for none.
 void VeinShowLink(Node *n, const char *link, uint64_t length);
 
-/// Looks through a text on another thread. `found` gets it again, with how many words are misspelled, and the place and the length of
-/// each.
-void VeinSpell(const wchar_t *text, uint64_t units, void (*found)(IUnknown *data, const wchar_t *text, uint64_t units, plain::Reader words), IUnknown *data);
-/// A list, the likeliest first.
-plain::Reader VeinCorrections(const wchar_t *word, uint64_t units);
-void VeinLearn(const wchar_t *word, uint64_t units);
-
-/// The code page of a font's charset in RTF, 0 for none.
-uint32_t VeinCodePage(uint32_t charset);
 /// Copies a text, HTML, and `own` under the name `kind`, and answers a request with how that went, if there is one.
 void VeinRichCopy(uint32_t request, const char *text, uint64_t length, const char *html, uint64_t htmlLength, const char *kind, uint64_t kindLength,
                   const char *own, uint64_t ownLength);

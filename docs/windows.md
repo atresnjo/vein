@@ -82,14 +82,14 @@ Every `.cpp` in `host/win/*/` is compiled into the app. A file names the librari
 | `host/win/draw/` | `draw.h`: paths, pens, gradients, recordings of what a node draws, words; `canvas.cpp`, `pictures.cpp`, `glyph.cpp`: canvases; `looks.h`: what decorates a box; `filter.cpp`: filters and backdrops; `hlsl.h`, `shader.h`: the apps' shaders; `effect.h`: shaders over nodes, windows, and what comes and goes; `plot.cpp`: charts; `shade.cpp`: the fields of color pickers |
 | `host/win/desktop/` | `desktop.h`: the app among others: one copy, the taskbar, the notification area, the registry, icons |
 | `host/win/drop/` | `clipboard.h`: the clipboard and what a drag carries, in every format; `drag.h`: drops, and dragging out |
-| `host/win/media/` | `media.h`: media views by their key, addresses, what the user allows, pictures loaded in the background; `sound.cpp`: short sounds and the voice; `mobile.cpp`: "not supported"; `use/`: web, video, map, camera, recorder, dictation, the place |
-| `host/win/motion/` | `motion.h`: curves, springs, a number on its way, exits, scroll views by their id, drags that are followed |
+| `host/win/media/` | `media.h`: media views by their key, addresses, what the user allows, pictures loaded in the background; `sound.blood`: short sounds and the voice; `mobile.blood`: "not supported"; `use/`: web, video, map, camera, recorder, dictation, the place |
+| `host/win/motion/` | `motion.h`: curves, springs, a number on its way (`clock.blood`), exits, scroll views by their id, drags that are followed |
 | `host/win/controls/` | `control.h`: Windows 11's look (colors, shapes, words, glyphs) and the control others are made from, for every part that draws one; `button.h`: buttons, and menus at a control; `flyout.h`: a panel beside a control; `entry.h`: a line that is typed in, inside a control; `fields.h`, `segments.h`: the search field and the segments |
 | `host/win/nav/` | `nav.h`: what pages, tabs and columns share, and the changes of pages another part draws; `stack.cpp`, `tabs.cpp`, `split.cpp`, `toolbar.cpp` |
 | `host/win/term/` | `launch.blood`, `launch_win.blood`: what is started and how, in a job that ends with the app; `process_win.blood`: the threads of programs, with `process_run.blood`, which says what each does next, and `process_pipe.blood`; `term.blood`: what the terminal shows and does, with `rows.blood`, `keys.blood` and `compose.blood`, all without a call to Windows; `term_win.blood`: its node; `rows_win.blood`: how its rows are drawn |
 | `host/win/code/` | The code editor, in Blood. Without Windows: `mirror.blood`, the text; `laid.blood`, the letters of a row; `sheet.blood`, rows and places; `ink.blood`, what is drawn; `code.blood`, keys, the pointer and what is told; `typing.blood`, input methods; `words.blood`, assistive technology; `diff.blood`, selecting in a diff view. With it: `code_win.blood`, the node, and `laid_win`, `ink_win`, `words_win` and `diff_win` for the others. `kept.blood`: what a node remembers when it has lists. `flat.cpp`: what the C++ around it gives to Blood |
 | `host/win/rich/` | The rich text editor, in Blood: `story.blood`, its text, read paragraph by paragraph and set only where it changed, and where everything in it is; `story_win.blood` and `draw_win.blood`, setting it with DirectWrite and drawing it; `editor.blood`, `hands.blood`, `reads.blood`, `board.blood`, what the document says and hears, keys and the pointer, assistive technology, copying, pasting and RTF, none of which knows Windows; `node.blood` with `node_talk.blood`, `node_hands.blood`, `node_reads.blood` and `board_win.blood`, the same asked of Windows. `blood.h`: what it needs of parts that are C++ still |
-| `host/win/touch/` | `finger.cpp`: what a finger or a pen is for; `slide.cpp`: scroll views under it; `roll.cpp`: what scrolls itself; `zoom.cpp`, `swipe.cpp`, `lift.cpp`, `refresh.cpp`: two fingers, and what a list does with one. Nothing for other parts: what they need is in `host.h` |
+| `host/win/touch/` | `finger.cpp`: what a finger or a pen is for; `slide.cpp`: scroll views under it; `roll.blood`: what scrolls itself; `zoom.cpp`, `swipe.cpp`, `lift.cpp`, `refresh.cpp`: two fingers, and what a list does with one. Nothing for other parts: what they need is in `host.h` |
 | `host/win/core/dev.cpp` | only with `--dev`: the line to the Mac of `vein dev`, taking new code, and the bar that shows errors |
 | `host/win/update/` | `update.h`: whose signature a program has; `update.cpp`: feeds, downloads and installing; `swap.h`: putting a new version in the place of the old, for the app and its installer; `setup.cpp`: installing and removing; `words.h`: the installer's words |
 | `host/win/access/` | `access.h`: how a node describes itself to screen readers; `tree.cpp`: which elements there are; `provider.cpp`, `range.cpp`: UI Automation's questions about them and their text; `notice.cpp`: what is told without a question |
@@ -229,7 +229,7 @@ them; `Key.chord`, for parts, is as `View.keys` writes one, in the order ctrl, a
   `locale`, `locale.dates`, `power`, `mobile.awake`, `mobile.browse`, `mobile.review`, `mobile.settings`; `program.write`, `program.end`, `program.signal`,
   `program.stop`; `media.do`, `sound.play`, `sound.load`, `sound.stop`, `speech.say`, `speech.hush`, `speech.hold`, `speech.voices`,
   `allow.camera`, `allow.microphone`, `allow.speech`, `allow.location`, `allow.location_always`, `mobile.locate`, `mobile.speech.stop`; `network`, `rich_board`; `update check`, `update download`,
-  `update install`, `update stop`; those of a phone alone answer "not supported" or do nothing (`media/mobile.cpp`).
+  `update install`, `update stop`; those of a phone alone answer "not supported" or do nothing (`media/mobile.blood`).
 - **Sources**: `assist`, `clipboard`, `color panel`, `diff.advance`, `dock`, `every`, `events`, `file.watch`, `font panel`, `hotkey`, `http`, `i18n`, `launched again`, `life`, `link`, `locale`, `menu bar`, `monitor`,
   `network`, `notice`, `opened`, `power`, `program`, `quitting`, `reopened`, `screens`, `socket`, `tcp`, `update progress`; `mobile.location`, `mobile.speech`.
 - **Text**: families, weights, slants, digits, small caps, spacing, line height, rules, shadow, justified, cut at the end, start or
@@ -249,7 +249,7 @@ editor or the terminal is found and read through its `access::Words`. Not here: 
 
 For Apple only, and to stay so: facets 150 (but for its flag that Escape asks first), 300, 521 and 523; `keyboard_bar`; notices from a server, the photo library, sensors,
 and what an iPhone's screen can do (`mobile.push*`, `mobile.pick`, `mobile.badge`, `mobile.turn` and others). The Mac answers those with
-"not supported" (`host/mac/media/mobile.blood`), and so does Windows (`media/mobile.cpp`).
+"not supported" (`host/mac/media/mobile.blood`), and so does Windows (`media/mobile.blood`).
 
 ## Parts
 
