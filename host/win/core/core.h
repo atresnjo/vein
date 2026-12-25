@@ -66,12 +66,19 @@ struct Drawing { Drawing(); ~Drawing(); };
 uint64_t nowMs();
 int32_t zoneMinutes();
 
-// ---- script.cpp
+// ---- script.blood
 
-void startScript(const std::string &path);
+}
+extern "C" {
+void VeinScriptStart(const uint8_t *path, uint64_t length);
+void VeinScriptCanvas();
+void VeinScriptFrame();
+}
+namespace vein {
+inline void startScript(const std::string &path) { VeinScriptStart(reinterpret_cast<const uint8_t *>(path.data()), path.size()); }
 /// Counted for its `stats`.
-void canvasDrawn();
-void frameShown();
+inline void canvasDrawn() { VeinScriptCanvas(); }
+inline void frameShown() { VeinScriptFrame(); }
 
 // ---- node.cpp
 
