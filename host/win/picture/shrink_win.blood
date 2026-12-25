@@ -65,26 +65,28 @@ fn shrink_asked(request: u32, args: host.Reader) needs { host.win.All, std.Unsaf
     let to = r.str()
     let file = if to.is_empty() { "" } else { host.win.system.files.file_of(to) }
     if !to.is_empty() && file.is_empty() { host.reply(request, status(.Denied), host.of(host.win.picture.shrink.outside(to))); return }
-    begin(is_file, from[..], Ask { request, shrinks: true, w, h, format, quality, to: win.kept(file), bytes: win.kept("") })
+    begin(is_file, from[..], Ask { request, shrinks: true, w, h, format, quality, to: win.kept(""), bytes: win.kept("") }, file)
 }
 fn kind_asked(request: u32, args: host.Reader) needs { host.win.All, std.Unsafe } {
     let r = args
     let is_file = r.flag()
     let from = r.data()
-    begin(is_file, from[..], Ask { request, shrinks: false, w: 0, h: 0, format: 0, quality: 0.0, to: win.kept(""), bytes: win.kept("") })
+    begin(is_file, from[..], Ask { request, shrinks: false, w: 0, h: 0, format: 0, quality: 0.0, to: win.kept(""), bytes: win.kept("") }, "")
 }
 
-/// Finds the bytes a call names, reading a file after what was asked of files before, and puts it on the bench.
-fn begin(is_file: bool, what: [u8], ask: Ask) needs { host.win.All, std.Unsafe } {
+/// Finds the bytes a call names, reading a file after what was asked of files before, and puts it on the bench; `to` is where the
+/// picture is written. What is kept for it is kept only once it is taken: a text kept and refused would stay until the app ends.
+fn begin(is_file: bool, what: [u8], ask: Ask, to: str) needs { host.win.All, std.Unsafe } {
     let request = ask.request
     let named = if is_file { std.text.from_utf8_lossy(what) } else { "" }
     let path = if is_file { host.win.system.files.file_of(named) } else { "" }
     if is_file && path.is_empty() { host.reply(request, status(.Denied), host.of(host.win.picture.shrink.outside(named))); return }
     if BENCH.get().waiting >= host.win.picture.shrink.MOST_WAITING { host.reply(request, status(.Failed), host.of(host.win.picture.shrink.busy())); return }
+    if !is_file && what.len() > host.win.picture.shrink.MOST_BYTES { host.reply(request, status(.Failed), host.of(host.win.picture.shrink.too_large(what.len()))); return }
     BENCH.edit({ mut b => b.waiting += 1 })
-    if is_file { host.win.system.files.disk(Reading { ask, path: win.kept(path) }, { r => read_now(r) }); return }
-    if what.len() > host.win.picture.shrink.MOST_BYTES { failed(request, host.win.picture.shrink.too_large(what.len())); return }
     let a = ask
+    a.to = win.kept(to)
+    if is_file { host.win.system.files.disk(Reading { ask: a, path: win.kept(path) }, { r => read_now(r) }); return }
     a.bytes = win.kept_bytes(what)
     to_bench(a)
 }
@@ -131,13 +133,16 @@ fn shrink_now(a: Ask, bytes: [u8]) needs { host.win.All, std.Unsafe } {
     }
     let most = host.win.picture.shrink.most_pixels(head.lossy)
     if head.w * head.h > most { failed(a.request, host.win.picture.shrink.too_many_pixels(head.w, head.h, most)); return }
-    let p = match host.win.picture.decode.shrunk(bytes, host.win.picture.shrink.part(head.w, head.h, a.w.to_u64(), a.h.to_u64())) {
-        .Ok(p) => p,
-        .Err(why) => { failed(a.request, why); return }
+    let (p, why) = host.win.picture.decode.shrunk(bytes, host.win.picture.shrink.part(head.w, head.h, a.w.to_u64(), a.h.to_u64()))
+    if p.empty() {
+        p.release()
+        failed(a.request, why)
+        return
     }
-    let (w, h, bits) = taken(p)
-    let format = host.win.picture.shrink.final_format(a.format, host.win.picture.pixels.opaque_bits(bits[..]))
-    let (file, hr) = encoded(bits[..], w, h, format, host.win.picture.shrink.quality_of(a.quality))
+    let (w, h) = host.win.picture.bits.size(p.it())
+    let format = host.win.picture.shrink.final_format(a.format, host.win.picture.pixels.opaque_at(host.win.picture.bits.at(p.it()), host.win.picture.bits.length(p.it())))
+    let (file, hr) = encoded(p.it(), format, host.win.picture.shrink.quality_of(a.quality))
+    p.release()
     if file.is_empty() {
         let (s, words) = host.win.picture.shrink.not_encoded(format, win.unsigned(hr))
         done(a.request, s, host.of(words)[..])
@@ -158,17 +163,10 @@ fn write_now(s: Writing) needs { host.win.All, std.Unsafe } {
     file_failed(s.request, host.win.picture.shrink.NOT_WRITTEN)
 }
 
-/// The bytes of pixels of C++'s, and their size; the pixels go.
-fn taken(p: host.Pixels) -> (u32, u32, Vec<u8>) needs { host.win.All, std.Unsafe } {
-    let (w, h) = (0u32, 0u32)
-    let at = host.C.VeinPixelsBits(p, mut w, mut h)
-    let bits: Vec<u8> = if at == 0 { Vec.new() } else { win.bytes_at(at, w.to_u64() * h.to_u64() * 4) }
-    host.C.VeinPixelsDrop(p)
-    (w, h, bits)
-}
-/// A file of them, or nothing and why.
-fn encoded(bits: [u8], w: u32, h: u32, format: u32, quality: f32) -> (Vec<u8>, i32) needs { host.win.All, std.Unsafe } {
-    let file = host.win.picture.pixels.encoded(bits, w, h, format, quality) catch { win.Failed { code } => return (Vec.new(), code) }
+/// A file of a bits object, read straight from its memory; or nothing and why.
+fn encoded(b: win.IUnknown, format: u32, quality: f32) -> (Vec<u8>, i32) needs { host.win.All, std.Unsafe } {
+    let (w, h) = host.win.picture.bits.size(b)
+    let file = host.win.picture.pixels.encoded_at(host.win.picture.bits.at(b), host.win.picture.bits.length(b), w, h, format, quality) catch { win.Failed { code } => return (Vec.new(), code) }
     (file, win.S_OK)
 }
 
@@ -186,8 +184,8 @@ fn answered(a: Answer) needs { host.win.All, std.Unsafe } {
 
 /// A canvas of `w` by `h` points to draw at `scale`, `across` by `down` pixels, and its operations.
 @derive(Copy) struct Canvas { request: u32, w: f32, h: f32, scale: f32, dark: bool, jpeg: bool, quality: f32, across: u64, down: u64, ops: win.Text }
-/// What was drawn, to be written as a file.
-@derive(Copy) struct Drawn { request: u32, pixels: u64, jpeg: bool, quality: f32 }
+/// What was drawn, to be written as a file: a bits object.
+@derive(Copy) struct Drawn { request: u32, pixels: win.Strong<win.IUnknown>, jpeg: bool, quality: f32 }
 /// The file, empty when there is none.
 @derive(Copy) struct Encoded { request: u32, file: win.Text }
 
@@ -215,13 +213,15 @@ fn screen_scale() -> f32 needs { host.win.All, std.Unsafe } {
     if front.raw != 0 { front.scale() } else { win.GetDpiForSystem().to_f32() / 96.0 }
 }
 fn draw_now(c: Canvas) needs { host.win.All, std.Unsafe } {
-    let p = host.win.picture.pixels.drawn(c.w, c.h, c.scale, c, { d, s => painted(d, s) })
-    if p.raw == 0 {
+    let p = host.win.picture.bits.drawn(c.w, c.h, c.scale, c, { d, s => painted(d, s) })
+    if p.empty() {
+        p.release()
         BENCH.edit({ mut b => b.drawn -= 1 })
         host.reply(c.request, status(.Failed), host.of(host.win.picture.shrink.no_memory(c.across, c.down)))
         return
     }
-    bench(Drawn { request: c.request, pixels: p.raw, jpeg: c.jpeg, quality: c.quality }, { d => encode_now(d) })
+    bench(Drawn { request: c.request, pixels: win.strong(p.it()), jpeg: c.jpeg, quality: c.quality }, { d => encode_now(d) })
+    p.release()
 }
 fn painted(d: host.Draw, c: Canvas) needs { host.win.All, std.Unsafe } {
     let tone = host.win.draw.art.Tone { dark: if c.dark { 1 } else { 0 } }
@@ -229,9 +229,8 @@ fn painted(d: host.Draw, c: Canvas) needs { host.win.All, std.Unsafe } {
 }
 /// On the bench.
 fn encode_now(d: Drawn) needs { host.win.All, std.Unsafe } {
-    let (w, h, bits) = taken(host.Pixels { raw: d.pixels })
     let format = if d.jpeg { host.win.picture.shrink.JPEG } else { host.win.picture.shrink.PNG }
-    let (file, _) = encoded(bits[..], w, h, format, d.quality)
+    let (file, _) = encoded(d.pixels.get(), format, d.quality)
     host.later(Encoded { request: d.request, file: win.kept_bytes(file[..]) }, { e => painted_told(e) })
 }
 fn painted_told(e: Encoded) needs { host.win.All, std.Unsafe } {
