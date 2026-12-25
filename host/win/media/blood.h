@@ -1,5 +1,4 @@
-// What the media files in Blood use of system/, which is C++ still, and what C++ and Blood media views do for each other until
-// all of them are Blood.
+// What the media files in Blood use of system/, access/ and drop/ for as long as those are C++.
 #pragma once
 #include "../blood.h"
 #include "../drop/clipboard.h"
@@ -27,26 +26,6 @@ uint64_t VeinMediaFetch(const char *address, uint64_t length, const char *accept
 void VeinMediaDrop(uint64_t fetch);
 /// `access::nameOf`.
 plain::Reader VeinNameOf(Node *n);
-
-/// Where the user is, in degrees, and within how many meters: `f` hears it on the main thread, never from within this call, each time
-/// it changes. 0 when it cannot be watched now. It asks nobody whether it may. In use/map_here.cpp, so only for the map.
-uint64_t VeinMapHere(void (*f)(double lat, double lon, double unsure, IUnknown *data), IUnknown *data);
-/// Nothing comes any more, and `data` is let go of.
-void VeinMapHereEnd(uint64_t watch);
-
-// ---- What use/camera.blood needs of WinRT. The bodies are in use/camera_scan.cpp, which only an app with the camera has. For a thread that
-// may wait and has COM; `hr` is how it went.
-
-/// The cameras that are on: of each its id, its `Panel` and whether it is the usual one.
-plain::Reader VeinCameras(int32_t *hr);
-/// Windows' scanner that looks through this camera, for `VeinScannerClose`; 0 when there is none.
-uint64_t VeinScannerFind(const char *camera, uint64_t length, int32_t *hr);
-/// Windows' numbers for the kinds of codes: those of `CODES` in camera.blood, UPC-A, and then all that this scanner knows.
-plain::Reader VeinScannerKinds(uint64_t scanner, int32_t *hr);
-/// Looks for these kinds. `read` is told of each code each time it is read, on threads of Windows', several at once: its kind and its
-/// bytes. S_FALSE when the scanner is not to be had.
-int32_t VeinScannerStart(uint64_t scanner, const uint32_t *kinds, uint64_t count, void (*read)(uint32_t kind, plain::Reader label, IUnknown *data), IUnknown *data);
-void VeinScannerClose(uint64_t scanner);
 
 /// `sys::realPath`: a path without links in it; the same one when there is no such file.
 plain::Reader VeinMediaRealPath(const char *path, uint64_t length);
