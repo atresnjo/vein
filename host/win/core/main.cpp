@@ -356,11 +356,11 @@ static void startClock() {
 
 extern "C" void vein_host_load();
 static int run() {
+    vein_host_load(); // the `load` of each file in Blood: before COM, for they only register
     if (hooks().instead()) return 0;
     SetThreadDescription(GetCurrentThread(), L"vein.main");
     startCrashReports();
     if (HRESULT hr = OleInitialize(nullptr); FAILED(hr)) die("no COM: 0x%08lx", hr);
-    vein_host_load(); // the `load` of each file in Blood
     SetCurrentProcessExplicitAppUserModelID(wide(app().id).c_str());
     startClock();
     auto first = begins();

@@ -174,7 +174,7 @@ public:
         auto words = [&](const std::string &t) { return t.empty() ? S_OK : give(out, std::wstring_view(wide(t))); };
         switch (property) {
             case UIA_ControlTypePropertyId: return give(out, controlOf(a, b));
-            case UIA_LocalizedControlTypePropertyId: { const std::wstring_view t = calledFor(b.role); return t.empty() ? S_OK : give(out, t); }
+            case UIA_LocalizedControlTypePropertyId: { const std::wstring t = calledFor(b.role); return t.empty() ? S_OK : give(out, std::wstring_view(t)); }
             case UIA_NamePropertyId: return words(nameOf(a));
             case UIA_HelpTextPropertyId: return words(b.hint);
             case UIA_FullDescriptionPropertyId: return words(moreOf(a));

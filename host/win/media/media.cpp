@@ -1,4 +1,5 @@
 // Media views by their key, addresses, what the user allows, and pictures that are loaded.
+#include "blood.h"
 #include "media.h"
 #include "../system/http.h"
 #include <bit>
@@ -12,6 +13,9 @@
 #pragma comment(lib, "ole32.lib")
 #pragma comment(lib, "shlwapi.lib")
 #pragma comment(lib, "windowscodecs.lib")
+
+/// The media views made in Blood: host/win/media/media.blood.
+extern "C" bool VeinDoerAct(const char *key, uint64_t length, uint32_t op, vein::plain::Reader args, uint32_t request);
 
 namespace vein::media {
 
@@ -287,6 +291,7 @@ VEIN_LOAD {
         const std::string key(a.str());
         const uint32_t op = a.u32();
         if (auto i = doers().find(key); i != doers().end()) i->second->act(op, a, request);
+        else if (VeinDoerAct(key.data(), key.size(), op, plain::of(a), request)) {}
         else reply(request, sys::NOTHING, "no media view with the key " + key);
     });
 }
