@@ -177,7 +177,7 @@ inline void changed(Node *n) { VeinAccessChanged(n); }
 inline void wordsChanged(Node *n) { VeinAccessWordsChanged(n); }
 /// Its caret or selection moved.
 inline void selectionChanged(Node *n) { VeinAccessSelectionChanged(n); }
-/// For text/input.cpp: an input method composes `words` at `r` of the text with the keyboard, of which it converts
+/// For the input methods of text/: one composes `words` at `r` of the text with the keyboard, of which it converts
 /// `target`; with `done` they are final.
 inline void composes(Window *w, std::wstring_view words, Range r, Range target, bool done) { VeinAccessComposes(w, words.data(), words.size(), r.at, r.length, target.at, target.length, done); }
 /// `axFocus` answers another part.
