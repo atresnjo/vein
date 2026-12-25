@@ -1,6 +1,6 @@
 // The C++ side of blood.h: the pixels and pictures that C++ keeps and what it hands them to draw, for pixels.blood,
-// easel.blood and decode.blood; pictures by their source, for held.blood and the component `image`; the workers and the clerk
-// of web_win.blood, and what it tells load.cpp; and what svg.blood uses, and what others call of it.
+// easel.blood and decode.blood; pictures as objects for loading.blood, held.blood and the component `image`; the clerk of
+// web_win.blood; and what svg.blood uses, and what others call of it.
 #include "blood.h"
 #include "inside.h"
 #include <d2d1_1helper.h>
@@ -40,55 +40,11 @@ struct HeldPic final : IUnknown {
     ULONG STDMETHODCALLTYPE AddRef() override { return ++count; }
     ULONG STDMETHODCALLTYPE Release() override { const ULONG left = --count; if (!left) delete this; return left; }
 };
-/// A load under way, called off when it goes.
-struct HeldLoad final : IUnknown {
-    pics::Load load;
-    std::atomic<ULONG> count{1};
-    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID id, void **out) override {
-        *out = id == __uuidof(IUnknown) ? this : nullptr;
-        if (!*out) return E_NOINTERFACE;
-        AddRef();
-        return S_OK;
-    }
-    ULONG STDMETHODCALLTYPE AddRef() override { return ++count; }
-    ULONG STDMETHODCALLTYPE Release() override { const ULONG left = --count; if (!left) delete this; return left; }
-};
 const pics::PicRef *picOf(IUnknown *p) { return p ? &static_cast<HeldPic *>(p)->pic : nullptr; }
 IUnknown *hold(pics::PicRef p) { return p ? new (std::nothrow) HeldPic(std::move(p)) : nullptr; }
 std::string textOf(const char *s, uint64_t length) { return length ? std::string(s, size_t(length)) : std::string(); }
-pics::Source sourceOf(const uint8_t *source, uint64_t length) { Reader r{source, source + length}; return pics::readSource(r); }
-pics::Want wantOf(plain::Size px, uint32_t fit, float blur, uint32_t page, bool frames, float screen) {
-    pics::Want w;
-    w.px = {px.w, px.h};
-    w.fit = fit;
-    w.blur = blur;
-    w.page = page;
-    w.frames = frames;
-    w.screen = screen;
-    return w;
-}
 }
 
-extern "C" IUnknown *VeinPicCached(const uint8_t *source, uint64_t length, plain::Size px, uint32_t fit, float blur, uint32_t page, bool frames, float screen) {
-    const pics::Source src = sourceOf(source, length);
-    return src ? hold(pics::cached(src, wantOf(px, fit, blur, page, frames, screen))) : nullptr;
-}
-extern "C" IUnknown *VeinPicAtOnce(const uint8_t *source, uint64_t length, plain::Size px, uint32_t fit, float blur, uint32_t page, bool frames, float screen) {
-    const pics::Source src = sourceOf(source, length);
-    return src ? hold(pics::atOnce(src, wantOf(px, fit, blur, page, frames, screen))) : nullptr;
-}
-extern "C" IUnknown *VeinPicLoad(const uint8_t *source, uint64_t length, plain::Size px, uint32_t fit, float blur, uint32_t page, bool frames, float screen, bool urgent,
-                                 void (*got)(IUnknown *data, IUnknown *pic, plain::Reader error), IUnknown *data) {
-    auto *l = new (std::nothrow) HeldLoad;
-    if (!l) return nullptr;
-    Com<IUnknown> keep(data);
-    l->load = pics::load(sourceOf(source, length), wantOf(px, fit, blur, page, frames, screen), urgent, [got, keep](pics::PicRef pic, const std::string &error) {
-        Com<IUnknown> held;
-        held.Attach(hold(std::move(pic)));
-        got(keep.Get(), held.Get(), {reinterpret_cast<const uint8_t *>(error.data()), reinterpret_cast<const uint8_t *>(error.data()) + error.size()});
-    });
-    return l;
-}
 extern "C" plain::Size VeinPicPixels(IUnknown *pic) { auto *p = picOf(pic); return p && *p ? plain::of((*p)->pixels) : plain::Size{0, 0}; }
 extern "C" plain::Size VeinPicPoints(IUnknown *pic) { auto *p = picOf(pic); return p && *p ? plain::of((*p)->points()) : plain::Size{0, 0}; }
 extern "C" uint64_t VeinPicCost(IUnknown *pic) { auto *p = picOf(pic); return p && *p ? (*p)->cost() : 0; }
@@ -132,19 +88,6 @@ PicRef unheld(IUnknown *pic) {
     return p ? *p : nullptr;
 }
 }
-extern "C" uint32_t VeinPicEdition() { return pics::edition(); }
-extern "C" void VeinPicOnAgain(void (*again)(IUnknown *data), IUnknown *data) {
-    Com<IUnknown> keep(data);
-    pics::onAgain([again, keep] { again(keep.Get()); }); // for as long as the app runs
-}
-extern "C" void VeinPicHashed(const char *thumb, uint64_t thumbLength, const char *blur, uint64_t blurLength, void (*got)(IUnknown *data, IUnknown *pic), IUnknown *data) {
-    Com<IUnknown> keep(data);
-    pics::hashed(textOf(thumb, thumbLength), textOf(blur, blurLength), [got, keep](pics::PicRef pic) {
-        Com<IUnknown> held;
-        held.Attach(hold(std::move(pic)));
-        got(keep.Get(), held.Get());
-    });
-}
 extern "C" bool VeinPicOfSite(const char *url, uint64_t urlLength, const char *site, uint64_t siteLength) {
     return pics::siteOf(textOf(url, urlLength)) == textOf(site, siteLength);
 }
@@ -157,21 +100,10 @@ extern "C" const double *VeinPicFacts(IUnknown *pic, PicFacts *out) {
     return q.starts.data();
 }
 
-extern "C" void VeinPicWork(bool urgent, void (*f)(uint64_t data), uint64_t data) { pics::work(urgent, [f, data] { f(data); }); }
 extern "C" void VeinPicClerk(void (*f)(uint64_t data), uint64_t data) {
     static auto &clerk = *new sys::Queue; // a queue of its own: what is kept waits for no other file work, nor holds it up
     clerk.run([f, data] { f(data); });
 }
-extern "C" void VeinPicFetched(IUnknown *got, const uint8_t *bytes, uint64_t size, const char *error, uint64_t length) {
-    try {
-        static_cast<pics::Called<pics::Fetched> *>(got)->f(size ? std::make_shared<const std::string>(reinterpret_cast<const char *>(bytes), size_t(size)) : nullptr,
-                                                           std::string(error, size_t(length)));
-    } catch (...) {}
-}
-extern "C" void VeinPicDone(IUnknown *done) {
-    try { static_cast<pics::Called<std::function<void()>> *>(done)->f(); } catch (...) {}
-}
-
 extern "C" Draw *VeinPictureDraw(ID2D1DeviceContext *dc, float scale) { return new (std::nothrow) Draw{dc, nullptr, scale, 1, D2D1::Matrix3x2F::Identity(), true}; }
 extern "C" void VeinPictureDrawFree(Draw *d) { delete d; }
 extern "C" void VeinPicturePaint(Draw *d, const void *paint) {

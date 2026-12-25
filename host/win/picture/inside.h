@@ -69,8 +69,6 @@ bool VeinHeadOf(const char *file, uint64_t length, HeadSeen *head, OutText *mime
 Pixels *VeinShrunk(const char *file, uint64_t length, double part, OutText *why);
 bool VeinInflated(const char *deflated, uint64_t length, uint64_t most, OutText *out);
 }
-/// The picture an object of `VeinPicHeld` holds; it takes the object. flat.cpp.
-PicRef unheld(IUnknown *pic);
 /// The picture for `want`, from a file's bytes; null and `why`. On a worker.
 inline PicRef decode(std::string_view file, const Want &want, float scale, std::string &why) {
     return unheld(VeinDecode(file.data(), file.size(), plain::of(want.px), want.fit, want.blur, want.page, want.frames, want.screen, scale, out(why)));
@@ -98,53 +96,9 @@ inline std::optional<std::string> inflated(std::string_view deflated, size_t mos
 
 // ---- web_win.blood
 
-/// A function of C++ held for Blood as an object, which ends with the last who holds it.
-template <class F> struct Called final : IUnknown {
-    explicit Called(F f) : f(std::move(f)) {}
-    F f;
-    std::atomic<ULONG> count{1};
-    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID id, void **out) override {
-        *out = id == __uuidof(IUnknown) ? this : nullptr;
-        if (!*out) return E_NOINTERFACE;
-        AddRef();
-        return S_OK;
-    }
-    ULONG STDMETHODCALLTYPE AddRef() override { return ++count; }
-    ULONG STDMETHODCALLTYPE Release() override { const ULONG left = --count; if (!left) delete this; return left; }
-};
-template <class F> Com<IUnknown> called(F f) { Com<IUnknown> c; c.Attach(new Called<F>(std::move(f))); return c; }
-
-/// Downloads, or takes what is kept on the disk, and answers once on the main thread: the bytes, or null and why.
-using Fetched = std::function<void(std::shared_ptr<const std::string> bytes, const std::string &error)>;
-extern "C" {
-void VeinPicSiteOf(const char *url, uint64_t length, OutText *out);
-uint32_t VeinPicHeadersOf(const char *url, uint64_t length);
-/// `headers` as `takePairs` reads them.
-bool VeinPicSetHeaders(const char *site, uint64_t length, const uint8_t *headers, uint64_t size);
-/// `got` is a `Called<Fetched>`; Blood holds it until it is told, or the fetch is stopped and it is not.
-uint64_t VeinPicFetch(const char *url, uint64_t length, bool urgent, IUnknown *got);
-void VeinPicUrge(uint64_t fetch);
-void VeinPicStop(uint64_t fetch);
-/// `done` is a `Called<std::function<void()>>`.
-void VeinPicClearDisk(IUnknown *done);
-}
+extern "C" void VeinPicSiteOf(const char *url, uint64_t length, OutText *out);
 /// Scheme, host and port of a web address, empty for any other. Any thread.
 inline std::string siteOf(const std::string &url) { std::string s; VeinPicSiteOf(url.data(), url.size(), out(s)); return s; }
-/// The number of the headers its site is asked with now, 0 for none. Any thread.
-inline uint32_t headersOf(const std::string &url) { return VeinPicHeadersOf(url.data(), url.size()); }
-/// Sets a site's headers. True when they differ from before.
-inline bool setHeaders(const std::string &site, sys::Pairs headers) {
-    Bytes b;
-    b.u32(uint32_t(headers.size()));
-    for (const auto &[name, value] : headers) { b.str(name); b.str(value); }
-    return VeinPicSetHeaders(site.data(), site.size(), reinterpret_cast<const uint8_t *>(b.b.data()), b.b.size());
-}
-/// The main thread's: what is on the screen, `urgent`, goes first.
-inline uint64_t fetch(const std::string &url, bool urgent, Fetched got) { return VeinPicFetch(url.data(), url.size(), urgent, called(std::move(got)).Get()); }
-inline void urge(uint64_t fetch) { VeinPicUrge(fetch); }
-inline void stopFetch(uint64_t fetch) { VeinPicStop(fetch); }
-/// Forgets every download on the disk, then runs `done`.
-inline void clearDisk(std::function<void()> done) { VeinPicClearDisk(called(std::move(done)).Get()); }
 
 // ---- hash.blood
 
@@ -164,14 +118,16 @@ inline PixelsRef thumbHash(std::string_view base64) { std::string b; const uint6
 inline PixelsRef blurHash(std::string_view hash) { std::string b; const uint64_t n = VeinBlurHash(hash.data(), hash.size(), out(b)); return fromHash(n, b); }
 inline std::string unbase64(std::string_view text) { std::string b; VeinUnbase64(text.data(), text.size(), out(b)); return b; }
 
-// ---- load.cpp
+// ---- workers.blood
 
 /// Runs `work` on a worker with COM, the urgent ones first.
-void work(bool urgent, std::function<void()> work);
-/// Images that show something of a site load it again: image_node.blood.
-extern "C" void VeinImagesSiteChanged(const char *site, uint64_t length);
-/// The placeholder for a hash, on the main thread, at once when it is kept.
-void hashed(const std::string &thumb, const std::string &blur, std::function<void(PicRef)> got);
+extern "C" void VeinPicWork(bool urgent, DWORD (WINAPI *code)(void *box), void *box);
+inline DWORD WINAPI runWork(void *box) {
+    const std::unique_ptr<std::function<void()>> f(static_cast<std::function<void()> *>(box));
+    try { (*f)(); } catch (...) {}
+    return 0;
+}
+inline void work(bool urgent, std::function<void()> what) { VeinPicWork(urgent, runWork, new std::function<void()>(std::move(what))); }
 
 // ---- easel.blood
 

@@ -40,20 +40,8 @@ void VeinPicturePaint(Draw *d, const void *paint);
 void VeinPictureRun(const void *run);
 
 
-/// Pictures by their source, for Blood: an object that holds one decoded picture, which the caller releases. `source` is what
-/// `put_src` of vein/image.blood writes; `px` the box in pixels as `fit.bucket` gives it, 0, 0 for its own size; `fit`, `blur`,
-/// `page`, `frames` and `screen` as `fit.Want` has them. For the main thread.
-/// The one in memory already, or null.
-IUnknown *VeinPicCached(const uint8_t *source, uint64_t length, plain::Size px, uint32_t fit, float blur, uint32_t page, bool frames, float screen);
-/// The same, and one that needs no download is read and decoded at once, for a drawing that cannot wait. Null for one of the
-/// web that is not here yet.
-IUnknown *VeinPicAtOnce(const uint8_t *source, uint64_t length, plain::Size px, uint32_t fit, float blur, uint32_t page, bool frames, float screen);
-/// Loads it off the main thread, together with others who want the same; `urgent` ones, which are on the screen, go first.
-/// `got` hears once, later, on the main thread: the picture, or null and why. It holds nothing of `pic`: `win.own` it to keep
-/// it. The load is called off when what this answers is released, and `got` is not called then; `data` is held until one of
-/// the two.
-IUnknown *VeinPicLoad(const uint8_t *source, uint64_t length, plain::Size px, uint32_t fit, float blur, uint32_t page, bool frames, float screen, bool urgent,
-                      void (*got)(IUnknown *data, IUnknown *pic, plain::Reader error), IUnknown *data);
+/// A decoded picture for Blood: an object that holds one `Pic`, which C++ keeps, as loading.blood and decode.blood make them. The
+/// caller releases it. For the main thread but where it says otherwise.
 /// Its own size, in pixels and in points; the bytes of its frames.
 plain::Size VeinPicPixels(IUnknown *pic);
 plain::Size VeinPicPoints(IUnknown *pic);
@@ -67,14 +55,8 @@ uint64_t VeinPicFrameAt(IUnknown *pic, double seconds);
 const pics::Pic *VeinPicOf(IUnknown *pic);
 /// Draws a frame stretched into `to`, as `fit.placed` gives it, with the transform `dc` has. Nothing while it has no bitmap.
 void VeinPicDraw(IUnknown *pic, ID2D1DeviceContext *dc, uint64_t frame, plain::Rect to, float opacity);
-/// Grows when a site has other headers: what came from the web is asked for again. `again` hears it then, on the main thread,
-/// for as long as the app runs, and `data` is held as long.
-uint32_t VeinPicEdition();
-void VeinPicOnAgain(void (*again)(IUnknown *data), IUnknown *data);
 
-/// For the component `image` (image_node.blood). The placeholder of a ThumbHash, else of a BlurHash: `got` hears on the main
-/// thread, at once when it is kept, and not at all when the hash is none. It holds nothing of `pic`; `data` is held until then.
-void VeinPicHashed(const char *thumb, uint64_t thumbLength, const char *blur, uint64_t blurLength, void (*got)(IUnknown *data, IUnknown *pic), IUnknown *data);
+/// For the component `image` (image_node.blood).
 /// Whether an address of the web is of that site.
 bool VeinPicOfSite(const char *url, uint64_t urlLength, const char *site, uint64_t siteLength);
 /// What it asks of a picture besides its size.
@@ -101,14 +83,8 @@ void VeinPixelsFree(HeldPixels *p);
 /// Its pixels as `VeinPixelsNew` gives them, without a copy; it takes `p`. Null for none.
 pics::Pixels *VeinPixelsOut(HeldPixels *p);
 
-/// For web_win.blood. Runs `f` with `data` on a worker of load.cpp, the urgent ones first.
-void VeinPicWork(bool urgent, void (*f)(uint64_t data), uint64_t data);
-/// Runs `f` with `data` off the main thread, after all that was given to it before: the kept files are written so. The app waits
-/// for it when it ends. From the main thread.
+/// For web_win.blood: runs `f` with `data` off the main thread, after all that was given to it before: the kept files are written
+/// so. The app waits for it when it ends. From the main thread. It is `sys::Queue` of system.h, which is C++ still.
 void VeinPicClerk(void (*f)(uint64_t data), uint64_t data);
-/// Tells what `pics::fetch` was given, which `got` holds: the bytes, or none and why.
-void VeinPicFetched(IUnknown *got, const uint8_t *bytes, uint64_t size, const char *error, uint64_t length);
-/// Runs what `pics::clearDisk` was given, which `done` holds.
-void VeinPicDone(IUnknown *done);
 }
 }
