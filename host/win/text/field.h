@@ -1,5 +1,5 @@
 // What the other parts ask of fields and areas, and of any node text is typed in: rich text and the code editor are an
-// `Acts` too. On the UI thread.
+// `Acts` too. Fields and areas themselves are field.blood. On the UI thread.
 #pragma once
 #include "../host.h"
 #include "../overlay/menu.h"
