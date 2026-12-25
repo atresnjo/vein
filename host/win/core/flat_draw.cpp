@@ -44,7 +44,6 @@ bool VeinDecorDoes(Decor *decor, uint32_t what, Node *n, Draw *d) {
     return false;
 }
 float VeinDecorReach(Decor *decor, Node *n) { return decor->reach(*n); }
-bool VeinWinWantsGlass(Window *w) { Win &one = *static_cast<Win *>(w); one.painter.wantsGlass = true; return one.glass; }
 }
 
 namespace vein {

@@ -15,5 +15,4 @@ namespace vein {
 bool isScroll(const Node *n) { return VeinIsScroll(n); }
 Scrolled scrolled(Node *n) { const plain::Scrolled s = VeinScrolled(n); return {s.at, s.content, s.view, {s.inset[0], s.inset[1], s.inset[2], s.inset[3]}, s.zoom}; }
 void scrollTo(Node *n, Point to, bool animated) { VeinScrollTo(n, plain::of(to), animated); }
-
 }
