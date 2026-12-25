@@ -1,5 +1,4 @@
-// The C++ side of blood.h: thin entries over pic.blood and bits.blood for Blood of other parts that has not switched yet, a `Draw`
-// for drawing into a picture. Each says what it waits for.
+// The C++ side of blood.h: thin entries over bits.blood for the Blood of drop and desktop, until they call bits.blood themselves.
 #include "blood.h"
 #include "picture.h"
 #include <d2d1_1helper.h>
@@ -9,14 +8,6 @@ using namespace vein;
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wreturn-type-c-linkage"
 extern "C" {
-// Waits for core: a `Draw` made in Blood.
-Draw *VeinPictureDraw(ID2D1DeviceContext *dc, float scale) { return new (std::nothrow) Draw{dc, nullptr, scale, 1, D2D1::Matrix3x2F::Identity(), true}; }
-void VeinPictureDrawFree(Draw *d) { delete d; }
-// Waits for desktop: `pics::drawn` in its C++.
-void VeinPicturePaint(Draw *d, const void *paint) {
-    try { (*static_cast<const std::function<void(Draw &)> *>(paint))(*d); } catch (...) {}
-}
-
 // Wait for drop (board.blood, carry.blood) to call bits.blood. A `HeldPixels` is a bits object.
 HeldPixels *VeinPixelsOf(const uint8_t *file, uint64_t length, plain::Reader *why) {
     std::string words;
