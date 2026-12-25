@@ -1,0 +1,548 @@
+/// Loading pictures: what is in memory, loads that several wait for, downloads that several sizes of one picture wait for, and
+/// the services about images. load.blood decides what needs no Windows, workers.blood has the threads that decode. A picture is
+/// an object of picture/blood.h (`VeinPic…`), which holds one that C++ keeps. All of it is the main thread's, but for `read_local`
+/// and what the workers do.
+namespace host.win.picture.loading
+
+// ---- Who waits
+
+/// What one who waits hears, at an address for as long as the call: the picture or 0, which it does not hold, and the words why
+/// there is none. When `stopped`, the load was called off and nothing is to be done but to let go of `data`.
+@derive(Copy) @repr(C) pub struct Told { data: u64, pic: u64, why: u64, length: u64, stopped: bool }
+/// The code of a `win.Code.LPTHREAD_START_ROUTINE`, given the address of a `Told`, and what it is given in it.
+@derive(Copy) pub struct Waiter { code: u64, data: u64 }
+
+pub fn tell(w: Waiter, pic: u64, why: str, stopped: bool) needs { host.win.All, std.Unsafe } {
+    if w.code == 0 { return }
+    let words: [u8] = why
+    let room = win.cells_of_bytes(words)
+    defer room.release()
+    let told = win.cell(Told { data: w.data, pic, why: room.at(), length: words.len(), stopped })
+    defer told.release()
+    win.Rt.run(w.code, told.at())
+}
+
+/// Loads a picture off the main thread, together with others who want the same, and tells `f` once, later, on the main thread:
+/// the picture, or none and why. `f` holds nothing of the picture: `win.own` it to keep it. What comes back is the load: releasing
+/// it calls it off, and `f` is not told then. `source` is what `put_src` of vein/image.blood writes.
+@inline pub fn get<T: std.Copy>(source: [u8], want: host.win.picture.fit.Want, urgent: bool, move state: T, f: (T, win.IUnknown, str) -> ()) -> win.Own<win.IUnknown> needs { host.win.All, std.Unsafe } {
+    let code = win.Code.LPTHREAD_START_ROUTINE({ at => {
+        let t = win.nth<Told>(at, 0)
+        if !t.stopped { f(win.unboxed<T>(win.IUnknown { raw: t.data }), win.IUnknown { raw: t.pic }, std.text.from_utf8_lossy(win.bytes_at(t.why, t.length)[..])) }
+        win.let_loose(t.data)
+        0
+    } })
+    begin(source, want, urgent, Waiter { code, data: win.boxed(move state).give() })
+}
+
+// ---- Where a picture comes from
+
+/// A source as `put_src` wrote it, with the bytes of one of kind 4, and how many bytes of the record it took.
+pub struct Read { src: host.win.picture.load.Source, bytes: Vec<u8>, used: u64 }
+
+pub fn read_source(record: [u8]) -> Read needs { host.win.All, std.Unsafe } {
+    let r = win.cells_of_bytes(record)
+    defer r.release()
+    let at = host.Reader { at: r.at(), end: r.at() + record.len() }
+    let kind = at.u32()
+    let bytes: Vec<u8> = Vec.new()
+    let text = ""
+    if kind == 4 { bytes = at.data() } else { text = at.str() }
+    if kind == 2 && !text.is_empty() {
+        // Named as in system/files.blood: whole, or within one of the app's folders.
+        text = if text.len() >= 5 && std.bytes.eq_ignore_ascii_case(text, 0, 5, "file:") { from_url(text) } else { host.win.system.files.file_of(text) }
+    }
+    let key = at.u64()
+    Read { src: host.win.picture.load.Source { kind, text, key }, bytes, used: at.at - r.at() }
+}
+
+/// The path of a `file:` address, within the app's folders.
+fn from_url(url: str) -> str needs { host.win.All, std.Unsafe } {
+    let room = Vec.filled(4096, 0u16)
+    let n: u32 = 4096
+    if win.PathCreateFromUrlW(win.w(url), mut room, mut n, 0) < 0 { return "" }
+    host.win.system.files.file_of(std.utf16.utf16_to_utf8_lossy(room[0..std.num.min(n.to_u64(), 4096u64)]))
+}
+
+/// The number of the headers its site is asked with, which is part of its name in the caches.
+fn headers(s: host.win.picture.load.Source) -> u32 needs { host.win.All, std.Unsafe } {
+    if s.kind == 1 { host.win.picture.web_win.headers_of(s.text) } else { 0 }
+}
+fn key_of(s: host.win.picture.load.Source, w: host.win.picture.fit.Want) -> str needs { host.win.All, std.Unsafe } { host.win.picture.load.key_of(s, w, headers(s)) }
+/// The name of its download.
+fn download_of(s: host.win.picture.load.Source) -> str needs { host.win.All, std.Unsafe } { host.win.picture.load.ident(s, 1.0, headers(s)) }
+
+/// The bytes of a picture that needs no download, and the pixels a point its file's name says; none and why. On a worker.
+pub fn read_local(s: host.win.picture.load.Source, bytes: [u8], screen: f32) -> (Option<Vec<u8>>, f32, str) needs { host.win.All, std.Unsafe } {
+    if s.kind == 4 { return (.Some(bytes.to_vec()), 1.0, "") }
+    let path = s.text.clone()
+    let scale: f32 = 1.0
+    if s.kind == 3 {
+        let name = path.clone()
+        path = host.file(s.text)
+        scale = host.win.picture.load.suffix_scale(name)
+        if scale <= 1.0 {
+            // The smallest of its `@Nx` files at least as dense as the screen, else the densest.
+            let all = host.win.picture.load.denser(path)
+            let there: Vec<bool> = Vec.new()
+            for d in all { there.push(is_file(d.path)) }
+            if host.win.picture.load.densest(all[..], there[..], screen) is .Some(i) { path = all[i].path.clone(); scale = all[i].scale }
+        }
+    } else { scale = host.win.picture.load.suffix_scale(path) }
+    let cannot = "The file cannot be read."
+    if path.is_empty() { return (.None, scale, cannot) }
+    if host.win.system.files.read(path) is .Some(all) { return (.Some(all), scale, "") }
+    let words = host.win.system.files.words(win.Rt.GetLastError())
+    (.None, scale, if words.is_empty() { cannot } else { words })
+}
+fn is_file(path: str) -> bool needs { host.win.All, std.Unsafe } {
+    let a = win.GetFileAttributesW(win.w(host.win.system.files.long_path(path)))
+    a != win.INVALID_FILE_ATTRIBUTES && (a & win.FILE_ATTRIBUTE_DIRECTORY) == 0
+}
+
+// ---- What is kept
+
+/// A load that several wait for: each has its number in `waiting`. `number` tells it from a later one of the same name.
+struct Job {
+    number: u64, src: host.win.picture.load.Source, bytes: Vec<u8>, want: host.win.picture.fit.Want,
+    urgent: bool, decoding: bool, fetching: u64, waiting: Vec<(u64, Waiter)>,
+    /// Set when nobody waits any more, which the worker looks at: an object of `OFF`.
+    off: u64,
+}
+/// A download that loads of several sizes wait for, each by its own number.
+struct Download { fetch: u64, waiting: Vec<u64> }
+/// Who waits for a download: a load, by its name and number, or a request of a service (`size` for `image.size`).
+@derive(Copy) struct Asker { job: u64, request: u32, size: bool }
+
+struct Loads {
+    pics: host.win.picture.load.Shelf<u64>, downloads: host.win.picture.load.Shelf<Vec<u8>>, hashes: host.win.picture.load.Shelf<u64>,
+    jobs: Map<str, Job>,
+    /// A load's name by the number of who waits for it, for as long as he does.
+    seats: Map<u64, str>,
+    under: Map<str, Download>,
+    /// For each who waits for a download: its name, and who he is. Job askers are named by their job's name.
+    askers: Map<u64, (str, Asker, str)>,
+    followers: Vec<Waiter>,
+    last: u64,
+}
+@derive(Copy) struct Held { loads: host.win.code.kept.Kept<fn(Loads) -> ()> }
+const LOADS: win.Fixed<Held> = win.fixed("host.win.picture.loading")
+
+fn loads() -> host.win.code.kept.Kept<fn(Loads) -> ()> needs { host.win.All, std.Unsafe } {
+    let k = LOADS.get().loads
+    if !k.empty() { return k }
+    let i = win.MEMORYSTATUSEX { dwLength: win.size_MEMORYSTATUSEX }
+    let _ = win.GlobalMemoryStatusEx(mut i)
+    let made = host.win.code.kept.of(Loads {
+        pics: host.win.picture.load.Shelf.new(host.win.picture.load.pics_budget(i.ullTotalPhys)),
+        downloads: host.win.picture.load.Shelf.new(host.win.picture.load.DOWNLOADS_BUDGET),
+        hashes: host.win.picture.load.Shelf.new(host.win.picture.load.HASHES_BUDGET),
+        jobs: Map.new(), seats: Map.new(), under: Map.new(), askers: Map.new(), followers: Vec.new(), last: 0,
+    })
+    LOADS.set(Held { loads: made })
+    made
+}
+fn number() -> u64 needs { host.win.All, std.Unsafe } { loads().edit({ mut l => l.last += 1; l.last }) }
+
+/// Lets go of pictures that a shelf gave back.
+fn let_go(all: [u64]) needs { host.win.All, std.Unsafe } { for p in all { win.let_loose(p) } }
+/// One more reference to a picture, for who gets it.
+fn shared(p: u64) -> win.Own<win.IUnknown> needs { host.win.All, std.Unsafe } { win.own(win.IUnknown { raw: p }) }
+
+/// The one in memory already, or none.
+pub fn cached(s: host.win.picture.load.Source, w: host.win.picture.fit.Want) -> win.Own<win.IUnknown> needs { host.win.All, std.Unsafe } {
+    let key = key_of(s, w)
+    let p = loads().edit({ mut l => l.pics.get(key) ?? 0 })
+    if p == 0 { win.none<win.IUnknown>() } else { shared(p) }
+}
+fn keep(key: str, pic: win.IUnknown) needs { host.win.All, std.Unsafe } {
+    if pic.raw == 0 { return }
+    let held = win.own(pic).give()
+    let cost = host.C.VeinPicCost(pic)
+    let gone = loads().edit({ mut l => l.pics.put(key, held, cost) })
+    let_go(gone[..])
+}
+
+/// The same, and one that needs no download is read and decoded at once, for a drawing that cannot wait. None for one of the
+/// web that is not here yet.
+pub fn at_once(s: host.win.picture.load.Source, bytes: [u8], w: host.win.picture.fit.Want) -> win.Own<win.IUnknown> needs { host.win.All, std.Unsafe } {
+    let have = cached(s, w)
+    if !have.empty() || s.kind == 0 { return have }
+    have.release()
+    let all: Vec<u8> = Vec.new()
+    let scale: f32 = 1.0
+    if s.kind == 1 {
+        let name = download_of(s)
+        let .Some(got) = loads().edit({ mut l => l.downloads.get(name) }) else { return win.none<win.IUnknown>() }
+        all = got
+    } else {
+        let (read, by, _) = read_local(s, bytes, w.screen)
+        let .Some(got) = read else { return win.none<win.IUnknown>() }
+        all = got
+        scale = by
+    }
+    let (pic, _) = host.win.picture.decode.decode(all[..], w, scale)
+    keep(key_of(s, w), pic.it())
+    pic
+}
+
+// ---- Loads
+
+/// An object for each load, set when nobody waits for it any more.
+@derive(Copy) struct Off { off: bool }
+const OFF: win.Lock = win.lock("host.win.picture.loading.off")
+
+/// What `load` does, for a `Waiter` of Blood's or of C++'s. What comes back is his seat: when it goes, he waits no more.
+pub fn begin(source: [u8], want: host.win.picture.fit.Want, urgent: bool, w: Waiter) -> win.Own<win.IUnknown> needs { host.win.All, std.Unsafe } {
+    let read = read_source(source)
+    let src = read.src
+    let id = number()
+    let key = key_of(src, want)
+    let name = download_of(src)
+    let hurry = loads().edit({ mut l => joined(mut l, key, id, w, urgent) })
+    let seat: win.Own<win.IUnknown> = SEAT.make()
+    SEAT.edit(seat.it(), { mut s => s.id = id })
+    loads().edit({ mut l => l.seats.insert(id, key.clone()) })
+    if hurry is .Some(f) {
+        if f != 0 { hurry_download(f) }
+        return seat
+    }
+    // A new one.
+    let job = number()
+    let off = win.boxed(Off { off: false }).give()
+    let have: Option<Vec<u8>> = if src.kind == 1 { loads().edit({ mut l => l.downloads.get(name) }) } else { .None }
+    loads().edit({ mut l => l.jobs.insert(key.clone(), Job { number: job, src: src.clone(), bytes: read.bytes, want, urgent, decoding: false, fetching: 0, waiting: [(id, w)], off }) })
+    if src.kind != 1 || have.is_some() { decode_later(key, have) } else {
+        let asker = join(src, urgent, key, Asker { job, request: 0, size: false })
+        loads().edit({ mut l => set_fetching(mut l, key, job, asker) })
+    }
+    seat
+}
+/// Waits with a load of that name that is there; the download to hurry when it has one, 0 when it has none, none when there is
+/// no such load.
+fn joined(mut l: Loads, key: str, id: u64, w: Waiter, urgent: bool) -> Option<u64> {
+    let .Some(job) = l.jobs.remove(key) else { return .None }
+    let hurry: u64 = 0
+    if urgent && !job.urgent { job.urgent = true; hurry = job.fetching }
+    job.waiting.push((id, w))
+    l.jobs.insert(key.clone(), move job)
+    .Some(hurry)
+}
+fn set_fetching(mut l: Loads, key: str, number: u64, asker: u64) {
+    let .Some(job) = l.jobs.remove(key) else { return }
+    if job.number == number { job.fetching = asker }
+    l.jobs.insert(key.clone(), move job)
+}
+
+/// What a worker is given.
+@derive(Copy) struct Decode { key: win.Text, number: u64, kind: u32, text: win.Text, key64: u64, bytes: win.Text, have: bool, want: host.win.picture.fit.Want, off: win.Strong<win.IUnknown> }
+/// What comes back of it.
+@derive(Copy) struct Decoded { key: win.Text, number: u64, pic: win.Strong<win.IUnknown>, why: win.Text }
+
+fn decode_later(key: str, have: Option<Vec<u8>>) needs { host.win.All, std.Unsafe } {
+    let .Some(d) = loads().edit({ mut l => to_decode(mut l, key, have) }) else { return }
+    host.win.picture.workers.run(d.1, d.0, { d => decode_now(d) })
+}
+fn to_decode(mut l: Loads, key: str, have: Option<Vec<u8>>) -> Option<(Decode, bool)> needs { host.win.All, std.Unsafe } {
+    let .Some(job) = l.jobs.remove(key) else { return .None }
+    job.decoding = true
+    let given: [u8] = if have is .Some(b) { b } else { job.bytes }
+    let d = Decode {
+        key: win.kept(key), number: job.number, kind: job.src.kind, text: win.kept(job.src.text), key64: job.src.key, bytes: win.kept_bytes(given), have: have.is_some(),
+        want: job.want, off: win.strong(win.IUnknown { raw: job.off }),
+    }
+    let urgent = job.urgent
+    l.jobs.insert(key.clone(), move job)
+    .Some((d, urgent))
+}
+/// On a worker.
+fn decode_now(d: Decode) needs { host.win.All, std.Unsafe } {
+    if OFF.in_box<Off>(d.off.get(), { mut _ => () }).off { return }
+    let src = host.win.picture.load.Source { kind: d.kind, text: d.text.get(), key: d.key64 }
+    let bytes = d.bytes.bytes()
+    let (all, scale, why): (Option<Vec<u8>>, f32, str) = if d.have { (.Some(bytes), 1.0f32, "") } else { read_local(src, bytes[..], d.want.screen) }
+    let (pic, words) = if all is .Some(file) { host.win.picture.decode.decode(file[..], d.want, scale) } else { (win.none<win.IUnknown>(), why) }
+    host.later(Decoded { key: d.key, number: d.number, pic: win.strong(pic.it()), why: win.kept(words) }, { r => decoded(r) })
+    pic.release()
+}
+fn decoded(r: Decoded) needs { host.win.All, std.Unsafe } { finish(r.key.get(), r.number, r.pic.get(), r.why.get()) }
+
+/// The end of the load of that name and number: the picture is kept, and who waits for it is told.
+fn finish(key: str, number: u64, pic: win.IUnknown, why: str) needs { host.win.All, std.Unsafe } {
+    keep(key, pic)
+    let .Some(job) = loads().edit({ mut l => ended(mut l, key, number) }) else { return }
+    for (id, w) in job.waiting {
+        let waits = loads().edit({ mut l => l.seats.remove(id).is_some() })
+        tell(w, pic.raw, why, !waits)
+    }
+    win.let_loose(job.off)
+}
+fn ended(mut l: Loads, key: str, number: u64) -> Option<Job> {
+    let .Some(job) = l.jobs.remove(key) else { return .None }
+    if job.number != number { l.jobs.insert(key.clone(), move job); return .None }
+    .Some(job)
+}
+
+/// Who waits for a load holds his seat: an object that ends his wait when it goes.
+@derive(Copy) struct Seat { id: u64 }
+const SEAT: win.Kind<Seat> = win.kind("host.win.picture.loading.seat")
+
+fn stood_up(id: u64) needs { host.win.All, std.Unsafe } {
+    let .Some(key) = loads().edit({ mut l => l.seats.remove(id) }) else { return }
+    let (w, last) = loads().edit({ mut l => left(mut l, key, id) })
+    if w is .Some(one) { tell(one, 0, "", true) }
+    if last is .Some(job) {
+        let _ = OFF.in_box<Off>(win.IUnknown { raw: job.off }, { mut o => o.off = true })
+        if job.fetching != 0 { part(job.fetching) }
+        // A worker may still have it: its own reference goes with it.
+        win.let_loose(job.off)
+    }
+}
+/// Takes him out of the load; and the load, when he was the last who waited.
+fn left(mut l: Loads, key: str, id: u64) -> (Option<Waiter>, Option<Job>) {
+    let .Some(job) = l.jobs.remove(key) else { return (.None, .None) }
+    let w: Option<Waiter> = .None
+    let rest: Vec<(u64, Waiter)> = Vec.new()
+    for (i, one) in job.waiting { if i == id { w = .Some(one) } else { rest.push((i, one)) } }
+    job.waiting = rest
+    if job.waiting.is_empty() { return (w, .Some(job)) }
+    l.jobs.insert(key.clone(), move job)
+    (w, .None)
+}
+
+// ---- Downloads that several pictures wait for: the same address in several sizes
+
+/// Waits for the download of `src` with others, and starts it when it is the first; his number.
+fn join(src: host.win.picture.load.Source, urgent: bool, key: str, who: Asker) -> u64 needs { host.win.All, std.Unsafe } {
+    let me = number()
+    let name = download_of(src)
+    let had = loads().edit({ mut l => asked(mut l, me, name, key, who) })
+    if had is .Some(f) { if urgent { host.win.picture.web_win.urge(f) }; return me }
+    let f = host.win.picture.web_win.fetch(src.text, urgent, win.kept(name), { n, bytes, why => fetched(n.get(), bytes, why) })
+    loads().edit({ mut l => started(mut l, name, f) })
+    me
+}
+/// The download he now waits for, when it was there.
+fn asked(mut l: Loads, me: u64, name: str, key: str, who: Asker) -> Option<u64> {
+    l.askers.insert(me, (name.clone(), who, key.clone()))
+    let .Some(d) = l.under.remove(name) else { l.under.insert(name.clone(), Download { fetch: 0, waiting: [me] }); return .None }
+    d.waiting.push(me)
+    let f = d.fetch
+    l.under.insert(name.clone(), move d)
+    .Some(f)
+}
+fn started(mut l: Loads, name: str, f: u64) {
+    let .Some(d) = l.under.remove(name) else { return }
+    d.fetch = f
+    l.under.insert(name.clone(), move d)
+}
+fn fetched(name: str, bytes: win.Text, why: str) needs { host.win.All, std.Unsafe } {
+    let all = bytes.bytes()
+    let .Some(d) = loads().edit({ mut l => l.under.remove(name) }) else { return }
+    if !bytes.empty() { let _ = loads().edit({ mut l => l.downloads.put(name, all.clone(), all.len()) }) }
+    for me in d.waiting {
+        let .Some((_, who, key)) = loads().edit({ mut l => l.askers.remove(me) }) else { continue }
+        got(who, key, if bytes.empty() { .None } else { .Some(all.clone()) }, why)
+    }
+}
+/// What a download brought to one who waited.
+fn got(who: Asker, key: str, bytes: Option<Vec<u8>>, why: str) needs { host.win.All, std.Unsafe } {
+    if who.job != 0 {
+        loads().edit({ mut l => set_fetching(mut l, key, who.job, 0) })
+        if bytes.is_some() { decode_later(key, bytes) } else { finish(key, who.job, win.IUnknown { raw: 0 }, why) }
+        return
+    }
+    answered(who, bytes, 1.0, why)
+}
+fn part(me: u64) needs { host.win.All, std.Unsafe } {
+    let f = loads().edit({ mut l => parted(mut l, me) })
+    if f != 0 { host.win.picture.web_win.stop(f) }
+}
+/// The download to stop, when he was the last who waited for it; else 0.
+fn parted(mut l: Loads, me: u64) -> u64 {
+    let .Some((name, _, _)) = l.askers.remove(me) else { return 0 }
+    let .Some(d) = l.under.remove(name) else { return 0 }
+    d.waiting.retain { i => i != me }
+    if !d.waiting.is_empty() { l.under.insert(name.clone(), move d); return 0 }
+    d.fetch
+}
+fn hurry_download(me: u64) needs { host.win.All, std.Unsafe } {
+    let f = loads().edit({ mut l => fetch_of(l, me) })
+    if f != 0 { host.win.picture.web_win.urge(f) }
+}
+fn fetch_of(l: Loads, me: u64) -> u64 {
+    let .Some(who) = l.askers.get_view(me) else { return 0 }
+    if l.under.get_view(who.0) is .Some(d) { d.fetch } else { 0 }
+}
+
+// ---- For those who draw
+
+/// Grows when a site has other headers: what came from the web is asked for again.
+pub fn edition() -> u32 needs { host.win.All, std.Unsafe } { EDITION.get() + 1 }
+const EDITION: win.Fixed<u32> = win.fixed("host.win.picture.loading.edition")
+
+/// `f` hears it then, for as long as the app runs.
+@inline pub fn on_again<T: std.Copy>(move state: T, f: (T) -> ()) needs { host.win.All, std.Unsafe } {
+    let code = win.Code.LPTHREAD_START_ROUTINE({ at => { let t = win.nth<Told>(at, 0); f(win.unboxed<T>(win.IUnknown { raw: t.data })); 0 } })
+    follow(Waiter { code, data: win.boxed(move state).give() })
+}
+pub fn follow(w: Waiter) needs { host.win.All, std.Unsafe } { loads().edit({ mut l => l.followers.push(w) }) }
+
+/// Forgets the decoded pictures and downloads held in memory. What is shown keeps its own.
+pub fn trim() needs { host.win.All, std.Unsafe } {
+    let (pics, hashes) = loads().edit({ mut l => { let _ = l.downloads.clear(); (l.pics.clear(), l.hashes.clear()) } })
+    let_go(pics[..])
+    let_go(hashes[..])
+}
+
+/// The placeholder of a ThumbHash or BlurHash, told on the main thread: at once when it is kept.
+@derive(Copy) struct Hashing { key: win.Text, thumb: win.Text, blur: win.Text, w: Waiter }
+@derive(Copy) struct Hashed { key: win.Text, pic: win.Strong<win.IUnknown>, w: Waiter }
+/// `f` hears the picture, which it does not hold, and does not hear of a hash that is none.
+@inline pub fn hash<T: std.Copy>(thumb: str, blur: str, move state: T, f: (T, win.IUnknown) -> ()) needs { host.win.All, std.Unsafe } {
+    let code = win.Code.LPTHREAD_START_ROUTINE({ at => {
+        let t = win.nth<Told>(at, 0)
+        if !t.stopped { f(win.unboxed<T>(win.IUnknown { raw: t.data }), win.IUnknown { raw: t.pic }) }
+        win.let_loose(t.data)
+        0
+    } })
+    hashed(thumb, blur, Waiter { code, data: win.boxed(move state).give() })
+}
+pub fn hashed(thumb: str, blur: str, w: Waiter) needs { host.win.All, std.Unsafe } {
+    let key = host.win.picture.load.hash_key(thumb, blur)
+    let have = loads().edit({ mut l => l.hashes.get(key) ?? 0 })
+    if have != 0 { tell(w, have, "", false); return }
+    host.win.picture.workers.run(true, Hashing { key: win.kept(key), thumb: win.kept(thumb), blur: win.kept(blur), w }, { h => hash_now(h) })
+}
+fn hash_now(h: Hashing) needs { host.win.All, std.Unsafe } {
+    let thumb = h.thumb.get()
+    let pic = placeholder(if thumb.is_empty() { host.win.picture.hash.blur_hash(h.blur.get()) } else { host.win.picture.hash.thumb_hash(thumb) })
+    if pic.empty() { pic.release(); host.later(h.w, { w => tell(w, 0, "", true) }); return }
+    host.later(Hashed { key: h.key, pic: win.strong(pic.it()), w: h.w }, { r => hash_came(r) })
+    pic.release()
+}
+/// A picture of the pixels of a hash, at one pixel a point.
+fn placeholder(p: Option<host.win.picture.pixels.Pixels>) -> win.Own<win.IUnknown> needs { host.win.All, std.Unsafe } {
+    let .Some(px) = p else { return win.none<win.IUnknown>() }
+    let frame = host.win.picture.pixels.given(px.bits[..], px.w, px.h)
+    if frame.raw == 0 { return win.none<win.IUnknown>() }
+    win.owned(host.win.picture.decode.made(host.win.picture.fit.Size { w: px.w.to_f32(), h: px.h.to_f32() }, 1.0, false, [frame], [], 0.0, 0))
+}
+fn hash_came(r: Hashed) needs { host.win.All, std.Unsafe } {
+    let p = r.pic.get()
+    let held = win.own(p).give()
+    let gone = loads().edit({ mut l => l.hashes.put(r.key.get(), held, 1) })
+    let_go(gone[..])
+    tell(r.w, p.raw, "", false)
+}
+
+// ---- Services
+
+/// The bytes of any source, downloaded or read, for a request: `image.prefetch` answers when they are there, `image.size` with
+/// the picture's size.
+@derive(Copy) struct Local { request: u32, size: bool, kind: u32, text: win.Text, key: u64, bytes: win.Text, screen: f32 }
+fn bytes_for(request: u32, size: bool, record: [u8]) needs { host.win.All, std.Unsafe } {
+    let read = read_source(record)
+    let src = read.src
+    let who = Asker { job: 0, request, size }
+    if src.kind == 1 {
+        let name = download_of(src)
+        if loads().edit({ mut l => l.downloads.get(name) }) is .Some(have) { answered(who, .Some(have), 1.0, ""); return }
+        let _ = join(src, false, "", who)
+        return
+    }
+    let w = host.C.VeinFront()
+    let screen = if w.raw == 0 { 1.0f32 } else { host.C.VeinWindowScale(w) }
+    host.win.picture.workers.run(false, Local { request, size, kind: src.kind, text: win.kept(src.text), key: src.key, bytes: win.kept_bytes(read.bytes[..]), screen }, { l => read_for(l) })
+}
+/// On a worker.
+fn read_for(l: Local) needs { host.win.All, std.Unsafe } {
+    let src = host.win.picture.load.Source { kind: l.kind, text: l.text.get(), key: l.key }
+    let (all, scale, why) = read_local(src, l.bytes.bytes()[..], l.screen)
+    answered(Asker { job: 0, request: l.request, size: l.size }, all, scale, why)
+}
+/// From any thread.
+fn answered(who: Asker, bytes: Option<Vec<u8>>, scale: f32, why: str) needs { host.win.All, std.Unsafe } {
+    let .Some(all) = bytes else { answer(who.request, 1, why); return }
+    if !who.size { answer(who.request, 0, []); return }
+    host.win.picture.workers.run(false, Measure { request: who.request, bytes: win.kept_bytes(all[..]), scale }, { m => measured(m) })
+}
+@derive(Copy) struct Measure { request: u32, bytes: win.Text, scale: f32 }
+fn measured(m: Measure) needs { host.win.All, std.Unsafe } {
+    let s = host.win.picture.decode.measure(m.bytes.bytes()[..])
+    if s.w <= 0.0 { answer(m.request, 1, host.win.picture.file.UNREADABLE); return }
+    let b = std.bytes.Bytes.new()
+    b.push_u32_le(s.w.to_bits()); b.push_u32_le(s.h.to_bits()); b.push_u32_le(m.scale.to_bits())
+    answer(m.request, 0, b.view_of())
+}
+/// A reply goes from the main thread: from any other one it goes there.
+@derive(Copy) struct Answer { request: u32, status: i32, body: win.Text }
+fn answer(request: u32, status: i32, body: [u8]) needs { host.win.All, std.Unsafe } {
+    host.later(Answer { request, status, body: win.kept_bytes(body) }, { a => host.reply(a.request, a.status, a.body.bytes()[..]) })
+}
+
+fn set_headers(request: u32, mut r: host.Reader) needs { host.win.All, std.Unsafe } {
+    let site = host.win.picture.web_win.site_of(r.str())
+    if !site.is_empty() && host.win.picture.web_win.set_headers(site, host.win.system.http_win.pairs(mut r)) {
+        EDITION.edit({ mut e => e += 1 })
+        host.win.picture.image_node.site_changed(site)
+        let all = loads().read({ l => l.followers.clone() })
+        for w in all { tell(w, 0, "", false) }
+    }
+    if request != 0 { host.reply(request, 0, []) }
+}
+fn clear(request: u32, mut r: host.Reader) needs { host.win.All, std.Unsafe } {
+    trim()
+    if r.flag() { host.win.picture.web_win.clear_disk(request, { q => host.reply(q, 0, []) }) } else { host.reply(request, 0, []) }
+}
+
+pub fn load() needs { host.win.All, std.Unsafe } {
+    SEAT.begin()
+    let t: win.IUnknown = SEAT.face()
+    win.Basis.last(t.raw, { me => stood_up(SEAT.state(win.IUnknown { raw: me }).id) })
+    SEAT.done()
+    host.on_call("image.headers", { request, move r => set_headers(request, mut r) })
+    host.on_call("image.prefetch", { request, move r => bytes_for(request, false, r.bytes()[..]) })
+    host.on_call("image.size", { request, move r => bytes_for(request, true, r.bytes()[..]) })
+    host.on_call("image.clear", { request, move r => clear(request, mut r) })
+}
+
+// ---- For C++: picture.h has the same as inline functions. Pictures and seats go out with a reference for the caller.
+
+@export("VeinPicSource") pub fn c_source(record: u64, length: u64, kind: u64, key: u64) -> u64 {
+    provide { std.Unsafe } { provide { host.win.All } { sourced(win.bytes_at(record, length)[..], kind, key) } }
+}
+fn sourced(record: [u8], kind: u64, key: u64) -> u64 needs { host.win.All, std.Unsafe } {
+    let r = read_source(record)
+    win.set_at(kind, r.src.kind)
+    win.set_at(key, r.src.key)
+    r.used
+}
+fn want_of(px: host.Size, fit: u32, blur: f32, page: u32, frames: bool, screen: f32) -> host.win.picture.fit.Want {
+    host.win.picture.fit.Want { px: host.win.picture.fit.Size { w: px.w, h: px.h }, fit, blur, page, frames, screen }
+}
+@export("VeinPicCachedOf") pub fn c_cached(record: u64, length: u64, move px: host.Size, fit: u32, blur: f32, page: u32, frames: bool, screen: f32) -> u64 {
+    provide { std.Unsafe } { provide { host.win.All } { cached(read_source(win.bytes_at(record, length)[..]).src, want_of(px, fit, blur, page, frames, screen)).give() } }
+}
+@export("VeinPicAtOnceOf") pub fn c_at_once(record: u64, length: u64, move px: host.Size, fit: u32, blur: f32, page: u32, frames: bool, screen: f32) -> u64 {
+    provide { std.Unsafe } { provide { host.win.All } { at_once_of(win.bytes_at(record, length)[..], want_of(px, fit, blur, page, frames, screen)).give() } }
+}
+fn at_once_of(record: [u8], w: host.win.picture.fit.Want) -> win.Own<win.IUnknown> needs { host.win.All, std.Unsafe } {
+    let r = read_source(record)
+    at_once(r.src, r.bytes[..], w)
+}
+@export("VeinPicBegin") pub fn c_begin(record: u64, length: u64, move px: host.Size, fit: u32, blur: f32, page: u32, frames: bool, screen: f32, urgent: bool, code: u64, data: u64) -> u64 {
+    provide { std.Unsafe } { provide { host.win.All } { begin(win.bytes_at(record, length)[..], want_of(px, fit, blur, page, frames, screen), urgent, Waiter { code, data }).give() } }
+}
+@export("VeinPicEditionNow") pub fn c_edition() -> u32 { provide { std.Unsafe } { provide { host.win.All } { edition() } } }
+@export("VeinPicFollow") pub fn c_follow(code: u64, data: u64) { provide { std.Unsafe } { provide { host.win.All } { follow(Waiter { code, data }) } } }
+@export("VeinPicTrim") pub fn c_trim() { provide { std.Unsafe } { provide { host.win.All } { trim() } } }
+@export("VeinPicHashedOf") pub fn c_hashed(thumb: u64, thumb_length: u64, blur: u64, blur_length: u64, code: u64, data: u64) {
+    provide { std.Unsafe } { provide { host.win.All } { hashed(text_at(thumb, thumb_length), text_at(blur, blur_length), Waiter { code, data }) } }
+}
+fn text_at(at: u64, n: u64) -> str needs { host.win.All, std.Unsafe } { std.text.from_utf8_lossy(win.bytes_at(at, n)[..]) }
+@export("VeinPicBucket") pub fn c_bucket(move points: host.Size, scale: f32) -> host.Size { host.win.picture.held.px(points, scale) }
+@export("VeinPicPlaced") pub fn c_placed(move own: host.Size, move box: host.Size, how: u32, move focus: host.Point) -> host.Rect {
+    let r = host.win.picture.fit.placed(host.win.picture.fit.Size { w: own.w, h: own.h }, host.win.picture.fit.Size { w: box.w, h: box.h }, how, host.win.picture.fit.Point { x: focus.x, y: focus.y })
+    host.Rect { x: r.x, y: r.y, w: r.w, h: r.h }
+}

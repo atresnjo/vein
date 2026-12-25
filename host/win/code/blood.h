@@ -69,10 +69,6 @@ void VeinPaintEmoji(IDWriteTextLayout *layout, const wchar_t *text, uint64_t uni
 
 // ---- What the diff view alone asks for
 
-/// A `text::Selectable` whose text can be selected now; how many units it has; and the one nearest to a point of the node.
-bool VeinSelectable(Node *n);
-uint32_t VeinSelectableLength(Node *n);
-uint32_t VeinSelectablePlace(Node *n, plain::Point p);
 /// `text::pressesText` and `clearSelection`.
 bool VeinPressesText();
 void VeinClearSelection();

@@ -3,45 +3,57 @@
 #include "picture.h"
 #include "../system/system.h"
 #include "../blood.h"
+#include "blood.h"
 #include <cstring>
 #include <algorithm>
 #include <cmath>
 #include <unordered_map>
+#include <atomic>
 
 namespace vein::pics {
 
 const uint32_t LONGEST = 4096; // no side of a decoded picture is longer
 const uint32_t MOST_FRAMES = 400;
 
-// ---- pixels.cpp
+// ---- pixels.blood
 
+extern "C" {
+IWICImagingFactory *VeinCodecs();
+IStream *VeinStreamOf(const char *bytes, uint64_t length); // the caller releases it
+Pixels *VeinRead(IWICBitmapSource *from);
+Pixels *VeinScaled(const uint8_t *bits, uint64_t size, uint32_t w, uint32_t h, uint32_t toW, uint32_t toH);
+void VeinUpright(const uint8_t *bits, uint64_t size, uint32_t w, uint32_t h, uint32_t orientation, uint8_t *to, uint64_t toSize);
+void VeinSoften(uint8_t *bits, uint64_t size, uint32_t w, uint32_t h, float sigma);
+bool VeinOpaque(const uint8_t *bits, uint64_t size);
+}
 /// Windows' codecs, for any thread that has COM.
-IWICImagingFactory *codecs();
+inline IWICImagingFactory *codecs() { return VeinCodecs(); }
 /// The bytes of a file as a stream; they have to stay for as long as it is there.
-Com<IStream> streamOf(std::string_view bytes);
+inline Com<IStream> streamOf(std::string_view bytes) { Com<IStream> s; s.Attach(VeinStreamOf(bytes.data(), bytes.size())); return s; }
 /// What a source has, as pixels; null when it is damaged or there is no memory.
-std::shared_ptr<Pixels> read(IWICBitmapSource *from);
-std::shared_ptr<Pixels> scaled(const Pixels &p, uint32_t w, uint32_t h);
+inline std::shared_ptr<Pixels> read(IWICBitmapSource *from) { return std::shared_ptr<Pixels>(VeinRead(from)); }
+inline std::shared_ptr<Pixels> scaled(const Pixels &p, uint32_t w, uint32_t h) { return std::shared_ptr<Pixels>(VeinScaled(p.bits.get(), bitsSize(p), p.w, p.h, w, h)); }
 /// Turned as EXIF's orientation 1 to 8 says.
-std::shared_ptr<Pixels> upright(std::shared_ptr<Pixels> p, uint32_t orientation);
+inline std::shared_ptr<Pixels> upright(std::shared_ptr<Pixels> p, uint32_t o) {
+    if (!p || o < 2 || o > 8) return p;
+    auto out = std::make_shared<Pixels>(o >= 5 ? p->h : p->w, o >= 5 ? p->w : p->h);
+    if (!out->bits || !p->bits) return nullptr;
+    VeinUpright(p->bits.get(), p->size(), p->w, p->h, o, out->bits.get(), out->size());
+    return out;
+}
 /// Blurred in place; what lies past the edge is like the edge.
-void soften(Pixels &p, float sigma);
-bool opaque(const Pixels &p);
+inline void soften(Pixels &p, float sigma) { if (p.bits) VeinSoften(p.bits.get(), p.size(), p.w, p.h, sigma); }
+inline bool opaque(const Pixels &p) { return VeinOpaque(p.bits.get(), bitsSize(p)); }
 /// A file of it. `hr` says why there is none.
 enum Format : uint32_t { PNG, JPEG, HEIC, JPEG_OR_PNG };
-std::string encoded(const Pixels &p, Format format, float quality, HRESULT *hr = nullptr);
+inline std::string encoded(const Pixels &p, Format format, float quality, HRESULT *hr = nullptr) {
+    std::string file;
+    const HRESULT why = VeinEncoded(p.bits.get(), bitsSize(p), p.w, p.h, format, quality, out(file));
+    if (FAILED(why) && hr) *hr = why;
+    return file;
+}
 
-/// Drops the bitmaps of pictures that were not drawn for a while.
-void sweep();
-
-// ---- decode.cpp
-
-/// The picture for `want`, from a file's bytes; null and `why`. On a worker.
-PicRef decode(std::string_view file, const Want &want, float scale, std::string &why);
-/// Its own size from its head; 0, 0 for what is no picture.
-Size measure(std::string_view file);
-/// How much of its own size a picture is decoded at: `own` is pixels for bitmaps, points for drawings.
-double factor(Size own, float scale, const Want &want);
+// ---- decode.blood
 
 /// What the head of a file says of its picture.
 struct Head {
@@ -49,28 +61,44 @@ struct Head {
     bool moves = false, lossy = false; // `lossy`: of a kind that is decoded at a part of its size
     std::string mime, extension;
 };
+extern "C" {
+IUnknown *VeinDecode(const char *file, uint64_t length, plain::Size px, uint32_t fit, float blur, uint32_t page, bool frames, float screen, float scale, OutText *why);
+void VeinMeasure(const char *file, uint64_t length, plain::Size *size);
+double VeinFactor(plain::Size own, float scale, plain::Size px, uint32_t fit, float screen);
+bool VeinHeadOf(const char *file, uint64_t length, HeadSeen *head, OutText *mime, OutText *extension, OutText *why);
+Pixels *VeinShrunk(const char *file, uint64_t length, double part, OutText *why);
+bool VeinInflated(const char *deflated, uint64_t length, uint64_t most, OutText *out);
+}
+/// The picture for `want`, from a file's bytes; null and `why`. On a worker.
+inline PicRef decode(std::string_view file, const Want &want, float scale, std::string &why) {
+    return unheld(VeinDecode(file.data(), file.size(), plain::of(want.px), want.fit, want.blur, want.page, want.frames, want.screen, scale, out(why)));
+}
+/// Its own size from its head; 0, 0 for what is no picture.
+inline Size measure(std::string_view file) { plain::Size s{0, 0}; VeinMeasure(file.data(), file.size(), &s); return s; }
+/// How much of its own size a picture is decoded at: `own` is pixels for bitmaps, points for drawings.
+inline double factor(Size own, float scale, const Want &want) { return VeinFactor(plain::of(own), scale, plain::of(want.px), want.fit, want.screen); }
 /// Bitmaps alone. Empty, and `why`, for anything else.
-std::optional<Head> headOf(std::string_view file, std::string &why);
+inline std::optional<Head> headOf(std::string_view file, std::string &why) {
+    HeadSeen seen{};
+    Head h;
+    if (!VeinHeadOf(file.data(), file.size(), &seen, out(h.mime), out(h.extension), out(why))) return {};
+    h.w = seen.w; h.h = seen.h; h.frames = seen.frames; h.moves = seen.moves; h.lossy = seen.lossy;
+    return h;
+}
 /// The first picture made smaller, by `part` of its size at most 1, never rounded up.
-std::shared_ptr<Pixels> shrunk(std::string_view file, double part, std::string &why);
+inline std::shared_ptr<Pixels> shrunk(std::string_view file, double part, std::string &why) { return std::shared_ptr<Pixels>(VeinShrunk(file.data(), file.size(), part, out(why))); }
+/// What DEFLATE packed. Nothing when it is damaged or longer than `most`.
+inline std::optional<std::string> inflated(std::string_view deflated, size_t most) {
+    std::string all;
+    if (!VeinInflated(deflated.data(), deflated.size(), most, out(all))) return {};
+    return all;
+}
 
-std::optional<std::string> inflated(std::string_view deflated, size_t most);
+// ---- web_win.blood
 
-// ---- web.cpp
-
+extern "C" void VeinPicSiteOf(const char *url, uint64_t length, OutText *out);
 /// Scheme, host and port of a web address, empty for any other. Any thread.
-std::string siteOf(const std::string &url);
-/// The number of the headers its site is asked with now, 0 for none.
-uint32_t headersOf(const std::string &url);
-/// Sets a site's headers. True when they differ from before.
-bool setHeaders(const std::string &site, sys::Pairs headers);
-/// Downloads, or takes what is kept on the disk, and answers once on the main thread: the bytes, or null and why.
-using Fetched = std::function<void(std::shared_ptr<const std::string> bytes, const std::string &error)>;
-uint64_t fetch(const std::string &url, bool urgent, Fetched got);
-void urge(uint64_t fetch);
-void stopFetch(uint64_t fetch);
-/// Forgets every download on the disk, then runs `done`.
-void clearDisk(std::function<void()> done);
+inline std::string siteOf(const std::string &url) { std::string s; VeinPicSiteOf(url.data(), url.size(), out(s)); return s; }
 
 // ---- hash.blood
 
@@ -90,31 +118,44 @@ inline PixelsRef thumbHash(std::string_view base64) { std::string b; const uint6
 inline PixelsRef blurHash(std::string_view hash) { std::string b; const uint64_t n = VeinBlurHash(hash.data(), hash.size(), out(b)); return fromHash(n, b); }
 inline std::string unbase64(std::string_view text) { std::string b; VeinUnbase64(text.data(), text.size(), out(b)); return b; }
 
-// ---- load.cpp
+// ---- workers.blood
 
 /// Runs `work` on a worker with COM, the urgent ones first.
-void work(bool urgent, std::function<void()> work);
-/// Images that show something of a site load it again.
-extern std::function<void(const std::string &site)> siteChanged;
-/// The placeholder for a hash, on the main thread, at once when it is kept.
-void hashed(const std::string &thumb, const std::string &blur, std::function<void(PicRef)> got);
+extern "C" void VeinPicWork(bool urgent, DWORD (WINAPI *code)(void *box), void *box);
+inline DWORD WINAPI runWork(void *box) {
+    const std::unique_ptr<std::function<void()>> f(static_cast<std::function<void()> *>(box));
+    try { (*f)(); } catch (...) {}
+    return 0;
+}
+inline void work(bool urgent, std::function<void()> what) { VeinPicWork(urgent, runWork, new std::function<void()>(std::move(what))); }
 
-// ---- easel.cpp
+// ---- easel.blood
 
+extern "C" {
+void VeinEaselTake();
+void VeinEaselGive();
+/// Its parts, which it keeps; null when there are none.
+ID2D1DeviceContext *VeinEaselParts(ID2D1Factory1 **factory, ID2D1Device **device);
+Pixels *VeinEaselDraws(uint32_t w, uint32_t h, const void *draw);
+}
 /// A Direct2D device in software, with a factory of its own: drawing on it neither waits for the screen's nor holds it up.
 /// One thread at a time has it.
 class Easel {
 public:
-    Easel();
-    ~Easel();
+    Easel() { VeinEaselTake(); dc = VeinEaselParts(&factory, &device); }
+    ~Easel() { VeinEaselGive(); }
+    Easel(const Easel &) = delete;
+    Easel &operator=(const Easel &) = delete;
     explicit operator bool() const { return dc != nullptr; }
     ID2D1Factory1 *factory = nullptr;
     ID2D1Device *device = nullptr;
     ID2D1DeviceContext *dc = nullptr;
     /// Draws into a picture of `w` by `h` pixels at 96 DPI.
-    std::shared_ptr<Pixels> paint(uint32_t w, uint32_t h, const std::function<void()> &draw);
-private:
-    std::unique_lock<std::mutex> turn;
+    std::shared_ptr<Pixels> paint(uint32_t w, uint32_t h, const std::function<void()> &draw) {
+        std::shared_ptr<Pixels> p(VeinEaselDraws(w, h, &draw));
+        dc = VeinEaselParts(&factory, &device);
+        return p;
+    }
 };
 
 // ---- svg.blood

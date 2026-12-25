@@ -14,7 +14,7 @@ app made with Vein contains the parts it uses, so whoever ships one probably has
 | The loader of WebView2, in Windows apps that show web pages. It is not in this repository: `tools/windows/setup` fetches it | `host/win/media/use/web.blood` | [Microsoft.Web.WebView2](https://www.nuget.org/packages/Microsoft.Web.WebView2) 1.0.4443.33 | BSD 3-Clause |
 | ThumbHash | `host/shared/image_hash.blood`, `host/win/picture/hash_pixels.blood` | [ThumbHash](https://github.com/evanw/thumbhash) | MIT |
 | BlurHash | `host/shared/image_hash.blood`, `host/win/picture/hash_pixels.blood` | [BlurHash](https://github.com/woltapp/blurhash) | MIT |
-| Paths of symbols Windows has no sign for | `host/win/picture/symbol_paths.cpp` | [Fluent UI System Icons](https://github.com/microsoft/fluentui-system-icons) | MIT |
+| Paths of symbols Windows has no sign for | `host/win/picture/symbol_paths.blood` | [Fluent UI System Icons](https://github.com/microsoft/fluentui-system-icons) | MIT |
 | Ticks of a scale | `plot/scale.blood` | [d3-array](https://github.com/d3/d3-array) | ISC |
 | Squarified treemap | `plot/tree.blood` | [d3-hierarchy](https://github.com/d3/d3-hierarchy) | ISC |
 | Layout of flows between nodes | `plot/flow.blood` | [d3-sankey](https://github.com/d3/d3-sankey) | BSD 3-Clause |
