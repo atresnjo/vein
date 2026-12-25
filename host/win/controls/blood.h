@@ -1,4 +1,4 @@
-// What the controls in Blood have of the dialogs, which are C++ still, and the methods a control has beside those of a node.
+// The methods a control has beside those of a node.
 #pragma once
 #include "../blood.h"
 
@@ -31,17 +31,4 @@ MIDL_INTERFACE("6b1f0a52-3c1e-4d0c-9a51-7d1be5a10101") ControlCalls : public IUn
     /// The user changed the text in its line, for one that is a field. It may be the end of the node.
     virtual void STDMETHODCALLTYPE typed(Node *n) = 0;
 };
-
-extern "C" {
-
-// ---- The system's own panels
-
-/// The panel of colors, of which there is one: opened again it shows another color and tells another. `to` hears each color that is
-/// picked, 0xAARRGGBB, and once with `there` false that the user closed it.
-void VeinCtlOpenColors(uint32_t now, void (*to)(bool there, uint32_t argb));
-void VeinCtlCloseColors();
-/// The panel of fonts, in the same way. A size of 0 says that the user closed it.
-void VeinCtlOpenFonts(const char *family, uint64_t length, float size, void (*to)(plain::Reader family, float size));
-void VeinCtlCloseFonts();
-}
 }

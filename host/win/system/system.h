@@ -45,7 +45,6 @@ uint64_t take64(Reader &r);
 std::vector<std::string> takeList(Reader &r);
 Pairs takePairs(Reader &r);
 void put64(Bytes &b, uint64_t n);
-Bytes list(const std::vector<std::string> &all);
 
 /// ASCII letters without their case.
 std::string lower(std::string_view s);

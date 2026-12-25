@@ -2,7 +2,6 @@
 #include "blood.h"
 #include "system.h"
 #include "http.h"
-#include "dialogs.h"
 #include <map>
 
 namespace vein {

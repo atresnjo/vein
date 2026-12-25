@@ -35,12 +35,6 @@ Pairs takePairs(Reader &r) {
     return all;
 }
 void put64(Bytes &b, uint64_t n) { b.u32(uint32_t(n)); b.u32(uint32_t(n >> 32)); }
-Bytes list(const std::vector<std::string> &all) {
-    Bytes b;
-    b.u32(uint32_t(all.size()));
-    for (auto &s : all) b.str(s);
-    return b;
-}
 
 std::string lower(std::string_view s) { std::string t(s); for (char &c : t) if (c >= 'A' && c <= 'Z') c += 32; return t; }
 bool same(std::string_view a, std::string_view b) { return a.size() == b.size() && lower(a) == lower(b); }
