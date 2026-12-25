@@ -148,4 +148,10 @@ extern "C" void VeinOnEar(uint32_t message, bool (*f)(WPARAM, LPARAM, LRESULT *)
     sys::onMessage(message, [f](WPARAM a, LPARAM b) -> std::optional<LRESULT> { LRESULT r = 0; if (f(a, b, &r)) return r; return std::nullopt; });
 }
 extern "C" uint32_t VeinOwnMessage() { return sys::ownMessage(); }
+extern "C" void VeinOnMail(const char *name, uint64_t n) {
+    static auto &names = *new std::deque<std::string>; // `onMail` keeps the name
+    sys::onMail(names.emplace_back(name, n).c_str());
+}
+extern "C" void VeinMail(const char *name, uint64_t n, const uint8_t *body, uint64_t size) { sys::mail(std::string(name, n).c_str(), std::string(reinterpret_cast<const char *>(body), size)); }
+extern "C" void VeinDiskFinish() { sys::disk().finish(); }
 }
