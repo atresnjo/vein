@@ -1,6 +1,7 @@
 // What the files of the core share. Parts outside of this folder use host.h alone.
 #pragma once
 #include "../host.h"
+#include "blood.h"
 #include "crash.h"
 #include <algorithm>
 #include <cmath>
@@ -42,54 +43,14 @@ namespace vein {
 /// The node a press at `p` (in the points of `n`'s parent) belongs to, `n` or one in it.
 inline Node *hit(Node &n, Point p) { return VeinHit(&n, p.x, p.y); }
 
-// ---- paint.blood
+// ---- paint.blood. window.blood makes a window's painter and holds it.
 
 }
 extern "C" {
-/// A window's painter, which the caller releases.
-IUnknown *VeinPaintMake(vein::Window *w);
-void VeinPaintAll(IUnknown *p);
-void VeinPaintTouch(IUnknown *p, vein::Node *n);
-void VeinPaintStain(IUnknown *p, float x, float y, float w, float h);
-void VeinPaintLeft(IUnknown *p, vein::Node *n);
-bool VeinPaintDraw(IUnknown *p);
-void VeinPaintRest(IUnknown *p);
-void VeinPaintMoved(IUnknown *p);
-void VeinPaintDrop(IUnknown *p);
-/// Lent, as `Window::layer` is.
-IDCompositionVisual *VeinPaintAbove(IUnknown *p);
 /// `n` is destroyed: no window knows it from here on.
 void VeinPaintEnds(vein::Node *n);
 }
 namespace vein {
-/// Draws what a window shows into sheets that DirectComposition puts together with the visuals of other devices. paint.blood
-/// does it; this is what the window holds of it.
-class Painter {
-public:
-    explicit Painter(Window &w) { code.Attach(VeinPaintMake(&w)); }
-    Painter(const Painter &) = delete;
-    Painter &operator=(const Painter &) = delete;
-    /// All of it draws again; a node with all in it; what lies there, in points of the window.
-    void all() { VeinPaintAll(code.Get()); }
-    void touch(Node &n) { VeinPaintTouch(code.Get(), &n); }
-    void stain(Rect r) { VeinPaintStain(code.Get(), r.x, r.y, r.w, r.h); }
-    /// `n` goes out of the window with all in it: what lies there draws again.
-    void left(Node &n) { VeinPaintLeft(code.Get(), &n); }
-    /// Draws and shows what changed. False when that was nothing, or it could not.
-    bool draw() { return VeinPaintDraw(code.Get()); }
-    /// It does not show now.
-    void rest() { VeinPaintRest(code.Get()); }
-    /// The window is somewhere else on the screen, which its visuals may need to know.
-    void moved() { VeinPaintMoved(code.Get()); }
-    void drop() { VeinPaintDrop(code.Get()); }
-    IDCompositionVisual *above() const { return VeinPaintAbove(code.Get()); }
-    /// The object of paint.blood, lent: window.blood calls it.
-    IUnknown *object() const { return code.Get(); }
-    bool wantsGlass = false; // a node in it shows the system's backdrop
-
-private:
-    Com<IUnknown> code;
-};
 
 // ---- monitor.blood
 
@@ -108,7 +69,7 @@ struct Working {
 /// Something new shows in it.
 inline void windowDrew(Window &w) { frameShown(); VeinMonitorDrew(&w); }
 
-// ---- window.blood. flat_window.cpp has host.h's functions for windows and panels, and what Blood asks of a `Win`.
+// ---- window.blood. flat_window.cpp has host.h's functions for windows and panels, and the C++ object of a window, `Win` below.
 
 }
 extern "C" {
@@ -129,9 +90,27 @@ inline void titleBarsFollow() { VeinTitleBarsFollow(); }
 /// `n` leaves for good: what it said of its window goes with it.
 inline void windowGone(Node &n) { VeinWindowNodeGone(&n); }
 
-// ---- pointer.blood: below, once `Win` is there
+// ---- pointer.blood
 
-// ---- focus.blood and keys.blood. Those that take a `Win` are written out after it, below.
+extern "C" {
+bool VeinPointerMessage(Window *w, uint32_t msg, WPARAM wp, LPARAM lp, LRESULT *result);
+void VeinCancelPointer(Window *w);
+void VeinCancelPressIn(Window *w);
+bool VeinDragsWindow(Window *w, float x, float y);
+bool VeinPointerActs(Node *n);
+}
+/// A message of the mouse; true when it was one.
+inline bool pointerMessage(Window &w, UINT msg, WPARAM wp, LPARAM lp, LRESULT &result) { return VeinPointerMessage(&w, msg, wp, lp, &result); }
+/// Ends the press, as if Windows had taken the pointer. With a window: only one that it holds, and the pointer left it.
+inline void cancelPointer(Window *w) { VeinCancelPointer(w); }
+/// Ends the press `w` holds, if there is one.
+inline void cancelPressIn(Window &w) { VeinCancelPressIn(&w); }
+/// At `p` nothing takes a press, and the window moves with it.
+inline bool dragsWindow(Window &w, Point p) { return VeinDragsWindow(&w, p.x, p.y); }
+/// Whether a press acts on it: it is there to be met at all.
+inline bool acts(Node &n) { return VeinPointerActs(&n); }
+
+// ---- focus.blood and keys.blood
 
 extern "C" {
 bool VeinKeyMessage(Window *w, uint32_t message, WPARAM wp, LPARAM lp, LRESULT *result);
@@ -141,13 +120,13 @@ bool VeinTakesRows(Node *n, Window *w);
 void VeinClicked();
 }
 /// A message of the keyboard; true when it was one that is used.
-inline bool keyMessage(Win &w, UINT msg, WPARAM wp, LPARAM lp, LRESULT &result);
+inline bool keyMessage(Window &w, UINT msg, WPARAM wp, LPARAM lp, LRESULT &result) { return VeinKeyMessage(&w, msg, wp, lp, &result); }
 /// Gives the keyboard to `n`; null for none.
-inline void setFocus(Win &w, Node *n, Focused how);
+inline void setFocus(Window &w, Node *n, Focused how) { VeinSetFocus(&w, n, uint32_t(how)); }
 /// The window got or lost the keyboard.
-inline void windowFocus(Win &w, bool on);
+inline void windowFocus(Window &w, bool on) { VeinWindowKeyboard(&w, on); }
 /// A press on a row in it gives it the focus: a list that has it for all of its rows.
-inline bool takesRows(Node &n, Win &w);
+inline bool takesRows(Node &n, Window &w) { return VeinTakesRows(&n, &w); }
 /// A click: the focus does not show from here on.
 inline void clicked() { VeinClicked(); }
 
@@ -156,7 +135,7 @@ inline void clicked() { VeinClicked(); }
 /// A wheel at `scroll`; true when it, or one around it, moved or could have.
 bool wheel(Node *scroll, Point delta, bool precise);
 /// Keys that scroll the view the focus is in: true when one did.
-bool scrollKey(Win &w, UINT vk, uint32_t mods);
+bool scrollKey(Window &w, UINT vk, uint32_t mods);
 /// A press that moves content by hand let go.
 void scrollLetGo(Node *scroll);
 
@@ -200,115 +179,38 @@ inline bool runsRightToLeft() { return VeinRunsRightToLeft(); }
 /// Has Blood read the app's own texts, resources\\locales.bin.
 inline void tellTexts() { VeinTellTexts(); }
 
-/// A window's inside for the core.
+/// A window of the core's. What it is lies in window.blood's state of it, at `state`; this is the C++ object that `Window` of
+/// host.h is for as long as that is a class, and hands each method on to window.blood. Blood reads `state` right after the
+/// table of virtual methods: flat_window.cpp holds to that.
 class Win final : public Window {
 public:
-    HWND window = nullptr;
-    Node *content = nullptr;
-    float dots = 1;           // pixels per point
-    SIZE pixels{};            // of its client area
-    bool dirty = true, visible = false, main = false;
-    bool floats = false, aside = false; // a panel, one the pointer goes through
-    Win *below = nullptr;     // what a panel is over
-    uint32_t slot = 0;        // of its K_WINDOW node, 0 for the app's first one
-    Ref focusedNode;
-    bool key = false;         // it has the keyboard
+    explicit Win(uint64_t state) : state(state) {}
+    const uint64_t state;
 
-    // What Blood says of it
-    uint32_t cannot = 0;      // 4 floating, 8 not minimizable, 16 not maximizable, 32 not closable, 64 not movable, 1 fixed
-    bool bare = false, ownBar = false; // no title bar at all; the content reaches the top, with the buttons over it
-    float bar = 32;           // the height of a title bar of its own, as long as no toolbar is in it
-    Node *tools = nullptr;    // its toolbar, over the content
-    float toolsHeight = 0;
-    Node *page = nullptr;     // of a view's window: what Blood puts in it, below the toolbar
-    Size minimum;
-    Size said;                // the last size Blood was told, or asked for
-    bool hidesButtons = false, dragsAnywhere = false, wasPlaced = false;
-    uint32_t level = 0;
-    std::string name;         // its place is kept under it
-    int seeing = 0;
-    // The backdrop of the system: what Blood asked for the whole window (DWMSBT_*), and whether a view in it wants one.
-    DWORD behind = 1;
-    bool glass = false, viewed = false;
-    bool flat = false, everywhere = false; // without a shadow; on every desktop
-    float sheer = 1;                       // the opacity of all of it
-    Painter painter{*this};
-
-    // Full screen
-    bool full = false;
-    WINDOWPLACEMENT before{sizeof(WINDOWPLACEMENT)};
-    LONG_PTR beforeStyle = 0;
-
-    // The buttons of its own bar: HTMINBUTTON, HTMAXBUTTON, HTCLOSE, 0
-    int over = 0, held = 0;
-
-    HWND hwnd() const override { return window; }
-    float scale() const override { return dots; }
-    Node *root() const override { return content; }
-    Size size() const override { return {pixels.cx / dots, pixels.cy / dots}; }
-    void wake() { if (!dirty) { dirty = true; wakeFrames(); } }
-    void redraw() override { painter.all(); wake(); }
-    void redraw(Node &n) override { painter.touch(n); wake(); }
-    Node *focused() const override { return focusedNode.get(); }
-    void focus(Node *n, Focused how) override { setFocus(*this, n, how); }
-    IDCompositionVisual *layer() override { return painter.above(); }
-    POINT screen(Point p) const override { POINT q{LONG(std::lround(p.x * dots)), LONG(std::lround(p.y * dots))}; ClientToScreen(window, &q); return q; }
-    Point fromScreen(POINT p) const override { ScreenToClient(window, &p); return {p.x / dots, p.y / dots}; }
-    bool panel() const override { return floats; }
-    Window *owner() const override { return below; }
-    bool frosted() const override { return floats && glass; }
-    bool open() const override { return visible && window && !IsIconic(window); }
-    bool active() const override { return key; }
-    float titleBar() const override { return ownBar ? std::max(buttons() ? bar : 0, tools ? toolsHeight : 0) : 0; }
-    float titleButtons() const override { return buttons() ? strip().w : 0; }
-    void setToolbar(Node *bar, float height) override;
-    Node *toolbar() const override { return tools; }
-    void seeThrough(bool on) override { seeing += on ? 1 : -1; redraw(); }
-
-    bool buttons() const { return ownBar && !full && !hidesButtons; }
-    /// Where the buttons are, in points.
-    Rect strip() const;
-    /// Draws what changed now. False when that was nothing, or there is nothing to draw into.
-    bool render();
-    void resized();
-    /// Gives the content, the toolbar and the page their places.
-    void lay();
-    /// What a toolbar takes from the content.
-    float above() const { return page && tools ? toolsHeight : 0; }
-    void drawButtons(Draw &d);
-    void drawStrip() { painter.stain(strip()); wake(); }
-    /// Has the system draw its backdrop behind it, for a view that lets it through.
-    void showBackdrop();
+    HWND hwnd() const override { return VeinWindowHwnd(this); }
+    float scale() const override { return VeinWindowScale(this); }
+    Node *root() const override { return VeinWindowRoot(this); }
+    Size size() const override { return VeinWindowSize(this); }
+    void redraw() override { VeinWindowRedraw(this); }
+    void redraw(Node &n) override { VeinWindowRedrawNode(this, &n); }
+    Node *focused() const override { return VeinWindowFocused(this); }
+    void focus(Node *n, Focused how) override { VeinWindowFocus(this, n, uint32_t(how)); }
+    void seeThrough(bool on) override { VeinWindowSeeThrough(this, on); }
+    IDCompositionVisual *layer() override { return VeinWindowLayer(this); }
+    POINT screen(Point p) const override { return VeinWindowScreen(this, plain::of(p)); }
+    Point fromScreen(POINT p) const override { return VeinWindowFromScreen(this, p); }
+    bool panel() const override { return VeinWindowPanel(this); }
+    Window *owner() const override { return VeinWindowOwner(this); }
+    bool frosted() const override { return VeinWindowFrosted(this); }
+    bool open() const override { return VeinWindowOpen(this); }
+    bool active() const override { return VeinWindowActive(this); }
+    float titleBar() const override { return VeinWindowTitleBar(this); }
+    float titleButtons() const override { return VeinWindowTitleButtons(this); }
+    void setToolbar(Node *bar, float height) override { VeinWindowSetToolbar(this, bar, height); }
+    Node *toolbar() const override { return VeinWindowToolbar(this); }
 };
 /// `hostOf` in the core's own type.
 Win *hostWin(Win *w);
 /// The window of a message, null for one that is not ours.
 Win *winOf(HWND h);
-
-// ---- pointer.blood
-
-extern "C" {
-bool VeinPointerMessage(Window *w, uint32_t msg, WPARAM wp, LPARAM lp, LRESULT *result);
-void VeinCancelPointer(Window *w);
-void VeinCancelPressIn(Window *w);
-bool VeinDragsWindow(Window *w, float x, float y);
-bool VeinPointerActs(Node *n);
-}
-/// A message of the mouse; true when it was one.
-inline bool pointerMessage(Win &w, UINT msg, WPARAM wp, LPARAM lp, LRESULT &result) { return VeinPointerMessage(&w, msg, wp, lp, &result); }
-/// Ends the press, as if Windows had taken the pointer. With a window: only one that it holds, and the pointer left it.
-inline void cancelPointer(Win *w) { VeinCancelPointer(w); }
-/// Ends the press `w` holds, if there is one.
-inline void cancelPressIn(Win &w) { VeinCancelPressIn(&w); }
-/// At `p` nothing takes a press, and the window moves with it.
-inline bool dragsWindow(Win &w, Point p) { return VeinDragsWindow(&w, p.x, p.y); }
-/// Whether a press acts on it: it is there to be met at all.
-inline bool acts(Node &n) { return VeinPointerActs(&n); }
-
-// ---- focus.blood and keys.blood, for a `Win`
-
-inline bool keyMessage(Win &w, UINT msg, WPARAM wp, LPARAM lp, LRESULT &result) { return VeinKeyMessage(&w, msg, wp, lp, &result); }
-inline void setFocus(Win &w, Node *n, Focused how) { VeinSetFocus(&w, n, uint32_t(how)); }
-inline void windowFocus(Win &w, bool on) { VeinWindowKeyboard(&w, on); }
-inline bool takesRows(Node &n, Win &w) { return VeinTakesRows(&n, &w); }
 }

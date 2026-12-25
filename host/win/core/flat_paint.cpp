@@ -39,11 +39,4 @@ bool VeinDecorsTop(Node *n, const Rect *part) {
     for (Decor *d : n->decors) if (d->tops(*n, *part)) return true;
     return false;
 }
-void VeinWinPainted(Window *w, Painted *out) {
-    const Win &v = static_cast<const Win &>(*w);
-    *out = {v.pixels, v.seeing, v.glass, v.viewed, v.buttons(), v.painter.wantsGlass, v.strip()};
-}
-void VeinWinWake(Window *w) { static_cast<Win *>(w)->wake(); }
-void VeinWinBackdrop(Window *w) { static_cast<Win *>(w)->showBackdrop(); }
-void VeinWinDrawButtons(Window *w, Draw *d) { static_cast<Win *>(w)->drawButtons(*d); }
 }
