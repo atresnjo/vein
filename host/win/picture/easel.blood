@@ -1,0 +1,117 @@
+/// Direct2D in software, with a factory of its own, for what is drawn off the main thread: drawing on it neither waits for
+/// the screen's device nor holds it up. One thread at a time has it, from `take` to `give`.
+namespace host.win.picture.easel
+
+/// What the one who has the easel uses. Made when it is first taken, and again after the device was lost.
+@derive(Copy) struct Easel { factory: win.Strong<win.ID2D1Factory1>, device: win.Strong<win.ID2D1Device>, dc: win.Strong<win.ID2D1DeviceContext> }
+const EASEL: win.Fixed<Easel> = win.fixed("host.win.picture.easel")
+/// The address of the SRW lock held from `take` to `give`, which are calls of their own; made once, under `MAKING`.
+const TURN: win.Fixed<u64> = win.fixed("host.win.picture.easel.turn")
+const MAKING: win.Lock = win.lock("host.win.picture.easel.turn")
+
+fn turn() -> u64 needs { host.win.All, std.Unsafe } { MAKING.with({ => made_turn() }) }
+fn made_turn() -> u64 needs { host.win.All, std.Unsafe } {
+    let had = TURN.get()
+    if had != 0 { return had }
+    let at = win.Rt.calloc(1, 8)
+    TURN.set(at)
+    at
+}
+
+/// Waits for whoever has it, and makes it when there is none. `give` follows on the same thread, also when there is none.
+pub fn take() needs { host.win.All, std.Unsafe } {
+    win.Rt.AcquireSRWLockExclusive(turn())
+    if EASEL.get().dc.empty() { made() }
+}
+fn made() needs { host.win.All, std.Unsafe } {
+    let d3d = win.none<win.ID3D11Device>()
+    defer d3d.release()
+    if win.D3D11CreateDevice(win.IDXGIAdapter { raw: 0 }, win.D3D_DRIVER_TYPE_WARP, win.HMODULE { raw: 0 }, win.D3D11_CREATE_DEVICE_BGRA_SUPPORT, .None, 0, win.D3D11_SDK_VERSION, mut d3d, 0, 0) < 0 { return }
+    let dxgi: win.Own<win.IDXGIDevice> = win.query(d3d.it())
+    defer dxgi.release()
+    if dxgi.empty() { return }
+    let factory = win.none<win.ID2D1Factory1>()
+    defer factory.release()
+    if win.D2D1CreateFactory(win.D2D1_FACTORY_TYPE_MULTI_THREADED, 0, mut factory) < 0 { return }
+    let device = win.none<win.ID2D1Device>()
+    defer device.release()
+    if factory.it().CreateDevice(dxgi.it(), mut device) < 0 { return }
+    let dc = win.none<win.ID2D1DeviceContext>()
+    defer dc.release()
+    if device.it().CreateDeviceContext(win.D2D1_DEVICE_CONTEXT_OPTIONS_NONE, mut dc) < 0 { return }
+    EASEL.edit({ mut s => s.factory = win.strong(factory.it()); s.device = win.strong(device.it()); s.dc = win.strong(dc.it()) })
+}
+/// Its parts, for the one who has it; none when there are none.
+pub fn parts() -> Easel needs { host.win.All, std.Unsafe } { EASEL.get() }
+
+/// Gives it back. What one picture needed (layers, effects) is not kept for the next.
+pub fn give() needs { host.win.All, std.Unsafe } {
+    let e = EASEL.get()
+    if !e.dc.empty() {
+        e.dc.get().SetTarget(win.ID2D1Image { raw: 0 })
+        e.device.get().ClearResources(1000)
+    }
+    win.Rt.ReleaseSRWLockExclusive(TURN.get())
+}
+
+/// What is drawn into, between `begun` and `ended`: references that `ended` gives back.
+@derive(Copy) struct Begun { target: u64, copy: u64 }
+
+/// Draws into pixels of `w` by `h` at 96 DPI, for the one who has it: `draw` draws with its context and `state`. None when
+/// there is no easel, no memory, or the device was lost; then it is made anew the next time.
+@inline pub fn paint<T: std.Copy>(w: u32, h: u32, move state: T, draw: (win.ID2D1DeviceContext, T) -> ()) -> host.Pixels needs { host.win.All, std.Unsafe } {
+    let b = begun(w, h)
+    if b.target == 0 { return host.win.picture.pixels.no_pixels() }
+    draw(EASEL.get().dc.get(), state)
+    ended(b, w, h)
+}
+fn begun(w: u32, h: u32) -> Begun needs { host.win.All, std.Unsafe } {
+    let none = Begun { target: 0, copy: 0 }
+    let dc = EASEL.get().dc.get()
+    if dc.raw == 0 { return none }
+    let target = win.none<win.ID2D1Bitmap1>()
+    defer target.release()
+    let copy = win.none<win.ID2D1Bitmap1>()
+    defer copy.release()
+    if host.win.picture.pixels.targets(dc, win.D2D1_SIZE_U { width: w, height: h }, 96.0, mut target, mut copy) < 0 { return none }
+    dc.SetTarget(win.ID2D1Image { raw: target.it().raw })
+    dc.SetDpi(96.0, 96.0)
+    dc.SetTransform(win.D2D1_MATRIX_3X2_F { m11: 1.0, m22: 1.0 })
+    dc.SetTextAntialiasMode(win.D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE)
+    dc.BeginDraw()
+    let clear = win.cell(win.D2D1_COLOR_F {})
+    defer clear.release()
+    dc.Clear(clear.at())
+    Begun { target: win.own(target.it()).give(), copy: win.own(copy.it()).give() }
+}
+fn ended(b: Begun, w: u32, h: u32) -> host.Pixels needs { host.win.All, std.Unsafe } {
+    let target: win.Own<win.ID2D1Bitmap1> = win.owned(b.target)
+    defer target.release()
+    let copy: win.Own<win.ID2D1Bitmap1> = win.owned(b.copy)
+    defer copy.release()
+    let dc = EASEL.get().dc.get()
+    let hr = dc.EndDraw(0, 0)
+    dc.SetTarget(win.ID2D1Image { raw: 0 })
+    if hr == win.D2DERR_RECREATE_TARGET {
+        let gone = win.ID2D1DeviceContext { raw: 0 }
+        EASEL.edit({ mut s => s.dc = win.strong(gone); s.device = win.strong(win.ID2D1Device { raw: 0 }); s.factory = win.strong(win.ID2D1Factory1 { raw: 0 }) })
+        return host.win.picture.pixels.no_pixels()
+    }
+    if hr < 0 { return host.win.picture.pixels.no_pixels() }
+    host.win.picture.pixels.read_back(copy.it(), target.it(), w, h)
+}
+
+// ---- For the C++ that is left: `Easel` of inside.h
+
+@export("VeinEaselTake") pub fn c_take() { provide { std.Unsafe } { provide { host.win.All } { take() } } }
+@export("VeinEaselGive") pub fn c_give() { provide { std.Unsafe } { provide { host.win.All } { give() } } }
+@export("VeinEaselParts") pub fn c_parts(factory: u64, device: u64) -> u64 { provide { std.Unsafe } { provide { host.win.All } { told(factory, device) } } }
+fn told(factory: u64, device: u64) -> u64 needs { host.win.All, std.Unsafe } {
+    let e = parts()
+    win.set_at<u64>(factory, e.factory.get().raw)
+    win.set_at<u64>(device, e.device.get().raw)
+    e.dc.get().raw
+}
+@export("VeinEaselPaint") pub fn c_paint(w: u32, h: u32, draw: u64) -> u64 {
+    provide { std.Unsafe } { provide { host.win.All } { paint(w, h, draw, { _, d => host.C.VeinPictureRun(d) }).raw } }
+}
