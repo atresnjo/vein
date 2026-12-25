@@ -219,6 +219,10 @@ extern "C" {
 
 /// A node with these methods, which it holds.
 Node *VeinNodeMake(NodeCalls *calls);
+/// A node of no kind of its own: a box, the content of a window. And the end of any node, once node.blood let go of its children's
+/// list. For node.blood alone: `host.new_node()` and `host.free_node(n)`.
+Node *VeinNodeNew();
+void VeinNodeDelete(Node *n);
 /// The methods of a node that Blood made, null for one of C++.
 NodeCalls *VeinNodeCalls(Node *n);
 /// What comes back from here on that is an interface is lent, but for these, which the caller lets go of (`win.owned`): `VeinPicture`,
@@ -258,6 +262,13 @@ void VeinNodeSetSide(Node *n, uint64_t key, IUnknown *data);
 /// The same for one that takes part in drawing. They draw in the order they came.
 DecorCalls *VeinNodeDecor(Node *n, uint64_t key);
 void VeinNodeSetDecor(Node *n, uint64_t key, DecorCalls *calls);
+/// Tells what the parts keep on a node that it leaves for good.
+void VeinExtrasGone(Node *n);
+/// Its decorations in the order they draw, by their place from 0; null past the last.
+DecorCalls *VeinNodeDecorAt(const Node *n, uint32_t i);
+/// Whether the decoration of that key takes part in drawing its node. When it comes in again it comes first, around all the others,
+/// as a picture of the whole node takes the place of all they draw.
+void VeinNodeDrawsDecor(Node *n, uint64_t key, bool on);
 /// `Lit`. False where there is none.
 bool VeinNodeLit(Node *n, VeinColor *words, VeinColor *on);
 void VeinNodeSetLit(Node *n, VeinColor words, VeinColor on);

@@ -1,14 +1,11 @@
 // Nodes are node.blood. This is what it uses in blood.h, and the methods of `Node` and the functions of host.h that the C++
-// calls, a line each. The constructor stays here, for `Node` is a class of C++ still.
+// calls, a line each. What a node is in C++ for as long as `Node` is a class, its constructor among it, is in flat.cpp.
 #include "blood.h"
 #include "core.h"
 
 namespace vein {
 extern "C" {
 // Exports of node.blood that only C++ calls. Those that Blood calls too are in ../blood.h.
-void VeinNodeSetFrame(Node *n, plain::Rect r, bool animate);
-void VeinNodeSetPaint(Node *n, const VeinPaint *p);
-bool VeinNodeHits(Node *n, plain::Point p);
 D2D1_MATRIX_3X2_F VeinPosed(const Pose *p, float w, float h);
 D2D1_MATRIX_3X2_F VeinPlaced(const Node *n, bool drawn);
 D2D1_MATRIX_3X2_F VeinToWindow(const Node *n);
@@ -18,16 +15,10 @@ D2D1_MATRIX_3X2_F VeinToWindow(const Node *n);
 using namespace vein;
 
 extern "C" {
-bool VeinDecorReaches(Decor *decor, Node *n, plain::Point p) { return decor->reaches(*n, p); }
 bool VeinRunWanted(uint64_t f, Node *n, IUnknown *data) { return reinterpret_cast<bool (*)(Node *, IUnknown *)>(f)(n, data); }
 }
 
 namespace vein {
-static uint64_t lastId;
-Node::Node() : id(++lastId) { paint.opacity = 1; }
-void Node::setFrame(Rect r, bool animate) { VeinNodeSetFrame(this, plain::of(r), animate); }
-void Node::setPaint(const VeinPaint &p) { VeinNodeSetPaint(this, &p); }
-bool Node::hits(Point p) { return VeinNodeHits(this, plain::of(p)); }
 Window *Node::window() const { return VeinNodeWindow(this); }
 Matrix Node::toWindow() const { return VeinToWindow(this); }
 Point Node::local(Point p) const { return VeinNodeLocal(this, plain::of(p)); }
