@@ -1,17 +1,12 @@
-// What the Blood of other parts still calls of this folder's C++: thin entries over bits.blood for desktop/icon.blood and for drop's
-// board.blood and carry.blood, until they call bits.blood themselves. flat.cpp has the bodies.
+// What drop's board.blood and carry.blood still call of this folder's C++: thin entries over bits.blood, until they call that
+// themselves. flat.cpp has the bodies.
 #pragma once
 #include "../blood.h"
 
 namespace vein {
-namespace pics { struct Pixels; } // the old handle of pixels, which is the bits object now
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wreturn-type-c-linkage"
 extern "C" {
-
-/// For desktop/icon.blood until it calls `bits.drawn`: pixels of `pixels.drawn` under their old handle, which is the bits object.
-uint8_t *VeinPixelsBits(const pics::Pixels *p, uint32_t *w, uint32_t *h);
-void VeinPixelsDrop(pics::Pixels *p);
 
 // The clipboard and drags: drop/board.blood, carry.blood, until they call bits.blood themselves.
 /// A bits object of bits.blood, which who gets it frees with `VeinPixelsFree`.
