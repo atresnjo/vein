@@ -423,6 +423,7 @@ plain::Reader VeinLongPath(const char *path, uint64_t length);
 - Names begin with `Vein`; those of an interface end with `Calls`.
 - A text or bytes go in as an address and a `uint64_t`: one `[u8]` in Blood, `host.of("…")`.
 - A text or a list comes back as a `plain::Reader` made with `lend(…)`; one text is `.rest()`, a list `.strs()`.
+  There is room for one: read it before you ask C++ for the next, and `host.app_name()` and the folders ask too.
 - **By value only what is a struct in C too:** `plain::Point`, not `Point`. A struct whose members have values of their own travels in
   other registers on ARM64. `plain::of(p)` turns one into the other. The generator refuses the wrong one.
 - An interface that is handed over is one the caller releases: say so in the comment, and `win.owned(….raw)` it in Blood.
