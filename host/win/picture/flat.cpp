@@ -1,5 +1,6 @@
 // The C++ side of blood.h: the pixels and pictures that C++ keeps and what it hands them to draw, for pixels.blood and
-// easel.blood; and what svg.blood uses, and what others call of it.
+// easel.blood; pictures by their source, for held.blood and the component `image`; and what svg.blood uses, and what others
+// call of it.
 #include "blood.h"
 #include "inside.h"
 #include <d2d1_1helper.h>
@@ -54,6 +55,7 @@ struct HeldLoad final : IUnknown {
 };
 const pics::PicRef *picOf(IUnknown *p) { return p ? &static_cast<HeldPic *>(p)->pic : nullptr; }
 IUnknown *hold(pics::PicRef p) { return p ? new (std::nothrow) HeldPic(std::move(p)) : nullptr; }
+std::string textOf(const char *s, uint64_t length) { return length ? std::string(s, size_t(length)) : std::string(); }
 pics::Source sourceOf(const uint8_t *source, uint64_t length) { Reader r{source, source + length}; return pics::readSource(r); }
 pics::Want wantOf(plain::Size px, uint32_t fit, float blur, uint32_t page, bool frames, float screen) {
     pics::Want w;
@@ -104,6 +106,25 @@ extern "C" uint32_t VeinPicEdition() { return pics::edition(); }
 extern "C" void VeinPicOnAgain(void (*again)(IUnknown *data), IUnknown *data) {
     Com<IUnknown> keep(data);
     pics::onAgain([again, keep] { again(keep.Get()); }); // for as long as the app runs
+}
+extern "C" void VeinPicHashed(const char *thumb, uint64_t thumbLength, const char *blur, uint64_t blurLength, void (*got)(IUnknown *data, IUnknown *pic), IUnknown *data) {
+    Com<IUnknown> keep(data);
+    pics::hashed(textOf(thumb, thumbLength), textOf(blur, blurLength), [got, keep](pics::PicRef pic) {
+        Com<IUnknown> held;
+        held.Attach(hold(std::move(pic)));
+        got(keep.Get(), held.Get());
+    });
+}
+extern "C" bool VeinPicOfSite(const char *url, uint64_t urlLength, const char *site, uint64_t siteLength) {
+    return pics::siteOf(textOf(url, urlLength)) == textOf(site, siteLength);
+}
+extern "C" const double *VeinPicFacts(IUnknown *pic, PicFacts *out) {
+    auto *p = picOf(pic);
+    *out = {};
+    if (!p || !*p) return nullptr;
+    const Pic &q = **p;
+    *out = {q.frames.size(), q.starts.size(), q.duration, q.loops, q.scale, q.whole};
+    return q.starts.data();
 }
 
 extern "C" Draw *VeinPictureDraw(ID2D1DeviceContext *dc, float scale) { return new (std::nothrow) Draw{dc, nullptr, scale, 1, D2D1::Matrix3x2F::Identity(), true}; }

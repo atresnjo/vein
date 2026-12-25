@@ -59,6 +59,23 @@ void VeinPicDraw(IUnknown *pic, ID2D1DeviceContext *dc, uint64_t frame, plain::R
 uint32_t VeinPicEdition();
 void VeinPicOnAgain(void (*again)(IUnknown *data), IUnknown *data);
 
+/// For the component `image` (image_node.blood). The placeholder of a ThumbHash, else of a BlurHash: `got` hears on the main
+/// thread, at once when it is kept, and not at all when the hash is none. It holds nothing of `pic`; `data` is held until then.
+void VeinPicHashed(const char *thumb, uint64_t thumbLength, const char *blur, uint64_t blurLength, void (*got)(IUnknown *data, IUnknown *pic), IUnknown *data);
+/// Whether an address of the web is of that site.
+bool VeinPicOfSite(const char *url, uint64_t urlLength, const char *site, uint64_t siteLength);
+/// What it asks of a picture besides its size.
+struct PicFacts {
+    uint64_t frames;  // at least 1
+    uint64_t starts;  // how many frames have a start
+    double duration;  // of one round in seconds, 0 for a still one
+    uint32_t loops;   // rounds, 0 for ever
+    float scale;      // its pixels a point
+    bool whole;       // decoded at its own size: no larger one is to be had
+};
+/// Fills `out`, and answers where the starts of its frames lie, in seconds: the picture keeps them. Null for no picture.
+const double *VeinPicFacts(IUnknown *pic, PicFacts *out);
+
 /// Pixels as they go through Blood to svg.blood: who gets one frees it.
 struct HeldPixels;
 /// What `draw` draws with an `Easel`, `w` by `h` pixels; null when that fails.
