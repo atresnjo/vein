@@ -62,16 +62,12 @@ void styleTo(Bytes &b, const Style &s);
 std::wstring unitsOf(std::string_view b);
 
 extern "C" {
-// host/win/text/layout.blood. Words and styles go as `bytesOf` writes them and come as `wordsOf` and `styleFrom` read them.
-void VeinTextStyle(const uint8_t *bytes, uint64_t length, OutText *style);
-void VeinTextRead(const VeinText *t, const uint8_t *style, uint64_t styleLength, OutText *words);
+// host/win/text/layout.blood. Words go as `bytesOf` writes them and come as `wordsOf` reads them.
 /// These two put UTF-16 units in `out`, as bytes.
 void VeinTextCased(const wchar_t *text, uint64_t units, const uint8_t *style, uint64_t styleLength, OutText *out);
 void VeinTextCopied(const uint8_t *words, uint64_t length, uint32_t from, uint32_t to, OutText *out);
 uint32_t VeinTextCopiedLength(const uint8_t *words, uint64_t length, uint32_t at);
 bool VeinTextRunsBack(const wchar_t *text, uint64_t units);
-/// text.blood: the bytes of facet 10 of a node, none without.
-void VeinTextTypeOf(const Node *n, OutText *out);
 /// A page, for the caller to release. `seen` gets its layout, which the caller releases too, and what the cut did.
 IUnknown *VeinTextSet(const uint8_t *words, uint64_t length, float width, float height, OutText *seen);
 uint64_t VeinPageUsed(IUnknown *page);
@@ -93,27 +89,6 @@ void VeinPageCaret(IUnknown *page, uint32_t at, bool upper, plain::Rect *out);
 void VeinPageChosen(IUnknown *page, uint32_t from, uint32_t to, uint32_t light, uint32_t dark, bool on, bool active, OutRects *out);
 }
 
-inline Style readStyle(Reader r) {
-    std::string b;
-    VeinTextStyle(r.at, r.has() && r.end > r.at ? uint64_t(r.end - r.at) : 0, out(b));
-    Reader back{reinterpret_cast<const uint8_t *>(b.data()), reinterpret_cast<const uint8_t *>(b.data()) + b.size()};
-    return styleFrom(back);
-}
-/// How a node sets its words: its facet 10, which text.blood keeps for any node.
-inline Style styleOf(const Node *n) {
-    std::string b;
-    if (n) VeinTextTypeOf(n, out(b));
-    auto *p = reinterpret_cast<const uint8_t *>(b.data());
-    return readStyle(Reader{p, p + b.size()});
-}
-inline Words read(const VeinText &t, const Style &style) {
-    Bytes s;
-    styleTo(s, style);
-    std::string b;
-    VeinTextRead(&t, reinterpret_cast<const uint8_t *>(s.b.data()), s.b.size(), out(b));
-    Reader r{reinterpret_cast<const uint8_t *>(b.data()), reinterpret_cast<const uint8_t *>(b.data()) + b.size()};
-    return wordsOf(r);
-}
 /// The letters as the style shows them: capitals, small ones, or a capital in front of each word.
 inline std::wstring cased(std::wstring s, const Style &style) {
     if (!style.letters || s.empty()) return s;
@@ -215,19 +190,4 @@ inline Page set(const Words &w, float width, float height) {
 }
 /// How the system shows a selection where nothing else is said: its color, and that of the letters on it.
 inline constexpr VeinColor SELECTED{9, 9}, ON_SELECTED{10, 10};
-
-// Fonts: fonts.blood.
-extern "C" {
-/// Puts the family's name in `name`, and gives the collection it is in, which the caller releases; null for the system's.
-IDWriteFontCollection *VeinTextFamily(const char *families, uint64_t length, bool mono, float size, OutWide *name);
-void VeinTextPaintEmoji(IDWriteTextLayout *layout, const wchar_t *text, uint64_t units);
-}
-/// The first of `families` there is, and the collection it is in (null for the system's).
-inline std::pair<std::wstring, Com<IDWriteFontCollection>> family(std::string_view families, bool mono, float size) {
-    std::pair<std::wstring, Com<IDWriteFontCollection>> f;
-    f.second.Attach(VeinTextFamily(families.data(), families.size(), mono, size, out(f.first)));
-    return f;
-}
-/// Gives every emoji of `s` that is asked for as a picture the font with the pictures.
-inline void paintEmoji(IDWriteTextLayout *l, std::wstring_view s) { if (s.find(wchar_t(0xFE0F)) != s.npos) VeinTextPaintEmoji(l, s.data(), s.size()); }
 }

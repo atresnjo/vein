@@ -1,6 +1,7 @@
 // What the files of the core share. Parts outside of this folder use host.h alone.
 #pragma once
 #include "../host.h"
+#include "crash.h"
 #include <algorithm>
 #include <cmath>
 #include <map>
@@ -59,9 +60,11 @@ struct Handling { Handling(); ~Handling(); };
 void whenIdle(std::function<void()> f);
 /// A node without a slot is no longer one that a `Ref` finds.
 void forgotten(const Node &n);
-/// A window is being drawn: what Blood hears waits until it is done.
-bool drawing();
-struct Drawing { Drawing(); ~Drawing(); };
+extern "C" {
+bool VeinDrawing();
+}
+/// A window is being drawn: what Blood hears waits until it is done. draw.blood counts them.
+inline bool drawing() { return VeinDrawing(); }
 /// Milliseconds since 1970, or VEIN_NOW_MS.
 uint64_t nowMs();
 int32_t zoneMinutes();
@@ -71,132 +74,80 @@ int32_t zoneMinutes();
 }
 extern "C" {
 void VeinScriptStart(const uint8_t *path, uint64_t length);
-void VeinScriptCanvas();
 void VeinScriptFrame();
 }
 namespace vein {
 inline void startScript(const std::string &path) { VeinScriptStart(reinterpret_cast<const uint8_t *>(path.data()), path.size()); }
-/// Counted for its `stats`.
-inline void canvasDrawn() { VeinScriptCanvas(); }
 inline void frameShown() { VeinScriptFrame(); }
 
-// ---- node.cpp
+// ---- node.blood: the methods of `Node` and host.h's functions for nodes are in flat_node.cpp
 
-bool invert(Matrix &m);
-/// It hides its back, and that is what it shows: where it belongs, or as it is drawn now.
-bool turnedAway(const Node &n, bool drawn = false);
-inline Point through(const Matrix &m, Point p) { return {p.x * m._11 + p.y * m._21 + m._31, p.x * m._12 + p.y * m._22 + m._32}; }
-inline Matrix times(const Matrix &a, const Matrix &b) {
-    return D2D1::Matrix3x2F(a._11 * b._11 + a._12 * b._21, a._11 * b._12 + a._12 * b._22, a._21 * b._11 + a._22 * b._21, a._21 * b._12 + a._22 * b._22,
-                            a._31 * b._11 + a._32 * b._21 + b._31, a._31 * b._12 + a._32 * b._22 + b._32);
 }
-/// It is held at the edge of a scroll view now, over what goes by.
-inline bool sticks(const Node &n) { return n.pinned.x != 0 || n.pinned.y != 0; }
-/// Whether the pointer meets `n` at `p`, its slop included.
-bool inside(Node &n, Point p);
+extern "C" {
+vein::Node *VeinHit(vein::Node *n, float x, float y);
+}
+namespace vein {
 /// The node a press at `p` (in the points of `n`'s parent) belongs to, `n` or one in it.
-Node *hit(Node &n, Point p);
-/// Sets or clears S_* bits, and what looks different for it.
-void setState(Node *n, uint32_t bits, bool on);
-void stylesCommitted();
+inline Node *hit(Node &n, Point p) { return VeinHit(&n, p.x, p.y); }
 
-struct Look { VeinColor bg{}, fg{}, border{}; float width = -1, opacity = -1, scale = 1; };
-struct Ring { float width = 0; VeinColor color{}; uint32_t line = 0; float gap = 0; };
-/// How a node looks now: its paint with its looks over it, on the way there while one fades.
-struct Shown { D2D1_COLOR_F bg, border; float width, opacity, scale; Ring ring; };
-Shown shown(Node &n);
+// ---- draw.blood; host.h's functions for devices and drawing are in flat_draw.cpp
 
-// ---- draw.cpp
+extern "C" {
+void VeinStartDevices();
+}
+inline void startDevices() { VeinStartDevices(); }
 
-void startDevices();
-/// Something said the device is gone: makes all of them again, and has every window draw.
-void lostDevice(HRESULT why);
-inline bool isLost(HRESULT hr) { return hr == DXGI_ERROR_DEVICE_REMOVED || hr == DXGI_ERROR_DEVICE_RESET || hr == D2DERR_RECREATE_TARGET || hr == DXGI_ERROR_DRIVER_INTERNAL_ERROR; }
-void drawTree(Draw &d, Node &root, Rect visible);
-/// The box around `r` once `m` moved it, and what two have in common.
-Rect boxOf(const Matrix &m, Rect r);
-Rect overlap(Rect a, Rect b);
-inline bool straight(const Matrix &m) { return m._12 == 0 && m._21 == 0; }
-/// How a node is drawn now, `around` being the points it lies in: its own opacity and points, and how far it goes outside.
-struct Stand { Shown shown; float own; Matrix at; float reach; };
-/// False when neither it nor anything in it is drawn. `alone`: without its place and opacity.
-bool stand(Node &n, const Matrix &around, bool alone, Stand &out);
-/// What the window shows, as a PNG, without the visuals of other devices.
-std::string picture(Win &w);
+// ---- paint.blood
 
-// ---- paint.cpp
-
-struct Composed;
-/// Draws what a window shows into sheets that DirectComposition puts together with the visuals of other devices.
+}
+extern "C" {
+/// A window's painter, which the caller releases.
+IUnknown *VeinPaintMake(vein::Window *w);
+void VeinPaintAll(IUnknown *p);
+void VeinPaintTouch(IUnknown *p, vein::Node *n);
+void VeinPaintStain(IUnknown *p, float x, float y, float w, float h);
+void VeinPaintLeft(IUnknown *p, vein::Node *n);
+bool VeinPaintDraw(IUnknown *p);
+void VeinPaintRest(IUnknown *p);
+void VeinPaintMoved(IUnknown *p);
+void VeinPaintDrop(IUnknown *p);
+/// Lent, as `Window::layer` is.
+IDCompositionVisual *VeinPaintAbove(IUnknown *p);
+/// `n` leaves for good: the window that has its visual lets go of that. And `n` is destroyed: no window knows it from here on.
+void VeinPaintGone(vein::Node *n);
+void VeinPaintEnds(vein::Node *n);
+}
+namespace vein {
+/// Draws what a window shows into sheets that DirectComposition puts together with the visuals of other devices. paint.blood
+/// does it; this is what the window holds of it.
 class Painter {
 public:
-    explicit Painter(Win &w);
-    ~Painter();
+    explicit Painter(Window &w) { code.Attach(VeinPaintMake(&w)); }
+    Painter(const Painter &) = delete;
+    Painter &operator=(const Painter &) = delete;
     /// All of it draws again; a node with all in it; what lies there, in points of the window.
-    void all();
-    void touch(Node &n);
-    void stain(Rect r);
+    void all() { VeinPaintAll(code.Get()); }
+    void touch(Node &n) { VeinPaintTouch(code.Get(), &n); }
+    void stain(Rect r) { VeinPaintStain(code.Get(), r.x, r.y, r.w, r.h); }
     /// `n` goes out of the window with all in it: what lies there draws again.
-    void left(Node &n);
+    void left(Node &n) { VeinPaintLeft(code.Get(), &n); }
     /// Draws and shows what changed. False when that was nothing, or it could not.
-    bool draw();
+    bool draw() { return VeinPaintDraw(code.Get()); }
     /// It does not show now.
-    void rest();
+    void rest() { VeinPaintRest(code.Get()); }
     /// The window is somewhere else on the screen, which its visuals may need to know.
-    void moved();
-    void drop();
-    void forget(Node &n);
-    IDCompositionVisual *above() const { return over.Get(); }
+    void moved() { VeinPaintMoved(code.Get()); }
+    void drop() { VeinPaintDrop(code.Get()); }
+    IDCompositionVisual *above() const { return VeinPaintAbove(code.Get()); }
+    /// The object of paint.blood, lent: window.blood calls it.
+    IUnknown *object() const { return code.Get(); }
     bool wantsGlass = false; // a node in it shows the system's backdrop
-    int failures = 0;        // frames in a row that did not come out
 
 private:
-    struct Survey;
-    /// The first has the window's color or is clear, those over it are clear. `layer` has the visuals that lie on it.
-    struct Sheet {
-        Com<IDCompositionVisual> picture, layer;
-        Com<IDXGISwapChain1> chain;
-        Com<ID2D1Bitmap1> bitmap;
-        std::vector<IDCompositionVisual *> has;
-    };
-    struct Reader { Node *node; Rect from; };
-    bool surroundings(const Node &n, Matrix &at, Rect &visible, float &opacity);
-    Rect mark(Node &n, const Matrix &around, Rect visible);
-    void placeVisuals();
-    void roundOff(Node &n, Composed &c);
-    void arrange();
-    void stack();
-    void tellVisuals();
-    bool ready();
-    HRESULT surface(Sheet &s);
-    bool failed(HRESULT hr, const char *what);
-    std::vector<RECT> pixelsOf(std::vector<Rect> parts);
-    bool drawSheet(size_t i, const std::vector<RECT> &parts, bool everything);
-
-    Win &win;
-    // What asked since the last frame, and what that one changed: all, or places in the window's points.
-    std::vector<Node *> touched;
-    std::vector<Rect> stains, earlier;
-    bool whole = true, earlierWhole = true;
-    std::vector<Reader> readers;          // what draws from what is below it, and from where
-    std::vector<Node *> visuals;          // nodes with one
-    std::vector<std::vector<Node *>> order; // those that show, by sheet
-    std::vector<Ref> news;                // whose placement is another
-    Com<IDCompositionTarget> composition;
-    Com<IDCompositionVisual> root, over;
-    std::vector<Sheet> sheets;
-    size_t used = 1, stacked = 0;         // sheets that are drawn, and that are in the window
-    SIZE has{};
-    float dots = 0;
-    uint32_t generation = 0;
+    Com<IUnknown> code;
 };
-
-// ---- crash.cpp
-
-/// From here on a crash leaves a report.
-void startCrashReports();
-/// The app is about to end by itself, for this reason: leaves one as well.
-void reportCrash(const char *why);
+/// `n` leaves for good: what its window keeps of a visual of its goes now, not when it is destroyed.
+inline void paintGone(Node &n) { if (n.last.known) VeinPaintGone(&n); }
 
 // ---- monitor.blood
 
@@ -215,62 +166,70 @@ struct Working {
 /// Something new shows in it.
 inline void windowDrew(Window &w) { frameShown(); VeinMonitorDrew(&w); }
 
-// ---- window.cpp
+// ---- window.blood. flat_window.cpp has host.h's functions for windows and panels, and what Blood asks of a `Win`.
 
-void startWindows();
+}
+extern "C" {
+void VeinWindowsStart();
+void VeinWindowsOpenMain();
+void VeinWindowsShowMain();
+void VeinWindowsCommitted();
+bool VeinWindowsDraw();
+void VeinRedrawAll();
+void VeinSetTitle(const char *text, uint64_t length);
+void VeinWindowsCloseAll();
+void VeinTitleBarsFollow();
+void VeinWindowNodeGone(vein::Node *n);
+}
+namespace vein {
+inline void startWindows() { VeinWindowsStart(); }
 /// Makes the app's first window and shows it, once Blood has drawn into it.
-void openMain();
-void showMain();
+inline void openMain() { VeinWindowsOpenMain(); }
+inline void showMain() { VeinWindowsShowMain(); }
 /// Windows changed in this batch: shows new ones, takes up their sizes.
-void windowsCommitted();
+inline void windowsCommitted() { VeinWindowsCommitted(); }
 /// Draws the windows that asked. Answers whether one did.
-bool drawWindows();
-void redrawAll();
+inline bool drawWindows() { return VeinWindowsDraw(); }
+inline void redrawAll() { VeinRedrawAll(); }
 Win *mainWindow();
 /// What Blood is told of where it is.
 std::string environment();
-void setTitle(std::string_view title);
-void closeAll();
+inline void setTitle(std::string_view title) { VeinSetTitle(title.data(), title.size()); }
+inline void closeAll() { VeinWindowsCloseAll(); }
 /// Title bars are light or dark as the app is.
-void titleBarsFollow();
+inline void titleBarsFollow() { VeinTitleBarsFollow(); }
+/// `n` leaves for good: what it said of its window goes with it.
+inline void windowGone(Node &n) { VeinWindowNodeGone(&n); }
 
-// ---- pointer.cpp
+// ---- pointer.blood: below, once `Win` is there
 
-/// A message of the mouse; true when it was one.
-bool pointerMessage(Win &w, UINT msg, WPARAM wp, LPARAM lp, LRESULT &result);
-void cancelPointer(Win *w);
-/// Ends the press `w` holds, if there is one.
-void cancelPressIn(Win &w);
-/// The next press is a first one, however soon it comes.
-void forgetClicks();
-/// Looks again at what is under a pointer that rests, after things moved.
-void repick();
-void pointerGone(Node &n);
-/// What is asked for is what lies under a finger: bars that are thin do not count.
-bool forFingers();
-/// At `p` nothing takes a press, and the window moves with it.
-bool dragsWindow(Win &w, Point p);
-bool acts(Node &n);
-/// Whether a look of its own follows the pointer. node.cpp
-bool hasLooks(const Node &n);
+// ---- focus.blood and keys.blood. Those that take a `Win` are written out after it, below.
 
-// ---- focus.cpp
-
-bool keyMessage(Win &w, UINT msg, WPARAM wp, LPARAM lp, LRESULT &result);
-void focusGone(Node &n);
-void focusCommitted();
+extern "C" {
+bool VeinKeyMessage(Window *w, uint32_t message, WPARAM wp, LPARAM lp, LRESULT *result);
+void VeinFocusGone(Node *n, bool left);
+void VeinFocusCommitted();
+void VeinFocusLeaves(Node *n);
+void VeinSetFocus(Window *w, Node *n, uint32_t how);
+void VeinWindowKeyboard(Window *w, bool on);
+bool VeinTakesRows(Node *n, Window *w);
+void VeinClicked();
+}
+/// A message of the keyboard; true when it was one that is used.
+inline bool keyMessage(Win &w, UINT msg, WPARAM wp, LPARAM lp, LRESULT &result);
+/// `n` hides, or with `left` leaves for good.
+inline void focusGone(Node &n, bool left = false) { VeinFocusGone(&n, left); }
+inline void focusCommitted() { VeinFocusCommitted(); }
 /// `n`, or what it is in, is on its way out: the keyboard goes to where a trap for Tab took it from now, not when that is over.
-void focusLeaves(Node &n);
+inline void focusLeaves(Node &n) { VeinFocusLeaves(&n); }
 /// Gives the keyboard to `n`; null for none.
-void setFocus(Win &w, Node *n, Focused how);
+inline void setFocus(Win &w, Node *n, Focused how);
 /// The window got or lost the keyboard.
-void windowFocus(Win &w, bool on);
+inline void windowFocus(Win &w, bool on);
 /// A press on a row in it gives it the focus: a list that has it for all of its rows.
-bool takesRows(Node &n, Win &w);
-/// Whether the focus was moved by the keyboard last, so that it shows.
-bool focusShows();
-void clicked();
-void releaseKeys();
+inline bool takesRows(Node &n, Win &w);
+/// A click: the focus does not show from here on.
+inline void clicked() { VeinClicked(); }
 
 // ---- scroll.blood, through flat_scroll.cpp
 
@@ -302,21 +261,29 @@ inline void forgetColors() { VeinForgetColors(); }
 inline void paperColors(bool on) { VeinPaperColors(on); }
 inline bool onPaper() { return VeinOnPaper(); }
 
-// ---- app.cpp
+// ---- app.blood; host.h's functions for languages are in flat_app.cpp
 
-std::optional<bool> chosenDark();
-void lifeChanged(bool active);
+}
+extern "C" {
+void VeinLifeChanged(bool active);
+void VeinLifeLooks();
+void VeinLifeQuitting();
+void VeinStartApp();
+void VeinExtentsCommitted();
+bool VeinRunsRightToLeft();
+void VeinTellTexts();
+}
+namespace vein {
+inline void lifeChanged(bool active) { VeinLifeChanged(active); }
 /// A window shows, or one went: the app may be in the background now.
-void lifeLooks();
-void lifeQuitting();
-void startApp();
-void extentsCommitted();
-bool runsRightToLeft();
+inline void lifeLooks() { VeinLifeLooks(); }
+inline void lifeQuitting() { VeinLifeQuitting(); }
+/// The ear hears the power and the user's languages from here on.
+inline void startApp() { VeinStartApp(); }
+inline void extentsCommitted() { VeinExtentsCommitted(); }
+inline bool runsRightToLeft() { return VeinRunsRightToLeft(); }
 /// Has Blood read the app's own texts, resources\\locales.bin.
-void tellTexts();
-
-/// The curve things that move by themselves follow, 0 to 1.
-float glide(float t);
+inline void tellTexts() { VeinTellTexts(); }
 
 /// A window's inside for the core.
 class Win final : public Window {
@@ -402,4 +369,36 @@ public:
 Win *hostWin(Win *w);
 /// The window of a message, null for one that is not ours.
 Win *winOf(HWND h);
+
+// ---- pointer.blood
+
+extern "C" {
+bool VeinPointerMessage(Window *w, uint32_t msg, WPARAM wp, LPARAM lp, LRESULT *result);
+void VeinCancelPointer(Window *w);
+void VeinCancelPressIn(Window *w);
+void VeinRepick();
+void VeinPointerGone(Node *n);
+bool VeinDragsWindow(Window *w, float x, float y);
+bool VeinPointerActs(Node *n);
+}
+/// A message of the mouse; true when it was one.
+inline bool pointerMessage(Win &w, UINT msg, WPARAM wp, LPARAM lp, LRESULT &result) { return VeinPointerMessage(&w, msg, wp, lp, &result); }
+/// Ends the press, as if Windows had taken the pointer. With a window: only one that it holds, and the pointer left it.
+inline void cancelPointer(Win *w) { VeinCancelPointer(w); }
+/// Ends the press `w` holds, if there is one.
+inline void cancelPressIn(Win &w) { VeinCancelPressIn(&w); }
+/// Looks again at what is under a pointer that rests, after things moved.
+inline void repick() { VeinRepick(); }
+inline void pointerGone(Node &n) { VeinPointerGone(&n); }
+/// At `p` nothing takes a press, and the window moves with it.
+inline bool dragsWindow(Win &w, Point p) { return VeinDragsWindow(&w, p.x, p.y); }
+/// Whether a press acts on it: it is there to be met at all.
+inline bool acts(Node &n) { return VeinPointerActs(&n); }
+
+// ---- focus.blood and keys.blood, for a `Win`
+
+inline bool keyMessage(Win &w, UINT msg, WPARAM wp, LPARAM lp, LRESULT &result) { return VeinKeyMessage(&w, msg, wp, lp, &result); }
+inline void setFocus(Win &w, Node *n, Focused how) { VeinSetFocus(&w, n, uint32_t(how)); }
+inline void windowFocus(Win &w, bool on) { VeinWindowKeyboard(&w, on); }
+inline bool takesRows(Node &n, Win &w) { return VeinTakesRows(&n, &w); }
 }

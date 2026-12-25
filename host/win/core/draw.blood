@@ -1,0 +1,754 @@
+/// The devices, and drawing a tree of nodes with them. Direct3D, Direct2D, DirectComposition, DirectWrite and WIC are made once
+/// on the UI thread and made again when the graphics device is lost; `host.gfx()` and `gfx()` of host.h read them. A node is drawn
+/// as host.h says: push, under, the fill, filled, its content, the children, over, the border, pop, and its ring; layers and
+/// clips stay open while its children draw. Points are the node's, from its top left. First the arithmetic, which has tests on
+/// any computer; flat_draw.cpp has the functions of host.h, a line each, and paint.blood calls this file itself.
+namespace host.win.core.draw
+
+fn most(a: f32, b: f32) -> f32 { if a < b { b } else { a } }
+fn least(a: f32, b: f32) -> f32 { if b < a { b } else { a } }
+fn r4(x: f32, y: f32, w: f32, h: f32) -> host.win.core.pose.Rect { host.win.core.pose.Rect { x, y, w, h } }
+
+/// An `HRESULT` as the log writes one, eight digits.
+pub fn hex(hr: i32) -> str {
+    let digits = "0123456789abcdef"
+    let n = hr.to_u32()
+    let s = ""
+    for i in 0..8u32 {
+        let d = ((n >> (28 - i * 4)) & 15).to_u64()
+        s.push(digits[d..d + 1])
+    }
+    s
+}
+
+/// Whether a node is on the sheet being drawn, -1 being all of the window, and then whether its own content and what comes
+/// after its children are: it begins on sheet `from` and ends on `to`.
+pub fn on_sheet(sheet: i32, from: i32, to: i32) -> Option<(bool, bool)> {
+    if sheet >= 0 && (sheet < from || sheet > to) { return .None }
+    .Some((sheet < 0 || sheet == from, sheet < 0 || sheet == to))
+}
+/// A box that only fills itself: nothing in it, no decorations, border, ring or shadow. Its opacity goes into its color, where
+/// any other node is drawn in a layer of that opacity.
+pub fn plain_box(empty: bool, undecorated: bool, box: bool, inside_itself: bool, width: f32, sided: bool, ring: f32, shadow: bool) -> bool {
+    empty && undecorated && box && inside_itself && width <= 0.0 && !sided && ring <= 0.0 && !shadow
+}
+/// The shape of a ring, `gap` outside of a node of `w` by `h` and stroked `width` wide: where it goes, and its corners.
+pub fn ring_at(w: f32, h: f32, corners: [f32; 4], width: f32, gap: f32) -> (host.win.core.pose.Rect, [f32; 4]) {
+    let out = gap + width / 2.0
+    let c = corners
+    for i in 0..4u64 { c[i] = if corners[i] > 0.0 { corners[i] + out } else { 0.0 } }
+    (r4(0.0 - out, 0.0 - out, w + 2.0 * out, h + 2.0 * out), c)
+}
+/// The pixels of a window of `w` by `h` points, never none.
+pub fn pixels_of(w: f32, h: f32, dots: f32) -> (u32, u32) {
+    (most((w * dots).to_f64().round().to_f32(), 1.0).to_u32(), most((h * dots).to_f64().round().to_f32(), 1.0).to_u32())
+}
+
+/// A layer or a clip that is open around what draws now. `dc` is the context it is open in.
+@derive(Copy) pub struct Opened { pub dc: u64, pub layer: bool }
+/// What has to be closed for something to be drawn outside of those that are open in `dc`: from which of them on, the last
+/// opened last; none when no layer is among them, as a clip alone is in nobody's way.
+pub fn closes(open: [Opened], dc: u64) -> Option<u64> {
+    let from = open.len()
+    while from > 0 && open[from - 1].dc == dc { from -= 1 }
+    for i in from..open.len() { if open[i].layer { return .Some(from) } }
+    .None
+}
+
+// ---- Matrices, as Direct2D has them and as pose.blood counts with them
+
+fn m_of(m: win.D2D1_MATRIX_3X2_F) -> host.win.core.pose.Matrix { host.win.core.pose.Matrix { a: m.m11, b: m.m12, c: m.m21, d: m.m22, dx: m.dx, dy: m.dy } }
+fn d2d_of(m: host.win.core.pose.Matrix) -> win.D2D1_MATRIX_3X2_F { win.D2D1_MATRIX_3X2_F { m11: m.a, m12: m.b, m21: m.c, m22: m.d, dx: m.dx, dy: m.dy } }
+fn host_rect(r: host.win.core.pose.Rect) -> host.Rect { host.Rect { x: r.x, y: r.y, w: r.w, h: r.h } }
+fn d2d_rect(r: host.win.core.pose.Rect) -> win.D2D1_RECT_F { win.D2D1_RECT_F { left: r.x, top: r.y, right: r.x + r.w, bottom: r.y + r.h } }
+fn d2d_point(p: host.win.core.pose.Point) -> win.D2D1_POINT_2F { win.D2D1_POINT_2F { x: p.x, y: p.y } }
+const IDENTITY: win.D2D1_MATRIX_3X2_F = win.D2D1_MATRIX_3X2_F { m11: 1.0, m22: 1.0 }
+const FAR: f32 = 3.4028234663852886e38
+const EVERYWHERE: win.D2D1_RECT_F = win.D2D1_RECT_F { left: -FAR, top: -FAR, right: FAR, bottom: FAR }
+
+// ---- Devices
+
+/// One set for the process. `asked`: a loss was heard, and another set is made once what runs now is over. `losses`: of the last
+/// minute, for giving up on the hardware.
+@derive(Copy) struct Devices {
+    d3d: win.Strong<win.ID3D11Device>, dxgi: win.Strong<win.IDXGIDevice>, factory: win.Strong<win.ID2D1Factory1>, d2d: win.Strong<win.ID2D1Device>,
+    dc: win.Strong<win.ID2D1DeviceContext>, dcomp: win.Strong<win.IDCompositionDevice>, dwrite: win.Strong<win.IDWriteFactory>,
+    wic: win.Strong<win.IWICImagingFactory>, brush: win.Strong<win.ID2D1SolidColorBrush>,
+    generation: u32, asked: bool, losses: host.win.core.paint.Losses,
+}
+const DEVICES: win.Fixed<Devices> = win.fixed("host.win.core.draw.devices")
+/// Where the `host.Gfx` lies that C++ and `host.gfx()` read, also on other threads: memory of its own, which stays, so that what
+/// holds on to it sees the devices that are made after a loss.
+const GFX: win.Fixed<u64> = win.fixed("host.win.core.draw.gfx")
+
+pub fn load() needs { host.win.All, std.Unsafe } {
+    let at = win.CoTaskMemAlloc(host.size_Gfx.to_u64())
+    if at == 0 { win.halt("no memory for the graphics devices") }
+    win.set_at<host.Gfx>(at, host.Gfx {})
+    GFX.set(at)
+}
+
+/// Makes the factories and the first devices, on the UI thread at the start. Without them the app cannot go on.
+fn start() needs { host.win.All, std.Unsafe } {
+    let factory = win.none<win.ID2D1Factory1>()
+    let dwrite = win.none<win.IDWriteFactory>()
+    let wic = win.none<win.IWICImagingFactory>()
+    let hr = win.D2D1CreateFactory(win.D2D1_FACTORY_TYPE_MULTI_THREADED, 0, mut factory)
+    if hr >= 0 { hr = win.DWriteCreateFactory(win.DWRITE_FACTORY_TYPE_SHARED, mut dwrite) }
+    if hr >= 0 { hr = win.CoCreateInstance(win.CLSID_WICImagingFactory, win.IUnknown { raw: 0 }, win.CLSCTX_INPROC_SERVER, mut wic) }
+    let (f, w, i) = (win.strong(factory.it()), win.strong(dwrite.it()), win.strong(wic.it()))
+    DEVICES.edit({ mut s => s.factory = f; s.dwrite = w; s.wic = i })
+    factory.release()
+    dwrite.release()
+    wic.release()
+    if hr >= 0 { hr = made(false) }
+    if hr < 0 { win.halt("no graphics: 0x${hex(hr)}") }
+}
+
+/// The devices of one generation, in the hardware or in software. They take the place of the others only when all are there.
+fn made(software: bool) -> i32 needs { host.win.All, std.Unsafe } {
+    let d3d = win.none<win.ID3D11Device>()
+    defer d3d.release()
+    let flags = win.D3D11_CREATE_DEVICE_BGRA_SUPPORT
+    let hr = win.E_FAIL
+    // Video is decoded by the same device where it can.
+    if !software {
+        for more in [win.D3D11_CREATE_DEVICE_VIDEO_SUPPORT, 0u32] {
+            if hr < 0 { hr = win.D3D11CreateDevice(win.IDXGIAdapter { raw: 0 }, win.D3D_DRIVER_TYPE_HARDWARE, win.HMODULE { raw: 0 }, flags | more, .None, 0, win.D3D11_SDK_VERSION, mut d3d, 0, 0) }
+        }
+    }
+    if hr < 0 { hr = win.D3D11CreateDevice(win.IDXGIAdapter { raw: 0 }, win.D3D_DRIVER_TYPE_WARP, win.HMODULE { raw: 0 }, flags, .None, 0, win.D3D11_SDK_VERSION, mut d3d, 0, 0) }
+    if hr < 0 { return hr }
+    // Video decodes with it on threads of its own.
+    let many: win.Own<win.ID3D10Multithread> = win.query(d3d.it())
+    if !many.empty() { let _ = many.it().SetMultithreadProtected(1) }
+    many.release()
+    let dxgi: win.Own<win.IDXGIDevice> = win.query(d3d.it())
+    defer dxgi.release()
+    if dxgi.empty() { return win.E_NOINTERFACE }
+    let d2d = win.none<win.ID2D1Device>()
+    defer d2d.release()
+    hr = DEVICES.get().factory.get().CreateDevice(dxgi.it(), mut d2d)
+    if hr < 0 { return hr }
+    let dc = win.none<win.ID2D1DeviceContext>()
+    defer dc.release()
+    hr = d2d.it().CreateDeviceContext(win.D2D1_DEVICE_CONTEXT_OPTIONS_NONE, mut dc)
+    if hr < 0 { return hr }
+    let dcomp = win.none<win.IDCompositionDevice>()
+    defer dcomp.release()
+    hr = win.DCompositionCreateDevice(dxgi.it(), mut dcomp)
+    if hr < 0 { return hr }
+    let brush = win.none<win.ID2D1SolidColorBrush>()
+    defer brush.release()
+    hr = dc.it().CreateSolidColorBrush(win.D2D1_COLOR_F { a: 1.0 }, 0, mut brush)
+    if hr < 0 { return hr }
+    let generation = DEVICES.get().generation + 1
+    let (a, b, c, d, e, f) = (win.strong(d3d.it()), win.strong(dxgi.it()), win.strong(d2d.it()), win.strong(dc.it()), win.strong(dcomp.it()), win.strong(brush.it()))
+    DEVICES.edit({ mut s => s.d3d = a; s.dxgi = b; s.d2d = c; s.dc = d; s.dcomp = e; s.brush = f; s.generation = generation })
+    let s = DEVICES.get()
+    win.set_at<host.Gfx>(GFX.get(), host.Gfx {
+        d3d: s.d3d.get(), dxgi: s.dxgi.get(), d2dFactory: s.factory.get(), d2d: s.d2d.get(), dc: s.dc.get(), dcomp: s.dcomp.get()
+        dwrite: s.dwrite.get(), wic: s.wic.get(), generation
+    })
+    win.S_OK
+}
+
+/// Something said that the device is gone: all are made again once what runs now is over, and every window draws.
+pub fn lost_device(why: i32) needs { host.win.All, std.Unsafe } {
+    if DEVICES.get().asked { return }
+    DEVICES.edit({ mut s => s.asked = true })
+    let d3d = DEVICES.get().d3d.get()
+    let reason = if d3d.raw != 0 { d3d.GetDeviceRemovedReason() } else { win.S_OK }
+    host.log("the graphics device is gone (0x${hex(why)}, 0x${hex(reason)}); making another")
+    // Not in the middle of a frame.
+    host.soon({ => anew() })
+}
+fn anew() needs { host.win.All, std.Unsafe } {
+    DEVICES.edit({ mut s => s.asked = false })
+    again(Again { tries: 0, lost: DEVICES.get().generation })
+}
+/// `lost`: the generation of the devices that went.
+@derive(Copy) struct Again { tries: u32, lost: u32 }
+fn again(a: Again) needs { host.win.All, std.Unsafe } {
+    // Others were made meanwhile.
+    if DEVICES.get().generation != a.lost { return }
+    // While a driver starts anew there may be no device for a moment. One that keeps going is given up for software.
+    let now = host.now()
+    let software = if a.tries == 0 { DEVICES.edit({ mut s => s.losses.lost(now) }) } else { DEVICES.get().losses.count > 5 }
+    let hr = made(software)
+    if hr >= 0 { host.C.VeinRedrawAll(); return }
+    let .Some(ms) = host.win.core.paint.device_wait_ms(a.tries) else { win.halt("the graphics device is gone: 0x${hex(hr)}"); return }
+    let _ = host.after(ms.to_f64() / 1000.0, Again { tries: a.tries + 1, lost: a.lost }, { s => tried_again(s) })
+}
+fn tried_again(a: Again) needs { host.win.All, std.Unsafe } { again(a) }
+
+/// The brush of the shared context, in this color until the next call.
+fn brush(c: win.D2D1_COLOR_F) -> win.ID2D1Brush needs { host.win.All, std.Unsafe } {
+    let b = DEVICES.get().brush.get()
+    b.SetColor(c)
+    b.SetOpacity(1.0)
+    win.ID2D1Brush { raw: b.raw }
+}
+fn ink_of(c: win.D2D1_COLOR_F) -> host.win.core.shape.Ink { host.win.core.shape.Ink { r: c.r, g: c.g, b: c.b, a: c.a } }
+fn d2d_ink(i: host.win.core.shape.Ink) -> win.D2D1_COLOR_F { win.D2D1_COLOR_F { r: i.r, g: i.g, b: i.b, a: i.a } }
+
+// ---- Layers and clips around children
+
+/// One that is open. What it is made with is held while it is.
+@derive(Copy) struct Around {
+    dc: win.ID2D1DeviceContext, at: win.D2D1_MATRIX_3X2_F, layer: bool, clip: win.D2D1_RECT_F, how: win.D2D1_LAYER_PARAMETERS1,
+    cut: win.Strong<win.ID2D1Geometry>, thin: win.Strong<win.ID2D1Brush>,
+}
+const AROUND: win.Fixed<win.List<Around>> = win.fixed("host.win.core.draw.around")
+
+fn Around.open(a: Around) needs { host.win.All, std.Unsafe } {
+    a.dc.SetTransform(a.at)
+    if a.layer { a.dc.PushLayer_2(a.how, win.ID2D1Layer { raw: 0 }) } else { a.dc.PushAxisAlignedClip(a.clip, win.D2D1_ANTIALIAS_MODE_PER_PRIMITIVE) }
+}
+fn Around.close(a: Around) needs { host.win.All, std.Unsafe } { if a.layer { a.dc.PopLayer() } else { a.dc.PopAxisAlignedClip() } }
+
+/// The `Draw` that C++ and the nodes get, as it is now.
+fn given(d: host.Draw) -> host.DrawGiven needs { std.Unsafe } { win.nth<host.DrawGiven>(d.raw, 0) }
+fn layers_by(d: host.Draw, by: i32) needs { std.Unsafe } { let g = given(d); g.layers += by; win.set_at<host.DrawGiven>(d.raw, g) }
+
+fn opened(d: host.Draw, layer: bool, clip: win.D2D1_RECT_F, how: win.D2D1_LAYER_PARAMETERS1) needs { host.win.All, std.Unsafe } {
+    let dc = d.dc()
+    let at = IDENTITY
+    dc.GetTransform(mut at)
+    let a = Around { dc, at, layer, clip, how, cut: win.strong(how.geometricMask), thin: win.strong(how.opacityBrush) }
+    AROUND.edit({ mut l => l.push(a) })
+    a.open()
+    if layer { layers_by(d, 1) }
+}
+fn enter_layer(d: host.Draw, how: win.D2D1_LAYER_PARAMETERS1) needs { host.win.All, std.Unsafe } { opened(d, true, win.D2D1_RECT_F {}, how) }
+fn enter_clip(d: host.Draw, clip: win.D2D1_RECT_F) needs { host.win.All, std.Unsafe } { opened(d, false, clip, win.D2D1_LAYER_PARAMETERS1 {}) }
+/// The last one opened.
+fn leave(d: host.Draw) needs { host.win.All, std.Unsafe } {
+    let all = AROUND.get()
+    let n = all.len()
+    if n == 0 { return }
+    let last = all.get(n - 1)
+    last.close()
+    all.remove(n - 1)
+    if last.layer { layers_by(d, -1) }
+}
+/// Calls `f(data)` with the layers that are open in `d`'s context closed, so that the window's picture has all that was drawn so far.
+fn outside(d: host.Draw, f: u64, data: u64) needs { host.win.All, std.Unsafe } {
+    let dc = d.dc()
+    let all = AROUND.get()
+    let open: Vec<Opened> = []
+    for i in 0..all.len() { let a = all.get(i); open.push(Opened { dc: a.dc.raw, layer: a.layer }) }
+    let .Some(from) = closes(open[..], dc.raw) else { host.C.VeinRunHeld(f, win.IUnknown { raw: data }); return }
+    let was = IDENTITY
+    dc.GetTransform(mut was)
+    let i = all.len()
+    while i > from { i -= 1; all.get(i).close() }
+    host.C.VeinRunHeld(f, win.IUnknown { raw: data })
+    for j in from..all.len() { all.get(j).open() }
+    dc.SetTransform(was)
+}
+fn layer_of(bounds: win.D2D1_RECT_F, mask: win.ID2D1Geometry, opacity: f32) -> win.D2D1_LAYER_PARAMETERS1 {
+    win.D2D1_LAYER_PARAMETERS1 { contentBounds: bounds, geometricMask: mask, maskAntialiasMode: win.D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, maskTransform: IDENTITY, opacity }
+}
+
+/// How many trees are being drawn now: what Blood hears waits until none is.
+const BUSY: win.Fixed<i32> = win.fixed("host.win.core.draw.busy")
+/// One more is drawn, by 1, or one less, by -1.
+pub fn busy(by: i32) needs { host.win.All, std.Unsafe } { BUSY.edit({ mut n => n += by }) }
+
+// ---- One node
+
+/// The decorations of a node, in their order.
+fn decors_of(n: host.Node) -> Vec<host.Decor> needs { host.win.All, std.Unsafe } {
+    let count = 0u32
+    let at = host.C.VeinNodeDecors(n, mut count)
+    let all: Vec<host.Decor> = Vec.with_capacity(count.to_u64())
+    for i in 0..count.to_u64() { all.push(host.Decor { raw: win.nth<u64>(at, i) }) }
+    all
+}
+/// Each of them does `what`, and the context is put back to the node's points after each. True when one drew by itself.
+fn decorated(all: [host.Decor], what: u32, n: host.Node, d: host.Draw, at: win.D2D1_MATRIX_3X2_F) -> bool needs { host.win.All, std.Unsafe } {
+    let drew = false
+    for i in 0..all.len() {
+        let j = if what == host.DECOR_POP { all.len() - 1 - i } else { i }
+        drew = host.C.VeinDecorDoes(all[j], what, n, d) || drew
+        d.dc().SetTransform(at)
+    }
+    drew
+}
+
+fn shape_of(r: host.win.core.pose.Rect, corners: [f32; 4], smooth: bool) -> win.Own<win.ID2D1Geometry> needs { host.win.All, std.Unsafe } {
+    host.win.core.node.shape(host_rect(r), corners, smooth)
+}
+fn dashes(line: u32, dash: f32, gap: f32, width: f32) -> win.Own<win.ID2D1StrokeStyle> needs { host.win.All, std.Unsafe } {
+    let p = host.win.core.shape.dashes(line, dash, gap, width)
+    let cap = if p.round { win.D2D1_CAP_STYLE_ROUND } else { win.D2D1_CAP_STYLE_FLAT }
+    let how = win.D2D1_STROKE_STYLE_PROPERTIES { startCap: cap, endCap: cap, dashCap: cap, lineJoin: win.D2D1_LINE_JOIN_MITER, miterLimit: 10.0, dashStyle: win.D2D1_DASH_STYLE_CUSTOM }
+    let s = win.none<win.ID2D1StrokeStyle>()
+    let _ = host.gfx().d2dFactory.CreateStrokeStyle(how, .Some([p.dash, p.gap]), 2, mut s)
+    s
+}
+
+fn border(d: host.Draw, n: host.Node, s: host.NodeShown) needs { host.win.All, std.Unsafe } {
+    let size = n.drawn()
+    let sided = n.sided()
+    let e = host.win.core.shape.Edge { w: size.w, h: size.h, width: s.width, sided, widths: n.widths(), corners: n.corners(), smooth: n.smooth(), line: n.line() }
+    let plain = ink_of(s.border)
+    let inks = [plain, plain, plain, plain]
+    if sided {
+        let sides = n.sides()
+        for i in 0..4u64 { inks[i] = host.win.core.shape.side_ink(true, ink_of(host.color(sides[i])), plain) }
+    }
+    match host.win.core.shape.border(e, inks) {
+        .None => {},
+        .Stroke { inset, width } => {
+            let g = n.outline(inset)
+            let style = if n.line() != 0 { dashes(n.line(), n.dash(), n.gap(), width) } else { win.none() }
+            if !g.empty() { d.dc().DrawGeometry(g.it(), brush(d2d_ink(inks[0])), width, style.it()) }
+            style.release()
+            g.release()
+        },
+        .Lines { sides } => {
+            // Each side is a line of its own.
+            for i in 0..4u64 {
+                let one = sides[i]
+                if one.width > 0.0 {
+                    let style = dashes(n.line(), n.dash(), n.gap(), one.width)
+                    d.dc().DrawLine(d2d_point(one.from), d2d_point(one.to), brush(d2d_ink(inks[i])), one.width, style.it())
+                    style.release()
+                }
+            }
+        },
+        .Bands { sides } => {
+            let b = brush(d2d_ink(inks[0]))
+            for i in 0..4u64 { d.dc().FillRectangle(d2d_rect(sides[i]), b) }
+        },
+        .Ring { inner, corners } => ringed(d, n, inner, corners, .None, host.win.core.shape.widths(e), inks),
+        .Sides { inner, corners, quads } => ringed(d, n, inner, corners, .Some(quads), host.win.core.shape.widths(e), inks),
+    }
+}
+/// What lies between the node's shape and the one left inside: all of it in one ink, or side by side, cut at the corners'
+/// diagonals by `quads`.
+fn ringed(d: host.Draw, n: host.Node, inner: host.win.core.pose.Rect, corners: [f32; 4], quads: Option<[[host.win.core.pose.Point; 4]; 4]>, wide: [f32; 4], inks: [host.win.core.shape.Ink; 4]) needs { host.win.All, std.Unsafe } {
+    let outer = n.outline(0.0)
+    defer outer.release()
+    let within = shape_of(inner, corners, n.smooth())
+    defer within.release()
+    if outer.empty() || within.empty() { return }
+    let f = host.gfx().d2dFactory
+    let ring = win.none<win.ID2D1GeometryGroup>()
+    defer ring.release()
+    let _ = f.CreateGeometryGroup(win.D2D1_FILL_MODE_ALTERNATE, [outer.it(), within.it()], 2, mut ring)
+    if ring.empty() { return }
+    let .Some(q) = quads else {
+        d.dc().FillGeometry(win.ID2D1Geometry { raw: ring.it().raw }, brush(d2d_ink(inks[0])), win.ID2D1Brush { raw: 0 })
+        return
+    }
+    for i in 0..4u64 {
+        if wide[i] <= 0.0 || inks[i].a == 0.0 { continue }
+        if !side_of(d, f, ring.it(), q[i], inks[i]) { return }
+    }
+}
+/// One side of a ring: what of it lies in `quad`. False when Direct2D could not make it.
+fn side_of(d: host.Draw, f: win.ID2D1Factory1, ring: win.ID2D1GeometryGroup, quad: [host.win.core.pose.Point; 4], ink: host.win.core.shape.Ink) -> bool needs { host.win.All, std.Unsafe } {
+    let (cut, s1) = (win.none<win.ID2D1PathGeometry>(), win.none<win.ID2D1GeometrySink>())
+    defer cut.release()
+    defer s1.release()
+    if f.CreatePathGeometry(mut cut) < 0 || cut.it().Open(mut s1) < 0 { return false }
+    s1.it().BeginFigure(d2d_point(quad[0]), win.D2D1_FIGURE_BEGIN_FILLED)
+    s1.it().AddLines([d2d_point(quad[1]), d2d_point(quad[2]), d2d_point(quad[3])], 3)
+    s1.it().EndFigure(win.D2D1_FIGURE_END_CLOSED)
+    let _ = s1.it().Close()
+    let (part, s2) = (win.none<win.ID2D1PathGeometry>(), win.none<win.ID2D1GeometrySink>())
+    defer part.release()
+    defer s2.release()
+    if f.CreatePathGeometry(mut part) < 0 || part.it().Open(mut s2) < 0 { return false }
+    // Direct2D's own flattening tolerance.
+    let _ = ring.CombineWithGeometry(win.ID2D1Geometry { raw: cut.it().raw }, win.D2D1_COMBINE_MODE_INTERSECT, 0, 0.25, win.ID2D1SimplifiedGeometrySink { raw: s2.it().raw })
+    let _ = s2.it().Close()
+    d.dc().FillGeometry(win.ID2D1Geometry { raw: part.it().raw }, brush(d2d_ink(ink)), win.ID2D1Brush { raw: 0 })
+    true
+}
+/// The ring of facet 610 or of a look, outside of the node.
+fn ring(d: host.Draw, n: host.Node, s: host.NodeShown) needs { host.win.All, std.Unsafe } {
+    if s.ringWidth <= 0.0 { return }
+    let size = n.drawn()
+    let (at, corners) = ring_at(size.w, size.h, n.corners(), s.ringWidth, s.ringGap)
+    let g = shape_of(at, corners, n.smooth())
+    let style = if s.ringLine != 0 { dashes(s.ringLine, 0.0, 0.0, s.ringWidth) } else { win.none() }
+    let color = if s.ringColor.light != 0 || s.ringColor.dark != 0 { s.ringColor } else { host.Color { light: 1, dark: 1 } }
+    if !g.empty() { d.dc().DrawGeometry(g.it(), brush(host.color(color)), s.ringWidth, style.it()) }
+    style.release()
+    g.release()
+}
+
+/// The soft shadow of `F_SHADOW`, kept while the shape and the devices stay.
+@derive(Copy) struct Shadow { generation: u32, w: f32, h: f32, corners: [f32; 4], blur: win.Strong<win.ID2D1Effect> }
+const SHADOW: host.Side<Shadow> = host.side("host.win.core.draw.shadow")
+fn shadow(d: host.Draw, n: host.Node) needs { host.win.All, std.Unsafe } {
+    let (size, corners, generation) = (n.drawn(), n.corners(), host.gfx().generation)
+    let kept = match SHADOW.find(n) {
+        .Some(s) => !s.blur.empty() && s.generation == generation && s.w == size.w && s.h == size.h && s.corners[0] == corners[0]
+            && s.corners[1] == corners[1] && s.corners[2] == corners[2] && s.corners[3] == corners[3],
+        .None => false,
+    }
+    if !kept {
+        SHADOW.edit(n, { mut s => s.blur = win.strong(win.ID2D1Effect { raw: 0 }); s.generation = generation; s.w = size.w; s.h = size.h; s.corners = corners })
+        let blur = blurred(d, n)
+        if blur.empty() { blur.release(); return }
+        let held = win.strong(blur.it())
+        SHADOW.edit(n, { mut s => s.blur = held })
+        blur.release()
+    }
+    let .Some(s) = SHADOW.find(n) else { return }
+    let image = win.none<win.ID2D1Image>()
+    s.blur.get().GetOutput(mut image)
+    let at = win.cell(win.D2D1_POINT_2F { x: 0.0, y: 3.0 })
+    d.dc().DrawImage(image.it(), at.at(), 0, win.D2D1_INTERPOLATION_MODE_LINEAR, win.D2D1_COMPOSITE_MODE_SOURCE_OVER)
+    at.release()
+    image.release()
+}
+fn floats(all: [f32]) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(all.len() * 4)
+    for v in all { b.push_u32_le(v.to_bits()) }
+    b.view_of().to_vec()
+}
+/// The node's shape in black, blurred.
+fn blurred(d: host.Draw, n: host.Node) -> win.Own<win.ID2D1Effect> needs { host.win.All, std.Unsafe } {
+    let g = n.outline(0.0)
+    defer g.release()
+    // Recorded by a context of its own: the shared one is in the middle of a frame.
+    let (dc, list) = (win.none<win.ID2D1DeviceContext>(), win.none<win.ID2D1CommandList>())
+    defer dc.release()
+    defer list.release()
+    if g.empty() || host.gfx().d2d.CreateDeviceContext(win.D2D1_DEVICE_CONTEXT_OPTIONS_NONE, mut dc) < 0 || dc.it().CreateCommandList(mut list) < 0 { return win.none() }
+    let picture = win.ID2D1Image { raw: list.it().raw }
+    dc.it().SetTarget(picture)
+    let black = win.none<win.ID2D1SolidColorBrush>()
+    let _ = dc.it().CreateSolidColorBrush(win.D2D1_COLOR_F { a: 1.0 }, 0, mut black)
+    dc.it().BeginDraw()
+    dc.it().FillGeometry(g.it(), win.ID2D1Brush { raw: black.it().raw }, win.ID2D1Brush { raw: 0 })
+    let _ = dc.it().EndDraw(0, 0)
+    dc.it().SetTarget(win.ID2D1Image { raw: 0 })
+    black.release()
+    let blur = win.none<win.ID2D1Effect>()
+    if list.it().Close() < 0 || d.dc().CreateEffect(win.CLSID_D2D1Shadow, mut blur) < 0 { blur.release(); return win.none() }
+    blur.it().SetInput(0, picture, 1)
+    let _ = blur.it().SetValue(win.D2D1_SHADOW_PROP_BLUR_STANDARD_DEVIATION, win.D2D1_PROPERTY_TYPE_UNKNOWN, floats([10.0])[..], 4)
+    let _ = blur.it().SetValue(win.D2D1_SHADOW_PROP_COLOR, win.D2D1_PROPERTY_TYPE_UNKNOWN, floats([0.0, 0.0, 0.0, 0.18])[..], 16)
+    blur
+}
+
+// ---- Where and how a node is drawn
+
+/// How a node is drawn now: its look, its own opacity, its points to the window's, and how far it draws around itself.
+@derive(Copy) pub struct Stood { pub shown: host.NodeShown, pub own: f32, pub at: host.win.core.pose.Matrix, pub reach: f32 }
+
+/// How far a node draws around itself, in points.
+fn reach_of(n: host.Node, s: host.NodeShown) -> f32 needs { host.win.All, std.Unsafe } {
+    let decorations = 0.0f32
+    let all = decors_of(n)
+    for i in 0..all.len() { decorations = most(decorations, host.C.VeinDecorReach(all[i], n)) }
+    host.win.core.shape.reach(host.its().reach(n), s.ringWidth, s.ringGap, (n.paint().flags & host.F_SHADOW) != 0, decorations)
+}
+/// None when neither it nor anything in it is drawn. `around`: the points it lies in. `alone`: without its place and opacity.
+pub fn stand(n: host.Node, around: host.win.core.pose.Matrix, alone: bool) -> Option<Stood> needs { host.win.All, std.Unsafe } {
+    if n.hidden() || (!alone && host.win.core.node.turned_away(n, true)) { return .None }
+    let shown = host.win.core.node.shown(n)
+    let own = if alone { 1.0 } else { most(least(shown.opacity * n.fade(), 1.0), 0.0) }
+    if own <= 0.0 { return .None }
+    let at = if alone { around } else { host.win.core.node.drawn_at(n).then(around) }
+    if shown.scale != 1.0 {
+        let size = n.drawn()
+        at = host.win.core.pose.scaled(shown.scale, shown.scale, size.w / 2.0, size.h / 2.0).then(at)
+    }
+    .Some(Stood { shown, own, at, reach: reach_of(n, shown) })
+}
+
+/// Makes the shape of `n` a hole in what its window drew so far, through which the backdrop of the system shows. False where there
+/// is none to show.
+fn punch(d: host.Draw, n: host.Node) -> bool needs { host.win.All, std.Unsafe } {
+    let g = given(d)
+    if g.picture || g.window.empty() { return false }
+    // In a layer it would be a hole in that alone, and above another device's visual one to see that through.
+    if g.sheet > 0 || g.layers > 0 { return false }
+    if !host.C.VeinWinWantsGlass(g.window) { return false }
+    let dc = g.dc
+    dc.SetPrimitiveBlend(win.D2D1_PRIMITIVE_BLEND_COPY)
+    let nothing = brush(win.D2D1_COLOR_F {})
+    if !n.rounded() {
+        let size = n.drawn()
+        dc.FillRectangle(win.D2D1_RECT_F { right: size.w, bottom: size.h }, nothing)
+    } else {
+        let o = n.outline(0.0)
+        if !o.empty() { dc.FillGeometry(o.it(), nothing, win.ID2D1Brush { raw: 0 }) }
+        o.release()
+    }
+    dc.SetPrimitiveBlend(win.D2D1_PRIMITIVE_BLEND_SOURCE_OVER)
+    true
+}
+
+// ---- The tree
+
+/// Draws `n` with all in it. `around` is what it lies in, `visible` what of the window is drawn, in its points. `alone`: at the
+/// place and with the opacity that `around` says, instead of its own.
+fn walk(around: host.Draw, n: host.Node, visible: host.win.core.pose.Rect, alone: bool) needs { host.win.All, std.Unsafe } {
+    let a = given(around)
+    // Its content is on the sheet it begins on, with the children on theirs, and what comes after them on the one it ends on.
+    let c = host.Covered {}
+    if a.sheet >= 0 { host.C.VeinCoveredOf(n, mut c) }
+    let .Some((begins, ends)) = on_sheet(a.sheet, c.from.to_i32(), c.to.to_i32()) else { return }
+    let .Some(s) = stand(n, m_of(a.at), alone) else { return }
+    let at = d2d_of(s.at)
+    let g = a
+    g.opacity = a.opacity * s.own
+    g.at = at
+    let cell = win.cell(g)
+    defer cell.release()
+    let d = host.Draw { raw: cell.at() }
+    let size = n.drawn()
+    let bounds = r4(0.0, 0.0, size.w, size.h)
+    let seen = host.win.core.pose.overlap(visible, host.win.core.pose.box_of(s.at, r4(0.0 - s.reach, 0.0 - s.reach, size.w + 2.0 * s.reach, size.h + 2.0 * s.reach)))
+    let there = seen.w > 0.0 && seen.h > 0.0
+    let clipped = host.win.core.node.clips(n)
+    let kids = n.children()
+    let inside = host.its().inside(n)
+    let alike = inside.raw == n.raw
+    // Nothing of it shows, and nothing in it can.
+    if !there && (clipped || (kids.is_empty() && alike)) { return }
+
+    // A decoration may have the rest drawn with another context, from its push to its pop: `d.dc()` is asked each time.
+    d.dc().SetTransform(at)
+    let decors = decors_of(n)
+    let p = n.paint()
+    let shadowed = (p.flags & host.F_SHADOW) != 0
+    let plain = plain_box(kids.is_empty(), decors.is_empty(), n.kind() == host.K_BOX, alike, s.shown.width, n.sided(), s.shown.ringWidth, shadowed)
+    let layered = s.own < 1.0 && !plain
+    let bg = s.shown.bg
+    if s.own < 1.0 && plain { bg.a *= s.own }
+    if layered { enter_layer(d, layer_of(EVERYWHERE, win.ID2D1Geometry { raw: 0 }, s.own)) }
+
+    let _ = decorated(decors[..], host.DECOR_PUSH, n, d, at)
+    if there && begins {
+        if shadowed && !g.paper { shadow(d, n) }
+        let _ = decorated(decors[..], host.DECOR_UNDER, n, d, at)
+        let filled = decorated(decors[..], host.DECOR_FILL, n, d, at)
+        if !filled && n.kind() == host.K_MATERIAL && !g.paper && !punch(d, n) && bg.a == 0.0 { bg = host.color(host.Color { light: 5, dark: 5 }) }
+        if !filled && bg.a > 0.0 {
+            if n.rounded() {
+                let o = n.outline(0.0)
+                if !o.empty() { d.dc().FillGeometry(o.it(), brush(bg), win.ID2D1Brush { raw: 0 }) }
+                o.release()
+            } else {
+                d.dc().FillRectangle(d2d_rect(bounds), brush(bg))
+            }
+        }
+        let _ = decorated(decors[..], host.DECOR_FILLED, n, d, at)
+    }
+    let within = visible
+    if clipped {
+        within = host.win.core.pose.overlap(visible, host.win.core.pose.box_of(s.at, bounds))
+        if !n.rounded() && s.at.straight() { enter_clip(d, d2d_rect(bounds)) } else {
+            let o = n.outline(0.0)
+            enter_layer(d, layer_of(d2d_rect(bounds), win.ID2D1Geometry { raw: o.it().raw }, 1.0))
+            o.release()
+        }
+    }
+    if there && begins {
+        if n.kind() == host.K_CANVAS { host.win.core.script.canvas() }
+        host.its().draw(n, d)
+        d.dc().SetTransform(at)
+    }
+    if !inside.empty() && !alike { walk(d, inside, within, false) } else {
+        for pinned in [false, true] {
+            for i in 0..kids.len() { if sticks(kids[i]) == pinned { walk(d, kids[i], within, false) } }
+        }
+    }
+    d.dc().SetTransform(at)
+    if clipped { leave(d) }
+    if there && ends {
+        let _ = decorated(decors[..], host.DECOR_OVER, n, d, at)
+        if !decorated(decors[..], host.DECOR_EDGE, n, d, at) { border(d, n, s.shown) }
+    }
+    let _ = decorated(decors[..], host.DECOR_POP, n, d, at)
+    if there && ends && !g.paper { ring(d, n, s.shown) }
+    if layered { leave(d) }
+}
+/// It is held at the edge of a scroll view now, over what goes by: drawn after the others.
+fn sticks(n: host.Node) -> bool needs { std.Unsafe } { let p = n.pinned(); p.x != 0.0 || p.y != 0.0 }
+
+fn tree(d: host.Draw, root: host.Node, visible: host.win.core.pose.Rect) needs { host.win.All, std.Unsafe } {
+    busy(1)
+    walk(d, root, visible, false)
+    busy(-1)
+}
+/// Draws what a window shows into `part` of it, in its points, with the shared context on what it draws on now, at `dots` pixels
+/// a point, for `sheet` of it (-1 for all of it); with the buttons of its own title bar over it.
+pub fn window_tree(w: host.Window, dots: f32, sheet: i32, part: host.win.core.pose.Rect, buttons: bool) needs { host.win.All, std.Unsafe } {
+    let dc = host.gfx().dc
+    let cell = win.cell(host.DrawGiven { dc, window: w, scale: dots, opacity: 1.0, at: IDENTITY, sheet })
+    let d = host.Draw { raw: cell.at() }
+    tree(d, w.root(), part)
+    dc.SetTransform(IDENTITY)
+    if buttons { host.C.VeinWinDrawButtons(w, d) }
+    cell.release()
+}
+
+// ---- Pictures
+
+/// The context pictures are recorded with, and whether one is being recorded: a picture inside of a picture gets one of its own.
+@derive(Copy) struct Pictured { dc: win.Strong<win.ID2D1DeviceContext>, generation: u32, taken: bool }
+const PICTURED: win.Fixed<Pictured> = win.fixed("host.win.core.draw.pictured")
+
+/// What `n` with all in it draws, in its own points, as a recording; none when it could not be made.
+pub fn picture(n: host.Node) -> win.Own<win.ID2D1Image> needs { host.win.All, std.Unsafe } {
+    let w = n.window()
+    // With a context of its own: the shared one may be in the middle of a frame.
+    let own = recorder()
+    defer own.release()
+    if own.empty() { return win.none() }
+    let list = win.none<win.ID2D1CommandList>()
+    if own.it().CreateCommandList(mut list) < 0 { list.release(); return win.none() }
+    let dots = if w.empty() { 1.0 } else { w.scale() }
+    let dc = own.it()
+    dc.SetTarget(win.ID2D1Image { raw: list.it().raw })
+    dc.SetDpi(96.0 * dots, 96.0 * dots)
+    dc.SetTextAntialiasMode(win.D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE)
+    dc.BeginDraw()
+    let cell = win.cell(host.DrawGiven { dc, window: w, scale: dots, opacity: 1.0, at: IDENTITY, picture: true, sheet: -1 })
+    let all = 1000000.0f32
+    BUSY.edit({ mut b => b += 1 })
+    let was = PICTURED.get().taken
+    PICTURED.edit({ mut p => p.taken = true })
+    walk(host.Draw { raw: cell.at() }, n, r4(0.0 - all, 0.0 - all, 2.0 * all, 2.0 * all), true)
+    PICTURED.edit({ mut p => p.taken = was })
+    BUSY.edit({ mut b => b -= 1 })
+    cell.release()
+    let hr = dc.EndDraw(0, 0)
+    dc.SetTarget(win.ID2D1Image { raw: 0 })
+    if hr >= 0 { hr = list.it().Close() }
+    if hr < 0 {
+        list.release()
+        if host.win.core.paint.lost(hr) { lost_device(hr) }
+        return win.none()
+    }
+    win.owned(list.give())
+}
+/// The kept context, made again for new devices; a new one while that is recording.
+fn recorder() -> win.Own<win.ID2D1DeviceContext> needs { host.win.All, std.Unsafe } {
+    let g = host.gfx()
+    let p = PICTURED.get()
+    let fresh = win.none<win.ID2D1DeviceContext>()
+    if p.taken {
+        if g.d2d.CreateDeviceContext(win.D2D1_DEVICE_CONTEXT_OPTIONS_NONE, mut fresh) < 0 { fresh.release(); return win.none() }
+        return fresh
+    }
+    if !p.dc.empty() && p.generation == g.generation { fresh.release(); return win.own(p.dc.get()) }
+    PICTURED.edit({ mut s => s.dc = win.strong(win.ID2D1DeviceContext { raw: 0 }) })
+    if g.d2d.CreateDeviceContext(win.D2D1_DEVICE_CONTEXT_OPTIONS_NONE, mut fresh) < 0 { fresh.release(); return win.none() }
+    let (held, generation) = (win.strong(fresh.it()), g.generation)
+    PICTURED.edit({ mut s => s.dc = held; s.generation = generation })
+    fresh
+}
+
+/// What a window shows, for paper: in the light look, with the transform `dc` has, between its BeginDraw and EndDraw.
+fn for_paper(dc: win.ID2D1DeviceContext, w: host.Window) needs { host.win.All, std.Unsafe } {
+    let root = w.root()
+    if root.empty() { return }
+    let at = IDENTITY
+    dc.GetTransform(mut at)
+    let cell = win.cell(host.DrawGiven { dc, window: w, scale: 1.0, opacity: 1.0, at, picture: true, paper: true, sheet: -1 })
+    host.win.core.color.paper(true)
+    let size = w.size()
+    tree(host.Draw { raw: cell.at() }, root, host.win.core.pose.box_of(m_of(at), r4(0.0, 0.0, size.w, size.h)))
+    host.win.core.color.paper(false)
+    cell.release()
+    // What keeps colors drew light ones.
+    w.redraw()
+}
+
+/// What a window shows, as a PNG, without the visuals of other devices; empty when it could not be made.
+pub fn png(w: host.Window) -> Vec<u8> needs { host.win.All, std.Unsafe } {
+    if w.empty() || w.hwnd().raw == 0 || w.root().empty() { return [] }
+    let g = host.gfx()
+    let (dots, size) = (w.scale(), w.size())
+    let (pw, ph) = pixels_of(size.w, size.h, dots)
+    let dpi = 96.0 * dots
+    let format = win.D2D1_PIXEL_FORMAT { format: win.DXGI_FORMAT_B8G8R8A8_UNORM, alphaMode: win.D2D1_ALPHA_MODE_PREMULTIPLIED }
+    let pixels = win.D2D1_SIZE_U { width: pw, height: ph }
+    let (drawn, read) = (win.none<win.ID2D1Bitmap1>(), win.none<win.ID2D1Bitmap1>())
+    defer drawn.release()
+    defer read.release()
+    if g.dc.CreateBitmap_2(pixels, 0, 0, win.D2D1_BITMAP_PROPERTIES1 { pixelFormat: format, dpiX: dpi, dpiY: dpi, bitmapOptions: win.D2D1_BITMAP_OPTIONS_TARGET }, mut drawn) < 0
+        || g.dc.CreateBitmap_2(pixels, 0, 0, win.D2D1_BITMAP_PROPERTIES1 { pixelFormat: format, dpiX: dpi, dpiY: dpi, bitmapOptions: win.D2D1_BITMAP_OPTIONS_CPU_READ | win.D2D1_BITMAP_OPTIONS_CANNOT_DRAW }, mut read) < 0 { return [] }
+    g.dc.SetTarget(win.ID2D1Image { raw: drawn.it().raw })
+    g.dc.SetDpi(dpi, dpi)
+    g.dc.BeginDraw()
+    g.dc.SetTransform(IDENTITY)
+    g.dc.SetTextAntialiasMode(win.D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE)
+    let clear = win.cell(host.color(host.Color { light: 5, dark: 5 }))
+    g.dc.Clear(clear.at())
+    clear.release()
+    let cell = win.cell(host.DrawGiven { dc: g.dc, window: w, scale: dots, opacity: 1.0, at: IDENTITY, picture: true, sheet: -1 })
+    tree(host.Draw { raw: cell.at() }, w.root(), r4(0.0, 0.0, size.w, size.h))
+    cell.release()
+    let hr = g.dc.EndDraw(0, 0)
+    g.dc.SetTarget(win.ID2D1Image { raw: 0 })
+    let m = win.D2D1_MAPPED_RECT {}
+    if hr < 0 || read.it().CopyFromBitmap(0, win.ID2D1Bitmap { raw: drawn.it().raw }, 0) < 0 || read.it().Map(win.D2D1_MAP_OPTIONS_READ, mut m) < 0 { return [] }
+    let bytes = encoded(g.wic, m, pw, ph)
+    let _ = read.it().Unmap()
+    bytes
+}
+/// Mapped pixels, premultiplied, as a PNG.
+fn encoded(wic: win.IWICImagingFactory, m: win.D2D1_MAPPED_RECT, w: u32, h: u32) -> Vec<u8> needs { host.win.All, std.Unsafe } {
+    let out = win.none<win.IStream>()
+    defer out.release()
+    let encoder = win.none<win.IWICBitmapEncoder>()
+    defer encoder.release()
+    let frame = win.none<win.IWICBitmapFrameEncode>()
+    defer frame.release()
+    let bits = win.none<win.IWICBitmap>()
+    defer bits.release()
+    let as_ = win.GUID_WICPixelFormat32bppBGRA
+    let made = win.CreateStreamOnHGlobal(win.HGLOBAL { raw: 0 }, 1, mut out) >= 0 && wic.CreateEncoder(win.GUID_ContainerFormatPng, 0, mut encoder) >= 0
+        && encoder.it().Initialize(out.it(), win.WICBitmapEncoderNoCache) >= 0 && encoder.it().CreateNewFrame(mut frame, 0) >= 0
+        && frame.it().Initialize(win.IPropertyBag2 { raw: 0 }) >= 0 && frame.it().SetSize(w, h) >= 0 && frame.it().SetPixelFormat(mut as_) >= 0
+        && wic.CreateBitmapFromMemory(w, h, win.GUID_WICPixelFormat32bppPBGRA, m.pitch, m.pitch * h, win.bytes_at(m.bits, (m.pitch * h).to_u64())[..], mut bits) >= 0
+        && frame.it().WriteSource(win.IWICBitmapSource { raw: bits.it().raw }, 0) >= 0 && frame.it().Commit() >= 0 && encoder.it().Commit() >= 0
+    if !made { return [] }
+    let held = win.HGLOBAL { raw: 0 }
+    let stat = win.STATSTG {}
+    if win.GetHGlobalFromStream(out.it(), mut held) < 0 || out.it().Stat(mut stat, win.STATFLAG_NONAME) < 0 { return [] }
+    let at = win.GlobalLock(held)
+    if at == 0 { return [] }
+    let bytes = win.bytes_at(at, stat.cbSize.QuadPart)
+    let _ = win.GlobalUnlock(held)
+    bytes
+}
+
+// ---- What C++ calls: host.h's functions are a line each in flat_draw.cpp
+
+@export("VeinStartDevices") pub fn c_start() { provide { std.Unsafe } { provide { host.win.All } { start() } } }
+/// It stays where it is, and has the devices of now.
+@export("VeinGfx") pub fn c_gfx() -> u64 { provide { std.Unsafe } { provide { host.win.All } { GFX.get() } } }
+@export("VeinBrush") pub fn c_brush(c: u64) -> u64 { provide { std.Unsafe } { provide { host.win.All } { brush(win.nth<win.D2D1_COLOR_F>(c, 0)).raw } } }
+/// A `Draw` for drawing into a picture with `dc`, at `scale` pixels a point: no window, opacity 1. It is there until
+/// `free_picture_draw`.
+pub fn picture_draw(dc: win.ID2D1DeviceContext, scale: f32) -> host.Draw needs { host.win.All, std.Unsafe } {
+    let raw = win.Rt.calloc(1, std.mem.size_of<host.DrawGiven>())
+    win.set_at<host.DrawGiven>(raw, host.DrawGiven { dc, window: host.Window { raw: 0 }, scale, opacity: 1.0, at: IDENTITY, picture: true, sheet: -1 })
+    host.Draw { raw }
+}
+pub fn free_picture_draw(d: host.Draw) needs { host.win.All } { if d.raw != 0 { win.Rt.free(d.raw) } }
+
+@export("VeinEnterLayer") pub fn c_enter_layer(d: host.Draw, how: u64) { provide { std.Unsafe } { provide { host.win.All } { enter_layer(d, win.nth<win.D2D1_LAYER_PARAMETERS1>(how, 0)) } } }
+@export("VeinEnterClip") pub fn c_enter_clip(d: host.Draw, clip: u64) { provide { std.Unsafe } { provide { host.win.All } { enter_clip(d, win.nth<win.D2D1_RECT_F>(clip, 0)) } } }
+@export("VeinLeave") pub fn c_leave(d: host.Draw) { provide { std.Unsafe } { provide { host.win.All } { leave(d) } } }
+/// `f` and `data` are only handed back to `f`: C++ may give the address of a `std::function` as `data`.
+@export("VeinOutside") pub fn c_outside(d: host.Draw, f: u64, data: u64) { provide { std.Unsafe } { provide { host.win.All } { outside(d, f, data) } } }
+@export("VeinPunch") pub fn c_punch(d: host.Draw, n: host.Node) -> bool { provide { std.Unsafe } { provide { host.win.All } { punch(d, n) } } }
+/// The caller releases it.
+@export("VeinPicture") pub fn c_picture(n: host.Node) -> u64 { provide { std.Unsafe } { provide { host.win.All } { picture(n).give() } } }
+@export("VeinDrawForPaper") pub fn c_paper(dc: win.ID2D1DeviceContext, w: host.Window) { provide { std.Unsafe } { provide { host.win.All } { for_paper(dc, w) } } }
+@export("VeinDrawing") pub fn c_drawing() -> bool { provide { std.Unsafe } { provide { host.win.All } { BUSY.get() > 0 } } }
