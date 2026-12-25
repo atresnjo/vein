@@ -36,17 +36,9 @@ bool VeinWindowShows(const Window *w);
 /// Does the verb of a script that was registered with `onVerb` or `host.on_verb`; false when none has that name. `words` is a
 /// list, the verb first.
 bool VeinScriptVerb(const uint8_t *words, uint64_t length);
-/// What Blood said of a node and what it says itself, together (`access::aboutOf`), until the next call: `VeinAboutText` reads it.
-const access::About *VeinAboutOf(Node *n);
-/// What `axPieces` answers: how many, then of each its part and its node as two `u32`s, low first.
-plain::Reader VeinPieces(Node *n, uint32_t part);
-/// Of words: what a range has, in UTF-8; its rectangles, how many and then x, y, w, h of each; and how it looks at a place,
-/// as `script.blood` reads it.
-plain::Reader VeinWordsSlice(access::Words *w, uint32_t at, uint32_t length);
-plain::Reader VeinWordsRects(access::Words *w, uint32_t at, uint32_t length);
+/// How words look at a place, as `script.blood` reads it.
 plain::Reader VeinWordsType(access::Words *w, uint32_t at);
-/// Every element of a window, a line each (`access::outlineOf`).
-plain::Reader VeinOutlineOf(Window *w);
+
 // ---- work.blood
 
 /// The app's code that knows a job which is asked for now, and that code at work with one, on any thread: what it made, or
