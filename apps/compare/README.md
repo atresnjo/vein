@@ -147,6 +147,8 @@ Frames per second, the same in both:
   a system button (`v.button` in Vein is a `UIButton`).
 - **Rows by their place.** `v.list` keeps the views of a row for the place, and gives them the texts of the row that is
   there now. In upstream's lists the views go with the row, by its id. `VEIN_BENCH_KEYED=1` gives Vein's rows keys too.
+- **Texts that wrap.** A text of Vein's has one line and ends in "…" unless it says otherwise. The labels and names say `lines: 0`,
+  so that a label that grew too long takes a second line, as it does in the others.
 - **The grid.** Vein's styles have no absolute position. The cells are a grid of `across` equal columns (`v.grid`), each as
   high as it is wide, which puts them on the same places with the same sizes; upstream places each cell absolutely.
 - **The search field's margin** is a facet, `v.margin`, as Vein does it.
