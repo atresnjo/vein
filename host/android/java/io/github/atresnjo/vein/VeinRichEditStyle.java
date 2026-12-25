@@ -130,15 +130,42 @@ final class VeinRichEditStyle {
         @Override public void updateDrawState(TextPaint p) {}
         @Override public int getLeadingMargin(boolean first) { return Math.round(inset + (code() ? px(CODE_SIDE) : 0)); }
         @Override public void drawLeadingMargin(Canvas c, Paint p, int x, int dir, int top, int baseline, int bottom, CharSequence text, int start, int end, boolean first, Layout layout) {}
+        /** What the last line brought, and what this gave it: Android may hand a line what was given to the one before. */
+        private final int[] took = new int[4], gave = {1, 1, 1, 1};
         @Override public void chooseHeight(CharSequence text, int start, int end, int spanstartv, int lineHeight, Paint.FontMetricsInt fm) {
             if (!(text instanceof Spanned)) return;
             Spanned s = (Spanned) text;
             int a = s.getSpanStart(this), z = s.getSpanEnd(this);
             boolean first = start <= a, last = end >= z;
+            if (fm.ascent == gave[0] && fm.descent == gave[1] && fm.top == gave[2] && fm.bottom == gave[3]) {
+                fm.ascent = took[0]; fm.descent = took[1]; fm.top = took[2]; fm.bottom = took[3];
+            }
+            took[0] = fm.ascent; took[1] = fm.descent; took[2] = fm.top; took[3] = fm.bottom;
+            // The line is as tall as its own letters and atoms, the paragraph's look the least: what Android brings also
+            // holds the editor's own text size, the look typed with, which may be a heading's.
+            int[] own = reach(s, start, end, base);
+            fm.ascent = fm.top = own[0]; fm.descent = fm.bottom = own[1];
             float room = code() ? px(CODE_ROOM) : 0;
             if (first) { int add = Math.round(above + room); fm.ascent -= add; fm.top -= add; }
             int under = Math.round(last ? below + room : spacing);
             fm.descent += under; fm.bottom += under;
+            gave[0] = fm.ascent; gave[1] = fm.descent; gave[2] = fm.top; gave[3] = fm.bottom;
+        }
+        /** How far the runs and atoms between `start` and `end` reach above (negative) and below the baseline, with `least` the least. */
+        private static int[] reach(Spanned s, int start, int end, Run least) {
+            int up = 0, down = 0;
+            for (Run x : s.getSpans(start, end, Run.class)) {
+                if (s.getSpanStart(x) >= end && end > start) continue;
+                TextPaint p = x.paint();
+                Paint.FontMetricsInt m = p.getFontMetricsInt();
+                up = Math.min(up, m.ascent + p.baselineShift); down = Math.max(down, m.descent + p.baselineShift);
+            }
+            if (least != null) { Paint.FontMetricsInt m = least.paint().getFontMetricsInt(); up = Math.min(up, m.ascent); down = Math.max(down, m.descent); }
+            for (Spot x : s.getSpans(start, end, Spot.class)) {
+                if (x.words != null && x.look != null) { Paint.FontMetricsInt m = x.look.paint().getFontMetricsInt(); up = Math.min(up, m.ascent); down = Math.max(down, m.descent); }
+                else if (x.number != 0) up = Math.min(up, -Math.round(x.h));
+            }
+            return new int[] {up, down};
         }
         boolean sameBoxes(Line o) {
             if (o == null || o.boxes.length != boxes.length) return false;
