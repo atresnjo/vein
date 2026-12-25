@@ -92,7 +92,7 @@ Every `.cpp` in `host/win/*/` is compiled into the app. A file names the librari
 | `host/win/touch/` | `finger.cpp`: what a finger or a pen is for; `slide.cpp`: scroll views under it; `roll.blood`: what scrolls itself; `zoom.blood`, `swipe.blood`, `lift.blood`, `refresh.blood`: two fingers, and what a list does with one; `blood.h`, `flat.cpp`: what their Blood uses of the C++ beside it. Nothing for other parts: what they need is in `host.h` |
 | `host/win/core/dev.cpp` | only with `--dev`: the line to the Mac of `vein dev`, taking new code, and the bar that shows errors |
 | `host/win/update/` | In Blood: `update_win.blood`: feeds, downloads and installing, with `fetch.blood` and `archive.blood`, what they decide; `trust.blood`: whose signature a program has; `swap_win.blood` with `swap.blood`: putting a new version in the place of the old; `setup_win.blood` with `setup.blood`: installing and removing; `words.blood`: what they say. The installer is a program of its own, `tools/windows/installer.blood`, with `installer.blood`, what it decides |
-| `host/win/access/` | `access.h`: how a node describes itself to screen readers; `tree.cpp`: which elements there are; `provider.cpp`, `range.cpp`: UI Automation's questions about them and their text; `notice.cpp`: what is told without a question |
+| `host/win/access/` | `access.h`: how a node describes itself to screen readers, and what other parts call; `tree.blood`: which elements there are; `provider.blood`, `range.blood`: UI Automation's questions about them and their text; `notice.blood`: what is told without a question; `roles`, `said`, `changes`, `units`: the rules without Windows |
 
 ## How it starts and ends
 
