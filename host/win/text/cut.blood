@@ -1,0 +1,408 @@
+/// What of a text in its room needs only what DirectWrite said of its lines: how much fits, how it is cut and where the
+/// ellipsis goes, the places of the text as given and as set, lines, the caret, what is selected, and how large it is.
+/// Places are UTF-16 units.
+namespace host.win.text.cut
+
+@derive(Copy, Eq) pub struct Point { x: f32 = 0.0, y: f32 = 0.0 }
+@derive(Copy, Eq) pub struct Size { w: f32 = 0.0, h: f32 = 0.0 }
+@derive(Copy, Eq) pub struct Rect { x: f32 = 0.0, y: f32 = 0.0, w: f32 = 0.0, h: f32 = 0.0 }
+
+/// What DirectWrite says of a line it laid out (`DWRITE_LINE_METRICS`): its units with the break at its end, those of
+/// the break, how high it is and where its baseline is from its top.
+@derive(Copy) pub struct Metric { length: u32 = 0, newline: u32 = 0, height: f32 = 0.0, baseline: f32 = 0.0 }
+
+/// What DirectWrite says of a place or a stretch it hit-tests (`DWRITE_HIT_TEST_METRICS`).
+@derive(Copy) pub struct Hit { position: u32 = 0, length: u32 = 0, left: f32 = 0.0, top: f32 = 0.0, width: f32 = 0.0, height: f32 = 0.0, trimmed: bool = false }
+
+/// The answer to `vein_host_measure` and the others: two floats, `a` high and `b` low.
+pub fn packed(a: f32, b: f32) -> u64 { (a.to_bits().to_u64() << 32) | b.to_bits().to_u64() }
+
+// --- How much fits
+
+/// How many lines there is room for: at least one. A height below 0 is no limit, `most` 0 none.
+pub fn room(lines: [Metric], most: u32, height: f32) -> u64 {
+    let n: u64 = 0
+    let at: f32 = 0.0
+    for l in lines {
+        at += l.height
+        if n > 0 && height >= 0.0 && at > height + 1.0 { break }
+        n += 1
+        if most > 0 && n == most.to_u64() { break }
+    }
+    n
+}
+
+/// Whether all lines are in the room; `width` is how wide DirectWrite measured them (`DWRITE_TEXT_METRICS.width`).
+pub fn fits(lines: [Metric], width: f32, most: u32, room_w: f32, room_h: f32) -> bool {
+    room(lines, most, room_h) >= lines.len() && width <= room_w + 0.5
+}
+
+/// The largest share of its size down to `low` at which a text fits, in six halvings; `fits` lays it out at one.
+pub fn shrunk(low: f32, fits: (f32) -> bool) -> f32 {
+    let lo = low
+    let hi: f32 = 1.0
+    for i in 0..6 {
+        let _ = i
+        let mid = (lo + hi) / 2.0
+        if fits(mid) { lo = mid } else { hi = mid }
+    }
+    lo
+}
+
+// --- The cut
+
+/// What a cut took from the text as it was given, and how long the ellipsis in its place is.
+@derive(Copy, Eq) pub struct Cut { gone: u32 = 0, gone_to: u32 = 0, dots: u32 = 0 }
+
+/// A place in the text as it is set, in the text as it was given.
+pub fn Cut.given(c: Cut, at: u32) -> u32 { if at <= c.gone { at } else { at - c.gone - c.dots + c.gone_to } }
+/// A place in the text as it was given, in the text as it is set. `end` is for the end of a stretch, which takes the
+/// ellipsis in.
+pub fn Cut.laid(c: Cut, at: u32, end: bool) -> u32 {
+    if at <= c.gone { at } else if at >= c.gone_to { at - c.gone_to + c.gone + c.dots } else { c.gone + (if end { c.dots } else { 0 }) }
+}
+
+fn low_half(c: u16) -> bool { c >= 0xDC00 && c <= 0xDFFF }
+
+/// Whether a unit is a space, as `iswspace` finds it.
+pub fn space(c: u16) -> bool {
+    (c >= 0x09 && c <= 0x0D) || c == 0x20 || c == 0x85 || c == 0xA0 || c == 0x1680 || (c >= 0x2000 && c <= 0x200A)
+        || c == 0x2028 || c == 0x2029 || c == 0x202F || c == 0x205F || c == 0x3000
+}
+
+/// The words without what is from `a` to `b`, an ellipsis in its place when `dots`. A view or picture that was there
+/// goes; a stretch the ellipsis begins in looks as the ellipsis does.
+pub fn without(w: host.win.text.style.Words, a: u32, b: u32, dots: bool) -> host.win.text.style.Words {
+    let n: u32 = if dots { 1 } else { 0 }
+    let text: Vec<u16> = []
+    for k in 0..a.to_u64() { text.push(w.text[k]) }
+    if dots { text.push(0x2026) }
+    for k in b.to_u64()..w.text.len() { text.push(w.text[k]) }
+    let spans: Vec<host.win.text.style.Span> = []
+    for one in w.spans {
+        let lost = one.holds && one.at >= a && one.at < b
+        let from = moved(one.at, a, b, n)
+        let to = moved(one.at + one.length, a, b, n)
+        if dots && one.at <= a && one.at + one.length > a && !one.holds { to = std.num.max(to, a + 1) }
+        if lost || to <= from { continue }
+        let kept = one.clone()
+        kept.at = from
+        kept.length = to - from
+        spans.push(move kept)
+    }
+    let s = w.clone()
+    s.text = move text
+    s.spans = move spans
+    s
+}
+fn moved(at: u32, a: u32, b: u32, n: u32) -> u32 { if at <= a { at } else if at >= b { at - (b - a) + n } else { a } }
+
+/// What goes when `keep` units of what is from `start` on stay: from `a` to `b`, never in the middle of a character.
+/// At the tail the spaces before the ellipsis go too.
+pub fn ends(text: [u16], how: host.win.text.style.Cut, keep: u32, start: u32) -> (u32, u32) {
+    let end = text.len().to_u32()
+    let a = start + keep
+    let b = end
+    if how == .Head { a = start; b = end - keep }
+    else if how == .Middle { a = start + (keep + 1) / 2; b = end - keep / 2 }
+    else { while a > start && space(text[(a - 1).to_u64()]) { a -= 1 } }
+    if a > 0 && a < end && low_half(text[a.to_u64()]) { a -= 1 }
+    if b < end && low_half(text[b.to_u64()]) { b += 1 }
+    (a, b)
+}
+
+/// How a text that does not fit is cut. `again`: it is laid out once more as `without(given, cut.gone, cut.gone_to,
+/// cut.dots > 0)`. `trim`: its one line ends in DirectWrite's ellipsis (`CreateEllipsisTrimmingSign`, `SetTrimming`).
+@derive(Copy) pub struct Plan { cut: Cut = Cut {}, again: bool = false, trim: bool = false }
+
+/// The cut of a text whose `lines`, laid out at the share it shrank to, do not fit in `height`. `fits(a, b)` lays it
+/// out without what is from `a` to `b`, with an ellipsis, and tells whether it fits as many lines as show now, at
+/// any height: `fits` above with `most` that many and `room_h` -1.
+pub fn plan(given: host.win.text.style.Words, lines: [Metric], height: f32, fits: (u32, u32) -> bool) -> Plan {
+    let shown = room(lines, given.lines, height)
+    if shown == 0 { return Plan {} }
+    let start: u32 = 0
+    for i in 0..shown - 1 { start += lines[i].length }
+    let end = given.text.len().to_u32()
+    let last = lines[shown - 1]
+    let how = given.style.cut
+    let below = shown < lines.len()
+    // Only whole lines below go.
+    if how == .Clip {
+        if !below { return Plan {} }
+        return Plan { cut: Cut { gone: start + last.length - last.newline, gone_to: end }, again: true }
+    }
+    if how == .Tail && given.lines == 1 {
+        if !below { return Plan { trim: true } }
+        return Plan { cut: Cut { gone: start + last.length - last.newline, gone_to: end, dots: 1 }, again: true, trim: true }
+    }
+    let low: u32 = 0
+    let high = if how == .Tail { std.num.min(end - start, last.length + 1) } else { end - start }
+    while low < high {
+        let mid = (low + high + 1) / 2
+        let (a, b) = ends(given.text, how, mid, start)
+        if fits(a, b) { low = mid } else { high = mid - 1 }
+    }
+    let (a, b) = ends(given.text, how, low, start)
+    Plan { cut: Cut { gone: a, gone_to: b, dots: 1 }, again: true }
+}
+
+/// Which views a plan took away, and where the others stand in the words it set. Only an ellipsis put in by the plan
+/// moves them; `views` are where they stood in the words as given.
+pub fn views_after(views: [u32], p: Plan) -> (Vec<bool>, Vec<u32>) {
+    let hidden: Vec<bool> = []
+    let at: Vec<u32> = []
+    let c = p.cut
+    let moves = p.again && c.dots > 0 && !p.trim
+    for v in views {
+        hidden.push(moves && v >= c.gone && v < c.gone_to)
+        at.push(if !moves || v < c.gone { v } else if v >= c.gone_to { v - (c.gone_to - c.gone) + 1 } else { 0 })
+    }
+    (hidden, at)
+}
+
+/// Whether a view that is still there is off the edge, which is as gone as cut away: `h` is DirectWrite's hit test
+/// of its place, nothing when the place is past the text.
+pub fn off_edge(h: Option<Hit>, room_w: f32) -> bool {
+    let .Some(m) = h else { return true }
+    m.trimmed || m.left + m.width > room_w + 0.5 || m.left < -0.5
+}
+
+// --- Asking
+
+/// What the words take: a point more than they are wide, so that they fit again. `width` and `with_spaces` are
+/// DirectWrite's `width` and `widthIncludingTrailingWhitespace`; a text of one line keeps its spaces.
+pub fn used(width: f32, with_spaces: f32, one_line: bool, lines: [Metric], room_w: f32) -> Size {
+    let w = if one_line { std.f32.max(with_spaces, width) } else { width }
+    let h: f32 = 0.0
+    for l in lines { h += l.height }
+    Size { w: std.f32.min(std.f32.ceil(w) + 1.0, room_w), h: std.f32.ceil(h) }
+}
+
+/// The first line's baseline, from the top; `size` without lines.
+pub fn baseline(lines: [Metric], size: f32) -> f32 { if lines.len() == 0 { size } else { lines[0].baseline } }
+
+/// How far down a text that became smaller starts, to be in the middle of its room. One that can be selected starts
+/// at the top.
+pub fn lead(shrunk: f32, selectable: bool, room_h: f32, used_h: f32) -> f32 {
+    if shrunk < 1.0 && !selectable && room_h > 0.0 { std.f32.max(std.f32.floor((room_h - used_h) / 2.0), 0.0) } else { 0.0 }
+}
+
+/// The top and the baseline of the line a place is on; the last line past the end.
+pub fn line_at_place(lines: [Metric], at: u32) -> (f32, f32) {
+    let top: f32 = 0.0
+    let end: u32 = 0
+    for i in 0..lines.len() {
+        end += lines[i].length
+        if at < end || i + 1 == lines.len() { return (top, top + lines[i].baseline) }
+        top += lines[i].height
+    }
+    (0.0, 0.0)
+}
+
+/// The upper left corner of a view among the words: `h` is DirectWrite's hit test of its place, `base` how far its
+/// baseline is below its top (`DWRITE_INLINE_OBJECT_METRICS.baseline`).
+pub fn view_corner(lines: [Metric], at: u32, h: Hit, base: f32, lead: f32) -> Point {
+    let (_, line_base) = line_at_place(lines, at)
+    Point { x: h.left, y: line_base - base + lead }
+}
+
+/// A range as rectangles from DirectWrite's hit test of it (`HitTestTextRange`): stretches of one line that touch are
+/// one, and what the ellipsis took is left out.
+pub fn merged(hits: [Hit]) -> Vec<Rect> {
+    let all: Vec<Rect> = []
+    for one in hits {
+        if one.trimmed { continue }
+        let n = all.len()
+        if n > 0 && all[n - 1].y == one.top && std.f32.abs(all[n - 1].x + all[n - 1].w - one.left) < 0.1 {
+            all[n - 1].w += one.width
+            all[n - 1].h = std.f32.max(all[n - 1].h, one.height)
+        } else { all.push(Rect { x: one.left, y: one.top, w: one.width, h: one.height }) }
+    }
+    all
+}
+
+// --- Lines, places and the caret, from the top of the first line
+
+/// A line: its first place, the last on it, where the next begins, and where it stands.
+@derive(Copy, Eq) pub struct Line { from: u32 = 0, to: u32 = 0, end: u32 = 0, top: f32 = 0.0, height: f32 = 0.0, base: f32 = 0.0 }
+
+pub fn lines(m: [Metric]) -> Vec<Line> {
+    let all: Vec<Line> = []
+    let top: f32 = 0.0
+    let at: u32 = 0
+    for l in m {
+        all.push(Line { from: at, to: at + l.length - l.newline, end: at + l.length, top, height: l.height, base: top + l.baseline })
+        at += l.length
+        top += l.height
+    }
+    all
+}
+
+/// The line a place is on. At a break the text made by itself it is the next one, with `upper` the one above.
+pub fn line_of(lines: [Line], at: u32, upper: bool) -> u64 {
+    let i: u64 = 0
+    while i + 1 < lines.len() && (at > lines[i].end || (at == lines[i].end && !(upper && lines[i].to == lines[i].end))) { i += 1 }
+    i
+}
+
+/// The line a point at `y` is on: the first above it, the last below it.
+pub fn line_at(lines: [Line], y: f32) -> u64 {
+    let i: u64 = 0
+    while i + 1 < lines.len() && y >= lines[i].top + lines[i].height { i += 1 }
+    i
+}
+
+/// The place nearest to a point on line `i`, from where DirectWrite hit-tested it in the middle of the line
+/// (`HitTestPoint`: its position, and its length too when on its trailing side); and whether that is the end of a line
+/// that breaks there by itself.
+pub fn hit_place(lines: [Line], i: u64, found: u32) -> (u32, bool) {
+    let l = lines[i]
+    let at = std.num.clamp(found, l.from, l.to)
+    (at, at == l.to && at > l.from && l.to == l.end && i + 1 < lines.len())
+}
+
+/// Where DirectWrite is asked for the caret at a place (`HitTestTextPosition`): its line, the place asked, and whether
+/// on its trailing side, which is so at the end of a line that breaks by itself. `length` is the text's.
+pub fn caret_asks(lines: [Line], at: u32, upper: bool, length: u32) -> (u64, u32, bool) {
+    let place = std.num.min(at, length)
+    let i = line_of(lines, place, upper)
+    let end = upper && place > lines[i].from && place == lines[i].to
+    (i, if end { place - 1 } else { place }, end)
+}
+
+/// The caret on line `l`, at `x`: as high as the letters, `up` above the baseline and `down` below it.
+pub fn caret(l: Line, x: f32, up: f32, down: f32) -> Rect { Rect { x, y: l.base - up, w: 0.0, h: up + down } }
+/// The caret of a text without lines.
+pub fn bare_caret(size: f32) -> Rect { Rect { w: 0.0, h: size * 1.33 } }
+
+/// What is selected. Without a color of its own it is the system's, letters included; `on` when the line break after
+/// the text is selected too; not `active` when the window is in the back.
+@derive(Copy) pub struct Chosen { from: u32 = 0, to: u32 = 0, color: host.win.text.style.Color = host.win.text.style.Color {}, on: bool = false, active: bool = true }
+
+/// The boxes of what is selected, each as high as its line, a break `wide` wide (0.3 of the letters' size).
+/// `rects` gives a stretch as rectangles (`merged`), `x_at` the caret's x at a place; `back` when the text runs right
+/// to left, which puts the box of a break on the left.
+pub fn chosen(lines: [Line], c: Chosen, wide: f32, back: bool, rects: (u32, u32) -> Vec<Rect>, x_at: (u32) -> f32) -> Vec<Rect> {
+    let all: Vec<Rect> = []
+    if c.from >= c.to && !c.on { return all }
+    let to = std.num.max(c.to, c.from)
+    for i in 0..lines.len() {
+        let l = lines[i]
+        let breaks = if i + 1 == lines.len() { c.on && to >= l.to } else { c.from <= l.to && to > l.to && l.end > l.to }
+        let a = std.num.max(c.from, l.from)
+        let b = std.num.min(to, l.to)
+        if a < b { for r in rects(a, b - a) { all.push(Rect { x: r.x, y: l.top, w: r.w, h: l.height }) } }
+        if !breaks || c.from > l.to { continue }
+        let x = x_at(l.to)
+        all.push(Rect { x: if back { x - wide } else { x }, y: l.top, w: wide, h: l.height })
+    }
+    all
+}
+
+// --- Drawing
+
+/// Boxes on the pixels, moved by `o`: two that touch neither overlap nor leave a gap.
+pub fn settle(boxes: [Rect], o: Point, scale: f32) -> Vec<Rect> {
+    let all: Vec<Rect> = []
+    for r in boxes {
+        let x = even(o.x + r.x, scale)
+        let y = even(o.y + r.y, scale)
+        all.push(Rect { x, y, w: even(o.x + r.x + r.w, scale) - x, h: even(o.y + r.y + r.h, scale) - y })
+    }
+    all
+}
+fn even(v: f32, scale: f32) -> f32 { std.f32.round(v * scale) / scale }
+
+/// Where a stretch drawn again over the rest is clipped to: its first and last line's boxes, and one box for the
+/// lines between, which are selected from one side to the other.
+pub fn clips(boxes: [Rect]) -> Vec<Rect> {
+    let n = boxes.len()
+    if n == 0 { return [] }
+    let first: u64 = 0
+    let last = n
+    while first < last && boxes[first].y == boxes[0].y { first += 1 }
+    while last > first && boxes[last - 1].y == boxes[n - 1].y { last -= 1 }
+    let all: Vec<Rect> = []
+    for i in 0..first { all.push(boxes[i]) }
+    if first < last {
+        let l = boxes[first].x
+        let r = l
+        for i in first..last { l = std.f32.min(l, boxes[i].x); r = std.f32.max(r, boxes[i].x + boxes[i].w) }
+        all.push(Rect { x: l, y: boxes[first].y, w: r - l, h: boxes[last - 1].y + boxes[last - 1].h - boxes[first].y })
+    }
+    for i in last..n { all.push(boxes[i]) }
+    all
+}
+
+/// How far below its top the baseline of a view or picture among the words is. `up` and `down` are how far the first
+/// line's letters reach above and below its baseline, `size` the text's at its share.
+pub fn sitting(s: host.win.text.style.Span, up: f32, down: f32, size: f32) -> f32 {
+    let h = s.height
+    if s.sits == 1 { up } else if s.sits == 2 { h - down } else if s.sits == 3 { h / 2.0 + size * 0.25 } else if s.base >= 0.0 { s.base } else { h }
+}
+
+/// Every line as high as the style says, with the letters in its middle (`SetLineSpacing` uniform: the height and the
+/// baseline); nothing when it says none, or when a view among the words, `tall`, needs more.
+pub fn uniform(style: host.win.text.style.Style, k: f32, tall: f32, first: Metric) -> Option<(f32, f32)> {
+    let high = style.line_height * style.scale * k
+    if high <= 0.0 || tall > high { return .None }
+    .Some((high, (high - first.height) / 2.0 + first.baseline))
+}
+
+/// Which side the lines go to: `DWRITE_TEXT_ALIGNMENT`.
+@derive(Copy, Eq) pub enum Side { Leading, Trailing, Center, Justified }
+
+/// The side of `align` (0 the start, 1 the center, 2 the end; 3 left, 4 center, 5 right) in a text that runs back or
+/// not; a style with `T_JUSTIFY` has both edges straight.
+pub fn side(align: u32, flags: u32, back: bool) -> Side {
+    if flags & host.win.text.style.T_JUSTIFY != 0 { return .Justified }
+    if align == 1 || align == 4 { return .Center }
+    if align == 2 { return .Trailing }
+    if align >= 3 { return if (align == 3) == back { .Trailing } else { .Leading } }
+    .Leading
+}
+
+/// The stretches the rules of a whole text go under: around those with a line under of their own, and the views.
+/// Each is where it begins and how long it is.
+pub fn bare(w: host.win.text.style.Words) -> Vec<(u32, u32)> {
+    let own: Vec<(u32, u32)> = []
+    for s in w.spans { if s.holds || s.under != 0 { own.push((s.at, s.at + s.length)) } }
+    own.sort_by { a, b => if a.0 != b.0 { a.0.cmp(b.0) } else { a.1.cmp(b.1) } }
+    let n = w.text.len().to_u32()
+    own.push((n, n))
+    let all: Vec<(u32, u32)> = []
+    let from: u32 = 0
+    for p in own {
+        if p.0 > from { all.push((from, p.0 - from)) }
+        from = std.num.max(from, p.1)
+    }
+    all
+}
+
+/// The length of a stretch without the spaces at its end, which a line breaks at and which have no rule.
+pub fn unspaced(text: [u16], from: u32, length: u32) -> u32 {
+    let n = length
+    while n > 0 && space(text[(from + n - 1).to_u64()]) { n -= 1 }
+    n
+}
+
+/// How thick a rule of `kind` is and how far under the baseline, when the style says 0 for the font's own; and the y
+/// of its middle from the top, on the line whose baseline is at `base`.
+pub fn rule_at(kind: u32, through: bool, thick: f32, gap: f32, size: f32, base: f32) -> (f32, f32) {
+    let t = if thick > 0.0 { thick } else { std.f32.max(size / 14.0, 0.5) * (if kind == 5 { 2.0 } else { 1.0 }) }
+    let g = if gap > 0.0 { gap } else { size * 0.1 }
+    (t, if through { base - size * 0.27 } else { base + g + t / 2.0 })
+}
+
+/// The baseline of the line a point at `y` is on, from the top: the last line below them all.
+pub fn base_at(lines: [Metric], y: f32) -> f32 {
+    let base: f32 = 0.0
+    let top: f32 = 0.0
+    for l in lines {
+        base = top + l.baseline
+        if y < top + l.height { break }
+        top += l.height
+    }
+    base
+}
