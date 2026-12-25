@@ -35,8 +35,14 @@ uint64_t VeinFrameAt(const double *starts, uint64_t count, double duration, uint
 inline uint64_t bitsSize(const Pixels &p) { return p.bits ? p.size() : 0; }
 
 /// Decodes the first picture of any file Windows can read, upright, no side longer than `longest` (0 for no limit). Null
-/// when it cannot; `why` then says it. Any thread that has COM.
-PixelsRef decoded(std::string_view file, uint32_t longest = 0, std::string *why = nullptr);
+/// when it cannot; `why` then says it. Any thread that has COM. decode.blood.
+extern "C" Pixels *VeinDecoded(const char *file, uint64_t length, uint32_t longest, OutText *why);
+inline PixelsRef decoded(std::string_view file, uint32_t longest = 0, std::string *why = nullptr) {
+    std::string words;
+    PixelsRef p(VeinDecoded(file.data(), file.size(), longest, reinterpret_cast<OutText *>(&words)));
+    if (!p && why) *why = words;
+    return p;
+}
 /// Files of them, empty when that fails. Any thread that has COM. What is clear becomes white in a JPEG.
 inline std::string png(const Pixels &p) { std::string f; VeinEncoded(p.bits.get(), bitsSize(p), p.w, p.h, 0, 1, reinterpret_cast<OutText *>(&f)); return f; }
 inline std::string jpeg(const Pixels &p, float quality) { std::string f; VeinEncoded(p.bits.get(), bitsSize(p), p.w, p.h, 1, quality, reinterpret_cast<OutText *>(&f)); return f; }

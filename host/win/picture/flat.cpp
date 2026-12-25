@@ -1,6 +1,6 @@
-// The C++ side of blood.h: the pixels and pictures that C++ keeps and what it hands them to draw, for pixels.blood and
-// easel.blood; pictures by their source, for held.blood and the component `image`; and what svg.blood uses, and what others
-// call of it.
+// The C++ side of blood.h: the pixels and pictures that C++ keeps and what it hands them to draw, for pixels.blood,
+// easel.blood and decode.blood; pictures by their source, for held.blood and the component `image`; and what svg.blood uses,
+// and what others call of it.
 #include "blood.h"
 #include "inside.h"
 #include <d2d1_1helper.h>
@@ -102,6 +102,36 @@ extern "C" void VeinPicDraw(IUnknown *pic, ID2D1DeviceContext *dc, uint64_t fram
     const D2D1_RECT_F box{to.x, to.y, to.x + to.w, to.y + to.h};
     dc->DrawBitmap(b, &box, opacity, D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC);
 }
+extern "C" Pic *VeinPicMake(plain::Size pixels, float scale, bool whole, double duration, uint32_t loops) {
+    auto *p = new (std::nothrow) Pic;
+    if (!p) return nullptr;
+    p->pixels = pixels;
+    p->scale = scale;
+    p->whole = whole;
+    p->duration = duration;
+    p->loops = loops;
+    return p;
+}
+extern "C" void VeinPicPut(Pic *p, Pixels *frame, double start) {
+    pics::PixelsRef f(frame);
+    if (!p) return;
+    try {
+        p->frames.push_back(std::move(f));
+        if (start >= 0) p->starts.push_back(start);
+    } catch (...) {}
+}
+extern "C" IUnknown *VeinPicHeld(Pic *p) {
+    if (!p) return nullptr;
+    try { return hold(pics::PicRef(p)); } catch (...) { return nullptr; } // the picture went with the failure
+}
+namespace pics {
+PicRef unheld(IUnknown *pic) {
+    Com<IUnknown> held;
+    held.Attach(pic);
+    auto *p = picOf(pic);
+    return p ? *p : nullptr;
+}
+}
 extern "C" uint32_t VeinPicEdition() { return pics::edition(); }
 extern "C" void VeinPicOnAgain(void (*again)(IUnknown *data), IUnknown *data) {
     Com<IUnknown> keep(data);
@@ -158,6 +188,20 @@ HeldPixels *VeinPixelsRead(const uint8_t *file, uint64_t length) {
 }
 const uint8_t *VeinPixelsAt(const HeldPixels *p, uint32_t *w, uint32_t *h) { *w = p->it->w; *h = p->it->h; return p->it->bits.get(); }
 void VeinPixelsFree(HeldPixels *p) { delete p; }
+pics::Pixels *VeinPixelsOut(HeldPixels *p) {
+    const std::unique_ptr<HeldPixels> held(p);
+    if (!held || !held->it || !held->it->bits) return nullptr;
+    auto *out = new (std::nothrow) pics::Pixels;
+    if (!out) return nullptr;
+    out->w = held->it->w;
+    out->h = held->it->h;
+    if (held->it.use_count() == 1) { out->bits = std::move(held->it->bits); return out; }
+    // Others hold them too: a copy of its own.
+    out->bits.reset(new (std::nothrow) uint8_t[held->it->size()]);
+    if (!out->bits) { delete out; return nullptr; }
+    std::memcpy(out->bits.get(), held->it->bits.get(), held->it->size());
+    return out;
+}
 
 // What svg.blood has.
 IUnknown *VeinSvgRead(const char *xml, uint64_t length, Size *size);

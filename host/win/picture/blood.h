@@ -17,6 +17,19 @@ uint8_t *VeinPixelsBits(const pics::Pixels *p, uint32_t *w, uint32_t *h);
 uint64_t VeinPicFrames(const pics::Pic *p);
 const pics::Pixels *VeinPicFrame(const pics::Pic *p, uint64_t i);
 
+/// A picture that decode.blood makes, `pixels` its source's own size, `scale` its pixels a point, `whole` when no larger one is
+/// to be had; `duration` of a round and `loops` rounds (0 for ever) of an animation, 0 and 0 for a still one. Null when there is
+/// no memory. It goes to `VeinPicHeld` when its frames are in.
+pics::Pic *VeinPicMake(plain::Size pixels, float scale, bool whole, double duration, uint32_t loops);
+/// Its next frame, which it takes, and when that begins: below 0 for a still one, which has no starts.
+void VeinPicPut(pics::Pic *p, pics::Pixels *frame, double start);
+/// The picture as an object, as `VeinPicCached` answers one; it takes `p`. The caller releases it; null when there is no memory.
+IUnknown *VeinPicHeld(pics::Pic *p);
+
+/// What the head of a bitmap's file says of its picture, for `pics::headOf`: its size upright, its frames, whether it moves, and
+/// whether it is of a kind that is decoded at a part of its size.
+struct HeadSeen { uint32_t w, h, frames; bool moves, lossy; };
+
 /// What a node draws with, for a picture drawn with `dc` at `scale` pixels a point: no window, opacity 1, 0, 0 at the top left.
 /// The caller frees it.
 Draw *VeinPictureDraw(ID2D1DeviceContext *dc, float scale);
@@ -85,5 +98,7 @@ HeldPixels *VeinPixelsRead(const uint8_t *file, uint64_t length);
 /// Where the pixels are, as `Pixels` has them.
 const uint8_t *VeinPixelsAt(const HeldPixels *p, uint32_t *w, uint32_t *h);
 void VeinPixelsFree(HeldPixels *p);
+/// Its pixels as `VeinPixelsNew` gives them, without a copy; it takes `p`. Null for none.
+pics::Pixels *VeinPixelsOut(HeldPixels *p);
 }
 }

@@ -3,6 +3,7 @@
 #include "picture.h"
 #include "../system/system.h"
 #include "../blood.h"
+#include "blood.h"
 #include <cstring>
 #include <algorithm>
 #include <cmath>
@@ -51,14 +52,7 @@ inline std::string encoded(const Pixels &p, Format format, float quality, HRESUL
     return file;
 }
 
-// ---- decode.cpp
-
-/// The picture for `want`, from a file's bytes; null and `why`. On a worker.
-PicRef decode(std::string_view file, const Want &want, float scale, std::string &why);
-/// Its own size from its head; 0, 0 for what is no picture.
-Size measure(std::string_view file);
-/// How much of its own size a picture is decoded at: `own` is pixels for bitmaps, points for drawings.
-double factor(Size own, float scale, const Want &want);
+// ---- decode.blood
 
 /// What the head of a file says of its picture.
 struct Head {
@@ -66,12 +60,40 @@ struct Head {
     bool moves = false, lossy = false; // `lossy`: of a kind that is decoded at a part of its size
     std::string mime, extension;
 };
+extern "C" {
+IUnknown *VeinDecode(const char *file, uint64_t length, plain::Size px, uint32_t fit, float blur, uint32_t page, bool frames, float screen, float scale, OutText *why);
+void VeinMeasure(const char *file, uint64_t length, plain::Size *size);
+double VeinFactor(plain::Size own, float scale, plain::Size px, uint32_t fit, float screen);
+bool VeinHeadOf(const char *file, uint64_t length, HeadSeen *head, OutText *mime, OutText *extension, OutText *why);
+Pixels *VeinShrunk(const char *file, uint64_t length, double part, OutText *why);
+bool VeinInflated(const char *deflated, uint64_t length, uint64_t most, OutText *out);
+}
+/// The picture an object of `VeinPicHeld` holds; it takes the object. flat.cpp.
+PicRef unheld(IUnknown *pic);
+/// The picture for `want`, from a file's bytes; null and `why`. On a worker.
+inline PicRef decode(std::string_view file, const Want &want, float scale, std::string &why) {
+    return unheld(VeinDecode(file.data(), file.size(), plain::of(want.px), want.fit, want.blur, want.page, want.frames, want.screen, scale, out(why)));
+}
+/// Its own size from its head; 0, 0 for what is no picture.
+inline Size measure(std::string_view file) { plain::Size s{0, 0}; VeinMeasure(file.data(), file.size(), &s); return s; }
+/// How much of its own size a picture is decoded at: `own` is pixels for bitmaps, points for drawings.
+inline double factor(Size own, float scale, const Want &want) { return VeinFactor(plain::of(own), scale, plain::of(want.px), want.fit, want.screen); }
 /// Bitmaps alone. Empty, and `why`, for anything else.
-std::optional<Head> headOf(std::string_view file, std::string &why);
+inline std::optional<Head> headOf(std::string_view file, std::string &why) {
+    HeadSeen seen{};
+    Head h;
+    if (!VeinHeadOf(file.data(), file.size(), &seen, out(h.mime), out(h.extension), out(why))) return {};
+    h.w = seen.w; h.h = seen.h; h.frames = seen.frames; h.moves = seen.moves; h.lossy = seen.lossy;
+    return h;
+}
 /// The first picture made smaller, by `part` of its size at most 1, never rounded up.
-std::shared_ptr<Pixels> shrunk(std::string_view file, double part, std::string &why);
-
-std::optional<std::string> inflated(std::string_view deflated, size_t most);
+inline std::shared_ptr<Pixels> shrunk(std::string_view file, double part, std::string &why) { return std::shared_ptr<Pixels>(VeinShrunk(file.data(), file.size(), part, out(why))); }
+/// What DEFLATE packed. Nothing when it is damaged or longer than `most`.
+inline std::optional<std::string> inflated(std::string_view deflated, size_t most) {
+    std::string all;
+    if (!VeinInflated(deflated.data(), deflated.size(), most, out(all))) return {};
+    return all;
+}
 
 // ---- web.cpp
 
