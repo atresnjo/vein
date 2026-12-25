@@ -3,7 +3,6 @@
 #pragma once
 #include "../picture/picture.h"
 #include "../blood.h"
-#include "blood_layout.h"
 #include <dwrite_3.h>
 #include <unordered_map>
 #include <utility>
