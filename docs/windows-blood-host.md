@@ -174,7 +174,7 @@ fn drawn(target: win.ID2D1RenderTarget) needs { host.win.All, std.Unsafe } fails
 | `o.release()` | gives it back. Write it as a `defer` right after the call that filled it |
 | `win.own(i)` | one more reference to an object that another holds |
 | `let o: win.Own<win.IStream> = win.query(i)` | the object by another interface; `empty()` when it has none |
-| `win.strong(i)` | to put it in a state: the state counts it itself, so the `Own` is still released |
+| `win.strong(i)` | to put it in a state: the state counts it itself, so the `Own` is still released, but only after the state is stored: `strong` alone counts nothing |
 
 **A state holds objects** with `win.Strong<I>`, as a member that is a `ComPtr`. States are the `T` of an object made in Blood, a
 `win.Fixed` (a `static` of C), what a node remembers, and what `later` and `work` carry. When another object is put there, or none,
