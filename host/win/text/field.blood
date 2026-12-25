@@ -60,8 +60,6 @@ struct Field {
     blinking: u64, pulling: u64, checking: u64, fading: u64, gliding: u64
     /// The caret of Windows' own: its window, and where it is in pixels.
     caret_of: win.HWND, caret_left: i32, caret_top: i32, caret_high: i32
-    /// The text `shown` lent the input method, until the next time.
-    shown: u64
 }
 const FIELD: win.Kind<State> = win.kind("host.win.text.field")
 /// Hears of the misspelled words in a paragraph of a field.
@@ -213,7 +211,6 @@ fn ended(me: host.NodeCalls) needs { host.win.All, std.Unsafe } {
     if s.caret_of.raw != 0 { let _ = win.DestroyCaret() }
     host.win.text.input.close(s.typing.get())
     if s.words.raw != 0 { host.C.VeinWordsFree(s.words) }
-    if s.shown != 0 { win.Rt.free(s.shown) }
     s.f.drop()
 }
 fn gone(n: host.Node) needs { host.win.All, std.Unsafe } { host.win.text.input.focus(typing(n), false) }
@@ -571,7 +568,7 @@ fn settle(n: host.Node) needs { host.win.All, std.Unsafe } {
         turn(n, { mut f => f.known = value.clone() })
         rewritten(n)
         if see(n, { f => f.entered }) { follow(n, false) } else { rest(n) }
-        host.C.VeinWordsChanged(n)
+        host.win.access.words_changed(n)
     }
     pick(n)
 }
@@ -602,7 +599,7 @@ fn edited(n: host.Node) needs { host.win.All, std.Unsafe } {
     if !see(n, { f => f.composing }) { clip(n) }
     rewritten(n)
     follow(n, true)
-    host.C.VeinWordsChanged(n)
+    host.win.access.words_changed(n)
     let news = turn(n, { mut f =>
         if f.text == f.known { return Option.None }
         f.known = f.text.clone()
@@ -666,7 +663,7 @@ fn chosen(n: host.Node, by_user: bool) needs { host.win.All, std.Unsafe } {
     n.redraw()
     follow(n, by_user)
     host.win.text.input.changed(typing(n))
-    host.C.VeinSelectionChanged(n)
+    host.win.access.selection_changed(n)
     moved_caret(n)
 }
 fn moved_caret(n: host.Node) needs { host.win.All, std.Unsafe } {
@@ -918,37 +915,17 @@ fn menu(m: MenuAt) needs { host.win.All, std.Unsafe } {
             asked = Asked { from: w.at, to: w.at + w.length, word: units.clone(), corrections: host.win.text.spell.corrections(narrow(units[..])) }
         }
     }
-    let b = host.bytes()
-    let count: u32 = 0
-    let entries = host.bytes()
+    let all: Vec<host.win.overlay.items.Item> = []
     if asked.from < asked.to {
-        for i in 0..asked.corrections.len() { entry(mut entries, asked.corrections[i], "", false, CORRECT + i.to_u32()); count += 1 }
-        if !asked.corrections.is_empty() { entry(mut entries, "", "", false, 0); count += 1 }
-        entry(mut entries, host.win.text.spellmarks.learn_title(host.C.VeinSpeaksIn().to_u64()), "", false, LEARN)
-        entry(mut entries, "", "", false, 0)
-        count += 2
+        for i in 0..asked.corrections.len() { all.push(host.win.overlay.items.item(asked.corrections[i], "", .Call(CORRECT.to_u64() + i))) }
+        if !asked.corrections.is_empty() { all.push(host.win.overlay.items.line()) }
+        all.push(host.win.overlay.items.item(host.win.text.spellmarks.learn_title(host.C.VeinSpeaksIn().to_u64()), "", .Call(LEARN.to_u64())))
+        all.push(host.win.overlay.items.line())
     }
     // Those any text has.
-    let r = host.C.VeinActEntries(n)
-    for _ in 0..r.u32() {
-        let line = r.u32() == 1
-        let (title, chord, off, number) = (r.str(), r.str(), r.flag(), r.u32())
-        entry(mut entries, if line { "" } else { title }, chord, off, number)
-        count += 1
-    }
+    for one in move host.win.text.acts.items(n) { all.push(move one) }
     turn(n, { mut f => f.menu = asked.clone() })
-    b.u32(count)
-    let all = b.all().to_vec()
-    for x in entries.all() { all.push(x) }
-    host.C.VeinOpenMenu(n, m.at, m.by_key, all[..], { n, number => menu_chosen(n, number) })
-}
-/// An entry for `VeinOpenMenu`; one without a title is a line.
-fn entry(mut b: host.Bytes, title: str, chord: str, off: bool, number: u32) {
-    b.u32(if title.is_empty() { 1 } else { 0 })
-    b.str(title)
-    b.str(chord)
-    b.u32(if off { 1 } else { 0 })
-    b.u32(number)
+    host.win.text.acts.open(n, m.at, m.by_key, all, { n, number => menu_chosen(n, number) })
 }
 fn menu_chosen(n: host.Node, number: u32) needs { host.win.All, std.Unsafe } {
     if !is(n) { return }
@@ -1309,7 +1286,7 @@ fn message(n: host.Node, message: u32, w: u64, mut result: i64) -> bool needs { 
         return false
     }
     finish(n)
-    host.C.VeinHidePointer()
+    host.win.text.acts.hide_pointer()
     if ed_type(n, s[..]) { edited(n) }
     true
 }
@@ -1484,15 +1461,7 @@ fn shown(me: host.TypedTextCalls, mut out: host.ShownGiven) needs { host.win.All
             (f.text.clone(), 0u32, from, to, f.caret < f.anchor)
         }
     })
-    // Lent until the next call, in memory of its own.
-    let had = FIELD.state(me).shown
-    if had != 0 { win.Rt.free(had) }
-    let at = win.Rt.calloc(text.len() + 1, 2)
-    let bytes: Vec<u8> = Vec.with_capacity(text.len() * 2)
-    for c in text { bytes.push((c & 0xFF).to_u8()); bytes.push((c >> 8).to_u8()) }
-    win.put_bytes(at, bytes[..])
-    FIELD.edit(me, { mut s => s.shown = at })
-    out = host.ShownGiven { text: at, units: text.len(), base, from, to, backwards }
+    host.win.text.input.show(mut out, text[..], base, from, to, backwards)
 }
 fn box_of(me: host.TypedTextCalls, from: u32, to: u32, mut out: host.Rect) needs { host.win.All, std.Unsafe } {
     let n = node_of(me)
@@ -1585,10 +1554,10 @@ fn type_at(me: host.WordsCalls, at: u32, how: host.Type, mut out: host.Range) ne
     // As the words look, for assistive technology.
     let (given, y) = (see(n, { f => f.given }), host.win.text.text.style_of(n))
     let size = (if given.size > 0.0 { given.size } else { 14.0 }) * y.scale
-    let t = host.RichType {
-        size, weight: given.weight, mono: given.mono != 0 || y.flags & host.win.text.style.T_MONO != 0, italic: y.flags & host.win.text.style.T_ITALIC != 0, fg: ink(n)
+    let t = host.LetterLooks {
+        size, weight: given.weight, italic: y.flags & host.win.text.style.T_ITALIC != 0, fg: ink(n)
     }
-    host.C.VeinRichType(how, t, host.of(y.family), host.of(""))
+    host.win.text.fonts.tell(how, t, y.family, given.mono != 0 || y.flags & host.win.text.style.T_MONO != 0, "")
 }
 fn seen_words(me: host.WordsCalls, mut out: host.Range) needs { host.win.All, std.Unsafe } {
     let n = node_of(me)

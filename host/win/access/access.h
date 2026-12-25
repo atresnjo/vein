@@ -153,9 +153,6 @@ inline Speaks *speaker(Node *n) { return dynamic_cast<Speaks *>(n); }
 extern "C" {
 bool VeinAccessListening();
 void VeinAccessChanged(Node *n);
-void VeinAccessWordsChanged(Node *n);
-void VeinAccessSelectionChanged(Node *n);
-void VeinAccessComposes(Window *w, const wchar_t *words, uint64_t units, uint32_t at, uint32_t length, uint32_t targetAt, uint32_t targetLength, bool done);
 void VeinAccessFocusMoved(Node *n);
 void VeinAccessHighlighted(Node *n, uint32_t part);
 void VeinAccessAnnounce(const char *text, uint64_t length, bool urgent);
@@ -173,13 +170,6 @@ LRESULT VeinAccessAnswer(Window *w, WPARAM wp, LPARAM lp);
 inline bool listening() { return VeinAccessListening(); }
 /// Something `axAbout` or `axPieces` answers is another now, without Blood having said so: a value while it is dragged.
 inline void changed(Node *n) { VeinAccessChanged(n); }
-/// The text of its `Words` is another one.
-inline void wordsChanged(Node *n) { VeinAccessWordsChanged(n); }
-/// Its caret or selection moved.
-inline void selectionChanged(Node *n) { VeinAccessSelectionChanged(n); }
-/// For the input methods of text/: one composes `words` at `r` of the text with the keyboard, of which it converts
-/// `target`; with `done` they are final.
-inline void composes(Window *w, std::wstring_view words, Range r, Range target, bool done) { VeinAccessComposes(w, words.data(), words.size(), r.at, r.length, target.at, target.length, done); }
 /// `axFocus` answers another part.
 inline void focusMoved(Node *n) { VeinAccessFocusMoved(n); }
 /// What the user is at although the keyboard is not there: the highlighted item of a menu that hears its keys through

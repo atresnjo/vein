@@ -19,6 +19,8 @@ for (@lines) {
   # In a constant text nothing is a name.
   s/(c"[^"]*")|([\@\$]"?)(?=$theirs)/$1 \/\/ "$2host."/ge;
   s/([:=])(?=$theirs)/$1host./g if m{^!\d+ = !\{!"/alternatename:};
+  # `vein_app.blood_last_trap_msg` in an `extern service` is that function of the app's runtime, which has no such name in front.
+  s/\@"?vein_app\.(\w+)"?/\@$1/g;
   if (/^define|^\@/) {
     my $mine = s/\bdllexport //;
     if ($mine && /\@(\w+)\((.*)\)/) { my ($name, $takes) = ($1, $2); push @wrong, [$name, $1 + 1] while $takes =~ /\bptr readonly %p(\d+)\b(?!_)/g }
