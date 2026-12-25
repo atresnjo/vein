@@ -1,19 +1,10 @@
-// What the C++ that is left takes of system: the program, what an error is, a name nobody has, and files. The Blood of
-// common.blood and files.blood has them; these are thin lines over its exports.
+// What core/dev.cpp and core/loop.cpp take of system: the program, what an error is, a name nobody has, and files. The
+// Blood of common.blood and files.blood has them; these are thin lines over its exports.
 #pragma once
 #include <winsock2.h>
 #include <ws2tcpip.h>
 #include "../host.h"
-#include <ole2.h>
-#include <shellapi.h>
-#include <shlobj.h>
-#include <algorithm>
-#include <condition_variable>
-#include <deque>
-#include <map>
-#include <mutex>
 #include <optional>
-#include <set>
 
 namespace vein {
 
