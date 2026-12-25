@@ -9,5 +9,9 @@ bool VeinMakeFolder(const char *path, uint64_t length);
 plain::Reader VeinFileOf(const char *path, uint64_t length);
 /// A name nothing else has.
 plain::Reader VeinUniqueName();
+
+// update/trust.blood
+/// What Windows says of an error, as a failed reply says it.
+plain::Reader VeinFailureWords(uint32_t error);
 }
 }
