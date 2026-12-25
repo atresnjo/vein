@@ -74,7 +74,7 @@ Seen with Blood 0.0.19:
 ## Before a change goes in
 
 ```sh
-bin/vein host                   # checks the host for both systems, in about a second
+bin/vein host                   # checks the host for every system and runs its tests, in some seconds
 bin/vein build gallery          # finds what a check does not, such as a missing symbol
 bin/vein build gallery --ios
 bin/vein build gallery --windows   # after a change to host/win, also with --x64
