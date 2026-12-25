@@ -23,7 +23,4 @@ void closeColors();
 /// The font panel, in the same way. A size of 0 says that the user closed it.
 void openFonts(const std::string &family, float size, std::function<void(const std::string &family, float size)> to);
 void closeFonts();
-
-/// Prints a file, or the window the user is in for an empty path, after asking how. Answers `request`.
-void print(uint32_t request, const std::string &path);
 }
