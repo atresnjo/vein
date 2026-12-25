@@ -518,7 +518,7 @@ What other parts need to know:
   `makeFolder` of `system.h` for the C++ that is left. A path that leads out of the app's folders names no file.
 - **`host.win.system.dialogs.ask(request, state, { over, s => … })`** is for a dialog of a part's own: it waits for its turn in the line of
   dialogs. `system/dialogs_panel.blood` opens the color panel and the font panel for part 13's `color` and `font` controls too.
-- **`sys::owner`** is the window a dialog goes over: never a panel, and NULL when none is on the screen.
+- **`host.win.system.common.owner`** is the window a dialog goes over: never a panel, and NULL when none is on the screen.
 - **`sys::claim`** is for a source that shows something there is only one of, such as a panel: when Blood describes it anew, it stays.
 - **Folders** are watched with all in them, by `ReadDirectoryChangesExW`. Git's own files are told apart from the others, as on the Mac.
 - **Recents** are in a file of the app's own, at most 10, and told to Windows with `SHAddToRecentDocs`. The jump list shows only files
