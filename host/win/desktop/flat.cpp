@@ -28,4 +28,9 @@ extern "C" plain::Reader VeinPixelsOfFile(const char *path, uint64_t n, uint32_t
 // registry
 extern "C" bool VeinPackaged() { return desk::packaged(); }
 
+// notices: system/notices_win.blood
+extern "C" void VeinToFront() { desk::toFront(); }
+extern "C" bool VeinShows() { return desk::shows(); }
+extern "C" void VeinOpenedAgain() { desk::openedAgain(); }
+
 }

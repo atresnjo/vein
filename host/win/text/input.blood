@@ -1,0 +1,918 @@
+/// Input methods, dictation, the emoji panel and the touch keyboard, through the Text Services Framework. Plain typing does
+/// not come this way: it is WM_CHAR, in `Node::message`.
+///
+/// Each text that is typed in has a store (an `ITextStoreACP`) made here, around the logic of store.blood: input methods read
+/// and change a copy of the text while they hold a lock, and when they let go of it, what they did goes to the text as one
+/// step. The text is a `host.TypedTextCalls`: input.h makes one of a `text::Typed`, and a node in Blood is one itself and calls
+/// `made`, `focus`, `changed`, `placed`, `finish`, `renewed`, `message` and `close` as input.h does. On the UI thread.
+///
+/// The framework calls back while it is called: RequestLock leads to OnLockGranted and to the methods here, TerminateComposition
+/// to OnEndComposition and to the text's `type`. So nothing of the state is held across a call of Windows or of the text: it
+/// is read again after each.
+namespace host.win.text.input
+
+/// GUID_PROP_INPUTSCOPE, which no library holds.
+const GUID_PROP_INPUTSCOPE: win.GUID = win.GUID { a: 0x1713dd5a, b: 0x68e7, c: 0x4a5b, d: [0x9a, 0xf6, 0x59, 0x2a, 0x59, 0x5c, 0x77, 0x8d] }
+/// The one view of each store.
+const VIEW: u32 = 1
+
+// ---- The framework, one for the process, started when a window first gets the keyboard
+
+@derive(Copy) struct Framework {
+    threads: win.Strong<win.ITfThreadMgr>, id: u32,
+    /// Has the focus while no text does, so that input methods leave the keys alone.
+    none: win.Strong<win.ITfDocumentMgr>,
+    names: win.Strong<win.ITfCategoryMgr>, looks: win.Strong<win.ITfDisplayAttributeMgr>, tried: bool,
+    /// The store of the text with the focus, which this does not hold: `close` takes it away first.
+    typed: win.ITextStoreACP,
+    /// What a script composed.
+    played: host.win.text.store.Player
+}
+const TSF: win.Fixed<Framework> = win.fixed("host.win.text.input.tsf")
+
+fn no<I: win.Interface>() -> win.Strong<I> { win.strong(I.at(0)) }
+
+fn start() -> bool needs { host.win.All, std.Unsafe } {
+    let was = TSF.get()
+    if was.tried { return was.id != win.TF_CLIENTID_NULL }
+    TSF.edit({ mut f => f.tried = true })
+    let threads = win.none<win.ITfThreadMgr>()
+    defer threads.release()
+    let id: u32 = 0
+    if win.CoCreateInstance(win.CLSID_TF_ThreadMgr, win.IUnknown { raw: 0 }, win.CLSCTX_INPROC_SERVER, mut threads) < 0 || threads.it().Activate(mut id) < 0 {
+        host.log("no text services, input methods show a window of their own")
+        return false
+    }
+    let none = win.none<win.ITfDocumentMgr>()
+    defer none.release()
+    let _ = threads.it().CreateDocumentMgr(mut none)
+    let names = win.none<win.ITfCategoryMgr>()
+    defer names.release()
+    let _ = win.CoCreateInstance(win.CLSID_TF_CategoryMgr, win.IUnknown { raw: 0 }, win.CLSCTX_INPROC_SERVER, mut names)
+    let looks = win.none<win.ITfDisplayAttributeMgr>()
+    defer looks.release()
+    let _ = win.CoCreateInstance(win.CLSID_TF_DisplayAttributeMgr, win.IUnknown { raw: 0 }, win.CLSCTX_INPROC_SERVER, mut looks)
+    let (t, n, k, l) = (win.strong(threads.it()), win.strong(none.it()), win.strong(names.it()), win.strong(looks.it()))
+    TSF.edit({ mut f => f.threads = t; f.id = id; f.none = n; f.names = k; f.looks = l })
+    true
+}
+/// The keyboard's services go to `doc` while `window` has the keyboard.
+fn give(window: win.HWND, doc: win.ITfDocumentMgr) needs { host.win.All, std.Unsafe } {
+    let threads = win.own(TSF.get().threads.get())
+    defer threads.release()
+    if window.raw != 0 {
+        let was = win.none<win.ITfDocumentMgr>()
+        let _ = threads.it().AssociateFocus(window, doc, mut was)
+        was.release()
+    }
+    // A window in the back does not take the keyboard's services from the one in front.
+    if window.raw == 0 || win.GetFocus() == window { let _ = threads.it().SetFocus(doc) }
+}
+fn stop() needs { host.win.All, std.Unsafe } {
+    let f = TSF.get()
+    if f.threads.empty() { return }
+    let threads = win.own(f.threads.get())
+    defer threads.release()
+    let _ = threads.it().SetFocus(win.ITfDocumentMgr { raw: 0 })
+    TSF.edit({ mut f => f.none = no(); f.names = no(); f.looks = no() })
+    let _ = threads.it().Deactivate()
+    TSF.edit({ mut f => f.threads = no(); f.id = win.TF_CLIENTID_NULL })
+}
+
+// ---- A store
+
+/// The logic's store is taken apart here, for a state holds no `Vec`: its plain values, and its texts as the bytes of their
+/// UTF-16 units.
+@derive(Copy) struct Typing {
+    /// Not held: what is typed in holds this object, and is there for as long; none once it is `close`d.
+    who: host.TypedTextCalls,
+    plain: host.win.text.store.Plain, text: win.Text, was: win.Text,
+    clauses: win.List<host.win.text.store.Clause>, asked: win.List<host.win.text.store.Attr>,
+    doc: win.Strong<win.ITfDocumentMgr>, context: win.Strong<win.ITfContext>, sink: win.Strong<win.ITextStoreACPSink>,
+    view: win.Strong<win.ITfCompositionView>, window: win.HWND, edits: u32
+}
+const TYPING: win.Kind<Typing> = win.kind("host.win.text.input.typing")
+
+// Which of the store's texts and lists `fetch` reads and `save` writes; its plain values always.
+const TEXT: u32 = 1
+const WAS: u32 = 2
+const CLAUSES: u32 = 4
+const ASKED: u32 = 8
+
+/// The store with what `parts` says, and nothing in the rest; write back no more than that.
+fn fetch(me: win.ITextStoreACP, parts: u32) -> host.win.text.store.Store needs { host.win.All, std.Unsafe } {
+    let st = TYPING.state(me)
+    let clauses: Vec<host.win.text.store.Clause> = []
+    if parts & CLAUSES != 0 { for i in 0..st.clauses.len() { clauses.push(st.clauses.get(i)) } }
+    let asked: Vec<host.win.text.store.Attr> = []
+    if parts & ASKED != 0 { for i in 0..st.asked.len() { asked.push(st.asked.get(i)) } }
+    let text = if parts & TEXT != 0 { units_of(st.text) } else { [] }
+    let was = if parts & WAS != 0 { units_of(st.was) } else { [] }
+    host.win.text.store.Store.of(st.plain, move text, move was, move clauses, move asked)
+}
+fn save(me: win.ITextStoreACP, s: host.win.text.store.Store, parts: u32) needs { host.win.All, std.Unsafe } {
+    let plain = s.plain()
+    let text = if parts & TEXT != 0 { kept_units(s.working()) } else { win.kept("") }
+    let was = if parts & WAS != 0 { kept_units(s.known()) } else { win.kept("") }
+    let clauses = win.List.new<host.win.text.store.Clause>()
+    if parts & CLAUSES != 0 { for k in s.styled() { clauses.push(k.clone()) } }
+    let asked = win.List.new<host.win.text.store.Attr>()
+    if parts & ASKED != 0 { for a in s.attrs() { asked.push(a.clone()) } }
+    TYPING.edit(me, { mut st =>
+        st.plain = plain
+        if parts & TEXT != 0 { st.text = text }
+        if parts & WAS != 0 { st.was = was }
+        if parts & CLAUSES != 0 { st.clauses = clauses }
+        if parts & ASKED != 0 { st.asked = asked }
+    })
+}
+fn kept_units(u: [u16]) -> win.Text needs { host.win.All, std.Unsafe } {
+    let b: Vec<u8> = Vec.with_capacity(u.len() * 2)
+    for c in u { b.push((c & 0xFF).to_u8()); b.push((c >> 8).to_u8()) }
+    win.kept_bytes(b[..])
+}
+fn units_of(t: win.Text) -> Vec<u16> needs { host.win.All, std.Unsafe } {
+    let b = t.bytes()
+    let u: Vec<u16> = Vec.with_capacity(b.len() / 2)
+    let i: u64 = 0
+    while i + 1 < b.len() { u.push(b[i].to_u16() | (b[i + 1].to_u16() << 8)); i += 2 }
+    u
+}
+
+/// A store for `who`. It calls nothing of it yet: a class that derives from `Typed` is not built when it makes one.
+pub fn made(who: host.TypedTextCalls) -> win.Own<win.ITextStoreACP> needs { host.win.All, std.Unsafe } {
+    let t: win.Own<win.ITextStoreACP> = TYPING.make()
+    let plain = host.win.text.store.Store.new().plain()
+    TYPING.edit(t.it(), { mut s => s.who = who; s.plain = plain; s.edits = win.TF_INVALID_COOKIE })
+    t
+}
+
+// ---- What the text asks of it
+
+/// What is typed in has the keyboard, or no longer has it, which ends what is being composed.
+pub fn focus(me: win.ITextStoreACP, on: bool) needs { host.win.All, std.Unsafe } {
+    TSF.edit({ mut f => if on { f.typed = me } else if f.typed == me { f.typed = win.ITextStoreACP { raw: 0 } } })
+    let st = TYPING.state(me)
+    if st.who.raw == 0 || (!on && st.doc.empty()) { return }
+    let w = st.who.shownIn()
+    if on {
+        if !open(me) { return }
+        sync(me)
+        let window = if w.empty() { win.HWND { raw: 0 } } else { w.hwnd() }
+        TYPING.edit(me, { mut s => s.window = window })
+        let doc = win.own(TYPING.state(me).doc.get())
+        defer doc.release()
+        give(window, doc.it())
+    } else {
+        finish(me)
+        let now = TYPING.state(me)
+        let threads = win.own(TSF.get().threads.get())
+        defer threads.release()
+        if now.doc.empty() || threads.empty() { return }
+        let focused = win.none<win.ITfDocumentMgr>()
+        defer focused.release()
+        if threads.it().GetFocus(mut focused) >= 0 && focused.it().raw == now.doc.get().raw {
+            let none = win.own(TSF.get().none.get())
+            defer none.release()
+            give(now.window, none.it())
+        }
+    }
+}
+/// What is typed in is gone; the framework may learn it later, and the store lives on until it lets go.
+pub fn close(me: win.ITextStoreACP) needs { host.win.All, std.Unsafe } {
+    finish(me)
+    TSF.edit({ mut f => if f.typed == me { f.typed = win.ITextStoreACP { raw: 0 } } })
+    let s = fetch(me, 0)
+    s.close()
+    TYPING.edit(me, { mut st => st.who = host.TypedTextCalls { raw: 0 }; st.plain = s.plain() })
+    let st = TYPING.state(me)
+    if st.doc.empty() { return }
+    let doc = win.own(st.doc.get())
+    defer doc.release()
+    let context = win.own(st.context.get())
+    defer context.release()
+    let threads = win.own(TSF.get().threads.get())
+    defer threads.release()
+    if !threads.empty() {
+        let focused = win.none<win.ITfDocumentMgr>()
+        defer focused.release()
+        if threads.it().GetFocus(mut focused) >= 0 && focused.it().raw == doc.it().raw {
+            let none = win.own(TSF.get().none.get())
+            defer none.release()
+            give(if st.window.raw != 0 && win.IsWindow(st.window) != 0 { st.window } else { win.HWND { raw: 0 } }, none.it())
+        }
+        let source: win.Own<win.ITfSource> = win.query(context.it())
+        defer source.release()
+        if st.edits != win.TF_INVALID_COOKIE && !source.empty() { let _ = source.it().UnadviseSink(st.edits) }
+        let _ = doc.it().Pop(win.TF_POPF_ALL)
+    }
+    TYPING.edit(me, { mut s => s.context = no(); s.doc = no(); s.view = no() })
+}
+pub fn composing(me: win.ITextStoreACP) -> bool needs { host.win.All, std.Unsafe } { !TYPING.state(me).view.empty() }
+/// What is composed stays as it is, and is final.
+pub fn finish(me: win.ITextStoreACP) needs { host.win.All, std.Unsafe } {
+    let st = TYPING.state(me)
+    if st.view.empty() || st.context.empty() || st.plain.lock != 0 { return }
+    let services: win.Own<win.ITfContextOwnerCompositionServices> = win.query(st.context.get())
+    defer services.release()
+    if !services.empty() { let _ = services.it().TerminateComposition(win.ITfCompositionView { raw: 0 }) }
+}
+/// Its text or selection changed by anything but `type`.
+pub fn changed(me: win.ITextStoreACP) needs { host.win.All, std.Unsafe } { sync(me) }
+/// What it `takes` is another now.
+pub fn renewed(me: win.ITextStoreACP) needs { host.win.All, std.Unsafe } { allow(me) }
+/// The text moved on the screen.
+pub fn placed(me: win.ITextStoreACP) needs { host.win.All, std.Unsafe } {
+    let st = TYPING.state(me)
+    if !fetch(me, 0).placed() { return }
+    let sink = win.own(st.sink.get())
+    defer sink.release()
+    let _ = sink.it().OnLayoutChange(win.TS_LC_CHANGE, VIEW)
+}
+/// For `Node::message`, where there is no framework: puts the system's own composition window at the caret. It never uses a
+/// message.
+pub fn message(me: win.ITextStoreACP, msg: u32) needs { host.win.All, std.Unsafe } {
+    if !TSF.get().threads.empty() || (msg != win.WM_IME_STARTCOMPOSITION && msg != win.WM_IME_COMPOSITION) { return }
+    let who = TYPING.state(me).who
+    if who.raw == 0 { return }
+    let w = who.shownIn()
+    if w.empty() { return }
+    let c = win.ImmGetContext(w.hwnd())
+    if c.raw == 0 { return }
+    let s = shown(who)
+    let r = host.Rect {}
+    who.boxOf(s.to, s.to, mut r)
+    let scale = w.scale()
+    let form = win.COMPOSITIONFORM { dwStyle: win.CFS_POINT, ptCurrentPos: win.POINT { x: (r.x * scale).round().to_i32(), y: (r.y * scale).round().to_i32() } }
+    let _ = win.ImmSetCompositionWindow(c, mut form)
+    let _ = win.ImmReleaseContext(w.hwnd(), c)
+}
+
+/// The text with the focus, none when there is none.
+pub fn current() -> host.TypedTextCalls needs { host.win.All, std.Unsafe } {
+    let t = TSF.get().typed
+    if t.raw == 0 { host.TypedTextCalls { raw: 0 } } else { TYPING.state(t).who }
+}
+/// Looks whether the text with the focus is somewhere else now; when something scrolled or a batch is in. `moved`: the window did.
+pub fn follow(moved: bool) needs { host.win.All, std.Unsafe } {
+    let t = TSF.get().typed
+    if t.raw == 0 { return }
+    if moved { placed(t) } else { followed(t) }
+}
+/// Lets the input method have a key before anything else does: true when that was all there is to do with the message.
+pub fn eats(m: win.MSG) -> bool needs { host.win.All, std.Unsafe } {
+    let down = m.message == win.WM_KEYDOWN || m.message == win.WM_SYSKEYDOWN
+    if (!down && m.message != win.WM_KEYUP && m.message != win.WM_SYSKEYUP) || m.wParam == win.VK_PROCESSKEY.to_u64() { return false }
+    let threads = TSF.get().threads.get()
+    if threads.raw == 0 || current().raw == 0 { return false }
+    // A menu hears the keys while the text keeps the focus.
+    if host.C.VeinTypingMenus() { return false }
+    let keys: win.Own<win.ITfKeystrokeMgr> = win.query(threads)
+    defer keys.release()
+    if keys.empty() { return false }
+    let takes: i32 = 0
+    let tried = if down { keys.it().TestKeyDown(m.wParam, m.lParam, mut takes) } else { keys.it().TestKeyUp(m.wParam, m.lParam, mut takes) }
+    if tried < 0 || takes == 0 { return false }
+    takes = 0
+    let done = if down { keys.it().KeyDown(m.wParam, m.lParam, mut takes) } else { keys.it().KeyUp(m.wParam, m.lParam, mut takes) }
+    if done < 0 || takes == 0 { return false }
+    if m.message == win.WM_SYSKEYDOWN && m.wParam != win.VK_MENU.to_u64() { host.C.VeinTypingAltUsed() }
+    true
+}
+
+// ---- Between the text and the framework
+
+fn shown(who: host.TypedTextCalls) -> host.win.text.store.Shown needs { host.win.All, std.Unsafe } {
+    let g = host.ShownGiven {}
+    who.shown(mut g)
+    host.win.text.store.Shown { text: win.units_at(g.text, g.units), base: g.base, from: g.from, to: g.to, backwards: g.backwards }
+}
+fn takes(who: host.TypedTextCalls) -> host.win.text.store.Takes needs { host.win.All, std.Unsafe } {
+    if who.raw == 0 { return .All }
+    match who.takes() { 1 => .Letters, 2 => .Nothing, _ => .All }
+}
+fn rect(r: host.Rect) -> host.win.text.store.Rect { host.win.text.store.Rect { x: r.x, y: r.y, w: r.w, h: r.h } }
+/// A box of the window's in pixels of the screen. Some take a box without a width for none at all.
+fn pixels(who: host.TypedTextCalls, r: host.Rect) -> win.RECT needs { host.win.All, std.Unsafe } {
+    let w = who.shownIn()
+    if w.empty() { return win.RECT {} }
+    let a = w.screen(host.Point { x: r.x, y: r.y })
+    let b = w.screen(host.Point { x: r.x + r.w, y: r.y + r.h })
+    win.RECT { left: a.x, top: a.y, right: std.num.max(b.x, a.x + 1), bottom: std.num.max(b.y, a.y + 1) }
+}
+/// Hands a step to the text, for the length of the call. Its text and clauses lie in cells of their own while it runs, for their
+/// addresses are in a struct.
+fn told(who: host.TypedTextCalls, c: host.win.text.store.Composed) needs { host.win.All, std.Unsafe } {
+    let all: Vec<host.ClauseGiven> = []
+    for k in c.clauses { all.push(given(k)) }
+    let clauses = win.cells(all[..])
+    defer clauses.release()
+    let text = win.cells(c.text[..])
+    defer text.release()
+    who.type_(host.ComposedGiven {
+        at: c.at, length: c.length, text: text.at(), units: c.text.len(), from: c.from, to: c.to,
+        composing: c.composing, start: c.start, count: c.count, clauses: clauses.at(), clauseCount: c.clauses.len()
+    })
+}
+fn given(k: host.win.text.store.Clause) -> host.ClauseGiven {
+    let line: u32 = match k.line { .None => 0, .Solid => 1, .Dotted => 2, .Dashed => 3, .Wavy => 4 }
+    let g = host.ClauseGiven { at: k.at, length: k.length, line, bold: k.bold }
+    if k.ink is .Some(c) { g.colors |= 1; g.ink = d2d(c) }
+    if k.back is .Some(c) { g.colors |= 2; g.back = d2d(c) }
+    if k.rule is .Some(c) { g.colors |= 4; g.rule = d2d(c) }
+    g
+}
+fn d2d(c: host.win.text.store.Color) -> win.D2D1_COLOR_F { win.D2D1_COLOR_F { r: c.r, g: c.g, b: c.b, a: 1.0 } }
+
+fn open(me: win.ITextStoreACP) -> bool needs { host.win.All, std.Unsafe } {
+    if !TYPING.state(me).doc.empty() { return true }
+    if !start() { return false }
+    let threads = win.own(TSF.get().threads.get())
+    defer threads.release()
+    let doc = win.none<win.ITfDocumentMgr>()
+    defer doc.release()
+    if threads.it().CreateDocumentMgr(mut doc) < 0 { return false }
+    let now = shown(TYPING.state(me).who)
+    let s = fetch(me, TEXT | WAS)
+    s.take(move now)
+    save(me, s, TEXT | WAS)
+    let d = win.strong(doc.it())
+    TYPING.edit(me, { mut st => st.doc = d })
+    // The context asks for the sink while it is made.
+    let context = win.none<win.ITfContext>()
+    defer context.release()
+    let cookie: u32 = 0
+    if doc.it().CreateContext(TSF.get().id, 0, win.IUnknown { raw: me.raw }, mut context, mut cookie) < 0 || doc.it().Push(context.it()) < 0 {
+        TYPING.edit(me, { mut st => st.doc = no() })
+        return false
+    }
+    let c = win.strong(context.it())
+    TYPING.edit(me, { mut st => st.context = c })
+    let source: win.Own<win.ITfSource> = win.query(context.it())
+    defer source.release()
+    if !source.empty() {
+        let edits: u32 = 0
+        let sink: win.ITfTextEditSink = TYPING.as(me)
+        if source.it().AdviseSink(win.IID_ITfTextEditSink, win.IUnknown { raw: sink.raw }, mut edits) >= 0 { TYPING.edit(me, { mut st => st.edits = edits }) }
+    }
+    allow(me)
+    true
+}
+/// Whether input methods may work here.
+fn allow(me: win.ITextStoreACP) needs { host.win.All, std.Unsafe } {
+    let st = TYPING.state(me)
+    if st.context.empty() { return }
+    let all: win.Own<win.ITfCompartmentMgr> = win.query(st.context.get())
+    defer all.release()
+    let off = win.none<win.ITfCompartment>()
+    defer off.release()
+    if all.empty() || all.it().GetCompartment(win.GUID_COMPARTMENT_KEYBOARD_DISABLED, mut off) < 0 { return }
+    let t = takes(st.who)
+    let v = win.VARIANT { vt: win.VT_I4.to_u16(), ullVal: if fetch(me, 0).keyboard_off(t) { 1 } else { 0 } }
+    let _ = off.it().SetValue(TSF.get().id, v)
+    let now = TYPING.state(me)
+    if !fetch(me, 0).status_note() { return }
+    let sink = win.own(now.sink.get())
+    defer sink.release()
+    let _ = sink.it().OnStatusChange(host.win.text.store.status(takes(now.who)))
+}
+/// Takes over the text as it is, and tells the framework how it differs from what that knows.
+fn sync(me: win.ITextStoreACP) needs { host.win.All, std.Unsafe } {
+    let st = TYPING.state(me)
+    if st.who.raw == 0 || st.doc.empty() { return }
+    if st.plain.lock != 0 {
+        // It waits for the lock to go.
+        let s = fetch(me, 0)
+        let _ = s.sync(host.win.text.store.Shown { text: [] })
+        save(me, s, 0)
+        return
+    }
+    let now = shown(st.who)
+    let s = fetch(me, TEXT | WAS)
+    let n = s.sync(move now)
+    save(me, s, TEXT | WAS)
+    let sink = win.own(TYPING.state(me).sink.get())
+    defer sink.release()
+    if sink.empty() { return }
+    if n.text is .Some(t) { let _ = sink.it().OnTextChange(0, win.TS_TEXTCHANGE { acpStart: t.start, acpOldEnd: t.old_end, acpNewEnd: t.new_end }) }
+    if n.selection { let _ = sink.it().OnSelectionChange() }
+    if n.layout { placed(me) }
+}
+/// Something around it scrolled or was laid out: says so when the text is somewhere else for it.
+fn followed(me: win.ITextStoreACP) needs { host.win.All, std.Unsafe } {
+    let st = TYPING.state(me)
+    if st.who.raw == 0 || st.plain.lock != 0 { return }
+    let now = host.Rect {}
+    st.who.box(mut now)
+    let s = fetch(me, 0)
+    let tells = s.follow(rect(now))
+    save(me, s, 0)
+    if tells { placed(me) }
+}
+/// Hands on what changed while the lock was held.
+fn flush(me: win.ITextStoreACP) needs { host.win.All, std.Unsafe } {
+    let st = TYPING.state(me)
+    if st.who.raw == 0 { return }
+    let view = if st.view.empty() { (0i32, 0i32) } else { extent_of_view(st.view.get()) }
+    let s = fetch(me, TEXT | WAS | CLAUSES)
+    let flushed = s.flush(view)
+    let .Some(one) = flushed else { return }
+    save(me, s, WAS)
+    if one.spoken is .Some(said) {
+        host.C.VeinTypingComposes(TYPING.state(me).who.shownIn(), said.text[..], said.at, said.count, said.target.0, said.target.1, said.done)
+    }
+    told(TYPING.state(me).who, one.step)
+    // It may have taken less, and the app may have answered with another text.
+    sync(me)
+    placed(me)
+}
+fn extent_of(r: win.ITfRange) -> (i32, i32) needs { host.win.All, std.Unsafe } {
+    let places: win.Own<win.ITfRangeACP> = win.query(r)
+    defer places.release()
+    let (at, n) = (0i32, 0i32)
+    if places.empty() || places.it().GetExtent(mut at, mut n) < 0 { return (0, 0) }
+    (at, n)
+}
+fn extent_of_view(v: win.ITfCompositionView) -> (i32, i32) needs { host.win.All, std.Unsafe } {
+    let r = win.none<win.ITfRange>()
+    defer r.release()
+    let _ = v.GetRange(mut r)
+    extent_of(r.it())
+}
+/// The clauses of what is composed, with the looks the input method gave them.
+fn looks_of(s: host.win.text.store.Store, view: win.ITfCompositionView, c: win.ITfContext, cookie: u32) -> Vec<host.win.text.store.Clause> needs { host.win.All, std.Unsafe } {
+    let all: Vec<host.win.text.store.Clause> = []
+    let f = TSF.get()
+    let (names, looks) = (f.names.get(), f.looks.get())
+    if names.raw == 0 || looks.raw == 0 { return all }
+    let whole = win.none<win.ITfRange>()
+    defer whole.release()
+    let property = win.none<win.ITfProperty>()
+    defer property.release()
+    let parts = win.none<win.IEnumTfRanges>()
+    defer parts.release()
+    if view.GetRange(mut whole) < 0 || c.GetProperty(win.GUID_PROP_ATTRIBUTE, mut property) < 0 || property.it().EnumRanges(cookie, mut parts, whole.it()) < 0 || parts.empty() { return all }
+    loop {
+        let one = win.cell(0u64)
+        let n: u32 = 0
+        let hr = parts.it().Next(1, one.at(), mut n)
+        let part: win.Own<win.ITfRange> = win.owned(one.get())
+        one.release()
+        if hr != win.S_OK || n == 0 { part.release(); break }
+        let k = clause_of(s, property.it(), part.it(), cookie, names, looks)
+        part.release()
+        if k is .Some(x) { all.push(x) }
+    }
+    all
+}
+fn clause_of(s: host.win.text.store.Store, property: win.ITfProperty, part: win.ITfRange, cookie: u32, names: win.ITfCategoryMgr, looks: win.ITfDisplayAttributeMgr) -> Option<host.win.text.store.Clause> needs { host.win.All, std.Unsafe } {
+    let (at, n) = extent_of(part)
+    let (_, length) = s.clamp(at, n)
+    if length == 0 { return .None }
+    let v = win.VARIANT {}
+    let found: Option<host.win.text.store.Clause> = .None
+    if property.GetValue(cookie, part, mut v) >= 0 && v.vt.to_u32() == win.VT_I4 {
+        let name = win.GUID { a: 0, b: 0, c: 0, d: [0u8; 8] }
+        let info = win.none<win.ITfDisplayAttributeInfo>()
+        let look = win.TF_DISPLAYATTRIBUTE {}
+        if names.GetGUID((v.ullVal & 0xFFFF_FFFF).to_u32(), mut name) >= 0 && looks.GetDisplayAttributeInfo(name, mut info, 0) >= 0 && !info.empty()
+            && info.it().GetAttributeInfo(mut look) >= 0 {
+            found = s.clause(host.win.text.store.Look {
+                style: look.lsStyle, bold_line: look.fBoldLine != 0, attr: look.bAttr, ink: color(look.crText), back: color(look.crBk), rule: color(look.crLine)
+            }, at, n)
+        }
+        info.release()
+    }
+    let _ = win.VariantClear(mut v)
+    found
+}
+fn color(c: win.TF_DA_COLOR) -> Option<u32> needs { host.win.All } {
+    if c.type_ == win.TF_CT_NONE { return .None }
+    .Some(if c.type_ == win.TF_CT_SYSCOLOR { win.GetSysColor(c.nIndex) } else { win.unsigned(c.nIndex) })
+}
+
+// ---- ITextStoreACP
+
+fn advise(me: win.ITextStoreACP, riid: u64, one: win.IUnknown, mask: u32) -> i32 needs { host.win.All, std.Unsafe } {
+    if riid == 0 || win.nth<win.GUID>(riid, 0) != win.IID_ITextStoreACPSink || one.raw == 0 { return win.E_INVALIDARG }
+    let st = TYPING.state(me)
+    if !st.sink.empty() && !win.same(one, st.sink.get()) { return win.CONNECT_E_ADVISELIMIT }
+    if !st.sink.empty() {
+        let s = fetch(me, 0)
+        s.advise(mask)
+        save(me, s, 0)
+        return win.S_OK
+    }
+    let sink: win.Own<win.ITextStoreACPSink> = win.query(one)
+    defer sink.release()
+    if sink.empty() { return win.E_NOINTERFACE }
+    let s = fetch(me, 0)
+    s.advise(mask)
+    let (plain, kept) = (s.plain(), win.strong(sink.it()))
+    TYPING.edit(me, { mut st => st.plain = plain; st.sink = kept })
+    win.S_OK
+}
+fn unadvise(me: win.ITextStoreACP, one: win.IUnknown) -> i32 needs { host.win.All, std.Unsafe } {
+    let st = TYPING.state(me)
+    if st.sink.empty() || one.raw == 0 || !win.same(one, st.sink.get()) { return win.CONNECT_E_NOCONNECTION }
+    let s = fetch(me, 0)
+    s.unadvise()
+    let plain = s.plain()
+    TYPING.edit(me, { mut st => st.plain = plain; st.sink = no() })
+    win.S_OK
+}
+fn request(me: win.ITextStoreACP, flags: u32, session: win.OutI32) -> i32 needs { host.win.All, std.Unsafe } {
+    if session.raw == 0 { return win.E_INVALIDARG }
+    let s = fetch(me, 0)
+    let asked = s.request(flags)
+    save(me, s, 0)
+    match asked {
+        .Refuse { hr } => win.signed(hr),
+        .Answer { session: v } => { session.set(win.signed(v)); win.S_OK },
+        .Grant { how } => { granted(me, how, session); win.S_OK }
+    }
+}
+fn granted(me: win.ITextStoreACP, how: u32, session: win.OutI32) needs { host.win.All, std.Unsafe } {
+    let stays = win.own(me)
+    defer stays.release()
+    let (hr, more) = grant(me, how)
+    session.set(hr)
+    let pending = more
+    while pending != 0 { let (_, next) = grant(me, pending); pending = next }
+    flush(me)
+    let s = fetch(me, 0)
+    let late = s.late()
+    save(me, s, 0)
+    if late { sync(me) }
+}
+/// Holds the lock while the sink's OnLockGranted runs: what that answered, and the lock asked for meanwhile.
+fn grant(me: win.ITextStoreACP, how: u32) -> (i32, u32) needs { host.win.All, std.Unsafe } {
+    let sink = win.own(TYPING.state(me).sink.get())
+    defer sink.release()
+    if sink.empty() { return (win.signed(host.win.text.store.E_UNEXPECTED), 0) }
+    let s = fetch(me, 0)
+    s.hold(how)
+    save(me, s, 0)
+    let hr = sink.it().OnLockGranted(how)
+    let after = fetch(me, 0)
+    let more = after.release()
+    save(me, after, 0)
+    (hr, more)
+}
+fn status(me: win.ITextStoreACP, out: win.OutTS_STATUS) -> i32 needs { host.win.All, std.Unsafe } {
+    if out.raw == 0 { return win.E_INVALIDARG }
+    out.set(win.TS_STATUS { dwDynamicFlags: host.win.text.store.status(takes(TYPING.state(me).who)), dwStaticFlags: host.win.text.store.SS_FLAGS })
+    win.S_OK
+}
+fn query_insert(me: win.ITextStoreACP, a: i32, b: i32, from: win.OutI32, to: win.OutI32) -> i32 needs { host.win.All, std.Unsafe } {
+    if from.raw == 0 || to.raw == 0 { return win.E_INVALIDARG }
+    let p = fetch(me, TEXT).query_insert(a, b)
+    if p.hr != host.win.text.store.S_OK { return win.signed(p.hr) }
+    from.set(p.from)
+    to.set(p.to)
+    win.S_OK
+}
+fn selection(me: win.ITextStoreACP, index: u32, count: u32, out: u64, got: win.OutU32) -> i32 needs { host.win.All, std.Unsafe } {
+    if out == 0 || got.raw == 0 { return win.E_INVALIDARG }
+    got.set(0)
+    let r = fetch(me, 0).selection(index, count)
+    if r.hr != host.win.text.store.S_OK || r.got == 0 { return win.signed(r.hr) }
+    win.set_at<win.TS_SELECTION_ACP>(out, win.TS_SELECTION_ACP { acpStart: r.start.to_i32(), acpEnd: r.end.to_i32(), style: win.TS_SELECTIONSTYLE { ase: r.ase, fInterimChar: 0 } })
+    got.set(1)
+    win.S_OK
+}
+fn select(me: win.ITextStoreACP, count: u32, chosen: u64) -> i32 needs { host.win.All, std.Unsafe } {
+    if count == 0 || chosen == 0 { return win.E_INVALIDARG }
+    let one = win.nth<win.TS_SELECTION_ACP>(chosen, 0)
+    let s = fetch(me, TEXT)
+    let hr = s.select(count, one.acpStart, one.acpEnd, one.style.ase)
+    if hr == host.win.text.store.S_OK { save(me, s, 0) }
+    win.signed(hr)
+}
+fn text(me: win.ITextStoreACP, a: i32, b: i32, out: u64, room: u32, got: win.OutU32, runs: u64, run_room: u32, run_count: win.OutU32, next: win.OutI32) -> i32 needs { host.win.All, std.Unsafe } {
+    got.set(0)
+    run_count.set(0)
+    let s = fetch(me, TEXT)
+    let r = s.read(a, b, room)
+    if r.hr != host.win.text.store.S_OK { return win.signed(r.hr) }
+    if room > 0 && out != 0 {
+        if r.n > 0 { copied(out, s.units(r.at, r.n)) }
+        got.set(r.n)
+    }
+    if run_room > 0 && runs != 0 && r.n > 0 {
+        win.set_at<win.TS_RUNINFO>(runs, win.TS_RUNINFO { uCount: r.n, type_: win.TS_RT_PLAIN })
+        run_count.set(1)
+    }
+    next.set(r.next)
+    win.S_OK
+}
+/// The units to where Windows wants them.
+fn copied(out: u64, units: Vec<u16>) needs { host.win.All, std.Unsafe } {
+    let n = units.len() * 2
+    let _ = win.lent_units(units[..], { at => win.Rt.copy(out, at, n) })
+}
+fn set_text(me: win.ITextStoreACP, a: i32, b: i32, with: u64, n: u32, change: win.OutTS_TEXTCHANGE) -> i32 needs { host.win.All, std.Unsafe } {
+    let t = takes(TYPING.state(me).who)
+    let units = if with == 0 { [] } else { win.units_at(with, n.to_u64()) }
+    let s = fetch(me, TEXT)
+    let w = s.write(a, b, units[..], t)
+    if w.hr != host.win.text.store.S_OK { return win.signed(w.hr) }
+    save(me, s, TEXT)
+    change.set(win.TS_TEXTCHANGE { acpStart: w.change.start, acpOldEnd: w.change.old_end, acpNewEnd: w.change.new_end })
+    win.S_OK
+}
+fn insert(me: win.ITextStoreACP, flags: u32, with: u64, n: u32, a: win.OutI32, b: win.OutI32, change: win.OutTS_TEXTCHANGE) -> i32 needs { host.win.All, std.Unsafe } {
+    let t = takes(TYPING.state(me).who)
+    let units = if with == 0 { [] } else { win.units_at(with, n.to_u64()) }
+    let s = fetch(me, TEXT)
+    let w = s.insert(flags, units[..], t)
+    if w.hr != host.win.text.store.S_OK { return win.signed(w.hr) }
+    if w.tells { a.set(w.a); b.set(w.b) }
+    if flags & host.win.text.store.IAS_QUERYONLY != 0 { return win.S_OK }
+    save(me, s, TEXT)
+    change.set(win.TS_TEXTCHANGE { acpStart: w.change.start, acpOldEnd: w.change.old_end, acpNewEnd: w.change.new_end })
+    win.S_OK
+}
+/// The attributes asked for, of a list of `count` names.
+fn ask(me: win.ITextStoreACP, count: u32, all: u64) -> i32 needs { host.win.All, std.Unsafe } {
+    let names: Vec<host.win.text.store.Attr> = []
+    if all != 0 { for i in 0..count.to_u64() { names.push(attr(win.nth<win.GUID>(all, i))) } }
+    let s = fetch(me, ASKED)
+    s.ask(names[..])
+    save(me, s, ASKED)
+    win.S_OK
+}
+fn attr(g: win.GUID) -> host.win.text.store.Attr {
+    if g == GUID_PROP_INPUTSCOPE { .Scope } else if g == win.TSATTRID_Text_VerticalWriting { .Vertical } else if g == win.TSATTRID_Text_Orientation { .Orientation } else { .Other }
+}
+fn unask(me: win.ITextStoreACP) -> i32 needs { host.win.All, std.Unsafe } {
+    let s = fetch(me, ASKED)
+    s.unask()
+    save(me, s, ASKED)
+    win.S_OK
+}
+fn transition(next: win.OutI32, found: win.OutI32, offset: win.OutI32) -> i32 needs { std.Unsafe } {
+    if next.raw == 0 || found.raw == 0 || offset.raw == 0 { return win.E_INVALIDARG }
+    next.set(0)
+    found.set(0)
+    offset.set(0)
+    win.S_OK
+}
+fn retrieve(me: win.ITextStoreACP, room: u32, out: u64, got: win.OutU32) -> i32 needs { host.win.All, std.Unsafe } {
+    if out == 0 || got.raw == 0 { return win.E_INVALIDARG }
+    let s = fetch(me, ASKED)
+    let all = s.retrieve(room)
+    save(me, s, ASKED)
+    for i in 0..all.len() {
+        let a = all[i]
+        let v = match a {
+            .Scope => win.VARIANT { vt: win.VT_UNKNOWN.to_u16(), ullVal: scoped(TYPING.state(me).who.scope()) },
+            .Vertical => win.VARIANT { vt: win.VT_BOOL.to_u16(), ullVal: 0 },
+            _ => win.VARIANT { vt: win.VT_I4.to_u16(), ullVal: 0 }
+        }
+        let name = match a { .Scope => GUID_PROP_INPUTSCOPE, .Vertical => win.TSATTRID_Text_VerticalWriting, _ => win.TSATTRID_Text_Orientation }
+        win.set_at<win.TS_ATTRVAL>(out + i * win.size_TS_ATTRVAL.to_u64(), win.TS_ATTRVAL { idAttr: name, dwOverlapId: 0, varValue: v })
+    }
+    got.set(all.len().to_u32())
+    win.S_OK
+}
+fn end(me: win.ITextStoreACP, out: win.OutI32) -> i32 needs { host.win.All, std.Unsafe } {
+    if out.raw == 0 { return win.E_INVALIDARG }
+    let p = fetch(me, TEXT).end()
+    if p.hr != host.win.text.store.S_OK { return win.signed(p.hr) }
+    out.set(p.to)
+    win.S_OK
+}
+fn hit(me: win.ITextStoreACP, at: u64, flags: u32, out: win.OutI32) -> i32 needs { host.win.All, std.Unsafe } {
+    if at == 0 || out.raw == 0 { return win.E_INVALIDARG }
+    let who = TYPING.state(me).who
+    let w = if who.raw == 0 { host.Window { raw: 0 } } else { who.shownIn() }
+    if w.empty() || fetch(me, TEXT | WAS).dirty() { return win.signed(host.win.text.store.TS_E_NOLAYOUT) }
+    let p = win.nth<win.POINT>(at, 0)
+    let _ = win.ScreenToClient(w.hwnd(), mut p)
+    let scale = w.scale()
+    let q = host.Point { x: p.x.to_f32() / scale, y: p.y.to_f32() / scale }
+    let all = host.Rect {}
+    who.box(mut all)
+    let can = fetch(me, TEXT | WAS).can_hit(true, all.contains(q), flags)
+    if can != host.win.text.store.S_OK { return win.signed(can) }
+    let place = who.placeOf(q)
+    let r = fetch(me, TEXT).hit(place)
+    if r.hr != host.win.text.store.S_OK { return win.signed(r.hr) }
+    out.set(r.from)
+    win.S_OK
+}
+fn text_box(me: win.ITextStoreACP, a: i32, b: i32, r: win.OutRECT, clipped: win.OutI32) -> i32 needs { host.win.All, std.Unsafe } {
+    if r.raw == 0 || clipped.raw == 0 { return win.E_INVALIDARG }
+    let p = fetch(me, TEXT | WAS).extent(a, b)
+    if p.hr != host.win.text.store.S_OK { return win.signed(p.hr) }
+    let who = TYPING.state(me).who
+    let (one, all) = (host.Rect {}, host.Rect {})
+    who.boxOf(p.from.to_u32(), p.to.to_u32(), mut one)
+    who.box(mut all)
+    r.set(pixels(who, one))
+    clipped.set(if host.win.text.store.clipped(rect(one), rect(all)) { 1 } else { 0 })
+    win.S_OK
+}
+fn screen_box(me: win.ITextStoreACP, r: win.OutRECT) -> i32 needs { host.win.All, std.Unsafe } {
+    if r.raw == 0 { return win.E_INVALIDARG }
+    let who = TYPING.state(me).who
+    if who.raw == 0 { r.set(win.RECT {}); return win.S_OK }
+    let all = host.Rect {}
+    who.box(mut all)
+    r.set(pixels(who, all))
+    win.S_OK
+}
+fn window(me: win.ITextStoreACP, h: win.OutHWND) -> i32 needs { host.win.All, std.Unsafe } {
+    if h.raw == 0 { return win.E_INVALIDARG }
+    let st = TYPING.state(me)
+    let w = if st.who.raw == 0 { host.Window { raw: 0 } } else { st.who.shownIn() }
+    h.set(if w.empty() { TYPING.state(me).window } else { w.hwnd() })
+    win.S_OK
+}
+
+// ---- What is composed
+
+fn started(me: win.ITextStoreACP, v: win.ITfCompositionView, ok: win.OutI32) -> i32 needs { host.win.All, std.Unsafe } {
+    let t = takes(TYPING.state(me).who)
+    let s = fetch(me, 0)
+    let yes = s.start(t)
+    if yes {
+        let (plain, view) = (s.plain(), win.strong(v))
+        TYPING.edit(me, { mut st => st.plain = plain; st.clauses = win.List.new(); st.view = view })
+    }
+    ok.set(if yes { 1 } else { 0 })
+    win.S_OK
+}
+fn ended(me: win.ITextStoreACP) -> i32 needs { host.win.All, std.Unsafe } {
+    let s = fetch(me, 0)
+    let now = s.stop()
+    let plain = s.plain()
+    TYPING.edit(me, { mut st => st.plain = plain; st.clauses = win.List.new(); st.view = no() })
+    if now {
+        let stays = win.own(me)
+        defer stays.release()
+        flush(me)
+    }
+    win.S_OK
+}
+fn edited(me: win.ITextStoreACP, c: win.ITfContext, cookie: u32) -> i32 needs { host.win.All, std.Unsafe } {
+    let view = win.own(TYPING.state(me).view.get())
+    defer view.release()
+    let s = fetch(me, TEXT)
+    let now: Vec<host.win.text.store.Clause> = if view.empty() { [] } else { looks_of(s, view.it(), c, cookie) }
+    let t = fetch(me, CLAUSES | TEXT)
+    let go = t.restyle(move now)
+    save(me, t, CLAUSES)
+    if go {
+        let stays = win.own(me)
+        defer stays.release()
+        flush(me)
+    }
+    win.S_OK
+}
+
+// ---- What an input method asks a text is for
+
+@derive(Copy) struct Scope { scope: i32 }
+const SCOPE: win.Kind<Scope> = win.kind("host.win.text.input.scope")
+
+/// An `ITfInputScope` for the caller, with one scope.
+fn scoped(scope: i32) -> u64 needs { host.win.All, std.Unsafe } {
+    let o: win.Own<win.ITfInputScope> = SCOPE.make()
+    SCOPE.edit(o.it(), { mut s => s.scope = scope })
+    o.give()
+}
+fn scopes(me: win.ITfInputScope, all: u64, n: win.OutU32) -> i32 needs { host.win.All, std.Unsafe } {
+    n.set(0)
+    let one = win.Rt.CoTaskMemAlloc(4)
+    win.set_at<u64>(all, one)
+    if one == 0 { return win.E_OUTOFMEMORY }
+    win.set_at<i32>(one, SCOPE.state(me).scope)
+    n.set(1)
+    win.S_OK
+}
+
+// ---- For scripts: what an input method would do
+
+fn verb(words: host.Reader) needs { host.win.All, std.Unsafe } {
+    let r = words
+    let all = r.strs()
+    let steps = host.win.text.store.plays(all[..])
+    steps.reverse()
+    while !steps.is_empty() {
+        let step = steps.pop() ?? host.win.text.store.Play { text: [], caret: 0, back: 0, composing: false, unmark: false }
+        play(move step)
+    }
+}
+/// One step to the text with the focus, with what it shows now.
+pub fn play(move step: host.win.text.store.Play) needs { host.win.All, std.Unsafe } {
+    let t = current()
+    if t.raw == 0 {
+        if !step.unmark { TSF.edit({ mut f => f.played.lost() }) }
+        return
+    }
+    let now = shown(t)
+    let p = TSF.get().played
+    let c = p.play(now, move step)
+    TSF.edit({ mut f => f.played = p })
+    if c is .Some(one) { told(t, one) }
+}
+
+// ---- Where no text has the focus, input methods have nothing to type in
+
+fn focused(w: host.Window) needs { host.win.All, std.Unsafe } {
+    let n = w.focused()
+    if !(!n.empty() && host.its().types(n)) && start() {
+        let none = win.own(TSF.get().none.get())
+        defer none.release()
+        give(w.hwnd(), none.it())
+    }
+}
+fn moved(message: u32) -> bool needs { host.win.All, std.Unsafe } {
+    if message == win.WM_MOVE || message == win.WM_SIZE { follow(true) }
+    false
+}
+
+pub fn load() needs { host.win.All, std.Unsafe } {
+    TYPING.begin()
+    let t: win.ITextStoreACP = TYPING.face()
+    win.ITextStoreACP_on.AdviseSink(t, { me, riid, one, mask => advise(me, riid, one, mask) })
+    win.ITextStoreACP_on.UnadviseSink(t, { me, one => unadvise(me, one) })
+    win.ITextStoreACP_on.RequestLock(t, { me, flags, session => request(me, flags, session) })
+    win.ITextStoreACP_on.GetStatus(t, { me, out => status(me, out) })
+    win.ITextStoreACP_on.QueryInsert(t, { me, a, b, _, from, to => query_insert(me, a, b, from, to) })
+    win.ITextStoreACP_on.GetSelection(t, { me, index, count, out, got => selection(me, index, count, out, got) })
+    win.ITextStoreACP_on.SetSelection(t, { me, count, chosen => select(me, count, chosen) })
+    win.ITextStoreACP_on.GetText(t, { me, a, b, out, room, got, runs, run_room, run_count, next => text(me, a, b, out, room, got, runs, run_room, run_count, next) })
+    win.ITextStoreACP_on.SetText(t, { me, _, a, b, with, n, change => set_text(me, a, b, with, n, change) })
+    win.ITextStoreACP_on.GetFormattedText(t, { _, _, _, out => none_formatted(out) })
+    win.ITextStoreACP_on.GetEmbedded(t, { _, _, _, _, out => none_embedded(out) })
+    win.ITextStoreACP_on.QueryInsertEmbedded(t, { _, _, _, can => cannot(can) })
+    win.ITextStoreACP_on.InsertEmbedded(t, { _, _, _, _, _, _ => win.TS_E_FORMAT })
+    win.ITextStoreACP_on.InsertTextAtSelection(t, { me, flags, with, n, a, b, change => insert(me, flags, with, n, a, b, change) })
+    win.ITextStoreACP_on.InsertEmbeddedAtSelection(t, { _, _, _, _, _, _ => win.TS_E_FORMAT })
+    win.ITextStoreACP_on.RequestSupportedAttrs(t, { me, _, count, all => ask(me, count, all) })
+    win.ITextStoreACP_on.RequestAttrsAtPosition(t, { me, _, count, all, _ => ask(me, count, all) })
+    win.ITextStoreACP_on.RequestAttrsTransitioningAtPosition(t, { me, _, _, _, _ => unask(me) })
+    win.ITextStoreACP_on.FindNextAttrTransition(t, { _, _, _, _, _, _, next, found, offset => transition(next, found, offset) })
+    win.ITextStoreACP_on.RetrieveRequestedAttrs(t, { me, room, out, got => retrieve(me, room, out, got) })
+    win.ITextStoreACP_on.GetEndACP(t, { me, out => end(me, out) })
+    win.ITextStoreACP_on.GetActiveView(t, { _, out => active_view(out) })
+    win.ITextStoreACP_on.GetACPFromPoint(t, { me, _, at, flags, out => hit(me, at, flags, out) })
+    win.ITextStoreACP_on.GetTextExt(t, { me, _, a, b, r, clipped => text_box(me, a, b, r, clipped) })
+    win.ITextStoreACP_on.GetScreenExt(t, { me, _, r => screen_box(me, r) })
+    win.ITextStoreACP_on.GetWnd(t, { me, _, h => window(me, h) })
+    let c: win.ITfContextOwnerCompositionSink = TYPING.face()
+    win.ITfContextOwnerCompositionSink_on.OnStartComposition(c, { me, v, ok => started(TYPING.as(me), v, ok) })
+    win.ITfContextOwnerCompositionSink_on.OnUpdateComposition(c, { _, _, _ => win.S_OK })
+    win.ITfContextOwnerCompositionSink_on.OnEndComposition(c, { me, _ => ended(TYPING.as(me)) })
+    let e: win.ITfTextEditSink = TYPING.face()
+    win.ITfTextEditSink_on.OnEndEdit(e, { me, context, cookie, _ => edited(TYPING.as(me), context, cookie) })
+    TYPING.done()
+
+    SCOPE.begin()
+    let u: win.ITfInputScope = SCOPE.face()
+    win.ITfInputScope_on.GetInputScopes(u, { me, all, n => scopes(me, all, n) })
+    win.rest(u)
+    SCOPE.done()
+
+    // `mark eral 0`: composed text with the caret before it. `markover several 3 3`: over the last letters typed. `predict e ral`:
+    // a key in place of the guess, and the rest of the guess behind the caret.
+    host.on_verb("mark", { move words => verb(words) })
+    host.on_verb("unmark", { move words => verb(words) })
+    host.on_verb("markover", { move words => verb(words) })
+    host.on_verb("commit", { move words => verb(words) })
+    host.on_verb("predict", { move words => verb(words) })
+    host.C.VeinHookFocused({ w => focused(w) })
+    host.C.VeinHookScrolled({ _ => follow(false) })
+    host.C.VeinHookSettled({ => follow(false) })
+    host.C.VeinHookMessage({ _, message, _, _, _ => moved(message) })
+    host.at_end({ => stop() })
+}
+fn none_formatted(out: win.OutObject) -> i32 needs { std.Unsafe } { out.none(); win.E_NOTIMPL }
+fn none_embedded(out: win.OutObject) -> i32 needs { std.Unsafe } { out.none(); win.TS_E_NOOBJECT }
+fn cannot(can: win.OutI32) -> i32 needs { std.Unsafe } {
+    if can.raw == 0 { return win.E_INVALIDARG }
+    can.set(0)
+    win.S_OK
+}
+fn active_view(out: win.OutU32) -> i32 needs { std.Unsafe } {
+    if out.raw == 0 { return win.E_INVALIDARG }
+    out.set(VIEW)
+    win.S_OK
+}
+
+// ---- For input.h
+
+@export("VeinTypingMake") pub fn c_make(who: u64) -> u64 { provide { std.Unsafe } { provide { host.win.All } { made(host.TypedTextCalls { raw: who }).give() } } }
+@export("VeinTypingClose") pub fn c_close(me: u64) { provide { std.Unsafe } { provide { host.win.All } { close(win.ITextStoreACP { raw: me }) } } }
+@export("VeinTypingFocus") pub fn c_focus(me: u64, on: bool) { provide { std.Unsafe } { provide { host.win.All } { focus(win.ITextStoreACP { raw: me }, on) } } }
+@export("VeinTypingChanged") pub fn c_changed(me: u64) { provide { std.Unsafe } { provide { host.win.All } { changed(win.ITextStoreACP { raw: me }) } } }
+@export("VeinTypingPlaced") pub fn c_placed(me: u64) { provide { std.Unsafe } { provide { host.win.All } { placed(win.ITextStoreACP { raw: me }) } } }
+@export("VeinTypingComposing") pub fn c_composing(me: u64) -> bool { provide { std.Unsafe } { provide { host.win.All } { composing(win.ITextStoreACP { raw: me }) } } }
+@export("VeinTypingFinish") pub fn c_finish(me: u64) { provide { std.Unsafe } { provide { host.win.All } { finish(win.ITextStoreACP { raw: me }) } } }
+@export("VeinTypingRenewed") pub fn c_renewed(me: u64) { provide { std.Unsafe } { provide { host.win.All } { renewed(win.ITextStoreACP { raw: me }) } } }
+@export("VeinTypingMessage") pub fn c_message(me: u64, msg: u32) { provide { std.Unsafe } { provide { host.win.All } { message(win.ITextStoreACP { raw: me }, msg) } } }
+@export("VeinTypingFollow") pub fn c_follow(moved: bool) { provide { std.Unsafe } { provide { host.win.All } { follow(moved) } } }
+@export("VeinTypingEats") pub fn c_eats(m: u64) -> bool { provide { std.Unsafe } { provide { host.win.All } { eats(win.nth<win.MSG>(m, 0)) } } }

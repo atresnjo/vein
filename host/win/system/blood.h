@@ -24,6 +24,11 @@ void VeinDisk(void (*f)(uint64_t data), uint64_t data);
 plain::Reader VeinSealed(const uint8_t *bytes, uint64_t size);
 plain::Reader VeinUnsealed(const uint8_t *bytes, uint64_t size);
 
+// notices: notices_win.blood
+/// The pairs of a kept file: how many, then each name and value.
+plain::Reader VeinKeptPairs(const char *file, uint64_t length);
+void VeinKeepPairs(const char *file, uint64_t length, const uint8_t *pairs, uint64_t size);
+
 // desktop
 /// The window nobody sees, which hears what Windows tells every window and what is sent to this app: `sys::ear`.
 HWND VeinEar();

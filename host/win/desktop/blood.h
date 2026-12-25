@@ -17,5 +17,11 @@ plain::Reader VeinPixelsOfFile(const char *path, uint64_t length, uint32_t longe
 /// It was installed as a package (MSIX). app.cpp
 bool VeinPackaged();
 
+// notices: system/notices_win.blood
+/// `desk::toFront`, `shows` and `openedAgain` of desktop.h, until app.cpp is Blood. The icon is `desktop.icon.to_file`.
+void VeinToFront();
+bool VeinShows();
+void VeinOpenedAgain();
+
 }
 }
