@@ -1,6 +1,7 @@
 // What the files of motion share. Other parts use motion.h.
 #pragma once
 #include "motion.h"
+#include "blood.h"
 #include <algorithm>
 #include <array>
 #include <cmath>
@@ -52,61 +53,77 @@ template <class T> struct Track {
     void stop(const T &where) { on = false; from = to = where; }
 };
 
-// ---- What a clock, a scroll view or a drag moves. drive.cpp
+// ---- What a clock, a scroll view or a drag moves: drive.blood
 
 enum { BY_TIME = 0, BY_SCROLL_X, BY_SCROLL_Y, BY_DRAG_X, BY_DRAG_Y };
 
-/// One place of a drive's timeline; `clock` is of the way to the next.
-struct Mark { double at; Pose pose; float opacity; VeinColor bg, border; Way curve; Clock clock; };
-/// A place to stop at, and how far or how fast a drag has to go to be let on to it.
-struct Snap { double at, share, speed; };
 /// What a drive makes of a node at a moment.
 struct Driven { Pose pose; float opacity = 1; D2D1_COLOR_F bg{}, border{}; };
+static_assert(sizeof(Driven) == 84, "drive.blood writes it by its layout");
+}
+
+extern "C" {
+IUnknown *VeinDriveMake(vein::DriveCalls *who); // the caller releases it
+bool VeinDriveTake(IUnknown *drive, vein::plain::Reader r);
+void VeinDriveBind(IUnknown *drive);
+void VeinDriveHeard(IUnknown *drive);
+void VeinDriveHalt(IUnknown *drive);
+double VeinDriveInputAt(IUnknown *drive, double t, double *speed);
+double VeinDriveLeft(IUnknown *drive, double t, bool reduced);
+bool VeinDriveRuns(IUnknown *drive, double t, bool reduced);
+void VeinDriveValue(IUnknown *drive, double x, vein::motion::Driven *out);
+bool VeinDriveLook(IUnknown *drive, double t, bool reduced, vein::motion::Driven *out, bool *moves);
+bool VeinDriveBackdrop(IUnknown *drive, double t, double full, double clear, float *share);
+void VeinDriveLookAgain();
+uint64_t VeinDragFollow(vein::Node *n, bool across, vein::DraggedCalls *fn);
+void VeinDragStop(uint64_t follower);
+void VeinDragPointer(vein::Window *w, uint32_t phase, vein::plain::Point at, vein::Node *under);
+}
+
+namespace vein::motion {
 
 struct Moves;
-/// Times in it are in seconds, places in points.
-struct Drive {
+/// Times in it are in seconds, places in points. drive.blood keeps it; the fields of `DriveHeld` are copies.
+struct Drive : DriveHeld {
     Moves *of = nullptr;
-    uint32_t source = 0, mask = 0, passes = 1, order = 0;
-    double secs = 1, delay = 0, begin = 0;
-    uint64_t name = 0;           // of the scroll view it follows, 0 for the one around it
-    bool mirrored = false, glides = false;
-    double rest = 0, keep = 0.998, low = 0, high = 0, bounce = 0, every = 0;
-    std::vector<Snap> snaps;
-    std::vector<Mark> marks;
-    bool bound = false, dragging = false;
     bool deaf = false;           // its node leaves: it stays where it is
-    double asked = 0;            // the rest it was last sent to by the app
-    double at = 0;               // the input shown, or where it is going; NaN while there is none
-    double base = 0, when = 0, speed = 0; // where the finger took hold; the finger
-    Ref on;                      // the scroll view it follows
-    std::function<double(double)> ride; // the way it glides, by seconds
-    double rideBegan = 0, rideSecs = 0;
-    Stop follow;
 
-    bool take(Reader r);
-    bool drags() const { return source >= BY_DRAG_X; }
-    bool shows() const;
-    void bind();
-    void halt();
-    /// Its app heard where it rests: kept elsewhere, it goes back.
-    void heard();
-    void attach();
-    void input(double x, bool released);
-    double inputAt(double t, double *speed = nullptr) const;
-    /// Seconds until it rests, 0 for what never does.
-    double left(double t) const;
-    /// It changes by itself at `t`.
-    bool runs(double t) const;
-    Driven value(double x) const;
-    /// Its look at `t`, with Reduce Motion as the user has it. False for a part of it that does not apply now.
-    bool look(double t, bool reduced, Driven &out, bool &moves) const;
+    Drive() : DriveHeld{} { code.Attach(VeinDriveMake(&asked)); }
+    Drive(const Drive &) = delete;
     ~Drive() { halt(); }
+    bool take(Reader r) { return VeinDriveTake(code.Get(), plain::of(r)); }
+    bool drags() const { return source >= BY_DRAG_X; }
+    void bind() { if (!deaf) VeinDriveBind(code.Get()); }
+    void halt() { VeinDriveHalt(code.Get()); }
+    /// Its app heard where it rests: kept elsewhere, it goes back.
+    void heard() { if (!deaf) VeinDriveHeard(code.Get()); }
+    double inputAt(double t, double *speed = nullptr) const { return VeinDriveInputAt(code.Get(), t, speed); }
+    /// Seconds until it rests, 0 for what never does.
+    double left(double t) const { return VeinDriveLeft(code.Get(), t, reduceMotion()); }
+    /// It changes by itself at `t`.
+    bool runs(double t) const { return VeinDriveRuns(code.Get(), t, reduceMotion()); }
+    Driven value(double x) const { Driven d; VeinDriveValue(code.Get(), x, &d); return d; }
+    /// Its look at `t`, with Reduce Motion as the user has it. False for a part of it that does not apply now.
+    bool look(double t, bool reduced, Driven &out, bool &moves) const { return VeinDriveLook(code.Get(), t, reduced, &out, &moves); }
+    /// How much of an overlay's backdrop shows at `t`, all at the input `full` and none at `clear` (facet 412). False
+    /// while it has no input.
+    bool backdrop(double t, double full, double clear, float &share) const { return VeinDriveBackdrop(code.Get(), t, full, clear, &share); }
 private:
-    void go(double to, double secs, std::function<double(double)> way);
-    void spring(double to, double speed, double low, double high);
-    void letGo();
-    double restFor(double x, double speed, double far) const;
+    struct Asked final : Standing<DriveCalls> {
+        Drive &d;
+        explicit Asked(Drive &d) : d(d) {}
+        Node *STDMETHODCALLTYPE node() override;
+        void STDMETHODCALLTYPE way(DriveWay *out) override;
+        bool STDMETHODCALLTYPE deaf() override { return d.deaf; }
+        void STDMETHODCALLTYPE holds(const DriveHeld *now) override { static_cast<DriveHeld &>(d) = *now; }
+        void STDMETHODCALLTYPE timed() override;
+        void STDMETHODCALLTYPE dissolve() override;
+        void STDMETHODCALLTYPE went(double rested) override;
+        void STDMETHODCALLTYPE caught() override;
+        void STDMETHODCALLTYPE wake() override;
+        void STDMETHODCALLTYPE step(double ms, bool reduced) override;
+    } asked{*this};
+    Com<IUnknown> code;
 };
 
 // ---- The state of a node. motion.cpp
@@ -202,6 +219,4 @@ inline Matrix byPoints(float x, float y) { return D2D1::Matrix3x2F::Translation(
 const Way SPRINGY = {ALL, SPRING, 0.35, 0, 0, 0, 0, 0};
 const Way FADE = {ALL, CURVE, 0.42, 0, 0.58, 1, 0.16, 0};
 void tellBackdrop(Node &n, float share);
-/// The drives that follow a scroll view look for it again after this batch.
-void lookAgain();
 }
