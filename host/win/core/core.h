@@ -302,18 +302,29 @@ inline void forgetColors() { VeinForgetColors(); }
 inline void paperColors(bool on) { VeinPaperColors(on); }
 inline bool onPaper() { return VeinOnPaper(); }
 
-// ---- app.cpp
+// ---- app.blood; host.h's functions for languages are in flat_app.cpp
 
-std::optional<bool> chosenDark();
-void lifeChanged(bool active);
+}
+extern "C" {
+void VeinLifeChanged(bool active);
+void VeinLifeLooks();
+void VeinLifeQuitting();
+void VeinStartApp();
+void VeinExtentsCommitted();
+bool VeinRunsRightToLeft();
+void VeinTellTexts();
+}
+namespace vein {
+inline void lifeChanged(bool active) { VeinLifeChanged(active); }
 /// A window shows, or one went: the app may be in the background now.
-void lifeLooks();
-void lifeQuitting();
-void startApp();
-void extentsCommitted();
-bool runsRightToLeft();
+inline void lifeLooks() { VeinLifeLooks(); }
+inline void lifeQuitting() { VeinLifeQuitting(); }
+/// The ear hears the power and the user's languages from here on.
+inline void startApp() { VeinStartApp(); }
+inline void extentsCommitted() { VeinExtentsCommitted(); }
+inline bool runsRightToLeft() { return VeinRunsRightToLeft(); }
 /// Has Blood read the app's own texts, resources\\locales.bin.
-void tellTexts();
+inline void tellTexts() { VeinTellTexts(); }
 
 /// The curve things that move by themselves follow, 0 to 1.
 float glide(float t);

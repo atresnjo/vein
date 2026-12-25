@@ -416,10 +416,8 @@ void VeinStopFrames(Ticket t) { stopFrames(t); }
 
 // ---- The environment
 
-bool VeinReduceMotion() { return reduceMotion(); }
 float VeinTextScale() { return textScale(); }
 plain::Reader VeinLanguage() { return lend(language()); }
-uint32_t VeinSpeaksIn() { return speaks(); }
 plain::Reader VeinLocaleTag() { return lend(localeTag()); }
 plain::Reader VeinLanguages() { return lend(languages()); }
 }
