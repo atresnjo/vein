@@ -87,7 +87,8 @@ compile() {
     if [ ! -f "$o" ] || [ "$f" -nt "$o" ] || [ "$newest" -nt "$o" ]; then printf '%s\0%s\0' "$f" "$o" >> "$dir/stale.$$"; fi
   done
   # Written beside its place and moved there, so two builds at once cannot spoil each other's objects.
-  cxx="$cxx" how="$how" xargs -0 -n 2 -P "${VEIN_JOBS:-8}" sh -c '"$cxx" $how -c "$1" -o "$2.$$" && mv "$2.$$" "$2"' vein < "$dir/stale.$$" || die "the host did not compile"
+  # An empty list is asked for first: Linux's xargs runs its command once with nothing.
+  [ ! -s "$dir/stale.$$" ] || cxx="$cxx" how="$how" xargs -0 -n 2 -P "${VEIN_JOBS:-8}" sh -c '"$cxx" $how -c "$1" -o "$2.$$" && mv "$2.$$" "$2"' vein < "$dir/stale.$$" || die "the host did not compile"
   rm "$dir/stale.$$"; put "$dir/list.$$" "$dir/list"
 }
 
@@ -112,7 +113,7 @@ windows_host() {
   if fresh "$kept/blood" host/package.blood "$kept/files" $(cat "$kept/files") "$(command -v blood)" "$HOME/.blood/default" bin/vein tools/windows/env.sh tools/windows/host.pl && [ -f "$kept/obj/list" ]; then return; fi
   touch "$kept/began"
   stage "$kept" win "$USES"
-  (cd "$kept" && blood build host --emit cdylib --emit-ir --target "$wtriple" -o ir) >&2 9>&- || return 1
+  host_code "$kept" --emit cdylib --emit-ir --target "$wtriple" -o ir 9>&- || return 1
   windows_blood "$kept/ir" "$kept/obj" host 9>&- || return 1
   mv "$kept/began" "$kept/blood"
 }
@@ -214,7 +215,7 @@ windows_installer() {
   installer="build/installer-windows-$arch"; mkdir -p "$installer"
   exec 9> "$installer/turn"; perl -MFcntl=:flock -e 'open my $turn, ">&=9" or die; flock $turn, LOCK_EX' # packages of several apps make the same
   stage_installer "$installer"
-  { (cd "$installer" && blood build host --emit cdylib --emit-ir --target "$wtriple" -o ir) >&2 && windows_blood "$installer/ir" "$installer/obj" host; } 9>&- || die "the installer did not compile"
+  { host_code "$installer" --emit cdylib --emit-ir --target "$wtriple" -o ir && windows_blood "$installer/ir" "$installer/obj" host; } 9>&- || die "the installer did not compile"
   exec 9>&-
 }
 

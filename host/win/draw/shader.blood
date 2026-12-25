@@ -1,0 +1,480 @@
+/// The apps' shaders with Direct2D: their programs, the effect that runs one, one frame of one, and the fill of a node (facet 207).
+/// What it comes to in numbers is worked out in shader_logic.blood, and hlsl.blood has them in Direct3D's language.
+namespace host.win.draw.shader
+
+// ---- Programs
+
+/// A shader that compiled, or did not: then it has no code, and the log says why.
+@derive(Copy) struct Made { code: win.Text, id: win.GUID, reads: u32, timed: bool }
+/// One of those, which live as long as the app; 0 is none, or none yet.
+@derive(Copy, Eq) pub struct Program { priv at: u64 }
+pub const NONE: Program = Program { at: 0 }
+fn Program.made(p: Program) -> Made needs { host.win.All, std.Unsafe } { win.unboxed<Made>(win.IUnknown { raw: p.at }) }
+/// It compiled.
+pub fn Program.ready(p: Program) -> bool needs { host.win.All, std.Unsafe } { p.at != 0 && !p.made().code.empty() }
+/// Whether it asks for a picture, `hlsl.CONTENT` and so on; and whether it moves by itself.
+pub fn Program.asks(p: Program, picture: u32) -> bool needs { host.win.All, std.Unsafe } { p.at != 0 && (p.made().reads >> picture) & 1 != 0 }
+pub fn Program.timed(p: Program) -> bool needs { host.win.All, std.Unsafe } { p.at != 0 && p.made().timed }
+
+/// One that another thread compiles. `done` is set once `code` is there.
+@derive(Copy) struct Job { source: win.Text, key: u64, done: win.HANDLE, code: win.Text }
+const JOB: win.Kind<Job> = win.kind("host.win.draw.shader.job")
+/// The same as the main thread has it: with the nodes that wait for it.
+@derive(Copy) struct Compiling { job: win.Strong<win.IUnknown>, waiting: win.List<host.Ref> }
+@derive(Copy) struct Programs { made: win.Table<win.Strong<win.IUnknown>>, compiling: win.Table<Compiling> }
+/// By `key_of` their source. The main thread's.
+const PROGRAMS: win.Fixed<Programs> = win.fixed("host.win.draw.shader.programs")
+
+/// What a source is known by; 0 for none.
+pub fn key_of(source: str) -> u64 { if source.is_empty() { 0 } else { win.key(source) } }
+pub fn found(key: u64) -> Program needs { host.win.All, std.Unsafe } {
+    if PROGRAMS.get().made.get(key) is .Some(p) { Program { at: p.get().raw } } else { NONE }
+}
+/// The program of a source, compiled once; who has no time to come back waits for it here. None for an empty source.
+pub fn program(source: str) -> Program needs { host.win.All, std.Unsafe } {
+    let key = key_of(source)
+    if key == 0 { return NONE }
+    let there = found(key)
+    if there != NONE { return there }
+    let .Some(c) = PROGRAMS.get().compiling.get(key) else { return settled(key, source, compiled(source)) }
+    let job = JOB.state(c.job.get())
+    let _ = win.WaitForSingleObject(job.done, win.INFINITE)
+    settled(key, source, JOB.state(c.job.get()).code)
+}
+/// The same without waiting. While another thread compiles it there is none, and node `who`, if it is one, hears of it later.
+pub fn coming(source: str, who: host.Ref) -> Program needs { host.win.All, std.Unsafe } {
+    let key = key_of(source)
+    if key == 0 { return NONE }
+    let there = found(key)
+    if there != NONE { return there }
+    let c = PROGRAMS.get().compiling.get(key) ?? Compiling { job: begun(key, source), waiting: win.List.new() }
+    if who.id != 0 { c.waiting.push(who) }
+    PROGRAMS.edit({ mut p => p.compiling.set(key, c) })
+    NONE
+}
+fn begun(key: u64, source: str) -> win.Strong<win.IUnknown> needs { host.win.All, std.Unsafe } {
+    let job: win.Own<win.IUnknown> = JOB.make()
+    let (text, done) = (win.kept(source), win.CreateEventW(0, 1, 0, win.no_text()))
+    JOB.edit(job.it(), { mut j => j.source = text; j.key = key; j.done = done })
+    let held = win.strong(job.it())
+    host.work(held, { j => works(j) })
+    // It is held until `arrived`, which comes after who called this kept it.
+    job.release()
+    held
+}
+/// On a thread of the pool.
+fn works(j: win.Strong<win.IUnknown>) needs { host.win.All, std.Unsafe } {
+    let job = JOB.state(j.get())
+    let code = compiled(job.source.get())
+    JOB.edit(j.get(), { mut j => j.code = code })
+    let _ = win.SetEvent(job.done)
+    host.later(j, { j => arrived(j) })
+}
+/// Back on the main thread. Nothing when somebody waited for it.
+fn arrived(j: win.Strong<win.IUnknown>) needs { host.win.All, std.Unsafe } {
+    let job = JOB.state(j.get())
+    if PROGRAMS.get().compiling.has(job.key) { let _ = settled(job.key, job.source.get(), job.code) }
+}
+fn settled(key: u64, source: str, code: win.Text) -> Program needs { host.win.All, std.Unsafe } {
+    let id = win.GUID { a: 0, b: 0, c: 0, d: [0u8; 8] }
+    let _ = win.CoCreateGuid(mut id)
+    let made = win.boxed(Made { code, id, reads: host.win.draw.shader_logic.reads_of(source), timed: host.win.draw.shader_logic.timed(source) })
+    let held = win.strong(made.it())
+    // The list goes with what is taken out of the table.
+    let waiting: Vec<host.Ref> = Vec.new()
+    if PROGRAMS.get().compiling.get(key) is .Some(c) { for i in 0..c.waiting.len() { waiting.push(c.waiting.get(i)) } }
+    PROGRAMS.edit({ mut p => p.made.set(key, held); p.compiling.remove(key) })
+    made.release()
+    for r in waiting { told(r.get(), key) }
+    found(key)
+}
+/// What a node waited for is there: a fill or an effect, or both.
+fn told(n: host.Node, key: u64) needs { host.win.All, std.Unsafe } {
+    if n.empty() { return }
+    arrives(n, key)
+    host.win.draw.effect.arrives(n, key)
+}
+
+/// The code of a source, nothing where it does not compile. On any thread.
+fn compiled(source: str) -> win.Text needs { host.win.All, std.Unsafe } {
+    let nothing = win.kept_bytes([])
+    // It is part of Windows; nothing else in the app needs it.
+    if !win.has_D3DCompile() { host.log("a shader did not compile: d3dcompiler_47.dll is missing"); return nothing }
+    let text = std.bytes.of_str(host.win.draw.hlsl.translated(source, host.win.draw.shader_logic.reads_of(source)))
+    let (its, name, entry) = (win.cells_of_bytes(text[..]), win.cells_of_bytes(std.bytes.of_str("shader\0")[..]), win.cells_of_bytes(std.bytes.of_str("main\0")[..]))
+    let (code, errors) = (win.none<win.ID3D10Blob>(), win.none<win.ID3D10Blob>())
+    let hr = win.D3DCompile(its.at(), text.len(), name.at(), .None, win.ID3DInclude { raw: 0 }, entry.at(), c"ps_5_0", win.D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, mut code, mut errors)
+    its.release(); name.release(); entry.release()
+    let made = if hr >= 0 { win.kept_bytes(bytes(code.it())[..]) } else { nothing }
+    if made.empty() { host.log(host.win.draw.shader_logic.failure(bytes(errors.it())[..], win.unsigned(hr))) }
+    code.release()
+    errors.release()
+    made
+}
+fn bytes(b: win.ID3D10Blob) -> Vec<u8> needs { host.win.All, std.Unsafe } { if b.raw == 0 { Vec.new() } else { win.bytes_at(b.GetBufferPointer(), b.GetBufferSize()) } }
+
+// ---- The effect
+
+/// Its one property, a blob: this, and behind it the app's numbers, always as many bytes. Only `run` writes one.
+@derive(Copy) struct Asked { program: Program, job: host.win.draw.shader_logic.Job }
+fn asked_bytes() -> u64 { std.mem.size_of<Asked>() + host.win.draw.shader_logic.NUMBERS_BYTES }
+/// What Direct2D has of ours for each effect: it says what it covers, and has the shader drawn.
+@derive(Copy) struct Shaded { inputs: u32, context: win.Strong<win.ID2D1EffectContext>, info: win.Strong<win.ID2D1DrawInfo>, asked: Asked, numbers: win.Text }
+const SHADED: win.Kind<Shaded> = win.kind("host.win.draw.shader.shaded")
+
+fn shades() needs { host.win.All, std.Unsafe } {
+    SHADED.begin()
+    let t: win.ID2D1EffectImpl = SHADED.face()
+    win.ID2D1EffectImpl_on.Initialize(t, { me, context, graph => begins(me, context, graph) })
+    win.ID2D1EffectImpl_on.PrepareForRender(t, { me, _ => prepares(me) })
+    win.ID2D1EffectImpl_on.SetGraph(t, { _, _ => win.E_NOTIMPL })
+    let d: win.ID2D1DrawTransform = SHADED.face()
+    win.ID2D1DrawTransform_on.SetDrawInfo(d, { me, info => informed(me, info) })
+    win.ID2D1DrawTransform_on.GetInputCount(d, { me => SHADED.state(me).inputs })
+    win.ID2D1DrawTransform_on.MapOutputRectToInputRects(d, { me, _, all, n => needs_of(me, all, n) })
+    win.ID2D1DrawTransform_on.MapInputRectsToOutputRect(d, { me, _, _, _, out, opaque => covers(me, out, opaque) })
+    win.ID2D1DrawTransform_on.MapInvalidRect(d, { me, _, move _, out => draws_anew(me, out) })
+    SHADED.done()
+}
+/// What Direct2D calls for a new effect with that many pictures.
+fn makes(inputs: u32, out: u64) -> i32 needs { host.win.All, std.Unsafe } {
+    let e: win.Own<win.ID2D1EffectImpl> = SHADED.make()
+    SHADED.edit(e.it(), { mut s => s.inputs = inputs })
+    win.set_at<u64>(out, e.give())
+    win.S_OK
+}
+fn set(me: win.IUnknown, data: u64, size: u32) -> i32 needs { host.win.All, std.Unsafe } {
+    if data == 0 || size.to_u64() != asked_bytes() { return win.E_INVALIDARG }
+    let (asked, numbers) = (win.nth<Asked>(data, 0), win.kept_bytes(win.bytes_at(data + std.mem.size_of<Asked>(), host.win.draw.shader_logic.NUMBERS_BYTES)[..]))
+    SHADED.edit(me, { mut s => s.asked = asked; s.numbers = numbers })
+    win.S_OK
+}
+fn get(me: win.IUnknown, data: u64, size: u32, real: u64) -> i32 needs { host.win.All, std.Unsafe } {
+    win.set_at<u32>(real, asked_bytes().to_u32())
+    if data == 0 || size == 0 { return win.S_OK }
+    if size.to_u64() < asked_bytes() { return win.E_NOT_SUFFICIENT_BUFFER }
+    let (s, rest) = (SHADED.state(me), data + std.mem.size_of<Asked>())
+    let _ = win.Rt.clear(rest, 0, host.win.draw.shader_logic.NUMBERS_BYTES)
+    win.set_at(data, s.asked)
+    win.put_bytes(rest, s.numbers.bytes()[..])
+    win.S_OK
+}
+fn begins(me: win.ID2D1EffectImpl, context: win.ID2D1EffectContext, graph: win.ID2D1TransformGraph) -> i32 needs { host.win.All, std.Unsafe } {
+    let held = win.strong(context)
+    SHADED.edit(me, { mut s => s.context = held })
+    let its: win.ID2D1DrawTransform = SHADED.as(me)
+    graph.SetSingleTransformNode(win.ID2D1TransformNode { raw: its.raw })
+}
+fn informed(me: win.ID2D1DrawTransform, info: win.ID2D1DrawInfo) -> i32 needs { host.win.All, std.Unsafe } {
+    let held = win.strong(info)
+    SHADED.edit(me, { mut s => s.info = held })
+    win.S_OK
+}
+fn prepares(me: win.ID2D1EffectImpl) -> i32 needs { host.win.All, std.Unsafe } {
+    let s = SHADED.state(me)
+    if s.info.empty() || !s.asked.program.ready() { return win.E_FAIL }
+    let (made, context, info, (dpi, down)) = (s.asked.program.made(), s.context.get(), s.info.get(), dots(s))
+    let .Some(built) = s.asked.job.prepared(dpi, down) else { return win.E_FAIL }
+    if context.IsShaderLoaded(made.id) == 0 {
+        let code = made.code.bytes()
+        let hr = context.LoadPixelShader(made.id, code[..], code.len().to_u32())
+        if hr < 0 { return hr }
+    }
+    let hr = info.SetPixelShader(made.id, 0)
+    if hr < 0 { return hr }
+    let all = host.win.draw.shader_logic.packed(built, s.numbers.bytes()[..])
+    info.SetPixelShaderConstantBuffer(all[..], all.len().to_u32())
+}
+fn dots(s: Shaded) -> (f32, f32) needs { host.win.All, std.Unsafe } {
+    let (dpi, down): (f32, f32) = (96.0, 96.0)
+    if !s.context.empty() { s.context.get().GetDpi(mut dpi, mut down) }
+    (dpi, down)
+}
+fn pixels(me: win.ID2D1DrawTransform) -> host.win.draw.shader_logic.Pixels needs { host.win.All, std.Unsafe } {
+    let s = SHADED.state(me)
+    let (dpi, down) = dots(s)
+    s.asked.job.pixels(dpi, down)
+}
+fn rect(p: host.win.draw.shader_logic.Pixels) -> win.RECT { win.RECT { left: p.left, top: p.top, right: p.right, bottom: p.bottom } }
+fn needs_of(me: win.ID2D1DrawTransform, all: u64, n: u32) -> i32 needs { host.win.All, std.Unsafe } {
+    let part = rect(host.win.draw.shader_logic.reads(pixels(me)))
+    for i in 0..n.to_u64() { win.set_at(all + i * std.mem.size_of<win.RECT>(), part) }
+    win.S_OK
+}
+fn covers(me: win.ID2D1DrawTransform, out: win.OutRECT, opaque: win.OutRECT) -> i32 needs { host.win.All, std.Unsafe } {
+    out.set(rect(pixels(me)))
+    opaque.set(win.RECT {})
+    win.S_OK
+}
+fn draws_anew(me: win.ID2D1DrawTransform, out: win.OutRECT) -> i32 needs { host.win.All, std.Unsafe } { out.set(rect(pixels(me))); win.S_OK }
+
+fn id_of(inputs: u32) -> win.GUID { let k = host.win.draw.shader_logic.kind(inputs); win.GUID { a: k.a, b: k.b, c: k.c, d: k.d } }
+/// Whether Direct2D knows our effects, one kind for each number of pictures: told the first time, for the factory stays when a device
+/// goes.
+@derive(Copy) struct Known { asked: bool, yes: bool }
+const KNOWN: win.Fixed<Known> = win.fixed("host.win.draw.shader.known")
+fn known() -> bool needs { host.win.All, std.Unsafe } {
+    let k = KNOWN.get()
+    if k.asked { return k.yes }
+    let name = win.wide("Job")
+    let property = [win.D2D1_PROPERTY_BINDING {
+        propertyName: name.at()
+        setFunction: win.Code.PD2D1_PROPERTY_SET_FUNCTION({ me, data, size => set(me, data, size) })
+        getFunction: win.Code.PD2D1_PROPERTY_GET_FUNCTION({ me, data, size, real => get(me, data, size, real) })
+    }]
+    let who = [
+        win.Code.PD2D1_EFFECT_FACTORY({ out => makes(0, out) }), win.Code.PD2D1_EFFECT_FACTORY({ out => makes(1, out) })
+        win.Code.PD2D1_EFFECT_FACTORY({ out => makes(2, out) }), win.Code.PD2D1_EFFECT_FACTORY({ out => makes(3, out) })
+        win.Code.PD2D1_EFFECT_FACTORY({ out => makes(4, out) })
+    ]
+    let hr: i32 = 0
+    for i in 0..5u32 {
+        if hr >= 0 { hr = host.gfx().d2dFactory.RegisterEffectFromString(id_of(i), win.w(host.win.draw.shader_logic.registration(i)), .Some(property[..]), 1, who[i.to_u64()]) }
+    }
+    name.release()
+    if hr < 0 { host.log("shaders cannot run: ${host.win.draw.shader_logic.hex(win.unsigned(hr))}") }
+    KNOWN.set(Known { asked: true, yes: hr >= 0 })
+    hr >= 0
+}
+
+// ---- One frame
+
+/// Pictures lie in the points of the window, as recordings do; the ones that are missing read as clear.
+@derive(Copy) pub struct Frame {
+    pub program: Program
+    pub at: host.win.draw.matrix.Matrix // the points of its box to the window's
+    pub its: host.win.draw.shader_logic.Frame
+    pub numbers: win.Text
+    /// `hlsl.CONTENT` and so on.
+    pub pictures: [win.ID2D1Image; 4] = NO_PICTURES
+}
+pub const NO_PICTURES: [win.ID2D1Image; 4] = [win.ID2D1Image { raw: 0 }; 4]
+
+/// An effect for `run`, for as long as the device is the same; none where shaders cannot run or this one did not compile.
+pub fn effect(dc: win.ID2D1DeviceContext, p: Program) -> win.Own<win.ID2D1Effect> needs { host.win.All, std.Unsafe } {
+    if !p.ready() || !known() { return win.none() }
+    host.win.draw.art.effect(dc, id_of(host.win.draw.shader_logic.inputs(p.made().reads)), win.ID2D1Image { raw: 0 })
+}
+/// Draws a frame, `scale` pixels a point, with an effect made for its program. The transform of `dc` is another one after this.
+pub fn run(dc: win.ID2D1DeviceContext, scale: f32, f: Frame, e: win.ID2D1Effect) needs { host.win.All, std.Unsafe } {
+    if e.raw == 0 { return }
+    let .Some(job) = host.win.draw.shader_logic.job(f.its, f.at, scale) else { return }
+    let share = f.its.part()
+    let at: u32 = 0
+    for i in 0..4u32 {
+        if !f.program.asks(i) { continue }
+        let image = f.pictures[i.to_u64()]
+        if image.raw == 0 { e.SetInput(at, clear(dc), 1) }
+        else if share < 1.0 {
+            let less = scaled(dc, image, share, false)
+            e.SetInput(at, less.it(), 1)
+            let none = less.empty()
+            less.release()
+            if none { return }
+        } else { e.SetInput(at, image, 1) }
+        at += 1
+    }
+    let head = win.cell(Asked { program: f.program, job })
+    let all = win.bytes_at(head.at(), std.mem.size_of<Asked>())
+    head.release()
+    for b in f.numbers.bytes() { all.push(b) }
+    all.resize_u8(asked_bytes(), 0)
+    if e.SetValue(0, win.D2D1_PROPERTY_TYPE_BLOB, all[..], all.len().to_u32()) < 0 { return }
+    dc.SetTransform(host.win.draw.art.matrix(host.win.draw.matrix.PLAIN))
+    let out = host.win.draw.art.output(e)
+    if share < 1.0 { out.put(scaled(dc, out.it(), 1.0 / share, true).give()) }
+    if !out.empty() { host.win.draw.art.image(dc, out.it(), host.win.draw.matrix.ORIGIN) }
+    out.release()
+}
+/// The pictures are not kept for longer than they are looked at: for an effect that is.
+pub fn rest(e: win.ID2D1Effect, p: Program) needs { host.win.All, std.Unsafe } {
+    for i in 0..host.win.draw.shader_logic.inputs(p.made().reads) { e.SetInput(i, win.ID2D1Image { raw: 0 }, 1) }
+}
+/// An image `by` as large. `whole`: to its edges, for what is drawn with fewer pixels than there are.
+fn scaled(dc: win.ID2D1DeviceContext, image: win.ID2D1Image, by: f32, whole: bool) -> win.Own<win.ID2D1Image> needs { host.win.All, std.Unsafe } {
+    let e = host.win.draw.art.effect(dc, win.CLSID_D2D12DAffineTransform, image)
+    defer e.release()
+    if e.empty() { return win.none() }
+    host.win.draw.art.give(e.it(), win.D2D1_2DAFFINETRANSFORM_PROP_TRANSFORM_MATRIX, host.win.draw.art.matrix(host.win.draw.matrix.scaled(by, by)))
+    if whole {
+        host.win.draw.art.give(e.it(), win.D2D1_2DAFFINETRANSFORM_PROP_INTERPOLATION_MODE, win.D2D1_2DAFFINETRANSFORM_INTERPOLATION_MODE_LINEAR)
+        host.win.draw.art.give(e.it(), win.D2D1_2DAFFINETRANSFORM_PROP_BORDER_MODE, win.D2D1_BORDER_MODE_HARD)
+    }
+    host.win.draw.art.output(e.it())
+}
+@derive(Copy) struct Clear { bits: win.Strong<win.ID2D1Bitmap1>, generation: u32 }
+const CLEAR: win.Fixed<Clear> = win.fixed("host.win.draw.shader.clear")
+/// One clear pixel.
+fn clear(dc: win.ID2D1DeviceContext) -> win.ID2D1Image needs { host.win.All, std.Unsafe } {
+    let generation = host.gfx().generation
+    if CLEAR.get().bits.empty() || CLEAR.get().generation != generation {
+        let (bits, nothing) = (win.none<win.ID2D1Bitmap1>(), win.cell(0u32))
+        let how = win.D2D1_BITMAP_PROPERTIES1 { pixelFormat: win.D2D1_PIXEL_FORMAT { format: win.DXGI_FORMAT_B8G8R8A8_UNORM, alphaMode: win.D2D1_ALPHA_MODE_PREMULTIPLIED }, dpiX: 96.0, dpiY: 96.0 }
+        let _ = dc.CreateBitmap_2(win.D2D1_SIZE_U { width: 1, height: 1 }, nothing.at(), 4, how, mut bits)
+        nothing.release()
+        CLEAR.set(Clear { bits: win.strong(bits.it()), generation })
+        bits.release()
+    }
+    win.ID2D1Image { raw: CLEAR.get().bits.get().raw }
+}
+
+// ---- The fill of a node
+
+@derive(Copy) struct Fill {
+    key: u64, program: Program, numbers: win.Text,
+    paused: bool, fps: f32, share: f32,
+    watch: host.win.draw.shader_logic.Watch, ticket: u64, drawn: f64,
+    /// The pointer as the shader hears of it.
+    pointer: host.win.draw.matrix.Point, pressed: bool,
+    /// The effect from one frame to the next, and what it was made for.
+    kept: win.Strong<win.ID2D1Effect>, kept_for: Program, generation: u32,
+}
+const FILL: host.Side<Fill> = host.side("host.win.draw.shader.fill")
+/// The nodes that have one: they hear of the pointer without taking it from anyone.
+const FILLS: win.Fixed<win.List<host.Ref>> = win.fixed("host.win.draw.shader.fills")
+const NO_EFFECT: win.Strong<win.ID2D1Effect> = win.strong(win.ID2D1Effect { raw: 0 })
+
+pub fn load() needs { host.win.All, std.Unsafe } {
+    JOB.begin()
+    let j: win.IUnknown = JOB.face()
+    win.Basis.last(j.raw, { me => over(win.IUnknown { raw: me }) })
+    JOB.done()
+    shades()
+    host.on_facet(207, { _, n, move r => filled(n, r) })
+    host.C.VeinHookPointer({ w, phase, move p, _ => pointed(w, .Some(p), phase) })
+    host.C.VeinHookMessage({ w, message, _, l, mut _ => mouse(w, message, l) })
+}
+fn over(me: win.IUnknown) needs { host.win.All, std.Unsafe } { let _ = win.CloseHandle(JOB.state(me).done) }
+
+fn filled(n: host.Node, r: host.Reader) needs { host.win.All, std.Unsafe } {
+    if n.empty() { return }
+    if !r.has() {
+        if FILL.find(n) is .Some(f) { host.stop_frames(f.ticket); FILL.drop(n); listed(.None) }
+        host.win.draw.looks_win.shaded(n, false)
+        return
+    }
+    let its = host.win.draw.shader_logic.fill_of(r.bytes()[..])
+    let (fresh, now, key, numbers) = (!FILL.on(n), host.now(), key_of(its.source), win.kept_bytes(its.numbers[..]))
+    let (paused, fps, share) = (its.paused, its.fps, its.share)
+    FILL.edit(n, { mut f =>
+        if fresh {
+            f.watch = host.win.draw.shader_logic.Watch.new(now)
+            f.pointer = host.win.draw.shader_logic.AWAY
+        }
+        f.key = key; f.numbers = numbers; f.paused = paused; f.fps = fps; f.share = share
+        f.watch.pause(paused, now)
+    })
+    if fresh { listed(.Some(n.keep())) }
+    host.win.draw.looks_win.shaded(n, true)
+    let p = coming(its.source, n.keep())
+    FILL.edit(n, { mut f => f.program = p })
+    go(n)
+    n.redraw()
+}
+/// One more, or none, and those that are gone no longer. The new one is on already: its earlier entry went with its fill.
+fn listed(r: Option<host.Ref>) needs { host.win.All, std.Unsafe } {
+    let all: win.List<host.Ref> = win.List.new()
+    for one in fills() { all.push(one.keep()) }
+    if r is .Some(one) { all.push(one) }
+    FILLS.set(all)
+}
+fn fills() -> Vec<host.Node> needs { host.win.All, std.Unsafe } {
+    let (all, out): (win.List<host.Ref>, Vec<host.Node>) = (FILLS.get(), Vec.new())
+    for i in 0..all.len() {
+        let n = all.get(i).get()
+        if !n.empty() && FILL.on(n) { out.push(n) }
+    }
+    out
+}
+fn arrives(n: host.Node, key: u64) needs { host.win.All, std.Unsafe } {
+    let .Some(f) = FILL.find(n) else { return }
+    if f.key != key { return }
+    let p = found(key)
+    FILL.edit(n, { mut f => f.program = p })
+    go(n)
+    n.redraw()
+}
+fn moves(f: Fill) -> bool needs { host.win.All, std.Unsafe } {
+    host.win.draw.shader_logic.moves(f.program.ready(), f.program.timed(), f.paused, host.C.VeinReduceMotion())
+}
+/// It draws by itself from here on, or rests.
+fn go(n: host.Node) needs { host.win.All, std.Unsafe } {
+    let .Some(f) = FILL.find(n) else { return }
+    let on = moves(f)
+    if on == (f.ticket != 0) { return }
+    host.stop_frames(f.ticket)
+    let ticket = if on { host.frames(n.keep(), { ms, r => tick(r.get(), ms) }) } else { 0 }
+    FILL.edit(n, { mut f => f.ticket = ticket })
+}
+fn tick(n: host.Node, ms: f64) -> bool needs { host.win.All, std.Unsafe } {
+    if n.empty() { return false }
+    let .Some(f) = FILL.find(n) else { return false }
+    if !moves(f) { FILL.edit(n, { mut f => f.ticket = 0 }); return false }
+    if !host.win.draw.shader_logic.due(ms, f.drawn, f.fps) { return true }
+    let seen = host.C.VeinSeenOf(n)
+    if seen.w > 0.0 && seen.h > 0.0 { FILL.edit(n, { mut f => f.drawn = ms }); n.redraw() }
+    true
+}
+/// Draws the fill of a node that has one, where looks_win.blood has its turn for it.
+pub fn draw(d: host.Draw, n: host.Node) needs { host.win.All, std.Unsafe } {
+    let .Some(f) = FILL.find(n) else { return }
+    if !f.program.ready() { return }
+    let (dc, box, generation) = (d.dc(), host.win.draw.art.room(n), host.gfx().generation)
+    // One in a picture may be drawn long after this: it has its own.
+    let keeps = !d.picture()
+    let there = keeps && !f.kept.empty() && f.kept_for == f.program && f.generation == generation
+    let e = if there { win.own(f.kept.get()) } else { effect(dc, f.program) }
+    if keeps && !there {
+        let held = win.strong(e.it())
+        FILL.edit(n, { mut s => s.kept = held; s.kept_for = f.program; s.generation = generation })
+    }
+    let round = n.rounded()
+    if round {
+        let own = n.outline(0.0)
+        host.win.draw.art.layer(dc, host.win.draw.art.EVERYWHERE, own.it(), 1.0)
+        own.release()
+    }
+    let its = host.win.draw.shader_logic.Frame {
+        w: box.w, h: box.h, time: f.watch.seconds(host.now(), host.C.VeinReduceMotion()), pressed: if f.pressed { 1.0 } else { 0.0 }
+        x: f.pointer.x, y: f.pointer.y, share: f.share
+    }
+    run(dc, d.scale(), Frame { program: f.program, at: host.win.draw.art.placed(d), its, numbers: f.numbers }, e.it())
+    if round { dc.PopLayer() }
+    dc.SetTransform(d.at())
+    if keeps && !e.empty() { rest(e.it(), f.program) }
+    e.release()
+}
+
+// ---- The pointer over fills
+
+fn mouse(w: host.Window, message: u32, l: i64) -> bool needs { host.win.All, std.Unsafe } {
+    if message == win.WM_MOUSEMOVE && FILLS.get().len() > 0 {
+        let p = win.POINT { x: win.low(l), y: win.high(l) }
+        let _ = win.ClientToScreen(w.hwnd(), mut p)
+        pointed(w, .Some(w.from_screen(p)), host.P_HOVER)
+    } else if message == win.WM_MOUSELEAVE { pointed(w, .None, host.P_LEAVE) }
+    false
+}
+/// The pointer is at a point of `w`, or away from it.
+fn pointed(w: host.Window, at: Option<host.Point>, phase: u32) needs { host.win.All, std.Unsafe } {
+    if FILLS.get().len() == 0 { return }
+    let under = if at is .Some(p) { w.under(p) } else { host.NONE }
+    for n in fills() {
+        if n.window() != w { continue }
+        let .Some(f) = FILL.find(n) else { continue }
+        let (local, inside) = if at is .Some(p) { met(n, p, under) } else { (host.ZERO, false) }
+        let t = host.win.draw.shader_logic.touched(phase, at.is_some(), inside, f.pressed)
+        let box = n.frame()
+        let its: Option<host.win.draw.matrix.Point> = if t.follows { .Some(host.win.draw.matrix.Point { x: local.x, y: local.y }) } else { .None }
+        let to = host.win.draw.shader_logic.uv(its, box.w, box.h)
+        if to == f.pointer && t.down == f.pressed { continue }
+        FILL.edit(n, { mut f => f.pointer = to; f.pressed = t.down })
+        if f.ticket == 0 { n.redraw() }
+    }
+}
+/// Where a point of the window is in the node, and whether the node is what one sees there: `under` is what a press would be for.
+fn met(n: host.Node, at: host.Point, under: host.Node) -> (host.Point, bool) needs { host.win.All, std.Unsafe } {
+    let (p, box) = (n.local(at), n.frame())
+    let inside = p.x >= 0.0 && p.y >= 0.0 && p.x < box.w && p.y < box.h && host.C.VeinSeenOf(n).contains(at)
+    (p, inside && (under.empty() || under.is_in(n) || n.is_in(under)))
+}

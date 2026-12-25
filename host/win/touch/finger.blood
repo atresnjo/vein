@@ -1,0 +1,559 @@
+/// Fingers and pens: what each of them is for. A press, a drag of what it is on, a scroll, a swiped or lifted row, a menu
+/// after a moment, something carried out of the window; and two of them for a pinch. gesture.blood has what is decided
+/// without asking Windows. The core presses with them as with the mouse (core/pointer.blood). All of it is on the main
+/// thread, in points of the window.
+namespace host.win.touch.finger
+
+/// One finger or pen: Windows' id for it, `host.HAND_FINGER` or `HAND_PEN`, where it came down and where it is.
+@derive(Copy) struct Finger {
+    id: u32 = 0, kind: u32 = 0,
+    start: host.Point = host.Point { x: 0.0, y: 0.0 }, at: host.Point = host.Point { x: 0.0, y: 0.0 },
+    speed: host.win.touch.gesture.Speed = host.win.touch.gesture.speed()
+}
+
+/// The hand.
+@derive(Copy) struct Hand {
+    window: host.Window,
+    /// The first one leads; a second one pinches. A third is not heard.
+    fingers: [Finger; 2], count: u64,
+    does: host.win.touch.gesture.Does,
+    under: host.Ref, button: u32,
+    /// The core was told of the press.
+    pressed: bool,
+    twists: host.Ref,
+    rests: u64, settles: u64,
+    /// Where it was when it lifted a row, or what it holds.
+    rested: host.Point,
+    /// It rested on a text.
+    selects: bool,
+    /// What the core tells of the pointer comes from here.
+    leads: bool
+}
+const HAND: win.Fixed<Hand> = win.fixed("host.win.touch.finger")
+
+/// The scroll views the first finger moves: on the heap, for they are a list.
+@derive(Copy) struct Pan { pan: host.win.code.kept.Kept<fn(host.win.touch.slide.Panning) -> ()> }
+const PAN: win.Fixed<Pan> = win.fixed("host.win.touch.finger.pan")
+
+/// Where the fingers of a script are, by number.
+@derive(Copy) struct Said { last: [host.Point; 10] }
+const SAID: win.Fixed<Said> = win.fixed("host.win.touch.finger.said")
+
+const NOBODY: host.Ref = host.Ref { slot: 0, id: 0 }
+const NOWHERE: host.Window = host.Window { raw: 0 }
+
+/// A finger or pen is down.
+pub fn touching() -> bool needs { host.win.All, std.Unsafe } { HAND.get().count > 0 }
+
+fn does() -> host.win.touch.gesture.Does needs { host.win.All, std.Unsafe } { HAND.get().does }
+fn set_does(d: host.win.touch.gesture.Does) needs { host.win.All, std.Unsafe } { HAND.edit({ mut s => s.does = d }) }
+fn leads(on: bool) needs { host.win.All, std.Unsafe } { HAND.edit({ mut s => s.leads = on }) }
+fn point(x: f32, y: f32) -> host.Point { host.Point { x, y } }
+fn far(a: host.Point, b: host.Point) -> f64 { (a.x - b.x).to_f64().hypot((a.y - b.y).to_f64()) }
+
+fn index_of(s: Hand, id: u32) -> Option<u64> {
+    for i in 0..s.count { if s.fingers[i].id == id { return .Some(i) } }
+    .None
+}
+/// Takes the finger at `i` away; the second one comes first then.
+fn without(mut s: Hand, i: u64) {
+    if i >= s.count { return }
+    if i == 0 && s.count > 1 { s.fingers[0] = s.fingers[1] }
+    s.count -= 1
+    s.fingers[s.count] = Finger {}
+}
+
+/// Runs `f` with `state` on the UI thread in `ms`; what comes back is for `host.cancel`.
+@inline fn after_ms<T: std.Copy>(ms: u32, move state: T, f: (T) -> ()) -> u64 needs { host.win.All, std.Unsafe } {
+    let box = win.boxed(move state)
+    defer box.release()
+    host.C.VeinAfter(ms, { box => f(win.unboxed<T>(box)) }, box.it())
+}
+
+/// WM_*BUTTON* and WM_MOUSEMOVE at `p`, for those who asked for the mouse's messages: menus, overlays that close, open rows.
+/// True when one took it.
+fn passed(message: u32, keys: u32, p: host.Point) -> bool needs { host.win.All, std.Unsafe } {
+    let w = HAND.get().window
+    let k = w.scale()
+    let result: i64 = 0
+    host.C.VeinAskMessage(w, message, keys.to_u64(), host.win.core.press.lparam_of(host.win.touch.gesture.pixel(p.x, k), host.win.touch.gesture.pixel(p.y, k)), mut result)
+}
+fn restless() needs { host.win.All, std.Unsafe } {
+    let h = HAND.get()
+    host.cancel(h.rests)
+    host.cancel(h.settles)
+    HAND.edit({ mut s => s.rests = 0; s.settles = 0 })
+}
+fn cancel_press() needs { host.win.All, std.Unsafe } { host.win.core.pointer.cancel_pointer(NOWHERE) }
+fn drop_press() needs { host.win.All, std.Unsafe } {
+    leads(true)
+    if HAND.get().pressed { cancel_press() }
+    HAND.edit({ mut s => s.pressed = false; s.leads = false })
+}
+
+// ---- The scroll views it moves
+
+/// Takes the hand's panning out, to give it back with `give`: nothing holds it open while the app hears of it.
+fn taken() -> host.win.touch.slide.Panning needs { host.win.All, std.Unsafe } {
+    let k = PAN.get().pan
+    if k.empty() { return host.win.touch.slide.Panning {} }
+    PAN.set(Pan { pan: host.win.code.kept.none() })
+    k.take()
+}
+fn give(move p: host.win.touch.slide.Panning) needs { host.win.All, std.Unsafe } {
+    host.win.code.kept.Kept.drop(PAN.get().pan)
+    PAN.set(Pan { pan: host.win.code.kept.of(move p) })
+}
+/// The finger is on the content from here on: the scroll views from `n` outward that go one of `ways` move with it.
+fn pan_from(n: host.Node, ways: u32) needs { host.win.All, std.Unsafe } { let _ = taken(); give(host.win.touch.slide.pan_from(n, ways)) }
+fn pan_by(by: host.Point) needs { host.win.All, std.Unsafe } { let p = taken(); host.win.touch.slide.pan_by(mut p, by); give(move p) }
+fn pan_end(speed: host.Point) needs { host.win.All, std.Unsafe } { let p = taken(); host.win.touch.slide.pan_end(mut p, speed) }
+/// It pans no more, and lets go of nothing.
+fn pan_drop() needs { host.win.All, std.Unsafe } { let _ = taken() }
+/// What the finger let go of around `n`, and was not the hand's panning, goes on to rest.
+fn pan_let(n: host.Node) needs { host.win.All, std.Unsafe } { let p = host.win.touch.slide.pan_from(n, 3); host.win.touch.slide.pan_end(mut p, host.ZERO) }
+
+/// What scrolls under it goes on by itself.
+fn release(speed: host.Point) needs { host.win.All, std.Unsafe } {
+    pan_end(speed)
+    let n = HAND.get().under.get()
+    if !n.empty() { pan_let(n) }
+}
+
+/// All of it ends without having done anything.
+fn give_up() needs { host.win.All, std.Unsafe } {
+    restless()
+    let was = does()
+    set_does(if HAND.get().count == 0 { .Nothing } else { .Spent })
+    drop_press()
+    if was == .Swipes { host.win.touch.swipe.let_go(0.0) }
+    if was == .Rolls { host.win.touch.roll.end(host.ZERO) }
+    if was == .Lifts { host.win.touch.lift.end(false) }
+    let h = HAND.get()
+    if was == .Twists && h.count > 1 {
+        let n = h.twists.get()
+        if !n.empty() { host.win.touch.zoom.twist(n, host.P_CANCEL, h.fingers[0].at, h.fingers[1].at) }
+    }
+    release(host.ZERO)
+}
+
+// ---- After a moment
+
+fn is_text(n: host.Node, at: host.Point) -> bool needs { host.win.All, std.Unsafe } { host.its().types(n) || host.its().cursor(n, at) == 2 }
+fn has_menu(n: host.Node) -> bool needs { host.win.All, std.Unsafe } {
+    let at = n
+    while !at.empty() {
+        if (at.paint().flags & host.F_MENU) != 0 { return true }
+        at = at.outward()
+    }
+    false
+}
+fn rested() needs { host.win.All, std.Unsafe } {
+    HAND.edit({ mut s => s.rests = 0 })
+    let h = HAND.get()
+    if h.does != .Presses || !h.pressed || h.count == 0 { return }
+    let w = h.window
+    let p = h.fingers[0].at
+    let n = h.under.get()
+    while !n.empty() {
+        if host.win.core.pointer.hears_hold(n) { return }
+        let at = n.local(p)
+        if is_text(n, at) {
+            if host.win.core.pointer.hand_selects() { HAND.edit({ mut s => s.does = .Drags; s.selects = true; s.rested = p }); return }
+            if does() != .Presses { return }
+        }
+        if n.carries() {
+            HAND.edit({ mut s => s.rested = p })
+            // With a menu it is not said yet which of the two: it is carried once it moves.
+            if has_menu(n) { set_does(.Holds); return }
+            if host.win.drop.carry.lifted(w, p) { HAND.edit({ mut s => s.does = .Spent; s.pressed = false }); return }
+            set_does(.Drags)
+            host.win.core.pointer.hand_drags()
+            return
+        }
+        if n == host.win.touch.lift.lifts(n) && host.win.touch.lift.lift(n, p, true) {
+            HAND.edit({ mut s => s.rested = p; s.does = .Lifts })
+            host.win.core.pointer.press_taken()
+            return
+        }
+        if (n.paint().flags & host.F_MENU) != 0 {
+            drop_press()
+            set_does(.Spent)
+            let _ = host.win.core.pointer.ask_menu(n)
+            return
+        }
+        n = n.outward()
+    }
+}
+/// It waited, and is likely not for something else: what is under it looks pressed.
+fn settled() needs { host.win.All, std.Unsafe } {
+    HAND.edit({ mut s => s.settles = 0 })
+    let h = HAND.get()
+    if h.does == .Presses && h.pressed { host.win.core.pointer.hand_drags() }
+}
+
+/// Whether it is a control that draws itself, which has to hear of the press to look pressed: nothing else is meant there.
+fn alone(n: host.Node, p: host.Point) -> bool needs { host.win.All, std.Unsafe } {
+    let at = n
+    while !at.empty() && !host.win.core.scroll.is_scroll(at) {
+        if at.carries() || (at.paint().flags & (host.F_TAP | host.F_DOUBLE | host.F_DRAG | host.F_PRESS)) != 0 || is_text(at, at.local(p)) { return false }
+        at = at.parent()
+    }
+    true
+}
+
+// ---- What a drag is
+
+/// Whether the press waits: something scrolls there, or it is a text, where a tap, a rest and a drag are three things.
+fn may_wait(n: host.Node, p: host.Point) -> bool needs { host.win.All, std.Unsafe } {
+    if !host.win.touch.swipe.swipes(n).empty() { return true }
+    let one = n
+    while !one.empty() { if is_text(one, one.local(p)) { return true }; one = one.parent() }
+    one = n
+    while !one.empty() { if host.its().rolls(one) != 0 { return true }; one = one.parent() }
+    let s = host.win.core.scroll.around(n)
+    while !s.empty() {
+        if host.win.touch.slide.pan_ways(s) != 0 { return true }
+        s = host.win.core.scroll.around(s.parent())
+    }
+    false
+}
+/// The nodes from `under` outward, as a drag from `start` sees them. What drags itself is only asked while that can count.
+fn steps(nodes: [host.Node], start: host.Point, row: host.Node, pressed: bool, finger: bool) -> Vec<host.win.touch.gesture.Step> needs { host.win.All, std.Unsafe } {
+    let all: Vec<host.win.touch.gesture.Step> = []
+    for n in nodes {
+        let scroll = host.win.core.scroll.is_scroll(n)
+        let (x, y) = if scroll { host.win.core.scroll.ways_of(n) } else { (false, false) }
+        all.push(host.win.touch.gesture.Step {
+            scroll,
+            pan: if scroll { host.win.touch.slide.pan_ways(n) } else { 0 },
+            both: x && y,
+            drags: if pressed && !(scroll && finger) { host.win.core.pointer.drag_ways(n, n.local(start)) } else { 0 },
+            rolls: if scroll { 0 } else { host.its().rolls(n) },
+            row: !row.empty() && n == row,
+        })
+    }
+    all
+}
+fn decide(f: Finger) needs { host.win.All, std.Unsafe } {
+    let (dx, dy) = (f.at.x - f.start.x, f.at.y - f.start.y)
+    let way = host.win.touch.gesture.way(dx.to_f64(), dy.to_f64())
+    let under = HAND.get().under.get()
+    let row = if way == host.win.touch.gesture.ACROSS && host.win.touch.gesture.swipes(dx.to_f64(), dy.to_f64()) { host.win.touch.swipe.swipes(under) } else { host.NONE }
+    restless()
+    let nodes: Vec<host.Node> = []
+    let n = under
+    while !n.empty() { nodes.push(n); n = n.parent() }
+    let pressed = HAND.get().pressed
+    let all = steps(nodes[..], f.start, row, pressed, f.kind == host.HAND_FINGER)
+    match host.win.touch.gesture.decide(all[..], dx.to_f64(), dy.to_f64(), pressed, f.kind == host.HAND_FINGER) {
+        .Swipe { at } => {
+            let on = nodes[at].keep()
+            set_does(.Swipes)
+            host.win.core.pointer.press_taken()
+            let still = on.get()
+            if !still.empty() && does() == .Swipes { host.win.touch.swipe.begin(still); host.win.touch.swipe.follow(dx) }
+        },
+        .Roll { at } => {
+            let on = nodes[at].keep()
+            set_does(.Rolls)
+            host.win.core.pointer.press_taken()
+            let still = on.get()
+            if !still.empty() && does() == .Rolls { host.win.touch.roll.begin(still, still.local(f.at)); host.win.touch.roll.by(point(dx, dy)) }
+        },
+        .Scroll { at, ways } => scroll(nodes[at], ways, point(dx, dy)),
+        .Drag => { set_does(.Drags); host.win.core.pointer.hand_drags() },
+        .Nothing => set_does(.Spent),
+    }
+}
+/// It scrolls `n` and those around it that go `ways`, and went `by` so far.
+fn scroll(n: host.Node, ways: u32, by: host.Point) needs { host.win.All, std.Unsafe } {
+    let on = n.keep()
+    set_does(.Scrolls)
+    pan_from(n, ways)
+    host.win.core.pointer.press_taken()
+    let w = HAND.get().window
+    let typing = w.focused()
+    let still = on.get()
+    if !typing.empty() && !still.empty() && host.its().types(typing) && host.win.core.scroll.scrolls(still).dismiss != 0 { w.focus(host.NONE, host.TOLD) }
+    if does() == .Scrolls { pan_by(by) }
+}
+
+// ---- One finger
+
+fn begins(f: Finger, button: u32) needs { host.win.All, std.Unsafe } {
+    let w = HAND.get().window
+    HAND.edit({ mut s => s.does = .Presses; s.pressed = false; s.selects = false; s.button = button })
+    pan_drop()
+    // Menus, overlays that close and open rows hear of it as of the mouse.
+    if passed(if button != 0 { win.WM_RBUTTONDOWN } else { win.WM_LBUTTONDOWN }, if button != 0 { win.MK_RBUTTON } else { win.MK_LBUTTON }, f.at) { set_does(.Passed); return }
+    if HAND.get().count == 0 { return }
+    let under = if f.kind == host.HAND_FINGER { host.win.core.pointer.under_finger(w, f.at) } else { w.under(f.at) }
+    let kept = under.keep()
+    HAND.edit({ mut s => s.under = kept })
+    if under.empty() { under = w.root() }
+    if button == 0 {
+        // One that stops a scroll view, or is on an open row, presses nothing.
+        let rolled = host.win.touch.roll.halt(under)
+        let stopped = host.win.touch.slide.halt(under) || rolled
+        if stopped || host.win.touch.swipe.opened(under) { return }
+    }
+    let waits = button == 0 && may_wait(under, f.at)
+    let n = under
+    while waits && !n.empty() && !host.win.core.scroll.is_scroll(n) {
+        if host.its().drags(n, n.local(f.at)) == 3 { waits = false }
+        n = n.parent()
+    }
+    HAND.edit({ mut s => s.pressed = true })
+    if button == 0 {
+        let t = after_ms(host.win.touch.gesture.rest_ms(!host.win.touch.lift.lifts(under).empty()).to_u32(), 0u32, { _ => rested() })
+        HAND.edit({ mut s => s.rests = t })
+    }
+    if waits && alone(under, f.at) {
+        let t = after_ms(host.win.touch.gesture.WAIT_MS.to_u32(), 0u32, { _ => settled() })
+        HAND.edit({ mut s => s.settles = t })
+    }
+    host.win.core.pointer.hand_down(w, f.at, under, f.kind, button, waits)
+}
+fn moves(f: Finger) needs { host.win.All, std.Unsafe } {
+    let h = HAND.get()
+    let w = h.window
+    if h.does == .Passed { let _ = passed(win.WM_MOUSEMOVE, if h.button != 0 { win.MK_RBUTTON } else { win.MK_LBUTTON }, f.at); return }
+    match host.win.touch.gesture.moved(h.does, h.button != 0, far(f.at, f.start), far(f.at, h.rested), f.kind == host.HAND_PEN) {
+        .Decide => decide(f),
+        .Carry => {
+            if host.win.drop.carry.lifted(w, h.rested) { HAND.edit({ mut s => s.does = .Spent; s.pressed = false }); return }
+            set_does(.Drags)
+            host.win.core.pointer.hand_drags()
+        },
+        // What rests on something with a menu stays where it was.
+        .Stay => if h.does == .Holds { return },
+    }
+    if HAND.get().pressed { host.win.core.pointer.hand_moved(w, f.at, false) }
+}
+fn ends(f: Finger, ms: f64) needs { host.win.All, std.Unsafe } {
+    let w = HAND.get().window
+    restless()
+    let h = HAND.get()
+    HAND.edit({ mut s => s.does = .Nothing; s.pressed = false; s.selects = false })
+    let (sx, sy) = f.speed.now(ms)
+    let fast = point(sx.to_f32(), sy.to_f32())
+    let at = f.at
+    let steady = host.win.touch.gesture.steady((at.x - h.rested.x).to_f64(), (at.y - h.rested.y).to_f64())
+    let touched = !h.pressed && h.does == .Presses
+    let menu = h.does == .Lifts && steady && has_menu(h.under.get())
+    let open = touched && host.win.touch.swipe.opened(h.under.get())
+    let up = host.win.touch.gesture.up(h.does, h.pressed, steady, menu, h.selects, open)
+    if up.passed { let _ = passed(if h.button != 0 { win.WM_RBUTTONUP } else { win.WM_LBUTTONUP }, 0, at); return }
+    if up.cancel {
+        leads(true)
+        cancel_press() // which puts the row back
+        leads(false)
+        release(host.ZERO)
+        let n = h.under.get()
+        if !n.empty() && up.menu { let _ = host.win.core.pointer.ask_menu(n) }
+        return
+    }
+    if up.lifted {
+        leads(true)
+        host.win.core.pointer.hand_moved(w, at, true)
+        leads(false)
+    }
+    if up.swipe { host.win.touch.swipe.let_go(fast.x) }
+    else if up.roll { host.win.touch.roll.end(fast) }
+    else if up.close { host.win.touch.swipe.close(true) }
+    // What it only stopped comes to rest.
+    release(if up.glide { fast } else { host.ZERO })
+    // The menu of what was selected, as the right button asks for it.
+    let n = h.under.get()
+    if !n.empty() && up.select_menu {
+        host.win.core.pointer.hand_down(w, at, n, f.kind, 1, false)
+        host.win.core.pointer.hand_moved(w, at, true)
+        host.win.core.pointer.pen_hovers(NOWHERE, host.ZERO)
+    }
+}
+
+// ---- Two
+
+fn second() needs { host.win.All, std.Unsafe } {
+    let h = HAND.get()
+    let n = host.win.touch.zoom.twisted(h.under.get())
+    if !host.win.touch.gesture.twists(h.does, h.button != 0) || n.empty() { return }
+    let other = host.win.core.pointer.under_finger(h.window, h.fingers[1].at)
+    if other.empty() || !other.is_in(n) { return }
+    restless()
+    let was = does()
+    set_does(.Twists)
+    drop_press()
+    if was == .Swipes { host.win.touch.swipe.let_go(0.0) }
+    if was == .Rolls { host.win.touch.roll.end(host.ZERO) }
+    release(host.ZERO)
+    let n = host.win.touch.zoom.twisted(HAND.get().under.get())
+    if n.empty() { set_does(.Spent); return }
+    let twists = n.keep()
+    HAND.edit({ mut s => s.twists = twists })
+    // Its window may have closed meanwhile.
+    let now = HAND.get()
+    if now.count < 2 { return }
+    host.win.touch.zoom.twist(n, host.P_DOWN, now.fingers[0].at, now.fingers[1].at)
+}
+/// One of the two is lifted: the other goes on moving what zoomed.
+fn one_left(gone: u64, ms: f64) needs { host.win.All, std.Unsafe } {
+    let h = HAND.get()
+    let n = h.twists.get()
+    if !n.empty() { host.win.touch.zoom.twist(n, host.P_UP, h.fingers[0].at, h.fingers[1].at) }
+    if HAND.get().count < 2 { return } // its window closed with that
+    let twisted = HAND.get().twists
+    HAND.edit({ mut s => without(mut s, gone); s.does = .Spent; s.twists = NOBODY })
+    let n = twisted.get()
+    if n.empty() || !host.win.core.scroll.is_scroll(n) || host.win.touch.slide.pan_ways(n) == 0 { return }
+    let on = n.keep()
+    HAND.edit({ mut s =>
+        let f = s.fingers[0]
+        f.start = f.at
+        f.speed = host.win.touch.gesture.speed()
+        f.speed.add(ms, f.at.x.to_f64(), f.at.y.to_f64())
+        s.fingers[0] = f
+        s.under = on
+        s.does = .Scrolls
+    })
+    pan_from(n, 3)
+}
+
+// ---- All of them
+
+fn contact(w: host.Window, id: u32, kind: u32, phase: host.win.touch.gesture.Phase, at: host.Point, ms: f64, button: u32) needs { host.win.All, std.Unsafe } {
+    let h = HAND.get()
+    let p = at
+    // What a finger carries out of the window goes along with it, whatever else goes on.
+    if phase == .Lost { if index_of(h, id) is .Some(i) { p = h.fingers[i].at } }
+    if (if h.count == 0 { phase == .Down } else { h.fingers[0].id == id }) {
+        host.win.drop.carry.finger(w, p, phase != .Up && phase != .Lost, phase == .Lost)
+    }
+    let h = HAND.get()
+    if phase == .Down {
+        if h.count > 0 && h.window != w { return }
+        if index_of(h, id) is .Some(_) { return }
+        if h.count > 1 { return }
+        let f = Finger { id, kind, start: p, at: p }
+        f.speed.add(ms, p.x.to_f64(), p.y.to_f64())
+        HAND.edit({ mut s => s.window = w; s.fingers[s.count] = f; s.count += 1 })
+        if HAND.get().count == 1 { begins(f, button) } else { second() }
+        return
+    }
+    let .Some(i) = index_of(h, id) else { return }
+    if h.window != w { return }
+    if phase == .Lost {
+        give_up()
+        HAND.edit({ mut s => if index_of(s, id) is .Some(k) { without(mut s, k) }; if s.count == 0 { s.does = .Nothing } })
+        return
+    }
+    let was = h.fingers[i].at
+    let still = was.x == p.x && was.y == p.y
+    HAND.edit({ mut s =>
+        let f = s.fingers[i]
+        f.at = p
+        if !still || phase == .Move { f.speed.add(ms, p.x.to_f64(), p.y.to_f64()) }
+        s.fingers[i] = f
+    })
+    if h.does == .Twists {
+        if phase == .Up { one_left(i, ms); return }
+        let now = HAND.get()
+        let n = now.twists.get()
+        if !n.empty() { host.win.touch.zoom.twist(n, host.P_MOVE, now.fingers[0].at, now.fingers[1].at) } else { set_does(.Spent) }
+        return
+    }
+    if i > 0 { if phase == .Up { HAND.edit({ mut s => without(mut s, i) }) }; return }
+    if !still {
+        let before = h.does
+        moves(HAND.get().fingers[0])
+        let now = HAND.get()
+        if now.count == 0 || now.fingers[0].id != id { return }
+        let by = point(p.x - was.x, p.y - was.y)
+        if before == .Scrolls && now.does == .Scrolls { pan_by(by) }
+        else if before == .Rolls && now.does == .Rolls { host.win.touch.roll.by(by) }
+        else if before == .Swipes && now.does == .Swipes { host.win.touch.swipe.follow(by.x) }
+    }
+    if phase != .Up { return }
+    let f = HAND.get().fingers[0]
+    HAND.edit({ mut s => without(mut s, 0) })
+    ends(f, ms)
+    // A second one that did nothing goes on doing so.
+    let now = HAND.get()
+    if now.count > 0 && now.does == .Nothing { set_does(.Spent) }
+}
+
+// ---- What Windows says
+
+/// WM_POINTER* of a window: true when it was a finger's or a pen's, which then goes not to DefWindowProc, as that would make
+/// a mouse of it.
+fn heard(w: host.Window, message: u32, wp: u64, lp: i64, mut result: i64) -> bool needs { host.win.All, std.Unsafe } {
+    if message != win.WM_POINTERDOWN && message != win.WM_POINTERUPDATE && message != win.WM_POINTERUP && message != win.WM_POINTERLEAVE && message != win.WM_POINTERCAPTURECHANGED { return false }
+    if host.C.VeinAskHand(w, message, wp, lp, mut result) { return true }
+    let id = (wp & 0xffff).to_u32()
+    result = 0
+    if message == win.WM_POINTERCAPTURECHANGED {
+        if index_of(HAND.get(), id) is .Some(_) { contact(w, id, 0, .Lost, host.ZERO, host.now(), 0) }
+        return false
+    }
+    let i = win.POINTER_INFO {}
+    if win.GetPointerInfo(id, mut i) == 0 || (i.pointerType != win.PT_TOUCH && i.pointerType != win.PT_PEN) { return false }
+    let pen = i.pointerType == win.PT_PEN
+    let p = w.from_screen(i.ptPixelLocation)
+    let ticks = win.LARGE_INTEGER {}
+    let _ = win.QueryPerformanceFrequency(mut ticks)
+    let ms = host.win.touch.gesture.ms_of(i.PerformanceCount, ticks.QuadPart.to_f64(), i.dwTime)
+    if message == win.WM_POINTERLEAVE { if pen && !touching() { host.win.core.pointer.pen_hovers(NOWHERE, host.ZERO) }; return true }
+    if message == win.WM_POINTERUPDATE && (i.pointerFlags & win.POINTER_FLAG_INCONTACT) == 0 {
+        if !pen || touching() { return true }
+        let (k, ignored) = (w.scale(), 0i64)
+        let at = host.win.core.press.lparam_of(host.win.touch.gesture.pixel(p.x, k), host.win.touch.gesture.pixel(p.y, k))
+        if !host.C.VeinAskMessage(w, win.WM_MOUSEMOVE, 0, at, mut ignored) { host.win.core.pointer.pen_hovers(w, p) }
+        return true
+    }
+    let button: u32 = 0
+    if pen && message == win.WM_POINTERDOWN {
+        let more = win.POINTER_PEN_INFO {}
+        if win.GetPointerPenInfo(id, mut more) != 0 && (more.penFlags & win.PEN_FLAG_BARREL) != 0 { button = 1 }
+    }
+    let phase = host.win.touch.gesture.phase(message == win.WM_POINTERDOWN, message == win.WM_POINTERUP, (i.pointerFlags & win.POINTER_FLAG_CANCELED) != 0)
+    contact(w, id, if pen { host.HAND_PEN } else { host.HAND_FINGER }, phase, p, ms, button)
+    true
+}
+
+/// Something took the press away: a menu that opened, a window that hides.
+fn pointer(phase: u32) needs { host.win.All, std.Unsafe } {
+    let h = HAND.get()
+    if phase != host.P_CANCEL || h.leads || !h.pressed { return }
+    HAND.edit({ mut s => s.pressed = false })
+    restless()
+    HAND.edit({ mut s => s.does = host.win.touch.gesture.taken(s.does) })
+}
+fn closing(w: host.Window) needs { host.win.All, std.Unsafe } {
+    let h = HAND.get()
+    if h.window != w || h.count == 0 { return }
+    give_up()
+    HAND.edit({ mut s => s.fingers = [Finger {}, Finger {}]; s.count = 0; s.does = .Nothing })
+}
+
+/// `finger down 1 100 200`, `finger move 1 100 120`, `finger up 1`: in points of the app's first window. `pen` for a pen.
+fn verb(words: host.Reader, kind: u32) needs { host.win.All, std.Unsafe } {
+    let r = words
+    let w = r.strs()
+    let all = host.windows()
+    if w.len() < 3 || all.len() == 0 { return }
+    let n = host.win.touch.gesture.which(host.win.core.script.int(w[2]))
+    if w.len() > 4 {
+        let p = point(host.win.core.script.float(w[3]), host.win.core.script.float(w[4]))
+        SAID.edit({ mut s => s.last[n] = p })
+    }
+    contact(all[0], 0xFFFF0000 + n.to_u32(), kind, host.win.touch.gesture.said(w[1]), SAID.get().last[n], host.now(), 0)
+}
+
+pub fn load() needs { host.win.All, std.Unsafe } {
+    host.C.VeinHookMessage({ w, message, wp, lp, mut result => heard(w, message, wp, lp, mut result) })
+    host.C.VeinHookPointer({ _, phase, move _, _ => pointer(phase) })
+    host.C.VeinHookClosing({ w => closing(w) })
+    host.on_verb("finger", { move w => verb(w, host.HAND_FINGER) })
+    host.on_verb("pen", { move w => verb(w, host.HAND_PEN) })
+}

@@ -1,5 +1,6 @@
-/// The focus on Windows without asking Windows: how it came and whether it shows, what a focus facet is told, the
-/// order Tab goes in over the stops in a list, and what it lights on the way.
+/// The keyboard focus on Windows. First without asking Windows: how it came and whether it shows, what a focus facet is
+/// told, the order Tab goes in over the stops in a list, and what it lights on the way. Then which node has it in each
+/// window, facets 3 and 641, traps and Tab over the tree, and what the rest of the host asks of it through host.h and core.h.
 namespace host.win.core.focus
 
 /// How the focus came: by the app or a click, or by Tab and Shift+Tab (host.h's `Focused`).
@@ -60,3 +61,388 @@ pub fn wants(was: bool, now: bool) -> bool { now && !was }
 /// Whether a trap that went gives the focus back to what it took it from: unless the focus is elsewhere by now, in
 /// another window than the trap's while that one had no keyboard, or on another node.
 pub fn gives_back(same_window: bool, was_key: bool, elsewhere: bool) -> bool { (same_window || was_key) && !elsewhere }
+
+/// The `how` of host.h's `Focused` as a number: 0 told, 1 clicked, 2 next, 3 previous.
+pub fn How.code(h: How) -> u32 { match h { .Told => 0, .Clicked => 1, .Next => 2, .Previous => 3 } }
+pub fn how_of(code: u32) -> How { if code == 1 { .Clicked } else if code == 2 { .Next } else if code == 3 { .Previous } else { .Told } }
+
+// ---- The focus on Windows: which node has it, and Tab
+
+/// Facet 3: a stop for Tab, whether it takes the focus when it comes, and whether it keeps Tab inside. `back` is what had the
+/// focus when a trap came, then what the traps around that one took it from; `window` the trap's, from when it is in.
+@derive(Copy) struct Stop { stop: bool, automatic: bool, trap: bool, back: win.List<host.Ref>, window: win.HWND }
+const STOP: host.Side<Stop> = host.side("host.win.core.focus.stop")
+/// Facet 641: `S_WITHIN` shows on it, and it hears event 7301 when it asks to.
+@derive(Copy) struct Lights { asks: bool }
+const LIGHTS: host.Side<Lights> = host.side("host.win.core.focus.within")
+
+/// A trap that went, and where it gives the focus back to once the batch is in.
+@derive(Copy) struct Restore { window: win.HWND, key: bool, back: win.List<host.Ref> }
+/// `keys`: the focus was moved by the keyboard last, so that it shows.
+@derive(Copy) struct Focus { keys: bool, restores: win.List<Restore> }
+const FOCUS: win.Fixed<Focus> = win.fixed("host.win.core.focus")
+
+pub fn load() needs { host.win.All, std.Unsafe } {
+    host.on_facet(3, { _, n, move bytes => stop_told(n, bytes) })
+    host.on_facet(641, { _, n, move bytes => lights_told(n, bytes) })
+    host.on_call("tab", { _, move args => tab_asked(args) })
+    host.on_call("blur", { _, move args => blur_asked() })
+}
+
+/// Sets or clears `S_…` bits, and draws it again when that changed something.
+pub fn put_state(n: host.Node, bits: u32, on: bool) needs { host.win.All, std.Unsafe } {
+    if n.empty() { return }
+    let was = n.state()
+    let to = if on { was | bits } else { was & ~bits }
+    if to == was { return }
+    n.set_state(to)
+    n.redraw()
+}
+/// Whether the focus shows: it was moved by the keyboard last.
+pub fn by_keys() -> bool needs { host.win.All, std.Unsafe } { FOCUS.get().keys }
+/// A key pressed something: the focus shows from here on.
+pub fn keys_used() needs { host.win.All, std.Unsafe } { FOCUS.edit({ mut f => f.keys = true }) }
+
+/// A click: the focus does not show any more.
+pub fn clicked() needs { host.win.All, std.Unsafe } {
+    if !by_keys() { return }
+    FOCUS.edit({ mut f => f.keys = false })
+    for w in host.windows() { put_state(w.focused(), host.S_FOCUSED, false) }
+}
+/// It takes the keyboard: by itself, or because Blood gave it a focus facet.
+pub fn can_focus(n: host.Node) -> bool needs { host.win.All, std.Unsafe } { !n.empty() && (host.its().focusable(n) || STOP.on(n)) }
+/// A press on a row in it gives it the focus: a list that has it for all of its rows. A long list scrolls itself: it has the
+/// focus, and its content the role.
+pub fn takes_rows(n: host.Node, w: host.Window) -> bool needs { host.win.All, std.Unsafe } {
+    let role = n.role()
+    if host.win.core.scroll.is_scroll(n) && role == 0 {
+        for c in host.its().inside(n).children() { if c.role() != 0 { role = c.role(); break } }
+    }
+    if !row_role(role) { return false }
+    let now = w.focused()
+    now.empty() || now == n || !now.is_in(n)
+}
+
+/// The node and those around it, the innermost first.
+fn outwards(n: host.Node) -> Vec<host.Node> needs { host.win.All } {
+    let all: Vec<host.Node> = []
+    let at = n
+    while !at.empty() { all.push(at); at = at.outward() }
+    all
+}
+fn ids(all: [host.Node]) -> Vec<u64> needs { std.Unsafe } {
+    let out: Vec<u64> = []
+    for n in all { out.push(n.id()) }
+    out
+}
+/// `S_WITHIN` on what is around the focus, as it moves from `was` to `now`.
+fn light_within(was: host.Node, now: host.Node) needs { host.win.All, std.Unsafe } {
+    let (old, new) = (outwards(was), outwards(now))
+    let w = within(ids(old[..])[..], ids(new[..])[..])
+    for id in w.off { for n in old { if n.id() == id { turn(n, false) } } }
+    for id in w.on { for n in new { if n.id() == id { turn(n, true) } } }
+}
+fn turn(n: host.Node, on: bool) needs { host.win.All, std.Unsafe } {
+    let lights = LIGHTS.find(n)
+    if host.win.core.node.has_looks(n) || !(lights is .None) { put_state(n, host.S_WITHIN, on) }
+    if lights is .Some(l) { if l.asks { n.emit(7301, if on { 1.0 } else { 0.0 }, []) } }
+}
+
+/// Blood may name what is around a field: the first in it that takes the keyboard.
+fn first_focusable(n: host.Node) -> host.Node needs { host.win.All, std.Unsafe } {
+    let all: Vec<host.Node> = [n]
+    let i: u64 = 0
+    while i < all.len() {
+        let one = all[i]
+        i += 1
+        if one.hidden() { continue }
+        if can_focus(one) { return one }
+        for c in host.its().inside(one).children() { all.push(c) }
+    }
+    host.NONE
+}
+/// Gives the keyboard to `n` in `w`; none for none.
+pub fn set_focus(w: host.Window, to_be: host.Node, how: How) needs { host.win.All, std.Unsafe } {
+    let n = to_be
+    if !n.empty() && !n.live() { return }
+    if !n.empty() && !can_focus(n) {
+        n = first_focusable(n)
+        if n.empty() { return }
+    }
+    let keys = how.keys()
+    FOCUS.edit({ mut f => f.keys = shows(f.keys, how) })
+    // The window first: a node may hand the keyboard on to a window of its own.
+    if !n.empty() && win.GetFocus() != w.hwnd() && !host.C.VeinScripted() { let _ = win.SetFocus(w.hwnd()) }
+    let was = w.focused()
+    if was == n {
+        put_state(n, host.S_FOCUSED, by_keys())
+        if !n.empty() && keys { host.its().focus(n, true, how.code()) }
+        return
+    }
+    host.win.core.keys.let_go_press()
+    host.C.VeinWinSetFocused(w, n)
+    host.C.VeinToldFocused(w)
+    let (to, left) = (n.keep(), was.keep())
+    light_within(was, n)
+    // With each of these the app may take it away.
+    let gone = left.get()
+    if !gone.empty() { put_state(gone, host.S_FOCUSED, false); host.its().focus(gone, false, how.code()) }
+    gone = left.get()
+    if !gone.empty() && STOP.on(gone) { gone.emit(1, told(false, how).to_f32(), []) }
+    let now = to.get()
+    if now.empty() || w.focused() != now { return }
+    put_state(now, host.S_FOCUSED, by_keys())
+    host.its().focus(now, true, how.code())
+    if STOP.on(now) { now.emit(1, told(true, how).to_f32(), []) }
+    if keys {
+        let still = to.get()
+        if !still.empty() { host.win.core.scroll.into_view(still) }
+    }
+}
+/// The window got or lost the keyboard.
+pub fn window_focus(w: host.Window, on: bool) needs { host.win.All, std.Unsafe } {
+    if w.active() == on { return }
+    host.C.VeinWinSetKey(w, on)
+    // The pointer stays where it is: a menu that takes the keyboard does not take it from what it opened from.
+    if !on { host.win.core.keys.release(); host.win.core.pointer.cancel_press_in(w) }
+    host.C.VeinToldFocused(w)
+    let n = w.focused()
+    if n.empty() { return }
+    put_state(n, host.S_FOCUSED, on && by_keys())
+    host.its().focus(n, on, How.Told.code())
+}
+/// `n` hides, or leaves for good (`left`): what has the focus in it loses it.
+pub fn focus_gone(n: host.Node, left: bool) needs { host.win.All, std.Unsafe } {
+    if n.empty() { return }
+    // Hearing of it, a part may close a panel.
+    for w in host.windows() {
+        let f = w.focused()
+        if f.empty() || !f.is_in(n) { continue }
+        if n.hidden() { set_focus(w, host.NONE, .Told); continue }
+        // It leaves for good, and nobody is there to hear of it but what is around it.
+        host.win.core.keys.forget_press(f)
+        light_within(f, n.outward())
+        host.its().focus(f, false, How.Told.code())
+        host.C.VeinWinSetFocused(w, host.NONE)
+        host.C.VeinToldFocused(w)
+    }
+    if left { stop_gone(n) }
+}
+/// A trap that goes gives the focus back to where it took it from, once the batch is in.
+fn stop_gone(n: host.Node) needs { host.win.All, std.Unsafe } {
+    let .Some(s) = STOP.find(n) else { return }
+    if !s.trap || s.window.raw == 0 { return }
+    let w = host.window_of(s.window)
+    let key = !w.empty() && w.active()
+    FOCUS.edit({ mut f => f.restores.push(Restore { window: s.window, key, back: s.back }) })
+}
+/// `n`, or what it is in, is on its way out: the keyboard goes to where a trap for Tab took it from now, not when that is over.
+pub fn focus_leaves(n: host.Node) needs { host.win.All, std.Unsafe } {
+    focus_gone(n, false)
+    if n.empty() { return }
+    let .Some(s) = STOP.find(n) else { return }
+    if !s.trap { return }
+    stop_gone(n)
+    STOP.edit(n, { mut s => s.trap = false; s.window = win.HWND { raw: 0 } })
+}
+/// What traps that went took the focus from, read out of the state before it lets go of them.
+struct Back { window: win.HWND, key: bool, back: Vec<host.Ref> }
+/// The batch is in: traps that went give the focus back.
+pub fn focus_committed() needs { host.win.All, std.Unsafe } {
+    let list = FOCUS.get().restores
+    if list.len() == 0 { return }
+    let all: Vec<Back> = []
+    for i in 0..list.len() {
+        let r = list.get(i)
+        let back: Vec<host.Ref> = []
+        for j in 0..r.back.len() { back.push(r.back.get(j)) }
+        all.push(Back { window: r.window, key: r.key, back })
+    }
+    FOCUS.edit({ mut f => f.restores = win.List.new() })
+    for r in all {
+        let n = host.NONE
+        for one in r.back {
+            let c = one.get()
+            if !c.empty() && !c.leaving() { n = c; break }
+        }
+        let w = if n.empty() { host.Window { raw: 0 } } else { n.window() }
+        if w.empty() { continue }
+        // Unless it is somewhere else by now.
+        let now = w.focused()
+        if !gives_back(w.hwnd() == r.window, r.key, !now.empty() && now != n) { continue }
+        set_focus(w, n, .Told)
+    }
+}
+
+fn trap_of(n: host.Node) -> bool needs { host.win.All, std.Unsafe } { match STOP.find(n) { .Some(s) => s.trap, .None => false } }
+fn traps(n: host.Node) -> bool needs { host.win.All, std.Unsafe } { (n.floats() & host.FLOATS_MODAL) != 0 || trap_of(n) }
+/// The roots of what is open on a node, in the order it opened.
+fn plates(n: host.Node) -> Vec<host.Node> needs { host.win.All, std.Unsafe } {
+    let count: u32 = 0
+    let at = host.C.VeinAskPlates(n, mut count)
+    let all: Vec<host.Node> = []
+    for i in 0..count.to_u64() { all.push(host.Node { raw: win.nth<u64>(at, i) }) }
+    all
+}
+/// The stops in the order of the tree, and what floats after the node it is open on. A root of that is in the list too: Tab goes
+/// on from it while nothing in it has the focus.
+fn collect(n: host.Node, mut all: Vec<host.Node>, root: bool) needs { host.win.All, std.Unsafe } {
+    let floats = n.floats() != 0
+    if skipped(n.hidden(), n.leaving(), floats, root) { return }
+    let s = STOP.find(n)
+    let facet = !(s is .None)
+    let stop = match s { .Some(one) => one.stop, .None => false }
+    if listed(floats, facet, stop, !floats && !facet && host.its().focusable(n)) { all.push(n) }
+    // A window's toolbar is over its content in more than one way.
+    let bar = if n.host().empty() { host.NONE } else { host.C.VeinWindowToolbar(n.host()) }
+    if !bar.empty() { collect(bar, mut all, false) }
+    for c in host.win.core.scroll.reading(n) { if c != bar { collect(c, mut all, false) } }
+    for plate in plates(n) { collect(plate, mut all, true) }
+}
+/// A trap that is there keeps Tab inside, also before the focus came to it; the last in the tree is on top.
+fn trap_in(n: host.Node) -> host.Node needs { host.win.All, std.Unsafe } {
+    if n.empty() || n.hidden() || n.leaving() { return host.NONE }
+    let all = host.its().inside(n).children()
+    let i = all.len()
+    while i > 0 {
+        i -= 1
+        let t = trap_in(all[i])
+        if !t.empty() { return t }
+    }
+    if trap_of(n) { n } else { host.NONE }
+}
+fn plate_in(n: host.Node) -> host.Node needs { host.win.All, std.Unsafe } {
+    if n.empty() { return host.NONE }
+    if n.floats() != 0 { return n }
+    for c in n.children() {
+        let p = plate_in(c)
+        if !p.empty() { return p }
+    }
+    host.NONE
+}
+/// Tab or Shift+Tab from `from` in `w`: true when it was used.
+pub fn move_focus(w: host.Window, start: host.Node, forward: bool) -> bool needs { host.win.All, std.Unsafe } {
+    let over = host.C.VeinHostOf(w)
+    let home = if over.empty() { w } else { over }
+    let stage = host.C.VeinAskStage(w)
+    let (from, root) = (start, host.NONE)
+    if from.empty() {
+        root = trap_in(if !stage.empty() && stage.window() == w { stage } else { w.root() })
+        if w.panel() { from = plate_in(w.root()) }
+    }
+    let at = from
+    while !at.empty() && root.empty() { if traps(at) { root = at } else { at = at.outward() } }
+    if !stage.empty() && !(!root.empty() && root.is_in(stage)) { root = stage }
+    if root.empty() { root = home.root() }
+    if root.empty() { return false }
+    let all: Vec<host.Node> = []
+    collect(root, mut all, true)
+    let found: Option<u64> = .None
+    for i in 0..all.len() { if !from.empty() && all[i] == from { found = .Some(i); break } }
+    // From one that is no stop itself Tab goes to the first one in it.
+    let first_inside: Option<u64> = .None
+    if found is .None && !from.empty() { for j in 0..all.len() { if all[j].is_in(from) { first_inside = .Some(j); break } } }
+    for i in order(all.len(), found, first_inside, forward) {
+        let to = all[i]
+        let stop = match STOP.find(to) { .Some(s) => s.stop, .None => false }
+        if !takes(to.floats() != 0, stop) { continue }
+        let into = to.window()
+        if into.empty() || into.hwnd().raw == 0 { continue }
+        let goes = to.keep()
+        // Going into a panel, its window keeps the focus for when that closes; one that is left forgets it.
+        if into != w && !to.is_in(w.root()) { set_focus(w, host.NONE, .Told) }
+        let still = goes.get()
+        if !still.empty() { set_focus(into, still, if forward { .Next } else { .Previous }) }
+        return true
+    }
+    kept(!stage.empty(), trap_of(root))
+}
+/// Moves the focus to the next stop of Tab after (before) `from`; none for the window that has the keyboard.
+pub fn focus_next(from: host.Node, forward: bool) needs { host.win.All, std.Unsafe } {
+    let w = if from.empty() { host.Window { raw: 0 } } else { from.window() }
+    if from.empty() { for one in host.windows() { if one.active() { w = one } } }
+    if w.empty() && from.empty() { w = host.front() }
+    if !w.empty() { let _ = move_focus(w, if from.empty() { w.focused() } else { from }, forward) }
+}
+
+// ---- What Blood says: facets 3 and 641, the calls "tab" and "blur"
+
+/// What facet 3 asks once the batch is in.
+@derive(Copy) struct Wanted { node: host.Ref, wants: bool, traps: bool }
+fn stop_told(n: host.Node, bytes: host.Reader) needs { host.win.All, std.Unsafe } {
+    if n.empty() { return }
+    if !bytes.has() {
+        if !STOP.on(n) { return }
+        stop_gone(n)
+        STOP.drop(n)
+        let w = n.window()
+        if !w.empty() && w.focused() == n && !host.its().focusable(n) { set_focus(w, host.NONE, .Told) }
+        return
+    }
+    let r = bytes
+    let (stop, automatic, trap) = (r.flag(), r.flag(), r.flag())
+    let (was, trapped) = match STOP.find(n) { .Some(s) => (s.automatic, s.trap), .None => (false, false) }
+    STOP.edit(n, { mut s => s.stop = stop; s.automatic = automatic; s.trap = trap })
+    let a = Wanted { node: n.keep(), wants: wants(was, automatic), traps: wants(trapped, trap) }
+    if a.wants || a.traps { host.after_commit(a, { a => stop_in(a) }) }
+}
+fn stop_in(a: Wanted) needs { host.win.All, std.Unsafe } {
+    let n = a.node.get()
+    let w = if n.empty() { host.Window { raw: 0 } } else { n.window() }
+    if w.empty() { return }
+    let .Some(s) = STOP.find(n) else { return }
+    if a.traps && s.window.raw == 0 {
+        let hwnd = w.hwnd()
+        STOP.edit(n, { mut s => s.window = hwnd })
+        // It may have opened in a panel, from what has the focus under that.
+        let f = w.focused()
+        let over = w.owner()
+        while f.empty() && !over.empty() { f = over.focused(); over = over.owner() }
+        if !f.empty() && !f.is_in(n) {
+            let back = win.List.new<host.Ref>()
+            back.push(f.keep())
+            let t = f.outward()
+            while !t.empty() {
+                if STOP.find(t) is .Some(o) {
+                    if o.trap {
+                        for i in 0..o.back.len() { back.push(o.back.get(i)) }
+                        break
+                    }
+                }
+                t = t.outward()
+            }
+            STOP.edit(n, { mut s => s.back = back })
+        }
+    }
+    if a.wants { set_focus(w, n, .Told) }
+}
+fn lights_told(n: host.Node, bytes: host.Reader) needs { host.win.All, std.Unsafe } {
+    if n.empty() { return }
+    let r = bytes
+    let asks = r.flag()
+    LIGHTS.edit(n, { mut l => l.asks = asks })
+}
+fn tab_asked(args: host.Reader) needs { host.win.All, std.Unsafe } {
+    let r = args
+    host.after_commit(r.flag(), { back => tab_later(back) })
+}
+fn tab_later(back: bool) needs { host.win.All, std.Unsafe } { host.later(back, { back => tabbed(back) }) }
+fn tabbed(back: bool) needs { host.win.All, std.Unsafe } { focus_next(host.NONE, !back) }
+fn blur_asked() needs { host.win.All, std.Unsafe } { host.after_commit(0u32, { _ => blur_later() }) }
+fn blur_later() needs { host.win.All, std.Unsafe } { host.soon({ => blurred() }) }
+fn blurred() needs { host.win.All, std.Unsafe } {
+    let w = host.front()
+    if !w.empty() { set_focus(w, host.NONE, .Told) }
+}
+
+// ---- What C++ calls
+
+@export("VeinSetFocus") pub fn c_set(w: host.Window, n: host.Node, how: u32) { provide { std.Unsafe } { provide { host.win.All } { set_focus(w, n, how_of(how)) } } }
+@export("VeinWindowKeyboard") pub fn c_keyboard(w: host.Window, on: bool) { provide { std.Unsafe } { provide { host.win.All } { window_focus(w, on) } } }
+@export("VeinFocusGone") pub fn c_gone(n: host.Node, left: bool) { provide { std.Unsafe } { provide { host.win.All } { focus_gone(n, left) } } }
+@export("VeinFocusLeaves") pub fn c_leaves(n: host.Node) { provide { std.Unsafe } { provide { host.win.All } { focus_leaves(n) } } }
+@export("VeinFocusCommitted") pub fn c_committed() { provide { std.Unsafe } { provide { host.win.All } { focus_committed() } } }
+@export("VeinTakesRows") pub fn c_rows(n: host.Node, w: host.Window) -> bool { provide { std.Unsafe } { provide { host.win.All } { takes_rows(n, w) } } }
+@export("VeinClicked") pub fn c_clicked() { provide { std.Unsafe } { provide { host.win.All } { clicked() } } }
+@export("VeinCanFocus") pub fn c_can(n: host.Node) -> bool { provide { std.Unsafe } { provide { host.win.All } { can_focus(n) } } }
+@export("VeinFocusNext") pub fn c_next(from: host.Node, forward: bool) { provide { std.Unsafe } { provide { host.win.All } { focus_next(from, forward) } } }

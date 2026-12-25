@@ -1,0 +1,80 @@
+/// The threads that read and decode pictures: one for each processor but one, 2 to 6, made when there is more to do than idle ones,
+/// and kept for good. The urgent jobs, of pictures on the screen, go first. Each thread has a COM apartment of many threads, a priority
+/// below the normal one, and 8 MB of stack, as drawing an SVG goes deep. From any thread.
+namespace host.win.picture.workers
+
+/// A job: the code of a `win.Code.LPTHREAD_START_ROUTINE` and what it is given, which it lets go of.
+@derive(Copy) struct Job { code: u64, box: u64 }
+@derive(Copy) struct Pool {
+    urgent: win.List<Job>, others: win.List<Job>,
+    /// Threads that wait, threads there are, and the most there may be; 0 before the first job.
+    idle: u64, threads: u64, most: u64,
+    /// Counts the jobs that wait.
+    ready: win.HANDLE,
+}
+const POOL: win.Fixed<Pool> = win.fixed("host.win.picture.workers")
+const LINE: win.Lock = win.lock("host.win.picture.workers")
+
+/// Runs `f` with `state` on a worker, `urgent` ones before the others.
+@inline pub fn run<T: std.Copy>(urgent: bool, move state: T, f: (T) -> ()) needs { host.win.All, std.Unsafe } {
+    add(urgent, win.Code.LPTHREAD_START_ROUTINE({ box => { f(win.unboxed<T>(win.IUnknown { raw: box })); win.let_loose(box); 0 } }), win.boxed(move state).give())
+}
+
+/// What `run` does: `code` is given `box` on a worker, and lets go of it.
+pub fn add(urgent: bool, code: u64, box: u64) needs { host.win.All, std.Unsafe } {
+    let most = host.win.picture.load.workers(processors())
+    let more = LINE.with({ => queued(urgent, Job { code, box }, most) })
+    if more { host.thread("vein.pictures", host.win.picture.load.WORKER_STACK, 0u64, { _ => labor() }) }
+    let _ = win.ReleaseSemaphore(POOL.get().ready, 1, 0)
+}
+
+/// Puts it in its line; whether one more thread is wanted for it.
+fn queued(urgent: bool, job: Job, most: u64) -> bool needs { host.win.All, std.Unsafe } {
+    POOL.edit({ mut p => line_up(mut p, urgent, job, most) })
+}
+fn line_up(mut p: Pool, urgent: bool, job: Job, most: u64) -> bool needs { host.win.All, std.Unsafe } {
+    if p.most == 0 {
+        p.most = most
+        p.ready = win.CreateSemaphoreW(0, 0, 0x7FFFFFFF, win.no_text())
+    }
+    if urgent { p.urgent.push(job) } else { p.others.push(job) }
+    let wanted = p.idle < p.urgent.len() + p.others.len() && p.threads < p.most
+    if wanted { p.threads += 1 }
+    wanted
+}
+
+fn labor() needs { host.win.All, std.Unsafe } {
+    // For good: what a codec keeps for the thread goes with the process.
+    let _ = win.CoInitializeEx(0, win.COINIT_MULTITHREADED | win.COINIT_DISABLE_OLE1DDE)
+    let _ = win.SetThreadPriority(win.GetCurrentThread(), win.THREAD_PRIORITY_BELOW_NORMAL)
+    let ready = POOL.get().ready
+    loop {
+        LINE.with({ => waits() })
+        if win.WaitForSingleObject(ready, 0) != win.WAIT_OBJECT_0 {
+            // Nothing in line: what the pictures took is not held on to meanwhile.
+            win.give_back()
+            if win.WaitForSingleObject(ready, win.INFINITE) != win.WAIT_OBJECT_0 { break }
+        }
+        let job = LINE.with({ => taken() })
+        if job.code != 0 { win.Rt.run(job.code, job.box) }
+    }
+}
+
+fn waits() needs { host.win.All, std.Unsafe } { POOL.edit({ mut p => p.idle += 1 }) }
+fn taken() -> Job needs { host.win.All, std.Unsafe } { POOL.edit({ mut p => next(mut p) }) }
+
+/// The first urgent one, else the first other one; the count of the semaphore says there is one.
+fn next(mut p: Pool) -> Job needs { host.win.All, std.Unsafe } {
+    p.idle -= 1
+    let from = if p.urgent.len() > 0 { p.urgent } else { p.others }
+    if from.len() == 0 { return Job { code: 0, box: 0 } }
+    let job = from.get(0)
+    from.remove(0)
+    job
+}
+
+fn processors() -> u64 needs { host.win.All, std.Unsafe } {
+    let i = win.SYSTEM_INFO {}
+    win.GetSystemInfo(mut i)
+    i.dwNumberOfProcessors.to_u64()
+}
