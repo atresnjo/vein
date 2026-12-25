@@ -3,6 +3,7 @@
 #include "blood.h"
 #include "inside.h"
 #include <d2d1_1helper.h>
+#include <atomic>
 
 namespace vein {
 using pics::Pixels;
@@ -22,6 +23,88 @@ extern "C" uint8_t *VeinPixelsBits(const Pixels *p, uint32_t *w, uint32_t *h) {
 
 extern "C" uint64_t VeinPicFrames(const Pic *p) { return p->frames.size(); }
 extern "C" const Pixels *VeinPicFrame(const Pic *p, uint64_t i) { return i < p->frames.size() ? p->frames[i].get() : nullptr; }
+
+namespace {
+/// One decoded picture, held for Blood.
+struct HeldPic final : IUnknown {
+    explicit HeldPic(pics::PicRef p) : pic(std::move(p)) {}
+    pics::PicRef pic;
+    std::atomic<ULONG> count{1};
+    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID id, void **out) override {
+        *out = id == __uuidof(IUnknown) ? this : nullptr;
+        if (!*out) return E_NOINTERFACE;
+        AddRef();
+        return S_OK;
+    }
+    ULONG STDMETHODCALLTYPE AddRef() override { return ++count; }
+    ULONG STDMETHODCALLTYPE Release() override { const ULONG left = --count; if (!left) delete this; return left; }
+};
+/// A load under way, called off when it goes.
+struct HeldLoad final : IUnknown {
+    pics::Load load;
+    std::atomic<ULONG> count{1};
+    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID id, void **out) override {
+        *out = id == __uuidof(IUnknown) ? this : nullptr;
+        if (!*out) return E_NOINTERFACE;
+        AddRef();
+        return S_OK;
+    }
+    ULONG STDMETHODCALLTYPE AddRef() override { return ++count; }
+    ULONG STDMETHODCALLTYPE Release() override { const ULONG left = --count; if (!left) delete this; return left; }
+};
+const pics::PicRef *picOf(IUnknown *p) { return p ? &static_cast<HeldPic *>(p)->pic : nullptr; }
+IUnknown *hold(pics::PicRef p) { return p ? new (std::nothrow) HeldPic(std::move(p)) : nullptr; }
+pics::Source sourceOf(const uint8_t *source, uint64_t length) { Reader r{source, source + length}; return pics::readSource(r); }
+pics::Want wantOf(plain::Size px, uint32_t fit, float blur, uint32_t page, bool frames, float screen) {
+    pics::Want w;
+    w.px = {px.w, px.h};
+    w.fit = fit;
+    w.blur = blur;
+    w.page = page;
+    w.frames = frames;
+    w.screen = screen;
+    return w;
+}
+}
+
+extern "C" IUnknown *VeinPicCached(const uint8_t *source, uint64_t length, plain::Size px, uint32_t fit, float blur, uint32_t page, bool frames, float screen) {
+    const pics::Source src = sourceOf(source, length);
+    return src ? hold(pics::cached(src, wantOf(px, fit, blur, page, frames, screen))) : nullptr;
+}
+extern "C" IUnknown *VeinPicAtOnce(const uint8_t *source, uint64_t length, plain::Size px, uint32_t fit, float blur, uint32_t page, bool frames, float screen) {
+    const pics::Source src = sourceOf(source, length);
+    return src ? hold(pics::atOnce(src, wantOf(px, fit, blur, page, frames, screen))) : nullptr;
+}
+extern "C" IUnknown *VeinPicLoad(const uint8_t *source, uint64_t length, plain::Size px, uint32_t fit, float blur, uint32_t page, bool frames, float screen, bool urgent,
+                                 void (*got)(IUnknown *data, IUnknown *pic, plain::Reader error), IUnknown *data) {
+    auto *l = new (std::nothrow) HeldLoad;
+    if (!l) return nullptr;
+    Com<IUnknown> keep(data);
+    l->load = pics::load(sourceOf(source, length), wantOf(px, fit, blur, page, frames, screen), urgent, [got, keep](pics::PicRef pic, const std::string &error) {
+        Com<IUnknown> held;
+        held.Attach(hold(std::move(pic)));
+        got(keep.Get(), held.Get(), {reinterpret_cast<const uint8_t *>(error.data()), reinterpret_cast<const uint8_t *>(error.data()) + error.size()});
+    });
+    return l;
+}
+extern "C" plain::Size VeinPicPixels(IUnknown *pic) { auto *p = picOf(pic); return p && *p ? plain::of((*p)->pixels) : plain::Size{0, 0}; }
+extern "C" plain::Size VeinPicPoints(IUnknown *pic) { auto *p = picOf(pic); return p && *p ? plain::of((*p)->points()) : plain::Size{0, 0}; }
+extern "C" uint64_t VeinPicCost(IUnknown *pic) { auto *p = picOf(pic); return p && *p ? (*p)->cost() : 0; }
+extern "C" bool VeinPicAlone(IUnknown *pic) { return pic && static_cast<HeldPic *>(pic)->count == 1 && static_cast<HeldPic *>(pic)->pic.use_count() == 1; }
+extern "C" uint64_t VeinPicFrameAt(IUnknown *pic, double seconds) { auto *p = picOf(pic); return p && *p ? (*p)->frameAt(seconds) : 0; }
+extern "C" const Pic *VeinPicOf(IUnknown *pic) { auto *p = picOf(pic); return p ? p->get() : nullptr; }
+extern "C" void VeinPicDraw(IUnknown *pic, ID2D1DeviceContext *dc, uint64_t frame, plain::Rect to, float opacity) {
+    auto *p = picOf(pic);
+    ID2D1Bitmap1 *b = p && *p && dc ? (*p)->bitmap(size_t(frame)) : nullptr;
+    if (!b) return;
+    const D2D1_RECT_F box{to.x, to.y, to.x + to.w, to.y + to.h};
+    dc->DrawBitmap(b, &box, opacity, D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC);
+}
+extern "C" uint32_t VeinPicEdition() { return pics::edition(); }
+extern "C" void VeinPicOnAgain(void (*again)(IUnknown *data), IUnknown *data) {
+    Com<IUnknown> keep(data);
+    pics::onAgain([again, keep] { again(keep.Get()); }); // for as long as the app runs
+}
 
 extern "C" Draw *VeinPictureDraw(ID2D1DeviceContext *dc, float scale) { return new (std::nothrow) Draw{dc, nullptr, scale, 1, D2D1::Matrix3x2F::Identity(), true}; }
 extern "C" void VeinPictureDrawFree(Draw *d) { delete d; }

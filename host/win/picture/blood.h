@@ -27,6 +27,38 @@ void VeinPicturePaint(Draw *d, const void *paint);
 void VeinPictureRun(const void *run);
 
 
+/// Pictures by their source, for Blood: an object that holds one decoded picture, which the caller releases. `source` is what
+/// `put_src` of vein/image.blood writes; `px` the box in pixels as `fit.bucket` gives it, 0, 0 for its own size; `fit`, `blur`,
+/// `page`, `frames` and `screen` as `fit.Want` has them. For the main thread.
+/// The one in memory already, or null.
+IUnknown *VeinPicCached(const uint8_t *source, uint64_t length, plain::Size px, uint32_t fit, float blur, uint32_t page, bool frames, float screen);
+/// The same, and one that needs no download is read and decoded at once, for a drawing that cannot wait. Null for one of the
+/// web that is not here yet.
+IUnknown *VeinPicAtOnce(const uint8_t *source, uint64_t length, plain::Size px, uint32_t fit, float blur, uint32_t page, bool frames, float screen);
+/// Loads it off the main thread, together with others who want the same; `urgent` ones, which are on the screen, go first.
+/// `got` hears once, later, on the main thread: the picture, or null and why. It holds nothing of `pic`: `win.own` it to keep
+/// it. The load is called off when what this answers is released, and `got` is not called then; `data` is held until one of
+/// the two.
+IUnknown *VeinPicLoad(const uint8_t *source, uint64_t length, plain::Size px, uint32_t fit, float blur, uint32_t page, bool frames, float screen, bool urgent,
+                      void (*got)(IUnknown *data, IUnknown *pic, plain::Reader error), IUnknown *data);
+/// Its own size, in pixels and in points; the bytes of its frames.
+plain::Size VeinPicPixels(IUnknown *pic);
+plain::Size VeinPicPoints(IUnknown *pic);
+uint64_t VeinPicCost(IUnknown *pic);
+/// Whether nothing holds the picture but this object, and nothing holds the object but its one reference: no cache and no
+/// one else.
+bool VeinPicAlone(IUnknown *pic);
+/// The frame to show so many seconds after it began, 0 for a still one.
+uint64_t VeinPicFrameAt(IUnknown *pic, double seconds);
+/// What `VeinPicFrames` and `VeinPicFrame` read.
+const pics::Pic *VeinPicOf(IUnknown *pic);
+/// Draws a frame stretched into `to`, as `fit.placed` gives it, with the transform `dc` has. Nothing while it has no bitmap.
+void VeinPicDraw(IUnknown *pic, ID2D1DeviceContext *dc, uint64_t frame, plain::Rect to, float opacity);
+/// Grows when a site has other headers: what came from the web is asked for again. `again` hears it then, on the main thread,
+/// for as long as the app runs, and `data` is held as long.
+uint32_t VeinPicEdition();
+void VeinPicOnAgain(void (*again)(IUnknown *data), IUnknown *data);
+
 /// Pixels as they go through Blood to svg.blood: who gets one frees it.
 struct HeldPixels;
 /// What `draw` draws with an `Easel`, `w` by `h` pixels; null when that fails.
