@@ -1,6 +1,7 @@
 // Texts set with DirectWrite: what is measured is what is drawn.
 #pragma once
 #include "../picture/picture.h"
+#include "../blood.h"
 #include <dwrite_3.h>
 #include <unordered_map>
 #include <utility>
@@ -126,12 +127,24 @@ Page set(const Words &w, float width, float height);
 /// How the system shows a selection where nothing else is said: its color, and that of the letters on it.
 inline constexpr VeinColor SELECTED{9, 9}, ON_SELECTED{10, 10};
 
+// Fonts: fonts.blood.
+extern "C" {
+void VeinTextSetFamily(const char *families, uint64_t length);
+/// Puts the family's name in `name`, and gives the collection it is in, which the caller releases; null for the system's.
+IDWriteFontCollection *VeinTextFamily(const char *families, uint64_t length, bool mono, float size, OutWide *name);
+void VeinTextPaintEmoji(IDWriteTextLayout *layout, const wchar_t *text, uint64_t units);
+void VeinTextAddFont(const uint8_t *file, uint64_t size, OutText *family);
+}
 /// The families that text without its own is set in; "" is the system's.
-void setFamily(std::string_view families);
+inline void setFamily(std::string_view families) { VeinTextSetFamily(families.data(), families.size()); }
 /// The first of `families` there is, and the collection it is in (null for the system's).
-std::pair<std::wstring, Com<IDWriteFontCollection>> family(std::string_view families, bool mono, float size);
+inline std::pair<std::wstring, Com<IDWriteFontCollection>> family(std::string_view families, bool mono, float size) {
+    std::pair<std::wstring, Com<IDWriteFontCollection>> f;
+    f.second.Attach(VeinTextFamily(families.data(), families.size(), mono, size, out(f.first)));
+    return f;
+}
 /// Gives every emoji of `s` that is asked for as a picture the font with the pictures.
-void paintEmoji(IDWriteTextLayout *, std::wstring_view s);
+inline void paintEmoji(IDWriteTextLayout *l, std::wstring_view s) { if (s.find(wchar_t(0xFE0F)) != s.npos) VeinTextPaintEmoji(l, s.data(), s.size()); }
 /// Adds a font from its file's bytes; its family, or "" when it is none.
-std::string addFont(std::string_view file);
+inline std::string addFont(std::string_view file) { std::string family; VeinTextAddFont(reinterpret_cast<const uint8_t *>(file.data()), file.size(), out(family)); return family; }
 }
