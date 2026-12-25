@@ -1,6 +1,6 @@
 // The C++ side of blood.h: the pixels and pictures that C++ keeps and what it hands them to draw, for pixels.blood,
-// easel.blood and decode.blood; pictures by their source, for held.blood and the component `image`; and what svg.blood uses,
-// and what others call of it.
+// easel.blood and decode.blood; pictures by their source, for held.blood and the component `image`; the workers and the clerk
+// of web_win.blood, and what it tells load.cpp; and what svg.blood uses, and what others call of it.
 #include "blood.h"
 #include "inside.h"
 #include <d2d1_1helper.h>
@@ -155,6 +155,21 @@ extern "C" const double *VeinPicFacts(IUnknown *pic, PicFacts *out) {
     const Pic &q = **p;
     *out = {q.frames.size(), q.starts.size(), q.duration, q.loops, q.scale, q.whole};
     return q.starts.data();
+}
+
+extern "C" void VeinPicWork(bool urgent, void (*f)(uint64_t data), uint64_t data) { pics::work(urgent, [f, data] { f(data); }); }
+extern "C" void VeinPicClerk(void (*f)(uint64_t data), uint64_t data) {
+    static auto &clerk = *new sys::Queue; // a queue of its own: what is kept waits for no other file work, nor holds it up
+    clerk.run([f, data] { f(data); });
+}
+extern "C" void VeinPicFetched(IUnknown *got, const uint8_t *bytes, uint64_t size, const char *error, uint64_t length) {
+    try {
+        static_cast<pics::Called<pics::Fetched> *>(got)->f(size ? std::make_shared<const std::string>(reinterpret_cast<const char *>(bytes), size_t(size)) : nullptr,
+                                                           std::string(error, size_t(length)));
+    } catch (...) {}
+}
+extern "C" void VeinPicDone(IUnknown *done) {
+    try { static_cast<pics::Called<std::function<void()>> *>(done)->f(); } catch (...) {}
 }
 
 extern "C" Draw *VeinPictureDraw(ID2D1DeviceContext *dc, float scale) { return new (std::nothrow) Draw{dc, nullptr, scale, 1, D2D1::Matrix3x2F::Identity(), true}; }
