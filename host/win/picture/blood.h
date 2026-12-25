@@ -85,10 +85,6 @@ void VeinPixelsFree(HeldPixels *p);
 /// Its pixels as `VeinPixelsNew` gives them, without a copy; it takes `p`. Null for none.
 pics::Pixels *VeinPixelsOut(HeldPixels *p);
 
-/// For web_win.blood: runs `f` with `data` off the main thread, after all that was given to it before: the kept files are written
-/// so. The app waits for it when it ends. From the main thread. It is `sys::Queue` of system.h, which is C++ still.
-void VeinPicClerk(void (*f)(uint64_t data), uint64_t data);
-
 // The clipboard and drags: drop/board.blood, carry.blood
 /// The picture in a file at its own size; null for none, and `why`, which is lent. Any thread that has COM.
 HeldPixels *VeinPixelsOf(const uint8_t *file, uint64_t length, plain::Reader *why);

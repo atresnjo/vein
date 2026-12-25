@@ -1,6 +1,5 @@
 // What blood.h beside declares: the answers of `Speaks` and `Words` that come back in C++'s own containers, as bytes.
 #include "blood.h"
-#include "../system/system.h"
 
 using namespace vein;
 
@@ -46,9 +45,6 @@ void VeinAccessTake(access::About *a, const Says *s) {
     a->presses = s->presses; a->one = s->one; a->sets = s->sets; a->steps = s->steps;
     a->min = s->min; a->max = s->max; a->now = s->now; a->step = s->step;
     a->row = s->row; a->col = s->col; a->rows = s->rows; a->cols = s->cols;
-}
-void VeinAccessHearSettings(void (*f)()) {
-    for (UINT message : {UINT(WM_SETTINGCHANGE), UINT(WM_SYSCOLORCHANGE)}) sys::onMessage(message, [f](WPARAM, LPARAM) -> std::optional<LRESULT> { f(); return std::nullopt; });
 }
 }
 }

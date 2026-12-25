@@ -35,7 +35,5 @@ access::About *VeinAccessAboutMake();
 void VeinAccessAboutFree(access::About *a);
 /// The values of `s` into `a`, whose texts `VeinAboutSay` gives.
 void VeinAccessTake(access::About *a, const Says *s);
-/// `f` runs on the UI thread when the user's settings or the system's colors change, as `sys::onMessage` hears it.
-void VeinAccessHearSettings(void (*f)());
 }
 }

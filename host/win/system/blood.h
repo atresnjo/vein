@@ -1,25 +1,16 @@
-// What Blood uses of system.h.
+// What the Blood of system declares in C: the ear, and who hears the color and font panels; flat.cpp has the one line of C++.
 #pragma once
 #include "../blood.h"
 
 namespace vein {
 extern "C" {
-/// `f` off the UI thread, after the file work that came before.
-void VeinDisk(void (*f)(uint64_t data), uint64_t data);
-
-// desktop
-/// The window nobody sees, which hears what Windows tells every window and what is sent to this app: `sys::ear`.
+// The ear is common.blood's; the Blood of other parts reaches it so.
+/// The window nobody sees, which hears what Windows tells every window and what is sent to this app. On the UI thread.
 HWND VeinEar();
-/// `f` hears `message` when it reaches the ear, as with `sys::onMessage`. When it answers true, `*result` is the answer.
+/// `f` hears `message` when it reaches the ear. When it answers true, `*result` is the answer. On the UI thread.
 void VeinOnEar(uint32_t message, bool (*f)(WPARAM wp, LPARAM lp, LRESULT *result));
-/// Waits for the file work that was asked for: `sys::disk().finish()`.
-void VeinDiskFinish();
-
-// settings_win.blood
-/// Makes the queue of file work, so that the app waits for it at its end before what others keep then.
-void VeinDiskReady();
-/// `sys::aside`: on a thread of Windows' pool that may wait long, with COM there.
-void VeinAside(void (*f)(uint64_t data), uint64_t data);
+/// Calls one of `VeinOnEar`'s: flat.cpp, until no Blood hears the ear in C's way and all use `on_ear` of common.blood.
+bool VeinEarCall(uint64_t f, WPARAM wp, LPARAM lp, LRESULT *result);
 }
 
 // dialogs: dialogs_panel.blood
