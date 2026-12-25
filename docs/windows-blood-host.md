@@ -665,7 +665,7 @@ Blood already keeps its header with thin functions. The order in the last column
 | Part | Folders of `host/win` | Lines | Best after |
 |---|---|---|---|
 | Files, network, dialogs | `system` | 6,100 | |
-| Desktop, updates, the installer | `desktop`, `update`, `tools/windows/installer.cpp` | 2,200 | `system` |
+| Desktop, updates | `desktop`, `update`; the installer is Blood | 2,000 | `system` |
 | Pictures and symbols | `picture` | 6,800 | |
 | Decorations, plots, effects | `draw` | 4,300 | |
 | Animation | `motion` | 1,400 | |
