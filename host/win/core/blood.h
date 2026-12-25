@@ -27,8 +27,6 @@ void VeinSayPlainly(const char *text, uint64_t length);
 bool VeinQuitting();
 /// The app's first window, null before it is there.
 Window *VeinMainWindow();
-/// How words look at a place, as `script.blood` reads it.
-plain::Reader VeinWordsType(access::Words *w, uint32_t at);
 
 // ---- loop.blood. First what it asks of the C++
 

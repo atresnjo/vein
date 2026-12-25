@@ -8,7 +8,7 @@
 //
 // - What is no node but should be one element for the user (a tab, a segment, a day, a link) is a *part* of its node,
 //   with a number of its own. Part 0 is the node itself.
-// - Words that are edited, selected or read piece by piece are given as an `access::Words`.
+// - Words that are edited, selected or read piece by piece are given as `WordsCalls` (../blood.h, access/words.blood).
 // - What Blood says of the node counts before what the node says; `role`, `name` and `value` are the ones it says most.
 //
 // Everything is asked on the main thread, at any time between two events, also when nothing was drawn yet.
@@ -17,97 +17,10 @@
 
 namespace vein::access {
 
-/// In the order of `Role` in vein/facet.blood.
-enum Role : uint32_t {
-    R_NONE, R_BUTTON, R_LINK, R_CHECKBOX, R_RADIO, R_RADIO_GROUP, R_SWITCH, R_SLIDER, R_TAB, R_TAB_LIST, R_TAB_PANEL, R_MENU,
-    R_MENU_ITEM, R_MENU_CHECK, R_MENU_RADIO, R_LIST_BOX, R_OPTION, R_COMBO, R_DIALOG, R_ALERT_DIALOG, R_ALERT, R_STATUS,
-    R_TOOLTIP, R_TREE, R_TREE_ITEM, R_TABLE, R_ROW, R_CELL, R_COLUMN_HEADER, R_IMAGE, R_HEADING, R_FIELD, R_SEARCH, R_PROGRESS,
-    R_SPIN, R_SCROLL_BAR, R_SEPARATOR, R_TOOLBAR, R_GROUP, R_LIST, R_LIST_ITEM, R_TEXT, R_GRID,
-    // For the host alone
-    R_PANE, R_CALENDAR, R_SPLIT_BUTTON, R_DOCUMENT
-};
-
-/// What an element is and how it is now. Strings are UTF-8.
-struct About {
-    uint32_t role = R_NONE;
-    std::string name;         // what it is called, or the words it shows
-    std::string value;        // what is chosen or entered, in words: "Berlin", "3 of 5"
-    std::string hint;         // what using it does
-    std::string more;         // a longer description, read after the name and value
-    std::string test;         // the name tests find it by
-    std::string keys;         // its shortcut as it is written beside it: "Ctrl+S"
-    uint32_t checked = 0;     // 0 cannot be, 1 off, 2 on, 3 mixed
-    uint32_t expanded = 0;    // 0 has nothing to expand, 1 closed, 2 open
-    uint32_t level = 0;       // a heading's or tree item's
-    bool selected = false, disabled = false, busy = false, invalid = false;
-    bool popup = false;       // pressing it opens a menu, a list or a dialog
-    bool presses = false;     // `axPress` does something
-    bool one = false;         // all that is in it is read as this one element
-    /// The value of a slider or a bar; it has one when `max` is more than `min`.
-    float min = 0, max = 0, now = 0, step = 0;
-    bool sets = false;        // `axSet` takes a value
-    bool steps = false;       // it goes up and down by steps
-    /// The place in a list or table, from 0, and how many a list or table has in all; -1 when nobody knows.
-    int64_t row = -1, col = -1, rows = -1, cols = -1;
-};
-
-/// A stretch of text, in UTF-16 units.
-struct Range {
-    uint32_t at = 0, length = 0;
-    uint32_t end() const { return at + length; }
-};
-
-/// How a stretch of text looks; what is left as it is here is not told.
-struct Type {
-    std::wstring family;
-    float size = 0;           // in points as Blood has them
-    uint32_t weight = 0;      // 400 is regular
-    bool italic = false, underlined = false, struck = false;
-    VeinColor fg{}, bg{};
-    uint32_t heading = 0;     // its level
-    bool bullet = false;
-    std::string link;
-    bool misspelled = false;
-};
-
 /// One of the things in a node, in the order they are read: a part of its own, or a node in it.
 struct Piece {
     uint32_t part = 0;
     Node *node = nullptr;
-};
-
-/// Text with places in it: what a caret stands in, or what is read line by line. Places are UTF-16 units from its start,
-/// rectangles are in the node's points. Lines end with "\n".
-class Words {
-public:
-    virtual ~Words() = default;
-    virtual uint32_t length() = 0;
-    /// The text in a range, which lies inside.
-    virtual std::wstring slice(Range) = 0;
-    /// A rectangle for each line of a range, only where it shows.
-    virtual std::vector<Rect> rects(Range) = 0;
-    /// The place nearest to a point.
-    virtual uint32_t at(Point) = 0;
-    /// The line on the screen that a place is on, with the break at its end. `length() == at` is on the last one.
-    virtual Range line(uint32_t at) = 0;
-    /// How it looks at a place, and how far that goes on.
-    virtual Range type(uint32_t at, Type &) { return {0, length()}; }
-    /// What shows of it now.
-    virtual Range seen() { return {0, length()}; }
-    /// Scrolls to it.
-    virtual void show(Range) {}
-    /// Whether it can be edited, and whether what is in it is a secret: then its letters are never told.
-    virtual bool edits() { return false; }
-    virtual bool secret() { return false; }
-    /// Whether text can be selected at all, what is, and where the caret stands (one of its ends).
-    virtual bool selects() { return false; }
-    virtual Range selection() { return {}; }
-    virtual uint32_t caret() { return selection().end(); }
-    virtual bool select(Range) { return false; }
-    /// Where a piece of the node (a link, a view) stands among the words; empty when it is not one of them.
-    virtual Range pieceAt(const Piece &) { return {}; }
-    /// Puts text in the place of a range as if the user had typed it: `EV_TEXT` goes to Blood.
-    virtual bool write(Range, std::wstring_view) { return false; }
 };
 
 }
