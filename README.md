@@ -20,7 +20,7 @@ What differs:
 
 - An app is pure Blood, compiled to machine code. No JavaScript engine runs it, and there is no bridge to one.
 - The host, the part that talks to UIKit and AppKit, is Blood too. There is no Objective-C or Swift in it.
-- It runs on iPhone and Mac. Apps build for Android too, but have not run on a device yet; see [Vein on Android](docs/android.md).
+- It runs on iPhone and Mac. Apps build for Android too, and the Gallery has run on the Android emulator (Android 15 and 9), not yet on a phone; see [Vein on Android](docs/android.md).
 - Vein draws some things itself: charts, drawings, formulas, the code editor's text, and on the Mac also plain text.
 - It is young, and there are far fewer libraries.
 

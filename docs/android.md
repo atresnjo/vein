@@ -5,10 +5,10 @@ views there, as it shows real UIKit and AppKit views on Apple's systems. Most of
 lines in 126 files, against about 5,600 lines of Blood in `host/android` and 700 in `jvm/`.
 [Why most of it is Java](#why-most-of-it-is-java) says why.
 
-Everything here has been compiled and linked, and the `.apk` looked at: `bin/vein build gallery --android` makes
-`build/gallery-android/Gallery.apk`, 7.8 MB, which `aapt2`, `zipalign -c -P 16` and `apksigner verify` accept. Nothing
-has run on a phone or an emulator yet. [The closing pass](#the-closing-pass) at the end says how the parts were read
-together, what is left out, and what only a phone can confirm.
+`bin/vein build gallery --android` makes `build/gallery-android/Gallery.apk`, 7.8 MB. **The Gallery has run on an
+emulator**, Android 15 and briefly Android 9, and not yet on a real phone: [the first run](#the-first-run-on-an-emulator)
+says what worked, what was fixed and what is still open. [The closing pass](#the-closing-pass) says how the parts were
+read together before that, and what only a phone can confirm.
 
 ## How Blood gets there
 
@@ -1283,8 +1283,9 @@ Each can start now, beside the others; the files do not overlap.
 
 ## What has not been tried
 
-Nothing has been started on a phone or an emulator: that comes next. These were only
-compiled and linked:
+Written before the first run. [The first run](#the-first-run-on-an-emulator) settled the start, JNI from Blood, the
+linker namespace, frames and text measuring, the safe area with the keyboard, and the back key; the rest of this list
+still holds for a real phone, and much of it for the emulator too. These were only compiled and linked then:
 
 - the whole host: JNI from Blood (`@indirect` calls through the tables, `RegisterNatives` with closures), the process
   table in `vein_ground`, `dlopen` of the app's library from the host's;
@@ -1452,8 +1453,9 @@ Found and not changed, because the change would be large, or the fault is doubtf
 
 ### What only a phone can confirm
 
-Everything: nothing has run. These first, because each one stops all the rest or because the reading above could not
-settle it:
+Written before the first run. The emulator has since confirmed 1 and 2, most of 3 (not a fold or a cutout), the finger
+and typing as far as `adb input` and the AOSP keyboard go, and dark mode, font scale and display size; see
+[the first run](#the-first-run-on-an-emulator). A real phone is still needed for all of it, in this order:
 
 1. **The start**: `System.loadLibrary` of both libraries, `JNI_OnLoad` with every part's `load`, `RegisterNatives`,
    the host's `dlopen("libveinapp.so")` by name, the first `room` and the first frame of the Gallery.
@@ -1474,3 +1476,82 @@ settle it:
    second activity after the first one ended.
 9. **Memory** over a long session of pages coming and going (the leaks fixed here were found by reading only).
 10. Then each part's own list above.
+
+## The first run, on an emulator
+
+On 2026-12-25 the Gallery ran for the first time, on the Android emulator of a Mac with Apple silicon, without a window.
+Not on a real phone yet.
+
+- **Android 15** (API 35): the image `system-images;android-35;default;arm64-v8a`, plain AOSP, without Google's apps:
+  every ARM64 image with Google APIs from Android 10 on comes under a licence of its own, the Android SDK ARM DBT licence,
+  which `sdkmanager` writes down as accepted without asking. A 1080 × 2400 screen at 420 dpi, three-button navigation,
+  CheckJNI on (`setprop dalvik.vm.checkjni true` and a restart of the zygote, as root).
+- **Android 9** (API 28), the oldest Vein supports, briefly: `system-images;android-28;google_apis;arm64-v8a`.
+
+How to run it again:
+
+```sh
+sdkmanager --install emulator platform-tools "system-images;android-35;default;arm64-v8a"
+emulator -avd NAME -no-window -no-audio -no-boot-anim -gpu swiftshader_indirect
+VEIN_DEVICE=emulator-5554 bin/vein run gallery --android
+adb exec-out screencap -p > shot.png         # what it shows
+adb shell uiautomator dump                    # the accessibility tree, with every view's bounds
+adb shell dumpsys activity top                # the views, as Android has them
+```
+
+A trap in Blood ends the process with exit code 101, and its message goes to standard error, which Android drops. On an
+emulator (a `userdebug` system) `adb shell setprop wrap.ID logwrapper` starts the app through `logwrapper`, and the
+message, with the function it was in, appears in `adb logcat`. It makes the start slower; Android 9 refuses it.
+
+### What worked
+
+- The start: both libraries load, `JNI_OnLoad` registers everything, the host finds the app's library by its name, and
+  the first frame shows. JNI from Blood with CheckJNI on gave no complaint, on either version.
+- All 37 pages of the Gallery open, in light and dark, and none crashes. Rotation, dark mode, the font scale and the
+  display size, changed while it runs, keep the process and lay it out again; the wide layout comes in landscape.
+- Taps, scrolling and lists inside the page, dialogs, sheets, popovers, menus, toasts, a page pushed in a stack and
+  popped with the back key, typing with the on-screen keyboard (fields, the code editor), Return and the action key, a
+  hardware key moving the focus, the back key closing overlays, the home key and coming back. Typing with Gboard on
+  Android 9.
+- When Android ends the process in the background, the next start is a new start, as said above.
+- The accessibility tree: buttons, check boxes, radio buttons, switches, segments and steppers have their names and
+  roles.
+
+### What was fixed
+
+Each is a commit of its own on the `android` branch, all in `host/android` but the last:
+
+- a pixel more for measured text, which frames rounded per edge cut to an ellipsis ("drawi…");
+- fields and areas could not be made: `TextView` asks `onCheckIsTextEditor` before the field's entry is there;
+- scroll views did not clip what they scroll, so it showed over the bar above;
+- shadows were elevation, which drew a box over the siblings after it (the selected tab hid its words); now drawn;
+- a clipped text (`Cut.Clip`) broke onto a second line over the next text;
+- a scroll view's border moved with what it scrolled;
+- canvases drew nothing (their operations are the node's data, not its text) and heard no finger;
+- a line of a set height did not grow for views among its words, which cut display formulas;
+- what has the focus did not come above the keyboard; the code editor kept scrolling for a keyboard that no longer
+  covered it;
+- a search field shown open in a bar took the focus and brought up the keyboard when its page opened;
+- stacks and tabs inside what scrolls took the window's safe area; their frame's border and corners were under their bars;
+- a page popped from a stack stayed drawn over it for good;
+- the system's fill of a field stayed light in dark mode;
+- sticky headers left a listener on the window's observer, which kept every list they were in (about 500 views a visit);
+- a system button with only a symbol had no name for TalkBack;
+- the navigation bar's buttons were light on a light look before Android 11;
+- in the Gallery (`apps/gallery/effects.blood`), the glow shader multiplied an `int` by a `float`, which AGSL refuses.
+
+### What is still open
+
+- Formulas lack grown brackets and big operators, which are glyphs by name.
+- The rich text editor's lines are too far apart, and its highlights and tables are out of place.
+- The Gallery's page on a phone closes on Android's back instead of going to the list.
+- The navigation page keeps about 200 views each time it is opened.
+- At twice the font size, a paragraph with a set line height overlaps its lines; the Apple host has the same rule.
+- On Android 9 the web view stayed empty.
+
+### What was not tried
+
+TalkBack (the AOSP image has none), Samsung's keyboard and other input methods, copy and paste, pull to refresh, zoom,
+reordering rows, swipe actions, sliders and wheels in lists by the finger, the dock's dragging, the terminal's typing,
+the back gesture with a preview (three-button navigation was on), a hardware keyboard beyond moving the focus, the camera,
+the microphone, location, notifications, video and sound, and a fold or a cutout.
