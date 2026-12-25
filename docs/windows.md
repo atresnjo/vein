@@ -75,7 +75,7 @@ Every `.cpp` in `host/win/*/` is compiled into the app. A file names the librari
 | `host/win/core/app.cpp`, `work.cpp`, `script.blood` | appearance, languages, the app's life; `Cmds.work`; `VEIN_SCRIPT` and its verbs (`flat_script.cpp` keeps those that parts add with `onVerb`) |
 | `host/win/core/monitor.blood`, `crash.cpp` | the performance monitor and its panel; what is left of an app that crashed |
 | `host/win/core/core.h` | what these files share. Other folders use `host.h` alone |
-| `host/win/text/` | `layout.h`: setting a text in its room, measuring and drawing it; text nodes; fonts. `edit.h`: letters, selection, undo and keys of a text that is edited, without a look; `sheet.h`: such a text as it is set, a paragraph at a time; `input.h`: input methods; `field.h`: fields and areas, their menu, who Edit > Copy is for; `select.h`: selecting text nobody types in; `spell.h`: misspelled words |
+| `host/win/text/` | `layout.h`: setting a text in its room, measuring and drawing it; text nodes; fonts. `edit.h`: letters, selection, undo and keys of a text that is edited, without a look, done in `edit.blood` with `editor.blood` and `bounds.blood`; `sheet.h`: such a text as it is set, a paragraph at a time; `input.h`: input methods, whose store is `input.blood`; `field.h`: fields and areas, their menu; `select.h`: selecting text nobody types in, which `select.blood` does; `spell.h`: misspelled words |
 | `host/win/overlay/` | In Blood: `menu.blood`, the host's own menus, for every part that opens one; `overlay.blood`: what floats above a window; `words.blood`: Windows' words for menus and keys. `menu.h`, `overlay.h` and `words.h` are what C++ has of them |
 | `host/win/system/` | `system.h`: outcomes, file work off the main thread, states and mail, files and their places, one part for each thing that shows; `http.h`: requests, for every part that loads something; `dialogs.h`: the color and font panels, sharing and printing, for controls and menus |
 | `host/win/picture/` | `picture.h`: pictures by where they come from, pixels to files and back, drawing into a picture, symbols. `web.cpp`, `load.cpp`: downloads and what is kept; `decode.cpp`, `svg*.cpp`, `hash.blood`: files to pixels; `image.cpp`: the component; `symbol*.cpp`: symbols |
@@ -267,8 +267,8 @@ example of what exactly happens.
 | 7 | Clipboard, drag and drop | `drop/*` | system, desktop, lists, pointer |
 | 8 | Touch, pen and list gestures | `touch/*` | pointer, lists, direction |
 | 9 | Files and dialogs | `system/files*`, `system/dialogs*`, `system/watch.cpp` | system, places, desktop |
-| 10 | Network | `system/http.cpp`, `socket.cpp`, `tcp.cpp`, `network.cpp` | system, translations |
-| 11 | The app on the desktop | `desktop/*`, `system/settings*`, `notices.cpp`, `device.blood`, `cookies.blood` | desktop, system |
+| 10 | Network | `system/http.cpp`, `socket.cpp`, `tcp.cpp`, `network.blood` | system, translations |
+| 11 | The app on the desktop | `desktop/*`, `system/settings.cpp`, `settings_hello.blood`, `notices*.blood`, `device.blood`, `cookies.blood` | desktop, system |
 | 12 | Web, video, sound, recording | `media/*`, `media/use/*` | media, mobile, system |
 | 13 | Controls with the system's look | `controls/*` | controls, pickers |
 | 14 | Navigation with the system's look | `nav/*` | navigation, layouts |
@@ -306,12 +306,15 @@ What other parts build on, all in `host/win/text/`:
 
 - **An editor of its own** (16, 17): a class from `text::Editor` (`edit.h`) has the letters, the selection, undo, the clipboard and all
   keys of Windows, and asks it where things are (`placeAt`, `caretAt`, `lineAt`). `key` and `press` go to it from the node's own.
-  After `type` and `replace` the caller tells the app itself; keys and the clipboard call `edited` and `moved`.
-- **Input methods**: the same node has a `text::Typed` and a `text::Typing` for it (`input.h`). `focus`, `changed`, `placed` and
+  After `type` and `replace` the caller tells the app itself; keys and the clipboard call `edited` and `moved`. It is Blood
+  (`edit.blood`): what the class reads (`value`, `caret`) is a copy, told when each call ends; `edited`, `moved` and `pasteOther`
+  come after that and may call the editor again. Caret and word stops are ICU's, as in the rest of Windows.
+- **Input methods**: the same node has a `text::Typed` and a `text::Typing` for it (`input.h`; the text store is `input.blood`, which
+  asks the text as a `TypedTextCalls`: a node in Blood can be one and call `input.made` itself). `focus`, `changed`, `placed` and
   `finish` say what happened; an input method answers with `type`. Plain typing comes as `WM_CHAR` to `Node::message`.
   `types()` answers true, so that letters go to the node and not to the shortcuts around it.
-- **Edit menus**: a node that is a `text::Acts` (`field.h`) is found by `text::acting(window)`; what is selected in texts is one too.
-  `text::actMenu` opens the menu of a text.
+- **Edit menus**: a node that is a `text::Acts` (`field.h`); `text::actMenu` opens the menu of a text. What is selected in texts
+  is Blood (`select.blood`, with the rules in `across.blood`), and hears Ctrl+C, Ctrl+Insert and Ctrl+A itself.
 - **Text that is only read** (17): a node that is a `text::Selectable` (`select.h`) takes part in the selection of its view.
 - **Setting words**: `text/layout.h`; a node that uses facet 10 for words of its own is a `text::Restyled` to hear of it.
 
@@ -522,7 +525,7 @@ What differs from the Mac, or is left out:
 
 Mac: `host/shared/system/http.blood`, `socket.blood`, `tcp.blood`, `network.blood`.
 
-Written, and tried as [State](#state) says: `system/http.cpp`, `socket.cpp`, `tcp.cpp`, `network.cpp`. Certificates are checked as Windows
+Written, and tried as [State](#state) says: `system/http.cpp`, `socket.cpp`, `tcp.cpp`, `network.blood`. Certificates are checked as Windows
 does it by itself, and no option here changes that. Other parts load with `sys::fetch` of `system/http.h`: it has the app's one
 session with its cookies and the user's proxies, follows redirects, and saves into a file. `sys::offline` is in `system/network.h`.
 
@@ -557,7 +560,7 @@ Written, and tried as [State](#state) says. For others in it:
   choice. The jump list shows only documents of these types. An uninstaller has to take away what lies under
   `HKCU\Software\Classes`: the schemes, `ID.file` with its `.EXT\OpenWithProgids`, `AppUserModelId\ID`, and the notices' class in `CLSID`.
 - **A package (MSIX)** says in its manifest what else goes into the registry: links, types of files, the start at login, and the class that hears
-  presses on notices, whose number `classOf` in `system/notices.cpp` makes from the app's id.
+  presses on notices, whose number `class_of` in `system/notices.blood` makes from the app's id.
 
 What differs from the Mac, or is left out:
 
