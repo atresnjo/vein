@@ -1,12 +1,11 @@
 # What tools/windows/bind runs for one processor: perl bind.pl arm64|x64 FOLDER LINKED. Reads what clang says of the headers in
 # win/api/list, and writes the declarations to FOLDER. LINKED has the libraries that are linked anyway.
 #
-# There are two passes with the same steps: the host's own headers, which say what they need of Windows', then Windows'. A
-# pass has clang print all it read, looks up the names of the list and what those need, asks clang for the values, the
+# For Windows it has clang print all it read, looks up the names of the list and what those need, asks clang for the values, the
 # offsets and the tables, and writes.
 #
-# An interface between Blood and Blood is a trait instead: `pub trait FooCalls { … }` in any file of host/win, with `// id GUID` right
-# above it. No header is read for it, and what is written is the same.
+# An interface of the host is a trait: `pub trait FooCalls { … }` in any file of host/win, with `// id GUID` right above it. No
+# header is read for it, and what is written is the same as for one of Windows'. These come first, as they may name Windows' types.
 use strict; use warnings; use Cwd "abs_path"; use Digest::SHA "sha1_hex"; use Storable;
 my ($arch, $out, $linked) = @ARGV;
 my $cc = "tools/windows/cc --$arch";
@@ -16,8 +15,8 @@ sub finish { return unless @errors; my %s; print "bind: $_\n" for grep { !$s{$_}
 
 # ---- What an earlier run found
 #
-# Clang and the reading of what it says take most of the time, so build/bind keeps what comes of it: of Microsoft's headers, of
-# the host's, and of everything. The name has a hash of all that it is made from.
+# Clang and the reading of what it says take most of the time, so build/bind keeps what comes of it: of Microsoft's headers, and
+# of everything. The name has a hash of all that it is made from.
 my $tools = join '', map { file($_) } map({ "tools/windows/$_" } qw(bind.pl cc env.sh setup)), glob "$ENV{WINSDK}/*/version*";
 sub file { my $n = shift; local $/; open my $h, '<', $n or return ''; "$n\n" . <$h> }
 sub kept { my ($n, $from, $make) = @_;
@@ -31,35 +30,36 @@ sub kept { my ($n, $from, $make) = @_;
 
 # ---- The list
 
-my (%list, $pass, $lib);
+my $lib;
+my $P = ''; # what is written before a name of `win`: nothing there, `win.` in the host's file
+my %list = (include => [], define => [], want => []);
 my %address; # arguments that the list wants as an address
 
-$list{$_} = { include => [], define => [], want => [] } for qw(win host);
-$pass = 'win';
 open my $f, '<', 'win/api/list' or die "bind: no win/api/list\n";
 while (<$f>) {
   s/#.*//; next unless /\S/;
   my $at = "win/api/list:$.";
-  if (/^\[(.*)\]\s*$/) { ($pass, $lib) = $1 eq 'host' ? ('host', '') : ('win', $1); next }
-  if (/^(include|define)\s+(.*?)\s*$/) { push @{$list{$pass}{$1}}, $1 eq 'define' ? $2 : split ' ', $2; next }
+  if (/^\[(.*)\]\s*$/) { $lib = $1; next }
+  if (/^(include|define)\s+(.*?)\s*$/) { push @{$list{$1}}, $1 eq 'define' ? $2 : split ' ', $2; next }
   my ($dll, @names) = ('', split ' ');
   if ($names[0] =~ s/^\?//) { $dll = pop @names; shift @names if $names[0] eq '' }
   for (@names) {
     /^(\+?)([\w:]+?)(?:\(([\w,.:]+)\))?(?::([iuf]\d\d))?$/ or do { bad("$at: what is `$_`?"); next };
     my $w = { name => $2, made => $1, as => $4, dll => $dll, lib => $lib, at => $at }; my @in = split /,/, $3 // '';
-    $w->{parts} = [grep { !/:/ } @in]; push @{$list{$pass}{want}}, $w;
+    $w->{parts} = [grep { !/:/ } @in]; push @{$list{want}}, $w;
     $address{"$w->{name}." . s/:u64$//r} = $at for grep { /:/ } @in;
   }
 }
 close $f;
 
 # What there is by hand in the namespaces `win` and `host`, and the interfaces that Blood declares.
-my (%by_hand, %hand, %traits); my $traits = '';
+my (%by_hand, %hand, %traits, %one_number); my $traits = '';
 for my $file (glob('win/*.blood'), sort grep { !m{^host/win/api\.blood$} } split /\n/, `find host/win -name '*.blood'`) {
   my ($of, $in, $id) = ('', undef, undef);
   open my $h, '<', $file or die; while (<$h>) {
     if (/^namespace (\S+)/) { $of = $1; next }
     $by_hand{$of}{$1} = 1 if $of =~ /^(?:win|host)$/ && /^(?:\@\S+(?:\(.*?\))? )*pub (?:linear )?(?:struct|const|fn|extern service|service|trait|bundle|enum) (\w+)(?![\w.])/;
+    $one_number{$1} = 1 if $of eq 'host' && /pub struct (\w+) \{ pub raw: u64 \}/;
     if (m{^// id (\S+)$}) { $id = $1 }
     elsif (/^pub trait (\w+Calls) \{$/) { bad("$file:$.: $1 is declared twice") if $traits{$1}; bad("$file:$.: $1 belongs in the namespace of its file; `host.$1` is what bind makes of it") if $of eq 'host'; $in = $traits{$1} = { at => "$file:$.", id => $id, fn => [] }; $traits .= "$1 " . ($id // '') . "\n" }
     elsif ($in && /^\}/) { $in = undef }
@@ -76,36 +76,34 @@ sub nm { my $n = shift; $n =~ s/^_+(?=[a-zA-Z])//; $reserved{$n} ? "${n}_" : $n 
 
 # ---- What clang read
 
-my $T; # rec, fun, td, enum, econst, var, by name, of the pass
-sub includes { my $p = shift; join '', map({ "#define $_\n" } @{$list{$p}{define}}), map { "#include <$_>\n" } $p eq 'host' ? map({ s{^host/win/}{}r } grep { -f } 'host/win/blood.h', glob 'host/win/*/blood.h') : @{$list{$p}{include}} }
+my $T; # rec, fun, td, enum, econst, var, by name
+sub includes { join '', map({ "#define $_\n" } @{$list{define}}), map { "#include <$_>\n" } @{$list{include}} }
 sub put_file { my ($n, $t) = @_; open my $h, '>', "$out/$n" or die "bind: $n: $!\n"; print $h $t; close $h }
 my %made_files; sub result { my ($n, $t) = @_; $made_files{$n} = $t }
 
 my $pch = '';
-my $LOC = qr{line:\d+:\d+|col:\d+|<invalid sloc>|(?:/|\.|host/|<scratch|<built|<command)[^,']+?:\d+:\d+};
+my $LOC = qr{line:\d+:\d+|col:\d+|<invalid sloc>|(?:/|\.|<scratch|<built|<command)[^,']+?:\d+:\d+};
 sub read_headers {
-  my $p = shift;
-  $T = { rec => {}, fun => {}, td => {}, enum => {}, econst => {}, var => {}, alias => {} };
   # A macro's type is that of a variable made from it.
   my %seen;
-  my $macros = "namespace vein_macro {\n" . join('', map { my $n = $_->{name}; $n =~ /::/ || $seen{$n}++ ? '' : "#ifdef $n\nauto k_$n = ($n);\n#endif\n" } @{$list{$p}{want}}) . "}\n";
+  my $macros = "namespace vein_macro {\n" . join('', map { my $n = $_->{name}; $n =~ /::/ || $seen{$n}++ ? '' : "#ifdef $n\nauto k_$n = ($n);\n#endif\n" } @{$list{want}}) . "}\n";
   # Microsoft's are the same from run to run: they are read once, and are there compiled for what follows.
-  $T = kept('headers', includes('win'), sub {
+  $T = kept('headers', includes(), sub {
+    $T = { rec => {}, fun => {}, td => {}, enum => {}, econst => {}, var => {}, alias => {} };
     my $to = shift; mkdir "build"; mkdir "build/bind"; unlink glob "build/bind/$arch-headers-*";
-    open my $h, ">", "$to.h" or die "bind: $to.h: $!\n"; print $h "#define INITGUID\n#include <initguid.h>\n" . includes('win'); close $h;
+    open my $h, ">", "$to.h" or die "bind: $to.h: $!\n"; print $h "#define INITGUID\n#include <initguid.h>\n" . includes(); close $h;
     defined(my $pid = fork) or die; if (!$pid) { exec("$cc -w -O1 -x c++-header $to.h -o $to.pch") or exit 1 }
     read_dump("-x c++-header $to.h"); waitpid $pid, 0; $? == 0 or die "bind: clang could not keep the headers\n"; $T });
   ($pch) = map { "-include-pch $_" } glob "build/bind/$arch-headers-*.pch";
   # Beside the kept headers clang tells only what is new, and what of them that uses.
-  if ($p eq 'host') { put_file("$p.cpp", includes($p) . $macros); read_dump("$pch -O1 $out/$p.cpp"); return }
-  put_file("$p.cpp", $macros);
-  open my $h, '-|', "$cc -w -O1 -fsyntax-only -fno-color-diagnostics $pch -Xclang -ast-dump -Xclang -ast-dump-filter=vein_macro::k_ $out/$p.cpp" or die;
+  put_file("win.cpp", $macros);
+  open my $h, '-|', "$cc -w -O1 -fsyntax-only -fno-color-diagnostics $pch -Xclang -ast-dump -Xclang -ast-dump-filter=vein_macro::k_ $out/win.cpp" or die;
   while (<$h>) { $T->{var}{$1} //= $2 if /^VarDecl .*? (k_\w+) '(.*?)'/ }
   close $h or finish_clang();
 }
 sub finish_clang { bad('clang refused what is above'); finish() }
 sub read_dump {
-  open my $h, '-|', "$cc -w -fsyntax-only -fno-color-diagnostics -Ihost -Ihost/win -Xclang -ast-dump $_[0]" or die;
+  open my $h, '-|', "$cc -w -fsyntax-only -fno-color-diagnostics -Xclang -ast-dump $_[0]" or die;
   my @st = ([0, { kind => 'top' }]);
   my ($file, $line, $const, $field) = ('', 0); my @filled;
   while (<$h>) {
@@ -344,12 +342,10 @@ sub fn_type { # RETURN, ARGUMENTS
 
 my %pub;    # a struct's name in C to its name in Blood: the one of the list, else a D2D1_ or the first typedef
 my (%need, @order, %full, %made, %parts, %outs, %ops, %from_win, @wide);
-sub own { my $r = shift; $pass eq 'win' || ($r->{file} // '') =~ m{(?:^|/)host/win/} }
 sub of_win { my $n = shift; $from_win{$n} = 1 unless $by_hand{win}{$n}; "win.$n" }
 sub need { my ($k, $n, $v) = @_; push @order, [$k, $n, $v] unless exists $need{$k}{$n}; $need{$k}{$n} //= $v // 1 }
 sub struct_name {
   my $r = shift; my $c = $r->{name};
-  return $c =~ s/^Vein(?=[A-Z])//r if $pass eq 'host' && own($r);
   $pub{$c} //= do {
     my @a = @{$T->{alias}{$c} // []};
     push @a, map { @{$T->{alias}{$_} // []} } @a for 1 .. 2;
@@ -358,22 +354,17 @@ sub struct_name {
     $best // ($c =~ /^(?:_|tag|D2D_)/ || !$T->{rec}{$c}{def} ? $a[0] // $c : $c)
   }
 }
-sub handle { my $n = shift; return of_win($n) if $pass eq 'host'; need('handle', $n) unless $hand{$n}; $n }
-# An object of the host that Blood only passes on.
-my %held; my %tables;
-sub held { my $n = shift->{name} =~ s/^Vein//r; need('handle', $n) unless $hand{$n}; $n }
-sub is_held { my $t = shift; $pass eq 'host' && ($t->{k} eq 'opaque' && $t->{rec} && own($t->{rec}) || ($t->{k} eq 'struct' || $t->{k} eq 'iface') && own($t->{rec}) && ($held{$t->{rec}{name}} || $t->{k} eq 'struct' && !plain($t->{rec}) || $t->{k} eq 'iface' && !com($t->{rec}))) }
+sub handle { my $n = shift; need('handle', $n) unless $hand{$n}; $n }
+my %tables;
 sub iface {
   my $r = shift; my $n = $r->{name};
-  return of_win($n) unless own($r);
   return $n if $hand{$n};
   need('iface', $n, $r); $n
 }
 sub struct {
   my $r = shift;
-  return $pass eq 'host' ? 'win.GUID' : 'GUID' if $r->{name} eq '_GUID';
+  return 'GUID' if $r->{name} eq '_GUID';
   my $n = struct_name($r);
-  return of_win($n) unless own($r);
   need('struct', $n, $r) unless $hand{$n}; $n
 }
 sub bt { # the type as a value
@@ -383,7 +374,6 @@ sub bt { # the type as a value
   return iface($t->{rec}) if $t->{k} eq 'iface';
   return struct($t->{rec}) if $t->{k} eq 'struct';
   if ($t->{k} eq 'arr') { return '[' . bt($t->{of}) . "; $t->{n}]" }
-  return held($t->{to}{rec}) if $t->{k} eq "ptr" && is_held($t->{to});
   return iface($t->{to}{rec}) if $t->{k} eq "ptr" && $t->{to}{k} eq "iface";
   "u64"
 }
@@ -402,62 +392,16 @@ sub is_guid { my $t = shift; $t->{k} eq 'struct' && $t->{rec}{name} eq '_GUID' }
 sub is_text { my $t = shift; $t->{k} eq 'num' && $t->{b} eq 'u16' }
 
 # ARM64 passes a struct that is not plain C in other registers, and Blood knows only the plain.
-sub whole { my ($t, $what) = @_; bad("$what: $t->{rec}{name} has default values or functions in C++, so it cannot cross by value; use a plain struct or its address") if $t->{k} eq "struct" && !$t->{rec}{pod} }
+sub whole { my ($t, $what) = @_; bad("$what: $t->{rec}{name} has default values or functions in C++, so it cannot cross by value") if $t->{k} eq "struct" && !$t->{rec}{pod} }
 
-# The host's own functions, which are written for this: no pointer to a value is null, and a text is its address and a `uint64_t`.
-sub host_types {
-  my ($what, @types) = @_;
-  my (@o, $skip);
-  for my $i (0 .. $#types) {
-    if ($skip) { $skip = 0; push @o, undef; next }
-    my $t = ty($types[$i]);
-    my $o;
-    if ($t->{k} eq 'struct') { whole($t, $what); $o = 'move ' . bt($t) }
-    elsif ($t->{k} eq 'fn') { my ($r, @a) = fn_type($t->{s}); my $x = ty($r); whole($x, $what); $o = '(' . join(', ', grep { defined } host_types($what, @a)) . ') -> ' . (($x->{b} // '') eq 'void' ? '()' : bt($x)) }
-    elsif ($t->{k} eq 'ptr') {
-      my $to = $t->{to};
-      if ($to->{k} eq 'num' && $to->{b} ne 'void') {
-        if ($t->{const}) { my $l = $i < $#types ? ty($types[$i + 1]) : {}; if (($l->{b} // '') eq 'u64' && $l->{k} eq 'num') { $o = "[$to->{b}]"; $skip = 1 } }
-        else { $o = "mut $to->{b}" }
-      }
-      elsif (!is_held($to) && $to->{k} eq 'struct') { $o = ($t->{const} ? '' : 'mut ') . bt($to) }
-      elsif ($to->{k} eq 'ptr' && $to->{to}{k} eq 'iface' || $to->{k} eq 'handle') { $o = 'mut ' . ($to->{k} eq 'handle' ? bt($to) : 'u64') }
-    }
-    push @o, $o // bt($t);
-  }
-  @o
-}
-sub host_plan {
-  my ($what, $type, $params) = @_;
-  my ($ret, @types) = fn_type($type);
-  if (@types != @$params) { bad("$what takes any number of arguments; Blood cannot call it"); return }
-  my @o = host_types($what, @types);
-  my $r = ty($ret); whole($r, $what);
-  my $c = { p => [], pre => [], post => [], what => $what, r => $r, ret => ($r->{b} // '') eq 'void' ? '' : bt($r) };
-  $c->{none} = $c->{ret} ? zero($r) : undef;
-  my %used;
-  for my $i (0 .. $#o) {
-    defined $o[$i] or next;
-    my $n = nm($params->[$i]{name} // "a$i"); $n .= '_' while $used{$n}++;
-    my ($how, $b) = $o[$i] =~ /^(mut |move )?(.*)$/;
-    push @{$c->{p}}, { n => $n, o => $o[$i], in => $o[$i], w => ($how // '') eq 'mut ' ? "mut $n: $b" : "$n: $b", a => ($how // '') . $n };
-  }
-  $c
-}
-
-# An interface that a trait declares, as `read_dump` and `host_plan` would have made it of a header.
+# An interface that a trait declares, as `read_dump` and `plan` would have made it of a header.
 sub of_trait { # a type as the trait has it, by its name in `host`
   my ($b, $at) = @_;
   $b =~ s{(?<![\w.])((?:\w+\.)*)([A-Z]\w*)}{
     my ($in, $n) = ($1, $2);
     if ($in eq 'win.') { of_win($n) }
     elsif ($in ne 'host.') { bad("$at: write `host.$n` or `win.$n`, with the namespace"); $n }
-    else {
-      my ($r) = grep { $_ && own($_) } map { $T->{rec}{$_} } $n, "Vein$n";
-      if ($hand{$n} || $traits{$n}) {} elsif ($r && is_held({ k => 'struct', rec => $r })) { held($r) } elsif ($r && plain($r)) { struct($r) } elsif ($r && polymorphic($r)) { iface($r) }
-      else { bad("$at: there is no host.$n") }
-      $n
-    }
+    else { bad("$at: there is no host.$n") unless $hand{$n} || $traits{$n}; $n }
   }gex;
   $b
 }
@@ -469,7 +413,7 @@ sub trait_iface {
   for my $f (@{$d->{fn}}) {
     my $ret = of_trait($f->{gives}, $f->{at});
     my $c = { p => [], pre => [], post => [], what => "$n.$f->{name}", r => { k => 'num', b => $ret eq '' ? 'void' : $ret }, ret => $ret, none => $ret eq '' ? undef : $ret eq 'bool' ? 'false' : $ret =~ /^f/ ? '0.0' : $ret =~ /^[ui]\d/ ? '0' : "$ret { raw: 0 }" };
-    bad("$f->{at}: a struct comes back through a `mut` argument") if $T->{rec}{$ret} && plain($T->{rec}{$ret});
+    bad("$f->{at}: a struct comes back through a `mut` argument") if $hand{$ret} && !$one_number{$ret};
     my ($deep, @in) = (0, ''); for my $x (split //, $f->{takes}) { $deep++ if $x =~ /[\[(<]/; $deep-- if $x =~ /[\])>]/; if ($x eq ',' && !$deep) { push @in, '' } else { $in[-1] .= $x } }
     for (grep { /\S/ } @in) {
       /^\s*(move |mut )?(\w+): (.+?)\s*$/ or do { bad("$f->{at}: what is `$_`?"); next };
@@ -494,13 +438,11 @@ sub by_custom {
 }
 sub plan {
   my ($what, $type, $params, $com) = @_;
-  return host_plan($what, $type, $params) if $pass eq 'host';
   my ($ret, @types) = fn_type($type);
   defined $ret or do { bad("$what: cannot read `$type`"); return };
   my @p = @$params;
   if (@types != @p) { bad("$what takes any number of arguments; Blood cannot call it"); return }
   my $c = { p => [], pre => [], post => [], what => $what };
-  my $P = $pass eq 'host' ? 'win.' : '';
   my (@iid, @void);
   for my $i (0 .. $#p) {
     my $t = $p[$i]{t} = ty($p[$i]{type});
@@ -575,7 +517,7 @@ sub by_address {
 }
 sub body { # the wrapper's text, for a call that is `$call`
   my ($c, $head, $guard, $call, $needs) = @_;
-  my $fail = $c->{r}{hr} ? ($pass eq 'host' ? 'win.' : '') . 'E_NOINTERFACE' : $c->{none} // '';
+  my $fail = $c->{r}{hr} ? $P . 'E_NOINTERFACE' : $c->{none} // '';
   my @l = @{$c->{pre}}; s/FAILED/$fail/ for @l;
   my $sig = "$head(" . join(', ', map { $_->{w} // () } @{$c->{p}}) . ')' . ($c->{ret} ? " -> $c->{ret}" : '') . " needs { $needs }";
   $sig =~ s/\((?=mut me|me)(.*?), \)/($1)/;
@@ -586,7 +528,7 @@ sub body { # the wrapper's text, for a call that is `$call`
   "$sig {\n" . join('', map { "    $_\n" } @t) . "}\n"
 }
 
-# ---- The host's own functions and Windows'
+# ---- Functions
 
 my (%text, %libs, %asked);
 my %inline;
@@ -610,13 +552,12 @@ sub function {
       . body($c, "pub fn $n" . ($c->{generic} ? '<I: win.Interface>' : ''), ["at_$n() == 0", $c->{r}{hr} ? 'MISSING' : $c->{none}], "Com.$op(" . join(', ', "at_$n()", map { $_->{a} } @{$c->{p}}) . ')', 'Calls, std.Unsafe');
     return;
   }
-  push @{$asked{$w->{lib} // ''}}, $n if $pass eq 'win';
+  push @{$asked{$w->{lib} // ''}}, $n;
   my $i = 0;
   $text{dll}{$n} = "    fn $o(" . join(', ', map { my $l = $_->{n}; $_->{o} =~ /^(\@ptr )?((?:mut|move) )?(.*)/; ($1 // '') . ($2 // '') . "$l: $3" } @{$c->{p}}) . ')' . ($c->{ret} ? " -> $c->{ret}" : '') . " = \"$n\";\n";
-  return if $pass eq 'host';
   my $deep = @{$c->{post}} || $c->{generic};
-  $text{functions}{$n} = ($deep ? '' : '@inline ') . body($c, "pub fn $o" . ($c->{generic} ? '<I: win.Interface>' : ''), undef, ($pass eq 'host' ? 'C' : 'Dll') . ".$o(" . join(', ', map { $_->{a} } @{$c->{p}}) . ')',
-    $pass eq 'host' ? 'C, win.Calls, std.Unsafe' : $deep ? 'Calls, std.Unsafe' : 'Calls');
+  $text{functions}{$n} = ($deep ? '' : '@inline ') . body($c, "pub fn $o" . ($c->{generic} ? '<I: win.Interface>' : ''), undef, "Dll.$o(" . join(', ', map { $_->{a} } @{$c->{p}}) . ')',
+    $deep ? 'Calls, std.Unsafe' : 'Calls');
 }
 
 # ---- Interfaces
@@ -654,7 +595,6 @@ sub lineage { grep { $_->{name} !~ m{_impl(?:_|$)} } chain(shift) }
 sub com { grep { $_->{name} eq 'IUnknown' } chain(shift) }
 sub write_iface {
   my $r = shift; my $n = $r->{name};
-  my $P = $pass eq 'host' ? 'win.' : '';
   my $slots = $tables{$n} or do { bad("$n: clang told no table"); return };
   my (@line, $k);
   if (com($r)) { for my $b (reverse lineage($r)) { my $i = $k++ // 0; push @line, "$i => .Some(" . ($b->{name} eq 'IUnknown' ? "${P}IUNKNOWN" : "IID_$b->{name}") . ')'; } push @line, '_ => .None' }
@@ -673,16 +613,16 @@ sub write_iface {
       $c{p} = [{ w => "me: $n" }, @p];
       my $op = by_address(\@o, $c{ret});
       my $none = $c->{r}{hr} ? "${P}E_POINTER" : $c{none};
-      $t .= body(\%c, "pub fn $n.$x->{as}" . ($c->{generic} ? '<I: win.Interface>' : ''), ['me.raw == 0', $none], ($pass eq 'host' ? 'Host' : 'Com') . ".$op(" . join(', ', "${P}slot(me.raw, $i)", 'me.raw', map { $_->{a} } @p) . ')', $pass eq 'host' ? 'Host, win.Calls, std.Unsafe' : 'Calls, std.Unsafe');
+      $t .= body(\%c, "pub fn $n.$x->{as}" . ($c->{generic} ? '<I: win.Interface>' : ''), ['me.raw == 0', $none], ($P ? 'Host' : 'Com') . ".$op(" . join(', ', "${P}slot(me.raw, $i)", 'me.raw', map { $_->{a} } @p) . ')', $P ? 'Host, win.Calls, std.Unsafe' : 'Calls, std.Unsafe');
     }
   }
   $text{interfaces}{$n} = $t;
 }
-sub out { my ($b, $name) = @_; my $n = ucfirst($b =~ s/^win\.//r); $n = "Out$n"; if ($pass eq 'host' && $b !~ /^[A-Z]/) { need('win_out', $b); return "win.$n" } $outs{$n} = $b; $n }
+sub out { my ($b, $name) = @_; my $n = ucfirst($b =~ s/^win\.//r); $n = "Out$n"; $outs{$n} = $b; $n }
 # What Windows calls: every pointer is a number or a place.
 sub incoming {
   my ($q, $m) = @_;
-  my $t = $q->{t}; my $P = $pass eq 'host' ? 'win.' : '';
+  my $t = $q->{t};
   if ($t->{k} eq 'ptr') {
     my $to = $t->{to};
     return bt($to) if $to->{k} eq 'iface';
@@ -769,7 +709,7 @@ sub flat { # the fields that Blood gets, each with its path in C
   @o
 }
 my (%offsets, %blood, %halves);
-sub b_size { my $t = shift; my $k = $t->{k}; if ($k eq 'struct') { return (16, 4) if is_guid($t); my $n = struct_name($t->{rec}); write_struct($t->{rec}, $n) if !$blood{$n} && own($t->{rec}); return $blood{$n} ? @{$blood{$n}} : rec_size($t->{rec}) } if ($k eq 'arr') { my ($s, $a) = b_size($t->{of}); return ($s * $t->{n}, $a) } c_size($t) }
+sub b_size { my $t = shift; my $k = $t->{k}; if ($k eq 'struct') { return (16, 4) if is_guid($t); my $n = struct_name($t->{rec}); write_struct($t->{rec}, $n) if !$blood{$n}; return $blood{$n} ? @{$blood{$n}} : rec_size($t->{rec}) } if ($k eq 'arr') { my ($s, $a) = b_size($t->{of}); return ($s * $t->{n}, $a) } c_size($t) }
 sub write_struct {
   my ($r, $n) = @_;
   return if $blood{$n};
@@ -839,9 +779,8 @@ sub value { my ($n, $c, $t, $as) = @_; return if $value_type{$n} || $hand{$n}; $
 sub enum_values { my $e = shift; for my $c (@{$e->{consts}}) { my $n = $e->{scoped} ? "$e->{name}_$c" : $c; value($n, ($e->{ns} // '') . ($e->{scoped} ? "$e->{name}::" : '') . $c, ty($e->{name})) } }
 
 sub probe {
-  my @t = ($pass eq 'win' ? '' : includes($pass), "#include <cstddef>\n");
-  my %iface = map { $_->[1] => $_->[2] } grep { $_->[0] eq 'iface' && !($pass eq 'host' && $traits{$_->[1]}) } @order;
-  push @t, "using namespace vein;\n" if $pass eq 'host';
+  my @t = "#include <cstddef>\n";
+  my %iface = map { $_->[1] => $_->[2] } grep { $_->[0] eq 'iface' } @order;
   push @t, "extern \"C\" {\n";
   for (@values) {
     my ($n, $c, $t) = @$_;
@@ -854,13 +793,13 @@ sub probe {
   }
   for (grep { $_->[0] eq 'struct' } @order) {
     my ($k, $n, $r) = @$_;
-    my $c = $r->{cpp} // ($r->{ns} // "") . ($r->{ns} || $pass eq "host" ? $r->{name} : $n);
+    my $c = $r->{cpp} // ($r->{ns} // "") . ($r->{ns} ? $r->{name} : $n);
     push @t, "extern const unsigned z_$n\[] = { " . join(', ', "sizeof($c)", map { $_->{bits} ? () : "offsetof($c, $_->{path})" } @{$r->{flat}}) . " };\n";
   }
   push @t, "}\n";
   for my $n (sort keys %iface) { my $r = $iface{$n}; my $c = $r->{cpp} // ($r->{ns} // '') . $n; push @t, "struct T_$n : $c { T_$n(); }; T_$n\::T_$n() {}\n" }
-  put_file("$pass-values.cpp", join '', @t);
-  open my $h, '-|', "$cc -w -fno-color-diagnostics -Ihost -Ihost/win $pch -O1 -S -emit-llvm -Xclang -fdump-vtable-layouts -o $out/$pass.ll $out/$pass-values.cpp" or die;
+  put_file("win-values.cpp", join '', @t);
+  open my $h, '-|', "$cc -w -fno-color-diagnostics $pch -O1 -S -emit-llvm -Xclang -fdump-vtable-layouts -o $out/win.ll $out/win-values.cpp" or die;
   my ($in, $now);
   while (<$h>) {
     if (/^VFTable for .*'(.+)' \(\d+ entr/) { my $n = $1 =~ /^T_(\w+)$/ ? $1 : ''; $in = $n && !$tables{$n} ? $tables{$n} = [] : undef; $now = $in && winrt($iface{$n}); next }
@@ -876,7 +815,7 @@ sub probe {
   close $h or finish_clang();
   for my $n (grep { $iface{$_} } keys %tables) { my ($d) = grep { $_->{m}{name} =~ /^~/ } @{named_methods($iface{$n})}; $_ eq '~' and $_ = $d->{key} // '~' for @{$tables{$n}} }
   my (%v, %g);
-  open $h, '<', "$out/$pass.ll" or die;
+  open $h, '<', "$out/win.ll" or die;
   while (<$h>) { if (/^\@v_(\w+) = .*?constant (.*?)(?:, align \d+)?$/) { $v{$1} = $2 } elsif (/^\@z_(\w+) = .*?constant (.*)/) { my ($n, $s) = ($1, $2); my @o = $s =~ /\bi32 (-?\d+)/g; @o = (0) x $1 if !@o && $s =~ /\[(\d+) x/; $offsets{$n} = \@o } elsif (/^\@(\w+) = .*?constant ((?:%|\[).*)/ || /^\@"\?(\w+)\@\@\S+ = .*?constant (.*)/) { $g{$1} = $2 } }
   close $h;
   for (@values) {
@@ -942,75 +881,57 @@ sub want {
   }
   bad("$w->{at}: the headers have no $n");
 }
-sub run_pass {
-  $pass = shift;
-  (%need, %full, %made, %parts, %pub, %outs, %ops, %text, %tables, %offsets, %blood, %value_type, %value_as) = (); @order = @values = ();
-  %hand = %{$by_hand{$pass} // {}};
-  read_headers($pass);
-  my @w = @{$list{$pass}{want}};
+sub guid_is { my $u = shift; "${P}GUID = $P" . guid($u) . "\n" }
+sub windows {
+  %hand = %{$by_hand{win} // {}};
+  read_headers();
+  my @w = @{$list{want}};
   # The struct's name is the one the list has.
   for my $w (@w) { my $n = $w->{name}; next unless $T->{rec}{$n} || $T->{td}{$n}; my $t = ty($n); next unless $t->{k} eq 'struct' && $n =~ /(\w+)$/; my $c = $t->{rec}{name}; if ($pub{$c} && $pub{$c} ne $1) { bad("$w->{at}: $1 and $pub{$c} are one struct; name one of them") } $pub{$c} = $1; $parts{$c} = $w->{parts} }
-  if ($pass eq 'host') { host_wants() }
-  if ($pass eq 'win') { want($_) for @w }
+  want($_) for @w;
   # Structs lead to further ones, and interfaces need the names of those they inherit from.
   my $i = 0;
   while ($i < @order) {
     my ($k, $n, $r) = @{$order[$i++]};
-    if ($k eq 'struct') { $r->{flat} = [flat($r, $parts{$r->{name}} // [], '')]; for (grep { $_->{t} } @{$r->{flat}}) { bt($_->{t}); callback($_->{t}{fnptr}, $_->{t}{s}) if $_->{t}{fnptr} && $pass eq 'win' } }
+    if ($k eq 'struct') { $r->{flat} = [flat($r, $parts{$r->{name}} // [], '')]; for (grep { $_->{t} } @{$r->{flat}}) { bt($_->{t}); callback($_->{t}{fnptr}, $_->{t}{s}) if $_->{t}{fnptr} } }
     # What a template gives is there whole: it has no name in the list that one would look for.
     if ($k eq 'iface' && $r->{args}) { $full{$n} = 1; plan_methods($r) }
-    if ($k eq 'iface') { for my $b (lineage($r)) { next if $b->{name} eq 'IUnknown'; next unless com($r); next if !own($b); $b->{uuid} ? ($text{iids}{$b->{name}} = "pub const IID_$b->{name}: " . ($pass eq 'host' ? 'win.' : '') . 'GUID = ' . ($pass eq 'host' ? 'win.' : '') . guid($b->{uuid}) . "\n") : bad("$b->{name} has no GUID in the headers") } }
+    if ($k eq 'iface') { for my $b (lineage($r)) { next if $b->{name} eq 'IUnknown'; next unless com($r); $b->{uuid} ? ($text{iids}{$b->{name}} = "pub const IID_$b->{name}: " . guid_is($b->{uuid})) : bad("$b->{name} has no GUID in the headers") } }
   }
   finish();
   probe();
   finish();
   for (@order) { my ($k, $n, $r) = @$_; $k eq 'struct' ? write_struct($r, $n) : $k eq 'iface' ? write_iface($r) : $k eq 'handle' ? ($text{handles}{$n} = "\@derive(Copy, Eq) \@repr(transparent) pub struct $n { pub raw: u64 }\n") : 0 }
   write_made($_) for values %made;
-  for my $n (sort keys %outs) { my $b = $outs{$n}; my $P = $pass eq 'host' ? 'win.' : '';
+  for my $n (sort keys %outs) { my $b = $outs{$n};
     $text{outs}{$n} = "\@derive(Copy, Eq) \@repr(transparent) pub struct $n { pub raw: u64 }\npub fn $n.set(o: $n, v: $b) needs { std.Unsafe } { ${P}set_at<$b>(o.raw, v) }\npub fn $n.get(o: $n) -> $b needs { ${P}Rt, std.Unsafe } { ${P}get_at<$b>(o.raw) }\n" }
   finish();
 }
 sub all_of { my $h = $text{$_[0]} // {}; join '', map { $h->{$_} } sort keys %$h }
 my $head = "// Written by tools/windows/bind; see win/api/list.\n";
 
-# ---- The host's headers
+# ---- The host's interfaces
 
-sub host_wants {
-  $held{$_->{name}} = 1 for @{$list{host}{want}};
+sub host {
+  $P = 'win.'; %hand = %{$by_hand{host} // {}};
+  $T = { rec => { IUnknown => { name => 'IUnknown', methods => [], bases => [], poly => 1 } } };
   trait_iface($_) for sort keys %traits;
-  for my $n (sort keys %{$T->{rec}}) {
-    next if $n =~ /::/; my $r = $T->{rec}{$n};
-    next unless $r->{def} && own($r) && !$r->{in};
-    next if $held{$n} || ($r->{ns} // '') !~ /^(?:vein::)?$/;
-    if (polymorphic($r)) { next unless com($r) && plain_methods($r); iface($r); $full{$n} = 1; $made{$n} = $r; plan_methods($r); plan_made($r) }
-    elsif (plain($r)) { struct($r) }
-  }
-  for my $n (sort keys %{$T->{fun}}) { next unless $n =~ /^Vein/; my $f = choose_fun($n); next unless $f->{c} && own($f) && !$f->{body}; function({ name => $n, at => 'host/win/blood.h' }) }
-  for my $n (sort keys %{$T->{enum}}) { my $e = $T->{enum}{$n}; enum_values($e) if own($e) && @{$e->{consts}} }
+  for my $n (grep { $T->{rec}{$_} } sort keys %traits) { my $r = $T->{rec}{$n}; $made{$n} = $full{$n} = 1; $text{iids}{$n} = "pub const IID_$n: " . guid_is($r->{uuid}); write_iface($r); plan_made($r); write_made($r) }
+  finish();
+  result('host/win/api.blood', "namespace host\n// Written by tools/windows/bind of the traits in host/win that have an `// id`.\n"
+    . "\n// Interfaces of the host.\n" . all_of('iids') . all_of('interfaces') . all_of('made')
+    . "pub extern service Host {\n" . join('', map { $ops{$_} } sort keys %ops) . "}\n"
+    . "/// The methods of objects made in Blood, by the place each has.\npub extern service Slots {\n" . all_of('slots') . "}\n"
+    . "pub bundle Api = { Host, Slots }\n");
+  $P = ''; (%full, %made, %ops, %text, %tables) = ();
 }
-sub plain { my $r = shift; return 0 if @{$r->{bases}}; for my $f (@{$r->{fields}}) { if ($f->{rec}) { return 0 unless plain($f->{rec}); next } return 0 unless plain_type(ty($f->{type})) } @{$r->{fields}} > 0 }
-sub plain_type { my $t = shift; return 1 if $t->{k} =~ /^(?:num|handle|ptr|fn)$/ && !$t->{ref}; return plain_type($t->{of}) if $t->{k} eq 'arr'; $t->{k} eq 'struct' && (!own($t->{rec}) || plain($t->{rec})) }
-sub plain_methods { my $r = shift; for my $b (chain($r)) { for my $m (grep { $_->{virtual} } @{$b->{methods}}) { my ($ret, @a) = fn_type($m->{type}); for ($ret, @a) { my $t = ty($_); return 0 if $t->{k} eq 'opaque' || $t->{k} eq 'struct' && own($t->{rec}) && !plain($t->{rec}) } } } 1 }
 
 my $names = join ' ', map { my $p = $_; map { "$p.$_" } sort keys %{$by_hand{$p}} } qw(win host);
-my $host_from = join '', $names, $traits, map({ file($_) } sort split /\n/, `find host -name '*.h'`), map { join ' ', $_->{name}, $_->{made}, @{$_->{parts}}, $_->{as} // '' } @{$list{host}{want}};
-my $files = kept('all', join('', $host_from, file('win/api/list'), file($linked) =~ s{^.*\n}{}r, map { file($_) } sort glob 'win/*.blood'), sub {
+my $files = kept('all', join('', $names, $traits, file('win/api/list'), file($linked) =~ s{^.*\n}{}r, map { file($_) } sort glob 'win/*.blood'), sub {
 
-my $host = kept('host', $host_from, sub {
-  run_pass('host');
-  $text{outs} = {};
-  result('host/win/api.blood', "namespace host\n$head\n// Structs of the host.\n" . all_of('handles') . all_of('structs')
-    . "\n// Interfaces of the host.\n" . all_of('iids') . all_of('interfaces') . all_of('made') . all_of('outs')
-    . "\n/// The host's functions with C names.\npub extern service C {\n" . all_of('dll') . "}\n" . all_of('functions')
-    . (%ops ? "pub extern service Host {\n" . join('', map { $ops{$_} } sort keys %ops) . "}\n" : '')
-    . "\n// Values.\n" . all_of('constants')
-    . (%made ? "/// The methods of objects made in Blood, by the place each has.\npub extern service Slots {\n" . all_of('slots') . "}\n" : '')
-    . "pub bundle Api = { " . join(', ', 'C', %ops ? 'Host' : (), %made ? 'Slots' : ()) . " }\n");
-  { file => $made_files{'host/win/api.blood'}, needs => [sort keys %from_win] }
-});
-$made_files{'host/win/api.blood'} = $host->{file}; my @host_needs = @{$host->{needs}};
-push @{$list{win}{want}}, map { { name => $_, made => '', parts => [], dll => '', at => 'the host' } } grep { my $n = $_; !grep { $_->{name} eq $n } @{$list{win}{want}} } @host_needs;
-run_pass('win');
+host();
+push @{$list{want}}, map { { name => $_, made => '', parts => [], dll => '', at => 'the host' } } grep { my $n = $_; !grep { $_->{name} eq $n } @{$list{want}} } sort keys %from_win;
+windows();
 $told{$_} or bad("$address{$_}: there is no $_") for sort keys %address;
 finish();
 
@@ -1040,7 +961,7 @@ result('win/api/constants.blood', "namespace win\n$head\n" . all_of('constants')
 result('win/api/interfaces.blood', "namespace win\n$head\n" . all_of('iids') . all_of('interfaces')
   . "/// Calls by address. One op for all that have the same types in C.\npub extern service Com {\n" . join('', map { $ops{$_} } sort keys %ops) . "}\n");
 result('win/api/made.blood', "namespace win\n$head// What an object made in Blood has to have, and the callbacks.\n\n" . all_of('made') . "/// By the place each has.\npub extern service Slots {\n" . all_of('slots') . "}\npub extern service Code {\n" . all_of('code') . "}\n" . all_of('outs'));
-my $found = grep { $_->{dll} } @{$list{win}{want}};
+my $found = grep { $_->{dll} } @{$list{want}};
 result('win/api/functions.blood', "namespace win\n$head\npub extern service Dll {\n" . all_of('dll') . "}\n" . all_of('functions')
   . ($found ? "/// A function that not every Windows has, 0 for none. It is looked for once.\npriv fn found(f: win.Fixed<u64>, dll: str, name: std.ffi.CStr) -> u64 needs { Rt, std.Unsafe } {\n    let at = f.get()\n    if at > 1 { return at }\n    if at == 1 { return 0 }\n    let library = Rt.LoadLibraryExW(w(dll).units[..], 0, 0x800)\n    at = if library == 0 { 0 } else { Rt.GetProcAddress(library, name) }\n    f.set(if at == 0 { 1 } else { at })\n    at\n}\n" : ''));
 result('win/api/all.blood', "namespace win\n$head\n/// What the generated calls need.\npub bundle Calls = { Rt, Dll, Com }\n/// What code of the host needs to use this package.\npub bundle Kit = { Rt, Basis, Dll, Com, Code, Slots }\n");
