@@ -4,8 +4,10 @@
 
 namespace vein {
 extern "C" {
-plain::Reader VeinLongPath(const char *path, uint64_t length);
-bool VeinIsWhole(const char *path, uint64_t length);
 bool VeinMakeFolder(const char *path, uint64_t length);
+/// Where a path of `files.blood` is, as `temp:` and a name.
+plain::Reader VeinFileOf(const char *path, uint64_t length);
+/// A name nothing else has.
+plain::Reader VeinUniqueName();
 }
 }
