@@ -2,6 +2,7 @@
 #include "blood.h"
 #include "system.h"
 #include "settings.h"
+#include "dialogs.h"
 
 namespace vein {
 extern "C" bool VeinMakeFolder(const char *path, uint64_t n) { return sys::makeFolder(wide({path, n})); }
@@ -33,4 +34,18 @@ static sys::Queue &vault() { static auto &q = *new sys::Queue; return q; }
 extern "C" void VeinVault(void (*f)(uint64_t), uint64_t data) { vault().run([=] { f(data); }); }
 extern "C" void VeinVaultReady() { vault(); }
 extern "C" void VeinAside(void (*f)(uint64_t), uint64_t data) { sys::aside([=] { f(data); }); }
+
+// files
+extern "C" plain::Reader VeinRealPathOf(HANDLE open) { return lend(narrow(sys::realPath(open))); }
+extern "C" uint32_t VeinPlaceFile(const char *from, uint64_t n, const char *to, uint64_t m, bool copy) { return sys::placeFile(wide({from, n}), wide({to, m}), copy); }
+
+// dialogs
+extern "C" void VeinShareSheet(HWND over, const char *text, uint64_t textLength, const char *link, uint64_t linkLength, const char *title, uint64_t titleLength,
+                          const char *files, uint64_t filesLength, void (*end)(int32_t, const char *, uint64_t, IUnknown *), IUnknown *data) {
+    sys::Sharing s{{text, textLength}, {link, linkLength}, {title, titleLength}, {}};
+    Reader r{reinterpret_cast<const uint8_t *>(files), reinterpret_cast<const uint8_t *>(files) + filesLength};
+    for (auto &f : sys::takeList(r)) s.files.push_back(wide(f));
+    Com<IUnknown> held(data);
+    sys::share(over, std::move(s), [end, held](int32_t status, const std::string &words) { end(status, words.data(), words.size(), held.Get()); });
+}
 }

@@ -40,5 +40,29 @@ void VeinVault(void (*f)(uint64_t data), uint64_t data);
 void VeinVaultReady();
 /// `sys::aside`: on a thread of Windows' pool that may wait long, with COM there.
 void VeinAside(void (*f)(uint64_t data), uint64_t data);
+
+// files
+/// Where an open file or folder really is, with links followed.
+plain::Reader VeinRealPathOf(HANDLE open);
+/// Moves or copies a file or a folder, in place of what is there. What went wrong, or 0.
+uint32_t VeinPlaceFile(const char *from, uint64_t length, const char *to, uint64_t toLength, bool copy);
+
+// dialogs
+/// `sys::share` of dialogs_share.cpp. `files` is a list of whole paths; `end` hears an outcome and its words, with `data`, which
+/// is held until then.
+void VeinShareSheet(HWND over, const char *text, uint64_t textLength, const char *link, uint64_t linkLength, const char *title, uint64_t titleLength,
+               const char *files, uint64_t filesLength, void (*end)(int32_t status, const char *words, uint64_t length, IUnknown *data), IUnknown *data);
 }
+
+/// A dialog that waits for its turn: `show` runs on a thread of its own with a COM apartment, with the window it opens over or NULL.
+MIDL_INTERFACE("6b1f0a52-3c1e-4d0c-9a51-7d1be5a10092") ShowCalls : public IUnknown {
+    virtual void STDMETHODCALLTYPE show(HWND over) = 0;
+};
+
+/// Who hears the color panel or the font panel: a color, 0xAARRGGBB, or a family and a size, and that the user closed it.
+MIDL_INTERFACE("6b1f0a52-3c1e-4d0c-9a51-7d1be5a10091") PanelCalls : public IUnknown {
+    virtual void STDMETHODCALLTYPE color(uint32_t argb) = 0;
+    virtual void STDMETHODCALLTYPE font(const char *family, uint64_t length, float size) = 0;
+    virtual void STDMETHODCALLTYPE closed() = 0;
+};
 }

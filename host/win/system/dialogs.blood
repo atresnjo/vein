@@ -88,3 +88,484 @@ pub fn centered(over: Rect, work: Rect, w: i32, h: i32) -> (i32, i32) {
     (x, y)
 }
 fn between(n: i32, low: i32, high: i32) -> i32 { if n < low { low } else if n > high { high } else { n } }
+
+// ---- With Windows, for the dialogs of this folder
+
+/// The window dialogs open over: never a panel, and none when no window is on the screen.
+pub fn owner() -> win.HWND needs { host.win.All, std.Unsafe } {
+    let w = host.front()
+    if !w.empty() && win.IsWindowVisible(w.hwnd()) != 0 { w.hwnd() } else { win.HWND { raw: 0 } }
+}
+
+// ---- One dialog after the other
+
+@derive(Copy) struct Asking { waiting: win.List<win.Strong<host.ShowCalls>>, showing: bool }
+const ASKING: win.Fixed<Asking> = win.fixed("host.win.system.dialogs.asking")
+@derive(Copy) struct Turn { show: win.Strong<host.ShowCalls>, over: win.HWND }
+
+/// `show` opens on a thread of its own with a COM apartment, so that the app goes on while the dialog waits. Dialogs that hold
+/// up the window come one after the other. On the UI thread.
+pub fn ask(show: host.ShowCalls) needs { host.win.All, std.Unsafe } {
+    let a = ASKING.get()
+    a.waiting.push(win.strong(show))
+    ASKING.set(a)
+    // What is asked for while operations are applied opens over the window they leave.
+    host.soon({ => next() })
+}
+fn next() needs { host.win.All, std.Unsafe } {
+    let a = ASKING.get()
+    if a.showing || a.waiting.len() == 0 { return }
+    let show = win.own(a.waiting.get(0).get())
+    ASKING.edit({ mut a => a.showing = true })
+    a.waiting.remove(0)
+    host.apart(Turn { show: win.strong(show.it()), over: owner() }, { t => turn(t) })
+    show.release()
+}
+fn turn(t: Turn) needs { host.win.All, std.Unsafe } {
+    t.show.get().show(t.over)
+    host.soon({ => shown() })
+}
+fn shown() needs { host.win.All, std.Unsafe } {
+    ASKING.edit({ mut a => a.showing = false })
+    next()
+}
+
+/// Whether the words run from right to left, for a dialog's layout.
+pub fn mirrored() -> bool needs { host.win.All, std.Unsafe } {
+    let spoken = host.C.VeinLanguages()
+    let all = spoken.strs()
+    let layout = win.cell(0u32)
+    if all.len() > 0 { let _ = win.GetLocaleInfoEx(win.w(all[0]), win.LOCALE_IREADINGLAYOUT | win.LOCALE_RETURN_NUMBER, layout.at(), 2) }
+    let n = layout.get()
+    layout.release()
+    n == 1
+}
+
+/// What a dialog answers, carried to the UI thread.
+@derive(Copy) pub struct Answer { pub request: u32, pub status: i32, pub body: win.Text }
+/// Answers `request` from any thread.
+pub fn answer(request: u32, status: i32, body: [u8]) needs { host.win.All, std.Unsafe } {
+    host.later(Answer { request, status, body: win.kept_bytes(body) }, { a => answered(a) })
+}
+fn answered(a: Answer) needs { host.win.All, std.Unsafe } { host.reply(a.request, a.status, a.body.bytes()[..]) }
+
+// ---- What the user gave the app to keep. Windows lets an app open again whatever its user may, so all there is to
+// remember is which file it was, for when it was moved or renamed.
+
+@derive(Copy) struct Keeping { read: bool, all: win.Text }
+const KEEPING: win.Fixed<Keeping> = win.fixed("host.win.system.dialogs.kept")
+fn kept_in() -> str needs { host.win.All, std.Unsafe } { host.win.system.files.under(host.data_folder(), host.win.system.dialogs_kept.FILE) }
+
+/// What is kept, read the first time. On the UI thread.
+fn kept() -> Vec<host.win.system.dialogs_kept.Kept> needs { host.win.All, std.Unsafe } {
+    let k = KEEPING.get()
+    if k.read { return host.win.system.dialogs_kept.read(k.all.bytes()[..]) }
+    let all = host.win.system.dialogs_kept.read((host.win.system.files.read(kept_in()) ?? Vec.new())[..])
+    KEEPING.set(Keeping { read: true, all: win.kept_bytes(host.win.system.dialogs_kept.written(all[..])[..]) })
+    all
+}
+fn store(all: [host.win.system.dialogs_kept.Kept]) needs { host.win.All, std.Unsafe } {
+    let bytes = win.kept_bytes(host.win.system.dialogs_kept.written(all)[..])
+    KEEPING.set(Keeping { read: true, all: bytes })
+    host.win.system.files.disk(bytes, { b => stored(b) })
+}
+fn stored(bytes: win.Text) needs { host.win.All, std.Unsafe } {
+    let _ = host.win.system.files.make_folder(host.data_folder())
+    if !host.win.system.files.write(kept_in(), bytes.bytes()[..]) { host.log("could not keep what was picked: ${host.win.system.files.words(win.Rt.GetLastError())}") }
+}
+
+const SHARED: u32 = 7 // FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE
+fn open_plainly(path: str) -> win.HANDLE needs { host.win.All, std.Unsafe } {
+    win.CreateFileW(win.w(host.win.system.files.long_path(path)), 0, SHARED, 0, win.OPEN_EXISTING, win.FILE_FLAG_BACKUP_SEMANTICS, win.HANDLE { raw: 0 })
+}
+fn id_of(h: win.HANDLE) -> Option<win.FILE_ID_INFO> needs { host.win.All, std.Unsafe } {
+    if h == win.INVALID_HANDLE_VALUE { return .None }
+    let i = win.cell(win.FILE_ID_INFO {})
+    let got = win.GetFileInformationByHandleEx(h, win.FileIdInfo, i.at(), win.size_FILE_ID_INFO) != 0
+    let info = i.get()
+    i.release()
+    if got { .Some(info) } else { .None }
+}
+fn close(h: win.HANDLE) needs { host.win.All, std.Unsafe } { if h != win.INVALID_HANDLE_VALUE && h.raw != 0 { let _ = win.CloseHandle(h) } }
+
+/// Which file a path names now; without an id where the disk has none. On any thread.
+fn marked(path: str) -> host.win.system.dialogs_kept.Kept needs { host.win.All, std.Unsafe } {
+    let h = open_plainly(path)
+    let info = id_of(h)
+    close(h)
+    match info {
+        .Some(i) => host.win.system.dialogs_kept.Kept { path: path.clone(), disk: i.VolumeSerialNumber, id: i.FileId.Identifier[..].to_vec() },
+        .None => host.win.system.dialogs_kept.Kept { path: path.clone(), disk: 0, id: [] },
+    }
+}
+/// Where it is now, empty when it is gone. A program that saves puts another file in its place, so the path counts first.
+fn where_now(k: host.win.system.dialogs_kept.Kept) -> str needs { host.win.All, std.Unsafe } {
+    if win.GetFileAttributesW(win.w(host.win.system.files.long_path(k.path))) != win.INVALID_FILE_ATTRIBUTES { return k.path.clone() }
+    if k.id.len() != host.win.system.dialogs_kept.ID { return "" }
+    let room = Vec.filled(host.win.system.files.units(k.path) + 2, 0u16)
+    let size = room.len().to_u32()
+    if win.GetVolumePathNameW(win.w(k.path), mut room, size) == 0 { return "" }
+    let volume = open_plainly(win.words(room[..]))
+    let info = id_of(volume)
+    let on = match info { .Some(i) => i.VolumeSerialNumber == k.disk, .None => false }
+    if !on { close(volume); return "" }
+    // The id lies where the union has its `ExtendedFileId`: the same sixteen bytes.
+    let b = k.id
+    let d = win.FILE_ID_DESCRIPTOR { dwSize: win.size_FILE_ID_DESCRIPTOR, Type: win.ExtendedFileIdType, ObjectId: win.GUID {
+        a: b[0].to_u32() | b[1].to_u32() << 8 | b[2].to_u32() << 16 | b[3].to_u32() << 24, b: b[4].to_u16() | b[5].to_u16() << 8, c: b[6].to_u16() | b[7].to_u16() << 8,
+        d: [b[8], b[9], b[10], b[11], b[12], b[13], b[14], b[15]],
+    } }
+    let h = win.OpenFileById(volume, mut d, 0, SHARED, 0, win.FILE_FLAG_BACKUP_SEMANTICS)
+    let now = if h.raw != 0 && h != win.INVALID_HANDLE_VALUE { host.C.VeinRealPathOf(h).rest() } else { "" }
+    close(h)
+    close(volume)
+    if host.win.system.dialogs_kept.thrown_away(now) { "" } else { now }
+}
+
+@derive(Copy) struct Given { request: u32, names: win.Text, marks: win.Text }
+/// Answers with the paths picked, and remembers them first when the app keeps them. On any thread.
+fn give(request: u32, paths: [str], keep: bool) needs { host.win.All, std.Unsafe } {
+    let marks: Vec<host.win.system.dialogs_kept.Kept> = []
+    if keep { for p in paths { marks.push(marked(p)) } }
+    host.later(Given { request, names: win.kept_bytes(listed(paths)[..]), marks: win.kept_bytes(host.win.system.dialogs_kept.written(marks[..])[..]) }, { g => given(g) })
+}
+fn given(g: Given) needs { host.win.All, std.Unsafe } {
+    let all = kept()
+    if host.win.system.dialogs_kept.keep(mut all, host.win.system.dialogs_kept.read(g.marks.bytes()[..])) { store(all[..]) }
+    host.reply(g.request, 0, g.names.bytes()[..])
+}
+/// A list for the app: how many, then each.
+fn listed(all: [str]) -> Vec<u8> {
+    let b = host.bytes()
+    b.u32(all.len().to_u32())
+    for one in all { b.str(one) }
+    b.all().to_vec()
+}
+
+// ---- Opening
+
+fn path_of(item: win.IShellItem) -> str needs { host.win.All, std.Unsafe } {
+    let p = 0u64
+    if item.raw == 0 || item.GetDisplayName(win.SIGDN_FILESYSPATH, mut p) < 0 { return "" }
+    win.taken(p)
+}
+
+/// Windows picks either files or folders. Where both will do, the dialog for files has a button that takes the folder.
+@derive(Copy) struct Takes { taken: win.Text }
+const TAKES: win.Kind<Takes> = win.kind("host.win.system.dialogs.takes")
+
+fn clicked(me: win.IFileDialogControlEvents, c: win.IFileDialogCustomize) -> i32 needs { host.win.All, std.Unsafe } {
+    let dialog: win.Own<win.IFileDialog> = win.query(c)
+    defer dialog.release()
+    if dialog.empty() { return win.S_OK }
+    // The one that is selected, else the one that is open. A .zip says it is a folder too.
+    let item = win.none<win.IShellItem>()
+    defer item.release()
+    let wanted = win.SFGAO_FOLDER | win.SFGAO_STREAM | win.SFGAO_FILESYSTEM
+    let is = 0u32
+    if dialog.it().GetCurrentSelection(mut item) < 0 || item.empty() || item.it().GetAttributes(wanted, mut is) < 0 || is & wanted != win.SFGAO_FOLDER | win.SFGAO_FILESYSTEM {
+        let _ = dialog.it().GetFolder(mut item)
+    }
+    let taken = path_of(item.it())
+    let t = win.kept(taken)
+    TAKES.edit(me, { mut s => s.taken = t })
+    if !taken.is_empty() { let _ = dialog.it().Close(win.S_OK) }
+    win.S_OK
+}
+
+/// What Explorer calls a type, or the patterns themselves for several.
+fn name_for(patterns: str) -> str needs { host.win.All, std.Unsafe } {
+    let .Some(ext) = host.win.system.kinds.lone(patterns) else { return patterns.clone() }
+    let i = win.cell(win.SHFILEINFOW {})
+    let got = win.SHGetFileInfoW(win.w(ext), win.FILE_ATTRIBUTE_NORMAL, i.at(), win.size_SHFILEINFOW, win.SHGFI_USEFILEATTRIBUTES | win.SHGFI_TYPENAME) != 0
+    let name = win.words(i.get().szTypeName[..])
+    i.release()
+    if got && !name.is_empty() { name } else { patterns.clone() }
+}
+
+/// What a dialog for files is asked with.
+@derive(Copy) struct Look { start: win.Text, message: win.Text, button: win.Text }
+fn look_of(args: host.Reader) -> Look needs { host.win.All, std.Unsafe } {
+    let r = args
+    let start = r.str()
+    let message = r.str()
+    let button = r.str()
+    Look { start: win.kept(if start.is_empty() { "" } else { host.win.system.files.file_of(start) }), message: win.kept(message), button: win.kept(button) }
+}
+fn dress(d: win.IFileDialog, l: Look) needs { host.win.All, std.Unsafe } {
+    let folder = win.none<win.IShellItem>()
+    if !l.start.empty() && win.SHCreateItemFromParsingName(win.w(l.start.get()), win.IBindCtx { raw: 0 }, mut folder) >= 0 { let _ = d.SetFolder(folder.it()) }
+    folder.release()
+    if !l.message.empty() { let _ = d.SetTitle(win.w(l.message.get())) }
+    if !l.button.empty() { let _ = d.SetOkButtonLabel(win.w(l.button.get())) }
+}
+
+/// A dialog for files or folders, waiting for its turn: `what` 0 for `pick`, 1 for the app's own `pickFolder`, 2 for `pick.save`.
+@derive(Copy) struct Picking {
+    request: u32, what: u32, pick: Pick, look: Look, types: win.Text, button: win.Text,
+    name: win.Text, source: win.Text, bytes: win.Text,
+}
+const PICKING: win.Kind<Picking> = win.kind("host.win.system.dialogs.picking")
+
+/// The paths, or why there are none.
+fn pick_paths(over: win.HWND, p: Picking) -> (i32, Vec<str>) needs { host.win.All, std.Unsafe } {
+    let paths: Vec<str> = []
+    let d = win.none<win.IFileOpenDialog>()
+    defer d.release()
+    let how = 0u32
+    let hr = win.CoCreateInstance(win.CLSID_FileOpenDialog, win.IUnknown { raw: 0 }, win.CLSCTX_INPROC_SERVER, mut d)
+    if hr >= 0 { hr = d.it().GetOptions(mut how) }
+    if hr < 0 { return (hr, paths) }
+    how = how | win.FOS_FORCEFILESYSTEM | win.FOS_PATHMUSTEXIST | win.FOS_FILEMUSTEXIST | win.FOS_NOCHANGEDIR
+    if !p.pick.files { how = how | win.FOS_PICKFOLDERS }
+    if p.pick.many { how = how | win.FOS_ALLOWMULTISELECT }
+    hr = d.it().SetOptions(how)
+    if hr < 0 { return (hr, paths) }
+    let dialog = win.IFileDialog { raw: d.it().raw }
+    dress(dialog, p.look)
+    let types = p.types.get()
+    if p.pick.files && !types.is_empty() {
+        let (name, spec) = (win.wide(name_for(types)), win.wide(types))
+        let _ = dialog.SetFileTypes(1, [win.COMDLG_FILTERSPEC { pszName: name.at(), pszSpec: spec.at() }])
+        name.release()
+        spec.release()
+    }
+    let takes = win.none<win.IFileDialogEvents>()
+    defer takes.release()
+    let cookie = 0u32
+    let c: win.Own<win.IFileDialogCustomize> = win.query(d.it())
+    if p.pick.files && p.pick.folders && !c.empty() && c.it().AddPushButton(1, win.w(p.button.get())) >= 0 {
+        let _ = c.it().MakeProminent(1)
+        let t: win.Own<win.IFileDialogEvents> = TAKES.make()
+        let _ = dialog.Advise(t.it(), mut cookie)
+        takes.put(t.give())
+    }
+    c.release()
+    hr = dialog.Show(over)
+    if cookie != 0 { let _ = dialog.Unadvise(cookie) }
+    if hr < 0 { return (hr, paths) }
+    if !takes.empty() {
+        let taken = TAKES.state(takes.it()).taken.get()
+        if !taken.is_empty() { paths.push(taken); return (win.S_OK, paths) }
+    }
+    let all = win.none<win.IShellItemArray>()
+    defer all.release()
+    let count = 0u32
+    hr = d.it().GetResults(mut all)
+    if hr >= 0 { hr = all.it().GetCount(mut count) }
+    if hr < 0 { return (hr, paths) }
+    for i in 0..count {
+        let item = win.none<win.IShellItem>()
+        if all.it().GetItemAt(i, mut item) >= 0 { let path = path_of(item.it()); if !path.is_empty() { paths.push(path) } }
+        item.release()
+    }
+    (if paths.is_empty() { win.hresult(NOT_FOUND) } else { win.S_OK }, paths)
+}
+const NOT_FOUND: u32 = 1168 // ERROR_NOT_FOUND
+
+/// Answers with why there is nothing, from any thread.
+fn refuse(request: u32, hr: i32) needs { host.win.All, std.Unsafe } {
+    if win.unsigned(hr) == CANCELLED { answer(request, 2, []); return }
+    failed(request, win.unsigned(hr))
+}
+fn failed(request: u32, error: u32) needs { host.win.All, std.Unsafe } {
+    answer(request, host.win.system.outcome.of(error).code(), host.of(host.win.system.files.words(error)))
+}
+
+// ---- Saving
+
+fn pick_place(over: win.HWND, p: Picking) -> (i32, str) needs { host.win.All, std.Unsafe } {
+    let d = win.none<win.IFileSaveDialog>()
+    defer d.release()
+    let how = 0u32
+    let hr = win.CoCreateInstance(win.CLSID_FileSaveDialog, win.IUnknown { raw: 0 }, win.CLSCTX_INPROC_SERVER, mut d)
+    if hr >= 0 { hr = d.it().GetOptions(mut how) }
+    if hr >= 0 { hr = d.it().SetOptions(how | win.FOS_FORCEFILESYSTEM | win.FOS_OVERWRITEPROMPT | win.FOS_PATHMUSTEXIST | win.FOS_NOCHANGEDIR) }
+    if hr < 0 { return (hr, "") }
+    let dialog = win.IFileDialog { raw: d.it().raw }
+    dress(dialog, p.look)
+    let name = safe_name(p.name.get())
+    match extension(name) {
+        .Some(dot) => {
+            // So that a name typed without it gets the extension.
+            let pattern = "*$dot"
+            let (called, spec) = (win.wide(name_for(pattern)), win.wide(pattern))
+            let _ = dialog.SetFileTypes(1, [win.COMDLG_FILTERSPEC { pszName: called.at(), pszSpec: spec.at() }])
+            called.release()
+            spec.release()
+            let _ = d.it().SetDefaultExtension(win.w(dot[1..dot.len()]))
+        }
+        .None => {}
+    }
+    if !name.is_empty() { let _ = dialog.SetFileName(win.w(name)) }
+    let item = win.none<win.IShellItem>()
+    defer item.release()
+    hr = dialog.Show(over)
+    if hr >= 0 { hr = d.it().GetResult(mut item) }
+    if hr < 0 { return (hr, "") }
+    let path = path_of(item.it())
+    (if path.is_empty() { win.hresult(NOT_FOUND) } else { win.S_OK }, path)
+}
+
+@derive(Copy) struct Saving { request: u32, keep: bool, source: win.Text, to: win.Text, bytes: win.Text }
+fn saved(s: Saving) needs { host.win.All, std.Unsafe } {
+    let (source, to) = (s.source.get(), s.to.get())
+    let e = 0u32
+    if source.is_empty() { if !host.win.system.files.write(to, s.bytes.bytes()[..]) { e = win.Rt.GetLastError() } }
+    else if !host.win.system.dialogs_kept.same(host.win.system.files.real_path(source), host.win.system.files.real_path(to)) {
+        e = host.C.VeinPlaceFile(host.of(source), host.of(to), true)
+    }
+    if e != 0 { failed(s.request, e) } else { give(s.request, [to], s.keep) }
+}
+
+fn picked(me: host.ShowCalls, over: win.HWND) needs { host.win.All, std.Unsafe } {
+    let p = PICKING.state(me)
+    if p.what == 2 {
+        let (hr, to) = pick_place(over, p)
+        if hr < 0 { refuse(p.request, hr); return }
+        host.win.system.files.disk(Saving { request: p.request, keep: p.pick.keep, source: p.source, to: win.kept(to), bytes: p.bytes }, { s => saved(s) })
+        return
+    }
+    let (hr, paths) = pick_paths(over, p)
+    if p.what == 1 { if hr < 0 { answer(p.request, 1, []) } else { answer(p.request, 0, host.of(paths[0])) }; return }
+    if hr < 0 { refuse(p.request, hr) } else { give(p.request, paths[..], p.pick.keep) }
+}
+fn asked(p: Picking) needs { host.win.All, std.Unsafe } {
+    let o: win.Own<host.ShowCalls> = PICKING.make()
+    PICKING.edit(o.it(), { mut s => s = p })
+    ask(o.it())
+    o.release()
+}
+
+fn pick_asked(request: u32, args: host.Reader) needs { host.win.All, std.Unsafe } {
+    let r = args
+    let given = Pick { files: r.flag(), folders: r.flag(), many: r.flag(), keep: r.flag() }
+    let look = look_of(r)
+    let _ = r.str(); let _ = r.str(); let _ = r.str()
+    let types = r.strs()
+    let p = pick(given, types[..])
+    if host.C.VeinScripted() { host.reply(request, 2, []); return }
+    let spoken = host.C.VeinLanguages()
+    let tags = spoken.strs()
+    let button = folder_words(if tags.len() > 0 { tags[0].clone() } else { "" })
+    asked(Picking { request, what: 0, pick: p, look, types: win.kept(host.win.system.kinds.patterns(types[..])), button: win.kept(button),
+        name: win.kept(""), source: win.kept(""), bytes: win.kept("") })
+}
+fn folder_asked(request: u32) needs { host.win.All, std.Unsafe } {
+    if host.C.VeinScripted() { host.reply(request, 1, []); return }
+    asked(Picking { request, what: 1, pick: FOLDER, look: Look { start: win.kept(""), message: win.kept(""), button: win.kept("") }, types: win.kept(""),
+        button: win.kept(""), name: win.kept(""), source: win.kept(""), bytes: win.kept("") })
+}
+fn save_asked(request: u32, args: host.Reader) needs { host.win.All, std.Unsafe } {
+    let r = args
+    let name = r.str()
+    let look = look_of(r)
+    let _ = r.str(); let _ = r.str(); let _ = r.str()
+    let keep = r.flag()
+    let from = r.str()
+    let source = if from.is_empty() { "" } else { host.win.system.files.file_of(from) }
+    if !from.is_empty() && source.is_empty() { host.reply(request, 3, host.of(host.win.system.files.outside(from))); return }
+    if host.C.VeinScripted() { host.reply(request, 2, []); return }
+    let bytes = r.data()
+    asked(Picking { request, what: 2, pick: Pick { files: true, folders: false, many: false, keep }, look, types: win.kept(""), button: win.kept(""),
+        name: win.kept(name), source: win.kept(source), bytes: win.kept_bytes(bytes[..]) })
+}
+
+@derive(Copy) struct Reopening { request: u32, path: win.Text, was: win.Text }
+@derive(Copy) struct Found { request: u32, path: win.Text, was: win.Text, fresh: win.Text }
+fn reopen_asked(request: u32, args: host.Reader) needs { host.win.All, std.Unsafe } {
+    let r = args
+    let path = r.str()
+    let all = kept()
+    let .Some(i) = host.win.system.dialogs_kept.find(all[..], path) else { host.reply(request, 1, []); return }
+    let was = win.kept_bytes(host.win.system.dialogs_kept.written(all[i..i + 1])[..])
+    host.win.system.files.disk(Reopening { request, path: win.kept(path), was }, { o => reopening(o) })
+}
+fn reopening(o: Reopening) needs { host.win.All, std.Unsafe } {
+    let was = host.win.system.dialogs_kept.read(o.was.bytes()[..])
+    let now = where_now(was[0])
+    if now.is_empty() { answer(o.request, 1, []); return }
+    let fresh = marked(now)
+    host.later(Found { request: o.request, path: o.path, was: o.was, fresh: win.kept_bytes(host.win.system.dialogs_kept.written([fresh])[..]) }, { f => found(f) })
+}
+fn found(f: Found) needs { host.win.All, std.Unsafe } {
+    let all = kept()
+    let was = host.win.system.dialogs_kept.read(f.was.bytes()[..])
+    let fresh = host.win.system.dialogs_kept.read(f.fresh.bytes()[..])
+    let name = fresh[0].path.clone()
+    if host.win.system.dialogs_kept.found_again(mut all, f.path.get(), was[0], fresh[0].clone()) { store(all[..]) }
+    host.reply(f.request, 0, listed([name])[..])
+}
+fn release_asked(args: host.Reader) needs { host.win.All, std.Unsafe } {
+    let r = args
+    let all = kept()
+    if host.win.system.dialogs_kept.forget(mut all, r.str()) { store(all[..]) }
+}
+
+// ---- What a share sheet belongs to
+
+/// Facet 220: the nodes by the names the app gives them.
+const ANCHORS: win.Fixed<win.Table<host.Ref>> = win.fixed("host.win.system.dialogs.anchors")
+
+fn anchored(n: host.Node, bytes: host.Reader) needs { host.win.All, std.Unsafe } {
+    if n.empty() { return }
+    let all = ANCHORS.get()
+    for k in all.keys() {
+        let .Some(one) = all.get(k) else { continue }
+        if one.get().empty() || one.id == n.id() { all.remove(k) }
+    }
+    if bytes.has() { let r = bytes; all.set(win.key(r.str()), n.keep()) }
+    ANCHORS.set(all)
+}
+fn share_asked(request: u32, args: host.Reader) needs { host.win.All, std.Unsafe } {
+    let r = args
+    let text = r.str()
+    let link = r.str()
+    let title = r.str()
+    let at = r.str()
+    let files: Vec<str> = []
+    for f in r.strs() { let path = host.win.system.files.file_of(f); if !path.is_empty() { files.push(path) } }
+    let over = win.HWND { raw: 0 }
+    match ANCHORS.get().get(win.key(at)) {
+        .Some(one) => { let n = one.get(); if !n.empty() { let w = host.C.VeinHostOf(n.window()); if !w.empty() { over = w.hwnd() } } }
+        .None => {}
+    }
+    let box = win.boxed(request)
+    defer box.release()
+    host.C.VeinShareSheet(over, host.of(text), host.of(link), host.of(title), listed(files[..]), { status, words, box => shared(win.unboxed<u32>(box), status, words) }, box.it())
+}
+fn shared(request: u32, status: i32, words: [u8]) needs { host.win.All, std.Unsafe } { host.reply(request, status, words) }
+
+pub fn load() needs { host.win.All, std.Unsafe } {
+    TAKES.begin()
+    let e: win.IFileDialogEvents = TAKES.face()
+    win.IFileDialogEvents_on.OnFileOk(e, { _, _ => win.S_OK })
+    win.IFileDialogEvents_on.OnFolderChanging(e, { _, _, _ => win.S_OK })
+    win.IFileDialogEvents_on.OnFolderChange(e, { _, _ => win.S_OK })
+    win.IFileDialogEvents_on.OnSelectionChange(e, { _, _ => win.S_OK })
+    win.IFileDialogEvents_on.OnShareViolation(e, { _, _, _, r => default_answer(r) })
+    win.IFileDialogEvents_on.OnTypeChange(e, { _, _ => win.S_OK })
+    win.IFileDialogEvents_on.OnOverwrite(e, { _, _, _, r => default_answer(r) })
+    let c: win.IFileDialogControlEvents = TAKES.face()
+    win.IFileDialogControlEvents_on.OnItemSelected(c, { _, _, _, _ => win.S_OK })
+    win.IFileDialogControlEvents_on.OnButtonClicked(c, { me, d, _ => clicked(me, d) })
+    win.IFileDialogControlEvents_on.OnCheckButtonToggled(c, { _, _, _, _ => win.S_OK })
+    win.IFileDialogControlEvents_on.OnControlActivating(c, { _, _, _ => win.S_OK })
+    TAKES.done()
+    PICKING.begin()
+    let t: host.ShowCalls = PICKING.face()
+    host.ShowCalls_on.show(t, { me, over => picked(me, over) })
+    PICKING.done()
+    host.on_call("pick", { request, move args => pick_asked(request, args) })
+    host.C.VeinHookPickFolder({ request => folder_asked(request) })
+    host.on_call("pick.save", { request, move args => save_asked(request, args) })
+    host.on_call("pick.reopen", { request, move args => reopen_asked(request, args) })
+    host.on_call("pick.release", { _, move args => release_asked(args) })
+    host.on_facet(220, { _, n, move bytes => anchored(n, bytes) })
+    host.on_call("share", { request, move args => share_asked(request, args) })
+}
+/// `FDESVR_DEFAULT` and `FDEOR_DEFAULT`.
+fn default_answer(r: win.OutU32) -> i32 needs { host.win.All, std.Unsafe } { r.set(0); win.S_OK }
+
+@export("VeinAsk") pub fn c_ask(show: u64) { provide { std.Unsafe } { provide { host.win.All } { ask(host.ShowCalls { raw: show }) } } }
+@export("VeinMirrored") pub fn c_mirrored() -> bool { provide { std.Unsafe } { provide { host.win.All } { mirrored() } } }
