@@ -1,4 +1,4 @@
-// What blood.h beside declares: the pieces of a node as bytes, and an `About` of its own.
+// What blood.h beside declares: the pieces of a node as bytes.
 #include "blood.h"
 
 using namespace vein;
@@ -23,7 +23,5 @@ plain::Reader VeinAccessPieces(SpeaksCalls *s, Node *n, uint32_t part) {
     }
     return lend(std::move(all));
 }
-access::About *VeinAccessAboutMake() { return new access::About; }
-void VeinAccessAboutFree(access::About *a) { delete a; }
 }
 }
