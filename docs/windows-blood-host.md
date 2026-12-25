@@ -155,6 +155,13 @@ fn enter(me: win.IDropTarget, data: win.IDataObject, at: win.POINTL, effect: win
 - A method that **returns a struct** gets the place for it as the first argument after `me` and answers that address, on both
   processors: the generated signatures have it so.
 - `KIND.edit` inside an `edit` of the same object ends the app. Do not call Windows in an edit; it may call back.
+- **Declarations that were wrong.** Direct2D's and some others said that an argument is one struct where Windows takes several of them, or
+  none. Several are a list now: `AddLines`, `AddBeziers`, `CreateGradientStopCollection`, `SetValue` of an effect, `LoadPixelShader`,
+  `WaitForMultipleObjects`, and `DrawTextW`, which takes units: `DrawTextW(units, n, …)` in place of `win.w(…)`. One that may be missing is
+  an address, 0 for none: the rects of `DrawBitmap`, a brush's properties, `InvalidateRect`, `SetFileTime`. For one that is there:
+  `let r = win.cell(rect)`, then `r.at()`. The dashes of `CreateStrokeStyle` are `.None` or `.Some([…])`. The compiler names each place.
+- What Windows writes to after the call, or reads while something lives, is an address too: `WinHttpReadData` and `WinHttpWriteData`,
+  `GetOverlappedResult`, `IWICStream.InitializeFromMemory`. The memory has to be there for as long.
 - Two states of the same name (`win.kind`, `win.fixed`, `host.side`) are refused by the build. A lock may have the name of what it guards.
 - `LINE.edit(…)` and `LINE.in_box(…)` change what several threads share. `load` runs before `VeinHookInstead` is asked.
 - `host.thread` for a loop on a thread of its own; `VeinAppTrap`, `VeinAppTrapMessage` and `VeinAppThreadLeave` for who runs code of the app's.
