@@ -1,0 +1,250 @@
+/// Drawing the text with Direct2D, in the order story_draw.blood gives. In the node's `draw`, after `ready`:
+///
+///     s.draw(d, o, top, bottom, marks)            // `o` is the text's top left, `top` and `bottom` what shows of it, from there
+///     s.hint(d, o, words, color)                  // what an empty editor says
+///     s.over(d, o, from, to, back, ink)           // on all of that, for each clause an input method marks so
+///
+/// `over` is what `draw` does itself for what is selected in the system's color. None of them changes the story.
+///
+/// The brushes of letters are in `PENS`, for all editors, and are let go of there: all at once at the start of a drawing, when they
+/// belong to a device that is gone or when they became many. A layout holds those its letters have until it gets others. All other
+/// brushes are the host's shared one, which nobody keeps.
+namespace host.win.rich.story
+
+/// Brushes that stay what they are, by their colors: the shared one is another color with the next call.
+@derive(Copy) struct Pens { all: win.Table<win.Strong<win.ID2D1SolidColorBrush>>, count: u32, generation: u32 }
+const PENS: win.Fixed<Pens> = win.fixed("host.win.rich.draw.pens")
+/// With round ends, for the tick of a task. It is no device's, and stays.
+const ROUND: win.Fixed<win.Strong<win.ID2D1StrokeStyle>> = win.fixed("host.win.rich.draw.round")
+
+/// Before a drawing, never in the middle of one: a pen is good until the next time.
+priv fn fresh_pens() -> u32 needs { host.win.All, std.Unsafe } {
+    let generation = host.gfx().generation
+    let p = PENS.get()
+    if p.generation != generation || p.count > 512 { PENS.set(Pens { all: win.Table.new(), count: 0, generation }) }
+    generation
+}
+priv fn pen(c: win.D2D1_COLOR_F) -> win.ID2D1Brush needs { host.win.All, std.Unsafe } {
+    let k = part(c.a) << 24 | part(c.r) << 16 | part(c.g) << 8 | part(c.b)
+    if PENS.get().all.get(k) is .Some(one) { return win.ID2D1Brush { raw: one.get().raw } }
+    let made = win.none<win.ID2D1SolidColorBrush>()
+    defer made.release()
+    let plain = win.D2D1_BRUSH_PROPERTIES { opacity: 1.0, transform: win.D2D1_MATRIX_3X2_F { m11: 1.0, m22: 1.0 } }
+    if host.gfx().dc.CreateSolidColorBrush(c, plain, mut made) < 0 { return win.ID2D1Brush { raw: 0 } }
+    PENS.edit({ mut p => { p.all.set(k, win.strong(made.it())); p.count += 1 } })
+    win.ID2D1Brush { raw: made.it().raw }
+}
+priv fn part(f: f32) -> u64 { (f.clamp(0.0, 1.0) * 255.0).round().to_u64() }
+priv fn now(c: Color) -> win.D2D1_COLOR_F needs { host.win.All } { host.color(host.Color { light: c.light, dark: c.dark }) }
+priv fn argb(c: Color) -> u32 needs { host.win.All } { host.C.VeinArgb(host.Color { light: c.light, dark: c.dark }) }
+priv fn clear(c: Color) -> bool needs { host.win.All } { argb(c) >> 24 == 0 }
+
+priv fn paint(d: host.Draw, f: Fill) needs { host.win.All, std.Unsafe } {
+    let b = host.brush(now(f.color))
+    if f.radius > 0.0 { d.dc().FillRoundedRectangle(rounded(f.r, f.radius), b) } else { d.dc().FillRectangle(f.r.d2d(), b) }
+}
+priv fn rounded(r: Rect, radius: f32) -> win.D2D1_ROUNDED_RECT { win.D2D1_ROUNDED_RECT { rect: r.d2d(), radiusX: radius, radiusY: radius } }
+priv fn text(d: host.Draw, at: Point, l: win.IDWriteTextLayout, b: win.ID2D1Brush) needs { host.win.All, std.Unsafe } {
+    d.dc().DrawTextLayout(at.d2d(), l, b, win.D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT)
+}
+
+// Letters
+
+/// One number for all of them as they show now, never 0.
+@overflow(wrap) priv fn number_of_inks(inks: [Ink], generation: u32) -> u64 needs { host.win.All } {
+    let n: u64 = 0xcbf2_9ce4_8422_2325 ^ generation.to_u64()
+    for one in inks { n = (n ^ (match one { .Same => 1 << 32, .Nothing => 2 << 32, .Own(c) => 3 << 32 | argb(c).to_u64() })) * 0x0000_0100_0000_01b3 }
+    n | 1
+}
+/// Gives the letters of a paragraph their inks for one pass, unless they have them.
+priv fn Story.dye(s: Story, i: u64, rise: f32, own: bool, generation: u32) needs { host.win.All, std.Unsafe } {
+    let p = s.paras[i]
+    let inks = s.inks(i, rise, own, { c => clear(c) })
+    let n = number_of_inks(inks, generation)
+    let page = s.page(i)
+    if page.inked == n { return }
+    win.in_box<Page, ()>(win.IUnknown { raw: p.page }, { mut now => now.inked = n })
+    let l = page.layout.get()
+    let at: u32 = 0
+    for k in 0..inks.len() {
+        let length = p.pieces[k].length
+        let b = match inks[k] { .Same => win.ID2D1Brush { raw: 0 }, .Nothing => pen(win.D2D1_COLOR_F {}), .Own(c) => pen(now(c)) }
+        let _ = l.SetDrawingEffect(win.IUnknown { raw: b.raw }, win.DWRITE_TEXT_RANGE { startPosition: at, length })
+        at += length
+    }
+}
+/// The letters of a paragraph, in their own colors or all of them in `ink`.
+priv fn Story.letters(s: Story, d: host.Draw, i: u64, at: Point, ink: Option<win.D2D1_COLOR_F>, generation: u32) needs { host.win.All, std.Unsafe } {
+    let p = s.paras[i]
+    let page = s.page(i)
+    let l = page.layout.get()
+    if p.text.is_empty() || l.raw == 0 { return }
+    let own = ink is .None
+    let b = pen(ink ?? now(s.look(p.pieces[0].run).ink({ c => clear(c) })))
+    s.dye(i, 0.0, own, generation)
+    text(d, at, l, b)
+    for rise in s.rises(i) {
+        s.dye(i, rise, own, generation)
+        for r in s.rooms(i, rise, at, { _, from, n => boxes_of(l, from, n) }) {
+            d.dc().PushAxisAlignedClip(r.d2d(), win.D2D1_ANTIALIAS_MODE_PER_PRIMITIVE)
+            text(d, Point { x: at.x, y: at.y - rise }, l, b)
+            d.dc().PopAxisAlignedClip()
+        }
+    }
+    for w in s.said(i, at, { _, from, n => boxes_of(l, from, n) }) {
+        let run = s.look(p.atoms[w.atom].run)
+        // The page has those atoms that say something.
+        let nth: u64 = 0
+        for k in 0..w.atom { if s.look(p.atoms[k].run).says() { nth += 1 } }
+        let words = page.words.get(nth)
+        if words.layout.empty() { continue }
+        let to = Point { x: w.at.x, y: w.at.y - words.base }
+        if ink is .Some(c) { text(d, to, words.layout.get(), pen(c)); continue }
+        if w.back.r.w > 0.0 && w.back.r.h > 0.0 && !clear(w.back.color) { paint(d, w.back) }
+        let c = now(run.ink({ c => clear(c) }))
+        text(d, to, words.layout.get(), pen(c))
+        struck(d, run, words, to, c)
+    }
+}
+/// The lines under and through the words of an atom, whose top left is at `at`.
+priv fn struck(d: host.Draw, run: Run, words: Words, at: Point, c: win.D2D1_COLOR_F) needs { host.win.All, std.Unsafe } {
+    let (under, through) = (run.flags & (UNDER | LINK) != 0, run.flags & STRUCK != 0)
+    if !under && !through { return }
+    let size = run.points()
+    let thick = (size / 14.0).max(0.5)
+    let lines = lines_of(words.layout.get())
+    let boxes = boxes_of(words.layout.get(), 0, words.to)
+    let b = host.brush(c)
+    for one in [(under, size * 0.1), (through, size * -0.27 - thick / 2.0)] {
+        if !one.0 { continue }
+        for r in boxes {
+            // A U+2028 makes a line even where there should be one.
+            let (top, base): (f32, f32) = (0.0, 0.0)
+            for l in lines {
+                base = at.y + top + l.baseline
+                if r.y + r.h / 2.0 < top + l.height { break }
+                top += l.height
+            }
+            d.dc().FillRectangle(Rect { x: at.x + r.x, y: base + one.1, w: r.w, h: thick }.d2d(), b)
+        }
+    }
+}
+/// A paragraph's letters and the lines under and through them.
+priv fn Story.words(s: Story, d: host.Draw, i: u64, at: Point, ink: Option<win.D2D1_COLOR_F>, generation: u32) needs { host.win.All, std.Unsafe } {
+    s.letters(d, i, at, ink, generation)
+    let l = s.layout(i)
+    for f in s.lines(i, at, d.scale(), { c => clear(c) }, { _, from, n => boxes_of(l, from, n) }) {
+        d.dc().FillRectangle(f.r.d2d(), host.brush(ink ?? now(f.color)))
+    }
+}
+
+// Before a paragraph
+
+priv fn Story.before(s: Story, d: host.Draw, i: u64, at: Point) needs { host.win.All, std.Unsafe } {
+    for f in s.rule(i, at, { c => clear(c) }) { paint(d, f) }
+    match s.lead(i, at, { c => clear(c) }) {
+        .Nothing => {}
+        .Open { r, radius, width, color } => d.dc().DrawRoundedRectangle(rounded(r, radius), host.brush(now(color)), width, win.ID2D1StrokeStyle { raw: 0 })
+        .Done { back, a, b, c, width } => { paint(d, back); tick(d, a, b, c, width) }
+        .Mark { at, color } => {
+            let page = s.page(i)
+            if !page.mark.empty() { text(d, Point { x: at.x, y: at.y - page.mark_base }, page.mark.get(), pen(now(color))) }
+        }
+    }
+}
+priv fn tick(d: host.Draw, a: Point, b: Point, c: Point, width: f32) needs { host.win.All, std.Unsafe } {
+    let factory = host.gfx().d2dFactory
+    let path = win.none<win.ID2D1PathGeometry>()
+    defer path.release()
+    let sink = win.none<win.ID2D1GeometrySink>()
+    defer sink.release()
+    if factory.CreatePathGeometry(mut path) < 0 || path.it().Open(mut sink) < 0 { return }
+    sink.it().BeginFigure(a.d2d(), win.D2D1_FIGURE_BEGIN_HOLLOW)
+    sink.it().AddLine(b.d2d())
+    sink.it().AddLine(c.d2d())
+    sink.it().EndFigure(win.D2D1_FIGURE_END_OPEN)
+    if sink.it().Close() < 0 { return }
+    if ROUND.get().empty() {
+        let made = win.none<win.ID2D1StrokeStyle>()
+        defer made.release()
+        let cap = win.D2D1_CAP_STYLE_ROUND
+        let how = win.D2D1_STROKE_STYLE_PROPERTIES { startCap: cap, endCap: cap, dashCap: cap, lineJoin: win.D2D1_LINE_JOIN_ROUND, miterLimit: 10.0 }
+        let _ = factory.CreateStrokeStyle(how, 0, 0, mut made)
+        ROUND.set(win.strong(made.it()))
+    }
+    // What Windows writes on the accent, for that can be a light color.
+    d.dc().DrawGeometry(win.ID2D1Geometry { raw: path.it().raw }, host.brush(now(ON_ACCENT)), width, ROUND.get().get())
+}
+
+// All of it
+
+/// The system's color for what is selected; `ON_ACCENT` is what is written on it.
+const SELECTED: Color = Color { light: 9, dark: 9 }
+
+/// What of the text is between `top` and `bottom`, with its own top left at `at`.
+pub fn Story.draw(s: Story, d: host.Draw, at: Point, top: f32, bottom: f32, marks: Option<Marks>) needs { host.win.All, std.Unsafe } {
+    let generation = fresh_pens()
+    let (first, end) = s.shown(top, bottom)
+    let boxes: Vec<u32> = []
+    let code: u64 = 0
+    for i in first..end {
+        for f in s.boxes(i, at, mut boxes, { c => clear(c) }) { paint(d, f) }
+        let (back, next) = s.code_back(i, code, at, { c => clear(c) })
+        code = next
+        if back is .Some(f) { paint(d, f) }
+        for f in s.bars(i, at, { c => clear(c) }) { paint(d, f) }
+        for f in s.tints(i, at, { c => clear(c) }, { k, from, n => boxes_of(s.layout(k), from, n) }) { paint(d, f) }
+    }
+    let covers = if marks is .Some(m) { m.covers({ c => clear(c) }) } else { false }
+    if marks is .Some(m) {
+        if !covers {
+            for i in first..end {
+                for r in s.chosen(i, m.from, m.to, { k, a, b, on => s.chosen_in(k, a, b, on) }) {
+                    d.dc().FillRectangle(settled(r, at, d.scale()).d2d(), host.brush(now(m.back())))
+                }
+            }
+        }
+    }
+    for i in first..end {
+        s.words(d, i, Point { x: at.x + s.paras[i].x, y: at.y + s.paras[i].top }, .None, generation)
+        s.before(d, i, at)
+    }
+    if covers { if marks is .Some(m) { s.cover(d, at, m.from, m.to, now(SELECTED), now(ON_ACCENT), generation) } }
+}
+/// A stretch again, on `back` with letters in `ink`: what an input method marks.
+pub fn Story.over(s: Story, d: host.Draw, at: Point, from: u32, to: u32, back: win.D2D1_COLOR_F, ink: win.D2D1_COLOR_F) needs { host.win.All, std.Unsafe } {
+    s.cover(d, at, from, to, back, ink, fresh_pens())
+}
+priv fn Story.cover(s: Story, d: host.Draw, at: Point, from: u32, to: u32, back: win.D2D1_COLOR_F, ink: win.D2D1_COLOR_F, generation: u32) needs { host.win.All, std.Unsafe } {
+    let m = d.at()
+    // Where the window ends, unless what is drawn is turned or goes elsewhere.
+    let end: Option<f32> = if d.window().raw != 0 && m.m12 == 0.0 && m.m21 == 0.0 { .Some(d.window().size().h) } else { .None }
+    let i = s.para_of(from)
+    while i < s.paras.len() && s.paras[i].from <= to {
+        let p = s.paras[i]
+        let here = Point { x: at.x + p.x, y: at.y + p.top }
+        let y = here.y * m.m22 + m.dy
+        let away = if end is .Some(h) { y > h || y + p.high * m.m22 < 0.0 } else { false }
+        if !away {
+            for r in s.chosen(i, from, to, { k, a, b, on => s.chosen_in(k, a, b, on) }) {
+                let box = settled(r, at, d.scale()).d2d()
+                d.dc().FillRectangle(box, host.brush(back))
+                d.dc().PushAxisAlignedClip(box, win.D2D1_ANTIALIAS_MODE_ALIASED)
+                s.words(d, i, here, .Some(ink), generation)
+                d.dc().PopAxisAlignedClip()
+            }
+        }
+        i += 1
+    }
+}
+/// Words in the place and the look of the first paragraph, for an editor without a text. Without a color of theirs they are pale.
+pub fn Story.hint(s: Story, d: host.Draw, at: Point, words: str, color: Color) needs { host.win.All, std.Unsafe } {
+    let p = s.paras[0]
+    let r = s.look(p.dress.base)
+    let l = laid(host.win.term.wide.of(words), r, p.width.max(1.0), true, p.rtl)
+    defer l.release()
+    let lines = lines_of(l.it())
+    if lines.is_empty() { return }
+    let _ = fresh_pens()
+    text(d, Point { x: at.x + p.x, y: at.y + s.row(0).base - lines[0].baseline }, l.it(), pen(now(if clear(color) { Color { light: 3, dark: 3 } } else { color })))
+}
