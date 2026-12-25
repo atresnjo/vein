@@ -29,9 +29,6 @@ extern "C" plain::Reader VeinMediaRead(const char *path, uint64_t n, bool *there
 extern "C" bool VeinMediaWrite(const char *path, uint64_t n, const uint8_t *bytes, uint64_t size) {
     return sys::writeFile(wide({path, n}), {reinterpret_cast<const char *>(bytes), size});
 }
-extern "C" int32_t VeinScreensOn(uint32_t *paths, void *path, uint32_t *modes, void *mode) {
-    return QueryDisplayConfig(QDC_ONLY_ACTIVE_PATHS, paths, static_cast<DISPLAYCONFIG_PATH_INFO *>(path), modes, static_cast<DISPLAYCONFIG_MODE_INFO *>(mode), nullptr);
-}
 extern "C" void VeinMediaDisk(void (*f)(uint64_t), uint64_t data) { sys::disk().run([=] { f(data); }); }
 
 extern "C" uint64_t VeinMediaFetch(const char *address, uint64_t n, const char *accept, uint64_t size, void (*end)(int32_t, plain::Reader, IUnknown *), IUnknown *data) {
@@ -69,9 +66,6 @@ extern "C" uint64_t VeinMediaVoice(IUnknown *engine, uint64_t format, uint64_t t
     return reinterpret_cast<uint64_t>(voice);
 }
 
-extern "C" void VeinMediaDraw(ID2D1DeviceContext *dc, ID2D1Bitmap *b, const D2D1_RECT_F *to, uint32_t how, const D2D1_RECT_F *from) {
-    dc->DrawBitmap(b, to, 1, D2D1_INTERPOLATION_MODE(how), from);
-}
 extern "C" bool VeinMenuIsOpen() { return menu::isOpen(); }
 extern "C" plain::Reader VeinNameOf(Node *n) { return lend(access::nameOf(n)); }
 // As host/win/media/use/video_screen.blood has them.

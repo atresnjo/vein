@@ -27,8 +27,6 @@ void VeinMediaDrop(uint64_t fetch);
 /// `IXAudio2::CreateSourceVoice` for a wave format of any length, at an address; Blood would hand on the first part of it alone.
 /// `told` is an `IXAudio2VoiceCallback`, and what comes back an `IXAudio2SourceVoice` or 0.
 uint64_t VeinMediaVoice(IUnknown *engine, uint64_t format, uint64_t told, int32_t *hr);
-/// `ID2D1DeviceContext::DrawBitmap` without a perspective, which Blood's own always has.
-void VeinMediaDraw(ID2D1DeviceContext *dc, ID2D1Bitmap *bitmap, const D2D1_RECT_F *to, uint32_t interpolation, const D2D1_RECT_F *from);
 /// `menu::isOpen` and `access::nameOf`.
 bool VeinMenuIsOpen();
 plain::Reader VeinNameOf(Node *n);
@@ -38,8 +36,6 @@ plain::Reader VeinNameOf(Node *n);
 uint64_t VeinMapHere(void (*f)(double lat, double lon, double unsure, IUnknown *data), IUnknown *data);
 /// Nothing comes any more, and `data` is let go of.
 void VeinMapHereEnd(uint64_t watch);
-/// `QueryDisplayConfig` for the screens that are on. Its last argument has to be null then, which win/api cannot give it.
-int32_t VeinScreensOn(uint32_t *paths, void *path, uint32_t *modes, void *mode);
 
 // ---- What use/camera.blood needs of WinRT. The bodies are in use/camera_scan.cpp, which only an app with the camera has. For a thread that
 // may wait and has COM; `hr` is how it went.
