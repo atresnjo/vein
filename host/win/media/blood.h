@@ -24,6 +24,9 @@ void VeinMediaDisk(void (*f)(uint64_t data), uint64_t data);
 uint64_t VeinMediaFetch(const char *address, uint64_t length, const char *accept, uint64_t size, void (*end)(int32_t status, plain::Reader body, IUnknown *data), IUnknown *data);
 /// Nothing comes any more.
 void VeinMediaDrop(uint64_t fetch);
+/// `IXAudio2::CreateSourceVoice` for a wave format of any length, at an address; Blood would hand on the first part of it alone.
+/// `told` is an `IXAudio2VoiceCallback`, and what comes back an `IXAudio2SourceVoice` or 0.
+uint64_t VeinMediaVoice(IUnknown *engine, uint64_t format, uint64_t told, int32_t *hr);
 }
 #pragma clang diagnostic pop
 }
