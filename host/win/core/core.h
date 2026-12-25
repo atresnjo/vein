@@ -80,31 +80,15 @@ namespace vein {
 inline void startScript(const std::string &path) { VeinScriptStart(reinterpret_cast<const uint8_t *>(path.data()), path.size()); }
 inline void frameShown() { VeinScriptFrame(); }
 
-// ---- node.cpp
+// ---- node.blood: the methods of `Node` and host.h's functions for nodes are in flat_node.cpp
 
-bool invert(Matrix &m);
-/// It hides its back, and that is what it shows: where it belongs, or as it is drawn now.
-bool turnedAway(const Node &n, bool drawn = false);
-inline Point through(const Matrix &m, Point p) { return {p.x * m._11 + p.y * m._21 + m._31, p.x * m._12 + p.y * m._22 + m._32}; }
-inline Matrix times(const Matrix &a, const Matrix &b) {
-    return D2D1::Matrix3x2F(a._11 * b._11 + a._12 * b._21, a._11 * b._12 + a._12 * b._22, a._21 * b._11 + a._22 * b._21, a._21 * b._12 + a._22 * b._22,
-                            a._31 * b._11 + a._32 * b._21 + b._31, a._31 * b._12 + a._32 * b._22 + b._32);
 }
-/// It is held at the edge of a scroll view now, over what goes by.
-inline bool sticks(const Node &n) { return n.pinned.x != 0 || n.pinned.y != 0; }
-/// Whether the pointer meets `n` at `p`, its slop included.
-bool inside(Node &n, Point p);
+extern "C" {
+vein::Node *VeinHit(vein::Node *n, float x, float y);
+}
+namespace vein {
 /// The node a press at `p` (in the points of `n`'s parent) belongs to, `n` or one in it.
-Node *hit(Node &n, Point p);
-/// Sets or clears S_* bits, and what looks different for it.
-void setState(Node *n, uint32_t bits, bool on);
-void stylesCommitted();
-
-struct Look { VeinColor bg{}, fg{}, border{}; float width = -1, opacity = -1, scale = 1; };
-struct Ring { float width = 0; VeinColor color{}; uint32_t line = 0; float gap = 0; };
-/// How a node looks now: its paint with its looks over it, on the way there while one fades.
-struct Shown { D2D1_COLOR_F bg, border; float width, opacity, scale; Ring ring; };
-Shown shown(Node &n);
+inline Node *hit(Node &n, Point p) { return VeinHit(&n, p.x, p.y); }
 
 // ---- draw.blood; host.h's functions for devices and drawing are in flat_draw.cpp
 
@@ -155,6 +139,8 @@ public:
     void moved() { VeinPaintMoved(code.Get()); }
     void drop() { VeinPaintDrop(code.Get()); }
     IDCompositionVisual *above() const { return VeinPaintAbove(code.Get()); }
+    /// The object of paint.blood, lent: window.blood calls it.
+    IUnknown *object() const { return code.Get(); }
     bool wantsGlass = false; // a node in it shows the system's backdrop
 
 private:
@@ -180,29 +166,42 @@ struct Working {
 /// Something new shows in it.
 inline void windowDrew(Window &w) { frameShown(); VeinMonitorDrew(&w); }
 
-// ---- window.cpp
+// ---- window.blood. flat_window.cpp has host.h's functions for windows and panels, and what Blood asks of a `Win`.
 
-void startWindows();
+}
+extern "C" {
+void VeinWindowsStart();
+void VeinWindowsOpenMain();
+void VeinWindowsShowMain();
+void VeinWindowsCommitted();
+bool VeinWindowsDraw();
+void VeinRedrawAll();
+void VeinSetTitle(const char *text, uint64_t length);
+void VeinWindowsCloseAll();
+void VeinTitleBarsFollow();
+void VeinWindowNodeGone(vein::Node *n);
+}
+namespace vein {
+inline void startWindows() { VeinWindowsStart(); }
 /// Makes the app's first window and shows it, once Blood has drawn into it.
-void openMain();
-void showMain();
+inline void openMain() { VeinWindowsOpenMain(); }
+inline void showMain() { VeinWindowsShowMain(); }
 /// Windows changed in this batch: shows new ones, takes up their sizes.
-void windowsCommitted();
+inline void windowsCommitted() { VeinWindowsCommitted(); }
 /// Draws the windows that asked. Answers whether one did.
-bool drawWindows();
-void redrawAll();
+inline bool drawWindows() { return VeinWindowsDraw(); }
+inline void redrawAll() { VeinRedrawAll(); }
 Win *mainWindow();
 /// What Blood is told of where it is.
 std::string environment();
-void setTitle(std::string_view title);
-void closeAll();
+inline void setTitle(std::string_view title) { VeinSetTitle(title.data(), title.size()); }
+inline void closeAll() { VeinWindowsCloseAll(); }
 /// Title bars are light or dark as the app is.
-void titleBarsFollow();
+inline void titleBarsFollow() { VeinTitleBarsFollow(); }
+/// `n` leaves for good: what it said of its window goes with it.
+inline void windowGone(Node &n) { VeinWindowNodeGone(&n); }
 
 // ---- pointer.blood: below, once `Win` is there
-
-/// Whether a look of its own follows the pointer. node.cpp
-bool hasLooks(const Node &n);
 
 // ---- focus.blood and keys.blood. Those that take a `Win` are written out after it, below.
 
@@ -285,9 +284,6 @@ inline void extentsCommitted() { VeinExtentsCommitted(); }
 inline bool runsRightToLeft() { return VeinRunsRightToLeft(); }
 /// Has Blood read the app's own texts, resources\\locales.bin.
 inline void tellTexts() { VeinTellTexts(); }
-
-/// The curve things that move by themselves follow, 0 to 1.
-float glide(float t);
 
 /// A window's inside for the core.
 class Win final : public Window {
