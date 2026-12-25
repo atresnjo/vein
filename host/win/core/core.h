@@ -84,13 +84,6 @@ namespace vein {
 /// The node a press at `p` (in the points of `n`'s parent) belongs to, `n` or one in it.
 inline Node *hit(Node &n, Point p) { return VeinHit(&n, p.x, p.y); }
 
-// ---- draw.blood; host.h's functions for devices and drawing are in flat_draw.cpp
-
-extern "C" {
-void VeinStartDevices();
-}
-inline void startDevices() { VeinStartDevices(); }
-
 // ---- paint.blood
 
 }
@@ -164,32 +157,18 @@ inline void windowDrew(Window &w) { frameShown(); VeinMonitorDrew(&w); }
 
 }
 extern "C" {
-void VeinWindowsStart();
-void VeinWindowsOpenMain();
-void VeinWindowsShowMain();
 void VeinWindowsCommitted();
-bool VeinWindowsDraw();
-void VeinRedrawAll();
 void VeinSetTitle(const char *text, uint64_t length);
-void VeinWindowsCloseAll();
 void VeinTitleBarsFollow();
 void VeinWindowNodeGone(vein::Node *n);
 }
 namespace vein {
-inline void startWindows() { VeinWindowsStart(); }
-/// Makes the app's first window and shows it, once Blood has drawn into it.
-inline void openMain() { VeinWindowsOpenMain(); }
-inline void showMain() { VeinWindowsShowMain(); }
 /// Windows changed in this batch: shows new ones, takes up their sizes.
 inline void windowsCommitted() { VeinWindowsCommitted(); }
-/// Draws the windows that asked. Answers whether one did.
-inline bool drawWindows() { return VeinWindowsDraw(); }
-inline void redrawAll() { VeinRedrawAll(); }
 Win *mainWindow();
 /// What Blood is told of where it is.
 std::string environment();
 inline void setTitle(std::string_view title) { VeinSetTitle(title.data(), title.size()); }
-inline void closeAll() { VeinWindowsCloseAll(); }
 /// Title bars are light or dark as the app is.
 inline void titleBarsFollow() { VeinTitleBarsFollow(); }
 /// `n` leaves for good: what it said of its window goes with it.
