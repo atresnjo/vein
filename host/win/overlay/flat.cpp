@@ -3,59 +3,11 @@
 #include "menu.h"
 #include "words.h"
 #include "../system/system.h"
-#include "../text/layout.h"
-#include <algorithm>
 
 using namespace vein;
 
-namespace {
-/// A line of a menu, that Blood holds.
-struct Line final : IUnknown {
-    text::Page page;
-    ULONG count = 1;
-    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID iid, void **o) override {
-        *o = iid == __uuidof(IUnknown) ? this : nullptr;
-        if (!*o) return E_NOINTERFACE;
-        AddRef();
-        return S_OK;
-    }
-    ULONG STDMETHODCALLTYPE AddRef() override { return ++count; }
-    ULONG STDMETHODCALLTYPE Release() override { const ULONG left = --count; if (!left) delete this; return left; }
-};
-}
-
 namespace vein {
-#pragma clang diagnostic push
-#pragma clang diagnostic ignored "-Wreturn-type-c-linkage"
-extern "C" {
-
-IUnknown *VeinOverLine(const char *s, uint64_t n, float size, uint32_t weight, float width, int mark, plain::Size *takes) {
-    text::Words w;
-    w.text = wide({s, n});
-    std::replace(w.text.begin(), w.text.end(), L'\n', L' ');
-    w.size = size;
-    w.weight = weight;
-    w.lines = 1;
-    if (mark >= 0) { text::Span under; under.at = uint32_t(mark); under.length = 1; under.under = 1; w.spans.push_back(under); }
-    auto *line = new Line;
-    line->page = text::set(w, width, -1);
-    *takes = plain::of(line->page.used());
-    return line;
-}
-void VeinOverLineDraw(IUnknown *line, Draw *d, plain::Point at, uint32_t argb) { static_cast<Line *>(line)->page.draw(*d, at, {argb, argb}); }
-void VeinOverOpened(const char *path, uint64_t n) { sys::mail("opened", sys::list({std::string(path, n)}).b); }
-
-// ---- Overlays and sheets
-
-void VeinOverPutBelow(Node *n, Node *above) {
-    if (!n->parent || n->parent != above->parent) return;
-    auto &all = n->parent->children;
-    all.erase(std::remove(all.begin(), all.end(), n), all.end());
-    all.insert(std::find(all.begin(), all.end(), above), n);
-}
-
-}
-#pragma clang diagnostic pop
+extern "C" void VeinOverOpened(const char *path, uint64_t n) { sys::mail("opened", sys::list({std::string(path, n)}).b); }
 }
 
 // ---- menu.h over menu.blood
@@ -66,12 +18,9 @@ void VeinMenuOpen(plain::Reader items, Window *over, RECT anchor, uint32_t side,
 void VeinMenuChange(plain::Reader items);
 void VeinMenuClose();
 bool VeinMenuIsOpen();
-void VeinMenuAnchorOf(const Node *n, RECT *out);
 /// The entries that desktop/menu.blood wrote as items; and what choosing one of them does that is not the app's to hear.
 void VeinMenuRead(plain::Reader entries, OutText *items);
 void VeinMenuRun(uint32_t kind, uint32_t a, uint32_t b, uint32_t c);
-bool VeinMenuBarShows();
-void VeinMenuAltUsed();
 }
 }
 
@@ -163,7 +112,6 @@ void tidy(std::vector<Item> &items) {
     while (!kept.empty() && kept.back().kind != ITEM) kept.pop_back();
     items = std::move(kept);
 }
-RECT anchorOf(const Node &n) { RECT r{}; VeinMenuAnchorOf(&n, &r); return r; }
 RECT anchorAtPointer() { const POINT p = pointerAt(); return {p.x, p.y, p.x, p.y}; }
 
 void open(std::vector<Item> items, Where at) {
@@ -184,8 +132,6 @@ void change(std::vector<Item> items) {
     write(b, items, *Runs::open);
     VeinMenuChange(reader(b));
 }
-bool barShows() { return VeinMenuBarShows(); }
-void altUsed() { VeinMenuAltUsed(); }
 std::vector<Item> read(Reader &r, const std::function<void(int n)> &chosen) {
     std::string all;
     VeinMenuRead(plain::of(r), out(all));
