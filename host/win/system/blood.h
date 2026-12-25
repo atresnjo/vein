@@ -19,16 +19,6 @@ bool VeinWriteFile(const char *path, uint64_t length, const char *bytes, uint64_
 /// `f` off the UI thread, after the file work that came before.
 void VeinDisk(void (*f)(uint64_t data), uint64_t data);
 
-// network: cookies.blood
-/// Encrypted for this user of this computer, and open again; none when that fails.
-plain::Reader VeinSealed(const uint8_t *bytes, uint64_t size);
-plain::Reader VeinUnsealed(const uint8_t *bytes, uint64_t size);
-
-// notices: notices_win.blood
-/// The pairs of a kept file: how many, then each name and value.
-plain::Reader VeinKeptPairs(const char *file, uint64_t length);
-void VeinKeepPairs(const char *file, uint64_t length, const uint8_t *pairs, uint64_t size);
-
 // desktop
 /// The window nobody sees, which hears what Windows tells every window and what is sent to this app: `sys::ear`.
 HWND VeinEar();
@@ -36,5 +26,17 @@ HWND VeinEar();
 void VeinOnEar(uint32_t message, bool (*f)(WPARAM wp, LPARAM lp, LRESULT *result));
 /// A message for the ear that no other file has: `sys::ownMessage`.
 uint32_t VeinOwnMessage();
+
+// settings.blood
+/// Makes the queue of file work, so that the app waits for it at its end before what others keep then.
+void VeinDiskReady();
+/// `sys::moveOver`: in the place of what is at `to`, tried again while something else has it for a moment.
+bool VeinMoveOver(const char *from, uint64_t fromLength, const char *to, uint64_t toLength);
+/// `f` in the queue of the secrets, one after the other; the app waits for it at its end. `VeinVaultReady` makes the queue,
+/// on the UI thread, before another thread uses it.
+void VeinVault(void (*f)(uint64_t data), uint64_t data);
+void VeinVaultReady();
+/// `sys::aside`: on a thread of Windows' pool that may wait long, with COM there.
+void VeinAside(void (*f)(uint64_t data), uint64_t data);
 }
 }

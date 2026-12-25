@@ -1,4 +1,4 @@
-// What settings.cpp keeps and what settings_hello.blood asks of the user, for each other and for who else needs it.
+// What settings_hello.blood asks of the user, for settings.blood and for who else needs it.
 #pragma once
 #include "system.h"
 #include "../blood.h"

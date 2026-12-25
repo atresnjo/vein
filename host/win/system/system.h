@@ -171,12 +171,21 @@ std::wstring realPath(HANDLE open);
 /// Moves or copies a file or a folder, in place of what is there. What went wrong, or 0.
 DWORD placeFile(const std::wstring &from, const std::wstring &to, bool copy);
 
-/// What a file of the app's own keeps by name, beside the settings. settings.cpp
-Pairs keptPairs(const wchar_t *file);
-void keepPairs(const wchar_t *file, Pairs all);
-/// Encrypted for this user of this computer.
-std::optional<std::string> sealed(std::string_view open);
-std::optional<std::string> unsealed(std::string_view sealed);
+/// What a file of the app's own keeps by name, beside the settings. Any thread. settings.blood
+extern "C" void VeinKeptPairs(const wchar_t *file, uint64_t units, std::string *out);
+extern "C" void VeinKeepPairs(const wchar_t *file, uint64_t units, const char *bytes, uint64_t size);
+inline Pairs keptPairs(const wchar_t *file) {
+    std::string b;
+    VeinKeptPairs(file, wcslen(file), &b);
+    Reader r{reinterpret_cast<const uint8_t *>(b.data()) + std::min<size_t>(b.size(), 4), reinterpret_cast<const uint8_t *>(b.data()) + b.size()};
+    return takePairs(r);
+}
+inline void keepPairs(const wchar_t *file, Pairs all) {
+    Bytes b;
+    b.u32(uint32_t(all.size()));
+    for (auto &[name, value] : all) { b.str(name); b.str(value); }
+    VeinKeepPairs(file, wcslen(file), b.b.data(), b.b.size());
+}
 
 /// The window dialogs open over, or NULL.
 HWND owner();
