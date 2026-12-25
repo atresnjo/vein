@@ -18,5 +18,10 @@ plain::Reader VeinReadFile(const char *path, uint64_t length, bool *there);
 bool VeinWriteFile(const char *path, uint64_t length, const char *bytes, uint64_t size);
 /// `f` off the UI thread, after the file work that came before.
 void VeinDisk(void (*f)(uint64_t data), uint64_t data);
+
+// network: cookies.blood
+/// Encrypted for this user of this computer, and open again; none when that fails.
+plain::Reader VeinSealed(const uint8_t *bytes, uint64_t size);
+plain::Reader VeinUnsealed(const uint8_t *bytes, uint64_t size);
 }
 }
