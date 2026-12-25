@@ -21,9 +21,9 @@ package on NuGet; they are under the BSD license. Whoever ran `setup` before tha
 ## Compiling C++
 
 ```sh
-tools/windows/cc -fsyntax-only host/win/text/flat_layout.cpp           # is it right? ARM64
-tools/windows/cc --x64 -fsyntax-only host/win/text/flat_layout.cpp     # and for x64
-tools/windows/cc -c host/win/text/flat_layout.cpp -o /tmp/layout.obj     # an object
+tools/windows/cc -fsyntax-only host/win/core/node.cpp           # is it right? ARM64
+tools/windows/cc --x64 -fsyntax-only host/win/core/node.cpp     # and for x64
+tools/windows/cc -c host/win/core/node.cpp -o /tmp/node.obj     # an object
 ```
 
 `cc` is clang with the flags the build uses, and passes on whatever else you give it:
