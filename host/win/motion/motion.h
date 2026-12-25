@@ -13,6 +13,7 @@ double VeinShare(const void *way, double secs);
 double VeinNumberAt(const void *number, double ms);
 double VeinNumberSpeed(const void *number, double ms);
 void VeinNumberGo(void *number, double value, const void *way, double ms);
+vein::Node *VeinScrollNamed(uint64_t id); // motion/drive.blood
 }
 
 namespace vein::motion {
@@ -95,7 +96,7 @@ void onBackdrop(std::function<void(Node &n, float share)> fn);
 void onPasses(std::function<bool(Node &n)> fn);
 
 /// The scroll view or list with this id (`View.scroll_id`), or null while there is none.
-Node *scrollNamed(uint64_t id);
+inline Node *scrollNamed(uint64_t id) { return VeinScrollNamed(id); }
 /// Follows a drag of `n` along x or y without taking it from who has it, as facet 15 does: how far the pointer is from
 /// where the drag began, then `released`.
 Stop onDragged(Node &n, bool across, std::function<void(float by, bool released)> fn);
