@@ -104,10 +104,23 @@ windows_code() {
   mv "$out/began" "$out/blood"
 }
 
+# The host's Blood as objects, named in $kept/obj/list, when a source changed. It has a runtime of its own beside the app's,
+# as on the other systems. Always as a job of its own.
+windows_host() {
+  exec 9> "$kept/turn"; perl -MFcntl=:flock -e 'open my $turn, ">&=9" or die; flock $turn, LOCK_EX' # builds of several apps make the same
+  find host/win win -name '*.blood' > "$kept/files.new"; put "$kept/files.new" "$kept/files" # one that is gone counts too
+  if fresh "$kept/blood" host/package.blood "$kept/files" $(cat "$kept/files") "$(command -v blood)" "$HOME/.blood/default" bin/vein tools/windows/env.sh tools/windows/host.pl && [ -f "$kept/obj/list" ]; then return; fi
+  touch "$kept/began"
+  stage "$kept" win "$USES"
+  (cd "$kept" && blood build host --emit cdylib --emit-ir --target "$wtriple" -o ir) >&2 9>&- || return 1
+  windows_blood "$kept/ir" "$kept/obj" host 9>&- || return 1
+  mv "$kept/began" "$kept/blood"
+}
+
 # For `vein dev`: what a .dll with new code takes from the program, Blood's runtime and the C functions Blood calls.
 windows_exports() {
   {
-    "$nm" --defined-only --extern-only --format=posix "$(cat "$out/obj/rt")" $(cat "$objs/list" "$out/use/list") | awk '$1 ~ /^_*blood/ || $1 ~ /^vein_/ { print $1 }'
+    "$nm" --defined-only --extern-only --format=posix "$(cat "$out/obj/rt")" $(cat "$objs/list" "$out/use/list" "$kept/obj/list") | awk '$1 ~ /^_*blood/ || $1 ~ /^vein_/ { print $1 }'
     [ ! -s "$out/native/list" ] || "$nm" --defined-only --extern-only --format=posix $(cat "$out/native/list") | awk '$2 == "T" && $1 ~ /^[A-Za-z][A-Za-z_0-9]*$/ { print $1 }'
   } 2>/dev/null | LC_ALL=C sort -u | sed 's|.*|/export:&|'
 }
@@ -136,29 +149,32 @@ build_windows() {
 
   seen=""; uses "$app"
   texts
+  objs="build/host-windows-$arch"
+  kept="$objs/blood$(printf %s "$USES" | tr -s ' ' '\n' | sort | sed '/./s/^/-/' | tr -d '\n')"; mkdir -p "$kept"
+  windows_host & host_job=$!
   windows_code || exit 1
 
   # As on the other systems: the host's files, the parts an app names in USES, and the app's own in native/win.
   # The names and lines for the .pdb change nothing in the program.
   flags="$windows_flags -std=c++20 -O2 -gcodeview -gline-tables-only -fdebug-compilation-dir=. -Wall -Ihost -Ihost/win"
-  objs="build/host-windows-$arch"
   compile "$objs" host "$flags" host/win/*.cpp $(ls host/win/*/*.cpp | grep -v '/core/dev\.cpp$')
   parts=""; for u in $USES; do parts="$parts host/win/*/use/$u.cpp"; done
   compile "$out/use" host "$flags" $parts
   compile "$out/native" "apps/$app" "$flags" "apps/$app"/native/win/*.cpp
-  lists="$objs/list $out/use/list $out/native/list"
+  wait $host_job || die "the host's Blood did not compile"
+  lists="$objs/list $out/use/list $out/native/list $kept/obj/list"
   if [ -n "$mode" ]; then compile "$out/live-host" host "$flags" host/win/core/dev.cpp; lists="$lists $out/live-host/list"; fi
   all=$(cat $lists)
 
   windows_resources
-  if ! fresh "$exe" "$out/obj/list" $lists $all "$out/app.res" bin/vein tools/windows; then
+  if ! fresh "$exe" "$out/obj/list" $lists $all "$out/app.res" bin/vein tools/windows win/api/libs; then
     # The symbols lie beside the app, not in it: $NAME.pdb names the places in a crash report.
     cat $lists "$out/obj/list" > "$out/link"
     # A .dll that takes something from the program looks for it by this name.
     mkdir -p "$out/linked"; new="$out/linked/$NAME.exe"
     if [ -n "$mode" ]; then windows_exports >> "$out/link"; fi
     # 4217: with --dev the program, too, asks for the runtime's variables as if they were another's.
-    "$linker" $windows_link /ignore:4217 /subsystem:windows /debug "/pdb:$out/$NAME.pdb" "/pdbaltpath:%_PDB%" "/out:$new" "/implib:$out/app.lib" "@$out/link" "$out/app.res" $windows_libs || die "the app did not link"
+    "$linker" $windows_link /ignore:4217 /subsystem:windows /debug "/pdb:$out/$NAME.pdb" "/pdbaltpath:%_PDB%" "/out:$new" "/implib:$out/app.lib" "@$out/link" "$out/app.res" $windows_libs $(cat win/api/libs 2>/dev/null) || die "the app did not link"
     mv "$new" "$exe"
   fi
   folder fonts
