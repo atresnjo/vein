@@ -20,8 +20,11 @@ new one. [blood-host.md](blood-host.md) tells the same of the Mac and iOS; what 
   `let r = win.cell(rect)`, then `r.at()`. The dashes of `CreateStrokeStyle` are `.None` or `.Some([…])`. The compiler names each place.
 - What Windows writes to after the call, or reads while something lives, is an address too: `WinHttpReadData` and `WinHttpWriteData`,
   `GetOverlappedResult`, `IWICStream.InitializeFromMemory`. The memory has to be there for as long.
+- The build holds each `@export("Vein…")` against its declaration in C++ (`tools/windows/exports.pl`) and names what differs: a struct by value on
+  one side and its address on the other, a missing argument, another size. By value go `plain::` structs and Windows' own.
 - Two states of the same name (`win.kind`, `win.fixed`, `host.side`) are refused by the build. A lock may have the name of what it guards.
 - `LINE.edit(…)` and `LINE.in_box(…)` change what several threads share. `load` runs before `VeinHookInstead` is asked.
+- `host.apart` is Blood now and ends the host when Windows has no thread for it, as `host.thread` does. `VeinApart` is gone.
 - `host.thread` for a loop on a thread of its own; `VeinAppTrap`, `VeinAppTrapMessage` and `VeinAppThreadLeave` for who runs code of the app's.
 - `win.Two64`, for a field that lies where Blood cannot put it: `hwndParent: win.two64(w.raw)`, and `x.hwndParent.whole()`.
 
