@@ -510,7 +510,7 @@ while it is open; those that hold up the window come one after the other. In a s
 
 What other parts need to know:
 
-- **`host.win.system.dialogs.ask(state, { over, s => … })`** is for a dialog of a part's own: it waits for its turn in the line of
+- **`host.win.system.dialogs.ask(request, state, { over, s => … })`** is for a dialog of a part's own: it waits for its turn in the line of
   dialogs. `system/dialogs.h` opens the color panel and the font panel for the C++ of part 13's `color` and `font` controls.
 - **`sys::owner`** is the window a dialog goes over: never a panel, and NULL when none is on the screen.
 - **`sys::claim`** is for a source that shows something there is only one of, such as a panel: when Blood describes it anew, it stays.
