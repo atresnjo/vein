@@ -66,9 +66,3 @@ void VeinArtPicture(Draw *d, ID2D1DeviceContext *dc, const char *source, uint64_
 }
 }
 #pragma clang diagnostic pop
-
-VEIN_LOAD {
-    pics::onPaint([](Draw &d, Reader ops, Size size, bool dark) {
-        VeinArtCanvas(&d, reinterpret_cast<const char *>(ops.at), uint64_t(ops.end - ops.at), plain::of(size), dark ? 1 : 0, nullptr);
-    });
-}
