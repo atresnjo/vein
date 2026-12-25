@@ -1,6 +1,7 @@
 // What the files of the core share. Parts outside of this folder use host.h alone.
 #pragma once
 #include "../host.h"
+#include "crash.h"
 #include <algorithm>
 #include <cmath>
 #include <map>
@@ -161,13 +162,6 @@ private:
 };
 /// `n` leaves for good: what its window keeps of a visual of its goes now, not when it is destroyed.
 inline void paintGone(Node &n) { if (n.last.known) VeinPaintGone(&n); }
-
-// ---- crash.cpp
-
-/// From here on a crash leaves a report.
-void startCrashReports();
-/// The app is about to end by itself, for this reason: leaves one as well.
-void reportCrash(const char *why);
 
 // ---- monitor.blood
 
