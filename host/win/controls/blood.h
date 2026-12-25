@@ -67,8 +67,6 @@ bool VeinCtlAsked();
 
 // ---- The system's own panels
 
-/// The share sheet with a text, a link or both, over the window that `w` belongs to.
-void VeinCtlShare(Window *w, const char *text, uint64_t length, const char *link, uint64_t linkLength);
 /// The panel of colors, of which there is one: opened again it shows another color and tells another. `to` hears each color that is
 /// picked, 0xAARRGGBB, and once with `there` false that the user closed it.
 void VeinCtlOpenColors(uint32_t now, void (*to)(bool there, uint32_t argb));

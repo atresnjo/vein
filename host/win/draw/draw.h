@@ -1,10 +1,38 @@
-// What the drawing files share: paths, pens, gradients, recordings and words, and the operations of a canvas. All of it is
-// for the main thread, while something is drawn.
+// What the drawing files that are C++ still share. Behind it is Blood: art.blood, and canvas.blood for the operations of a
+// canvas. All of it is for the main thread, while something is drawn. It goes when looks, filter, effect and shader do.
 #pragma once
-#include "../host.h"
+#include "../blood.h"
 #include <d2d1_3.h>
 #include <algorithm>
 #include <cmath>
+
+namespace vein {
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wreturn-type-c-linkage"
+extern "C" {
+// What comes back is the caller's to release, and null where it could not be made.
+/// A context that keeps what is drawn with it, at `scale` pixels a point and with that transform; and the end of that, which takes
+/// the context back and gives what was drawn.
+ID2D1DeviceContext *VeinArtRecord(float scale, const D2D1_MATRIX_3X2_F *at);
+ID2D1CommandList *VeinArtRecorded(ID2D1DeviceContext *with);
+ID2D1Bitmap1 *VeinArtBelow(Draw *d, plain::Rect part, plain::Point *corner);
+void VeinArtBlend(ID2D1DeviceContext *dc, ID2D1Image *image, uint32_t mode);
+/// `stops` are five floats each: red, green, blue, alpha, and where it lies from 0 to 1.
+ID2D1Brush *VeinArtLinear(ID2D1DeviceContext *dc, const float *stops, uint64_t count, plain::Point from, plain::Point to);
+/// A gradient of vein/facet.blood, as `put_gradient` writes it: a brush that fills a box of that size from 0, 0, and whether nothing
+/// shows through its colors.
+ID2D1Brush *VeinArtRamp(ID2D1DeviceContext *dc, const char *bytes, uint64_t length, plain::Size box, float scale);
+bool VeinArtRampCovers(const char *bytes, uint64_t length);
+/// What a drawing on a node keeps from one time to the next, as long as it stays the same.
+IUnknown *VeinArtKept(Node *n);
+/// The operations of vein/canvas.blood, drawn from 0, 0 with the transform `d->dc` has. Its colors are those of the light (0), of the
+/// dark (1), or as the app shows now (-1). `kept` may be null.
+void VeinArtCanvas(Draw *d, const char *ops, uint64_t length, plain::Size size, int32_t dark, IUnknown *kept);
+/// A picture by its name (a file's whole path, or one the app brings), or a symbol ("sf:gear"), stretched into `to`.
+void VeinArtPictured(Draw *d, const char *name, uint64_t length, plain::Rect to, const D2D1_COLOR_F *label, IUnknown *kept);
+}
+#pragma clang diagnostic pop
+}
 
 namespace vein::art {
 
@@ -14,21 +42,18 @@ const float PI_ = 3.14159265f;
 inline Point put(const Matrix &m, Point p) { return {p.x * m._11 + p.y * m._21 + m._31, p.x * m._12 + p.y * m._22 + m._32}; }
 inline D2D1_POINT_2F at(Point p) { return {p.x, p.y}; }
 /// First `a`, then `b`.
-Matrix times(const Matrix &a, const Matrix &b);
+inline Matrix times(const Matrix &a, const Matrix &b) { return *D2D1::Matrix3x2F::ReinterpretBaseType(&a) * *D2D1::Matrix3x2F::ReinterpretBaseType(&b); }
 /// Turns it around; false when it makes everything flat.
-bool back(Matrix &m);
+inline bool back(Matrix &m) { return D2D1::Matrix3x2F::ReinterpretBaseType(&m)->Invert(); }
 /// What a rectangle covers after `m`.
-Rect boxed(const Matrix &m, Rect r);
+inline Rect boxed(const Matrix &m, Rect r) {
+    const Point a = put(m, {r.x, r.y}), b = put(m, {r.x + r.w, r.y}), c = put(m, {r.x, r.y + r.h}), e = put(m, {r.x + r.w, r.y + r.h});
+    const float x = std::min({a.x, b.x, c.x, e.x}), y = std::min({a.y, b.y, c.y, e.y});
+    return {x, y, std::max({a.x, b.x, c.x, e.x}) - x, std::max({a.y, b.y, c.y, e.y}) - y};
+}
 /// How much longer `m` makes things.
-float stretch(const Matrix &m);
+inline float stretch(const Matrix &m) { return std::sqrt(std::abs(m._11 * m._22 - m._12 * m._21)); }
 const Matrix PLAIN = {{{1, 0, 0, 1, 0, 0}}};
-
-/// How colors are read: as the app shows now, or as it would in the light or the dark.
-struct Tone {
-    int dark = -1; // 0 light, 1 dark
-    VeinColor words{}, on{}; // a color that shows as another one (`Lit`)
-    D2D1_COLOR_F of(VeinColor c) const;
-};
 
 // ---- Recordings
 
@@ -37,24 +62,43 @@ struct Tone {
 class Recording {
 public:
     /// `bare`: without the transform `d` has now.
-    explicit Recording(const Draw &d, bool bare = false);
-    ~Recording();
+    explicit Recording(const Draw &d, bool bare = false) {
+        Matrix m = PLAIN;
+        if (!bare) d.dc->GetTransform(&m);
+        with.Attach(VeinArtRecord(d.scale, &m));
+    }
+    ~Recording() { end(); }
     Recording(const Recording &) = delete;
     ID2D1DeviceContext *dc() const { return with.Get(); }
-    explicit operator bool() const { return bool(list); }
-    /// What was drawn; null when that failed.
-    Com<ID2D1CommandList> end();
+    explicit operator bool() const { return bool(with); }
+    /// What was drawn; null when that failed. `dc` is none after it.
+    Com<ID2D1CommandList> end() {
+        Com<ID2D1CommandList> list;
+        if (with) list.Attach(VeinArtRecorded(with.Detach()));
+        return list;
+    }
 private:
     Com<ID2D1DeviceContext> with;
-    Com<ID2D1CommandList> list;
-    uint32_t generation = 0;
 };
 /// Takes what a node draws from here on, for a Decor: `begin` in its `push`, `end` in its `pop`. In between `d.dc` is another.
 class Taking {
 public:
-    bool begin(Draw &d);
+    bool begin(Draw &d) {
+        with = std::make_unique<Recording>(d);
+        if (!*with) { with.reset(); return false; }
+        before = std::exchange(d.dc, with->dc());
+        picture = std::exchange(d.picture, true);
+        return true;
+    }
     /// What was drawn, and `d` as it was; null when nothing was taken.
-    Com<ID2D1Image> end(Draw &d);
+    Com<ID2D1Image> end(Draw &d) {
+        if (!with) return nullptr;
+        auto list = with->end();
+        with.reset();
+        d.dc = before;
+        d.picture = picture;
+        return list;
+    }
     explicit operator bool() const { return bool(with); }
 private:
     std::unique_ptr<Recording> with;
@@ -62,113 +106,65 @@ private:
     bool picture = false;
 };
 /// An effect of the shared device with its first input, or null.
-Com<ID2D1Effect> effect(ID2D1DeviceContext *dc, REFCLSID id, ID2D1Image *input = nullptr);
+inline Com<ID2D1Effect> effect(ID2D1DeviceContext *dc, REFCLSID id, ID2D1Image *input = nullptr) {
+    Com<ID2D1Effect> e;
+    if (FAILED(dc->CreateEffect(id, &e))) return nullptr;
+    if (input) e->SetInput(0, input);
+    return e;
+}
 /// `effect` with the output of another.
-Com<ID2D1Effect> effect(ID2D1DeviceContext *dc, REFCLSID id, ID2D1Effect *input);
-Com<ID2D1Image> outputOf(ID2D1Effect *e);
+inline Com<ID2D1Effect> effect(ID2D1DeviceContext *dc, REFCLSID id, ID2D1Effect *input) {
+    auto e = effect(dc, id);
+    if (e && input) e->SetInputEffect(0, input);
+    return e;
+}
+inline Com<ID2D1Image> outputOf(ID2D1Effect *e) { Com<ID2D1Image> o; if (e) e->GetOutput(&o); return o; }
 /// The bits of what lies below, where `part` of the window is (points), grown to whole pixels; and where its corner is. Null
 /// where nothing can be read: in a picture, on a sheet above a video. What the layers of nodes around hold is not in it.
-Com<ID2D1Bitmap1> below(Draw &d, Rect part, Point &corner);
-
+inline Com<ID2D1Bitmap1> below(Draw &d, Rect part, Point &corner) {
+    plain::Point at{};
+    Com<ID2D1Bitmap1> found;
+    found.Attach(VeinArtBelow(&d, plain::of(part), &at));
+    if (found) corner = at;
+    return found;
+}
 /// Draws an image that lies in the window's points with one of `Blend` in vein/canvas.blood, 0 for normal: over what the
 /// target or the innermost layer has.
-void blendIn(ID2D1DeviceContext *dc, ID2D1Image *image, uint32_t mode);
-
-// ---- Paths
-
-class Trace {
-public:
-    enum Step : uint8_t { MOVE, LINE, CUBIC, CLOSE };
-    std::vector<uint8_t> steps;
-    std::vector<D2D1_POINT_2F> points; // one for a move or a line, three for a cubic
-    Matrix by = PLAIN;                 // what is added goes through it
-
-    bool empty() const { return steps.empty(); }
-    void clear() { steps.clear(); points.clear(); }
-    void move(float x, float y);
-    void line(float x, float y);       // on an empty one it moves there, as the next two do before they draw
-    void quad(float x1, float y1, float x, float y);
-    void cubic(float x1, float y1, float x2, float y2, float x, float y);
-    void close();
-    /// Angles from the right, clockwise as y goes down, unless `backward`. A line leads to it from where the path is.
-    void arc(float x, float y, float r, float from, float to, bool backward);
-    /// On to the corner x1, y1 and around it toward x2, y2.
-    void around(float x1, float y1, float x2, float y2, float r);
-    void rect(float x, float y, float w, float h);
-    /// Corners top left, top right, bottom right, bottom left, no larger than fit.
-    void round(Rect r, const float corners[4]);
-    void round(Rect r, float radius) { const float c[4] = {radius, radius, radius, radius}; round(r, c); }
-    void ellipse(float x, float y, float rx, float ry);
-    void add(const Trace &t);
-    /// Made of the same steps, so that one can travel to the other.
-    bool like(const Trace &t) const { return steps == t.steps; }
-
-    Com<ID2D1PathGeometry> shape(bool evenly = false, const Matrix *through = nullptr) const;
-private:
-    Point last, first;                 // before `by`
-};
-Rect boundsOf(ID2D1Geometry *g);
-
-/// How a line is drawn.
-struct Line {
-    float width = 1, miter = 10, phase = 0;
-    uint32_t cap = 0, join = 0;        // butt, round, square; miter, round, bevel
-    std::vector<float> dash;           // in points
-};
-/// Null for a plain one.
-Com<ID2D1StrokeStyle> styleOf(const Line &l);
+inline void blendIn(ID2D1DeviceContext *dc, ID2D1Image *image, uint32_t mode) { VeinArtBlend(dc, image, mode); }
 
 // ---- Gradients
 
 struct Stop { D2D1_COLOR_F color; float at; };
-Com<ID2D1Brush> linear(ID2D1DeviceContext *dc, const std::vector<Stop> &stops, Point from, Point to);
-Com<ID2D1Brush> radial(ID2D1DeviceContext *dc, const std::vector<Stop> &stops, Point middle, float radius);
-/// Around `middle`, clockwise from `start` radians from the right; it is good for `over`, at `scale` pixels a point.
-Com<ID2D1Brush> conic(ID2D1DeviceContext *dc, const std::vector<Stop> &stops, Point middle, float start, Rect over, float scale);
-
+static_assert(sizeof(Stop) == 5 * sizeof(float));
+inline Com<ID2D1Brush> linear(ID2D1DeviceContext *dc, const std::vector<Stop> &stops, Point from, Point to) {
+    Com<ID2D1Brush> b;
+    b.Attach(VeinArtLinear(dc, reinterpret_cast<const float *>(stops.data()), stops.size(), plain::of(from), plain::of(to)));
+    return b;
+}
 /// A gradient of vein/facet.blood, as `put_gradient` writes it.
 struct Ramp {
-    uint32_t kind = 0; // 0 linear, 1 radial, 2 conic
-    float a = 0, b = 0, c = 0;
-    std::vector<std::pair<VeinColor, float>> stops;
-    void read(Reader &r);
+    std::string bytes;
+    void read(Reader r) { bytes.clear(); if (r.at < r.end) bytes.assign(reinterpret_cast<const char *>(r.at), size_t(r.end - r.at)); }
     /// A brush that fills a box of that size from 0, 0; null without stops.
-    Com<ID2D1Brush> brush(ID2D1DeviceContext *dc, Size box, float scale, Tone tone = {}) const;
+    Com<ID2D1Brush> brush(ID2D1DeviceContext *dc, Size box, float scale) const {
+        Com<ID2D1Brush> b;
+        b.Attach(VeinArtRamp(dc, bytes.data(), bytes.size(), plain::of(box), scale));
+        return b;
+    }
+    /// Whether nothing shows through its colors, as they are now.
+    bool covers() const { return VeinArtRampCovers(bytes.data(), bytes.size()); }
 };
 
-// ---- Words
+// ---- Canvases
 
-/// One line of words, set as the texts around it are.
-struct Said {
-    Com<IDWriteTextLayout> layout;
-    float width = 0, height = 0, base = 0, lead = 0; // `lead`: how far in its layout begins
+/// What a drawing on a node keeps, as long as it stays the same.
+class Kept {
+public:
+    IUnknown *of(Node &n) { if (!it) it.Attach(VeinArtKept(&n)); return it.Get(); }
+private:
+    Com<IUnknown> it;
 };
-/// With an ellipsis where it is wider than `most`, unless that is 0. Good until the next call.
-const Said &say(std::string_view words, float size, uint32_t weight, bool mono, float most = 0);
-void drawSaid(ID2D1DeviceContext *dc, const Said &s, Point at, D2D1_COLOR_F ink);
-
-/// One glyph of a family with its origin at `p`: by its character, which the system's fonts help out with, or by the name it
-/// has in the font. glyph.blood
-extern "C" void VeinArtGlyph(ID2D1DeviceContext *dc, const char *family, uint64_t familyLength, const char *name, uint64_t nameLength, float size, float x, float y, D2D1_COLOR_F ink);
-inline void drawGlyph(ID2D1DeviceContext *dc, std::string_view family, std::string_view name, float size, Point p, D2D1_COLOR_F ink) {
-    VeinArtGlyph(dc, family.data(), family.size(), name.data(), name.size(), size, p.x, p.y, ink);
-}
-
-// ---- Canvases. canvas.cpp
-
-/// Draws a picture by its name (a file's whole path, or one the app brings), or a symbol ("sf:gear"), stretched into `to`.
-/// pictures.cpp
-struct Pictures { virtual ~Pictures() = default; };
-struct Kept;
-void picture(Draw &d, std::string_view name, Rect to, D2D1_COLOR_F label, Kept *kept);
-
-/// What a drawing keeps from one time to the next, as long as its operations stay the same: its shapes, in their order.
-struct Kept {
-    std::vector<Com<ID2D1Geometry>> shapes;
-    std::unique_ptr<Pictures> pictures;
-    std::function<void()> again; // runs when a picture in it has come
-};
-/// The operations of vein/canvas.blood, drawn from 0, 0 with the transform `d.dc` has.
-void canvas(Draw &d, Reader ops, Size size, Tone tone, Kept *kept = nullptr);
+inline void picture(Draw &d, std::string_view name, Rect to, D2D1_COLOR_F label, IUnknown *kept) { VeinArtPictured(&d, name.data(), name.size(), plain::of(to), &label, kept); }
+inline void canvas(Draw &d, std::string_view ops, Size size, IUnknown *kept) { VeinArtCanvas(&d, ops.data(), ops.size(), plain::of(size), -1, kept); }
 
 }

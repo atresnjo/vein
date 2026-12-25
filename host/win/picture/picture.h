@@ -159,7 +159,7 @@ std::string label(const Node &n);
 
 // ---- Drawing without a window, for the service `picture`
 
-/// draw/pictures.cpp sets it: draws the operations of a canvas into `d`, whose `dc` belongs to `gfx().d2d` and is not the shared one,
+/// draw/flat.cpp sets it: draws the operations of a canvas into `d`, whose `dc` belongs to `gfx().d2d` and is not the shared one,
 /// `size` points large. Colors are `argb(color, dark)`; there is no window (`d.window` is null).
 using Paint = std::function<void(Draw &d, Reader ops, Size size, bool dark)>;
 void onPaint(Paint paint);
