@@ -83,7 +83,7 @@ Every `.cpp` in `host/win/*/` is compiled into the app. A file names the librari
 | `host/win/desktop/` | `desktop.h`: the app among others: one copy, the taskbar, the notification area, the registry, icons |
 | `host/win/drop/` | `clipboard.h`: the clipboard and what a drag carries, in every format; `drag.h`: drops, and dragging out |
 | `host/win/media/` | `media.blood`: media views by their key, addresses, what the user allows, pictures loaded in the background; `sound.blood`: short sounds and the voice; `mobile.blood`: "not supported"; `use/`: web, video, map, camera, recorder, dictation, the place |
-| `host/win/motion/` | `motion.h`: curves, springs, a number on its way (`clock.blood`), exits, scroll views by their id, drags that are followed; `motion.cpp`: the motion of a node; `drive.blood`: what a clock, a scroll view or a drag moves, scroll views by their id and the drags that are followed; `blood.h`, `flat.cpp`: what that Blood uses of the C++ beside it |
+| `host/win/motion/` | `motion.h`: curves, springs, a number on its way (`clock.blood`), scroll views by their id, drags that are followed, for the C++ of other parts; `motion.blood`: the motion of a node, with `moves.blood`, values on their way; `drive.blood`: what a clock, a scroll view or a drag moves, scroll views by their id and the drags that are followed; `blood.h`, `flat.cpp`: what that Blood uses of the C++ beside it |
 | `host/win/controls/` | In Blood: `look.blood` and `paint.blood`, Windows 11's look (colors, shapes, words, glyphs), for every part that draws one; `control.blood`: what all controls do alike; `button.blood`, `menus.blood`: buttons, and menus at a control; `flyout.blood`: a panel beside a control; `entry.blood`: a line that is typed in, inside a control |
 | `host/win/nav/` | In Blood: `room.blood`, what pages, tabs and columns share; `stack.blood`, `tabs.blood`, `split.blood`, `toolbar.blood` |
 | `host/win/term/` | `launch.blood`, `launch_win.blood`: what is started and how, in a job that ends with the app; `process_win.blood`: the threads of programs, with `process_run.blood`, which says what each does next, and `process_pipe.blood`; `term.blood`: what the terminal shows and does, with `rows.blood`, `keys.blood` and `compose.blood`, all without a call to Windows; `term_win.blood`: its node; `rows_win.blood`: how its rows are drawn |
@@ -400,16 +400,19 @@ One tick before each frame asks every motion where it is and writes `Node::drawn
 `hooks().look`. Unlike on the Mac, what leaves is the node itself and not a picture of it. Pictures are only for the cross-fades:
 Reduce Motion, and a text whose color changes.
 
-What other parts need to know, all in `motion/motion.h`:
+What a node keeps for it lies in one piece of memory of its own (`Moves`), and each frame goes only through the nodes that move, so a frame
+allocates nothing; a node at rest costs a look into its decorations when it is drawn.
+
+What other parts need to know, in `motion/motion.blood` and, for what is C++ still, `motion/motion.h`:
 
 - **Draw by `drawn`, not by `frame`**, and a node's motion needs nothing else. Do not set `way`, `rests` or `drawn` of a node yourself.
-- **Overlays**: a kind that overrides `leaves` calls `leaveWithin`, and `release` when it is done; `exitLeft` says how long its shadow and
-  backdrop have. `onBackdrop` is told the share of the backdrop a drag leaves (412). Until that is set, 412 does nothing.
+- **Overlays**: a kind that overrides `leaves` calls `leave_within`, which releases the node when its exit is over; `exit_left` says how long
+  its shadow and backdrop have. `driven` of overlay.blood is told the share of the backdrop a drag leaves (412).
 - **Numbers of a part's own**, such as a thumb or an indicator: `Number`, with `spring`, `curve`, `comes` or `goes`, inside a `frames` tick. It does
   not look at Reduce Motion: `set` it then.
 - **Effects** that let a node come and go through a shader say so with `onPasses`, and its presence stays out of the way.
-- **Touch and pen** come through the core's press, so `motion::pointer` hears of them as of the mouse, also while a scroll view has the finger.
-- **Shapes that grow with a frame**: `frameWay` is the motion it travels with.
+- **Touch and pen** come through the core's press, so the drags that are followed hear of them as of the mouse, also while a scroll view has the finger.
+- **Shapes that grow with a frame**: `frame_way` is the motion it travels with.
 
 ### 6. Overlays, menus, sheets, tooltips
 
