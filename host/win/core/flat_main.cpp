@@ -39,9 +39,6 @@ std::string written(const char *format, va_list all) {
 }
 /// Runs one that was handed over as a number, once.
 void ran(uint64_t p) { const std::unique_ptr<std::function<void()>> f(reinterpret_cast<std::function<void()> *>(p)); (*f)(); }
-
-/// One of main.blood's folders.
-const std::wstring *folder(uint32_t which) { const Reader r = VeinAppText(which); return new std::wstring(wide({reinterpret_cast<const char *>(r.at), size_t(r.end - r.at)})); }
 }
 
 extern "C" {
@@ -53,9 +50,10 @@ namespace vein {
 void log(const char *format, ...) { va_list all; va_start(all, format); const std::string s = written(format, all); va_end(all); VeinLog(reinterpret_cast<const uint8_t *>(s.data()), s.size()); }
 void die(const char *format, ...) { va_list all; va_start(all, format); const std::string s = written(format, all); va_end(all); VeinHalt(reinterpret_cast<const uint8_t *>(s.data()), s.size()); }
 bool developing() { return VeinDeveloping(); }
-const std::wstring &dataFolder() { static const auto &path = *folder(FOLDER_DATA); return path; }
-const std::wstring &cacheFolder() { static const auto &path = *folder(FOLDER_CACHE); return path; }
-const std::wstring &resourceFolder() { static const auto &path = *folder(FOLDER_RESOURCES); return path; }
+const std::wstring &dataFolder() {
+    static const auto &path = *[] { const Reader r = VeinAppText(FOLDER_DATA); return new std::wstring(wide({reinterpret_cast<const char *>(r.at), size_t(r.end - r.at)})); }();
+    return path;
+}
 std::string variable(const char *name) { std::string s; VeinVariable(name, strlen(name), out(s)); return s; }
 DWORD openOutside(const std::wstring &what) { const std::string s = narrow(what); return VeinOpenOutside(s.data(), s.size()); }
 void notYet(std::string_view what) { VeinNotYet(what.data(), what.size()); }

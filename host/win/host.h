@@ -49,10 +49,8 @@ class Window;
 
 // ---- The app
 
-/// Where the app keeps its own files (`VEIN_DATA`, else %LOCALAPPDATA%\\ID), what it may lose, and what came with it.
+/// Where the app keeps its own files: `VEIN_DATA`, else %LOCALAPPDATA%\\ID.
 const std::wstring &dataFolder();
-const std::wstring &cacheFolder();
-const std::wstring &resourceFolder();
 /// Run by `vein run`, which shows what an app logs.
 bool developing();
 /// Runs once on the UI thread, when the app ends. Not from a `VEIN_LOAD`.
