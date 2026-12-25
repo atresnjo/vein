@@ -3,12 +3,8 @@
 // Most nodes need nothing of this. What Blood says of a box (its role, label, value, states, place in a list) is told
 // for every node, and so are its place, the focus, presses and scrolling; changes are found after each batch.
 //
-// A node of a part that draws a control or words of its own says what it is by being an `access::Speaks` as well:
-//
-//     class Slider final : public Node, public access::Speaks {
-//         void axAbout(uint32_t, access::About &a) override { a.role = access::R_SLIDER; a.min = min; a.max = max; a.now = now; }
-//         bool axSet(uint32_t, double to) override { ... }
-//     };
+// A node made in Blood that draws a control or words of its own says what it is with `SpeaksCalls` (../blood.h) beside its
+// `NodeCalls`; access/speakers.blood finds them by asking its object.
 //
 // - What is no node but should be one element for the user (a tab, a segment, a day, a link) is a *part* of its node,
 //   with a number of its own. Part 0 is the node itself.
@@ -114,35 +110,4 @@ public:
     virtual bool write(Range, std::wstring_view) { return false; }
 };
 
-/// What a node says of itself. The names begin with `ax` so that they meet none of the node's own.
-class Speaks {
-public:
-    /// What the node (part 0) or one of its parts is now.
-    virtual void axAbout(uint32_t part, About &) {}
-    /// What is in the node or in a part of it. Numbers of parts are from 1 to 0x7FFFFFFF and stay with what they are for.
-    /// Nodes in it that are not named here come after the parts.
-    virtual std::vector<Piece> axPieces(uint32_t part) { return {}; }
-    /// The part a part lies in, 0 for the node itself.
-    virtual uint32_t axAround(uint32_t part) { return 0; }
-    /// Where a part is, in the node's points.
-    virtual Rect axPlace(uint32_t part) { return {}; }
-    /// The part that has the focus while the node has it: the highlighted row, the chosen day.
-    virtual uint32_t axFocus() { return 0; }
-    /// Has the keyboard go to a part.
-    virtual void axGo(uint32_t part) {}
-    /// Presses it, as a click would. Part 0 is asked only when Blood does not hear of presses on the node.
-    virtual bool axPress(uint32_t part) { return false; }
-    /// Selects it, or takes it out of the selection. `alone`: nothing else stays selected.
-    virtual bool axSelect(uint32_t part, bool on, bool alone) { return on && axPress(part); }
-    virtual bool axExpand(uint32_t part, bool open) { return axPress(part); }
-    virtual bool axSet(uint32_t part, double value) { return false; }
-    /// One step up (1) or down (-1).
-    virtual bool axStep(uint32_t part, int by) { return false; }
-    /// The words that are read and edited in it, or null. It stays there as long as the node does.
-    virtual Words *axWords() { return nullptr; }
-protected:
-    ~Speaks() = default;
-};
-/// The one a node is, or null.
-inline Speaks *speaker(Node *n) { return dynamic_cast<Speaks *>(n); }
 }
