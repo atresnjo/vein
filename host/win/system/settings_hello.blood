@@ -1,0 +1,267 @@
+/// Who holds the computer: Windows Hello, by itself and for secrets only the owner may read. Windows hashes and encrypts, with BCrypt.
+namespace host.win.system.settings_hello
+
+// ---- Bytes
+
+/// SHA-256, 32 bytes. Any thread.
+pub fn digest(bytes: [u8]) -> Vec<u8> needs { host.win.All, std.Unsafe } {
+    let out = Vec.filled(32, 0u8)
+    let _ = win.BCryptHash(win.BCRYPT_SHA256_ALG_HANDLE, .None, 0, bytes, bytes.len().to_u32(), mut out[..], 32)
+    out
+}
+pub fn hexed(bytes: [u8]) -> str {
+    let digits: [u8] = "0123456789abcdef"
+    let out: Vec<u8> = Vec.with_capacity(bytes.len() * 2)
+    for b in bytes { out.push(digits[(b >> 4).to_u64()]); out.push(digits[(b & 15).to_u64()]) }
+    std.text.from_utf8_lossy(out[..])
+}
+/// So many bytes nobody can guess. Without them there is no secret, so then the host ends.
+pub fn random(n: u64) -> Vec<u8> needs { host.win.All, std.Unsafe } {
+    let out = Vec.filled(n, 0u8)
+    win.must(win.BCryptGenRandom(0, mut out[..], n.to_u32(), win.BCRYPT_USE_SYSTEM_PREFERRED_RNG), "bytes nobody can guess")
+    out
+}
+
+/// AES-256 in GCM mode, which notices when something was changed. Closing fills the tag, opening holds the bytes against it.
+fn crypt(key: [u8], nonce: [u8], mut tag: Vec<u8>, bytes: [u8], closes: bool) -> Option<Vec<u8>> needs { host.win.All, std.Unsafe } {
+    let k: u64 = 0
+    if win.BCryptGenerateSymmetricKey(win.BCRYPT_AES_GCM_ALG_HANDLE, mut k, 0, 0, key, key.len().to_u32(), 0) < 0 { return .None }
+    let (once, mark) = (win.cells_of_bytes(nonce), win.cells_of_bytes(tag[..]))
+    defer once.release()
+    defer mark.release()
+    let how = win.cell(win.BCRYPT_AUTHENTICATED_CIPHER_MODE_INFO {
+        cbSize: win.size_BCRYPT_AUTHENTICATED_CIPHER_MODE_INFO, dwInfoVersion: win.BCRYPT_AUTHENTICATED_CIPHER_MODE_INFO_VERSION
+        pbNonce: once.at(), cbNonce: nonce.len().to_u32(), pbTag: mark.at(), cbTag: tag.len().to_u32()
+    })
+    defer how.release()
+    // It has an address also when nothing is in it: without one Windows only counts, and makes no tag.
+    let out = win.cells_of_bytes(Vec.filled(bytes.len(), 0u8)[..])
+    defer out.release()
+    let (n, size): (u32, u32) = (0, bytes.len().to_u32())
+    let s = if closes { win.BCryptEncrypt(k, .Some(bytes), size, how.at(), 0, 0, out.at(), size, mut n, 0) }
+        else { win.BCryptDecrypt(k, .Some(bytes), size, how.at(), 0, 0, out.at(), size, mut n, 0) }
+    let _ = win.BCryptDestroyKey(k)
+    if s < 0 || n != size { return .None }
+    tag = win.bytes_at(mark.at(), tag.len())
+    .Some(win.bytes_at(out.at(), bytes.len()))
+}
+
+// ---- Windows Hello
+
+/// Windows shows one question at a time. It is held while the user is asked, on threads of the pool alone, which nothing calls into.
+const ASKING: win.Lock = win.lock("host.win.system.settings_hello.asking")
+
+fn failed(code: i32) -> host.win.system.outcome.Failure needs { host.win.All, std.Unsafe } {
+    let e = win.unsigned(code)
+    host.win.system.outcome.Failure { outcome: host.win.system.outcome.of(e), words: host.win.system.files.words(e) }
+}
+fn done() -> host.win.system.outcome.Failure { host.win.system.outcome.Failure { outcome: .Done, words: "" } }
+
+/// What the user's key of this app signs of `salt`: the same each time, and nobody else can make it.
+fn signed(salt: [u8], makes: bool) -> (host.win.system.outcome.Failure, Vec<u8>) needs { host.win.All, std.Unsafe } {
+    ASKING.with({ => sign(salt, makes) catch { win.Failed { code } => { (failed(code), []) } } })
+}
+fn sign(salt: [u8], makes: bool) -> (host.win.system.outcome.Failure, Vec<u8>) needs { host.win.All, std.Unsafe } fails { win.Failed } {
+    let all: win.Own<win.IKeyCredentialManagerStatics> = win.factory(win.RuntimeClass_Windows_Security_Credentials_KeyCredentialManager)?
+    defer all.release()
+    let asks = win.none<win.IAsyncOperation_boolean>()
+    defer asks.release()
+    win.check(all.it().IsSupportedAsync(mut asks))?
+    win.wait(asks.it())?
+    let there: u8 = 0
+    win.check(asks.it().GetResults(mut there))?
+    if there == 0 { return (host.win.system.settings_secrets.not_set_up(), []) }
+
+    let name = host.win.system.settings_secrets.key_name(host.app_id())
+    // Another process of Windows' asks. Without this it might do so behind our window.
+    let _ = win.AllowSetForegroundWindow(win.ASFW_ANY)
+    let opens = win.none<win.IAsyncOperation_KeyCredentialRetrievalResult>()
+    defer opens.release()
+    win.check(all.it().OpenAsync(name, mut opens))?
+    let (key, status) = retrieved(opens.it())?
+    defer key.release()
+    if status == win.KeyCredentialStatus_NotFound && makes {
+        let begins = win.none<win.IAsyncOperation_KeyCredentialRetrievalResult>()
+        defer begins.release()
+        win.check(all.it().RequestCreateAsync(name, win.KeyCredentialCreationOption_FailIfExists, mut begins))?
+        let (made, now) = retrieved(begins.it())?
+        defer made.release()
+        if now != win.KeyCredentialStatus_Success { return (host.win.system.settings_secrets.refused(now.to_i32()), []) }
+        return sign_with(made.it(), salt)?
+    }
+    if status != win.KeyCredentialStatus_Success { return (host.win.system.settings_secrets.refused(status.to_i32()), []) }
+    sign_with(key.it(), salt)?
+}
+fn retrieved(op: win.IAsyncOperation_KeyCredentialRetrievalResult) -> (win.Own<win.IKeyCredentialRetrievalResult>, u32) needs { host.win.All, std.Unsafe } fails { win.Failed } {
+    win.wait(op)?
+    let r = win.none<win.IKeyCredentialRetrievalResult>()
+    errdefer r.release()
+    win.check(op.GetResults(mut r))?
+    let status = win.KeyCredentialStatus_UnknownError
+    win.check(r.it().get_Status(mut status))?
+    (r, status)
+}
+fn sign_with(r: win.IKeyCredentialRetrievalResult, salt: [u8]) -> (host.win.system.outcome.Failure, Vec<u8>) needs { host.win.All, std.Unsafe } fails { win.Failed } {
+    let key = win.none<win.IKeyCredential>()
+    defer key.release()
+    win.check(r.get_Credential(mut key))?
+    let buffers: win.Own<win.ICryptographicBufferStatics> = win.factory(win.RuntimeClass_Windows_Security_Cryptography_CryptographicBuffer)?
+    defer buffers.release()
+    let what = win.none<win.IBuffer>()
+    defer what.release()
+    win.check(buffers.it().CreateFromByteArray(salt.len().to_u32(), salt, mut what))?
+    let _ = win.AllowSetForegroundWindow(win.ASFW_ANY)
+    let op = win.none<win.IAsyncOperation_KeyCredentialOperationResult>()
+    defer op.release()
+    win.check(key.it().RequestSignAsync(what.it(), mut op))?
+    win.wait(op.it())?
+    let said = win.none<win.IKeyCredentialOperationResult>()
+    defer said.release()
+    win.check(op.it().GetResults(mut said))?
+    let status = win.KeyCredentialStatus_UnknownError
+    win.check(said.it().get_Status(mut status))?
+    if status != win.KeyCredentialStatus_Success { return (host.win.system.settings_secrets.refused(status.to_i32()), []) }
+    let mark = win.none<win.IBuffer>()
+    defer mark.release()
+    win.check(said.it().get_Result(mut mark))?
+    let (n, at): (u32, u64) = (0, 0)
+    win.check(buffers.it().CopyToByteArray(mark.it(), mut n, mut at))?
+    let bytes = win.bytes_at(at, n.to_u64())
+    win.CoTaskMemFree(at)
+    (done(), bytes)
+}
+
+/// Encrypts so that only Windows Hello opens it again, on this computer: the key comes out of what the user's own key of
+/// Windows signs, which it does only once the user showed a face, a finger or the PIN. It asks here too. Off the main thread;
+/// nothing, and why, when the user or Windows says no.
+pub fn locked(open: [u8]) -> (host.win.system.outcome.Failure, Vec<u8>) needs { host.win.All, std.Unsafe } {
+    let (salt, nonce) = (random(host.win.system.settings_secrets.SALT), random(host.win.system.settings_secrets.NONCE))
+    let (why, mark) = signed(salt[..], true)
+    if why.outcome != .Done { return (why, []) }
+    let tag = Vec.filled(host.win.system.settings_secrets.TAG, 0u8)
+    let .Some(closed) = crypt(digest(mark[..])[..], nonce[..], mut tag, open, true) else { return (host.win.system.settings_secrets.not_locked(), []) }
+    let .Some(all) = host.win.system.settings_secrets.framed(salt[..], nonce[..], tag[..], closed[..]) else { return (host.win.system.settings_secrets.not_locked(), []) }
+    (done(), all)
+}
+pub fn opened(locked: [u8]) -> (host.win.system.outcome.Failure, Vec<u8>) needs { host.win.All, std.Unsafe } {
+    if locked.len() < host.win.system.settings_secrets.SALT + host.win.system.settings_secrets.NONCE + host.win.system.settings_secrets.TAG { return (host.win.system.settings_secrets.damaged(), []) }
+    let (why, mark) = signed(host.win.system.settings_secrets.salt(locked), false)
+    if why.outcome != .Done { return (why, []) }
+    let tag = host.win.system.settings_secrets.tag(locked).to_vec()
+    match crypt(digest(mark[..])[..], host.win.system.settings_secrets.nonce(locked), mut tag, host.win.system.settings_secrets.sealed(locked), false) {
+        .Some(open) => (done(), open)
+        .None => (host.win.system.settings_secrets.refused(host.win.system.settings_secrets.NOT_FOUND), [])
+    }
+}
+
+// For what is C++ still
+@export("VeinDigest") pub fn c_digest(bytes: u64, length: u64, out: host.OutText) {
+    provide { std.Unsafe } { provide { host.win.All } { host.C.VeinPutText(out, digest(win.bytes_at(bytes, length)[..])[..]) } }
+}
+@export("VeinLockedToOwner") pub fn c_locked(open: u64, length: u64, out: host.OutText, why: host.OutText) -> i32 {
+    provide { std.Unsafe } { provide { host.win.All } { given(locked(win.bytes_at(open, length)[..]), out, why) } }
+}
+@export("VeinOpenedByOwner") pub fn c_opened(locked: u64, length: u64, out: host.OutText, why: host.OutText) -> i32 {
+    provide { std.Unsafe } { provide { host.win.All } { given(opened(win.bytes_at(locked, length)[..]), out, why) } }
+}
+fn given(r: (host.win.system.outcome.Failure, Vec<u8>), out: host.OutText, why: host.OutText) -> i32 needs { host.win.All, std.Unsafe } {
+    host.C.VeinPutText(out, r.1[..])
+    why.set(r.0.words)
+    r.0.outcome.code()
+}
+
+// ---- The services
+
+/// The kinds of units that are there, and what the user showed Windows of themselves. Editions of Windows without winbio.dll have none.
+fn senses() -> host.win.system.settings_secrets.Senses needs { host.win.All, std.Unsafe } {
+    let there: u32 = 0
+    if win.has_WinBioEnumBiometricUnits() && win.has_WinBioFree() {
+        for type_ in [win.WINBIO_TYPE_FINGERPRINT, win.WINBIO_TYPE_FACIAL_FEATURES] {
+            let (all, n): (u64, u64) = (0, 0)
+            if win.WinBioEnumBiometricUnits(type_, mut all, mut n) >= 0 && n > 0 { there |= type_ }
+            if all != 0 { let _ = win.WinBioFree(all) }
+        }
+    }
+    host.win.system.settings_secrets.senses(there, enrolled())
+}
+fn enrolled() -> u32 needs { host.win.All, std.Unsafe } {
+    let token = win.HANDLE { raw: 0 }
+    if !win.has_WinBioGetEnrolledFactors() || win.OpenProcessToken(win.GetCurrentProcess(), win.TOKEN_QUERY, mut token) == 0 { return 0 }
+    // TOKEN_USER, and behind it the user's number, which it points to.
+    let room = win.cells_of_bytes(Vec.filled(ROOM.to_u64(), 0u8)[..])
+    defer room.release()
+    let size: u32 = 0
+    let ok = win.GetTokenInformation(token, win.TokenUser, room.at(), ROOM, mut size)
+    let _ = win.CloseHandle(token)
+    if ok == 0 { return 0 }
+    let sid = win.nth<win.TOKEN_USER>(room.at(), 0).User.Sid
+    let n = win.GetLengthSid(sid)
+    let who = win.WINBIO_IDENTITY { Type: win.WINBIO_ID_TYPE_SID, Size: n }
+    if n.to_u64() > who.Data.len() { return 0 }
+    let bytes = win.bytes_at(sid, n.to_u64())
+    for i in 0..bytes.len() { who.Data[i] = bytes[i] }
+    let known: u32 = 0
+    if win.WinBioGetEnrolledFactors(mut who, mut known) >= 0 { known } else { 0 }
+}
+const ROOM: u32 = 16 + 68 // SECURITY_MAX_SID_SIZE
+
+fn hello_ready() -> bool needs { host.win.All, std.Unsafe } { available() catch { win.Failed { .. } => { false } } }
+fn available() -> bool needs { host.win.All, std.Unsafe } fails { win.Failed } {
+    let all: win.Own<win.IUserConsentVerifierStatics> = win.factory(win.RuntimeClass_Windows_Security_Credentials_UI_UserConsentVerifier)?
+    defer all.release()
+    let op = win.none<win.IAsyncOperation_UserConsentVerifierAvailability>()
+    defer op.release()
+    win.check(all.it().CheckAvailabilityAsync(mut op))?
+    win.wait(op.it())?
+    let now = win.UserConsentVerifierAvailability_DeviceNotPresent
+    win.check(op.it().GetResults(mut now))?
+    now == win.UserConsentVerifierAvailability_Available
+}
+fn biometry(request: u32) needs { host.win.All, std.Unsafe } {
+    let (now, b) = (host.win.system.settings_secrets.biometry(senses(), hello_ready()), host.bytes())
+    b.u32(now.kind)
+    b.u32(if now.ready { 1 } else { 0 })
+    b.u32(if now.passcode { 1 } else { 0 })
+    host.win.media.media.answer(request, 0, b.all[..])
+}
+
+@derive(Copy) struct Question { request: u32, reason: win.Text, passcode: bool, over: win.HWND }
+fn confirm(q: Question) needs { host.win.All, std.Unsafe } {
+    let said = if !q.passcode && !host.win.system.settings_secrets.may_confirm(senses(), false) { host.win.system.settings_secrets.not_set_up() }
+        else { ASKING.with({ => asked(q) catch { win.Failed { code } => { failed(code) } } }) }
+    host.win.media.media.answer_text(q.request, said.outcome.code(), said.words)
+}
+fn asked(q: Question) -> host.win.system.outcome.Failure needs { host.win.All, std.Unsafe } fails { win.Failed } {
+    let why = if q.reason.empty() { host.app_name() } else { q.reason.get() }
+    let op = win.none<win.IAsyncOperation_UserConsentVerificationResult>()
+    defer op.release()
+    if q.over.raw != 0 && win.IsWindow(q.over) != 0 {
+        let by: win.Own<win.IUserConsentVerifierInterop> = win.factory(win.RuntimeClass_Windows_Security_Credentials_UI_UserConsentVerifier)?
+        defer by.release()
+        win.check(by.it().RequestVerificationForWindowAsync(q.over, why, mut op))?
+    } else {
+        let all: win.Own<win.IUserConsentVerifierStatics> = win.factory(win.RuntimeClass_Windows_Security_Credentials_UI_UserConsentVerifier)?
+        defer all.release()
+        let _ = win.AllowSetForegroundWindow(win.ASFW_ANY)
+        win.check(all.it().RequestVerificationAsync(why, mut op))?
+    }
+    win.wait(op.it())?
+    let said = win.UserConsentVerificationResult_DeviceNotPresent
+    win.check(op.it().GetResults(mut said))?
+    host.win.system.settings_secrets.verified(said.to_i32())
+}
+/// The window to ask over: the front one, when it shows.
+fn over() -> win.HWND needs { host.win.All, std.Unsafe } {
+    let w = host.C.VeinFront()
+    if w.raw != 0 && win.IsWindowVisible(w.hwnd()) != 0 { w.hwnd() } else { win.HWND { raw: 0 } }
+}
+
+pub fn load() needs { host.win.All, std.Unsafe } {
+    host.on_call("biometry", { request, move args => host.win.media.media.aside(request, { r => biometry(r) }) })
+    host.on_call("biometry.confirm", { request, move args => ask(request, args) })
+}
+fn ask(request: u32, args: host.Reader) needs { host.win.All, std.Unsafe } {
+    let r = args
+    let reason = win.kept(r.str())
+    host.win.media.media.aside(Question { request, reason, passcode: r.flag(), over: over() }, { q => confirm(q) })
+}

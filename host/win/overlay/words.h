@@ -1,5 +1,5 @@
 // Windows' words for menus, keys and controls, in the language the app shows: the same as vein/own.blood has for what Blood
-// draws. Change both together.
+// draws. They are written in words.blood; the numbers here are those of `ALL` there.
 #pragma once
 #include "../host.h"
 
@@ -12,11 +12,7 @@ enum Own : uint32_t {
     Increase, Decrease, Previous, Next, Refresh, Remove, Share, Page,
     COUNT
 };
-/// In the language of `speaks()`, UTF-8.
+/// In the language of `speaks()`, UTF-8. It stays for as long as the app runs.
 const char *own(Own w);
-/// Whether `s` is that word in any of the languages.
-bool isOwn(Own w, std::string_view s);
-/// A shortcut as Windows writes it, "Ctrl+Umschalt+N", from the app's writing of it, "cmd+shift+n". Empty when it has none.
-std::string keys(std::string_view chord);
 
 }
