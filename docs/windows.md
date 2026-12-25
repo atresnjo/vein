@@ -54,7 +54,7 @@ Windows' emulation, and all its pages open. `bin/vein check gallery --windows` p
 tools/windows/setup                       # once per Mac: clang, lld and the Windows SDK
 bin/vein build gallery --windows          # build/gallery-windows-arm64/Gallery
 bin/vein build gallery --windows --x64    # build/gallery-windows-x64/Gallery
-tools/windows/cc -Ihost/win -fsyntax-only host/win/text/flat_layout.cpp    # one file; with --x64 for the other
+tools/windows/cc -Ihost/win -fsyntax-only host/win/core/node.cpp    # one file; with --x64 for the other
 ```
 
 Every `.cpp` in `host/win/*/` is compiled into the app. A file names the libraries it needs
@@ -75,7 +75,7 @@ Every `.cpp` in `host/win/*/` is compiled into the app. A file names the librari
 | `host/win/core/app.blood`, `work.blood`, `script.blood` | appearance, languages, the app's life (`flat_app.cpp` has host.h's functions for languages, a line each); `Cmds.work`; `VEIN_SCRIPT` and its verbs (`flat_script.cpp` keeps those that parts add with `onVerb`) |
 | `host/win/core/monitor.blood`, `crash.cpp` | the performance monitor and its panel; what is left of an app that crashed |
 | `host/win/core/core.h` | what these files share. Other folders use `host.h` alone |
-| `host/win/text/` | In Blood: `layout.blood` sets, measures and draws every text, with `style.blood` and `cut.blood`; `text.blood` is the text node and what Blood asks while it lays out; `fonts.blood`; `edit.blood` with `editor.blood` and `bounds.blood` has the letters, selection, undo and keys of a text that is edited; `input.blood` is the store of input methods; `field.blood` fields and areas, their paragraphs `sheet.blood`; `select.blood` selecting text nobody types in; `acts.blood` the menu of texts; `spell.blood` misspelled words; `attached.blood` pictures among words. What C++ of other parts still uses: `layout.h` (words, styles and pages, `flat_layout.cpp`), `input.h` for the loop, `field.h` (a node that is a `text::Acts`) |
+| `host/win/text/` | In Blood: `layout.blood` sets, measures and draws every text, with `style.blood` and `cut.blood`; `text.blood` is the text node and what Blood asks while it lays out; `fonts.blood`; `edit.blood` with `editor.blood` and `bounds.blood` has the letters, selection, undo and keys of a text that is edited; `input.blood` is the store of input methods; `field.blood` fields and areas, their paragraphs `sheet.blood`; `select.blood` selecting text nobody types in; `acts.blood` the menu of texts; `spell.blood` misspelled words; `attached.blood` pictures among words. What C++ of other parts still uses: `input.h` for the loop, `field.h` (a node that is a `text::Acts`) |
 | `host/win/overlay/` | In Blood: `menu.blood`, the host's own menus, for every part that opens one; `overlay.blood`: what floats above a window; `words.blood`: Windows' words for menus and keys |
 | `host/win/system/` | `system.h`: outcomes, file work off the main thread, states and mail, files and their places, one part for each thing that shows; `http.h`: requests, for every part that loads something; `dialogs_panel.blood`: the color and font panels, also for controls |
 | `host/win/picture/` | `picture.h`: pictures by where they come from, pixels to files and back, drawing into a picture, symbols. `loading.blood`: what is in memory and loads that several wait for, decoded on the threads of `workers.blood`; `web.blood`, `web_win.blood`: downloads and what is kept on the disk; `decode.blood` (with `decode_reel.blood` for animations and `decode_pdf.blood` for PDF pages through WinRT), `svg.blood`, `hash.blood`: files to pixels; `pixels.blood`: pixels to files and bitmaps, drawn into; `easel.blood`: drawing off the main thread; `shrink_win.blood`, with `shrink.blood` for what it decides without Windows: the services `picture.shrink`, `picture.kind` and `picture`; `held.blood`: pictures by their source held and drawn, for the Blood of other parts; `image_node.blood`: the component `image`, with `image.blood` for what it decides without Windows; `symbol.blood`: symbols |
@@ -92,7 +92,7 @@ Every `.cpp` in `host/win/*/` is compiled into the app. A file names the librari
 | `host/win/touch/` | In Blood: `finger.blood`: what a finger or a pen is for, with `gesture.blood`, what it decides without Windows; `slide.blood`: scroll views under it; `roll.blood`: what scrolls itself; `zoom.blood`, `swipe.blood`, `lift.blood`, `refresh.blood`: two fingers, and what a list does with one. Nothing for other parts: what they need is in `host.h` |
 | `host/win/core/dev.cpp` | only with `--dev`: the line to the Mac of `vein dev`, taking new code, and the bar that shows errors |
 | `host/win/update/` | In Blood: `update_win.blood`: feeds, downloads and installing, with `fetch.blood` and `archive.blood`, what they decide; `trust.blood`: whose signature a program has; `swap_win.blood` with `swap.blood`: putting a new version in the place of the old; `setup_win.blood` with `setup.blood`: installing and removing; `words.blood`: what they say. The installer is a program of its own, `tools/windows/installer.blood`, with `installer.blood`, what it decides |
-| `host/win/access/` | `access.h`: how a node describes itself to screen readers, and what other parts call; `tree.blood`: which elements there are; `provider.blood`, `range.blood`: UI Automation's questions about them and their text; `notice.blood`: what is told without a question; `roles`, `said`, `changes`, `units`: the rules without Windows |
+| `host/win/access/` | `access.h`: how a node describes itself to screen readers; `tree.blood`: which elements there are; `provider.blood`, `range.blood`: UI Automation's questions about them and their text; `notice.blood`: what is told without a question; `roles`, `said`, `changes`, `units`: the rules without Windows |
 
 ## How it starts and ends
 
@@ -183,7 +183,7 @@ objects stay good. `brush(color)` is one shared brush: set, used at once, never 
 - **Colors.** `argb(c)` and `color(c)` resolve a `VeinColor` for how the app shows now: light or dark, a system color, a mix. A
   part that keeps a resolved one compares it in `draw`.
 - **Blood lays out on the main thread and asks the host while it does**: for text the functions in `text/text.blood`, for a
-  component the `size` given to `onNative`. What is measured is what is drawn: both go through `text::set`.
+  component the `size` given to `onNative`. What is measured is what is drawn: both go through `text/layout.blood`.
 - **Threads.** All of `host.h` is for the main thread unless it says otherwise. Work elsewhere comes back with `post(fn)`.
   A thread that ran Blood calls `blood_thread_leave` at its end.
 - **Events and batches.** `event` and `emit` reach Blood at once, or after the batch being applied (`busy()`). `afterCommit`
@@ -317,7 +317,7 @@ What other parts build on, all in `host/win/text/`:
 - **Edit menus**: a node whose object is an `ActsCalls`; `acts.menu` opens the menu of a text, `acts.open` one with entries of its own. What is selected in texts
   is Blood (`select.blood`, with the rules in `across.blood`), and hears Ctrl+C, Ctrl+Insert and Ctrl+A itself.
 - **Text that is only read** (17): a text (`text.blood`) takes part in the selection of its view; select.blood asks it by `selectable`, `place_at` and the others there.
-- **Setting words**: `text/layout.h` and `layout.blood`; facet 10 is kept by `text.blood` for any node (`styleOf` in C++), and tells fields and areas.
+- **Setting words**: `text/layout.blood`; facet 10 is kept by `text.blood` for any node, and tells fields and areas.
 
 The selection in texts needs no focus: it hears its keys through `hooks().selected`, after the node with the focus and before the
 shortcuts around that. A press on something that does nothing takes it away; a press on a button leaves it. A view among the words hears by
@@ -713,9 +713,9 @@ by the style of the window; a maximized window with a backdrop is without that s
 - Tabs, segments, days, links and menu items that are no nodes are *parts*, by numbers of their own: `axPieces`, `axPlace`.
 - What is edited, selected or read by letters, words and lines gives an `access::Words` from `axWords`: fields, editors, the
   terminal. Without it a field has a name but no text. `text/text.blood` is an example.
-- It says what changes without Blood: `changed`, `wordsChanged`, `selectionChanged`, `focusMoved`; and `highlighted` for the item of
+- It says what changes without Blood with the functions of `host.win.access`: `changed`, `words_changed`, `selection_changed`, `focus_moved`; and `highlighted` for the item of
   a menu that gets its keys through `hooks().key`, as the keyboard stays elsewhere then.
-- `access::asked()` is true while something is done for assistive technology: a menu opens at its node then, not at the pointer.
+- `host.win.access.is_asked()` is true while something is done for assistive technology: a menu opens at its node then, not at the pointer.
 
 Unlike on the Mac: the actions of facet 184 are buttons in their node, as UI Automation has no list for them; a slider that Blood
 steps is set by stepping until it is near enough.
