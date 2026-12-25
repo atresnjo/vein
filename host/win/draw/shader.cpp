@@ -1,6 +1,6 @@
 // Shaders as effects of Direct2D: their programs, one frame of one, and the fill of a node (facet 207).
 #include "shader.h"
-#include "looks.h"
+#include "blood.h"
 #include "../system/system.h"
 #include <d2d1effectauthor.h>
 #include <d2d1effecthelpers.h>
@@ -285,7 +285,8 @@ void run(Draw &d, const Frame &f, Com<ID2D1Effect> *kept) {
 
 // ---- The fill of a node
 
-struct Fill final : Shading {
+extern "C" void VeinLooksShaded(Node *n, bool on); // looks_win.blood
+struct Fill final : Extra {
     Ref node;
     std::string source;
     std::vector<float> numbers;
@@ -315,7 +316,7 @@ struct Fill final : Shading {
         });
         go();
     }
-    static Fill *of(Node &n) { Looks *l = n.get<Looks>(); return l ? static_cast<Fill *>(l->shading.get()) : nullptr; }
+    static Fill *of(Node &n) { return n.get<Fill>(); }
     bool moves() const { return program && *program && program->timed && !paused && !reduceMotion(); }
     void go() {
         if (!moves()) { if (ticket) stopFrames(std::exchange(ticket, 0)); return; }
@@ -329,7 +330,7 @@ struct Fill final : Shading {
             return true;
         });
     }
-    void draw(Draw &d, Node &n) override {
+    void draw(Draw &d, Node &n) {
         if (!program || !*program) return;
         if (generation != gfx().generation || keptFor != program) { kept.Reset(); generation = gfx().generation; keptFor = program; }
         Frame f;
@@ -389,17 +390,11 @@ static void pointed(Window &w, std::optional<Point> at, uint32_t phase) {
 VEIN_LOAD {
     onFacet(207, [](uint32_t, Node *n, Reader r) {
         if (!n) return;
-        if (!r.has()) {
-            if (Looks *l = n->get<Looks>()) { l->shading.reset(); Looks::changed(*n); }
-            return;
-        }
-        Looks &l = Looks::of(*n);
-        if (!l.shading) {
-            auto f = std::make_unique<Fill>();
-            f->node = Ref(n);
-            l.shading = std::move(f);
-        }
-        static_cast<Fill &>(*l.shading).set(*n, r);
+        if (!r.has()) { n->drop<Fill>(); VeinLooksShaded(n, false); return; }
+        Fill &f = n->ensure<Fill>();
+        f.node = Ref(n);
+        VeinLooksShaded(n, true);
+        f.set(*n, r);
         n->redraw();
     });
     hooks().pointer = [](Window &w, uint32_t phase, Point at, Node *) { pointed(w, at, phase); };
@@ -413,3 +408,5 @@ VEIN_LOAD {
     };
 }
 }
+
+extern "C" void VeinArtShading(vein::Draw *d, vein::Node *n) { if (auto *f = vein::art::Fill::of(*n)) f->draw(*d, *n); }
