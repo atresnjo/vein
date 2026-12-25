@@ -52,5 +52,14 @@ plain::Reader VeinOutlineOf(Window *w);
 plain::Reader VeinClipboard();
 /// The clipboard holds these bytes and nothing else: `how` 0 as text, 1 as HTML, 2 as the type `kind`. False when another app has it.
 bool VeinSetClipboard(uint32_t how, const char *kind, uint64_t kindLength, const uint8_t *bytes, uint64_t size);
+
+// ---- work.blood
+
+/// The app's code that knows a job which is asked for now, and that code at work with one, on any thread: what it made, or
+/// ~0 for nothing. `vein dev` puts itself in between. A trap in the app's code is seen to in there.
+uint64_t VeinCodeNow();
+uint64_t VeinCodeWork(uint64_t code, const uint8_t *said, uint64_t length);
+/// Events are heard again after a trap, so what they name has to stay.
+bool VeinCodeKept();
 }
 }
