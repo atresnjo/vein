@@ -1,6 +1,5 @@
-// What the Blood of other parts and of this folder still uses of this folder's C++: thin entries over the Blood of pic.blood and
-// bits.blood for what has not moved yet, a `Draw` for drawing into a picture, and the queue of system.h. flat.cpp has the bodies,
-// each with what it waits for.
+// What the Blood of other parts still calls of this folder's C++: thin entries over bits.blood for desktop/icon.blood and for drop's
+// board.blood and carry.blood, until they call bits.blood themselves. flat.cpp has the bodies.
 #pragma once
 #include "../blood.h"
 
@@ -13,17 +12,6 @@ extern "C" {
 /// For desktop/icon.blood until it calls `bits.drawn`: pixels of `pixels.drawn` under their old handle, which is the bits object.
 uint8_t *VeinPixelsBits(const pics::Pixels *p, uint32_t *w, uint32_t *h);
 void VeinPixelsDrop(pics::Pixels *p);
-
-/// What a node draws with, for a picture drawn with `dc` at `scale` pixels a point: no window, opacity 1, 0, 0 at the top left.
-/// The caller frees it. For bits.blood's `drawn`, until core gives a way to make a `Draw` in Blood.
-Draw *VeinPictureDraw(ID2D1DeviceContext *dc, float scale);
-void VeinPictureDrawFree(Draw *d);
-/// Runs what `pics::drawn` was given, a `const std::function<void(Draw &)> *`, for as long as desktop's C++ calls that.
-void VeinPicturePaint(Draw *d, const void *paint);
-
-/// For web_win.blood: runs `f` with `data` off the main thread, after all that was given to it before: the kept files are written
-/// so. The app waits for it when it ends. From the main thread. It is `sys::Queue` of system.h, which is C++ still.
-void VeinPicClerk(void (*f)(uint64_t data), uint64_t data);
 
 // The clipboard and drags: drop/board.blood, carry.blood, until they call bits.blood themselves.
 /// A bits object of bits.blood, which who gets it frees with `VeinPixelsFree`.
