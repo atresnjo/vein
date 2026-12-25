@@ -27,16 +27,6 @@ enum { FETCH_HEAD, FETCH_SENT, FETCH_PART, FETCH_END, FETCH_FAILED };
 /// headers.
 void VeinWebTold(uint64_t id, uint32_t what, plain::Reader with, uint64_t done, uint64_t all);
 
-// network: cookies.blood
-/// Encrypted for this user of this computer, and open again; none when that fails.
-plain::Reader VeinSealed(const uint8_t *bytes, uint64_t size);
-plain::Reader VeinUnsealed(const uint8_t *bytes, uint64_t size);
-
-// notices: notices_win.blood
-/// The pairs of a kept file: how many, then each name and value.
-plain::Reader VeinKeptPairs(const char *file, uint64_t length);
-void VeinKeepPairs(const char *file, uint64_t length, const uint8_t *pairs, uint64_t size);
-
 // dialogs: dialogs.blood
 /// `sys::ask`: `show` runs on a thread of its own with a COM apartment, once no other dialog is open. On the UI thread.
 void VeinAsk(void (*show)(HWND over, IUnknown *data), IUnknown *data);
@@ -48,5 +38,15 @@ HWND VeinEar();
 void VeinOnEar(uint32_t message, bool (*f)(WPARAM wp, LPARAM lp, LRESULT *result));
 /// A message for the ear that no other file has: `sys::ownMessage`.
 uint32_t VeinOwnMessage();
+
+// settings.blood
+/// Makes the queue of file work, so that the app waits for it at its end before what others keep then.
+void VeinDiskReady();
+/// `f` in the queue of the secrets, one after the other; the app waits for it at its end. `VeinVaultReady` makes the queue,
+/// on the UI thread, before another thread uses it.
+void VeinVault(void (*f)(uint64_t data), uint64_t data);
+void VeinVaultReady();
+/// `sys::aside`: on a thread of Windows' pool that may wait long, with COM there.
+void VeinAside(void (*f)(uint64_t data), uint64_t data);
 }
 }
