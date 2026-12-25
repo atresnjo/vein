@@ -8,12 +8,8 @@ extern "C" {
 bool VeinMakeFolder(const char *path, uint64_t length);
 /// Where a path of `files.blood` is, as `temp:` and a name.
 plain::Reader VeinFileOf(const char *path, uint64_t length);
-/// A name nothing else has.
-plain::Reader VeinUniqueName();
 
 // Shared by the files that moved: what files.cpp keeps in C++ for now, the words of an error, and the queue of file work.
-/// What Windows says of an error, as a failed reply says it.
-plain::Reader VeinFailureWords(uint32_t error);
 /// All of a file; `there` false when it could not be read.
 plain::Reader VeinReadFile(const char *path, uint64_t length, bool *there);
 /// Where a file or folder really is, with links followed; `path` itself when there is nothing.

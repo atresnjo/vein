@@ -1,5 +1,6 @@
 // What the files of this folder share: outcomes, more fields, words, the queue of file work, states and mail. common.cpp
-// has them, files.cpp files and their places.
+// has them, but for what Windows says of the program, of errors and of names, which is in common.blood; files.cpp has files
+// and their places.
 #pragma once
 #include <winsock2.h>
 #include <ws2tcpip.h>
@@ -15,12 +16,19 @@
 #include <optional>
 #include <set>
 
+// What common.blood has for C++. Any thread.
+extern "C" uint64_t VeinProgram(wchar_t *room, uint64_t size);
+extern "C" int32_t VeinFailure(uint32_t error, std::string *words);
+extern "C" void VeinNameNobodyHas(std::string *name);
+extern "C" HWND VeinDialogOwner();
+
 namespace vein {
 
 namespace sys {
 
+std::wstring filled(const std::function<DWORD(wchar_t *room, DWORD size)> &fill);
 /// The app's .exe, and the folder it lies in.
-const std::wstring &program();
+inline const std::wstring &program() { static const auto &path = *new std::wstring(filled([](wchar_t *room, DWORD size) { return DWORD(VeinProgram(room, size)); })); return path; }
 const std::wstring &programFolder();
 
 // ---- Outcomes
@@ -29,7 +37,7 @@ const std::wstring &programFolder();
 enum Outcome : int32_t { DONE, NOTHING, CANCELLED, DENIED, UNSUPPORTED, OFFLINE, TIMED_OUT, FAILED };
 struct Failure { int32_t outcome = FAILED; std::string words; };
 /// What Windows says about an error, and how it counts. An `HRESULT` does too.
-Failure failure(DWORD error);
+inline Failure failure(DWORD error) { Failure f; f.outcome = VeinFailure(error, &f.words); return f; }
 inline Failure failureNow() { return failure(GetLastError()); }
 
 /// `reply` from any thread.
@@ -52,7 +60,7 @@ std::string lower(std::string_view s);
 bool same(std::string_view a, std::string_view b);
 std::string joined(const std::vector<std::string> &all, std::string_view between);
 /// Random, for a name nothing else has.
-std::wstring uniqueName();
+inline std::wstring uniqueName() { std::string s; VeinNameNobodyHas(&s); return wide(s); }
 /// What Windows' functions that fill a buffer give: `fill` gets room and its size, and says how much there is or is needed.
 std::wstring filled(const std::function<DWORD(wchar_t *room, DWORD size)> &fill);
 
@@ -188,7 +196,7 @@ inline void keepPairs(const wchar_t *file, Pairs all) {
 }
 
 /// The window dialogs open over, or NULL.
-HWND owner();
+inline HWND owner() { return VeinDialogOwner(); }
 
 }
 }

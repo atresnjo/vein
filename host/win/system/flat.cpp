@@ -9,10 +9,8 @@
 namespace vein {
 extern "C" bool VeinMakeFolder(const char *path, uint64_t n) { return sys::makeFolder(wide({path, n})); }
 extern "C" plain::Reader VeinFileOf(const char *path, uint64_t n) { return lend(narrow(sys::fileOf({path, n}))); }
-extern "C" plain::Reader VeinUniqueName() { return lend(narrow(sys::uniqueName())); }
 
 // Shared by the files that moved
-extern "C" plain::Reader VeinFailureWords(uint32_t error) { return lend(sys::failure(error).words); }
 extern "C" plain::Reader VeinReadFile(const char *path, uint64_t n, bool *there) {
     auto all = sys::readFile(wide({path, n}));
     *there = all.has_value();
