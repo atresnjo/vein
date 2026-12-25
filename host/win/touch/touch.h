@@ -57,17 +57,22 @@ inline void rollEnd(Point speed) { VeinRollEnd(plain::of(speed)); }
 /// Stops what `n` is in. True when it was on its way.
 inline bool rollHalt(Node *n) { return VeinRollHalt(n); }
 
-// ---- refresh.cpp
+// ---- refresh.blood and zoom.blood
+
+}
+extern "C" {
+void VeinPulled(vein::Node *scroll, float by, bool let);
+vein::Node *VeinTwisted(vein::Node *n);
+void VeinTwist(vein::Node *n, uint32_t phase, vein::plain::Point a, vein::plain::Point b);
+}
+namespace vein::touch {
 
 /// How far it is pulled past its top, `let` once the finger is gone.
-void pulled(Node *scroll, float by, bool let);
-
-// ---- zoom.cpp
-
+inline void pulled(Node *scroll, float by, bool let) { VeinPulled(scroll, by, let); }
 /// What two fingers on `n` pinch or turn, or null.
-Node *twisted(Node *n);
+inline Node *twisted(Node *n) { return VeinTwisted(n); }
 /// The fingers are there; P_DOWN, P_MOVE, P_UP or P_CANCEL.
-void twist(Node *n, uint32_t phase, Point a, Point b);
+inline void twist(Node *n, uint32_t phase, Point a, Point b) { VeinTwist(n, phase, plain::of(a), plain::of(b)); }
 
 // ---- swipe.cpp
 

@@ -1,7 +1,6 @@
 // The C++ side of blood.h.
 #include "blood.h"
 #include "../access/access.h"
-#include "../overlay/menu.h"
 #include "../overlay/words.h"
 #include "../system/http.h"
 #include <xaudio2.h>
@@ -66,7 +65,6 @@ extern "C" uint64_t VeinMediaVoice(IUnknown *engine, uint64_t format, uint64_t t
     return reinterpret_cast<uint64_t>(voice);
 }
 
-extern "C" bool VeinMenuIsOpen() { return menu::isOpen(); }
 extern "C" plain::Reader VeinNameOf(Node *n) { return lend(access::nameOf(n)); }
 // As host/win/media/use/video_screen.blood has them.
 static_assert(words::FullScreen == 29 && words::Close == 30);
