@@ -130,10 +130,9 @@ it the call answers `win.MISSING`, a failed `HRESULT`, or 0 for functions with o
 
 ### What the bridge has no name for
 
-It goes through one small function in the part's `blood.h` and `flat.cpp`:
+A GUID that a header makes of braces, as softpub.h does `WINTRUST_ACTION_GENERIC_VERIFY_V2`, is a `const` with the header's numbers:
+`GENERIC_VERIFY_V2` in `update/trust.blood`. The rest goes through one small function in the part's `blood.h` and `flat.cpp`:
 
-- **A constant that a header makes of braces**, as softpub.h does `WINTRUST_ACTION_GENERIC_VERIFY_V2`: a function that gives its address.
-  `VeinTrustAction` in `update/blood.h` is one.
 - **A function that no header declares**, as `RtlGetVersion`: a function that looks it up with `GetProcAddress` and calls it.
 - **A C++ function that takes a `std::function`**: its view takes a plain function with an `IUnknown *data` last, and `data` itself.
   `held<void>(f, data)` in `core/flat.cpp`, or a lambda with a `Com<IUnknown>` of `data`, makes the `std::function` of them and keeps the state for
@@ -671,20 +670,6 @@ gives it a store for its state, `focus`, `changed`, `placed`, `finish` and `rene
 does not hold the object, and the methods get no node: the object keeps a `host.Ref` to it. `shown` answers with `input.show`, and
 `type_` reads the parts of a step with `input.clauses`. `host/win/controls/entry.blood` is the smallest of these.
 
-### `text::set` and other functions
-
-The function in the header is one line that calls the export. A struct with texts and lists goes in as a plain twin that points into it:
-
-```cpp
-struct SpanGiven { uint32_t at, length; float size; const char *family; uint64_t familyLength; };
-struct WordsGiven { const wchar_t *text; uint64_t units; const SpanGiven *spans; uint64_t count; float size; };
-struct PageSeen { float width, height, shrunk; bool cut; };
-extern "C" IUnknown *VeinTextSet(const WordsGiven *w, float width, float height, PageSeen *seen); // the caller releases it
-```
-
-What it gives back is a class with methods, so `Page` stays as a thin class: a `Com<IUnknown>`, the fields others read, filled from `PageSeen`, and
-a line for each method. Blood that sets a text calls the Blood function and never makes a `Page`.
-
 ## How `Node` and `host.h` go
 
 `Node`, `Window`, `Decor` and `Extra` stay C++ until nobody derives from them. Their functions need not wait for that.
@@ -710,7 +695,7 @@ So never keep the offset of a field, or a `Node *` as something else than a `hos
 
 `host/win/drop` shows it whole: `drop.blood` is a window procedure and an object that Windows calls, `promised.blood` reads what other apps
 give and works on a thread of its own, `board.blood` is the clipboard, `formats.blood` what of it needs no Windows and has tests on any
-computer. `blood.h` has the interface that C++ gives too, `drag.h` and `clipboard.h` are what is left for the C++ that uses them.
+computer. `blood.h` has the interface that nodes of other parts give, from which `tools/windows/bind` makes `host.TakesCalls`.
 
 1. Create `X.blood` beside `X.cpp`, with the same functions. Everything of the C++ host it calls is in `host.C` or a method of
    `host.Node`; add what is missing to the part's `blood.h`, and its body to `flat.cpp` beside it. Structs that cross by value are

@@ -31,17 +31,9 @@ bool VeinWindowShows(const Window *w);
 /// Does the verb of a script that was registered with `onVerb` or `host.on_verb`; false when none has that name. `words` is a
 /// list, the verb first.
 bool VeinScriptVerb(const uint8_t *words, uint64_t length);
-/// What Blood said of a node and what it says itself, together (`access::aboutOf`), until the next call: `VeinAboutText` reads it.
-const access::About *VeinAboutOf(Node *n);
-/// What `axPieces` answers: how many, then of each its part and its node as two `u32`s, low first.
-plain::Reader VeinPieces(Node *n, uint32_t part);
-/// Of words: what a range has, in UTF-8; its rectangles, how many and then x, y, w, h of each; and how it looks at a place,
-/// as `script.blood` reads it.
-plain::Reader VeinWordsSlice(access::Words *w, uint32_t at, uint32_t length);
-plain::Reader VeinWordsRects(access::Words *w, uint32_t at, uint32_t length);
+/// How words look at a place, as `script.blood` reads it.
 plain::Reader VeinWordsType(access::Words *w, uint32_t at);
-/// Every element of a window, a line each (`access::outlineOf`).
-plain::Reader VeinOutlineOf(Window *w);
+
 // ---- work.blood
 
 /// The app's code that knows a job which is asked for now, and that code at work with one, on any thread: what it made, or
@@ -53,8 +45,6 @@ bool VeinCodeKept();
 
 // ---- scroll.blood
 
-/// Whether the pointer meets `n` at `p`, in its own points, its slop included.
-bool VeinNodeInside(Node *n, plain::Point p);
 /// Calls `f(data)`: a callback `void (*)(IUnknown *)` that C++ handed over with its state, kept as a number.
 void VeinRunHeld(uint64_t f, IUnknown *data);
 
@@ -66,8 +56,6 @@ void VeinTitleBarsFollow();
 
 // ---- pointer.blood
 
-/// Whether a look of its own follows the pointer and shows its states, S_WITHIN among them (`hasLooks` of node.cpp).
-bool VeinPointerHasLooks(const Node *n);
 /// Whether a press `y` points down a window moves it, where nothing in it takes the press: it drags from anywhere, or
 /// that is its own title bar with the buttons in it.
 bool VeinPointerOnBar(Window *w, float y);
@@ -105,18 +93,64 @@ void VeinWinBackdrop(Window *w);
 /// Draws the buttons of a window's own title bar, over what is drawn.
 void VeinWinDrawButtons(Window *w, Draw *d);
 
+// ---- window.blood
+
+/// A window of the core's, `Win` of core.h, field for field as window.blood reads and writes it: all of it at once, put back before
+/// anything else is called, or what changed in between is lost. `pixels` of its client area, `dots` pixels a point.
+struct WinFields {
+    HWND window;
+    Node *content, *tools, *page;
+    Window *below;
+    float dots;
+    SIZE pixels;
+    bool dirty, visible, main, floats, aside, key, bare, ownBar, hidesButtons, dragsAnywhere, wasPlaced, glass, viewed, flat, everywhere, full;
+    uint32_t slot, cannot, level, behind;
+    int32_t seeing, over, held;
+    float bar, toolsHeight, sheer;
+    Size minimum, said;
+    WINDOWPLACEMENT before;
+    int64_t beforeStyle;
+};
+void VeinWinFields(const Window *w, WinFields *out);
+/// All but `key` and `seeing`, which focus.blood and `seeThrough` count.
+void VeinWinSetFields(Window *w, const WinFields *in);
+/// The name its place is kept under.
+plain::Reader VeinWinName(const Window *w);
+void VeinWinSetName(Window *w, const char *name, uint64_t length);
+/// A window of the core's without one of Windows' yet, and its end. C++ for as long as `Window` of host.h is a class.
+Window *VeinWinNew();
+void VeinWinFree(Window *w);
+/// Its painter, lent.
+IUnknown *VeinWinPainter(Window *w);
+/// A node of no kind of its own: the content of a window, the page of a view's window.
+Node *VeinNodeNew();
+/// Moves `n`, which is among its parent's children, to just before `before` there; to the end for null. C++ for as long as the
+/// children of a node are.
+void VeinNodePutBefore(Node *n, Node *before);
+/// A message of a window is handled from the one to the other: `Handling` of core.h.
+void VeinHandlingBegin();
+void VeinHandlingEnd();
+/// Calls `f(data)` once nothing that is under way can still use what it takes away: `whenIdle` of core.h.
+void VeinWhenIdle(void (*f)(IUnknown *data), IUnknown *data);
+/// `maybeQuit` and `quitNow` of main.cpp.
+void VeinMaybeQuit();
+void VeinQuitNow();
+/// Milliseconds since 1970, or VEIN_NOW_MS; the minutes east of UTC. loop.cpp's.
+uint64_t VeinNowMs();
+int32_t VeinZoneMinutes();
+/// Whether anybody answers WM_GETOBJECT. Where nobody does, Windows does.
+bool VeinObjectHeard();
+
 // ---- draw.blood
 
 /// What `Draw` of host.h has, as a plain struct: draw.blood makes one for each node it draws. flat_draw.cpp holds the two
 /// against each other.
 struct DrawGiven { ID2D1DeviceContext *dc; Window *window; float scale, opacity; D2D1_MATRIX_3X2_F at; bool picture, paper; int32_t sheet, layers; };
-/// How a node looks now, as `Shown` of core.h has it: its colors and border, its opacity and scale, and its ring.
+/// How a node looks now (`shown` of node.blood): its colors and border, its opacity and scale, and its ring.
 struct NodeShown { D2D1_COLOR_F bg, border; float width, opacity, scale, ringWidth; VeinColor ringColor; uint32_t ringLine; float ringGap; };
 /// What a decoration is asked to do, in the order it is asked.
 enum { DECOR_PUSH, DECOR_UNDER, DECOR_FILL, DECOR_FILLED, DECOR_OVER, DECOR_EDGE, DECOR_POP };
 
-/// `shown` of node.cpp: its look, on the way there while one fades, and what those who listen to looks made of it.
-void VeinNodeShown(Node *n, NodeShown *out);
 /// The decorations of a node in the order they draw, there until they change; and what one of them does, DECOR_*. True where
 /// `fill` or `edge` drew by itself.
 Decor *const *VeinNodeDecors(const Node *n, uint32_t *count);
@@ -125,5 +159,12 @@ float VeinDecorReach(Decor *decor, Node *n);
 /// A node in a window of the core's would show the system's backdrop: the window has it drawn from the next frame on. Whether
 /// it is drawn now.
 bool VeinWinWantsGlass(Window *w);
+
+// ---- node.blood
+
+/// Whether a decoration leaves `p`, a point of the node's own, to be met: a cut or a hole answers no.
+bool VeinDecorReaches(Decor *decor, Node *n, plain::Point p);
+/// Calls `f(n, data)`: a function `bool (*)(Node *, IUnknown *)` that C++ handed over with its data, kept as a number.
+bool VeinRunWanted(uint64_t f, Node *n, IUnknown *data);
 }
 }

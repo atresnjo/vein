@@ -6,7 +6,6 @@
 using namespace vein;
 
 extern "C" {
-bool VeinPointerHasLooks(const Node *n) { return hasLooks(*n); }
 bool VeinPointerOnBar(Window *w, float y) { const Win &v = static_cast<const Win &>(*w); return v.dragsAnywhere || (v.buttons() && y < v.titleBar()); }
 }
 
