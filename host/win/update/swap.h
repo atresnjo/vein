@@ -1,6 +1,6 @@
 // Adapted from other work and changed; see THIRD_PARTY.md.
-// Putting a new version of an app in the place of the old one. The app and its installer (tools/windows/installer.cpp) share
-// this, so it needs Windows alone.
+// Putting a new version of an app in the place of the old one. swap_win.blood is the same in Blood, for the installer; this goes
+// when update.cpp and setup.cpp are Blood too.
 //
 // Windows moves no folder with a program in it that runs, but it moves the program. So the entries of the app's folder are
 // exchanged one by one, and all of it is undone when one cannot be.
