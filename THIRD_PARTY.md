@@ -5,14 +5,16 @@ app made with Vein contains the parts it uses, so whoever ships one probably has
 
 | What | Where | From | License |
 |---|---|---|---|
-| Parts of the code, see [below](#nsh) | files in `vein/`, `plot/` and `base/` | [nsh](https://github.com/longbridge/nsh) | Apache License 2.0 |
+| Parts of the code, see [below](#nsh) | files in `vein/`, `plot/`, `base/` and `host/win/` | [nsh](https://github.com/longbridge/nsh) | Apache License 2.0 |
 | Emoji, their groups, versions and skin tones | `base/emoji.blood`, written by `tools/emoji` | [emojibase-data](https://github.com/milesj/emojibase) 18.0 | MIT |
 | Names and keywords of the emoji | `base/emoji.blood` | [Unicode CLDR](https://cldr.unicode.org) | Unicode License v3 |
 | Rules for plural forms | `i18n/words.blood` | [Unicode CLDR](https://cldr.unicode.org) | Unicode License v3 |
 | HTML's named characters | `base/md_entities.blood` | [WHATWG HTML Standard](https://html.spec.whatwg.org/multipage/named-characters.html) | BSD 3-Clause |
-| Measures of the font STIX Two Math; the font itself is not here | `base/math_font.blood`, written by `tools/math_font` | [STIX Fonts](https://github.com/stipub/stixfonts) 2.13 | SIL Open Font License 1.1 |
-| ThumbHash | `host/shared/image_hash.blood` | [ThumbHash](https://github.com/evanw/thumbhash) | MIT |
-| BlurHash | `host/shared/image_hash.blood` | [BlurHash](https://github.com/woltapp/blurhash) | MIT |
+| Measures of the font STIX Two Math; the font itself is not here, but builds of Windows apps with formulas carry the Mac's copy of it | `base/math_font.blood`, written by `tools/math_font` | [STIX Fonts](https://github.com/stipub/stixfonts) 2.13 | SIL Open Font License 1.1 |
+| The loader of WebView2, in Windows apps that show web pages. It is not in this repository: `tools/windows/setup` fetches it | `host/win/media/use/web.cpp` | [Microsoft.Web.WebView2](https://www.nuget.org/packages/Microsoft.Web.WebView2) 1.0.4443.33 | BSD 3-Clause |
+| ThumbHash | `host/shared/image_hash.blood`, `host/win/picture/hash.cpp` | [ThumbHash](https://github.com/evanw/thumbhash) | MIT |
+| BlurHash | `host/shared/image_hash.blood`, `host/win/picture/hash.cpp` | [BlurHash](https://github.com/woltapp/blurhash) | MIT |
+| Paths of symbols Windows has no sign for | `host/win/picture/symbol_paths.cpp` | [Fluent UI System Icons](https://github.com/microsoft/fluentui-system-icons) | MIT |
 | Ticks of a scale | `plot/scale.blood` | [d3-array](https://github.com/d3/d3-array) | ISC |
 | Squarified treemap | `plot/tree.blood` | [d3-hierarchy](https://github.com/d3/d3-hierarchy) | ISC |
 | Layout of flows between nodes | `plot/flow.blood` | [d3-sankey](https://github.com/d3/d3-sankey) | BSD 3-Clause |
@@ -22,18 +24,24 @@ app made with Vein contains the parts it uses, so whoever ships one probably has
 | Colors of the theme `NEUTRAL` | `base/theme.blood` | [shadcn/ui](https://github.com/shadcn-ui/ui) | MIT |
 | Colors for categories | `plot/color.blood` | [Tailwind CSS](https://github.com/tailwindlabs/tailwindcss) | MIT |
 | The 16 colors of the terminal | `base/term_view.blood` | [Visual Studio Code](https://github.com/microsoft/vscode) | MIT |
+| How arguments are written for cmd.exe | `host/win/term/launch.cpp` | [Rust](https://github.com/rust-lang/rust)'s standard library, by the Rust Project's contributors | Apache License 2.0, as [below](#nsh) |
 
 The Gallery loads sample pictures, sounds and videos from the web while it runs. None of them are in this repository.
 
 ## nsh
 
 Parts of Vein are translated from nsh (https://github.com/longbridge/nsh), Copyright 2026 Longbridge, Apache License 2.0.
-They were translated to Blood and changed. They are in these files:
+They were translated and changed: to Blood, and for the Windows host to C++. They are in these files:
 
 `vein/motion.blood`, `plot/flow.blood`, `plot/tree.blood`, `base/md_stream.blood`, `base/diff.blood`,
 `base/diff_patch.blood`, `base/code_edit.blood`, `base/code_text.blood`, `base/languages.blood`, `base/syntax.blood`,
 `base/grid.blood`, `base/color.blood`, `base/pagination.blood`, `base/emoji.blood`, `base/rich_history.blood`,
-`base/rich_step.blood`, `base/rich_schema.blood`, `base/rich_rules.blood`.
+`base/rich_step.blood`, `base/rich_schema.blood`, `base/rich_rules.blood`, `host/win/core/window.cpp`, `host/win/core/paint.cpp`,
+`host/win/draw/art.cpp`, `host/win/drop/clipboard.cpp`, `host/win/drop/drop.cpp`, `host/win/system/dialogs_share.cpp`, `host/win/system/notices.cpp`,
+`host/win/desktop/app.cpp`, `host/win/desktop/registry.cpp`, `host/win/desktop/hotkey.cpp`, `host/win/desktop/status.cpp`,
+`host/win/desktop/icon.cpp`, `host/win/term/launch.cpp`, `host/win/term/process.cpp`,
+`host/win/touch/slide.cpp`, `host/win/media/use/video.cpp`, `host/win/media/use/web.cpp`, `host/win/media/use/web_files.h`,
+`host/win/update/swap.h`.
 
 Single comments and samples of the Gallery elsewhere come from it too.
 
@@ -244,6 +252,10 @@ For BlurHash:
 
     Copyright (c) 2018 Wolt Enterprises
 
+For Fluent UI System Icons:
+
+    Copyright (c) 2020 Microsoft Corporation
+
 For Animate.css 3.7.2:
 
     Copyright (c) 2019 Daniel Eden
@@ -388,6 +400,40 @@ LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON
 ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
 (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF THIS
 SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+```
+
+## BSD 3-Clause License, Microsoft WebView2
+
+An app for Windows that shows web pages has to pass this on to its users.
+
+```text
+Copyright (C) Microsoft Corporation. All rights reserved.
+
+Redistribution and use in source and binary forms, with or without
+modification, are permitted provided that the following conditions are
+met:
+
+   * Redistributions of source code must retain the above copyright
+notice, this list of conditions and the following disclaimer.
+   * Redistributions in binary form must reproduce the above
+copyright notice, this list of conditions and the following disclaimer
+in the documentation and/or other materials provided with the
+distribution.
+   * The name of Microsoft Corporation, or the names of its contributors
+may not be used to endorse or promote products derived from this
+software without specific prior written permission.
+
+THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS
+"AS IS" AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT
+LIMITED TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR
+A PARTICULAR PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT
+OWNER OR CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL,
+SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT
+LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE,
+DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY
+THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
+(INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
+OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 ```
 
 ## BSD 3-Clause License, WHATWG HTML Standard

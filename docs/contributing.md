@@ -3,7 +3,7 @@
 For whoever adds to Vein itself. The [README](../README.md) tells how to make an app with it, and
 [How the host works](blood-host.md) has the details of the native half.
 
-Everything is [Blood](https://blood-lang.org), also the host. An app has a `State`, a `Msg`, `view(s, mut v)` and
+Everything is [Blood](https://blood-lang.org), also the host on the Mac and iOS; the one for [Windows](windows.md) is C++. An app has a `State`, a `Msg`, `view(s, mut v)` and
 `on(mut s, msg, mut c)`, as `apps/counter` shows.
 
 ## Layers
@@ -30,7 +30,8 @@ Good ones to read first: `base/press.blood`, `base/switch.blood`, and `native/sl
 
 ## Between `vein/` and the host
 
-`host/shared/plug.blood` has the host's side of all of these. A host file registers what it offers in its `load`.
+`host/shared/plug.blood` has the host's side of all of these. A host file registers what it offers in its `load`. On Windows
+`host/win/host.h` has it, with the same names but for the `Vein` before them: `onFacet`, `emit`, `onNative`, `onCall`, `reply`, `onSource`.
 
 | | In Blood of `vein/`, `native/`, `base/` | In the host |
 |---|---|---|
@@ -76,6 +77,7 @@ Seen with Blood 0.0.19:
 bin/vein host                   # checks the host for both systems, in about a second
 bin/vein build gallery          # finds what a check does not, such as a missing symbol
 bin/vein build gallery --ios
+bin/vein build gallery --windows   # after a change to host/win, also with --x64
 bin/vein test                   # logic without a window; tests are in *_tests.blood beside the code
 bin/vein check                  # the Gallery off the screen, page by page; --ios for the simulator
 ```

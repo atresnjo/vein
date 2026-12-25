@@ -1,0 +1,178 @@
+// What the files of this folder share: outcomes, more fields, words, the queue of file work, states and mail. common.cpp
+// has them, files.cpp files and their places.
+#pragma once
+#include <winsock2.h>
+#include <ws2tcpip.h>
+#include "../host.h"
+#include <ole2.h>
+#include <shellapi.h>
+#include <shlobj.h>
+#include <algorithm>
+#include <condition_variable>
+#include <deque>
+#include <map>
+#include <mutex>
+#include <optional>
+#include <set>
+
+namespace vein {
+
+namespace sys {
+
+/// The app's .exe, and the folder it lies in.
+const std::wstring &program();
+const std::wstring &programFolder();
+
+// ---- Outcomes
+
+/// How a call went; system/reply.blood reads the same order. The body of a failure is its words.
+enum Outcome : int32_t { DONE, NOTHING, CANCELLED, DENIED, UNSUPPORTED, OFFLINE, TIMED_OUT, FAILED };
+struct Failure { int32_t outcome = FAILED; std::string words; };
+/// What Windows says about an error, and how it counts. An `HRESULT` does too.
+Failure failure(DWORD error);
+inline Failure failureNow() { return failure(GetLastError()); }
+
+/// `reply` from any thread.
+void answer(uint32_t request, int32_t status, std::string body = {});
+inline void answer(uint32_t request, const Failure &f) { answer(request, f.outcome, f.words); }
+/// `DONE` when `error` is `ERROR_SUCCESS`.
+inline void answerError(uint32_t request, DWORD error) { answer(request, failure(error)); }
+
+// ---- Fields and words
+
+using Pairs = std::vector<std::pair<std::string, std::string>>;
+uint64_t take64(Reader &r);
+std::vector<std::string> takeList(Reader &r);
+Pairs takePairs(Reader &r);
+void put64(Bytes &b, uint64_t n);
+Bytes list(const std::vector<std::string> &all);
+
+/// ASCII letters without their case.
+std::string lower(std::string_view s);
+bool same(std::string_view a, std::string_view b);
+std::string joined(const std::vector<std::string> &all, std::string_view between);
+/// Random, for a name nothing else has.
+std::wstring uniqueName();
+/// What Windows' functions that fill a buffer give: `fill` gets room and its size, and says how much there is or is needed.
+std::wstring filled(const std::function<DWORD(wchar_t *room, DWORD size)> &fill);
+
+// ---- Threads
+
+struct Closes { void operator()(HANDLE h) const { if (h && h != INVALID_HANDLE_VALUE) CloseHandle(h); } };
+using Handle = std::unique_ptr<void, Closes>;
+struct CoFrees { void operator()(void *p) const { CoTaskMemFree(p); } };
+using CoString = std::unique_ptr<wchar_t, CoFrees>;
+/// COM on a thread of our own, for as long as it lives.
+struct Apartment {
+    HRESULT got;
+    explicit Apartment(DWORD how = COINIT_APARTMENTTHREADED) : got(CoInitializeEx(nullptr, how | COINIT_DISABLE_OLE1DDE)) {}
+    ~Apartment() { if (SUCCEEDED(got)) CoUninitialize(); }
+    Apartment(const Apartment &) = delete;
+};
+
+bool onMain();
+/// A timer that ends with what holds it.
+class Later {
+public:
+    Later() = default;
+    Later(uint32_t ms, std::function<void()> then) : held(std::make_shared<bool>(true)) {
+        after(ms, [weak = std::weak_ptr<bool>(held), then = std::move(then)] { if (auto on = weak.lock(); on && std::exchange(*on, false)) then(); });
+    }
+    void stop() { held.reset(); }
+    bool on() const { return held && *held; }
+private:
+    std::shared_ptr<bool> held;
+};
+
+/// Work off the main thread, one after the other. The app does not end before it is done.
+class Queue {
+public:
+    Queue();
+    void run(std::function<void()> work);
+    void finish();
+private:
+    struct Inside;
+    std::shared_ptr<Inside> inside;
+};
+/// File work.
+Queue &disk();
+/// Runs `work` on a thread of Windows' pool, in no order.
+void aside(std::function<void()> work);
+/// Runs `work` on a thread with a COM apartment of its own, for what waits for the user or has messages.
+void apart(std::function<void()> work);
+
+/// A window nobody sees, which hears what Windows tells every window, and what is sent to this app.
+HWND ear();
+/// Answers `message` when it reaches the ear. Several may hear one; the last answer counts.
+using Heard = std::function<std::optional<LRESULT>(WPARAM, LPARAM)>;
+void onMessage(UINT message, Heard heard);
+/// A message for the ear that no other file has.
+UINT ownMessage();
+
+// ---- States and mail
+
+/// Something that is, and changes: a call to `name` answers what `now` gives, and a source of that name reports it at
+/// once and whenever it differs. `now` may have nothing until it knows. `follow` calls what it gets after a change.
+using Now = std::function<std::optional<Bytes>()>;
+using Follow = std::function<Stop(std::function<void()> changed)>;
+void onState(const char *name, Now now, Follow follow);
+/// Those who want to hear of a change, for `follow`.
+class Followers {
+public:
+    Stop add(std::function<void()> f);
+    void tell() const;
+    bool any() const { return !all.empty(); }
+private:
+    std::map<uint64_t, std::function<void()>> all;
+    uint64_t next = 0;
+};
+
+/// For a source that shows something while a view describes it: each change of the view stops the source and starts it
+/// anew, so what shows goes only when no newer `claim` of that name came. A source returns it.
+Stop claim(const char *name, std::function<void()> gone);
+
+/// Events that wait for a view to listen, at most 16: the one that launched the app comes before there is a view.
+void onMail(const char *name);
+void mail(const char *name, std::string body);
+/// The documents opened last, the newest first, as the app keeps them. For the main thread. files_recent.cpp
+const std::vector<std::string> &recentFiles();
+void forgetRecentFiles();
+
+// ---- Files. files.cpp
+
+/// The file a path of files.blood names; empty when it leads out of its place.
+std::wstring fileOf(std::string_view path);
+/// With `\\?\` before it when it is too long without.
+std::wstring longPath(const std::wstring &path);
+bool isWhole(std::wstring_view path);
+bool makeFolder(const std::wstring &path);
+std::wstring folderOf(const std::wstring &path);
+std::wstring nameOf(const std::wstring &path);
+std::optional<std::string> readFile(const std::wstring &path);
+/// Beside its place first, so that there is never half a file.
+bool writeFile(const std::wstring &path, std::string_view bytes);
+/// Moves over what is there, and tries again while something else has the file open.
+bool moveOver(const std::wstring &from, const std::wstring &to);
+/// Something in a folder.
+std::wstring under(const std::wstring &folder, std::wstring_view name);
+bool isFolder(const std::wstring &path);
+/// `path` is `folder` or lies in it.
+bool isInside(const std::wstring &path, const std::wstring &folder);
+/// Where a file or folder really is, with links followed; `path` itself when there is nothing.
+std::wstring realPath(const std::wstring &path);
+std::wstring realPath(HANDLE open);
+/// Moves or copies a file or a folder, in place of what is there. What went wrong, or 0.
+DWORD placeFile(const std::wstring &from, const std::wstring &to, bool copy);
+
+/// What a file of the app's own keeps by name, beside the settings. settings.cpp
+Pairs keptPairs(const wchar_t *file);
+void keepPairs(const wchar_t *file, Pairs all);
+/// Encrypted for this user of this computer.
+std::optional<std::string> sealed(std::string_view open);
+std::optional<std::string> unsealed(std::string_view sealed);
+
+/// The window dialogs open over, or NULL.
+HWND owner();
+
+}
+}

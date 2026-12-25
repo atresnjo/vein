@@ -1,0 +1,122 @@
+// What the files of this folder share. Others use picture.h.
+#pragma once
+#include "picture.h"
+#include "../system/system.h"
+#include <algorithm>
+#include <cmath>
+#include <unordered_map>
+
+namespace vein::pics {
+
+const uint32_t LONGEST = 4096; // no side of a decoded picture is longer
+const uint32_t MOST_FRAMES = 400;
+
+// ---- pixels.cpp
+
+/// Windows' codecs, for any thread that has COM.
+IWICImagingFactory *codecs();
+/// The bytes of a file as a stream; they have to stay for as long as it is there.
+Com<IStream> streamOf(std::string_view bytes);
+/// What a source has, as pixels; null when it is damaged or there is no memory.
+std::shared_ptr<Pixels> read(IWICBitmapSource *from);
+std::shared_ptr<Pixels> scaled(const Pixels &p, uint32_t w, uint32_t h);
+/// Turned as EXIF's orientation 1 to 8 says.
+std::shared_ptr<Pixels> upright(std::shared_ptr<Pixels> p, uint32_t orientation);
+/// Blurred in place; what lies past the edge is like the edge.
+void soften(Pixels &p, float sigma);
+bool opaque(const Pixels &p);
+/// A file of it. `hr` says why there is none.
+enum Format : uint32_t { PNG, JPEG, HEIC, JPEG_OR_PNG };
+std::string encoded(const Pixels &p, Format format, float quality, HRESULT *hr = nullptr);
+
+/// Drops the bitmaps of pictures that were not drawn for a while.
+void sweep();
+
+// ---- decode.cpp
+
+/// The picture for `want`, from a file's bytes; null and `why`. On a worker.
+PicRef decode(std::string_view file, const Want &want, float scale, std::string &why);
+/// Its own size from its head; 0, 0 for what is no picture.
+Size measure(std::string_view file);
+/// How much of its own size a picture is decoded at: `own` is pixels for bitmaps, points for drawings.
+double factor(Size own, float scale, const Want &want);
+
+/// What the head of a file says of its picture.
+struct Head {
+    uint32_t w = 0, h = 0, frames = 1; // upright
+    bool moves = false, lossy = false; // `lossy`: of a kind that is decoded at a part of its size
+    std::string mime, extension;
+};
+/// Bitmaps alone. Empty, and `why`, for anything else.
+std::optional<Head> headOf(std::string_view file, std::string &why);
+/// The first picture made smaller, by `part` of its size at most 1, never rounded up.
+std::shared_ptr<Pixels> shrunk(std::string_view file, double part, std::string &why);
+
+std::optional<std::string> inflated(std::string_view deflated, size_t most);
+
+// ---- web.cpp
+
+/// Scheme, host and port of a web address, empty for any other. Any thread.
+std::string siteOf(const std::string &url);
+/// The number of the headers its site is asked with now, 0 for none.
+uint32_t headersOf(const std::string &url);
+/// Sets a site's headers. True when they differ from before.
+bool setHeaders(const std::string &site, sys::Pairs headers);
+/// Downloads, or takes what is kept on the disk, and answers once on the main thread: the bytes, or null and why.
+using Fetched = std::function<void(std::shared_ptr<const std::string> bytes, const std::string &error)>;
+uint64_t fetch(const std::string &url, bool urgent, Fetched got);
+void urge(uint64_t fetch);
+void stopFetch(uint64_t fetch);
+/// Forgets every download on the disk, then runs `done`.
+void clearDisk(std::function<void()> done);
+
+// ---- hash.cpp
+
+/// The picture of a ThumbHash or BlurHash, null for what is none. Any thread.
+PixelsRef thumbHash(std::string_view base64);
+PixelsRef blurHash(std::string_view hash);
+std::string unbase64(std::string_view text);
+
+// ---- load.cpp
+
+/// Runs `work` on a worker with COM, the urgent ones first.
+void work(bool urgent, std::function<void()> work);
+/// Images that show something of a site load it again.
+extern std::function<void(const std::string &site)> siteChanged;
+/// The placeholder for a hash, on the main thread, at once when it is kept.
+void hashed(const std::string &thumb, const std::string &blur, std::function<void(PicRef)> got);
+
+// ---- easel.cpp
+
+/// A Direct2D device in software, with a factory of its own: drawing on it neither waits for the screen's nor holds it up.
+/// One thread at a time has it.
+class Easel {
+public:
+    Easel();
+    ~Easel();
+    explicit operator bool() const { return dc != nullptr; }
+    ID2D1Factory1 *factory = nullptr;
+    ID2D1Device *device = nullptr;
+    ID2D1DeviceContext *dc = nullptr;
+    /// Draws into a picture of `w` by `h` pixels at 96 DPI.
+    std::shared_ptr<Pixels> paint(uint32_t w, uint32_t h, const std::function<void()> &draw);
+private:
+    std::unique_lock<std::mutex> turn;
+};
+
+// ---- svg.cpp
+
+/// An SVG file read into memory.
+class Svg {
+public:
+    /// Null for what is no SVG, or has no size and draws nothing. Any thread.
+    static std::unique_ptr<Svg> read(std::string_view xml);
+    virtual ~Svg() = default;
+    Size size; // in points
+    /// Draws it into a bitmap; null when that fails.
+    virtual std::shared_ptr<Pixels> draw(uint32_t w, uint32_t h) = 0;
+};
+/// The `d` of a path as a geometry.
+Com<ID2D1PathGeometry> svgPath(ID2D1Factory *factory, std::string_view d);
+
+}

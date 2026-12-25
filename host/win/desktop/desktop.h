@@ -1,0 +1,57 @@
+// The app among the others on the desktop: what the files of this folder share, and what updates and packaging need of it.
+#pragma once
+#include "../system/system.h"
+#include <shobjidl.h>
+
+namespace vein::desk {
+
+// ---- The app as a whole. app.cpp
+
+/// Brings it to the front, with the windows `app hide` took away. Windows allows that only after the user did something in the
+/// app; otherwise its button in the taskbar flashes.
+void toFront();
+/// The user opened it once more: the app hears of it, or its first window shows when none does.
+void openedAgain();
+/// Whether one of its windows is there to be seen, or in the taskbar.
+bool shows();
+/// Starts another copy, which waits until this one is gone. Then end this one with `quit`. False when it cannot.
+bool startNext();
+/// It was installed as a package (MSIX): Windows knows its links, files and notices from that, and starts it at login another way.
+bool packaged();
+
+// ---- Values in the registry, under the user's own key. registry.cpp
+
+std::optional<std::wstring> regText(const std::wstring &key, const wchar_t *name);
+std::string regBytes(const std::wstring &key, const wchar_t *name);
+/// Makes the key when it is missing; `name` is null for its default value.
+DWORD regPut(const std::wstring &key, const wchar_t *name, const std::wstring &value);
+/// One that is gone already is no error.
+DWORD regDrop(const std::wstring &key, const wchar_t *name);
+/// Tells Windows how to open the app's links and files, when that changed. Off the main thread.
+void regOpens();
+
+// ---- Its button in the taskbar. taskbar.cpp
+
+/// Whether its windows have one.
+bool inTaskbar();
+void taskbarPolicy(bool shown);
+/// An item of its menu that was chosen in a jump list, as `taskOf` wrote it: goes to the app, now or once it describes the menu.
+void taskChosen(const std::string &task);
+/// What comes before it on the command line.
+extern const wchar_t *const TASK;
+
+// ---- Icons. icon.cpp
+
+/// The caller's to destroy, as all of these. `draw` paints into so many points each way, a pixel each, on nothing. Null when
+/// nothing was painted.
+HICON iconDrawn(int side, const std::function<void(Draw &)> &draw);
+/// The picture of a file, as large as it fits; its shape in `ink` when there is one. Null when it cannot be read.
+HICON iconOfFile(const std::wstring &path, int side, const D2D1_COLOR_F *ink);
+/// The app's own.
+HICON iconOfApp(int side);
+/// A PNG of it, for what wants a file. Any thread that has COM.
+bool iconToFile(int side, const std::wstring &path);
+/// A few letters in the middle of `box`, smaller when they do not fit.
+void lettersIn(Draw &d, const std::wstring &text, Rect box, float size, D2D1_COLOR_F ink);
+
+}
