@@ -3,6 +3,7 @@
 #include "blood.h"
 #include "core.h"
 #include <atomic>
+#include <cstdarg>
 
 namespace vein {
 extern "C" {
@@ -11,6 +12,7 @@ void VeinFilePath(const char *path, uint64_t length, OutWide *out);
 void VeinVariable(const char *name, uint64_t length, OutText *out);
 void VeinMaybeQuit();
 void VeinQuitNow();
+void VeinLog(const uint8_t *text, uint64_t length);
 void VeinAtEndWith(void (*f)(uint64_t data), uint64_t data);
 void VeinWakeFrames();
 void VeinPost(void (*f)(uint64_t data), uint64_t data);
@@ -30,11 +32,20 @@ template <class R, class... A> struct Held final : IUnknown {
     ULONG STDMETHODCALLTYPE Release() override { ULONG n = --count; if (!n) delete this; return n; }
     static R call(A... a, IUnknown *me) { return static_cast<Held *>(me)->f(a...); }
 };
+std::string written(const char *format, va_list all) {
+    va_list again;
+    va_copy(again, all);
+    std::string s(size_t(std::max(_vscprintf(format, again), 0)) + 1, 0);
+    va_end(again);
+    vsnprintf(s.data(), s.size(), format, all);
+    s.pop_back();
+    return s;
+}
 /// Runs one that was handed over as a number, once.
 void ran(uint64_t p) { const std::unique_ptr<std::function<void()>> f(reinterpret_cast<std::function<void()> *>(p)); (*f)(); }
 Com<IUnknown> hold(IUnknown *made) { Com<IUnknown> c; c.Attach(made); return c; }
 
-/// main.blood's answers, read once: a trap of the host's Blood is told with the app's name.
+/// main.blood's answers, for C++ to refer to.
 struct { App app; std::wstring data, cache, resources; } known;
 std::string word(uint32_t which) { const Reader r = VeinAppText(which); return {reinterpret_cast<const char *>(r.at), size_t(r.end - r.at)}; }
 std::vector<std::string> texts(uint32_t which) {
@@ -46,13 +57,13 @@ std::vector<std::string> texts(uint32_t which) {
 }
 
 extern "C" {
+void VeinLoads() { Loader::run(); }
 void VeinKnowApp() {
     known.app = {word(APP_ID), word(APP_NAME), word(APP_VERSION), word(APP_BUILD), texts(APP_SCHEMES), texts(APP_LANGUAGES), texts(APP_FILES)};
     const Size first = VeinAppSize(false), smallest = VeinAppSize(true);
     known.app.width = first.w; known.app.height = first.h; known.app.minWidth = smallest.w; known.app.minHeight = smallest.h;
     known.data = wide(word(FOLDER_DATA)); known.cache = wide(word(FOLDER_CACHE)); known.resources = wide(word(FOLDER_RESOURCES));
 }
-void VeinStartCrashReports() { startCrashReports(); }
 void VeinStartWindows() { startWindows(); }
 void VeinOpenMain() { openMain(); }
 void VeinStartLoop() { startLoop(); }
@@ -63,6 +74,10 @@ void VeinHandling(bool begins) { alignas(Handling) static char it[sizeof(Handlin
 }
 
 namespace vein {
+void log(const char *format, ...) { va_list all; va_start(all, format); const std::string s = written(format, all); va_end(all); VeinLog(reinterpret_cast<const uint8_t *>(s.data()), s.size()); }
+void die(const char *format, ...) { va_list all; va_start(all, format); const std::string s = written(format, all); va_end(all); VeinHalt(reinterpret_cast<const uint8_t *>(s.data()), s.size()); }
+bool developing() { return VeinDeveloping(); }
+bool scripted() { return VeinScripted(); }
 const App &app() { return known.app; }
 const std::wstring &dataFolder() { return known.data; }
 const std::wstring &cacheFolder() { return known.cache; }

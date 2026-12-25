@@ -44,7 +44,7 @@ windows_blood() {
     fi
     [ -f "$o" ] || printf '%s\0%s\0%s\0' "$1/$ll" "$o" "$part" >> "$2/stale"
   done
-  clang=$(windows_llvm clang) how="$how" xargs -0 -n 3 -P "${VEIN_JOBS:-8}" sh -c '
+  [ ! -s "$2/stale" ] || clang=$(windows_llvm clang) how="$how" xargs -0 -n 3 -P "${VEIN_JOBS:-8}" sh -c '
     from=$1
     case $3 in
       as-it-is) ;;

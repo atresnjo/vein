@@ -149,11 +149,6 @@ void VeinNodeSetDecor(Node *n, uint64_t key, DecorCalls *calls) {
 bool VeinNodeLit(Node *n, VeinColor *words, VeinColor *on) { auto *l = n->get<Lit>(); if (l) { *words = l->words; *on = l->on; } return l; }
 void VeinNodeSetLit(Node *n, VeinColor words, VeinColor on) { auto &l = n->ensure<Lit>(); l.words = words; l.on = on; }
 
-// ---- The app
-
-bool VeinDeveloping() { return developing(); }
-bool VeinScripted() { return scripted(); }
-
 // ---- Colors. The devices are draw.blood's
 
 uint32_t VeinArgb(VeinColor c) { return argb(c); }
@@ -338,12 +333,6 @@ void VeinHookDrawing(WindowHook f) { hooks().drawing = ofWindow(f); }
 void VeinToldDrawing(Window *w) { hooks().drawing(*w); }
 void VeinHookClosing(WindowHook f) { hooks().closing = ofWindow(f); }
 void VeinToldClosing(Window *w) { hooks().closing(*w); }
-
-// ---- The app's runtime
-
-int32_t VeinAppTrap() { return blood_cdylib_last_trap(); }
-plain::Reader VeinAppTrapMessage() { const char *why = blood_last_trap_msg(); return lend(std::string(why ? why : "")); }
-void VeinAppThreadLeave() { blood_thread_leave(); }
 
 // ---- The environment
 
