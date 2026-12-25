@@ -68,7 +68,7 @@ Every `.cpp` in `host/win/*/` is compiled into the app. A file names the librari
 | `host/win/host.h` | the contract: nodes, drawing, input, registering, threads, the app |
 | `host/win/core/main.cpp` | `wWinMain`, the message loop, timers, `post`, the frame clock, the app's name and folders, the log |
 | `host/win/core/loop.cpp` | the conversation with Blood: events in, operations out; slots; what the parts registered |
-| `host/win/core/node.cpp`, `color.blood`, `draw.cpp` | boxes, their looks and hit testing; colors; devices and drawing the tree |
+| `host/win/core/node.cpp`, `color.blood`, `draw.blood` | boxes, their looks and hit testing; colors; devices and drawing the tree (`flat_draw.cpp` has host.h's functions for them, a line each) |
 | `host/win/core/paint.blood` | what a window shows: which part is drawn again, and the sheets around visuals of other devices (`Painter` of `core.h` holds a window's; `flat_paint.cpp` has what it asks of the C++, and `Node`'s destructor) |
 | `host/win/core/window.cpp` | windows, their title bar, places, full screen, screens, the environment |
 | `host/win/core/pointer.blood`, `focus.blood`, `keys.blood`, `scroll.blood` | the mouse, fingers and pens; focus and Tab; keys and shortcuts; scroll views and their bars (`flat_pointer.cpp`, `flat_focus.cpp` and `flat_scroll.cpp` have host.h's functions for them, a line each) |
@@ -511,7 +511,7 @@ while it is open; those that hold up the window come one after the other. In a s
 
 What other parts need to know:
 
-- **`host.win.system.dialogs.ask(state, { over, s => … })`** is for a dialog of a part's own: it waits for its turn in the line of
+- **`host.win.system.dialogs.ask(request, state, { over, s => … })`** is for a dialog of a part's own: it waits for its turn in the line of
   dialogs. `system/dialogs.h` opens the color panel and the font panel for the C++ of part 13's `color` and `font` controls.
 - **`sys::owner`** is the window a dialog goes over: never a panel, and NULL when none is on the screen.
 - **`sys::claim`** is for a source that shows something there is only one of, such as a panel: when Blood describes it anew, it stays.
