@@ -52,23 +52,6 @@ static void put(Bytes &b, const Pairs &all) {
     for (auto &[name, value] : all) { b.str(name); b.str(value); }
 }
 static const uint8_t *at(const Bytes &b) { return reinterpret_cast<const uint8_t *>(b.b.data()); }
-DWORD addHeaders(HINTERNET request, const Pairs &headers) { Bytes b; put(b, headers); return VeinWebAddHeaders(request, at(b), b.b.size()); }
-Pairs tidyHeaders(const Pairs &headers, const Address &to) {
-    Bytes b;
-    put(b, headers);
-    std::string all;
-    VeinWebTidy(at(b), b.b.size(), to.user.data(), to.user.size(), out(all));
-    Reader r = readerOf(all);
-    return takePairs(r);
-}
-Pairs withCookies(const Pairs &headers, const Address &to) {
-    Bytes b;
-    put(b, headers);
-    std::string all;
-    VeinWithCookies(at(b), b.b.size(), to.host.data(), to.host.size(), to.path.data(), to.path.size(), to.secure, out(all));
-    Reader r = readerOf(all);
-    return takePairs(r);
-}
 
 /// Those on their way. The main thread's.
 static auto &fetches() { static auto &all = *new std::map<uint64_t, std::shared_ptr<Fetch>>; return all; }
@@ -112,27 +95,10 @@ extern "C" void VeinWebTold(uint64_t id, uint32_t what, plain::Reader with, uint
     }
 }
 
-// network: cookies.blood
-static plain::Reader lendSome(const std::optional<std::string> &s) { return s ? lend(*s) : plain::Reader{}; }
-static std::string_view bytesOf(const uint8_t *b, uint64_t n) { return {reinterpret_cast<const char *>(b), n}; }
-extern "C" plain::Reader VeinSealed(const uint8_t *b, uint64_t size) { return lendSome(sys::sealed(bytesOf(b, size))); }
-extern "C" plain::Reader VeinUnsealed(const uint8_t *b, uint64_t size) { return lendSome(sys::unsealed(bytesOf(b, size))); }
-
-// notices: notices_win.blood
-extern "C" plain::Reader VeinKeptPairs(const char *file, uint64_t n) {
-    Bytes b;
-    const sys::Pairs all = sys::keptPairs(wide({file, n}).c_str());
-    b.u32(uint32_t(all.size()));
-    for (auto &[name, value] : all) { b.str(name); b.str(value); }
-    return lend(b.b);
-}
-extern "C" void VeinKeepPairs(const char *file, uint64_t n, const uint8_t *pairs, uint64_t size) {
-    Reader r{pairs, pairs + size};
-    sys::keepPairs(wide({file, n}).c_str(), sys::takePairs(r));
-}
-
-// dialogs: dialogs.blood
-extern "C" void VeinAsk(void (*show)(HWND, IUnknown *), IUnknown *data) { sys::ask([show, its = Com<IUnknown>(data)](HWND over) { show(over, its.Get()); }); }
+// dialogs: dialogs.blood, dialogs_panel.blood, dialogs_look.blood, watch_win.blood
+extern "C" plain::Reader VeinRealPathOf(HANDLE open) { return lend(narrow(sys::realPath(open))); }
+extern "C" plain::Reader VeinRealPath(const char *path, uint64_t n) { return lend(narrow(sys::realPath(wide({path, n})))); }
+extern "C" uint32_t VeinPlaceFile(const char *from, uint64_t n, const char *to, uint64_t m, bool copy) { return sys::placeFile(wide({from, n}), wide({to, m}), copy); }
 
 // desktop
 extern "C" HWND VeinEar() { return sys::ear(); }
@@ -140,10 +106,9 @@ extern "C" void VeinOnEar(uint32_t message, bool (*f)(WPARAM, LPARAM, LRESULT *)
     sys::onMessage(message, [f](WPARAM a, LPARAM b) -> std::optional<LRESULT> { LRESULT r = 0; if (f(a, b, &r)) return r; return std::nullopt; });
 }
 extern "C" uint32_t VeinOwnMessage() { return sys::ownMessage(); }
-extern "C" void VeinOnMail(const char *name, uint64_t n) {
-    static auto &names = *new std::deque<std::string>; // `onMail` keeps the name
-    sys::onMail(names.emplace_back(name, n).c_str());
-}
-extern "C" void VeinMail(const char *name, uint64_t n, const uint8_t *body, uint64_t size) { sys::mail(std::string(name, n).c_str(), std::string(reinterpret_cast<const char *>(body), size)); }
 extern "C" void VeinDiskFinish() { sys::disk().finish(); }
+
+// settings_win.blood
+extern "C" void VeinDiskReady() { sys::disk(); }
+extern "C" void VeinAside(void (*f)(uint64_t), uint64_t data) { sys::aside([=] { f(data); }); }
 }

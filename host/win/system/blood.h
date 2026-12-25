@@ -6,11 +6,12 @@ namespace vein {
 extern "C" {
 /// Where a path of `files.blood` is, as `temp:` and a name: `file_of` of files.blood, for the Blood of other parts.
 plain::Reader VeinFileOf(const char *path, uint64_t length);
-/// A name nothing else has.
+/// A name nothing else has: `unique_name` of common.blood, for the Blood of other folders that still asks here.
 plain::Reader VeinUniqueName();
 
 // Shared by the files that moved: the words of an error, and the queue of file work.
-/// What Windows says of an error, as a failed reply says it.
+/// What Windows says of an error, as a failed reply says it: `words` of common.blood, for the Blood of other folders that still
+/// asks here.
 plain::Reader VeinFailureWords(uint32_t error);
 /// `f` off the UI thread, after the file work that came before.
 void VeinDisk(void (*f)(uint64_t data), uint64_t data);
@@ -29,19 +30,13 @@ enum { FETCH_HEAD, FETCH_SENT, FETCH_PART, FETCH_END, FETCH_FAILED };
 /// headers.
 void VeinWebTold(uint64_t id, uint32_t what, plain::Reader with, uint64_t done, uint64_t all);
 
-// network: cookies.blood
-/// Encrypted for this user of this computer, and open again; none when that fails.
-plain::Reader VeinSealed(const uint8_t *bytes, uint64_t size);
-plain::Reader VeinUnsealed(const uint8_t *bytes, uint64_t size);
-
-// notices: notices_win.blood
-/// The pairs of a kept file: how many, then each name and value.
-plain::Reader VeinKeptPairs(const char *file, uint64_t length);
-void VeinKeepPairs(const char *file, uint64_t length, const uint8_t *pairs, uint64_t size);
-
-// dialogs: dialogs.blood
-/// `sys::ask`: `show` runs on a thread of its own with a COM apartment, once no other dialog is open. On the UI thread.
-void VeinAsk(void (*show)(HWND over, IUnknown *data), IUnknown *data);
+// dialogs: dialogs.blood, dialogs_panel.blood, dialogs_look.blood, watch_win.blood
+/// Where an open file or folder really is, with links followed.
+plain::Reader VeinRealPathOf(HANDLE open);
+/// Where a path really is, with links followed; the path itself when there is nothing.
+plain::Reader VeinRealPath(const char *path, uint64_t length);
+/// `sys::placeFile`: moves or copies a file or a folder, in place of what is there. What went wrong, or 0.
+uint32_t VeinPlaceFile(const char *from, uint64_t fromLength, const char *to, uint64_t toLength, bool copy);
 
 // desktop
 /// The window nobody sees, which hears what Windows tells every window and what is sent to this app: `sys::ear`.
@@ -50,10 +45,22 @@ HWND VeinEar();
 void VeinOnEar(uint32_t message, bool (*f)(WPARAM wp, LPARAM lp, LRESULT *result));
 /// A message for the ear that no other file has: `sys::ownMessage`.
 uint32_t VeinOwnMessage();
-/// Events that wait for a view to listen, the one that launched the app among them: `sys::onMail` and `sys::mail`.
-void VeinOnMail(const char *name, uint64_t length);
-void VeinMail(const char *name, uint64_t length, const uint8_t *body, uint64_t size);
 /// Waits for the file work that was asked for: `sys::disk().finish()`.
 void VeinDiskFinish();
+
+// settings_win.blood
+/// Makes the queue of file work, so that the app waits for it at its end before what others keep then.
+void VeinDiskReady();
+/// `sys::aside`: on a thread of Windows' pool that may wait long, with COM there.
+void VeinAside(void (*f)(uint64_t data), uint64_t data);
 }
+
+// dialogs: dialogs_panel.blood
+/// Who hears the color panel or the font panel, for the C++ of dialogs.h: a color, 0xAARRGGBB, or a family and a size, and that
+/// the user closed it.
+MIDL_INTERFACE("6b1f0a52-3c1e-4d0c-9a51-7d1be5a10091") PanelCalls : public IUnknown {
+    virtual void STDMETHODCALLTYPE color(uint32_t argb) = 0;
+    virtual void STDMETHODCALLTYPE font(const char *family, uint64_t length, float size) = 0;
+    virtual void STDMETHODCALLTYPE closed() = 0;
+};
 }
