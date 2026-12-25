@@ -1,0 +1,639 @@
+// Adapted from other work and changed; see THIRD_PARTY.md.
+/// The player of `video` and `audio`, with Media Foundation's media engine. The engine decodes on the graphics device of the host and
+/// hands over a picture before each composition, which is drawn like any other content: cut, turned and covered.
+namespace host.win.media.use.video
+
+// ---- The engine
+
+@derive(Copy) struct Shared { manager: win.Strong<win.IMFDXGIDeviceManager>, token: u32, generation: u32 }
+const SHARED: win.Fixed<Shared> = win.fixed("host.win.media.use.video.shared")
+/// The graphics device as the engine takes it. After a device loss it gets the new one.
+fn device() -> win.IMFDXGIDeviceManager needs { host.win.All, std.Unsafe } fails { win.Failed } {
+    if SHARED.get().manager.empty() {
+        let token: u32 = 0
+        let made = win.none<win.IMFDXGIDeviceManager>()
+        let hr = win.MFCreateDXGIDeviceManager(mut token, mut made)
+        defer made.release()
+        win.check(hr)?
+        let manager = win.strong(made.it())
+        SHARED.edit({ mut s => s.manager = manager; s.token = token })
+    }
+    let (s, g) = (SHARED.get(), host.gfx())
+    if s.generation != g.generation {
+        win.check(s.manager.get().ResetDevice(win.IUnknown { raw: g.d3d.raw }, s.token))?
+        SHARED.edit({ mut s => s.generation = g.generation })
+    }
+    s.manager.get()
+}
+
+/// Hears of an engine on its threads, and says it on the main one. It may outlive the player.
+@derive(Copy) struct Hears { node: host.Ref, serial: u64 }
+const HEARS: win.Kind<Hears> = win.kind("host.win.media.use.video.hears")
+@derive(Copy) struct Heard { node: host.Ref, serial: u64, event: u32, a: u64, b: u32 }
+
+fn notified(me: win.IMFMediaEngineNotify, event: u32, a: u64, b: u32) -> i32 needs { host.win.All, std.Unsafe } {
+    // The engine waits for this one.
+    if event == win.MF_MEDIA_ENGINE_EVENT_NOTIFYSTABLESTATE { let _ = win.SetEvent(win.HANDLE { raw: a }); return win.S_OK }
+    let h = HEARS.state(me)
+    host.later(Heard { node: h.node, serial: h.serial, event, a, b }, { h => heard(h) })
+    win.S_OK
+}
+
+fn engine(sound: bool, who: Hears) -> win.Own<win.IMFMediaEngine> needs { host.win.All, std.Unsafe } fails { win.Failed } {
+    let how = win.none<win.IMFAttributes>()
+    let hr = win.MFCreateAttributes(mut how, 5)
+    defer how.release()
+    win.check(hr)?
+    let hears: win.Own<win.IMFMediaEngineNotify> = HEARS.make()
+    defer hears.release()
+    HEARS.edit(hears.it(), { mut h => h = who })
+    let _ = how.it().SetUnknown(win.MF_MEDIA_ENGINE_CALLBACK, win.IUnknown { raw: hears.it().raw })
+    let _ = how.it().SetUINT32(win.MF_MEDIA_ENGINE_AUDIO_CATEGORY, win.AudioCategory_Media)
+    let _ = how.it().SetUINT32(win.MF_MEDIA_ENGINE_AUDIO_ENDPOINT_ROLE, win.eMultimedia)
+    if !sound {
+        let _ = how.it().SetUnknown(win.MF_MEDIA_ENGINE_DXGI_MANAGER, win.IUnknown { raw: device()?.raw })
+        let _ = how.it().SetUINT32(win.MF_MEDIA_ENGINE_VIDEO_OUTPUT_FORMAT, win.DXGI_FORMAT_B8G8R8A8_UNORM)
+    }
+    let factory = win.none<win.IMFMediaEngineClassFactory>()
+    defer factory.release()
+    win.check(win.CoCreateInstance(win.CLSID_MFMediaEngineClassFactory, win.IUnknown { raw: 0 }, win.CLSCTX_INPROC_SERVER, mut factory))?
+    let e = win.none<win.IMFMediaEngine>()
+    errdefer e.release()
+    win.check(factory.it().CreateInstance(if sound { win.MF_MEDIA_ENGINE_AUDIOONLY } else { 0 }, how.it(), mut e))?
+    e
+}
+/// Its address goes in as a `BSTR`, which has its length before it.
+fn source(e: win.IMFMediaEngine, address: str) -> i32 needs { host.win.All, std.Unsafe } {
+    let w = win.w(address)
+    let b = win.SysAllocStringLen(w, w.len().to_u32())
+    defer win.SysFreeString(b)
+    e.SetSource(win.numbered(b))
+}
+/// How many points its pictures have, 0 for none; and the shape of all of it.
+fn pixels(e: win.IMFMediaEngine) -> (u32, u32) needs { host.win.All, std.Unsafe } {
+    let n = win.cells([0u32, 0u32])
+    defer n.release()
+    if e.GetNativeVideoSize(n.at(), n.at() + 4) < 0 || n.nth(0) == 0 || n.nth(1) == 0 { (0, 0) } else { (n.nth(0), n.nth(1)) }
+}
+fn shape(e: win.IMFMediaEngine) -> (u32, u32) needs { host.win.All, std.Unsafe } {
+    let n = win.cells([0u32, 0u32])
+    defer n.release()
+    let _ = e.GetVideoAspectRatio(n.at(), n.at() + 4)
+    (n.nth(0), n.nth(1))
+}
+
+// ---- A video or a sound
+
+/// How long a paused video waits for the picture it asked for.
+const PATIENCE: f64 = 3000.0
+
+@derive(Copy) struct Player {
+    sound: bool, given: bool, key: win.Text, url: win.Text, poster: win.Text
+    flags: u32, fit: u32, each: u32, volume: f32, rate: f32
+    /// `serial` is that of what is open: what the engine says of an earlier one is late. `opened` counts the graphics devices it was opened with.
+    engine: win.Strong<win.IMFMediaEngine>, serial: u64, opened: u32
+    /// `hushed`: the user turned around whether it is muted. `told`: the app knows that it is loaded.
+    loaded: bool, failed: bool, waiting: bool, played: bool, hushed: bool, keyed: bool, told: bool
+    seek: Seek, wide: f32, high: f32
+    texture: win.Strong<win.ID3D11Texture2D>, bitmap: win.Strong<win.ID2D1Bitmap1>, across: u32, down: u32, filled: bool
+    cover: win.Strong<win.IUnknown>, covering: win.Strong<win.IUnknown>
+    /// Though it is paused, it waits for a picture until `wants`.
+    frames: u64, wants: f64, timer: u64
+    sleepless: win.HANDLE, lit: bool
+    /// `screen` is the node in the small window or on the full screen, while there is one.
+    controls: Controls, screen: host.Ref
+}
+const PLAYER: win.Kind<Player> = win.kind("host.win.media.use.video")
+
+fn it(n: host.Node) -> Player needs { host.win.All, std.Unsafe } { PLAYER.state(n.calls()) }
+
+fn Player.playing(p: Player) -> bool needs { host.win.All, std.Unsafe } { !p.engine.empty() && !p.failed && p.engine.get().IsPaused() == 0 && p.engine.get().IsEnded() == 0 }
+fn Player.muted(p: Player) -> bool { (p.flags & P_MUTED != 0) != p.hushed }
+fn Player.time(p: Player) -> f64 needs { host.win.All, std.Unsafe } { p.seek.time(p.engine.get().GetCurrentTime()) }
+fn Player.length(p: Player) -> f64 needs { host.win.All, std.Unsafe } { finite(p.engine.get().GetDuration()) }
+fn Player.floats(p: Player) -> bool { p.flags & P_FLOATING != 0 }
+fn Player.facts(p: Player) -> Facts needs { host.win.All, std.Unsafe } {
+    Facts { plays: p.playing(), muted: p.muted(), keyed: p.keyed, floats: p.floats(), time: p.time(), length: p.length() }
+}
+
+pub fn load() needs { host.win.All, std.Unsafe } {
+    HEARS.begin()
+    let h: win.IMFMediaEngineNotify = HEARS.face()
+    win.IMFMediaEngineNotify_on.EventNotify(h, { me, event, a, b => notified(me, event, a, b) })
+    HEARS.agile()
+    HEARS.done()
+    PLAYER.begin()
+    let t: host.NodeCalls = PLAYER.face()
+    host.NodeCalls_on.args(t, { _, n, move r => set(n, r) })
+    host.NodeCalls_on.gone(t, { _, n => gone(n) })
+    host.NodeCalls_on.last(t, { me => ended(me) })
+    host.NodeCalls_on.draw(t, { _, n, d => draw(n, d) })
+    host.NodeCalls_on.reach(t, { _, _ => 0.0 })
+    host.NodeCalls_on.hits(t, { _, n, move p => hits(n, p) })
+    host.NodeCalls_on.press(t, { _, n, p => pressed(n, p) })
+    host.NodeCalls_on.drags(t, { _, n, move p => drags(n, p) })
+    host.NodeCalls_on.focusable(t, { _, n => offers(n) })
+    host.NodeCalls_on.focus(t, { _, n, on, how => focused(n, on, how) })
+    host.NodeCalls_on.key(t, { _, n, k => key(n, k) })
+    win.like(t, host.plain())
+    let o: host.DoerCalls = PLAYER.face()
+    host.DoerCalls_on.act(o, { _, n, op, move args, request => act(n, op, args, request) })
+    let s: host.SpeaksCalls = PLAYER.face()
+    host.SpeaksCalls_on.axAbout(s, { _, n, part, mut says, texts => about(n, part, mut says, texts) })
+    host.SpeaksCalls_on.axPieces(s, { _, n, part, all => pieces(n, part, all) })
+    host.SpeaksCalls_on.axPlace(s, { _, n, part, mut to => placed(n, part, mut to) })
+    host.SpeaksCalls_on.axPress(s, { _, n, part => pushed(n, part) })
+    host.SpeaksCalls_on.axSet(s, { _, n, part, to => slid(n, part, to) })
+    win.like(s, host.C.VeinPlainSpeaks())
+    PLAYER.done()
+    load_screens()
+    host.on_sized("video", { => made(false) }, { move _, room => takes(room) })
+    host.on_sized("audio", { => made(true) }, { move _, _ => host.Size { w: 0.0, h: 0.0 } })
+}
+fn made(sound: bool) -> host.Node needs { host.win.All, std.Unsafe } {
+    let n = host.made(PLAYER)
+    PLAYER.edit(n.calls(), { mut p => p.sound = sound; p.volume = 1.0; p.rate = 1.0; p.seek = Seek {} })
+    n
+}
+fn takes(room: f32) -> host.Size { let (w, h) = size(room); host.Size { w, h } }
+
+fn set(n: host.Node, args: host.Reader) needs { host.win.All, std.Unsafe } {
+    let (r, me, had) = (args, n.keep(), it(n))
+    let (key, from, picture) = (r.str(), r.str(), r.str())
+    let (flags, volume, rate, fit, each) = (r.u32(), std.f32.clamp(r.f32(), 0.0, 1.0), r.f32(), r.u32(), r.u32())
+    host.win.media.media.keep(n, key, had.key.get())
+    let fresh = !had.given || from != had.url.get()
+    let offered = !had.sound && flags & P_CONTROLS != 0
+    let (key, turned) = (win.kept(key), flags ^ had.flags)
+    PLAYER.edit(n.calls(), { mut p =>
+        p.key = key; p.given = true; p.flags = flags; p.volume = volume; p.rate = rate; p.fit = fit; p.controls.offered = offered
+        if turned & P_MUTED != 0 { p.hushed = false }
+    })
+    if fit != had.fit { repaint(n) }
+    if picture != had.poster.get() { set_poster(n, picture) }
+    if offered != had.controls.offered { n.redraw(); pump(n) }
+    if fresh {
+        let url = win.kept(from)
+        PLAYER.edit(n.calls(), { mut p => p.url = url; p.told = false })
+        open(n, 0.0)
+    } else if !had.engine.empty() { apply(n, turned & P_PAUSED != 0 || rate != had.rate) }
+    if me.get().empty() { return }
+    if fresh || each != had.each { PLAYER.edit(n.calls(), { mut p => p.each = each }); clockwork(n) }
+    if screen_of(n, false) && flags & P_FLOATING == 0 { leave(n) }
+}
+
+@derive(Copy) struct Late { node: host.Ref, serial: u64, why: win.Text }
+/// Blood hears of what goes wrong once it knows of the view.
+fn fail_later(n: host.Node, why: str) needs { host.win.All, std.Unsafe } { host.later(Late { node: n.keep(), serial: it(n).serial, why: win.kept(why) }, { l => failed(l) }) }
+fn failed(l: Late) needs { host.win.All, std.Unsafe } {
+    let n = l.node.get()
+    if !n.empty() && it(n).serial == l.serial { give_up(n, l.why.get()) }
+}
+
+fn open(n: host.Node, at: f64) needs { host.win.All, std.Unsafe } {
+    close(n)
+    PLAYER.edit(n.calls(), { mut p => p.filled = false; p.seek.resume = at })
+    repaint(n)
+    let p = it(n)
+    if p.url.empty() { return }
+    let address = host.win.media.media.link(p.url.get())
+    if address.is_empty() { fail_later(n, "outside the app's folders"); return }
+    if !host.win.media.media.ready() { fail_later(n, host.win.media.media.no_media()); return }
+    // An engine on new devices cannot draw into a picture of the old ones.
+    let now = host.gfx().generation
+    if p.opened != now { forget_picture(n) }
+    PLAYER.edit(n.calls(), { mut p => p.opened = now })
+    start(n, address) catch { win.Failed { code } => {
+        PLAYER.edit(n.calls(), { mut p => p.engine = win.strong(win.IMFMediaEngine { raw: 0 }) })
+        fail_later(n, host.win.media.media.said(code))
+        return
+    } }
+    want(n)
+}
+fn start(n: host.Node, address: str) needs { host.win.All, std.Unsafe } fails { win.Failed } {
+    let p = it(n)
+    let e = engine(p.sound, Hears { node: n.keep(), serial: p.serial })?
+    defer e.release()
+    let held = win.strong(e.it())
+    PLAYER.edit(n.calls(), { mut p => p.engine = held })
+    apply(n, true)
+    win.check(source(e.it(), address))?
+}
+/// The last picture stays.
+fn close(n: host.Node) needs { host.win.All, std.Unsafe } {
+    let e = win.own(it(n).engine.get())
+    defer e.release()
+    PLAYER.edit(n.calls(), { mut p =>
+        p.serial += 1
+        p.engine = win.strong(win.IMFMediaEngine { raw: 0 })
+        p.loaded = false; p.failed = false; p.waiting = false; p.played = false
+        p.seek.done()
+    })
+    let _ = e.it().Pause()
+    let _ = e.it().Shutdown()
+    clockwork(n) // no time is told any more
+    awake(n, false)
+}
+fn forget_picture(n: host.Node) needs { host.win.All, std.Unsafe } {
+    PLAYER.edit(n.calls(), { mut p => p.filled = false; p.texture = win.strong(win.ID3D11Texture2D { raw: 0 }); p.bitmap = win.strong(win.ID2D1Bitmap1 { raw: 0 }) })
+}
+/// It waits for a picture, also paused.
+fn want(n: host.Node) needs { host.win.All, std.Unsafe } { let until = host.now() + PATIENCE; PLAYER.edit(n.calls(), { mut p => p.wants = until }) }
+fn gone(n: host.Node) needs { host.win.All, std.Unsafe } {
+    leave(n)
+    close(n)
+    host.stop_frames(PLAYER.edit(n.calls(), { mut p => let f = p.frames; p.frames = 0; f }))
+    host.win.media.media.lose(n, it(n).key.get())
+}
+fn ended(me: host.NodeCalls) needs { host.win.All, std.Unsafe } {
+    let h = PLAYER.state(me).sleepless
+    if h.raw != 0 { let _ = win.CloseHandle(h) }
+}
+
+/// Has the engine do as the app said; `turned` when it says to play or to pause anew. Otherwise what the user did with the
+/// controls stays.
+fn apply(n: host.Node, turned: bool) needs { host.win.All, std.Unsafe } {
+    let p = it(n)
+    let e = p.engine.get()
+    let _ = e.SetMuted(if p.muted() { 1 } else { 0 })
+    let _ = e.SetVolume(p.volume.to_f64())
+    let _ = e.SetLoop(0) // the app hears of each round
+    if p.rate > 0.0 { let _ = e.SetDefaultPlaybackRate(p.rate.to_f64()); let _ = e.SetPlaybackRate(p.rate.to_f64()) }
+    if !turned { repaint(n); return }
+    let on = p.flags & P_PAUSED == 0 && p.rate > 0.0
+    let _ = if on && !p.failed { e.Play() } else { e.Pause() }
+    PLAYER.edit(n.calls(), { mut s => s.played = on && !p.failed })
+    if on && !p.loaded && !p.failed { host.later(Hears { node: n.keep(), serial: p.serial }, { h => loads(h) }) }
+    show(n)
+    changed(n)
+}
+fn loads(h: Hears) needs { host.win.All, std.Unsafe } {
+    let n = h.node.get()
+    if n.empty() { return }
+    let p = it(n)
+    if p.serial == h.serial && !p.loaded && p.playing() { waits(n, true) }
+}
+
+fn heard(h: Heard) needs { host.win.All, std.Unsafe } {
+    let n = h.node.get()
+    if n.empty() { return }
+    let p = it(n)
+    if p.serial != h.serial || p.engine.empty() { return }
+    let e = p.engine.get()
+    match h.event {
+        win.MF_MEDIA_ENGINE_EVENT_LOADEDMETADATA => {
+            PLAYER.edit(n.calls(), { mut p => p.loaded = true })
+            if p.loaded || p.failed { return }
+            arrived(n, e)
+        }
+        win.MF_MEDIA_ENGINE_EVENT_PLAYING | win.MF_MEDIA_ENGINE_EVENT_CANPLAY | win.MF_MEDIA_ENGINE_EVENT_BUFFERINGENDED => if p.loaded { waits(n, false) }
+        win.MF_MEDIA_ENGINE_EVENT_WAITING | win.MF_MEDIA_ENGINE_EVENT_BUFFERINGSTARTED => if p.playing() { waits(n, true) }
+        win.MF_MEDIA_ENGINE_EVENT_FIRSTFRAMEREADY => want(n)
+        win.MF_MEDIA_ENGINE_EVENT_SEEKED => {
+            if e.IsSeeking() != 0 { return } // a later one is on its way
+            PLAYER.edit(n.calls(), { mut p => p.seek.done() })
+            want(n)
+            tell_time(n)
+        }
+        win.MF_MEDIA_ENGINE_EVENT_PAUSE => tell_time(n)
+        win.MF_MEDIA_ENGINE_EVENT_PLAY | win.MF_MEDIA_ENGINE_EVENT_DURATIONCHANGE | win.MF_MEDIA_ENGINE_EVENT_VOLUMECHANGE => ()
+        win.MF_MEDIA_ENGINE_EVENT_ENDED => {
+            tell_time(n)
+            if h.node.get().empty() { return }
+            n.emit(host.win.media.media.ON_PLAY_END, 0.0, [])
+            if h.node.get().empty() { return }
+            let p = it(n)
+            if p.flags & P_REPEAT != 0 && p.flags & P_PAUSED == 0 { let _ = p.engine.get().SetCurrentTime(0.0); let _ = p.engine.get().Play() }
+        }
+        win.MF_MEDIA_ENGINE_EVENT_ERROR => if !p.failed {
+            give_up(n, wrong((h.a & 0xffff_ffff).to_u32(), h.b, if h.b == 0 { "" } else { host.win.media.media.said(win.signed(h.b)) }))
+        }
+        _ => return
+    }
+    if !h.node.get().empty() { changed(n) }
+}
+/// It is loaded.
+fn arrived(n: host.Node, e: win.IMFMediaEngine) needs { host.win.All, std.Unsafe } {
+    let (w, h) = if it(n).sound { (0u32, 0u32) } else { pixels(e) }
+    let (across, down) = if w == 0 { (0u32, 0u32) } else { shape(e) }
+    let (wide, high) = natural(w, h, across, down)
+    let to = PLAYER.edit(n.calls(), { mut p => p.wide = wide; p.high = high; p.seek.loaded() })
+    if to is .Some(at) { let _ = e.SetCurrentTime(at) }
+    want(n)
+    // Opened again after the graphics devices were lost, it is the same to the app.
+    if PLAYER.edit(n.calls(), { mut p => let had = p.told; p.told = true; had }) { return }
+    let b = host.bytes()
+    b.f32(wide); b.f32(high)
+    n.emit(host.win.media.media.ON_PLAY_LOAD, it(n).length().to_f32(), b.all())
+}
+/// It plays or stopped: the app hears of what it did not ask for itself.
+fn changed(n: host.Node) needs { host.win.All, std.Unsafe } {
+    let (me, p) = (n.keep(), it(n))
+    let on = p.playing()
+    if on != p.played {
+        PLAYER.edit(n.calls(), { mut p => p.played = on })
+        if !on { waits(n, false); if me.get().empty() { return } }
+        show(n)
+        if on == (it(n).flags & P_PAUSED != 0) { host.later(Turned { node: me, on }, { t => turned(t) }) }
+        host.C.VeinCtlChanged(n)
+    }
+    clockwork(n)
+    awake(n, on && !p.sound && p.wide > 0.0)
+    pump(n)
+    repaint(n)
+}
+@derive(Copy) struct Turned { node: host.Ref, on: bool }
+fn turned(t: Turned) needs { host.win.All, std.Unsafe } {
+    let n = t.node.get()
+    if !n.empty() && it(n).played == t.on { n.emit(host.win.media.media.ON_PLAY_STATE, if t.on { 1.0 } else { 0.0 }, []) }
+}
+fn waits(n: host.Node, on: bool) needs { host.win.All, std.Unsafe } {
+    let had = PLAYER.edit(n.calls(), { mut p => let had = p.waiting; p.waiting = on; had })
+    if had != on { n.emit(host.win.media.media.ON_PLAY_WAIT, if on { 1.0 } else { 0.0 }, []) }
+}
+fn give_up(n: host.Node, why: str) needs { host.win.All, std.Unsafe } {
+    let me = n.keep()
+    PLAYER.edit(n.calls(), { mut p => p.failed = true })
+    waits(n, false)
+    if !me.get().empty() { n.emit_text(host.win.media.media.ON_MEDIA_FAIL, 0.0, why) }
+}
+fn tell_time(n: host.Node) needs { host.win.All, std.Unsafe } {
+    let p = it(n)
+    if !p.loaded || p.each == 0 { return }
+    let b = host.bytes()
+    b.f32(p.length().to_f32())
+    n.emit(host.win.media.media.ON_PLAY_TIME, p.time().to_f32(), b.all())
+}
+
+@derive(Copy) struct Beat { node: host.Ref, each: u32 }
+/// Tells the time again and again while it plays.
+fn clockwork(n: host.Node) needs { host.win.All, std.Unsafe } {
+    let p = it(n)
+    let on = p.each != 0 && p.playing()
+    if on && p.timer != 0 { return }
+    host.cancel(p.timer)
+    // Half a millisecond more, as a part of a second may come out a little less than it was.
+    let timer: u64 = if on { host.every((std.num.max(p.each, 16).to_f64() + 0.5) / 1000.0, Beat { node: n.keep(), each: p.each }, { mut b => beat(b) }) } else { 0 }
+    PLAYER.edit(n.calls(), { mut p => p.timer = timer })
+}
+fn beat(b: Beat) needs { host.win.All, std.Unsafe } {
+    let n = b.node.get()
+    if n.empty() { return }
+    let p = it(n)
+    if p.each != b.each {
+        host.cancel(p.timer)
+        PLAYER.edit(n.calls(), { mut p => p.timer = 0 })
+        clockwork(n)
+    } else if p.playing() && !p.waiting { tell_time(n) }
+}
+
+/// `why` is a parameter, so that it is there until Windows has read it.
+fn request(why: win.Wide) -> win.HANDLE needs { host.win.All, std.Unsafe } {
+    // The place of the text is that of the module.
+    let how = win.REASON_CONTEXT { Version: win.POWER_REQUEST_CONTEXT_VERSION, Flags: win.POWER_REQUEST_CONTEXT_SIMPLE_STRING, LocalizedReasonModule: win.HMODULE { raw: why.at() } }
+    win.PowerCreateRequest(mut how)
+}
+/// The screen stays on while a picture moves.
+fn awake(n: host.Node, on: bool) needs { host.win.All, std.Unsafe } {
+    let p = it(n)
+    if on == p.lit { return }
+    let h = p.sleepless
+    if on && h.raw == 0 {
+        h = request(win.w("A video is playing"))
+        if h.raw == win.INVALID_HANDLE_VALUE.raw { h = win.HANDLE { raw: 0 } }
+    }
+    PLAYER.edit(n.calls(), { mut p => p.lit = on; p.sleepless = h })
+    if h.raw != 0 { let _ = if on { win.PowerSetRequest(h, win.PowerRequestDisplayRequired) } else { win.PowerClearRequest(h, win.PowerRequestDisplayRequired) } }
+}
+
+// ---- The picture
+
+/// Where it shows: in its node, or in a window of its own.
+fn shown(n: host.Node) -> host.Node needs { host.win.All, std.Unsafe } { let s = it(n).screen.get(); if s.empty() { n } else { s } }
+/// The picture is another, or what lies over it.
+fn repaint(n: host.Node) needs { host.win.All, std.Unsafe } { shown(n).redraw() }
+
+/// Looks before each frame whether there is something new, for as long as there may be.
+fn pump(n: host.Node) needs { host.win.All, std.Unsafe } {
+    let p = it(n)
+    if p.sound || p.frames != 0 { return }
+    let f = host.frames(n.keep(), { ms, mut me => frame(me, ms) })
+    PLAYER.edit(n.calls(), { mut p => p.frames = f })
+}
+fn frame(me: host.Ref, ms: f64) -> bool needs { host.win.All, std.Unsafe } {
+    let n = me.get()
+    if n.empty() { return false }
+    let on = tick(n, ms)
+    if !on { PLAYER.edit(n.calls(), { mut p => p.frames = 0 }) }
+    on
+}
+fn tick(n: host.Node, ms: f64) -> bool needs { host.win.All, std.Unsafe } {
+    let p = it(n)
+    let when: i64 = 0
+    // S_FALSE when there is no new one.
+    if !p.engine.empty() && p.opened == host.gfx().generation && p.engine.get().OnVideoStreamTick(mut when) == win.S_OK {
+        // Where nobody sees it, it is not worth copying.
+        let w = n.window()
+        let seen = !p.screen.get().empty() || (!w.empty() && w.open() && host.C.VeinSeenOf(n).w > 0.0)
+        if (seen || ms < p.wants) && transfer(n, p.engine.get()) { PLAYER.edit(n.calls(), { mut p => p.wants = 0.0 }); repaint(n) }
+    }
+    let moves = look(shown(n), n)
+    let p = it(n)
+    p.playing() || moves || ms < p.wants
+}
+fn transfer(n: host.Node, e: win.IMFMediaEngine) -> bool needs { host.win.All, std.Unsafe } {
+    let (w, h) = pixels(e)
+    if w == 0 { return false }
+    let p = it(n)
+    if p.texture.empty() || p.across != w || p.down != h {
+        forget_picture(n)
+        room_for(n, w, h) catch { win.Failed { code } => { host.log("a picture of the video: ${host.win.media.media.said(code)}"); return false } }
+    }
+    let black = win.cell(win.MFARGB { rgbAlpha: 255 })
+    defer black.release()
+    if e.TransferVideoFrame(win.IUnknown { raw: it(n).texture.get().raw }, 0, win.RECT { right: win.signed(w), bottom: win.signed(h) }, black.at()) < 0 { return false }
+    PLAYER.edit(n.calls(), { mut p => p.filled = true })
+    true
+}
+fn room_for(n: host.Node, w: u32, h: u32) needs { host.win.All, std.Unsafe } fails { win.Failed } {
+    let g = host.gfx()
+    let texture = win.none<win.ID3D11Texture2D>()
+    let hr = g.d3d.CreateTexture2D(win.D3D11_TEXTURE2D_DESC {
+        Width: w, Height: h, MipLevels: 1, ArraySize: 1, Format: win.DXGI_FORMAT_B8G8R8A8_UNORM, SampleDesc: win.DXGI_SAMPLE_DESC { Count: 1 },
+        BindFlags: win.D3D11_BIND_RENDER_TARGET | win.D3D11_BIND_SHADER_RESOURCE
+    }, .None, mut texture)
+    defer texture.release()
+    win.check(hr)?
+    let surface: win.Own<win.IDXGISurface> = win.query(texture.it())
+    defer surface.release()
+    if surface.empty() { fail win.Failed { code: win.E_NOINTERFACE } }
+    let how = win.cell(win.D2D1_BITMAP_PROPERTIES1 { pixelFormat: win.D2D1_PIXEL_FORMAT { format: win.DXGI_FORMAT_B8G8R8A8_UNORM, alphaMode: win.D2D1_ALPHA_MODE_IGNORE }, dpiX: 96.0, dpiY: 96.0 })
+    defer how.release()
+    let bitmap = win.none<win.ID2D1Bitmap1>()
+    let hr = g.dc.CreateBitmapFromDxgiSurface(surface.it(), how.at(), mut bitmap)
+    defer bitmap.release()
+    win.check(hr)?
+    let (t, b) = (win.strong(texture.it()), win.strong(bitmap.it()))
+    PLAYER.edit(n.calls(), { mut p => p.texture = t; p.bitmap = b; p.across = w; p.down = h })
+}
+
+fn set_poster(n: host.Node, from: str) needs { host.win.All, std.Unsafe } {
+    let (p, poster, none) = (it(n), win.kept(from), win.IUnknown { raw: 0 })
+    host.win.media.media.stop(p.covering.get())
+    PLAYER.edit(n.calls(), { mut p => p.poster = poster; p.covering = win.strong(none); p.cover = win.strong(none) })
+    repaint(n)
+    if from.is_empty() || p.sound { return }
+    let load = host.win.media.media.fetch(from, "", 0, n.keep(), { me, still, why => covered(me, still, why) })
+    defer load.release()
+    let held = win.strong(load.it())
+    PLAYER.edit(n.calls(), { mut p => p.covering = held })
+}
+fn covered(me: host.Ref, still: win.IUnknown, why: str) needs { host.win.All, std.Unsafe } {
+    let n = me.get()
+    if n.empty() { return }
+    if still.raw == 0 { host.log("the poster ${it(n).poster.get()}: $why") }
+    PLAYER.edit(n.calls(), { mut p => p.covering = win.strong(win.IUnknown { raw: 0 }); p.cover = win.strong(still) })
+    repaint(n)
+}
+
+/// The picture, or the poster until there is one, in a box; what goes over its edges is left out.
+fn paint(n: host.Node, d: host.Draw, w: f32, h: f32, fit: u32) needs { host.win.All, std.Unsafe } {
+    let p = it(n)
+    if !p.engine.empty() && p.opened != host.gfx().generation {
+        // The devices it decodes on are gone: it is opened anew where it was.
+        forget_picture(n)
+        host.later(n.keep(), { me => reopen(me) })
+    }
+    let p = it(n)
+    let b = if p.filled { win.ID2D1Bitmap { raw: p.bitmap.get().raw } } else if p.cover.empty() { win.ID2D1Bitmap { raw: 0 } } else { host.win.media.media.bitmap_of(p.cover.get(), d.dc()) }
+    if b.raw == 0 || w <= 0.0 || h <= 0.0 { return }
+    let px = win.D2D1_SIZE_F {}
+    b.GetSize(mut px)
+    let (wide, high) = if p.filled && p.wide > 0.0 { (p.wide, p.high) } else { (px.width, px.height) }
+    let .Some(to) = painted(px.width, px.height, host.win.media.media.fitted(wide, high, w, h, fit), w, h) else { return }
+    host.C.VeinMediaDraw(d.dc(), b, to.to.d2d(), if to.dense > d.scale() { win.D2D1_INTERPOLATION_MODE_MULTI_SAMPLE_LINEAR } else { win.D2D1_INTERPOLATION_MODE_LINEAR }, to.from.d2d())
+}
+fn Edges.d2d(e: Edges) -> win.D2D1_RECT_F { win.D2D1_RECT_F { left: e.left, top: e.top, right: e.right, bottom: e.bottom } }
+fn reopen(me: host.Ref) needs { host.win.All, std.Unsafe } {
+    let n = me.get()
+    if n.empty() { return }
+    let p = it(n)
+    if p.engine.empty() || p.opened == host.gfx().generation { return }
+    let on = p.playing()
+    open(n, p.time())
+    if me.get().empty() { return }
+    let p = it(n)
+    if !p.engine.empty() && on != p.playing() {
+        let _ = if on { p.engine.get().Play() } else { p.engine.get().Pause() }
+        PLAYER.edit(n.calls(), { mut p => p.played = on })
+    }
+    pump(n)
+}
+fn draw(n: host.Node, d: host.Draw) needs { host.win.All, std.Unsafe } {
+    let (p, all) = (it(n), n.all())
+    if p.sound { return }
+    if !p.screen.get().empty() {
+        // It is somewhere else for now.
+        d.dc().FillRectangle(all.d2d(), host.brush(black(0.8)))
+        if screen_of(n, false) { write(d, "\u{E8A7}", all, 0.6, true) }
+        return
+    }
+    paint(n, d, all.w, all.h, p.fit)
+    draw_controls(d, p.controls, p.floats(), false, all.w, all.h)
+}
+
+// ---- What the user does
+
+fn toggle(n: host.Node) needs { host.win.All, std.Unsafe } {
+    let p = it(n)
+    if p.engine.empty() || p.failed { return }
+    let e = p.engine.get()
+    if p.playing() { let _ = e.Pause() }
+    else {
+        if e.IsEnded() != 0 { let _ = e.SetCurrentTime(0.0) }
+        let _ = e.Play()
+    }
+    changed(n)
+}
+fn seek(n: host.Node, secs: f64) needs { host.win.All, std.Unsafe } {
+    let p = it(n)
+    if p.engine.empty() { return }
+    let length = p.length()
+    let .Some(to) = PLAYER.edit(n.calls(), { mut p => p.seek.to(secs, p.loaded, length) }) else { return }
+    if p.engine.get().SetCurrentTime(to) < 0 { PLAYER.edit(n.calls(), { mut p => p.seek.done() }) }
+    want(n)
+    pump(n)
+    repaint(n)
+}
+/// Does it last: the app may take the player away, and the player the window it is in.
+fn ask(n: host.Node, what: Ask) needs { host.win.All, std.Unsafe } {
+    match what {
+        .Nothing => ()
+        .Toggle => toggle(n)
+        .Seek { to } => seek(n, to)
+        .Sound => {
+            PLAYER.edit(n.calls(), { mut p => p.hushed = !p.hushed })
+            let p = it(n)
+            let _ = p.engine.get().SetMuted(if p.muted() { 1 } else { 0 })
+            pump(n)
+        }
+        .Small => if screen_of(n, false) { leave(n) } else { enter(n, false) }
+        .Whole => if screen_of(n, true) { leave(n) } else { enter(n, true) }
+        .ToggleAndWhole => {
+            let me = n.keep()
+            toggle(n)
+            if !me.get().empty() { ask(n, .Whole) }
+        }
+    }
+}
+/// Whether the key was its own.
+fn command(n: host.Node, vk: u32, down: bool, repeat: bool, mods: u32) -> bool needs { host.win.All, std.Unsafe } {
+    let .Some(what) = keyed(vk, down, repeat, mods, screen_of(n, true), it(n).time()) else { return false }
+    show(shown(n))
+    ask(n, what)
+    true
+}
+fn key(n: host.Node, k: host.Key) -> bool needs { host.win.All, std.Unsafe } { offers(n) && command(n, k.vk(), k.down(), k.repeat(), k.mods()) }
+fn focused(n: host.Node, on: bool, how: u32) needs { host.win.All, std.Unsafe } {
+    PLAYER.edit(n.calls(), { mut p => p.keyed = on && how != host.CLICKED })
+    show(n)
+    pump(n)
+    n.redraw()
+}
+fn offers(n: host.Node) -> bool needs { host.win.All, std.Unsafe } { it(n).controls.offered }
+fn here(n: host.Node) -> bool needs { host.win.All, std.Unsafe } { let p = it(n); p.controls.offered && p.screen.get().empty() }
+fn hits(n: host.Node, p: host.Point) -> bool needs { host.win.All, std.Unsafe } {
+    let f = n.frame()
+    (here(n) && host.Rect { x: 0.0, y: 0.0, w: f.w, h: f.h }.contains(p)) || host.plain().hits(n, p)
+}
+fn pressed(n: host.Node, e: host.Press) -> bool needs { host.win.All, std.Unsafe } { here(n) && press_controls(n, n, e) }
+fn drags(n: host.Node, p: host.Point) -> u32 needs { host.win.All, std.Unsafe } {
+    let (s, all) = (it(n), n.all())
+    if s.screen.get().empty() && s.controls.drags(s.floats(), p.x, p.y, all.w, all.h) { 1 } else { 0 }
+}
+/// What the app asks for by the key: 1 seeks, 2 opens or closes the small window.
+fn act(n: host.Node, op: u32, args: host.Reader, request: u32) needs { host.win.All, std.Unsafe } {
+    let r = args
+    if op == 1 { seek(n, r.f32().to_f64()) }
+    else if op == 2 {
+        let (on, small) = (r.flag(), screen_of(n, false))
+        if on && it(n).floats() && !small { enter(n, false) } else if !on && small { leave(n) }
+    }
+    host.reply(request, host.win.media.media.DONE, [])
+}
+
+// ---- What it says of itself
+
+fn about(n: host.Node, part: u32, mut says: host.Says, texts: host.About) needs { host.win.All, std.Unsafe } {
+    let p = it(n)
+    if part != 0 { about_part(n, p.controls, part, mut says, texts) }
+    else if !p.sound { says.role = if p.controls.offered { host.R_GROUP } else { host.R_IMAGE } }
+}
+fn pieces(n: host.Node, part: u32, all: host.OutPieces) needs { host.win.All, std.Unsafe } { if part == 0 && here(n) { list_parts(n, n, all) } }
+fn placed(n: host.Node, part: u32, mut to: host.Rect) needs { host.win.All, std.Unsafe } { to = place_of(n, n, part) }
+fn pushed(n: host.Node, part: u32) -> bool needs { host.win.All, std.Unsafe } { offers(n) && push(n, part) }
+fn slid(n: host.Node, part: u32, to: f64) -> bool needs { host.win.All, std.Unsafe } {
+    if part_of(part) != .Track { return false }
+    seek(n, to)
+    true
+}
