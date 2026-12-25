@@ -155,6 +155,7 @@ fn enter(me: win.IDropTarget, data: win.IDataObject, at: win.POINTL, effect: win
 - A method that **returns a struct** gets the place for it as the first argument after `me` and answers that address, on both
   processors: the generated signatures have it so.
 - `KIND.edit` inside an `edit` of the same object ends the app. Do not call Windows in an edit; it may call back.
+- `LINE.edit(…)` and `LINE.in_box(…)` change what several threads share. `load` runs before `VeinHookInstead` is asked.
 - Interfaces that are not COM's (`IXAudio2VoiceCallback`) work the same, without `AddRef`: hold the `Own` while they are in use.
 
 ## Callbacks, threads and timers
@@ -176,9 +177,37 @@ safely to where it is used. The closures capture nothing.
 - The UI thread is a single-threaded apartment: its objects are only called there. A thread of the pool that uses COM begins with
   `win.CoInitializeEx` and ends with `win.CoUninitialize`.
 - Blood runs on any thread that Windows calls it on, with the same code.
-- What registers in `load` comes too late for `hooks().instead`: it is asked before the host's Blood is loaded, so what answers there
-  is C++ for now.
+- `load` runs before everything else, also before COM and the UI thread's messages, so that it can answer for `VeinHookInstead`: it
+  registers, and makes nothing of Windows'. What the app needs at its start is made in `host.at_launch`.
 - An object that Windows calls on several threads locks what it shares. `KIND.agile()` says that it may be called on any thread.
+
+### Callbacks on threads of Windows'
+
+WinHTTP, the thread pool and others call on threads of their own, several at once, and also from inside of a call that we make. The
+state goes along as the number that Windows passes on, a box that is counted as an object is:
+
+```blood
+@derive(Copy) struct Asked { heard: u64, room: u64 }
+priv const LINE: win.Lock = win.lock("host.win.system.asked")
+
+    let box = win.boxed(Asked { heard: 0, room })
+    win.held(box.it().raw)                       // Windows holds it too, from here to HANDLE_CLOSING
+    let _ = win.WinHttpSendRequest(request, win.no_text(), 0, 0, 0, 0, box.it().raw)
+
+fn heard(h: win.HINTERNET, context: u64, what: u32, info: u64, n: u32) needs { host.win.All, std.Unsafe } {
+    if context == 0 { return }
+    let s = LINE.in_box<Asked>(win.IUnknown { raw: context }, { mut s => s.heard += 1 })
+    // `s` is the state as it was then. Without the lock from here on: what is called now may come back in here.
+    if what == win.WINHTTP_CALLBACK_STATUS_HANDLE_CLOSING { win.let_loose(context) }
+}
+```
+
+`LINE.edit(FIXED, { mut s => … })` is the same for a `win.Fixed`. Inside of either only the state is changed: a call that comes back there
+waits for itself. In place of `LINE.with({ => FIXED.edit({ mut s => … }) })`, which Blood refuses when the inner block uses something
+from around it. What belongs to the UI thread is told by `host.later`.
+
+A buffer or an `OVERLAPPED` that Windows writes to after the call has returned lies in memory of its own (`win.CoTaskMemAlloc`), never in
+a `let`. Where Windows wants no address in asynchronous use, the argument is a `u64` and 0 is none.
 
 ## When something fails
 
