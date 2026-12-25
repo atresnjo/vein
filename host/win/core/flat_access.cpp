@@ -1,5 +1,5 @@
-// What assistive technology and the menus of texts ask of a node, between C++ and Blood: `access::Speaks`, `access::Words` and
-// `text::Acts` for nodes made in Blood, and those of any node for Blood that asks. ../blood.h declares it.
+// What assistive technology asks of words, between C++ and Blood: `access::Words` of nodes made in Blood, and an `About` to
+// fill. A node's `SpeaksCalls` and `ActsCalls` are access/speakers.blood's. ../blood.h declares it.
 #include "../blood.h"
 
 using namespace vein;
@@ -7,49 +7,7 @@ using namespace vein;
 static_assert(uint32_t(text::Act::Undo) == 0 && uint32_t(text::Act::SelectAll) == 6);
 
 namespace {
-void take(const Says &s, access::About &a) {
-    a.role = s.role; a.checked = s.checked; a.expanded = s.expanded; a.level = s.level;
-    a.selected = s.selected; a.disabled = s.disabled; a.busy = s.busy; a.invalid = s.invalid; a.popup = s.popup;
-    a.presses = s.presses; a.one = s.one; a.sets = s.sets; a.steps = s.steps;
-    a.min = s.min; a.max = s.max; a.now = s.now; a.step = s.step;
-    a.row = s.row; a.col = s.col; a.rows = s.rows; a.cols = s.cols;
-}
-Says says(const access::About &a) {
-    return {a.role, a.checked, a.expanded, a.level, a.selected, a.disabled, a.busy, a.invalid, a.popup, a.presses, a.one, a.sets, a.steps,
-            a.min, a.max, a.now, a.step, a.row, a.col, a.rows, a.cols};
-}
-
 // ---- Made in Blood, asked by C++
-
-struct BloodSpeaks : access::Speaks {
-    BloodSpeaks(Node *n, SpeaksCalls *c) : node(n), speaks(c) {}
-    void axAbout(uint32_t part, access::About &a) override { Says s = says(a); speaks->axAbout(node, part, &s, &a); take(s, a); }
-    std::vector<access::Piece> axPieces(uint32_t part) override { std::vector<access::Piece> all; speaks->axPieces(node, part, out(all)); return all; }
-    uint32_t axAround(uint32_t part) override { return speaks->axAround(node, part); }
-    Rect axPlace(uint32_t part) override { Rect r; speaks->axPlace(node, part, &r); return r; }
-    uint32_t axFocus() override { return speaks->axFocus(node); }
-    void axGo(uint32_t part) override { speaks->axGo(node, part); }
-    bool axPress(uint32_t part) override { return speaks->axPress(node, part); }
-    bool axSelect(uint32_t part, bool on, bool alone) override { return speaks->axSelect(node, part, on, alone); }
-    bool axExpand(uint32_t part, bool open) override { return speaks->axExpand(node, part, open); }
-    bool axSet(uint32_t part, double value) override { return speaks->axSet(node, part, value); }
-    bool axStep(uint32_t part, int by) override { return speaks->axStep(node, part, by); }
-    access::Words *axWords() override { return speaks->axWords(node); }
-    Node *const node;
-    const Com<SpeaksCalls> speaks;
-};
-struct BloodActs : text::Acts {
-    BloodActs(Node *n, ActsCalls *c) : node(n), acts(c) {}
-    bool can(text::Act a) override { return acts->can(node, uint32_t(a)); }
-    void act(text::Act a) override { acts->act(node, uint32_t(a)); }
-    bool insert(std::wstring_view s, const Point *at) override { return acts->insert(node, s.data(), s.size(), at, at ? plain::of(*at) : plain::Point{}); }
-    Node *const node;
-    const Com<ActsCalls> acts;
-};
-/// A node made in Blood that is more than that, so that a `dynamic_cast` finds it.
-template <class... More> struct Also final : BloodNode, More... {
-    template <class... C> explicit Also(NodeCalls *calls, C *...c) : BloodNode(calls), More(this, c)... {}
-};
 
 struct BloodWords final : access::Words {
     explicit BloodWords(WordsCalls *c) : calls(c) {}
@@ -74,30 +32,6 @@ struct BloodWords final : access::Words {
 
 // ---- Anybody's, asked by Blood
 
-/// Of a node, or what `Speaks` does by itself.
-struct Silent final : access::Speaks {};
-template <bool own> struct SpeaksOf final : Standing<SpeaksCalls> {
-    static access::Speaks &of(Node *n) { static Silent none; access::Speaks *s = own ? nullptr : access::speaker(n); return s ? *s : none; }
-    void STDMETHODCALLTYPE axAbout(Node *n, uint32_t part, Says *to, access::About *texts) override { take(*to, *texts); of(n).axAbout(part, *texts); *to = says(*texts); }
-    void STDMETHODCALLTYPE axPieces(Node *n, uint32_t part, OutPieces *o) override { *reinterpret_cast<std::vector<access::Piece> *>(o) = of(n).axPieces(part); }
-    uint32_t STDMETHODCALLTYPE axAround(Node *n, uint32_t part) override { return of(n).axAround(part); }
-    void STDMETHODCALLTYPE axPlace(Node *n, uint32_t part, Rect *o) override { *o = of(n).axPlace(part); }
-    uint32_t STDMETHODCALLTYPE axFocus(Node *n) override { return of(n).axFocus(); }
-    void STDMETHODCALLTYPE axGo(Node *n, uint32_t part) override { of(n).axGo(part); }
-    bool STDMETHODCALLTYPE axPress(Node *n, uint32_t part) override { return of(n).axPress(part); }
-    // These two press by themselves, and that is the node's own method.
-    bool STDMETHODCALLTYPE axSelect(Node *n, uint32_t part, bool on, bool alone) override { return own ? on && access::speaker(n)->axPress(part) : of(n).axSelect(part, on, alone); }
-    bool STDMETHODCALLTYPE axExpand(Node *n, uint32_t part, bool open) override { return own ? access::speaker(n)->axPress(part) : of(n).axExpand(part, open); }
-    bool STDMETHODCALLTYPE axSet(Node *n, uint32_t part, double value) override { return of(n).axSet(part, value); }
-    bool STDMETHODCALLTYPE axStep(Node *n, uint32_t part, int by) override { return of(n).axStep(part, by); }
-    access::Words *STDMETHODCALLTYPE axWords(Node *n) override { return of(n).axWords(); }
-};
-struct ActsOf final : Standing<ActsCalls> {
-    static text::Acts *of(Node *n) { return dynamic_cast<text::Acts *>(n); }
-    bool STDMETHODCALLTYPE can(Node *n, uint32_t a) override { return of(n) && of(n)->can(text::Act(a)); }
-    void STDMETHODCALLTYPE act(Node *n, uint32_t a) override { if (of(n)) of(n)->act(text::Act(a)); }
-    bool STDMETHODCALLTYPE insert(Node *n, const wchar_t *s, uint64_t units, bool placed, plain::Point at) override { const Point to = at; return of(n) && of(n)->insert({s, size_t(units)}, placed ? &to : nullptr); }
-};
 /// Words of C++'s, for Blood.
 struct WordsOf final : WordsCalls {
     explicit WordsOf(access::Words *w) : words(w) {}
@@ -155,22 +89,9 @@ private:
 namespace vein {
 extern "C" {
 
-Node *VeinNodeMake(NodeCalls *calls) {
-    Com<SpeaksCalls> speaks;
-    Com<ActsCalls> acts;
-    calls->QueryInterface(IID_PPV_ARGS(&speaks));
-    calls->QueryInterface(IID_PPV_ARGS(&acts));
-    if (speaks && acts) return new Also<BloodSpeaks, BloodActs>(calls, speaks.Get(), acts.Get());
-    if (speaks) return new Also<BloodSpeaks>(calls, speaks.Get());
-    if (acts) return new Also<BloodActs>(calls, acts.Get());
-    return new BloodNode(calls);
-}
-
-SpeaksCalls *VeinPlainSpeaks() { static SpeaksOf<true> all; return &all; }
-SpeaksCalls *VeinAnySpeaks() { static SpeaksOf<false> all; return &all; }
-bool VeinSpeaks(Node *n) { return access::speaker(n); }
-bool VeinActs(Node *n) { return ActsOf::of(n); }
-ActsCalls *VeinAnyActs() { static ActsOf all; return &all; }
+// A node's `SpeaksCalls` and `ActsCalls` are asked of its object: access/speakers.blood has `VeinPlainSpeaks`, `VeinAnySpeaks`,
+// `VeinSpeaks`, `VeinActs` and `VeinAnyActs`.
+Node *VeinNodeMake(NodeCalls *calls) { return new BloodNode(calls); }
 
 static std::string access::About::*const TEXTS[] = {&access::About::name, &access::About::value, &access::About::hint, &access::About::more, &access::About::test, &access::About::keys};
 void VeinAboutSay(access::About *a, uint32_t what, const char *text, uint64_t length) { if (what < std::size(TEXTS)) (a->*TEXTS[what]).assign(text, length); }
