@@ -22,7 +22,6 @@ struct Size { float w, h; operator vein::Size() const { return {w, h}; } };
 struct Rect { float x, y, w, h; };
 struct Reader { const uint8_t *at, *end; operator vein::Reader() const { return {at, end}; } };
 struct Scrolled { Point at; Size content, view; float inset[4]; float zoom; };
-struct Scrolls { uint32_t flags, dismiss; float slows; bool snaps; };
 inline Point of(vein::Point p) { return {p.x, p.y}; }
 inline Size of(vein::Size s) { return {s.w, s.h}; }
 inline Rect of(vein::Rect r) { return {r.x, r.y, r.w, r.h}; }
@@ -205,8 +204,7 @@ extern "C" {
 Node *VeinNodeMake(NodeCalls *calls);
 /// The methods of a node that Blood made, null for one of C++.
 NodeCalls *VeinNodeCalls(Node *n);
-/// What comes back from here on that is an interface is lent, but for these, which the caller lets go of (`win.owned`): `VeinPicture`,
-/// `VeinShape`, `VeinNodeOutline`, `VeinWordsCalls`.
+/// What comes back from here on that is an interface is lent, but for `VeinWordsCalls`, which the caller lets go of (`win.owned`).
 
 /// Two objects with every method. The first does what `Node` does, for the methods a node has none of its own for (`win.like`)
 /// and for those that want it as well; the second does what the node does that it is given, whoever made it.
@@ -270,31 +268,6 @@ void VeinQuit();
 uint32_t VeinOpenOutside(const char *what, uint64_t length);
 void VeinNotYet(const char *what, uint64_t length);
 
-// ---- Colors and devices
-
-bool VeinDark();
-bool VeinContrast();
-uint32_t VeinContrastColor(int which);
-bool VeinTranslucent();
-uint32_t VeinArgb(VeinColor c);
-uint32_t VeinArgbIn(VeinColor c, bool dark);
-D2D1_COLOR_F VeinColorNow(VeinColor c);
-const Gfx *VeinGfx();
-
-// ---- Drawing
-
-void VeinEnterLayer(Draw *d, const D2D1_LAYER_PARAMETERS1 *layer);
-void VeinEnterClip(Draw *d, const D2D1_RECT_F *clip);
-void VeinLeave(Draw *d);
-void VeinOutside(Draw *d, void (*f)(IUnknown *data), IUnknown *data);
-bool VeinPunch(Draw *d, Node *n);
-/// Lent: it has the color until the next call.
-ID2D1SolidColorBrush *VeinBrush(const D2D1_COLOR_F *c);
-ID2D1Image *VeinPicture(Node *n);
-ID2D1Geometry *VeinShape(const Rect *r, const Corners *corners, bool smooth);
-void VeinDrawForPaper(ID2D1DeviceContext *dc, Window *w);
-bool VeinTint(const Node *n, VeinColor *out);
-
 // ---- Nodes. Their fields are read where they are: host/win/node.blood
 
 Node *VeinAt(uint32_t slot);
@@ -309,29 +282,12 @@ Node *const *VeinNodeChildren(const Node *n, uint32_t *count);
 bool VeinNodeWay(const Node *n, bool rests, Matrix *out);
 void VeinNodeSetWay(Node *n, bool rests, const Matrix *m);
 void VeinNodeEndWay(Node *n, bool rests);
-Window *VeinNodeWindow(const Node *n);
 void VeinNodeRedraw(Node *n);
-Matrix VeinNodeToWindow(const Node *n);
-plain::Point VeinNodeLocal(const Node *n, plain::Point inWindow);
-ID2D1Geometry *VeinNodeOutline(const Node *n, float inset);
-bool VeinNodeRounded(const Node *n);
 bool VeinNodeLive(const Node *n);
-Node *VeinNodeOutward(const Node *n);
 void VeinRelease(Node *n);
-Matrix VeinPoseMatrix(const Pose *p, plain::Size size);
-Matrix VeinPlaceOf(const Node *n);
-Matrix VeinDrawnAt(const Node *n);
-/// Null: how the app runs.
-bool VeinRightToLeft(const Node *n);
 void VeinPutIn(Node *n, Node *to);
 void VeinSeat(Node *n);
 void VeinPutAway(Node *n);
-bool VeinIsIn(const Node *n, const Node *around);
-Node *VeinUnder(Window *w, plain::Point p);
-Node *VeinUnderWhere(Window *w, plain::Point p, bool (*wanted)(Node *n, IUnknown *data), IUnknown *data);
-plain::Rect VeinSeenOf(const Node *n);
-bool VeinCanFocus(Node *n);
-bool VeinClips(const Node *n);
 
 // ---- Windows
 
@@ -343,7 +299,6 @@ void VeinWindowRedraw(Window *w);
 Node *VeinWindowFocused(const Window *w);
 void VeinWindowFocus(Window *w, Node *n, uint32_t how);
 void VeinWindowSeeThrough(Window *w, bool on);
-IDCompositionVisual *VeinWindowLayer(Window *w);
 POINT VeinWindowScreen(const Window *w, plain::Point p);
 plain::Point VeinWindowFromScreen(const Window *w, POINT p);
 bool VeinWindowPanel(const Window *w);
@@ -353,64 +308,12 @@ bool VeinWindowOpen(const Window *w);
 bool VeinWindowActive(const Window *w);
 float VeinWindowTitleBar(const Window *w);
 float VeinWindowTitleButtons(const Window *w);
-void VeinWindowSetToolbar(Window *w, Node *bar, float height);
 Node *VeinWindowToolbar(const Window *w);
-Window *VeinWindowOf(HWND h);
-/// The open ones lie there, `count` of them, until one opens or closes.
-Window *const *VeinWindows(uint32_t *count);
-Window *VeinFront();
-Window *VeinHostOf(Window *w);
-Window *VeinOpenPanel(Window *over, bool aside, bool frosted);
-void VeinPlacePanel(Window *panel, const RECT *to, float scale);
-void VeinThawPanel(Window *panel);
-void VeinHidePanel(Window *panel);
-void VeinClosePanel(Window *panel);
-void VeinActOnFront(uint32_t what);
 
 // ---- Keys, the pointer, fingers
 
-uint32_t VeinMods();
 plain::Reader VeinKeyChord(const Key *k);
-bool VeinKeyIs(const Key *k, const char *chord, uint64_t length);
-/// A key to hand on, until the next call; and the one for a chord.
-const Key *VeinKey(uint32_t vk, uint32_t scan, bool down, bool repeat, uint32_t mods, const char *chord, uint64_t length);
-const Key *VeinKeyFor(const char *chord, uint64_t length);
-bool VeinKeyToFocus(Window *w, const Key *k);
-bool VeinKeyTo(Window *w, uint32_t vk, uint32_t scan, bool down, bool repeat);
-bool VeinChordToFocus(Window *w, const char *chord, uint64_t length);
-/// How many, and of each its slot, menu, title, chord, and whether it is off.
-plain::Reader VeinShortcuts();
 bool VeinTell(const char *service, uint64_t length, const uint8_t *args, uint64_t size);
-void VeinFocusNext(Node *from, bool forward);
-void VeinCancelPress();
-void VeinPressTaken();
-POINT VeinPointerAt();
-void VeinCursorChanged(Node *n);
-void VeinPenHovers(Window *w, plain::Point p);
-uint32_t VeinDragWays(Node *n, plain::Point at);
-
-// ---- Scrolling
-
-bool VeinIsScroll(const Node *n);
-Node *VeinScrollAround(Node *n);
-plain::Scrolled VeinScrolled(Node *scroll);
-plain::Point VeinScrolledAlong(Node *scroll);
-/// 1 sideways, 2 up and down.
-uint32_t VeinScrollWays(Node *scroll);
-Node *const *VeinInReadingOrder(Node *n, uint32_t *count); // until the next call
-void VeinScrollTo(Node *scroll, plain::Point to, bool animated);
-plain::Scrolls VeinScrolls(Node *scroll);
-void VeinScrollHold(Node *scroll, void (*lost)(IUnknown *data), IUnknown *data);
-void VeinScrollPlace(Node *scroll, plain::Point to);
-void VeinScrollFree(Node *scroll);
-plain::Point VeinScrollRest(Node *scroll, plain::Point to, plain::Point from);
-void VeinScrollRoom(Node *scroll, float top);
-void VeinScrollZoom(Node *scroll, const Zoomed *z, plain::Point of, plain::Point in);
-void VeinScrollZoomEnd(Node *scroll);
-bool VeinIsSticky(const Node *n);
-void VeinScrollIntoView(Node *n);
-void VeinShowPart(Node *n, const Rect *part);
-bool VeinScrollBy(Node *n, plain::Point by);
 
 // ---- Registering, in the `load` of a file
 
@@ -511,14 +414,6 @@ void VeinCancel(Timer t);
 Ticket VeinFrames(bool (*f)(double ms, IUnknown *data), IUnknown *data);
 void VeinStopFrames(Ticket t);
 
-// ---- The environment
-
-bool VeinReduceMotion();
-float VeinTextScale();
-plain::Reader VeinLanguage();
-uint32_t VeinSpeaksIn();
-plain::Reader VeinLocaleTag();
-plain::Reader VeinLanguages();
 }
 #pragma clang diagnostic pop
 }

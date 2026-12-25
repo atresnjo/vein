@@ -175,10 +175,8 @@ void VeinWindowsOpenMain();
 void VeinWindowsShowMain();
 void VeinWindowsCommitted();
 bool VeinWindowsDraw();
-void VeinRedrawAll();
 void VeinSetTitle(const char *text, uint64_t length);
 void VeinWindowsCloseAll();
-void VeinTitleBarsFollow();
 void VeinWindowNodeGone(vein::Node *n);
 }
 namespace vein {
@@ -190,14 +188,11 @@ inline void showMain() { VeinWindowsShowMain(); }
 inline void windowsCommitted() { VeinWindowsCommitted(); }
 /// Draws the windows that asked. Answers whether one did.
 inline bool drawWindows() { return VeinWindowsDraw(); }
-inline void redrawAll() { VeinRedrawAll(); }
 Win *mainWindow();
 /// What Blood is told of where it is.
 std::string environment();
 inline void setTitle(std::string_view title) { VeinSetTitle(title.data(), title.size()); }
 inline void closeAll() { VeinWindowsCloseAll(); }
-/// Title bars are light or dark as the app is.
-inline void titleBarsFollow() { VeinTitleBarsFollow(); }
 /// `n` leaves for good: what it said of its window goes with it.
 inline void windowGone(Node &n) { VeinWindowNodeGone(&n); }
 
@@ -233,35 +228,11 @@ inline void clicked() { VeinClicked(); }
 
 // ---- scroll.blood, through flat_scroll.cpp
 
-/// A wheel at `scroll`; true when it, or one around it, moved or could have.
-bool wheel(Node *scroll, Point delta, bool precise);
-/// Keys that scroll the view the focus is in: true when one did.
-bool scrollKey(Win &w, UINT vk, uint32_t mods);
 void scrollCommitted();
 /// Shows the line at `y` of a scroll view's content, with some room around it.
 void reveal(Node *scroll, float y);
-/// A press that moves content by hand let go.
-void scrollLetGo(Node *scroll);
 
-// ---- color.blood
-
-}
-extern "C" {
-/// `argb` of host.h, with a `VeinColor` in its two halves.
-uint32_t VeinColorArgb(uint32_t light, uint32_t dark);
-uint32_t VeinColorArgbIn(uint32_t light, uint32_t dark, bool night);
-void VeinForgetColors();
-void VeinPaperColors(bool on);
-bool VeinOnPaper();
-}
-namespace vein {
-/// The palette is read again: dark, the accent or the app's choice changed.
-inline void forgetColors() { VeinForgetColors(); }
-/// Everything is light while something is drawn for paper.
-inline void paperColors(bool on) { VeinPaperColors(on); }
-inline bool onPaper() { return VeinOnPaper(); }
-
-// ---- app.blood; host.h's functions for languages are in flat_app.cpp
+// ---- app.blood
 
 }
 extern "C" {
@@ -366,7 +337,6 @@ public:
     void showBackdrop();
 };
 /// `hostOf` in the core's own type.
-Win *hostWin(Win *w);
 /// The window of a message, null for one that is not ours.
 Win *winOf(HWND h);
 
