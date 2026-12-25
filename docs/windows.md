@@ -268,7 +268,7 @@ example of what exactly happens.
 | 8 | Touch, pen and list gestures | `touch/*` | pointer, lists, direction |
 | 9 | Files and dialogs | `system/files*`, `system/dialogs*`, `system/watch.cpp` | system, places, desktop |
 | 10 | Network | `system/http.cpp`, `socket.cpp`, `tcp.cpp`, `network.blood` | system, translations |
-| 11 | The app on the desktop | `desktop/*`, `system/settings.cpp`, `settings_hello.blood`, `notices.cpp`, `device.blood`, `cookies.blood` | desktop, system |
+| 11 | The app on the desktop | `desktop/*`, `system/settings.cpp`, `settings_hello.blood`, `notices*.blood`, `device.blood`, `cookies.blood` | desktop, system |
 | 12 | Web, video, sound, recording | `media/*`, `media/use/*` | media, mobile, system |
 | 13 | Controls with the system's look | `controls/*` | controls, pickers |
 | 14 | Navigation with the system's look | `nav/*` | navigation, layouts |
@@ -557,7 +557,7 @@ Written, and tried as [State](#state) says. For others in it:
   choice. The jump list shows only documents of these types. An uninstaller has to take away what lies under
   `HKCU\Software\Classes`: the schemes, `ID.file` with its `.EXT\OpenWithProgids`, `AppUserModelId\ID`, and the notices' class in `CLSID`.
 - **A package (MSIX)** says in its manifest what else goes into the registry: links, types of files, the start at login, and the class that hears
-  presses on notices, whose number `classOf` in `system/notices.cpp` makes from the app's id.
+  presses on notices, whose number `class_of` in `system/notices.blood` makes from the app's id.
 
 What differs from the Mac, or is left out:
 
