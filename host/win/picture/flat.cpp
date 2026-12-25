@@ -1,5 +1,5 @@
 // The C++ side of blood.h: thin entries over pic.blood and bits.blood for Blood of other parts that has not switched yet, a `Draw`
-// for drawing into a picture, and the clerk of web_win.blood. Each says what it waits for.
+// for drawing into a picture. Each says what it waits for.
 #include "blood.h"
 #include "picture.h"
 #include <d2d1_1helper.h>
