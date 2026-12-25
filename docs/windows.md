@@ -71,8 +71,8 @@ Every `.cpp` in `host/win/*/` is compiled into the app. A file names the librari
 | `host/win/core/node.cpp`, `color.blood`, `draw.cpp` | boxes, their looks and hit testing; colors; devices and drawing the tree |
 | `host/win/core/paint.cpp` | what a window shows: which part is drawn again, and the sheets around visuals of other devices |
 | `host/win/core/window.cpp` | windows, their title bar, places, full screen, screens, the environment |
-| `host/win/core/pointer.cpp`, `focus.cpp`, `scroll.blood` | the mouse; focus, keys and shortcuts; scroll views and their bars (`flat_scroll.cpp` has host.h's functions for them, a line each) |
-| `host/win/core/app.cpp`, `work.blood`, `script.blood` | appearance, languages, the app's life; `Cmds.work`; `VEIN_SCRIPT` and its verbs (`flat_script.cpp` keeps those that parts add with `onVerb`) |
+| `host/win/core/pointer.blood`, `focus.blood`, `keys.blood`, `scroll.blood` | the mouse, fingers and pens; focus and Tab; keys and shortcuts; scroll views and their bars (`flat_pointer.cpp`, `flat_focus.cpp` and `flat_scroll.cpp` have host.h's functions for them, a line each) |
+| `host/win/core/app.blood`, `work.blood`, `script.blood` | appearance, languages, the app's life (`flat_app.cpp` has host.h's functions for languages, a line each); `Cmds.work`; `VEIN_SCRIPT` and its verbs (`flat_script.cpp` keeps those that parts add with `onVerb`) |
 | `host/win/core/monitor.blood`, `crash.cpp` | the performance monitor and its panel; what is left of an app that crashed |
 | `host/win/core/core.h` | what these files share. Other folders use `host.h` alone |
 | `host/win/text/` | `layout.h`: setting a text in its room, measuring and drawing it; text nodes; fonts. `edit.h`: letters, selection, undo and keys of a text that is edited, without a look, done in `edit.blood` with `editor.blood` and `bounds.blood`; `sheet.h`: such a text as it is set, a paragraph at a time; `input.h`: input methods, whose store is `input.blood`; `field.h`: fields and areas, their menu; `select.h`: selecting text nobody types in, which `select.blood` does; `spell.h`: misspelled words |
@@ -81,15 +81,15 @@ Every `.cpp` in `host/win/*/` is compiled into the app. A file names the librari
 | `host/win/picture/` | `picture.h`: pictures by where they come from, pixels to files and back, drawing into a picture, symbols. `web.cpp`, `load.cpp`: downloads and what is kept; `decode.cpp`, `svg*.cpp`, `hash.blood`: files to pixels; `image.cpp`: the component; `symbol*.cpp`: symbols |
 | `host/win/draw/` | `art.blood`: shapes, pens, gradients, recordings of what a node draws, words, with `draw.h` for C++; `trace.blood`: paths; `canvas.blood`, `glyph.blood`: canvases; `looks.blood`, `looks_win.blood`: what decorates a box; `filter.blood`, `filter_win.blood`: filters and backdrops; `hlsl.h`, `shader.h`: the apps' shaders; `effect.h`: shaders over nodes, windows, and what comes and goes; `plot.blood`, `plot_marks.blood`: charts; `shade.blood`: the fields of color pickers |
 | `host/win/desktop/` | `desktop.h`: the app among others: one copy, the taskbar, the notification area, the registry, icons |
-| `host/win/drop/` | `clipboard.h`: the clipboard and what a drag carries, in every format; `drag.h`: drops, and dragging out |
+| `host/win/drop/` | `board.blood`: the clipboard and what a drag carries; `formats.blood`: how each format is written; `drop.blood`: drops; `carry.blood`: dragging out; `clipboard.h` and `drag.h` for the C++ that uses them |
 | `host/win/media/` | `media.blood`: media views by their key, addresses, what the user allows, pictures loaded in the background; `sound.blood`: short sounds and the voice; `mobile.blood`: "not supported"; `use/`: web, video, map, camera, recorder, dictation, the place |
-| `host/win/motion/` | `motion.h`: curves, springs, a number on its way (`clock.blood`), exits, scroll views by their id, drags that are followed; `motion.cpp`: the motion of a node; `drive.blood`: what a clock, a scroll view or a drag moves, scroll views by their id and the drags that are followed; `blood.h`, `flat.cpp`: what that Blood uses of the C++ beside it |
+| `host/win/motion/` | `motion.h`: curves, springs, a number on its way (`clock.blood`), scroll views by their id, drags that are followed, for the C++ of other parts; `motion.blood`: the motion of a node, with `moves.blood`, values on their way; `drive.blood`: what a clock, a scroll view or a drag moves, scroll views by their id and the drags that are followed; `blood.h`, `flat.cpp`: what that Blood uses of the C++ beside it |
 | `host/win/controls/` | In Blood: `look.blood` and `paint.blood`, Windows 11's look (colors, shapes, words, glyphs), for every part that draws one; `control.blood`: what all controls do alike; `button.blood`, `menus.blood`: buttons, and menus at a control; `flyout.blood`: a panel beside a control; `entry.blood`: a line that is typed in, inside a control |
 | `host/win/nav/` | In Blood: `room.blood`, what pages, tabs and columns share; `stack.blood`, `tabs.blood`, `split.blood`, `toolbar.blood` |
 | `host/win/term/` | `launch.blood`, `launch_win.blood`: what is started and how, in a job that ends with the app; `process_win.blood`: the threads of programs, with `process_run.blood`, which says what each does next, and `process_pipe.blood`; `term.blood`: what the terminal shows and does, with `rows.blood`, `keys.blood` and `compose.blood`, all without a call to Windows; `term_win.blood`: its node; `rows_win.blood`: how its rows are drawn |
 | `host/win/code/` | The code editor, in Blood. Without Windows: `mirror.blood`, the text; `laid.blood`, the letters of a row; `sheet.blood`, rows and places; `ink.blood`, what is drawn; `code.blood`, keys, the pointer and what is told; `typing.blood`, input methods; `words.blood`, assistive technology; `diff.blood`, selecting in a diff view. With it: `code_win.blood`, the node, and `laid_win`, `ink_win`, `words_win` and `diff_win` for the others. `kept.blood`: what a node remembers when it has lists. `flat.cpp`: what the C++ around it gives to Blood |
 | `host/win/rich/` | The rich text editor, in Blood: `story.blood`, its text, read paragraph by paragraph and set only where it changed, and where everything in it is; `story_win.blood` and `draw_win.blood`, setting it with DirectWrite and drawing it; `editor.blood`, `hands.blood`, `reads.blood`, `board.blood`, what the document says and hears, keys and the pointer, assistive technology, copying, pasting and RTF, none of which knows Windows; `node.blood` with `node_talk.blood`, `node_hands.blood`, `node_reads.blood` and `board_win.blood`, the same asked of Windows. `blood.h`: what it needs of parts that are C++ still |
-| `host/win/touch/` | `finger.cpp`: what a finger or a pen is for; `slide.cpp`: scroll views under it; `roll.blood`: what scrolls itself; `zoom.blood`, `swipe.blood`, `lift.blood`, `refresh.blood`: two fingers, and what a list does with one; `blood.h`, `flat.cpp`: what their Blood uses of the C++ beside it. Nothing for other parts: what they need is in `host.h` |
+| `host/win/touch/` | In Blood: `finger.blood`: what a finger or a pen is for, with `gesture.blood`, what it decides without Windows; `slide.blood`: scroll views under it; `roll.blood`: what scrolls itself; `zoom.blood`, `swipe.blood`, `lift.blood`, `refresh.blood`: two fingers, and what a list does with one. Nothing for other parts: what they need is in `host.h` |
 | `host/win/core/dev.cpp` | only with `--dev`: the line to the Mac of `vein dev`, taking new code, and the bar that shows errors |
 | `host/win/update/` | In Blood: `update_win.blood`: feeds, downloads and installing, with `fetch.blood` and `archive.blood`, what they decide; `trust.blood`: whose signature a program has; `swap_win.blood` with `swap.blood`: putting a new version in the place of the old; `setup_win.blood` with `setup.blood`: installing and removing; `words.blood`: what they say. The installer is a program of its own, `tools/windows/installer.blood`, with `installer.blood`, what it decides |
 | `host/win/access/` | `access.h`: how a node describes itself to screen readers; `tree.cpp`: which elements there are; `provider.cpp`, `range.cpp`: UI Automation's questions about them and their text; `notice.cpp`: what is told without a question |
@@ -401,16 +401,19 @@ One tick before each frame asks every motion where it is and writes `Node::drawn
 `hooks().look`. Unlike on the Mac, what leaves is the node itself and not a picture of it. Pictures are only for the cross-fades:
 Reduce Motion, and a text whose color changes.
 
-What other parts need to know, all in `motion/motion.h`:
+What a node keeps for it lies in one piece of memory of its own (`Moves`), and each frame goes only through the nodes that move, so a frame
+allocates nothing; a node at rest costs a look into its decorations when it is drawn.
+
+What other parts need to know, in `motion/motion.blood` and, for what is C++ still, `motion/motion.h`:
 
 - **Draw by `drawn`, not by `frame`**, and a node's motion needs nothing else. Do not set `way`, `rests` or `drawn` of a node yourself.
-- **Overlays**: a kind that overrides `leaves` calls `leaveWithin`, and `release` when it is done; `exitLeft` says how long its shadow and
-  backdrop have. `onBackdrop` is told the share of the backdrop a drag leaves (412). Until that is set, 412 does nothing.
+- **Overlays**: a kind that overrides `leaves` calls `leave_within`, which releases the node when its exit is over; `exit_left` says how long
+  its shadow and backdrop have. `driven` of overlay.blood is told the share of the backdrop a drag leaves (412).
 - **Numbers of a part's own**, such as a thumb or an indicator: `Number`, with `spring`, `curve`, `comes` or `goes`, inside a `frames` tick. It does
   not look at Reduce Motion: `set` it then.
 - **Effects** that let a node come and go through a shader say so with `onPasses`, and its presence stays out of the way.
-- **Touch and pen** come through the core's press, so `motion::pointer` hears of them as of the mouse, also while a scroll view has the finger.
-- **Shapes that grow with a frame**: `frameWay` is the motion it travels with.
+- **Touch and pen** come through the core's press, so the drags that are followed hear of them as of the mouse, also while a scroll view has the finger.
+- **Shapes that grow with a frame**: `frame_way` is the motion it travels with.
 
 ### 6. Overlays, menus, sheets, tooltips
 
@@ -448,17 +451,20 @@ pasted comes as the file it was, or as a PNG when it was a TIFF or a bitmap.
 
 What other parts need to know:
 
-- **Copy and paste**: `board::text`, `copy` and `hasText` of `drop/clipboard.h`, or `board::Now` for other formats. Lines end with
-  "\n" on our side and "\r\n" on the clipboard. Types have the Mac's names (`public.html`, `public.png`); any other name is a
-  format of the app's own. Keep a `Now` no longer than reading takes: no other app gets at the clipboard meanwhile.
-- **Drops** on a node that takes more than files, a text or an editor: `drag::takes` of `drop/drag.h`. It reads what is dragged
-  as it reads the clipboard. A step it answers with `NONE` goes to the node around it.
-- **Dragging out** of one: `drag::carry`, from its `press` once the pointer went a few points. It hears `P_CANCEL` then, and
-  `done` when the drag is over. A node with `focusable()` keeps the presses in it from an outer `View.drag_files`.
+- **Copy and paste**: `pasted()`, `copy_text(…)` and `has_text()` of `host.win.drop.board`, or `reading({ what => … })` for other
+  formats: what the clipboard has is there for as long as that runs, and no other app gets at it meanwhile. `Clip` is what goes
+  onto it. Lines end with "\n" on our side and "\r\n" on the clipboard. Types have the Mac's names (`public.html`,
+  `public.png`); any other name is a format of the app's own.
+- **Drops** on a node that takes more than files, a text or an editor: `host.win.drop.drop.takes(n, …)` with an object that has
+  `TakesCalls`, all four methods of it. It reads what is dragged as it reads the clipboard. A step it answers with 0 goes to the
+  node around it.
+- **Dragging out** of one: `host.win.drop.carry.carry_text(…)`, from its `press` once the pointer went a few points. It hears
+  `P_CANCEL` then, and its `TakesCalls` hears `carried` when the drag is over. A node with `focusable()` keeps the presses in it
+  from an outer `View.drag_files`.
 - Files another app only promises are written into a folder of their own in the temporary one; `Drop` comes once they are there.
 - A window gets its drops with the first node that wants some. Windows of other parts (overlays) need nothing for it but
   `Node::window()`, `hwnd()` and `root()`.
-- **With a finger or a pen** `carry` works the same. Windows begins no drag from their messages, so the mouse goes where the finger
+- **With a finger or a pen** carrying works the same. Windows begins no drag from their messages, so the mouse goes where the finger
   is, presses there and follows it (`SendInput`) until it is lifted.
 
 ### 8. Touch, pen and list gestures
@@ -466,7 +472,7 @@ What other parts need to know:
 Mac and iOS: `host/mac/pointer.blood`, `scroll.blood`, `host/shared/scroll.blood`, `host/ios/gesture.blood`. Written, and not tried on
 Windows yet.
 
-`WM_POINTER` of fingers and pens ends in `finger.cpp`, so Windows makes no mouse messages of it. A press runs in the core like the
+`WM_POINTER` of fingers and pens ends in `finger.blood`, so Windows makes no mouse messages of it. A press runs in the core like the
 mouse's, and waits while it may be something else: nothing looks pressed for 130 ms, and a tap is told when the finger is lifted. Past 6
 points (a pen 4) it is, from the inside out, the drag of what it is on, a swipe of a row with actions, a scroll, or else a drag all the
 same. After half a second at rest it selects a word, carries what can be dragged out, lifts a row, or opens the context menu. A pen hovers, and
@@ -797,7 +803,7 @@ events 6700 to 6708 and its keys as [the Blood side](windows-blood.md) says.
 - **The terminal's selection is Blood's**, for it goes into lines the host does not have. So it is a `text::Acts`, for menus, and no
   `text::Selectable`: it does not join the selection of the texts around it, on the Mac neither.
 - **Its cells are whole pixels wide**, so the same size may have another number of columns on a screen of another scale.
-- **Files dropped on it** are pasted as paths, unless the app takes files there itself (`drag::wantsFiles`).
+- **Files dropped on it** are pasted as paths, unless the app takes files there itself (`wants_files` of `drop/drop.blood`).
 
 Unlike on the Mac: a program's `Terminate` closes its console for good; `User1` and `User2` do nothing; the shell is not a login shell, which
 Windows does not have.

@@ -1,6 +1,5 @@
 // The C++ side of blood.h.
 #include "blood.h"
-#include "../motion/motion.h"
 #include "menu.h"
 #include "words.h"
 #include "../system/system.h"
@@ -54,9 +53,6 @@ void VeinOverPutBelow(Node *n, Node *above) {
     all.erase(std::remove(all.begin(), all.end(), n), all.end());
     all.insert(std::find(all.begin(), all.end(), above), n);
 }
-bool VeinOverLeaves(Node *n) { return motion::leaveWithin(*n, [n] { release(*n); }); }
-double VeinOverExitLeft(Node *n) { return motion::exitLeft(*n); }
-void VeinOverOnBackdrop(void (*f)(Node *, float)) { motion::onBackdrop([f](Node &n, float share) { f(&n, share); }); }
 
 }
 #pragma clang diagnostic pop

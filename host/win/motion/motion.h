@@ -1,6 +1,6 @@
-// Motion for the other parts: how a change travels, a number that moves, exits, and scroll views by their id.
-// Nodes that `View.motion`, `presence`, `drive` or `shared_element` speak of move by themselves: a part calls
-// `Node::setFrame`, and draws. All of it is for the main thread. Times are milliseconds of `now()`.
+// Motion for the parts that are C++ still: how a change travels, a number that moves, and scroll views by their id. Nodes that
+// `View.motion`, `presence`, `drive` or `shared_element` speak of move by themselves (motion.blood): a part calls `Node::setFrame`,
+// and draws. All of it is for the main thread. Times are milliseconds of `now()`.
 #pragma once
 #include "../host.h"
 #include <algorithm>
@@ -14,6 +14,7 @@ double VeinNumberAt(const void *number, double ms);
 double VeinNumberSpeed(const void *number, double ms);
 void VeinNumberGo(void *number, double value, const void *way, double ms);
 vein::Node *VeinScrollNamed(uint64_t id); // motion/drive.blood
+bool VeinFrameWay(vein::Node *n, void *way); // motion/motion.blood
 }
 
 namespace vein::motion {
@@ -76,22 +77,6 @@ private:
 };
 static_assert(sizeof(Way) == 56 && sizeof(Clock) == 72 && sizeof(Number) == 104, "motion/clock.blood reads these by their layout");
 
-/// The exit of `n` by its presence, once Blood removed it: it moves itself, not a picture of it, takes no press, and
-/// hides when it is done. Then `done` is called, once, on a frame; never when it is destroyed before. False when it has
-/// no exit, and then `done` is not called. Every node does this by itself in `Node::leaves`; a kind that overrides
-/// `leaves` calls this or `leaveWithin`:
-///     bool leaves() override { return motion::leaveWithin(*this, [this] { release(*this); }); }
-bool leave(Node &n, std::function<void()> done);
-/// The same for what holds others, as an overlay does: its own exit, or else those of the nodes in it, together.
-/// `done` comes after the last.
-bool leaveWithin(Node &n, std::function<void()> done);
-/// How many milliseconds the exit that runs in `n` or in the nodes in it still takes: to fade a shadow or a backdrop
-/// along with it.
-double exitLeft(Node &n);
-
-/// Told how much of the backdrop of the overlay `n` is in should show, 0 to 1, as a drive of `n` goes (facet 412). Set
-/// by the overlays.
-void onBackdrop(std::function<void(Node &n, float share)> fn);
 /// Whether a node comes and goes through a shader now, and so without its presence. Set by the effects.
 void onPasses(std::function<bool(Node &n)> fn);
 
@@ -100,13 +85,7 @@ inline Node *scrollNamed(uint64_t id) { return VeinScrollNamed(id); }
 /// Follows a drag of `n` along x or y without taking it from who has it, as facet 15 does: how far the pointer is from
 /// where the drag began, then `released`.
 Stop onDragged(Node &n, bool across, std::function<void(float by, bool released)> fn);
-/// The pointer as drags follow it. The core tells the mouse's; fingers and pens tell theirs. `under` is the node a
-/// press meets, for P_DOWN alone.
-void pointer(Window &w, uint32_t phase, Point at, Node *under);
-
-/// Whether a point of its window is on the node where it is drawn right now, not only where it belongs.
-bool shownAt(const Node &n, Point inWindow);
 /// The motion the frame of `n` travels with, for what a part draws in it by its size. False when it is there at once.
-bool frameWay(Node &n, Way &out);
+inline bool frameWay(Node &n, Way &out) { return VeinFrameWay(&n, &out); }
 
 }
