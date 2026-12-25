@@ -268,7 +268,7 @@ example of what exactly happens.
 | 8 | Touch, pen and list gestures | `touch/*` | pointer, lists, direction |
 | 9 | Files and dialogs | `system/files*`, `system/dialogs*`, `system/watch.cpp` | system, places, desktop |
 | 10 | Network | `system/http.cpp`, `socket.cpp`, `tcp.cpp`, `network.cpp` | system, translations |
-| 11 | The app on the desktop | `desktop/*`, `system/settings*`, `notices.cpp`, `device.cpp`, `cookies.cpp` | desktop, system |
+| 11 | The app on the desktop | `desktop/*`, `system/settings*`, `notices.cpp`, `device.cpp`, `cookies.blood` | desktop, system |
 | 12 | Web, video, sound, recording | `media/*`, `media/use/*` | media, mobile, system |
 | 13 | Controls with the system's look | `controls/*` | controls, pickers |
 | 14 | Navigation with the system's look | `nav/*` | navigation, layouts |
@@ -528,7 +528,7 @@ session with its cookies and the user's proxies, follows redirects, and saves in
 
 What differs from the Mac, or is left out:
 
-- **Cookies** are the host's own (`system/cookies.cpp`), as WinHTTP's end with the app. They go along with requests, their redirections and
+- **Cookies** are the host's own (`system/cookies.blood`), as WinHTTP's end with the app. They go along with requests, their redirections and
   WebSockets, before them what the app writes into `Cookie` itself. Those with an end that lies ahead are kept between starts, sealed for the user,
   for 400 days at most. Which domains are public (`co.uk`) is what Windows knows of them. Of two copies that run at once the last
   one to write is kept.

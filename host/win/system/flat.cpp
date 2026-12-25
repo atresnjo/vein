@@ -16,4 +16,10 @@ extern "C" plain::Reader VeinReadFile(const char *path, uint64_t n, bool *there)
 }
 extern "C" bool VeinWriteFile(const char *path, uint64_t n, const char *bytes, uint64_t size) { return sys::writeFile(wide({path, n}), {bytes, size}); }
 extern "C" void VeinDisk(void (*f)(uint64_t), uint64_t data) { sys::disk().run([=] { f(data); }); }
+
+// network: cookies.blood
+static plain::Reader lendSome(const std::optional<std::string> &s) { return s ? lend(*s) : plain::Reader{}; }
+static std::string_view bytesOf(const uint8_t *b, uint64_t n) { return {reinterpret_cast<const char *>(b), n}; }
+extern "C" plain::Reader VeinSealed(const uint8_t *b, uint64_t size) { return lendSome(sys::sealed(bytesOf(b, size))); }
+extern "C" plain::Reader VeinUnsealed(const uint8_t *b, uint64_t size) { return lendSome(sys::unsealed(bytesOf(b, size))); }
 }
