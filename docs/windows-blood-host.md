@@ -8,6 +8,9 @@ new one. [blood-host.md](blood-host.md) tells the same of the Mac and iOS; what 
 
 **Changed since the first draft:**
 
+- **An interface between Blood and Blood is a trait in Blood**, not a class in a header: see "An interface of the host's own". The `blood.h` of controls,
+  drop, media, overlay and system, and `blood_edit.h`, `blood_fonts.h` and `blood_input.h` of text are gone. `host.TakesCalls` and the others are
+  as they were.
 - **An object released before its state is stored is refused** by the build and `bin/vein host`: see "A state holds objects". New for it: `host.handed(o)`, for
   a function that gives back a state with an object it made.
 - `win/api/list` has all that the C++ uses today; its first lines tell how to write a name. Add one on the line of its kind.
@@ -45,7 +48,7 @@ new one. [blood-host.md](blood-host.md) tells the same of the Mac and iOS; what 
 - **The clipboard and dragging out are Blood**: `host.win.drop.board` and `host.win.drop.carry`; docs/windows.md, section 7, tells which
   function is for what. `VeinBoard…`, `VeinHeld…`, `VeinCarryText`, `VeinDropTakes`, `VeinDropFilesWanted`, `VeinKeepPicture`,
   `VeinRichCopy`, `VeinMediaCarried`, `VeinClipboard` and `VeinSetClipboard` are not in `host.C` any more. `TakesCalls` is in
-  `drop/blood.h` and has a fourth method, `carried`, in place of the function that `VeinCarryText` got: whoever has `TakesCalls` gives it.
+  `drop/drop.blood` and has a fourth method, `carried`, in place of the function that `VeinCarryText` got: whoever has `TakesCalls` gives it.
 - **The conversation with the app is Blood**: `host.win.core.loop` has `event`, `at`, `put_away`, `tell`, `environment_changed`, `start`, `use_code`
   and the rest of what `loop.cpp` was. `host.at`, `host.emit`, `host.reply`, `host.on_facet` and the others are as they were. The hooks for
   `exec`, `pickFolder`, `copy`, `watch`, `round`, `coming` and `settled` are its own now, only as `VeinHook…`: `hooks()` has them no more.
@@ -69,14 +72,14 @@ new one. [blood-host.md](blood-host.md) tells the same of the Mac and iOS; what 
 | `host/win/**/*.blood` | the host's own code, namespace by its path: `host/win/drop/drop.blood` is `host.win.drop.drop` |
 | `host/win/<part>/use/NAME.blood`, `NAME_….blood` | the same, only in apps that name `NAME` in `USES`; what is C++ of it still is `NAME_….cpp` beside |
 | `host/win/blood.blood` | what is the same for all of it: `host.win.All`, `host.later`, `host.work` |
-| `host/win/api.blood` | the host's C++ as Blood sees it: `host.C`, structs. **Generated** from `host/win/host.h` and each `blood.h` |
+| `host/win/api.blood` | the host's C++ as Blood sees it: `host.C`, structs. **Generated** from `host/win/host.h` and each `blood.h`, and from the traits in `host/win` whose names end in `Calls` |
 | `host/win/blood.h`, `host/win/<part>/blood.h` | what Blood uses of the C++: functions named `Vein…`, written in a `flat.cpp` beside. Each part has its own |
 | `host/win/node.blood` | nodes, windows, drawing: `host.Node`, `host.Window`, `host.Draw`, `host.Reader`, `host.Point` |
 
 | Command | |
 |---|---|
 | `bin/vein host` | checks all Blood of the host, for Windows too. Run it all the time |
-| `tools/windows/bind` | after a change of `win/api/list`, `host/win/host.h` or a `blood.h` |
+| `tools/windows/bind` | after a change of `win/api/list`, `host/win/host.h` or a `blood.h`, or of a trait whose name ends in `Calls` |
 | `tools/windows/bind --check` | whether the generated files are what the headers say |
 | `bin/vein build gallery --windows`, `--windows --x64` | finds what the check does not: a C symbol that is missing |
 
@@ -573,6 +576,32 @@ fn about(me: host.SpeaksCalls, mut says: host.Says, texts: host.About) needs { h
 **A decoration** is an object with `host.DecorCalls`, `win.like(t, host.C.VeinPlainDecor())`, put on any node by a name:
 `n.decorate(GLOW, "host.win.draw.glow")`, then `GLOW.edit(n.decor("host.win.draw.glow"), …)`, and `n.undecorate("host.win.draw.glow")`.
 
+## An interface of the host's own
+
+What one part asks of another is an interface when many can answer it: who hears the color panel, what a control does. It is declared once, in
+the file that calls it:
+
+```blood
+/// Who hears the color panel or the font panel.
+// id 6b1f0a52-3c1e-4d0c-9a51-7d1be5a10091
+pub trait PanelCalls {
+    fn color(argb: u32)
+    fn font(family: [u8], size: f32)
+    fn closed()
+}
+```
+
+After a change of it run `tools/windows/bind`. It writes `host.PanelCalls`, to call one, and `host.PanelCalls_on`, to make one, as for the interfaces
+of Windows. The trait itself is only the declaration: nothing implements or names it.
+
+- The name ends in `Calls`, and each method is one line. The `id` is any that no other has: `uuidgen`, in small letters.
+- Types are written with their namespace, `host.Node`, `win.RECT`. A list is given as `[u8]`.
+- A struct that comes back is `mut out: host.Rect`; no method returns one. One that goes in as `p: host.Press` goes by its address, as
+  `move p: host.Point` whole, and who makes the object writes `move` there too.
+- A struct for it is Blood as well: `@derive(Copy) @repr(C) pub struct …` below a second `namespace host` at the end of the file, as in
+  `text/input.blood`.
+- The order of the methods is the order in the table. All sides are built together, so it may change.
+
 ## Classes that C++ elsewhere builds on
 
 A class that other parts derive from can move before they do. Its **header stays**, as thin C++ with the same names, so none of them
@@ -587,7 +616,7 @@ changes. Two things go through it: what they call, and what they override.
 ### Both in one
 
 `text::Editor` keeps the text and the selection, and asks the class that shows them where things are. First an interface for what is
-overridden, in the part's `blood.h`:
+overridden, in the part's `blood.h`, as C++ is on one side of it. Between Blood and Blood it is a trait instead:
 
 ```cpp
 MIDL_INTERFACE("…a GUID of its own…") EditorCalls : public IUnknown {
@@ -727,7 +756,7 @@ So never keep the offset of a field, or a `Node *` as something else than a `hos
 
 `host/win/drop` shows it whole: `drop.blood` is a window procedure and an object that Windows calls, `promised.blood` reads what other apps
 give and works on a thread of its own, `board.blood` is the clipboard, `formats.blood` what of it needs no Windows and has tests on any
-computer. `blood.h` has the interface that nodes of other parts give, from which `tools/windows/bind` makes `host.TakesCalls`.
+computer. `drop.blood` declares the interface that nodes of other parts give, from which `tools/windows/bind` makes `host.TakesCalls`.
 
 1. Create `X.blood` beside `X.cpp`, with the same functions. Everything of the C++ host it calls is in `host.C` or a method of
    `host.Node`; add what is missing to the part's `blood.h`, and its body to `flat.cpp` beside it. Structs that cross by value are
