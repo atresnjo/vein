@@ -1,6 +1,7 @@
-/// The performance monitor as numbers: rings of the last frames and rounds, what the main thread worked, the readings
-/// of each half second (frames per second, percentiles, dropped frames, the processor's share), what it tells and logs,
-/// and the look of its panel. Times are milliseconds on the clock of `now()`.
+/// The performance monitor: what frames cost while the app runs. All that measures runs only while it is on. A frame is a
+/// turn of the frame clock in which a window drew something new; its cost is what the main thread worked since the turn before.
+/// The panel at the top right of the window in front is the host's own, and is not counted itself. Times are milliseconds on
+/// the clock of `host.now()`. core.h calls it through `Working` and `windowDrew`.
 namespace host.win.core.monitor
 
 pub const OFF: u32 = 0
@@ -15,9 +16,9 @@ pub const ON_MONITOR: u32 = 6950
 pub const WARM: u32 = 4
 
 /// The last numbers, the oldest first.
-pub struct Ring { pub count: u32 = 0, pub next: u32 = 0, pub v: [f64; 120] = [0f64; 120] }
+pub struct Ring { pub count: u32 = 0, pub next: u32 = 0, pub v: Vec<f64> = [] }
 pub fn Ring.add(mut r: Ring, n: f64) {
-    r.v[r.next.to_u64()] = n
+    if r.v.len() < FRAMES.to_u64() { r.v.push(n) } else { r.v[r.next.to_u64()] = n }
     r.next = (r.next + 1) % FRAMES
     if r.count < FRAMES { r.count += 1 }
 }
@@ -238,3 +239,303 @@ pub fn bar(i: u64, count: u64, ms: f64, refresh: f64, x: f32, w: f32) -> (f32, f
     let h = (ms / refresh).to_f32() * BARS / 2.0
     (x + (FRAMES.to_u64() - count + i).to_f32() * step, step - 0.5, if h < 1.0 { 1.0 } else if h > BARS { BARS } else { h })
 }
+
+// ---- What runs it, on the UI thread
+
+/// Where the meter lies, on the heap: it is too large to copy in and out of a state at each message.
+@derive(Copy) struct Held { meter: host.win.code.kept.Kept<fn(Meter) -> ()> }
+const METER: win.Fixed<Held> = win.fixed("host.win.core.monitor.meter")
+/// Who listens, the frame ticket and the timer, and the panel over the window `over` with the node `face` in it. The windows
+/// keep nothing alive: the panel goes when `over` closes.
+@derive(Copy) struct Shows { hearing: win.List<u32>, ticket: u64, timer: u64, panel: host.Window, over: host.Window, face: host.Ref, size: host.Size }
+const SHOWS: win.Fixed<Shows> = win.fixed("host.win.core.monitor.shows")
+
+/// What the panel draws and says of the last readings, and its words laid out.
+@derive(Copy) struct Face { text: win.Strong<win.IDWriteTextLayout>, pill: bool, fps: f64, hz: f64, p95: f64, count: u64, frames: [f64; 120] }
+const FACE: win.Kind<Face> = win.kind("host.win.core.monitor.face")
+
+@derive(Copy) struct Asked { request: u32, mode: u32 }
+
+pub fn load() needs { host.win.All, std.Unsafe } {
+    FACE.begin()
+    let t: host.NodeCalls = FACE.face()
+    host.NodeCalls_on.draw(t, { me, n, d => draw(me, n, d) })
+    host.NodeCalls_on.hits(t, { _, n, move p => hits(n, p) })
+    host.NodeCalls_on.press(t, { _, n, p => press(n, p) })
+    win.like(t, host.plain())
+    let s: host.SpeaksCalls = FACE.face()
+    host.SpeaksCalls_on.axAbout(s, { me, _, _, mut says, texts => about(me, mut says, texts) })
+    host.SpeaksCalls_on.axPress(s, { me, _, _ => turn(me) })
+    win.like(s, host.C.VeinPlainSpeaks())
+    FACE.done()
+
+    host.on_call("monitor", { request, move args => asked(request, args) })
+    host.on_source("monitor", { slot, move _ => listen(slot) }, { slot => unlisten(slot) })
+    host.C.VeinHookRound({ move _, blood, apply, bytes => heard(blood, apply, bytes) })
+    host.C.VeinHookClosing({ w => closing(w) })
+    host.C.VeinHookMessage({ w, message, _, _, mut _ => moved(w, message) })
+    host.at_launch({ => launched() })
+}
+
+// ---- Measuring
+
+/// Where the meter lies, made the first time it is asked for. The UI thread alone uses it.
+fn meter() -> host.win.code.kept.Kept<fn(Meter) -> ()> needs { host.win.All, std.Unsafe } {
+    let k = METER.get().meter
+    if !k.empty() { return k }
+    let made = host.win.code.kept.of(Meter {})
+    METER.set(Held { meter: made })
+    made
+}
+/// How it shows now.
+fn current() -> u32 needs { host.win.All, std.Unsafe } { meter().read({ m => m.mode }) }
+
+fn begin(loop_: bool) -> bool needs { host.win.All, std.Unsafe } {
+    let t = host.now()
+    meter().edit({ mut m => m.begin(t, loop_) })
+}
+fn end() needs { host.win.All, std.Unsafe } {
+    let t = host.now()
+    meter().edit({ mut m => m.end(t) })
+}
+fn drew(w: host.Window) needs { host.win.All, std.Unsafe } {
+    if w != SHOWS.get().panel { meter().edit({ mut m => m.shown() }) }
+}
+/// The processor's time of the process so far.
+fn cpu_time() -> f64 needs { host.win.All, std.Unsafe } {
+    let (made, ended, kernel, user) = (win.FILETIME {}, win.FILETIME {}, win.FILETIME {}, win.FILETIME {})
+    if win.GetProcessTimes(win.GetCurrentProcess(), mut made, mut ended, mut kernel, mut user) == 0 { return 0.0 }
+    ms(kernel) + ms(user)
+}
+fn ms(f: win.FILETIME) -> f64 { ((f.dwHighDateTime.to_u64() << 32) | f.dwLowDateTime.to_u64()).to_f64() / 10000.0 }
+fn turned() -> bool needs { host.win.All, std.Unsafe } {
+    let t = host.now()
+    meter().edit({ mut m => m.turned(t) })
+    true
+}
+fn heard(blood: u64, apply: u64, bytes: u64) needs { host.win.All, std.Unsafe } {
+    let t = host.now()
+    meter().edit({ mut m => m.heard(t, blood, apply, bytes) })
+}
+fn reading() -> Readings needs { host.win.All, std.Unsafe } {
+    let (t, memory, views) = (host.now(), host.C.VeinFootprint(), host.C.VeinNodeCount())
+    meter().read({ m => m.read(t, memory, views) })
+}
+
+// ---- The panel, at the top right of the window in front
+
+fn ink(c: host.win.core.shape.Ink) -> win.D2D1_COLOR_F { win.D2D1_COLOR_F { r: c.r, g: c.g, b: c.b, a: c.a } }
+
+/// The words of the pill or the panel, laid out; none when DirectWrite made none.
+fn laid(s: str, pill: bool) -> win.Own<win.IDWriteTextLayout> needs { host.win.All, std.Unsafe } {
+    let dwrite = host.gfx().dwrite
+    let text = win.none<win.IDWriteTextLayout>()
+    let font = win.none<win.IDWriteTextFormat>()
+    let weight = if pill { win.DWRITE_FONT_WEIGHT_BOLD } else { win.DWRITE_FONT_WEIGHT_NORMAL }
+    let _ = dwrite.CreateTextFormat(win.w("Consolas"), win.IDWriteFontCollection { raw: 0 }, weight, win.DWRITE_FONT_STYLE_NORMAL,
+        win.DWRITE_FONT_STRETCH_NORMAL, if pill { 13.0 } else { 11.5 }, win.w(""), mut font)
+    defer font.release()
+    if font.empty() { return text }
+    let units = win.w(s)
+    let _ = dwrite.CreateTextLayout(units.units(), units.len().to_u32(), font.it(), 2000.0, 2000.0, mut text)
+    text
+}
+
+/// Takes the readings into the face `n`, and answers the size they need.
+fn take(n: host.Node, r: Readings, pill: bool) -> host.Size needs { host.win.All, std.Unsafe } {
+    let text = laid(if pill { rate(r) } else { lines(r) }, pill)
+    defer text.release()
+    let m = win.DWRITE_TEXT_METRICS {}
+    if !text.empty() { let _ = text.it().GetMetrics(mut m) }
+    let (w, h, corner) = size(m.widthIncludingTrailingWhitespace.ceil(), m.height.ceil(), pill)
+    let frames = [0f64; 120]
+    let count = r.frames.len()
+    for i in 0..count { frames[i] = r.frames[i] }
+    let (fps, hz, p95) = (r.fps, r.hz, r.main.p95)
+    let layout = text.it()
+    FACE.edit(n.calls(), { mut f => f.text = win.strong(layout); f.pill = pill; f.fps = fps; f.hz = hz; f.p95 = p95; f.count = count; f.frames = frames })
+    n.set_corners([corner, corner, corner, corner])
+    n.redraw()
+    host.Size { w, h }
+}
+
+fn draw(me: host.NodeCalls, n: host.Node, d: host.Draw) needs { host.win.All, std.Unsafe } {
+    let f = FACE.state(me)
+    let dc = d.dc()
+    let shape = n.outline(0.0)
+    defer shape.release()
+    if !shape.empty() { dc.FillGeometry(shape.it(), host.brush(win.D2D1_COLOR_F { r: 0.07, g: 0.07, b: 0.08, a: 0.86 }), win.ID2D1Brush { raw: 0 }) }
+    let each = refresh(f.hz)
+    let text = f.text.get()
+    if text.raw != 0 {
+        let at = if f.pill { win.D2D1_POINT_2F { x: 10.0, y: 4.0 } } else { win.D2D1_POINT_2F { x: PAD, y: PAD } }
+        let color = if f.pill { ink(tone(f.p95, each)) } else { win.D2D1_COLOR_F { r: 0.92, g: 0.93, b: 0.95, a: 1.0 } }
+        dc.DrawTextLayout(at, text, host.brush(color), 0)
+    }
+    if f.pill { return }
+    // The last frames' work, the newest at the right, on twice a refresh; the line is one.
+    let all = n.drawn()
+    let g = host.Rect { x: PAD, y: all.h - PAD - BARS, w: all.w - PAD * 2.0, h: BARS }
+    dc.FillRectangle(g.d2d(), host.brush(win.D2D1_COLOR_F { r: 1.0, g: 1.0, b: 1.0, a: 0.08 }))
+    let bottom = g.y + g.h
+    for i in 0..f.count {
+        let (x, w, h) = bar(i, f.count, f.frames[i], each, g.x, g.w)
+        dc.FillRectangle(win.D2D1_RECT_F { left: x, top: bottom - h, right: x + w, bottom }, host.brush(ink(tone(f.frames[i], each))))
+    }
+    let middle = g.y + g.h / 2.0
+    dc.FillRectangle(win.D2D1_RECT_F { left: g.x, top: middle, right: g.x + g.w, bottom: middle + 1.0 }, host.brush(win.D2D1_COLOR_F { r: 1.0, g: 1.0, b: 1.0, a: 0.45 }))
+}
+fn hits(n: host.Node, p: host.Point) -> bool needs { std.Unsafe } {
+    let f = n.frame()
+    host.Rect { x: 0.0, y: 0.0, w: f.w, h: f.h }.contains(p)
+}
+fn press(n: host.Node, p: host.Press) -> bool needs { host.win.All, std.Unsafe } {
+    if p.phase == host.P_UP && hits(n, p.at) { host.soon({ => flip() }) }
+    p.phase == host.P_DOWN
+}
+/// From the pill to the panel and back, while it shows.
+fn flip() needs { host.win.All, std.Unsafe } {
+    let mode = current()
+    if mode >= PILL { set_mode(if mode == PILL { PANEL } else { PILL }) }
+}
+fn turn(me: host.SpeaksCalls) -> bool needs { host.win.All, std.Unsafe } {
+    set_mode(if FACE.state(me).pill { PANEL } else { PILL })
+    true
+}
+fn about(me: host.SpeaksCalls, mut says: host.Says, texts: host.About) needs { host.win.All, std.Unsafe } {
+    let f = FACE.state(me)
+    says.role = host.R_BUTTON
+    says.presses = true
+    texts.say(host.ABOUT_NAME, "Performance monitor")
+    texts.say(host.ABOUT_VALUE, rate(Readings { fps: f.fps }))
+}
+
+fn close() needs { host.win.All, std.Unsafe } {
+    let was = SHOWS.get()
+    if was.panel.empty() { return }
+    SHOWS.edit({ mut s => s.panel = host.Window { raw: 0 }; s.over = host.Window { raw: 0 }; s.face = host.Ref { slot: 0, id: 0 } })
+    let face = was.face.get()
+    if !face.empty() { host.C.VeinPutAway(face) }
+    host.C.VeinClosePanel(was.panel)
+}
+fn place() needs { host.win.All, std.Unsafe } {
+    let s = SHOWS.get()
+    if s.panel.empty() { return }
+    if !s.over.open() { host.C.VeinHidePanel(s.panel); return }
+    let k = s.over.scale()
+    let corner = s.over.screen(host.Point { x: s.over.size().w - s.size.w - 10.0, y: host.C.VeinWindowTitleBar(s.over) + 10.0 })
+    let to = win.RECT { left: corner.x, top: corner.y, right: corner.x + (s.size.w * k).ceil().to_i32(), bottom: corner.y + (s.size.h * k).ceil().to_i32() }
+    host.C.VeinPlacePanel(s.panel, to, k)
+}
+fn show(r: Readings) needs { host.win.All, std.Unsafe } {
+    let w = host.front()
+    let mode = current()
+    if mode < PILL || host.C.VeinScripted() || w.empty() { close(); return }
+    if SHOWS.get().over != w { close() }
+    if SHOWS.get().panel.empty() {
+        SHOWS.edit({ mut s => s.over = w })
+        let panel = host.C.VeinOpenPanel(w, false, false)
+        SHOWS.edit({ mut s => s.panel = panel })
+        let n = host.made(FACE)
+        n.set_corners([8.0, 8.0, 8.0, 8.0])
+        n.set_smooth(false)
+        host.C.VeinPutIn(n, panel.root())
+        // A press finds it by its slot.
+        host.C.VeinSeat(n)
+        let face = n.keep()
+        SHOWS.edit({ mut s => s.face = face })
+    }
+    let n = SHOWS.get().face.get()
+    if n.empty() { return }
+    let size = take(n, r, mode == PILL)
+    SHOWS.edit({ mut s => s.size = size })
+    host.its().setFrame(n, host.Rect { x: 0.0, y: 0.0, w: size.w, h: size.h }, false)
+    place()
+}
+fn closing(w: host.Window) needs { host.win.All, std.Unsafe } { if w == SHOWS.get().over { close() } }
+fn moved(w: host.Window, message: u32) -> bool needs { host.win.All, std.Unsafe } {
+    // After the message, when the window has its new size.
+    if w == SHOWS.get().over && (message == win.WM_WINDOWPOSCHANGED || message == win.WM_SHOWWINDOW) { host.soon({ => place() }) }
+    false
+}
+
+// ---- On and off
+
+fn report(r: Option<Readings>) needs { host.win.All, std.Unsafe } {
+    let list = SHOWS.get().hearing
+    if list.len() == 0 { return }
+    let all: Vec<u32> = Vec.new()
+    for i in 0..list.len() { all.push(list.get(i)) }
+    let body = told(current(), r)
+    for slot in all { host.emit(slot, ON_MONITOR, 0.0, body.view_of()) }
+}
+fn beat() needs { host.win.All, std.Unsafe } {
+    let (t, hz, cpu) = (host.now(), host.C.VeinRefreshes(), cpu_time())
+    let second = meter().edit({ mut m => m.beat(t, hz, cpu) })
+    let r = reading()
+    show(r)
+    if !second { return }
+    host.log(line(r))
+    report(.Some(r))
+}
+fn set_mode(wanted: u32) needs { host.win.All, std.Unsafe } {
+    let mode = if wanted < PANEL { wanted } else { PANEL }
+    let was = current()
+    if mode == was { return }
+    meter().edit({ mut m => m.mode = mode })
+    if mode == OFF {
+        let s = SHOWS.get()
+        host.stop_frames(s.ticket)
+        host.cancel(s.timer)
+        SHOWS.edit({ mut s => s.ticket = 0; s.timer = 0 })
+        meter().edit({ mut m => m.since = 0.0 })
+        close()
+        report(.None)
+        return
+    }
+    if was == OFF {
+        let (hz, cpu, t) = (host.C.VeinRefreshes(), cpu_time(), host.now())
+        meter().edit({ mut m => m.start(t, hz, cpu) })
+        // The clock runs on while it measures: its turns close the frames.
+        let ticket = host.frames(0u32, { _, _ => turned() })
+        let timer = host.every(0.5, 0u32, { _ => beat() })
+        SHOWS.edit({ mut s => s.ticket = ticket; s.timer = timer })
+    }
+    let r = reading()
+    show(r)
+    if meter().read({ m => m.beats }) > 1 { report(.Some(r)) } else { report(.None) }
+}
+
+fn asked(request: u32, args: host.Reader) needs { host.win.All, std.Unsafe } {
+    let r = args
+    let mode = r.u32()
+    host.later(Asked { request, mode }, { a => carried(a) })
+}
+fn carried(a: Asked) needs { host.win.All, std.Unsafe } {
+    set_mode(a.mode)
+    host.reply(a.request, 0, [])
+}
+fn listen(slot: u32) -> u32 needs { host.win.All, std.Unsafe } {
+    SHOWS.edit({ mut s => s.hearing.push(slot) })
+    host.emit(slot, ON_MONITOR, 0.0, told(current(), .None).view_of())
+    slot
+}
+fn unlisten(slot: u32) needs { host.win.All, std.Unsafe } {
+    let list = SHOWS.get().hearing
+    let i = list.len()
+    while i > 0 {
+        i -= 1
+        if list.get(i) == slot { list.remove(i) }
+    }
+}
+fn launched() -> bool needs { host.win.All, std.Unsafe } {
+    let fps = host.C.VeinVariable(host.of("VEIN_FPS")).rest()
+    let mode = mode(fps, win.text(win.GetCommandLineW()).contains(" --fps"))
+    // Once the loop runs, and with it the first window is there.
+    if mode != OFF { host.later(mode, { m => set_mode(m) }) }
+    true
+}
+
+@export("VeinMonitorBegin") pub fn c_begin(loop_: bool) -> bool { provide { std.Unsafe } { provide { host.win.All } { begin(loop_) } } }
+@export("VeinMonitorEnd") pub fn c_end() { provide { std.Unsafe } { provide { host.win.All } { end() } } }
+@export("VeinMonitorDrew") pub fn c_drew(w: host.Window) { provide { std.Unsafe } { provide { host.win.All } { drew(w) } } }
