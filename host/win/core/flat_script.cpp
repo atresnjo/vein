@@ -26,24 +26,6 @@ bool VeinScriptVerb(const uint8_t *words, uint64_t length) {
     return true;
 }
 
-const access::About *VeinAboutOf(Node *n) { static access::About a; a = access::aboutOf(n); return &a; }
-plain::Reader VeinPieces(Node *n, uint32_t part) {
-    Bytes b;
-    access::Speaks *s = access::speaker(n);
-    const auto all = s ? s->axPieces(part) : std::vector<access::Piece>();
-    b.u32(uint32_t(all.size()));
-    for (const access::Piece &p : all) { b.u32(p.part); b.u32(uint32_t(uint64_t(p.node))); b.u32(uint32_t(uint64_t(p.node) >> 32)); }
-    return lent(b);
-}
-
-plain::Reader VeinWordsSlice(access::Words *w, uint32_t at, uint32_t length) { return lend(narrow(w->slice({at, length}))); }
-plain::Reader VeinWordsRects(access::Words *w, uint32_t at, uint32_t length) {
-    Bytes b;
-    const auto all = w->rects({at, length});
-    b.u32(uint32_t(all.size()));
-    for (const Rect &r : all) { b.f32(r.x); b.f32(r.y); b.f32(r.w); b.f32(r.h); }
-    return lent(b);
-}
 plain::Reader VeinWordsType(access::Words *w, uint32_t at) {
     access::Type y;
     const access::Range r = w->type(at, y);
@@ -55,7 +37,6 @@ plain::Reader VeinWordsType(access::Words *w, uint32_t at) {
     b.u32(y.heading); b.str(y.link);
     return lent(b);
 }
-plain::Reader VeinOutlineOf(Window *w) { return lend(access::outlineOf(*w)); }
 
 }
 }

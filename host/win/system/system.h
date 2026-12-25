@@ -1,6 +1,5 @@
-// What the files of this folder share: outcomes, more fields, words, the queue of file work, states and mail. common.cpp
-// has them, but for what Windows says of the program, of errors and of names, the owner of dialogs and the mail itself, which
-// are in common.blood and seen here through thin lines; files.blood has files and their places.
+// What the C++ that is left takes of system: the program, what an error is, a name nobody has, and files. The Blood of
+// common.blood and files.blood has them; these are thin lines over its exports.
 #pragma once
 #include <winsock2.h>
 #include <ws2tcpip.h>
@@ -18,19 +17,24 @@
 
 namespace vein {
 
-namespace sys {
-
-// ---- common.blood, for the C++ of this folder and of others. Any thread, but mail on the main one.
+struct OutText; // a std::string, as ../blood.h has it
 
 extern "C" {
+// common.blood. Any thread.
 uint64_t VeinProgram(wchar_t *room, uint64_t size);
 int32_t VeinFailure(uint32_t error, std::string *words);
 void VeinNameNobodyHas(std::string *name);
-HWND VeinDialogOwner();
-void VeinMail(const char *name, uint64_t length, const char *body, uint64_t size);
+// files.blood. A text goes in as UTF-8; each answers what went wrong, or 0.
+uint32_t VeinFilesMade(const char *path, uint64_t length);
+uint32_t VeinFilesRead(const char *path, uint64_t length, OutText *out);
+uint32_t VeinFilesSaved(const char *path, uint64_t length, const uint8_t *bytes, uint64_t size);
 }
 
-/// The app's .exe, and the folder it lies in.
+namespace sys {
+
+// ---- The program
+
+/// The app's .exe.
 inline const std::wstring &program() {
     static const auto &path = *new std::wstring([] {
         std::wstring s(MAX_PATH, 0);
@@ -42,7 +46,6 @@ inline const std::wstring &program() {
     }());
     return path;
 }
-const std::wstring &programFolder();
 
 // ---- Outcomes
 
@@ -53,109 +56,13 @@ struct Failure { int32_t outcome = FAILED; std::string words; };
 inline Failure failure(DWORD error) { Failure f; f.outcome = VeinFailure(error, &f.words); return f; }
 inline Failure failureNow() { return failure(GetLastError()); }
 
-/// `reply` from any thread.
-void answer(uint32_t request, int32_t status, std::string body = {});
-inline void answer(uint32_t request, const Failure &f) { answer(request, f.outcome, f.words); }
-/// `DONE` when `error` is `ERROR_SUCCESS`.
-inline void answerError(uint32_t request, DWORD error) { answer(request, failure(error)); }
-
-// ---- Fields and words
-
-using Pairs = std::vector<std::pair<std::string, std::string>>;
-uint64_t take64(Reader &r);
-std::vector<std::string> takeList(Reader &r);
-Pairs takePairs(Reader &r);
-void put64(Bytes &b, uint64_t n);
-
-/// ASCII letters without their case.
-std::string lower(std::string_view s);
-bool same(std::string_view a, std::string_view b);
-std::string joined(const std::vector<std::string> &all, std::string_view between);
 /// Random, for a name nothing else has.
 inline std::wstring uniqueName() { std::string s; VeinNameNobodyHas(&s); return wide(s); }
-/// What Windows' functions that fill a buffer give: `fill` gets room and its size, and says how much there is or is needed.
-std::wstring filled(const std::function<DWORD(wchar_t *room, DWORD size)> &fill);
-
-// ---- Threads
 
 struct Closes { void operator()(HANDLE h) const { if (h && h != INVALID_HANDLE_VALUE) CloseHandle(h); } };
 using Handle = std::unique_ptr<void, Closes>;
-struct CoFrees { void operator()(void *p) const { CoTaskMemFree(p); } };
-using CoString = std::unique_ptr<wchar_t, CoFrees>;
-/// COM on a thread of our own, for as long as it lives.
-struct Apartment {
-    HRESULT got;
-    explicit Apartment(DWORD how = COINIT_APARTMENTTHREADED) : got(CoInitializeEx(nullptr, how | COINIT_DISABLE_OLE1DDE)) {}
-    ~Apartment() { if (SUCCEEDED(got)) CoUninitialize(); }
-    Apartment(const Apartment &) = delete;
-};
 
-bool onMain();
-/// A timer that ends with what holds it.
-class Later {
-public:
-    Later() = default;
-    Later(uint32_t ms, std::function<void()> then) : held(std::make_shared<bool>(true)) {
-        after(ms, [weak = std::weak_ptr<bool>(held), then = std::move(then)] { if (auto on = weak.lock(); on && std::exchange(*on, false)) then(); });
-    }
-    void stop() { held.reset(); }
-    bool on() const { return held && *held; }
-private:
-    std::shared_ptr<bool> held;
-};
-
-/// Work off the main thread, one after the other. The app does not end before it is done.
-class Queue {
-public:
-    Queue();
-    void run(std::function<void()> work);
-    void finish();
-private:
-    struct Inside;
-    std::shared_ptr<Inside> inside;
-};
-/// File work.
-Queue &disk();
-/// Runs `work` on a thread of Windows' pool, in no order.
-void aside(std::function<void()> work);
-
-/// A window nobody sees, which hears what Windows tells every window, and what is sent to this app.
-HWND ear();
-/// Answers `message` when it reaches the ear. Several may hear one; the last answer counts.
-using Heard = std::function<std::optional<LRESULT>(WPARAM, LPARAM)>;
-void onMessage(UINT message, Heard heard);
-
-// ---- States and mail
-
-/// Something that is, and changes: a call to `name` answers what `now` gives, and a source of that name reports it at
-/// once and whenever it differs. `now` may have nothing until it knows. `follow` calls what it gets after a change.
-using Now = std::function<std::optional<Bytes>()>;
-using Follow = std::function<Stop(std::function<void()> changed)>;
-void onState(const char *name, Now now, Follow follow);
-/// Those who want to hear of a change, for `follow`.
-class Followers {
-public:
-    Stop add(std::function<void()> f);
-    void tell() const;
-    bool any() const { return !all.empty(); }
-private:
-    std::map<uint64_t, std::function<void()>> all;
-    uint64_t next = 0;
-};
-
-inline void mail(const char *name, std::string body) { VeinMail(name, strlen(name), body.data(), body.size()); }
-
-// ---- Files. files.blood has them; what only looks at the text is here.
-
-}
-struct OutText; // a std::string, as ../blood.h has it
-extern "C" {
-// A text goes in as UTF-8. Those that answer a number answer what went wrong, or 0.
-uint32_t VeinFilesMade(const char *path, uint64_t length);
-uint32_t VeinFilesRead(const char *path, uint64_t length, OutText *out);
-uint32_t VeinFilesSaved(const char *path, uint64_t length, const uint8_t *bytes, uint64_t size);
-}
-namespace sys {
+// ---- Files. What only looks at the text is here: it keeps a name that UTF-8 cannot carry, and is called in loops.
 
 /// True for 0; else `GetLastError` says what went wrong.
 inline bool told(DWORD error) { if (error) SetLastError(error); return !error; }
@@ -171,6 +78,8 @@ inline std::wstring folderOf(const std::wstring &p) {
     if (cut == p.npos) return {};
     return p.substr(0, cut == 2 && p[1] == L':' ? 3 : cut);
 }
+/// The folder the program lies in.
+inline const std::wstring &programFolder() { static const auto &path = *new std::wstring(folderOf(program())); return path; }
 /// A folder, and those it lies in.
 inline bool makeFolder(const std::wstring &path) {
     if (path.empty()) return false;
@@ -188,9 +97,6 @@ inline bool writeFile(const std::wstring &path, std::string_view bytes) {
     const std::string p = narrow(path);
     return told(VeinFilesSaved(p.data(), p.size(), reinterpret_cast<const uint8_t *>(bytes.data()), bytes.size()));
 }
-
-/// The window dialogs open over, or NULL.
-inline HWND owner() { return VeinDialogOwner(); }
 
 }
 }
