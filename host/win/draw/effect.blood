@@ -1,0 +1,637 @@
+/// Shaders over what other nodes draw: `View.effect` and `View.changing` over their children or a whole window, and overlays and pages
+/// that come and go through one. vein/effect.blood sends them; effect_logic.blood works out how far each is.
+///
+/// Nodes stand in the states and lists here as themselves, not as a `host.Ref`, where they go out of them in `gone`: one that leaves gets
+/// another slot, and it draws and moves until it is gone.
+namespace host.win.draw.effect
+
+// ---- Pictures that stay
+
+/// A picture of what was, and how far what follows has come. `on` is false for none.
+@derive(Copy) struct Still {
+    on: bool, bits: win.Strong<win.ID2D1Bitmap1>
+    area: host.win.draw.matrix.Rect // of the node, in its points
+    generation: u32
+    since: host.win.draw.effect_logic.Since
+}
+fn no_still() -> Still { win.nothing<Still>() }
+fn Still.good(s: Still) -> bool needs { host.win.All, std.Unsafe } { s.on && !s.bits.empty() && s.generation == host.gfx().generation }
+/// What `n` shows now, `reach` around it too. Whoever gets it keeps it before anything else.
+fn still(n: host.Node, reach: f32) -> (Still, win.Own<win.ID2D1Bitmap1>) needs { host.win.All, std.Unsafe } {
+    let (w, area) = (n.window(), host.win.draw.art.whole(host.win.draw.art.room(n)).grown(reach))
+    let image: win.Own<win.ID2D1Image> = win.owned(host.C.VeinPicture(n).raw)
+    // A window shows on its ground.
+    let bits = flat(image.it(), area, if w.empty() { 1.0 } else { w.scale() }, if n.host().empty() { win.D2D1_COLOR_F { r: 0.0, g: 0.0, b: 0.0, a: 0.0 } } else { ground() })
+    image.release()
+    (Still { on: true, bits: win.strong(bits.it()), area, generation: host.gfx().generation, since: host.win.draw.effect_logic.Since {} }, bits)
+}
+fn ground() -> win.D2D1_COLOR_F needs { host.win.All } { host.color(host.Color { light: 5, dark: 5 }) }
+/// The part `area` of an image, in points, as bits of its own, over a color.
+fn flat(image: win.ID2D1Image, area: host.win.draw.matrix.Rect, scale: f32, over: win.D2D1_COLOR_F) -> win.Own<win.ID2D1Bitmap1> needs { host.win.All, std.Unsafe } {
+    if image.raw == 0 { return win.none() }
+    let .Some(f) = host.win.draw.effect_logic.flat(area.w, area.h, scale) else { return win.none() }
+    let (dc, to) = (win.none<win.ID2D1DeviceContext>(), win.none<win.ID2D1Bitmap1>())
+    defer dc.release()
+    let dots = 96.0 * f.dots
+    let how = win.D2D1_BITMAP_PROPERTIES1 {
+        pixelFormat: win.D2D1_PIXEL_FORMAT { format: win.DXGI_FORMAT_B8G8R8A8_UNORM, alphaMode: win.D2D1_ALPHA_MODE_PREMULTIPLIED }
+        dpiX: dots, dpiY: dots, bitmapOptions: win.D2D1_BITMAP_OPTIONS_TARGET
+    }
+    if host.gfx().d2d.CreateDeviceContext(win.D2D1_DEVICE_CONTEXT_OPTIONS_NONE, mut dc) < 0 { return to }
+    if dc.it().CreateBitmap_2(win.D2D1_SIZE_U { width: f.w, height: f.h }, 0, 0, how, mut to) < 0 { return to }
+    dc.it().SetTarget(win.ID2D1Image { raw: to.it().raw })
+    dc.it().SetDpi(dots, dots)
+    dc.it().BeginDraw()
+    dc.it().Clear(over)
+    dc.it().SetTransform(host.win.draw.art.matrix(host.win.draw.matrix.moved(-area.x, -area.y)))
+    host.win.draw.art.image(dc.it(), image, host.win.draw.matrix.ORIGIN)
+    let hr = dc.it().EndDraw(0, 0)
+    dc.it().SetTarget(win.ID2D1Image { raw: 0 })
+    if hr < 0 { to.put(0) }
+    to
+}
+/// Bits that belong at `corner`, in the points that `at` brings to the window's, as an image that lies there.
+fn laid(scale: f32, b: win.ID2D1Bitmap1, corner: host.win.draw.matrix.Point, at: host.win.draw.matrix.Matrix) -> win.Own<win.ID2D1Image> needs { host.win.All, std.Unsafe } {
+    if b.raw == 0 { return win.none() }
+    let r = host.win.draw.art.record(scale, host.win.draw.art.matrix(at))
+    if r.empty() { r.release(); return win.none() }
+    let size = win.D2D1_SIZE_F {}
+    b.GetSize(mut size)
+    let to = win.cell(win.D2D1_RECT_F { left: corner.x, top: corner.y, right: corner.x + size.width, bottom: corner.y + size.height })
+    r.it().DrawBitmap_2(win.ID2D1Bitmap { raw: b.raw }, to.at(), 1.0, win.D2D1_INTERPOLATION_MODE_LINEAR, 0, 0)
+    to.release()
+    win.owned(host.win.draw.art.recorded(move r).give())
+}
+
+/// The content of a window, which has no slot to find it by; none when the window is gone.
+fn root_of(w: host.Window) -> host.Node needs { host.win.All, std.Unsafe } {
+    if w.empty() { return host.NONE }
+    for one in host.windows() { if one == w { return w.root() } }
+    host.NONE
+}
+/// It can be seen, at least in part.
+fn in_sight(n: host.Node) -> bool needs { host.win.All } {
+    if n.empty() { return false }
+    let w = n.window()
+    if w.empty() || !w.open() { return false }
+    let r = host.C.VeinSeenOf(n)
+    r.w > 0.0 && r.h > 0.0
+}
+
+// ---- An effect
+
+@derive(Copy) struct Effect {
+    /// Where its children are. It goes with the effect.
+    inner: host.Node
+    changes: bool, whole: bool, reach: f32
+    key: u64, program: host.win.draw.shader.Program, numbers: win.Text
+    watch: host.win.draw.shader_logic.Watch, paused: bool
+    /// It had its arguments once.
+    set: bool
+    // A change: what runs, or a picture of a window from before the batch that may start one.
+    value: u64, secs: f64, plain: bool, fades: bool
+    change: Still, ahead: Still
+    // An effect: its own progress, and what drives it in place of that.
+    own: host.win.motion.clock.Number, way: host.win.motion.clock.Way
+    driven: bool, driver: host.win.draw.effect_logic.Driver, since: f64, shape: host.win.motion.clock.Way, clock: host.win.motion.clock.Clock
+    follows: u64
+    /// The window it is over, when it is for one.
+    on: host.Window
+    ticket: u64
+}
+const EFFECT: win.Kind<Effect> = win.kind("host.win.draw.effect")
+/// The ones for windows, as they were added, and those that a scroll view may move.
+const WHOLES: win.Fixed<win.List<host.Node>> = win.fixed("host.win.draw.effect.wholes")
+const FOLLOWERS: win.Fixed<win.List<host.Node>> = win.fixed("host.win.draw.effect.followers")
+
+fn made() -> host.Node needs { host.win.All, std.Unsafe } {
+    let (n, inner) = (host.made(EFFECT), host.C.VeinNodeMake(host.plain()))
+    inner.set_parent(n)
+    let watch = host.win.draw.shader_logic.Watch.new(host.now())
+    EFFECT.edit(n.calls(), { mut s => s.inner = inner; s.watch = watch })
+    inner.decorate(LENS, LENS_NAME)
+    LENS.edit(inner.decor(LENS_NAME), { mut l => l.of = n })
+    n
+}
+fn now(n: host.Node) -> Effect needs { host.win.All, std.Unsafe } { EFFECT.state(n.calls()) }
+/// The node it is over.
+fn over(s: Effect) -> host.Node needs { host.win.All, std.Unsafe } { if s.whole { root_of(s.on) } else { s.inner } }
+/// It draws in place of what it is over.
+fn active(s: Effect) -> bool needs { host.win.All, std.Unsafe } { host.win.draw.effect_logic.active(s.change.on, s.changes, s.program.ready()) }
+
+fn framed(n: host.Node, r: host.Rect, animate: bool) needs { host.win.All, std.Unsafe } {
+    host.plain().setFrame(n, r, animate)
+    let (inner, all) = (now(n).inner, host.Rect { x: 0.0, y: 0.0, w: r.w, h: r.h })
+    inner.put_frame(all)
+    inner.put_drawn(all)
+}
+fn way_at(r: host.Reader, at: u64) -> host.win.motion.clock.Way needs { std.Unsafe } {
+    let b = r
+    b.at += at
+    let (what, kind) = (b.u32(), b.u32())
+    let (p, q, c, d) = (b.f32().to_f64(), b.f32().to_f64(), b.f32().to_f64(), b.f32().to_f64())
+    let secs = b.f32().to_f64()
+    host.win.motion.clock.way(what, kind, p, q, c, d, secs, b.f32().to_f64())
+}
+fn args(n: host.Node, r: host.Reader) needs { host.win.All, std.Unsafe } {
+    let a = host.win.draw.effect_logic.effect_of(r.bytes()[..])
+    let (me, ms, was, key, numbers) = (n.calls(), host.now(), now(n), host.win.draw.shader.key_of(a.source), win.kept_bytes(a.numbers[..]))
+    let (changes, whole, reach, paused) = (a.changes, a.whole, a.reach, a.paused)
+    EFFECT.edit(me, { mut s => s.changes = changes; s.whole = whole; s.reach = reach; s.numbers = numbers; s.paused = paused; s.watch.pause(paused, ms) })
+    if key != was.key {
+        EFFECT.edit(me, { mut s => s.key = key })
+        let p = host.win.draw.shader.coming(a.source, n.keep())
+        EFFECT.edit(me, { mut s => s.program = p })
+    }
+    match a.then {
+        .Change { value, secs, plain } => {
+            EFFECT.edit(me, { mut s => s.secs = secs.to_f64(); s.plain = plain })
+            if was.set && value != was.value { begins(n, a.source) }
+            EFFECT.edit(me, { mut s => s.value = value })
+        }
+        .Progress { to, motion } => {
+            let way = if motion is .Some(at) { way_at(r, at) } else { host.win.motion.clock.Way {} }
+            let there = !was.set || host.C.VeinReduceMotion()
+            EFFECT.edit(me, { mut s =>
+                s.way = way
+                if there { s.own.set(to.to_f64()) } else if to.to_f64() != s.own.goal() { s.own.go(to.to_f64(), way, ms) }
+            })
+        }
+    }
+    EFFECT.edit(me, { mut s => s.set = true })
+    if whole { if !listed(WHOLES, n) { WHOLES.edit({ mut all => all.push(n) }) } } else { unlist(WHOLES, n) }
+    n.redraw()
+    again(n)
+}
+/// The value is another, and the children are not yet.
+fn begins(n: host.Node, source: str) needs { host.win.All, std.Unsafe } {
+    let (me, s) = (n.calls(), now(n))
+    let at = over(s)
+    let seen = in_sight(at)
+    // One that compiles still is waited for.
+    if seen && s.program == host.win.draw.shader.NONE {
+        let p = host.win.draw.shader.program(source)
+        EFFECT.edit(me, { mut s => s.program = p })
+        s.program = p
+    }
+    let how = host.win.draw.effect_logic.begins(seen, s.program.ready(), host.C.VeinReduceMotion(), s.secs, s.plain, s.whole, s.ahead.on)
+    if how == .None { EFFECT.edit(me, { mut s => s.change = no_still() }); return }
+    // What shows now, be it a frame of the change that runs.
+    if s.whole { EFFECT.edit(me, { mut s => s.change = s.ahead; s.ahead = no_still() }) }
+    else {
+        let (from, bits) = still(at, s.reach)
+        EFFECT.edit(me, { mut s => s.change = from })
+        bits.release()
+    }
+    let good = now(n).change.good()
+    EFFECT.edit(me, { mut s => if !good { s.change = no_still() }; s.fades = how == .Fade })
+}
+/// The batch may bring a new value: what is there before any of it.
+fn comes(n: host.Node) needs { host.win.All, std.Unsafe } {
+    let s = now(n)
+    let at = over(s)
+    if !host.win.draw.effect_logic.looks_ahead(s.changes, s.set, s.secs, in_sight(at), s.plain, s.program.ready(), host.C.VeinReduceMotion()) { return }
+    let (ahead, bits) = still(at, 0.0)
+    EFFECT.edit(n.calls(), { mut s => s.ahead = ahead })
+    bits.release()
+    host.after_commit(n.keep(), { r => came(r.get()) })
+}
+fn came(n: host.Node) needs { host.win.All, std.Unsafe } { if n.has(EFFECT) { EFFECT.edit(n.calls(), { mut s => s.ahead = no_still() }) } }
+/// What it waited for compiled, or did not.
+pub fn arrives(n: host.Node, key: u64) needs { host.win.All, std.Unsafe } {
+    if !n.has(EFFECT) || now(n).key != key { return }
+    let p = host.win.draw.shader.found(key)
+    EFFECT.edit(n.calls(), { mut s => s.program = p })
+    again(n)
+}
+fn gone(n: host.Node) needs { host.win.All, std.Unsafe } {
+    let s = now(n)
+    host.stop_frames(s.ticket)
+    host.C.VeinArtUnfollow(s.follows)
+    EFFECT.edit(n.calls(), { mut s => s.ticket = 0; s.follows = 0; s.driven = false; s.change = no_still(); s.ahead = no_still() })
+    unlist(FOLLOWERS, n)
+    if listed(WHOLES, n) {
+        unlist(WHOLES, n)
+        let at = root_of(s.on)
+        if !at.empty() { at.redraw() }
+    }
+}
+fn listed(all: win.Fixed<win.List<host.Node>>, n: host.Node) -> bool needs { host.win.All, std.Unsafe } { all.get().find({ one => one == n }).is_some() }
+fn unlist(all: win.Fixed<win.List<host.Node>>, n: host.Node) needs { host.win.All, std.Unsafe } { if all.get().find({ one => one == n }) is .Some(i) { all.get().remove(i) } }
+fn those(all: win.Fixed<win.List<host.Node>>) -> Vec<host.Node> needs { host.win.All, std.Unsafe } {
+    let (of, out): (win.List<host.Node>, Vec<host.Node>) = (all.get(), Vec.new())
+    for i in 0..of.len() { out.push(of.get(i)) }
+    out
+}
+
+// ---- What drives it
+
+/// Facet 603.
+fn drives(n: host.Node, r: host.Reader) needs { host.win.All, std.Unsafe } {
+    if !n.has(EFFECT) { return }
+    let me = n.calls()
+    host.C.VeinArtUnfollow(now(n).follows)
+    unlist(FOLLOWERS, n)
+    if !r.has() { EFFECT.edit(me, { mut s => s.driven = false; s.follows = 0 }); again(n); return }
+    let d = host.win.draw.effect_logic.driver_of(r.bytes()[..])
+    let (shape, ms) = (way_at(r, d.motion), host.now())
+    let follows = if d.drags() {
+        let box = win.boxed(n)
+        defer box.release()
+        host.C.VeinArtFollow(n, d.by == host.win.draw.effect_logic.BY_DRAG_X, { x, released, box => dragged(win.unboxed<host.Node>(box), x, released) }, box.it())
+    } else { 0 }
+    if d.scrolls() { FOLLOWERS.edit({ mut all => all.push(n) }) }
+    EFFECT.edit(me, { mut s => s.driven = true; s.driver = d; s.since = ms; s.shape = shape; s.clock = host.win.motion.clock.clock_of(shape, 0.0); s.follows = follows })
+    again(n)
+}
+fn dragged(n: host.Node, x: f32, released: bool) needs { host.win.All, std.Unsafe } {
+    let (ms, reduced) = (host.now(), host.C.VeinReduceMotion())
+    EFFECT.edit(n.calls(), { mut s =>
+        if !released { s.driver.drag(x.to_f64()) }
+        else if s.driver.release() is .Some(at) {
+            let to = s.own.goal()
+            s.own.set(at)
+            if reduced { s.own.set(to) } else { s.own.go(to, s.way, ms) }
+        }
+    })
+    again(n)
+}
+/// The scroll view it follows, if that is there.
+fn scroll(n: host.Node, s: Effect) -> host.Node needs { host.win.All } {
+    if !s.driven || !s.driver.scrolls() { host.NONE } else if s.driver.name != 0 { host.C.VeinArtScrollNamed(s.driver.name) } else { host.C.VeinScrollAround(n) }
+}
+/// How far it is, and whether that goes on by itself.
+fn progress(n: host.Node, s: Effect) -> (f64, bool) needs { host.win.All, std.Unsafe } {
+    let (ms, reduced) = (host.now(), host.C.VeinReduceMotion())
+    if s.driven {
+        let by = scroll(n, s)
+        let along: Option<f64> = if by.empty() { .None } else {
+            let p = host.C.VeinScrolledAlong(by)
+            .Some((if s.driver.by == host.win.draw.effect_logic.BY_SCROLL_X { p.x } else { p.y }).to_f64())
+        }
+        if host.win.draw.effect_logic.driven(s.driver, (ms - s.since) / 1000.0, along, reduced) is .Some(p) {
+            return (if p.curved && s.shape.lasts() { s.clock.at(p.at * s.clock.secs) } else { p.at }, p.going)
+        }
+    }
+    (s.own.at(ms), s.own.moves(ms))
+}
+fn moves(n: host.Node) -> bool needs { host.win.All, std.Unsafe } {
+    let s = now(n)
+    let on = active(s)
+    let going = on && !s.change.on && progress(n, s).1
+    host.win.draw.effect_logic.moves(s.change.on, on, going, s.program.timed(), s.paused, host.C.VeinReduceMotion())
+}
+/// Something of it changed: it draws, and goes on for as long as it moves.
+fn again(n: host.Node) needs { host.win.All, std.Unsafe } {
+    let at = over(now(n))
+    if !at.empty() { at.redraw() }
+    if now(n).ticket != 0 || !moves(n) { return }
+    let ticket = host.frames(n, { _, n => tick(n) })
+    EFFECT.edit(n.calls(), { mut s => s.ticket = ticket })
+}
+fn tick(n: host.Node) -> bool needs { host.win.All, std.Unsafe } {
+    let me = n.calls()
+    let at = over(now(n))
+    if now(n).change.on && (share(n) >= 1.0 || !in_sight(at)) {
+        EFFECT.edit(me, { mut s => s.change = no_still() })
+        if !at.empty() { at.redraw() }
+    }
+    if !moves(n) {
+        EFFECT.edit(me, { mut s => s.ticket = 0 })
+        // Where it came to rest.
+        if !at.empty() { at.redraw() }
+        return false
+    }
+    if in_sight(at) { at.redraw() }
+    true
+}
+/// How far the change that runs has come, 1 and more at its end. It begins with the first time.
+fn share(n: host.Node) -> f64 needs { host.win.All, std.Unsafe } { let ms = host.now(); EFFECT.edit(n.calls(), { mut s => s.change.since.share(ms, s.secs) }) }
+
+/// One frame of it over `image`, which lies in the points of the window as `at` puts them there; `image` itself where that fails.
+fn through(n: host.Node, scale: f32, image: win.ID2D1Image, at: host.win.draw.matrix.Matrix, size: host.win.draw.matrix.Size, behind: win.ID2D1Image) -> win.Own<win.ID2D1Image> needs { host.win.All, std.Unsafe } {
+    let s = now(n)
+    let its = host.win.draw.shader_logic.Frame { w: size.w, h: size.h, overflow: s.reach, time: s.watch.seconds(host.now(), host.C.VeinReduceMotion()) }
+    let pictures = host.win.draw.shader.NO_PICTURES
+    if !s.change.on {
+        its.progress = progress(n, s).0.to_f32()
+        pictures[host.win.draw.hlsl.CONTENT.to_u64()] = image
+        pictures[host.win.draw.hlsl.BACKDROP.to_u64()] = behind
+        return shaded(scale, host.win.draw.shader.Frame { program: s.program, at, its, numbers: s.numbers, pictures }, image)
+    }
+    its.progress = share(n).min(1.0).to_f32()
+    if !s.change.good() { return win.own(image) }
+    let from_ = laid(scale, s.change.bits.get(), host.win.draw.matrix.Point { x: s.change.area.x, y: s.change.area.y }, at)
+    defer from_.release()
+    if from_.empty() { return win.own(image) }
+    if s.fades { return faded(scale, from_.it(), image, its.progress) }
+    pictures[host.win.draw.hlsl.FROM.to_u64()] = from_.it()
+    pictures[host.win.draw.hlsl.TO.to_u64()] = image
+    shaded(scale, host.win.draw.shader.Frame { program: s.program, at, its, numbers: s.numbers, pictures }, image)
+}
+/// What a frame draws, as an image in the points of the window; `else_` where it cannot be taken.
+fn shaded(scale: f32, f: host.win.draw.shader.Frame, else_: win.ID2D1Image) -> win.Own<win.ID2D1Image> needs { host.win.All, std.Unsafe } {
+    let r = host.win.draw.art.record(scale, host.win.draw.art.matrix(host.win.draw.matrix.PLAIN))
+    if r.empty() { r.release(); return win.own(else_) }
+    let e = host.win.draw.shader.effect(r.it(), f.program)
+    host.win.draw.shader.run(r.it(), scale, f, e.it())
+    e.release()
+    win.owned(host.win.draw.art.recorded(move r).give())
+}
+/// Without a shader one picture fades into the other.
+fn faded(scale: f32, from_: win.ID2D1Image, to: win.ID2D1Image, share: f32) -> win.Own<win.ID2D1Image> needs { host.win.All, std.Unsafe } {
+    let r = host.win.draw.art.record(scale, host.win.draw.art.matrix(host.win.draw.matrix.PLAIN))
+    let e = if r.empty() { win.none() } else { host.win.draw.art.effect(r.it(), win.CLSID_D2D1CrossFade, to) }
+    defer e.release()
+    if e.empty() { r.release(); return win.own(to) }
+    e.it().SetInput(1, from_, 1)
+    host.win.draw.art.give(e.it(), win.D2D1_CROSSFADE_PROP_WEIGHT, share)
+    let out = host.win.draw.art.output(e.it())
+    host.win.draw.art.image(r.it(), out.it(), host.win.draw.matrix.ORIGIN)
+    out.release()
+    win.owned(host.win.draw.art.recorded(move r).give())
+}
+
+// ---- Over the children of an effect
+
+/// Lies on the box an effect's children are in.
+@derive(Copy) struct Lens { of: host.Node, taking: host.win.draw.art.Taking, behind: win.Strong<win.ID2D1Bitmap1>, corner: host.win.draw.matrix.Point }
+const LENS: win.Kind<Lens> = win.kind("host.win.draw.effect.lens")
+const LENS_NAME: str = "host.win.draw.effect.lens"
+const NO_BITS: win.Strong<win.ID2D1Bitmap1> = win.strong(win.ID2D1Bitmap1 { raw: 0 })
+
+fn lens_push(me: host.DecorCalls, n: host.Node, d: host.Draw) needs { host.win.All, std.Unsafe } {
+    LENS.edit(me, { mut l => l.taking = host.win.draw.art.NOTHING_TAKEN; l.behind = NO_BITS })
+    let s = now(LENS.state(me).of)
+    if s.whole || !active(s) { return }
+    if !s.change.on && s.program.asks(host.win.draw.hlsl.BACKDROP) {
+        let corner = host.ZERO
+        let bits = host.win.draw.art.below(d, host.win.draw.matrix.boxed(host.win.draw.art.placed(d), host.win.draw.art.whole(host.win.draw.art.room(n)).grown(s.reach)), mut corner)
+        let held = win.strong(bits.it())
+        LENS.edit(me, { mut l => l.behind = held; l.corner = host.win.draw.matrix.Point { x: corner.x, y: corner.y } })
+        bits.release()
+    }
+    let taking = host.win.draw.art.take(d)
+    LENS.edit(me, { mut l => l.taking = taking })
+}
+fn lens_pop(me: host.DecorCalls, n: host.Node, d: host.Draw) needs { host.win.All, std.Unsafe } {
+    let l = LENS.state(me)
+    LENS.edit(me, { mut l => l.taking = host.win.draw.art.NOTHING_TAKEN })
+    let image = l.taking.end(d)
+    defer image.release()
+    if image.empty() { return }
+    let back = laid(d.scale(), l.behind.get(), l.corner, host.win.draw.matrix.PLAIN)
+    let out = through(l.of, d.scale(), image.it(), host.win.draw.art.placed(d), host.win.draw.art.room(n), back.it())
+    back.release()
+    LENS.edit(me, { mut l => l.behind = NO_BITS })
+    d.dc().SetTransform(host.win.draw.art.matrix(host.win.draw.matrix.PLAIN))
+    if !out.empty() { host.win.draw.art.image(d.dc(), out.it(), host.win.draw.matrix.ORIGIN) }
+    out.release()
+}
+fn lens_reach(me: host.DecorCalls) -> f32 needs { host.win.All, std.Unsafe } { let s = now(LENS.state(me).of); if active(s) { s.reach + 1.0 } else { 0.0 } }
+fn lens_reads(me: host.DecorCalls) -> f32 needs { host.win.All, std.Unsafe } { let s = now(LENS.state(me).of); if !s.whole && active(s) { s.reach + 1.0 } else { -1.0 } }
+
+// ---- Over a whole window, or a stack of pages
+
+/// What a page or an overlay said with facet 601.
+@derive(Copy) struct Through { source: win.Text, numbers: win.Text, secs: f64 }
+const THROUGH: host.Side<Through> = host.side("host.win.draw.effect.through")
+/// One that comes or goes. `tells`: the stack of pages it is in hears of the end.
+@derive(Copy) struct Passage {
+    on: bool, back: bool, tells: bool
+    program: host.win.draw.shader.Program, numbers: win.Text, secs: f64
+    still: Still, watch: host.win.draw.shader_logic.Watch
+}
+/// Lies on what they cover. From the bottom up: what comes or goes, the effect of the window, its change.
+@derive(Copy) struct Stage { passage: Passage, ticket: u64, taking: host.win.draw.art.Taking }
+const STAGE: win.Kind<Stage> = win.kind("host.win.draw.effect.stage")
+const STAGE_NAME: str = "host.win.draw.effect.stage"
+/// While a picture is taken for one that comes or goes.
+const PLAINLY: win.Fixed<bool> = win.fixed("host.win.draw.effect.plainly")
+
+fn stage(n: host.Node) -> host.DecorCalls needs { host.win.All, std.Unsafe } {
+    let there = n.decor(STAGE_NAME)
+    if there.raw != 0 { return there }
+    n.decorate(STAGE, STAGE_NAME)
+    host.C.VeinArtOutermost(n)
+    n.decor(STAGE_NAME)
+}
+/// Of several effects over a window the last one that can draws.
+fn shown(n: host.Node, changes: bool) -> host.Node needs { host.win.All, std.Unsafe } {
+    let all = WHOLES.get()
+    for back in 1..all.len() + 1 {
+        let e = all.get(all.len() - back)
+        let s = now(e)
+        if s.changes == changes && active(s) && over(s) == n { return e }
+    }
+    host.NONE
+}
+fn on_stage(me: host.DecorCalls, n: host.Node) -> bool needs { host.win.All, std.Unsafe } {
+    !PLAINLY.get() && (STAGE.state(me).passage.on || !shown(n, false).empty() || !shown(n, true).empty())
+}
+fn stage_push(me: host.DecorCalls, n: host.Node, d: host.Draw) needs { host.win.All, std.Unsafe } {
+    let taking = if !on_stage(me, n) || d.paper() { host.win.draw.art.NOTHING_TAKEN } else { host.win.draw.art.take(d) }
+    STAGE.edit(me, { mut s => s.taking = taking })
+    // Over a window it is on the ground the window has.
+    if taking.on() && !n.host().empty() && host.C.VeinArtBegins(d, n) { d.dc().FillRectangle(host.win.draw.art.rect(host.win.draw.art.whole(host.win.draw.art.room(n))), host.brush(ground())) }
+}
+fn stage_pop(me: host.DecorCalls, n: host.Node, d: host.Draw) needs { host.win.All, std.Unsafe } {
+    let s = STAGE.state(me)
+    STAGE.edit(me, { mut s => s.taking = host.win.draw.art.NOTHING_TAKEN })
+    let image = s.taking.end(d)
+    defer image.release()
+    if image.empty() { return }
+    let (scale, at, size) = (d.scale(), host.win.draw.art.placed(d), host.win.draw.art.room(n))
+    if s.passage.on { image.put(passing(me, scale, image.it(), at, size).give()) }
+    for changes in [false, true] {
+        let e = shown(n, changes)
+        if !e.empty() && !image.empty() { image.put(through(e, scale, image.it(), at, size, win.ID2D1Image { raw: 0 }).give()) }
+    }
+    d.dc().SetTransform(host.win.draw.art.matrix(host.win.draw.matrix.PLAIN))
+    if !image.empty() { host.win.draw.art.image(d.dc(), image.it(), host.win.draw.matrix.ORIGIN) }
+}
+/// One frame of what comes or goes; `image` is what shows now.
+fn passing(me: host.DecorCalls, scale: f32, image: win.ID2D1Image, at: host.win.draw.matrix.Matrix, size: host.win.draw.matrix.Size) -> win.Own<win.ID2D1Image> needs { host.win.All, std.Unsafe } {
+    let p = STAGE.state(me).passage
+    let was = if p.still.good() { laid(scale, p.still.bits.get(), host.win.draw.matrix.ORIGIN, at) } else { win.none() }
+    defer was.release()
+    if was.empty() { return win.own(image) }
+    let t = host.win.draw.effect_logic.passing(come(me), p.back)
+    let pictures = host.win.draw.shader.NO_PICTURES
+    pictures[t.still.to_u64()] = was.it()
+    pictures[t.now.to_u64()] = image
+    let its = host.win.draw.shader_logic.Frame { w: size.w, h: size.h, time: p.watch.seconds(host.now(), host.C.VeinReduceMotion()), progress: t.progress }
+    shaded(scale, host.win.draw.shader.Frame { program: p.program, at, its, numbers: p.numbers, pictures }, image)
+}
+fn come(me: host.DecorCalls) -> f64 needs { host.win.All, std.Unsafe } { let ms = host.now(); STAGE.edit(me, { mut s => s.passage.still.since.share(ms, s.passage.secs) }) }
+
+/// Whether `target` (a page, or an overlay's plate) said that it comes and goes through a shader, and that can run now: its source
+/// compiles, and the user allows motion. Overlays do all of it by themselves; for pages, whoever moves them asks this first, and leaves
+/// its own motion out when it calls `pass`.
+pub fn passes(target: host.Node) -> bool needs { host.win.All, std.Unsafe } {
+    let .Some(t) = THROUGH.find(target) else { return false }
+    t.secs > 0.0 && !host.C.VeinReduceMotion() && host.win.draw.shader.program(t.source.get()).ready()
+}
+/// Draws `at`, the node what comes and goes is in, through the shader of `target`: from a picture of what it shows now without
+/// `without`, which are the nodes that come, to what it shows from here on. With `back` the picture is of all of it, `target` included,
+/// and it goes from there to what is left: take `target` out of the tree right after this. One that still runs in `at` ends first. With
+/// `tells`, `at` is a stack of pages, and `passed` of stack.blood hears of the end, once.
+pub fn pass(target: host.Node, at: host.Node, without: [host.Node], back: bool, tells: bool) needs { host.win.All, std.Unsafe } {
+    end(at)
+    if !passes(target) || !in_sight(at) { if tells { host.win.nav.stack.passed(at) }; return }
+    let .Some(t) = THROUGH.find(target) else { return }
+    let me = stage(at)
+    // Not drawn again for it: only the picture is without them.
+    let were: Vec<bool> = Vec.new()
+    for n in without { were.push(n.hidden()); n.set_hidden(true) }
+    let was = PLAINLY.get()
+    PLAINLY.set(true)
+    let (picture, bits) = still(at, 0.0)
+    PLAINLY.set(was)
+    for i in 0..without.len() { without[i].set_hidden(were[i]) }
+    let (program, watch) = (host.win.draw.shader.program(t.source.get()), host.win.draw.shader_logic.Watch.new(host.now()))
+    STAGE.edit(me, { mut s => s.passage = Passage { on: true, back, tells, program, numbers: t.numbers, secs: t.secs, still: picture, watch } })
+    bits.release()
+    at.redraw()
+    let ticket = host.frames(Over { node: at.keep(), window: at.host() }, { _, o => goes_on(o) })
+    STAGE.edit(me, { mut s => s.ticket = ticket })
+}
+/// A node, or the content of a window, which has no slot.
+@derive(Copy) struct Over { node: host.Ref, window: host.Window }
+fn goes_on(o: Over) -> bool needs { host.win.All, std.Unsafe } {
+    let n = if o.window.empty() { o.node.get() } else { root_of(o.window) }
+    let me = if n.empty() { host.DecorCalls { raw: 0 } } else { n.decor(STAGE_NAME) }
+    if me.raw == 0 || !STAGE.state(me).passage.on { return false }
+    if come(me) < 1.0 && in_sight(n) { n.redraw(); return true }
+    STAGE.edit(me, { mut s => s.ticket = 0 })
+    end(n)
+    false
+}
+/// Ends what runs in `at` now.
+pub fn end(at: host.Node) needs { host.win.All, std.Unsafe } {
+    if at.empty() { return }
+    let me = at.decor(STAGE_NAME)
+    if me.raw == 0 || !STAGE.state(me).passage.on { return }
+    let s = STAGE.state(me)
+    STAGE.edit(me, { mut s => s.passage = win.nothing<Passage>(); s.ticket = 0 })
+    host.stop_frames(s.ticket)
+    at.redraw()
+    if s.passage.tells { host.win.nav.stack.passed(at) }
+}
+
+// ---- Overlays
+
+/// New ones that come through a shader, until they have their place.
+const ARRIVING: win.Fixed<win.List<host.Ref>> = win.fixed("host.win.draw.effect.arriving")
+
+/// Facet 601.
+fn said(n: host.Node, r: host.Reader) needs { host.win.All, std.Unsafe } {
+    if n.empty() { return }
+    if !r.has() { THROUGH.drop(n); return }
+    let t = host.win.draw.effect_logic.through_of(r.bytes()[..])
+    let (source, numbers, secs) = (win.kept(t.source), win.kept_bytes(t.numbers[..]), t.secs.to_f64())
+    THROUGH.set(n, Through { source, numbers, secs })
+    // Ready by the time it leaves.
+    let _ = host.win.draw.shader.coming(t.source, host.NONE.keep())
+    if !host.C.VeinArtKnown(n) && host.win.overlay.overlay.floats(n) { let r = n.keep(); ARRIVING.edit({ mut all => all.push(r) }) }
+}
+fn passes_here(n: host.Node) -> bool needs { host.win.All, std.Unsafe } {
+    if n.empty() || !host.win.overlay.overlay.floats(n) { return false }
+    let f = host.win.overlay.overlay.now(n)
+    f.panel.empty() && !f.away && !host.C.VeinScripted() && passes(n)
+}
+/// Whether a node comes and goes through a shader now, and so without its presence.
+fn takes(n: host.Node) -> bool needs { host.win.All, std.Unsafe } {
+    if !passes_here(n) { return passes_here(n.parent()) }
+    let (f, w) = (host.win.overlay.overlay.now(n), host.win.overlay.overlay.home(n))
+    if !f.closing || f.box.get().empty() || w.empty() || w.root().empty() { return true }
+    // It leaves: a picture with it, and then the window without.
+    pass(n, w.root(), [], true, false)
+    host.win.overlay.overlay.cover_there(n, false)
+    true
+}
+fn arrive(w: host.Window) needs { host.win.All, std.Unsafe } {
+    let (all, later): (win.List<host.Ref>, win.List<host.Ref>) = (ARRIVING.get(), win.List.new())
+    let there: Vec<host.Node> = Vec.new()
+    for i in 0..all.len() {
+        let n = all.get(i).get()
+        if n.empty() || !host.win.overlay.overlay.floats(n) { continue }
+        let f = host.win.overlay.overlay.now(n)
+        if f.closing { continue }
+        if f.box.get().empty() || host.win.overlay.overlay.home(n) != w { later.push(all.get(i)) } else { there.push(n) }
+    }
+    ARRIVING.set(later)
+    for n in there {
+        if !passes_here(n) || w.root().empty() { continue }
+        let f = host.win.overlay.overlay.now(n)
+        let without: Vec<host.Node> = [f.box.get()]
+        // It is there at once, for the shader brings it.
+        if !f.cover.get().empty() { host.win.overlay.overlay.cover_there(n, true); without.push(f.cover.get()) }
+        pass(n, w.root(), without[..], false, false)
+    }
+}
+
+// ---- What the host tells
+
+fn draws(w: host.Window) needs { host.win.All, std.Unsafe } {
+    for e in those(WHOLES) {
+        let to = host.C.VeinHostOf(e.window())
+        if !to.empty() && !to.root().empty() { let _ = stage(to.root()) }
+        moved(e, to)
+    }
+    if ARRIVING.get().len() > 0 { arrive(w) }
+}
+/// It is over another window now, or none.
+fn moved(n: host.Node, to: host.Window) needs { host.win.All, std.Unsafe } {
+    let was = now(n).on
+    if was == to { return }
+    let at = root_of(was)
+    EFFECT.edit(n.calls(), { mut s => s.on = to })
+    if !at.empty() { at.redraw() }
+    again(n)
+}
+fn scrolled(by: host.Node) needs { host.win.All, std.Unsafe } { for n in those(FOLLOWERS) { if scroll(n, now(n)) == by { again(n) } } }
+fn batch(r: host.Reader) needs { host.win.All, std.Unsafe } {
+    let all: Vec<host.Node> = Vec.new()
+    for n in those(WHOLES) { if now(n).changes { all.push(n) } }
+    if all.is_empty() { return }
+    let operations = r.bytes()
+    for n in all { if host.win.draw.effect_logic.sets(operations[..], n.slot()) { comes(n) } }
+}
+
+pub fn load() needs { host.win.All, std.Unsafe } {
+    EFFECT.begin()
+    let t: host.NodeCalls = EFFECT.face()
+    host.NodeCalls_on.args(t, { _, n, move r => args(n, r) })
+    host.NodeCalls_on.inside(t, { me, _ => EFFECT.state(me).inner })
+    host.NodeCalls_on.setFrame(t, { _, n, r, animate => framed(n, r, animate) })
+    host.NodeCalls_on.gone(t, { _, n => gone(n) })
+    win.like(t, host.plain())
+    EFFECT.done()
+
+    LENS.begin()
+    let l: host.DecorCalls = LENS.face()
+    host.DecorCalls_on.push(l, { me, n, d => lens_push(me, n, d) })
+    host.DecorCalls_on.pop(l, { me, n, d => lens_pop(me, n, d) })
+    host.DecorCalls_on.reach(l, { me, _ => lens_reach(me) })
+    host.DecorCalls_on.reads(l, { me, _ => lens_reads(me) })
+    win.like(l, host.C.VeinPlainDecor())
+    LENS.done()
+
+    STAGE.begin()
+    let s: host.DecorCalls = STAGE.face()
+    host.DecorCalls_on.push(s, { me, n, d => stage_push(me, n, d) })
+    host.DecorCalls_on.pop(s, { me, n, d => stage_pop(me, n, d) })
+    host.DecorCalls_on.reads(s, { me, n => if on_stage(me, n) { 0.0 } else { -1.0 } })
+    host.DecorCalls_on.last(s, { me => host.stop_frames(STAGE.state(me).ticket) })
+    win.like(s, host.C.VeinPlainDecor())
+    STAGE.done()
+
+    host.on_native("effect", { => made() })
+    host.on_facet(603, { _, n, move r => drives(n, r) })
+    host.on_facet(601, { _, n, move r => said(n, r) })
+    host.C.VeinArtOnPasses({ n => takes(n) })
+    host.C.VeinHookDrawing({ w => draws(w) })
+    host.C.VeinHookScrolled({ n => scrolled(n) })
+    host.C.VeinHookComing({ move r => batch(r) })
+}
