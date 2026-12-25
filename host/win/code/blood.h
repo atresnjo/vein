@@ -97,6 +97,19 @@ plain::Reader VeinHeldFiles(board::Held *what);
 /// The first of `families` there is, and the collection it is in, which the caller releases; null for the system's.
 plain::Reader VeinFontFamily(const char *families, uint64_t length, bool mono, float size, IDWriteFontCollection **in);
 void VeinPaintEmoji(IDWriteTextLayout *layout, const wchar_t *text, uint64_t units);
+
+// ---- What the diff view alone asks for
+
+/// A `text::Selectable` whose text can be selected now; how many units it has; and the one nearest to a point of the node.
+bool VeinSelectable(Node *n);
+uint32_t VeinSelectableLength(Node *n);
+uint32_t VeinSelectablePlace(Node *n, plain::Point p);
+/// `text::pressesText` and `clearSelection`.
+bool VeinPressesText();
+void VeinClearSelection();
+/// `text::selectOtherwise`: whether a selection of another kind is meant by a text, or null for the window; and its `Acts`, which hear
+/// of the text they were asked for last, null once that is gone.
+void VeinSelectOtherwise(bool (*mine)(Window *w, Node *text), bool (*can)(Node *text, uint32_t act), void (*act)(Node *text, uint32_t act));
 }
 #pragma clang diagnostic pop
 }
