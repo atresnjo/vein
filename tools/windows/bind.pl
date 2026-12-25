@@ -431,7 +431,7 @@ sub plan {
       }
       elsif ($k eq 'ptr' && $to->{to}{k} eq 'iface' && $m->{many} && !$m->{out} && !$m->{opt}) { my $b = bt($to->{to}); ($w, $o, $a) = ("$n: [$b]", "\@ptr [$b]", $n) }
       elsif ($k eq 'ptr' && $m->{out} && !$m->{opt} && !$m->{many}) { ($w, $o, $a) = ("mut $n: u64", 'mut u64', "mut $n") }
-      elsif (is_text($to) && ($in || $m->{in} && !$m->{out}) && !($m->{many} && !$m->{ended} && !$m->{opt})) { ($w, $o, $a) = ("$n: ${P}Wide", 'u64', "$n.at()") }
+      elsif (is_text($to) && ($in || $m->{in} && !$m->{out}) && !($m->{many} && !$m->{ended} && !$m->{opt})) { ($w, $o, $a) = ("$n: ${P}Wide", 'u64', "$n.lent_at()") }
       elsif ($k eq 'num' && $to->{b} eq 'u8' && $in && ($t->{td} // '') =~ /STR$/ && !$m->{opt} && !$m->{many}) { ($w, $o, $a) = ("$n: std.ffi.CStr", 'std.ffi.CStr', $n) }
       elsif ($flat && $k ne 'iface' && $m->{opt} && $m->{many} && !$m->{out} && !($m->{bytes} && $k ne 'num')) { my $b = bt($to); ($w, $o, $a) = ("$n: Option<[$b]>", "\@ptr Option<[$b]>", $n) }
       elsif (!$flat || $m->{opt} || $m->{none} && !$t->{ref} || $m->{unique} && $k ne 'struct') {}
