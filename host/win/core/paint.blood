@@ -1,8 +1,12 @@
 // Adapted from other work and changed; see THIRD_PARTY.md.
 //
-/// Which part of a window is drawn again, as numbers: places that changed in points, the pixels they and what reads
-/// from them cover, merged into a few rectangles; when to draw all of it; when what lies over another device's visual
-/// begins a sheet of its own; the round corners cut around such a visual; and how long to wait after a frame that failed.
+/// What a window shows. Only what changed is drawn: each node knows what it covered, and one that says `redraw` has that and
+/// what it covers now drawn again, with everything else that lies there. What other devices draw lies between sheets of ours.
+///
+/// First as numbers: places that changed in points, the pixels they and what reads from them cover, merged into a few
+/// rectangles; when to draw all of it; when what lies over another device's visual begins a sheet of its own; the round
+/// corners cut around such a visual; and how long to wait after a frame that failed. Then the painter of each window, with
+/// DirectComposition and DXGI. `Painter` of core.h holds one, and flat_paint.cpp has what it asks of the C++. On the UI thread.
 namespace host.win.core.paint
 
 /// Pixels of a window: left, top, right, bottom, as a `RECT`.
@@ -165,7 +169,7 @@ pub fn edged(lined: bool, decorated: bool) -> bool { lined || decorated }
 pub fn paints(lined: bool, plain_box: bool, filled: bool, shadow: bool, decorated: bool) -> bool { lined || !plain_box || filled || shadow || decorated }
 
 /// The round corners of the nearest box around a visual that clips, in window pixels: the rectangle and each radius.
-@derive(Copy) pub struct Cut { pub left: f32 = 0.0, pub top: f32 = 0.0, pub right: f32 = 0.0, pub bottom: f32 = 0.0, pub radii: [f32; 4] = [0.0, 0.0, 0.0, 0.0] }
+@derive(Copy, Eq) pub struct Cut { pub left: f32 = 0.0, pub top: f32 = 0.0, pub right: f32 = 0.0, pub bottom: f32 = 0.0, pub radii: [f32; 4] = [0.0, 0.0, 0.0, 0.0] }
 /// The cut of a box of `w` by `h` with `corners`, placed by `at` in a window of `dots`: none when it is turned or mirrored.
 pub fn cut(at: host.win.core.pose.Matrix, w: f32, h: f32, corners: [f32; 4], dots: f32) -> Option<Cut> {
     if !at.straight() || at.a <= 0.0 || at.d <= 0.0 { return .None }
@@ -193,3 +197,840 @@ pub fn Losses.lost(mut l: Losses, ms: f64) -> bool {
     l.count += 1
     l.count > 5
 }
+/// What the log says of a frame that failed: `what: 0x887a0005`.
+pub fn failure(what: str, hr: i32) -> str {
+    let digits = "0123456789abcdef"
+    let n = hr.to_u32()
+    let out = "$what: 0x"
+    for i in 0..8u32 {
+        let d = ((n >> (28 - 4 * i)) & 15).to_u64()
+        out.push(digits[d..d + 1])
+    }
+    out
+}
+/// The device is gone, and all made of it with it: everything is made again, and not tried again as it is.
+pub fn lost(hr: i32) -> bool {
+    hr == win.DXGI_ERROR_DEVICE_REMOVED || hr == win.DXGI_ERROR_DEVICE_RESET || hr == win.D2DERR_RECREATE_TARGET || hr == win.DXGI_ERROR_DRIVER_INTERNAL_ERROR
+}
+
+// ---- The painter of a window
+
+/// A sheet of ours: `picture` shows what is drawn on it, `layer` the visuals that lie on it, the frames in `has` from the
+/// bottom up. The first has the window's color or is clear, those over it are clear.
+@derive(Copy) struct Sheet {
+    picture: win.Strong<win.IDCompositionVisual>, layer: win.Strong<win.IDCompositionVisual>,
+    chain: win.Strong<win.IDXGISwapChain1>, bitmap: win.Strong<win.ID2D1Bitmap1>,
+    has: win.List<u64>
+}
+/// A node with a visual of another device, in the window. Until it is `taken` up, it is only known: then `frame`, ours around
+/// `visual`, cuts that to the round corners `cut`, `last` is what the node was told, and `covers` what it covers of the window.
+/// The node is no `Ref`: a node tells its painters when it is destroyed.
+@derive(Copy) struct Seen {
+    node: u64, taken: bool, placed: bool,
+    visual: win.Strong<win.IDCompositionVisual>, frame: win.Strong<win.IDCompositionVisual>,
+    last: host.Placement, covers: host.Rect, cut: Cut
+}
+/// A node that draws from what lies below it, and from where in the window.
+@derive(Copy) struct Reads { node: u64 = 0, from: host.Rect = host.Rect {} }
+
+/// What asked to be drawn since the last frame (`touched`, nodes that tell their painters when they are destroyed), and what
+/// that changed: all of it, `whole`, or places in the window's points. What the frame before changed, for the buffer that has
+/// it. Those that read from below; the visuals; whose placement is another. The window's target, the visuals that hold the
+/// sheets and the one above them; how many sheets are drawn, and how many are in the window. The size of the buffers and the
+/// device they are of. Frames in a row that did not come out.
+@derive(Copy) struct Painter {
+    w: host.Window,
+    touched: win.List<u64>,
+    stains: win.List<host.Rect>, earlier: win.List<host.Rect>,
+    whole: bool, earlier_whole: bool,
+    readers: win.List<Reads>,
+    visuals: win.List<Seen>,
+    news: win.List<host.Ref>,
+    composition: win.Strong<win.IDCompositionTarget>,
+    root: win.Strong<win.IDCompositionVisual>, over: win.Strong<win.IDCompositionVisual>,
+    sheets: win.List<Sheet>,
+    used: u32, stacked: u32,
+    has: win.SIZE, dots: f32, generation: u32,
+    failures: u32
+}
+const PAINTER: win.Kind<Painter> = win.kind("host.win.core.paint")
+/// Every painter there is, for a node that is destroyed. Not held: each takes itself out when it ends.
+@derive(Copy) struct Painters { all: win.List<u64> }
+const PAINTERS: win.Fixed<Painters> = win.fixed("host.win.core.paint.painters")
+
+const NO_VISUAL: win.Strong<win.IDCompositionVisual> = win.strong(win.IDCompositionVisual { raw: 0 })
+const NO_TARGET: win.Strong<win.IDCompositionTarget> = win.strong(win.IDCompositionTarget { raw: 0 })
+const NO_CHAIN: win.Strong<win.IDXGISwapChain1> = win.strong(win.IDXGISwapChain1 { raw: 0 })
+const NO_BITMAP: win.Strong<win.ID2D1Bitmap1> = win.strong(win.ID2D1Bitmap1 { raw: 0 })
+const NO_PLACE: host.Rect = host.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+const NOBODY: host.Ref = host.Ref { slot: 0, id: 0 }
+const IDENTITY_D2D: win.D2D1_MATRIX_3X2_F = win.D2D1_MATRIX_3X2_F { m11: 1.0, m12: 0.0, m21: 0.0, m22: 1.0, dx: 0.0, dy: 0.0 }
+
+pub fn load() needs { host.win.All, std.Unsafe } {
+    PAINTER.begin()
+    let t: win.IUnknown = PAINTER.face()
+    win.Basis.last(t.raw, { me => ended(win.IUnknown { raw: me }) })
+    PAINTER.done()
+}
+
+fn ours(r: host.Rect) -> host.win.core.pose.Rect { r4(r.x, r.y, r.w, r.h) }
+fn theirs(r: host.win.core.pose.Rect) -> host.Rect { host.Rect { x: r.x, y: r.y, w: r.w, h: r.h } }
+fn matrix(m: win.D2D1_MATRIX_3X2_F) -> host.win.core.pose.Matrix { host.win.core.pose.Matrix { a: m.m11, b: m.m12, c: m.m21, d: m.m22, dx: m.dx, dy: m.dy } }
+fn d2d(m: host.win.core.pose.Matrix) -> win.D2D1_MATRIX_3X2_F { win.D2D1_MATRIX_3X2_F { m11: m.a, m12: m.b, m21: m.c, m22: m.d, dx: m.dx, dy: m.dy } }
+fn node(raw: u64) -> host.Node { host.Node { raw } }
+/// An empty list that is there already, so that a copy of it can be added to.
+fn list_of<T: std.Copy>(move zero: T) -> win.List<T> needs { host.win.All, std.Unsafe } {
+    let l: win.List<T> = win.List.new()
+    l.push(move zero)
+    l.remove(0)
+    l
+}
+fn no_seen(n: u64) -> Seen {
+    Seen { node: n, taken: false, placed: false, visual: NO_VISUAL, frame: NO_VISUAL, last: host.Placement {}, covers: NO_PLACE, cut: Cut {} }
+}
+fn no_sheet(has: win.List<u64>) -> Sheet { Sheet { picture: NO_VISUAL, layer: NO_VISUAL, chain: NO_CHAIN, bitmap: NO_BITMAP, has } }
+
+fn covered(n: host.Node) -> host.Covered needs { host.win.All, std.Unsafe } { let c = host.Covered {}; host.C.VeinCoveredOf(n, mut c); c }
+fn painted(w: host.Window) -> host.Painted needs { host.win.All, std.Unsafe } { let p = host.Painted {}; host.C.VeinWinPainted(w, mut p); p }
+/// How `n` is drawn now in what lies at `around`: its matrix to the window first.
+fn stood(n: host.Node, around: host.win.core.pose.Matrix) -> Option<(host.win.core.pose.Matrix, host.win.core.draw.Stood)> needs { host.win.All, std.Unsafe } {
+    let .Some(s) = host.win.core.draw.stand(n, around, false) else { return .None }
+    .Some((s.at, s))
+}
+fn sticks(n: host.Node) -> bool needs { std.Unsafe } { let p = n.pinned(); p.x != 0.0 || p.y != 0.0 }
+/// Where it puts its children, when that is not itself: a scroll view's content.
+fn inner_of(n: host.Node) -> host.Node needs { host.win.All, std.Unsafe } {
+    let i = host.its().inside(n)
+    if i.raw == n.raw { host.NONE } else { i }
+}
+fn seen_at(s: Painter, n: host.Node) -> Option<u64> needs { host.win.All, std.Unsafe } {
+    for i in 0..s.visuals.len() { if s.visuals.get(i).node == n.raw { return .Some(i) } }
+    .None
+}
+fn painters() -> Vec<win.IUnknown> needs { host.win.All, std.Unsafe } {
+    let l = PAINTERS.get().all
+    let all: Vec<win.IUnknown> = []
+    for i in 0..l.len() { all.push(win.IUnknown { raw: l.get(i) }) }
+    all
+}
+/// What is in a list, which is empty from then on.
+fn drained(l: win.List<u64>) -> Vec<u64> needs { host.win.All, std.Unsafe } {
+    let all: Vec<u64> = []
+    for i in 0..l.len() { all.push(l.get(i)) }
+    l.clear()
+    all
+}
+fn untouched(n: host.Node) needs { host.win.All, std.Unsafe } { let k = covered(n); k.touched = false; host.C.VeinSetCovered(n, k) }
+/// Runs `f` with `state` on the UI thread in `ms`.
+@inline fn after_ms<T: std.Copy>(ms: u32, move state: T, f: (T) -> ()) needs { host.win.All, std.Unsafe } {
+    let box = win.boxed(move state)
+    defer box.release()
+    let _ = host.C.VeinAfter(ms, { box => f(win.unboxed<T>(box)) }, box.it())
+}
+
+/// A painter for `w`, which nothing has asked to draw yet.
+fn made(w: host.Window) -> win.Own<win.IUnknown> needs { host.win.All, std.Unsafe } {
+    let p: win.Own<win.IUnknown> = PAINTER.make()
+    let (touched, stains, earlier, readers) = (list_of(0u64), list_of(NO_PLACE), list_of(NO_PLACE), list_of(Reads {}))
+    let (visuals, news, sheets) = (list_of(no_seen(0)), list_of(NOBODY), list_of(no_sheet(win.List.new())))
+    PAINTER.edit(p.it(), { mut s =>
+        s.w = w
+        s.whole = true
+        s.earlier_whole = true
+        s.used = 1
+        s.touched = touched
+        s.stains = stains
+        s.earlier = earlier
+        s.readers = readers
+        s.visuals = visuals
+        s.news = news
+        s.sheets = sheets
+    })
+    let raw = p.it().raw
+    PAINTERS.edit({ mut t => t.all.push(raw) })
+    p
+}
+/// The window is gone: the nodes it was asked for by do not know of it any more, and what it held goes.
+fn ended(me: win.IUnknown) needs { host.win.All, std.Unsafe } {
+    let s = PAINTER.state(me)
+    for raw in drained(s.touched) { untouched(node(raw)) }
+    let all = PAINTERS.get().all
+    let i = all.len()
+    while i > 0 { i -= 1; if all.get(i) == me.raw { all.remove(i) } }
+}
+
+// ---- What asks to be drawn
+
+fn all(me: win.IUnknown) needs { host.win.All, std.Unsafe } { PAINTER.edit(me, { mut s => s.whole = true }) }
+fn stain(me: win.IUnknown, r: host.win.core.pose.Rect) needs { host.win.All, std.Unsafe } {
+    let s = PAINTER.state(me)
+    if !s.whole && !empty(r) { s.stains.push(theirs(r)) }
+}
+fn touch(me: win.IUnknown, n: host.Node) needs { host.win.All, std.Unsafe } {
+    let s = PAINTER.state(me)
+    if s.whole { return }
+    let k = covered(n)
+    if k.touched { return }
+    k.touched = true
+    k.known = true
+    host.C.VeinSetCovered(n, k)
+    s.touched.push(n.raw)
+    // Where it was; it may be somewhere else, or nowhere, when it is drawn.
+    stain(me, ours(k.all))
+}
+fn left(me: win.IUnknown, n: host.Node) needs { host.win.All, std.Unsafe } {
+    stain(me, ours(covered(n).all))
+    // Another window may get it, and has to hear of it anew.
+    untouch_all(me, n)
+}
+fn untouch_all(me: win.IUnknown, one: host.Node) needs { host.win.All, std.Unsafe } {
+    if covered(one).touched {
+        untouched(one)
+        drop_touched(PAINTER.state(me), one)
+    }
+    for c in one.children() { untouch_all(me, c) }
+    let inside = inner_of(one)
+    if !inside.empty() { untouch_all(me, inside) }
+}
+fn drop_touched(s: Painter, n: host.Node) needs { host.win.All, std.Unsafe } {
+    let i = s.touched.len()
+    while i > 0 { i -= 1; if s.touched.get(i) == n.raw { s.touched.remove(i) } }
+}
+fn forget(me: win.IUnknown, n: host.Node) needs { host.win.All, std.Unsafe } {
+    let s = PAINTER.state(me)
+    if covered(n).touched { drop_touched(s, n) }
+    let r = s.readers.len()
+    while r > 0 { r -= 1; if s.readers.get(r).node == n.raw { s.readers.remove(r) } }
+    let .Some(i) = seen_at(s, n) else { return }
+    let frame = s.visuals.get(i).frame.get()
+    if frame.raw != 0 {
+        for k in 0..s.sheets.len() {
+            let sheet = s.sheets.get(k)
+            for j in 0..sheet.has.len() {
+                if sheet.has.get(j) == frame.raw { let _ = sheet.layer.get().RemoveVisual(frame); sheet.has.remove(j); break }
+            }
+        }
+        let _ = frame.RemoveAllVisuals()
+    }
+    s.visuals.remove(i)
+    host.C.VeinWinWake(s.w)
+}
+/// Other painters that took up `n`'s visual let go of it.
+fn others_forget(me: win.IUnknown, n: host.Node) needs { host.win.All, std.Unsafe } {
+    for p in painters() {
+        if p.raw == me.raw { continue }
+        let s = PAINTER.state(p)
+        match seen_at(s, n) { .Some(i) => { if s.visuals.get(i).taken { forget(p, n) } }, .None => {} }
+    }
+}
+
+// ---- What it covers
+
+/// What is around a node, from the window on: its matrix to the window, what of the window it may show in, and the opacity
+/// of those around it. `ok` false when some of it does not show; `began` once it was asked for the opacity.
+@derive(Copy) struct Around { ok: bool, began: bool, at: host.win.core.pose.Matrix, visible: host.win.core.pose.Rect, opacity: f32 }
+fn surroundings(s: Painter, n: host.Node) -> Around needs { host.win.All, std.Unsafe } {
+    let out = Around { ok: false, began: false, at: host.win.core.pose.IDENTITY, visible: r4(0.0, 0.0, 0.0, 0.0), opacity: 1.0 }
+    let chain: Vec<host.Node> = []
+    let p = n.parent()
+    while !p.empty() { chain.push(p); p = p.parent() }
+    let content = s.w.root()
+    let top = if chain.is_empty() { n } else { chain[chain.len() - 1] }
+    if top.raw != content.raw { return out }
+    let size = s.w.size()
+    out.began = true
+    out.visible = r4(0.0, 0.0, size.w, size.h)
+    let i = chain.len()
+    while i > 0 {
+        i -= 1
+        let q = chain[i]
+        let .Some((at, st)) = stood(q, out.at) else { return out }
+        out.at = at
+        out.opacity *= st.own
+        if host.C.VeinClips(q) { let d = q.drawn(); out.visible = host.win.core.pose.overlap(out.visible, host.win.core.pose.box_of(at, r4(0.0, 0.0, d.w, d.h))) }
+    }
+    out.ok = true
+    out
+}
+/// Notes what `n` and all in it cover, and answers with it.
+fn mark(me: win.IUnknown, n: host.Node, at_around: host.win.core.pose.Matrix, visible: host.win.core.pose.Rect) -> host.win.core.pose.Rect needs { host.win.All, std.Unsafe } {
+    let k = covered(n)
+    k.known = true
+    k.all = NO_PLACE
+    k.own = NO_PLACE
+    k.paints = false
+    k.edged = false
+    let s = PAINTER.state(me)
+    if host.its().visual(n).raw != 0 && seen_at(s, n).is_none() { s.visuals.push(no_seen(n.raw)) }
+    let .Some((at, st)) = stood(n, at_around) else { host.C.VeinSetCovered(n, k); return r4(0.0, 0.0, 0.0, 0.0) }
+    let d = n.drawn()
+    let bounds = r4(0.0, 0.0, d.w, d.h)
+    let own = host.win.core.pose.overlap(visible, host.win.core.pose.box_of(at, grown(bounds, st.reach)))
+    k.own = theirs(own)
+    let there = !empty(own)
+    let cut = host.C.VeinClips(n)
+    let inside = inner_of(n)
+    let kids = n.children()
+    if !there && (cut || kids.is_empty()) && inside.empty() { host.C.VeinSetCovered(n, k); return r4(0.0, 0.0, 0.0, 0.0) }
+    let lined = st.shown.ringWidth > 0.0 || st.shown.width > 0.0 || n.sided()
+    let decorated = host.C.VeinDecorCount(n) > 0
+    k.edged = there && edged(lined, decorated)
+    k.paints = there && paints(lined, n.kind() == host.K_BOX, st.shown.bg.a > 0.0, (n.paint().flags & host.F_SHADOW) != 0, decorated)
+    let reads = if there { host.C.VeinDecorsRead(n) } else { -1.0 }
+    let r = s.readers.len()
+    let reader: Option<u64> = .None
+    while r > 0 { r -= 1; if s.readers.get(r).node == n.raw { reader = .Some(r); break } }
+    if reads < 0.0 {
+        match reader { .Some(i) => s.readers.remove(i), .None => {} }
+    } else {
+        // Also what is cut off around it: it reads the pixels and not what shows of them.
+        let from = theirs(host.win.core.pose.box_of(at, grown(bounds, most(reads, st.reach))))
+        match reader { .Some(i) => s.readers.set(i, Reads { node: n.raw, from }), .None => s.readers.push(Reads { node: n.raw, from }) }
+    }
+    let all = own
+    let within = if cut { host.win.core.pose.overlap(visible, host.win.core.pose.box_of(at, bounds)) } else { visible }
+    if cut && empty(within) { k.all = theirs(all); host.C.VeinSetCovered(n, k); return all }
+    if !inside.empty() { all = join(all, mark(me, inside, at, within)) } else { for c in kids { all = join(all, mark(me, c, at, within)) } }
+    k.all = theirs(all)
+    host.C.VeinSetCovered(n, k)
+    all
+}
+
+// ---- Visuals of other devices
+
+/// Finds where each is and what of it shows.
+fn place_visuals(me: win.IUnknown) needs { host.win.All, std.Unsafe } {
+    let s = PAINTER.state(me)
+    let dots = s.w.scale()
+    let content = s.w.root()
+    let i: u64 = 0
+    while i < s.visuals.len() {
+        let e = s.visuals.get(i)
+        let n = node(e.node)
+        let v = host.its().visual(n)
+        let top = n
+        while !top.parent().empty() { top = top.parent() }
+        if v.raw == 0 || top.raw != content.raw { forget(me, n); continue }
+        if !e.taken || e.visual.get().raw != v.raw {
+            others_forget(me, n)
+            s.visuals.edit(i, { mut x => x.taken = true })
+            if e.frame.empty() && frame_made(s, i) < 0 { i += 1; continue }
+            let frame = s.visuals.get(i).frame.get()
+            let _ = frame.RemoveAllVisuals()
+            // It knows nothing of where it is.
+            s.visuals.edit(i, { mut x => x.visual = win.strong(v); x.placed = false })
+            let _ = frame.AddVisual(v, 0, win.IDCompositionVisual { raw: 0 })
+        }
+        let q = s.visuals.get(i)
+        let p = q.last
+        let a = surroundings(s, n)
+        if a.began { p.opacity = a.opacity }
+        let shown = a.ok
+        if shown {
+            match stood(n, a.at) {
+                .None => { shown = false },
+                .Some((at, st)) => {
+                    let d = n.drawn()
+                    let c = host.win.core.pose.overlap(a.visible, host.win.core.pose.box_of(at, r4(0.0, 0.0, d.w, d.h)))
+                    s.visuals.edit(i, { mut x => x.covers = theirs(c) })
+                    p.at = d2d(at.then(host.win.core.pose.scaled(dots, dots, 0.0, 0.0)))
+                    p.bounds = host.Rect { x: 0.0, y: 0.0, w: d.w, h: d.h }
+                    p.clip = win.D2D1_RECT_F { left: c.x * dots, top: c.y * dots, right: (c.x + c.w) * dots, bottom: (c.y + c.h) * dots }
+                    p.opacity *= st.own
+                    shown = !empty(c)
+                },
+            }
+        }
+        p.shown = shown
+        if shown { round_off(s, i, n) }
+        let was = q.last
+        let same = q.placed && p.shown == was.shown && p.opacity == was.opacity && p.at == was.at && p.bounds == was.bounds && p.clip == was.clip
+        s.visuals.edit(i, { mut x => x.last = p; if !same { x.placed = true } })
+        if !same { s.news.push(n.keep()) }
+        i += 1
+    }
+}
+fn frame_made(s: Painter, i: u64) -> i32 needs { host.win.All, std.Unsafe } {
+    let f = win.none<win.IDCompositionVisual>()
+    let hr = host.gfx().dcomp.CreateVisual(mut f)
+    defer f.release()
+    let it = f.it()
+    if hr >= 0 { s.visuals.edit(i, { mut x => x.frame = win.strong(it) }) }
+    hr
+}
+/// What clips it says what it shows; the round corners of the nearest that has some are cut here.
+fn round_off(s: Painter, i: u64, n: host.Node) needs { host.win.All, std.Unsafe } {
+    let c = Cut {}
+    let p = n
+    while !p.empty() {
+        if !host.C.VeinClips(p) || !p.rounded() { p = p.parent(); continue }
+        let a = surroundings(s, p)
+        if a.ok {
+            match stood(p, a.at) {
+                .Some((at, _)) => { let d = p.drawn(); c = cut(at, d.w, d.h, p.corners(), s.w.scale()) ?? Cut {} },
+                .None => {},
+            }
+        }
+        break
+    }
+    let e = s.visuals.get(i)
+    if c == e.cut { return }
+    s.visuals.edit(i, { mut x => x.cut = c })
+    let frame = e.frame.get()
+    if c.right <= c.left { let _ = frame.SetClip_2(win.IDCompositionClip { raw: 0 }); return }
+    let clip = win.none<win.IDCompositionRectangleClip>()
+    let hr = host.gfx().dcomp.CreateRectangleClip(mut clip)
+    defer clip.release()
+    if hr < 0 { return }
+    let r = clip.it()
+    let _ = r.SetLeft(c.left)
+    let _ = r.SetTop(c.top)
+    let _ = r.SetRight(c.right)
+    let _ = r.SetBottom(c.bottom)
+    let _ = r.SetTopLeftRadiusX(c.radii[0])
+    let _ = r.SetTopLeftRadiusY(c.radii[0])
+    let _ = r.SetTopRightRadiusX(c.radii[1])
+    let _ = r.SetTopRightRadiusY(c.radii[1])
+    let _ = r.SetBottomRightRadiusX(c.radii[2])
+    let _ = r.SetBottomRightRadiusY(c.radii[2])
+    let _ = r.SetBottomLeftRadiusX(c.radii[3])
+    let _ = r.SetBottomLeftRadiusY(c.radii[3])
+    let _ = frame.SetClip_2(win.IDCompositionClip { raw: r.raw })
+}
+
+/// Going through the tree as it is drawn: the sheets, and the nodes of the visuals that show on each.
+struct Survey { sheets: Sheets, order: Vec<Vec<u64>> }
+fn begin_sheet(mut v: Survey, r: host.win.core.pose.Rect) { if v.sheets.cover(r) { v.order.push([]) } }
+fn go(me: win.IUnknown, s: Painter, mut v: Survey, n: host.Node) needs { host.win.All, std.Unsafe } {
+    let k = covered(n)
+    if empty(ours(k.all)) || n.hidden() { return }
+    if k.paints { begin_sheet(mut v, ours(k.own)) }
+    let from = v.sheets.now
+    let before = v.sheets.open.len()
+    match seen_at(s, n) {
+        .Some(i) => {
+            let e = s.visuals.get(i)
+            if e.taken && e.last.shown { v.sheets.open.push(ours(e.covers)); let last = v.order.len() - 1; v.order[last].push(n.raw) }
+        },
+        .None => {},
+    }
+    let inside = inner_of(n)
+    if !inside.empty() { go(me, s, mut v, inside) } else {
+        let kids = n.children()
+        for pinned in [false, true] { for c in kids { if sticks(c) == pinned { go(me, s, mut v, c) } } }
+    }
+    if k.edged && !v.sheets.open.is_empty() && (v.sheets.now != from || v.sheets.open.len() > before) {
+        edge(s, mut v, n, if v.sheets.now == from { before } else { 0 })
+    }
+    let to = v.sheets.now
+    if k.from != from || k.to != to {
+        let now = covered(n)
+        now.from = from
+        now.to = to
+        host.C.VeinSetCovered(n, now)
+        stain(me, ours(k.all))
+    }
+}
+/// Its border, and what its decorations draw last, over a visual in it.
+fn edge(s: Painter, mut v: Survey, n: host.Node, first: u64) needs { host.win.All, std.Unsafe } {
+    let a = surroundings(s, n)
+    if !a.ok { return }
+    let .Some((at, st)) = stood(n, a.at) else { return }
+    let wide = st.shown.width
+    let round: f32 = 0.0
+    if n.sided() { for w in n.widths() { wide = most(wide, w) } }
+    for c in n.corners() { round = most(round, c) }
+    let d = n.drawn()
+    let inside = inner(at, d.w, d.h, wide, round)
+    let back = at.inverse()
+    for i in first..v.sheets.open.len() {
+        let r = v.sheets.open[i]
+        let over = edges_over(wide, st.shown.ringWidth, inside, r)
+        if !over { match back { .Some(b) => { over = host.C.VeinDecorsTop(n, theirs(host.win.core.pose.box_of(b, r))) }, .None => {} } }
+        if over { begin_sheet(mut v, r); return }
+    }
+}
+/// How many sheets there are, and the visuals that show by the sheet they lie on.
+fn arrange(me: win.IUnknown) -> Vec<Vec<u64>> needs { host.win.All, std.Unsafe } {
+    let s = PAINTER.state(me)
+    let shows = false
+    for i in 0..s.visuals.len() { if s.visuals.get(i).last.shown { shows = true } }
+    let order: Vec<Vec<u64>> = []
+    order.push([])
+    let count: u32 = 1
+    if shows {
+        let firsts: Vec<Vec<u64>> = []
+        firsts.push([])
+        let v = Survey { sheets: Sheets {}, order: firsts }
+        let content = s.w.root()
+        if !content.empty() { go(me, s, mut v, content) }
+        let f = painted(s.w)
+        if f.buttons { begin_sheet(mut v, ours(f.strip)) }
+        count = v.sheets.now + 1
+        order = v.order
+    }
+    if count != s.used { PAINTER.edit(me, { mut t => t.used = count; t.whole = true }) }
+    order
+}
+/// The visuals of the window from the bottom up: a sheet of ours, what lies on it, the next sheet.
+fn stack(me: win.IUnknown, order: Vec<Vec<u64>>) needs { host.win.All, std.Unsafe } {
+    let s = PAINTER.state(me)
+    let none = win.IDCompositionVisual { raw: 0 }
+    if s.stacked != s.used {
+        let root = s.root.get()
+        let _ = root.RemoveAllVisuals()
+        for i in 0..s.used.to_u64() {
+            let sheet = s.sheets.get(i)
+            let _ = root.AddVisual(sheet.picture.get(), 0, none)
+            let _ = root.AddVisual(sheet.layer.get(), 0, none)
+        }
+        let _ = root.AddVisual(s.over.get(), 0, none)
+        PAINTER.edit(me, { mut t => t.stacked = t.used })
+    }
+    let count = s.sheets.len()
+    let want: Vec<Vec<u64>> = []
+    for _ in 0..count { want.push([]) }
+    for i in 0..std.num.min(s.used.to_u64(), std.num.min(count, order.len())) {
+        for raw in order[i] {
+            match seen_at(s, node(raw)) { .Some(j) => { let f = s.visuals.get(j).frame; if !f.empty() { want[i].push(f.get().raw) } }, .None => {} }
+        }
+    }
+    // What does not show stays where its part can make it ready.
+    if count > 0 {
+        for j in 0..s.visuals.len() { let e = s.visuals.get(j); if !e.frame.empty() && !e.last.shown { want[0].push(e.frame.get().raw) } }
+    }
+    let differs: Vec<bool> = []
+    for i in 0..count {
+        let has = s.sheets.get(i).has
+        let same = has.len() == want[i].len()
+        if same { for j in 0..has.len() { if has.get(j) != want[i][j] { same = false; break } } }
+        differs.push(!same)
+        if !same { let _ = s.sheets.get(i).layer.get().RemoveAllVisuals() }
+    }
+    for i in 0..count {
+        if !differs[i] { continue }
+        let sheet = s.sheets.get(i)
+        for raw in want[i] { let _ = sheet.layer.get().AddVisual(win.IDCompositionVisual { raw }, 0, none) }
+        sheet.has.clear()
+        for raw in want[i] { sheet.has.push(raw) }
+    }
+}
+fn tell_visuals(me: win.IUnknown) needs { host.win.All, std.Unsafe } {
+    let news = PAINTER.state(me).news
+    let refs: Vec<host.Ref> = []
+    for i in 0..news.len() { refs.push(news.get(i)) }
+    news.clear()
+    for r in refs {
+        let n = r.get()
+        if n.empty() { continue }
+        let s = PAINTER.state(me)
+        match seen_at(s, n) { .Some(i) => host.its().placed(n, s.visuals.get(i).last), .None => {} }
+    }
+}
+fn rest(me: win.IUnknown) needs { host.win.All, std.Unsafe } {
+    // Nothing is lost by drawing all of it when it comes back.
+    PAINTER.edit(me, { mut s => s.whole = true })
+    let s = PAINTER.state(me)
+    for raw in drained(s.touched) { untouched(node(raw)) }
+    s.stains.clear()
+    for i in 0..s.visuals.len() {
+        let e = s.visuals.get(i)
+        if e.last.shown { s.visuals.edit(i, { mut x => x.last.shown = false }); s.news.push(node(e.node).keep()) }
+    }
+    tell_visuals(me)
+}
+fn moved(me: win.IUnknown) needs { host.win.All, std.Unsafe } {
+    let s = PAINTER.state(me)
+    for i in 0..s.visuals.len() { let e = s.visuals.get(i); if e.placed { s.news.push(node(e.node).keep()) } }
+    tell_visuals(me)
+}
+
+// ---- Surfaces
+
+fn drop(me: win.IUnknown) needs { host.win.All, std.Unsafe } {
+    let dc = host.gfx().dc
+    if dc.raw != 0 { dc.SetTarget(win.ID2D1Image { raw: 0 }) }
+    let s = PAINTER.state(me)
+    for i in 0..s.sheets.len() { let l = s.sheets.get(i).layer; if !l.empty() { let _ = l.get().RemoveAllVisuals() } }
+    s.sheets.clear()
+    PAINTER.edit(me, { mut t => t.root = NO_VISUAL; t.over = NO_VISUAL; t.composition = NO_TARGET })
+    // Of the device before this one.
+    for i in 0..s.visuals.len() {
+        let f = s.visuals.get(i).frame
+        if !f.empty() { let _ = f.get().RemoveAllVisuals() }
+        s.visuals.edit(i, { mut x => x.visual = NO_VISUAL; x.frame = NO_VISUAL; x.cut = Cut {} })
+    }
+    PAINTER.edit(me, { mut t => t.has = win.SIZE {}; t.stacked = 0; t.whole = true })
+}
+fn surface(me: win.IUnknown, i: u64) -> i32 needs { host.win.All, std.Unsafe } {
+    let g = host.gfx()
+    let s = PAINTER.state(me)
+    if s.sheets.get(i).picture.empty() {
+        let hr = sheet_visual(s, i, true)
+        if hr < 0 { return hr }
+        let hr = sheet_visual(s, i, false)
+        if hr < 0 { return hr }
+    }
+    if !s.sheets.get(i).bitmap.empty() { return win.S_OK }
+    let chain = s.sheets.get(i).chain
+    if !chain.empty() && chain.get().ResizeBuffers(0, s.has.cx.to_u32(), s.has.cy.to_u32(), win.DXGI_FORMAT_UNKNOWN, 0) < 0 {
+        s.sheets.edit(i, { mut x => x.chain = NO_CHAIN })
+    }
+    let hr = win.S_OK
+    if s.sheets.get(i).chain.empty() {
+        hr = chain_made(s, i, g)
+        if hr >= 0 { let sheet = s.sheets.get(i); hr = sheet.picture.get().SetContent(win.IUnknown { raw: sheet.chain.get().raw }) }
+    }
+    if hr < 0 { return hr }
+    let buffer = win.none<win.IDXGISurface>()
+    let got = s.sheets.get(i).chain.get().GetBuffer<win.IDXGISurface>(0, mut buffer)
+    defer buffer.release()
+    if got < 0 { return got }
+    let k = 96.0 * s.dots
+    let p = win.cell(win.D2D1_BITMAP_PROPERTIES1 {
+        pixelFormat: win.D2D1_PIXEL_FORMAT { format: win.DXGI_FORMAT_B8G8R8A8_UNORM, alphaMode: win.D2D1_ALPHA_MODE_PREMULTIPLIED },
+        dpiX: k, dpiY: k, bitmapOptions: win.D2D1_BITMAP_OPTIONS_TARGET | win.D2D1_BITMAP_OPTIONS_CANNOT_DRAW
+    })
+    defer p.release()
+    let bitmap = win.none<win.ID2D1Bitmap1>()
+    let made = g.dc.CreateBitmapFromDxgiSurface(buffer.it(), p.at(), mut bitmap)
+    defer bitmap.release()
+    let it = bitmap.it()
+    if made >= 0 { s.sheets.edit(i, { mut x => x.bitmap = win.strong(it) }) }
+    made
+}
+/// The visual that shows a sheet's picture, or the one its visuals lie on.
+fn sheet_visual(s: Painter, i: u64, picture: bool) -> i32 needs { host.win.All, std.Unsafe } {
+    let v = win.none<win.IDCompositionVisual>()
+    let hr = host.gfx().dcomp.CreateVisual(mut v)
+    defer v.release()
+    let it = v.it()
+    if hr >= 0 { s.sheets.edit(i, { mut x => if picture { x.picture = win.strong(it) } else { x.layer = win.strong(it) } }) }
+    hr
+}
+fn chain_made(s: Painter, i: u64, g: host.Gfx) -> i32 needs { host.win.All, std.Unsafe } {
+    let d = win.DXGI_SWAP_CHAIN_DESC1 {
+        Width: s.has.cx.to_u32(), Height: s.has.cy.to_u32(),
+        Format: win.DXGI_FORMAT_B8G8R8A8_UNORM,
+        SampleDesc: win.DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+        BufferUsage: win.DXGI_USAGE_RENDER_TARGET_OUTPUT,
+        BufferCount: 2,
+        // The only one a composition's may have.
+        Scaling: win.DXGI_SCALING_STRETCH,
+        // The buffer drawn into next holds the frame before the last.
+        SwapEffect: win.DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL,
+        AlphaMode: win.DXGI_ALPHA_MODE_PREMULTIPLIED
+    }
+    let adapter = win.none<win.IDXGIAdapter>()
+    let hr = g.dxgi.GetAdapter(mut adapter)
+    defer adapter.release()
+    if hr < 0 { return hr }
+    let factory = win.none<win.IDXGIFactory2>()
+    let hr = adapter.it().GetParent<win.IDXGIFactory2>(mut factory)
+    defer factory.release()
+    if hr < 0 { return hr }
+    let chain = win.none<win.IDXGISwapChain1>()
+    let hr = factory.it().CreateSwapChainForComposition(win.IUnknown { raw: g.d3d.raw }, d, win.IDXGIOutput { raw: 0 }, mut chain)
+    defer chain.release()
+    let it = chain.it()
+    if hr >= 0 { s.sheets.edit(i, { mut x => x.chain = win.strong(it) }) }
+    hr
+}
+fn failed(me: win.IUnknown, hr: i32, what: str) -> bool needs { host.win.All, std.Unsafe } {
+    PAINTER.edit(me, { mut s => s.whole = true })
+    if lost(hr) { host.win.core.draw.lost_device(hr); return false }
+    host.log(failure(what, hr))
+    // Nobody else asks for the frame that is missing. An error that stays is not tried for ever.
+    let n = PAINTER.edit(me, { mut s => if s.failures < 1000 { s.failures += 1 }; s.failures })
+    match retry_ms(n) { .Some(ms) => after_ms(ms, PAINTER.state(me).w.hwnd(), { h => woken(h) }), .None => {} }
+    false
+}
+fn woken(h: win.HWND) needs { host.win.All, std.Unsafe } { let w = host.window_of(h); if !w.empty() { host.C.VeinWinWake(w) } }
+fn backdrop(h: win.HWND) needs { host.win.All, std.Unsafe } { let w = host.window_of(h); if !w.empty() { host.C.VeinWinBackdrop(w) } }
+/// The devices are there and as large as the window.
+fn ready(me: win.IUnknown) -> bool needs { host.win.All, std.Unsafe } {
+    let g = host.gfx()
+    if PAINTER.state(me).generation != g.generation { drop(me) }
+    if PAINTER.state(me).composition.empty() {
+        PAINTER.edit(me, { mut s => s.generation = g.generation })
+        let hr = composed(me, g)
+        if hr < 0 { drop(me); return failed(me, hr, "no composition") }
+    }
+    let s = PAINTER.state(me)
+    let pixels = painted(s.w).pixels
+    let dots = s.w.scale()
+    if s.has.cx != pixels.cx || s.has.cy != pixels.cy || s.dots != dots {
+        g.dc.SetTarget(win.ID2D1Image { raw: 0 })
+        for i in 0..s.sheets.len() { s.sheets.edit(i, { mut x => x.bitmap = NO_BITMAP }) }
+        PAINTER.edit(me, { mut t => t.has = pixels; t.dots = dots; t.whole = true })
+    }
+    true
+}
+/// The window's target, with the visual that holds the sheets and the one above them.
+fn composed(me: win.IUnknown, g: host.Gfx) -> i32 needs { host.win.All, std.Unsafe } {
+    let target = win.none<win.IDCompositionTarget>()
+    let hr = g.dcomp.CreateTargetForHwnd(PAINTER.state(me).w.hwnd(), 1, mut target)
+    defer target.release()
+    let t = target.it()
+    if hr < 0 { return hr }
+    PAINTER.edit(me, { mut s => s.composition = win.strong(t) })
+    let root = win.none<win.IDCompositionVisual>()
+    let hr = g.dcomp.CreateVisual(mut root)
+    defer root.release()
+    let r = root.it()
+    if hr < 0 { return hr }
+    PAINTER.edit(me, { mut s => s.root = win.strong(r) })
+    let over = win.none<win.IDCompositionVisual>()
+    let hr = g.dcomp.CreateVisual(mut over)
+    defer over.release()
+    let o = over.it()
+    if hr < 0 { return hr }
+    PAINTER.edit(me, { mut s => s.over = win.strong(o) })
+    let _ = t.SetRoot(r)
+    win.S_OK
+}
+
+// ---- A frame
+
+fn draw(me: win.IUnknown) -> bool needs { host.win.All, std.Unsafe } {
+    if !ready(me) { return false }
+    host.win.core.draw.busy(1)
+    let drew = frame(me)
+    host.win.core.draw.busy(-1)
+    let .Some(any) = drew else { return false }
+    tell_visuals(me)
+    let _ = host.gfx().dcomp.Commit()
+    let s = PAINTER.state(me)
+    let f = painted(s.w)
+    if f.wantsGlass && !f.glass && !f.viewed && f.seeing <= 0 { host.later(s.w.hwnd(), { h => backdrop(h) }) }
+    any
+}
+/// Draws what changed on the sheets: whether that was anything, none when it could not.
+fn frame(me: win.IUnknown) -> Option<bool> needs { host.win.All, std.Unsafe } {
+    let s = PAINTER.state(me)
+    let list = drained(s.touched)
+    let content = s.w.root()
+    if s.whole {
+        for raw in list { untouched(node(raw)) }
+        let size = s.w.size()
+        if !content.empty() { let _ = mark(me, content, host.win.core.pose.IDENTITY, r4(0.0, 0.0, size.w, size.h)) }
+    } else {
+        // The outermost ones: marking a node goes through all in it.
+        let outer: Vec<u64> = []
+        for raw in list {
+            let p = node(raw).parent()
+            while !p.empty() && !covered(p).touched { p = p.parent() }
+            if p.empty() { outer.push(raw) }
+        }
+        for raw in list { untouched(node(raw)) }
+        for raw in outer {
+            let n = node(raw)
+            let a = surroundings(s, n)
+            if !a.ok { let k = covered(n); k.all = NO_PLACE; k.own = NO_PLACE; host.C.VeinSetCovered(n, k); continue }
+            let now = mark(me, n, a.at, a.visible)
+            stain(me, now)
+            let p = n.parent()
+            while !p.empty() { let k = covered(p); k.all = theirs(join(ours(k.all), now)); host.C.VeinSetCovered(p, k); p = p.parent() }
+        }
+    }
+    place_visuals(me)
+    let order = arrange(me)
+    let fresh = PAINTER.edit(me, { mut t => { let was = t.whole; t.whole = false; was } })
+    let s = PAINTER.state(me)
+    let changed: Vec<host.win.core.pose.Rect> = []
+    for i in 0..s.stains.len() { changed.push(ours(s.stains.get(i))) }
+    s.stains.clear()
+    let parts: Vec<Px> = []
+    let everything = false
+    if fresh || !changed.is_empty() {
+        while s.sheets.len() < s.used.to_u64() { s.sheets.push(no_sheet(list_of(0u64))) }
+        for i in 0..s.used.to_u64() {
+            let hr = surface(me, i)
+            if hr < 0 { drop(me); let _ = failed(me, hr, "no surface to draw on"); return .None }
+        }
+        let f = Frames { earlier: [], earlier_whole: s.earlier_whole }
+        for i in 0..s.earlier.len() { f.earlier.push(ours(s.earlier.get(i))) }
+        let reads: Vec<host.win.core.pose.Rect> = []
+        for i in 0..s.readers.len() { reads.push(ours(s.readers.get(i).from)) }
+        let (p, all_of_it) = f.plan(fresh, move changed, reads.view_of(), s.dots, s.has.cx, s.has.cy)
+        parts = p
+        everything = all_of_it
+        s.earlier.clear()
+        for r in f.earlier { s.earlier.push(theirs(r)) }
+        let whole_before = f.earlier_whole
+        PAINTER.edit(me, { mut t => t.earlier_whole = whole_before })
+    }
+    stack(me, order)
+    for i in 0..s.used.to_u64() {
+        if parts.is_empty() { break }
+        if !draw_sheet(me, i, parts.view_of(), everything) { return .None }
+    }
+    .Some(!parts.is_empty())
+}
+fn draw_sheet(me: win.IUnknown, i: u64, parts: [Px], everything: bool) -> bool needs { host.win.All, std.Unsafe } {
+    let s = PAINTER.state(me)
+    let dc = host.gfx().dc
+    let sheet = s.sheets.get(i)
+    let dots = s.dots
+    dc.SetTarget(win.ID2D1Image { raw: sheet.bitmap.get().raw })
+    dc.SetDpi(96.0 * dots, 96.0 * dots)
+    dc.BeginDraw()
+    // On a surface that may be clear there is no ClearType.
+    dc.SetTextAntialiasMode(win.D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE)
+    let last = i + 1 == s.used.to_u64()
+    for p in parts {
+        let r = r4(p.left.to_f32() / dots, p.top.to_f32() / dots, (p.right - p.left).to_f32() / dots, (p.bottom - p.top).to_f32() / dots)
+        dc.SetTransform(IDENTITY_D2D)
+        dc.PushAxisAlignedClip(theirs(r).d2d(), win.D2D1_ANTIALIAS_MODE_ALIASED)
+        let f = painted(s.w)
+        let color = win.cell(if i > 0 || f.seeing > 0 { win.D2D1_COLOR_F {} } else { host.color(host.Color { light: 5, dark: 5 }) })
+        dc.Clear(color.at())
+        color.release()
+        host.win.core.draw.window_tree(s.w, dots, if s.used > 1 { i.to_i32() } else { -1 }, r, last && f.buttons && meet(r, ours(f.strip)))
+        dc.SetTransform(IDENTITY_D2D)
+        dc.PopAxisAlignedClip()
+    }
+    let hr = dc.EndDraw(0, 0)
+    dc.SetTarget(win.ID2D1Image { raw: 0 })
+    // What was drawn may have let go of the sheets: then there is nothing to show.
+    if i >= s.sheets.len() { return false }
+    if hr >= 0 { hr = presented(s.sheets.get(i).chain.get(), i, parts, everything) }
+    if hr < 0 { return failed(me, hr, "a frame did not come out") }
+    PAINTER.edit(me, { mut t => t.failures = 0 })
+    true
+}
+/// Shows what was drawn on a sheet: only `parts` changed, unless `everything` did.
+fn presented(chain: win.IDXGISwapChain1, i: u64, parts: [Px], everything: bool) -> i32 needs { host.win.All, std.Unsafe } {
+    let sync: u32 = if i > 0 { 0 } else { 1 }
+    if everything { return chain.Present1(sync, 0, win.DXGI_PRESENT_PARAMETERS {}) }
+    let rects: Vec<win.RECT> = []
+    for p in parts { rects.push(win.RECT { left: p.left, top: p.top, right: p.right, bottom: p.bottom }) }
+    let at = win.cells(rects.view_of())
+    defer at.release()
+    chain.Present1(sync, 0, win.DXGI_PRESENT_PARAMETERS { DirtyRectsCount: parts.len().to_u32(), pDirtyRects: at.at() })
+}
+
+// ---- What C++ calls
+
+/// `n` leaves for good: the painter that took up its visual lets go of it.
+fn gone(n: host.Node) needs { host.win.All, std.Unsafe } {
+    for p in painters() {
+        let s = PAINTER.state(p)
+        match seen_at(s, n) { .Some(i) => { if s.visuals.get(i).taken { forget(p, n) } }, .None => {} }
+    }
+}
+/// `n` is destroyed: no painter knows it from here on.
+fn ends(n: host.Node) needs { host.win.All, std.Unsafe } { for p in painters() { forget(p, n) } }
+
+@export("VeinPaintMake") pub fn c_make(w: host.Window) -> u64 { provide { std.Unsafe } { provide { host.win.All } { made(w).give() } } }
+@export("VeinPaintAll") pub fn c_all(p: u64) { provide { std.Unsafe } { provide { host.win.All } { all(win.IUnknown { raw: p }) } } }
+@export("VeinPaintTouch") pub fn c_touch(p: u64, n: host.Node) { provide { std.Unsafe } { provide { host.win.All } { touch(win.IUnknown { raw: p }, n) } } }
+@export("VeinPaintStain") pub fn c_stain(p: u64, x: f32, y: f32, w: f32, h: f32) { provide { std.Unsafe } { provide { host.win.All } { stain(win.IUnknown { raw: p }, r4(x, y, w, h)) } } }
+@export("VeinPaintLeft") pub fn c_left(p: u64, n: host.Node) { provide { std.Unsafe } { provide { host.win.All } { left(win.IUnknown { raw: p }, n) } } }
+@export("VeinPaintDraw") pub fn c_draw(p: u64) -> bool { provide { std.Unsafe } { provide { host.win.All } { draw(win.IUnknown { raw: p }) } } }
+@export("VeinPaintRest") pub fn c_rest(p: u64) { provide { std.Unsafe } { provide { host.win.All } { rest(win.IUnknown { raw: p }) } } }
+@export("VeinPaintMoved") pub fn c_moved(p: u64) { provide { std.Unsafe } { provide { host.win.All } { moved(win.IUnknown { raw: p }) } } }
+@export("VeinPaintDrop") pub fn c_drop(p: u64) { provide { std.Unsafe } { provide { host.win.All } { drop(win.IUnknown { raw: p }) } } }
+@export("VeinPaintAbove") pub fn c_above(p: u64) -> u64 { provide { std.Unsafe } { provide { host.win.All } { PAINTER.state(win.IUnknown { raw: p }).over.get().raw } } }
+@export("VeinPaintGone") pub fn c_gone(n: host.Node) { provide { std.Unsafe } { provide { host.win.All } { gone(n) } } }
+@export("VeinPaintEnds") pub fn c_ends(n: host.Node) { provide { std.Unsafe } { provide { host.win.All } { ends(n) } } }
