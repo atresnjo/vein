@@ -27,8 +27,6 @@ void VeinSayPlainly(const char *text, uint64_t length);
 bool VeinQuitting();
 /// The app's first window, null before it is there.
 Window *VeinMainWindow();
-/// Whether a window of the core's was shown, even when it is minimized now.
-bool VeinWindowShows(const Window *w);
 /// How words look at a place, as `script.blood` reads it.
 plain::Reader VeinWordsType(access::Words *w, uint32_t at);
 
@@ -82,17 +80,8 @@ void VeinRunHeld(uint64_t f, IUnknown *data);
 void VeinRedrawAll();
 void VeinTitleBarsFollow();
 
-// ---- pointer.blood
-
-/// Whether a press `y` points down a window moves it, where nothing in it takes the press: it drags from anywhere, or
-/// that is its own title bar with the buttons in it.
-bool VeinPointerOnBar(Window *w, float y);
-
 // ---- focus.blood and keys.blood
 
-/// What has the keyboard in a window of the core's, null for none; and whether the window has it.
-void VeinWinSetFocused(Window *w, Node *n);
-void VeinWinSetKey(Window *w, bool on);
 /// A key to hand on, until `VeinKeyFree`.
 Key *VeinKeyNew(uint32_t vk, uint32_t scan, bool down, bool repeat, uint32_t mods, const char *chord, uint64_t length);
 void VeinKeyFree(Key *k);
@@ -110,46 +99,15 @@ void VeinSetCovered(Node *n, const Covered *c);
 uint32_t VeinDecorCount(const Node *n);
 float VeinDecorsRead(Node *n);
 bool VeinDecorsTop(Node *n, const Rect *part);
-/// What a window of the core's is for its painter: pixels of its client area, how many views see through it, the system's
-/// backdrop behind it and in a view, whether it has buttons of its own and where they are, and whether a node in it asked
-/// for the backdrop.
-struct Painted { SIZE pixels; int32_t seeing; bool glass, viewed, buttons, wantsGlass; Rect strip; };
-void VeinWinPainted(Window *w, Painted *out);
-/// It draws at the next frame; it has the system draw its backdrop.
-void VeinWinWake(Window *w);
-void VeinWinBackdrop(Window *w);
-/// Draws the buttons of a window's own title bar, over what is drawn.
-void VeinWinDrawButtons(Window *w, Draw *d);
 
 // ---- window.blood
 
-/// A window of the core's, `Win` of core.h, field for field as window.blood reads and writes it: all of it at once, put back before
-/// anything else is called, or what changed in between is lost. `pixels` of its client area, `dots` pixels a point.
-struct WinFields {
-    HWND window;
-    Node *content, *tools, *page;
-    Window *below;
-    float dots;
-    SIZE pixels;
-    bool dirty, visible, main, floats, aside, key, bare, ownBar, hidesButtons, dragsAnywhere, wasPlaced, glass, viewed, flat, everywhere, full;
-    uint32_t slot, cannot, level, behind;
-    int32_t seeing, over, held;
-    float bar, toolsHeight, sheer;
-    Size minimum, said;
-    WINDOWPLACEMENT before;
-    int64_t beforeStyle;
-};
-void VeinWinFields(const Window *w, WinFields *out);
-/// All but `key` and `seeing`, which focus.blood and `seeThrough` count.
-void VeinWinSetFields(Window *w, const WinFields *in);
-/// The name its place is kept under.
-plain::Reader VeinWinName(const Window *w);
-void VeinWinSetName(Window *w, const char *name, uint64_t length);
-/// A window of the core's without one of Windows' yet, and its end. C++ for as long as `Window` of host.h is a class.
-Window *VeinWinNew();
-void VeinWinFree(Window *w);
-/// Its painter, lent.
-IUnknown *VeinWinPainter(Window *w);
+/// The C++ object that a window of the core's is for as long as `Window` of host.h is a class, `Win` of core.h: it holds the
+/// address of window.blood's state of the window, and hands each method on to window.blood. And its end.
+Window *VeinWinShell(uint64_t state);
+void VeinWinShellFree(Window *w);
+/// `Window::redraw(Node &)`: what `n` covers draws again. The other methods of `Window` are in ../blood.h.
+void VeinWindowRedrawNode(Window *w, Node *n);
 /// A node of no kind of its own: the content of a window, the page of a view's window.
 Node *VeinNodeNew();
 /// Moves `n`, which is among its parent's children, to just before `before` there; to the end for null. C++ for as long as the
@@ -173,9 +131,6 @@ enum { DECOR_PUSH, DECOR_UNDER, DECOR_FILL, DECOR_FILLED, DECOR_OVER, DECOR_EDGE
 Decor *const *VeinNodeDecors(const Node *n, uint32_t *count);
 bool VeinDecorDoes(Decor *decor, uint32_t what, Node *n, Draw *d);
 float VeinDecorReach(Decor *decor, Node *n);
-/// A node in a window of the core's would show the system's backdrop: the window has it drawn from the next frame on. Whether
-/// it is drawn now.
-bool VeinWinWantsGlass(Window *w);
 
 // ---- node.blood
 
