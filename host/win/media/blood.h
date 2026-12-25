@@ -1,4 +1,4 @@
-// What the media files in Blood use of system/ and access/ for as long as those are C++.
+// What the media files in Blood use of system/ for as long as that is C++.
 #pragma once
 #include "../blood.h"
 
@@ -12,9 +12,6 @@ MIDL_INTERFACE("6b1f0a52-3c1e-4d0c-9a51-7d1be5a10031") DoerCalls : public IUnkno
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wreturn-type-c-linkage"
 extern "C" {
-/// `access::nameOf`.
-plain::Reader VeinNameOf(Node *n);
-
 /// `sys::realPath`: a path without links in it; the same one when there is no such file.
 plain::Reader VeinMediaRealPath(const char *path, uint64_t length);
 /// `sys::moveOver`.
