@@ -7,6 +7,9 @@
 
 struct IRawElementProviderSimple;
 
+namespace vein {
+struct OutWide; // a std::wstring, as ../blood.h has it
+}
 namespace vein::access {
 
 enum { SAID_SELECTED = 1, SAID_DISABLED = 2, SAID_BUSY = 4, SAID_HIDDEN = 8, SAID_FROM_RIGHT = 16 };
@@ -168,8 +171,9 @@ void noticeFocus(Window &w);
 /// The words of a live region or an announcement may have changed with this node.
 void follows(Node *n);
 
-// ---- names.cpp
+// ---- names.blood
 
+extern "C" void VeinAccessCalledFor(uint32_t role, OutWide *out);
 /// What a role is called in the user's language where UI Automation has no name that fits, or "".
-const wchar_t *calledFor(uint32_t role);
+inline std::wstring calledFor(uint32_t role) { std::wstring s; VeinAccessCalledFor(role, reinterpret_cast<OutWide *>(&s)); return s; }
 }
