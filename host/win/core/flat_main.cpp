@@ -22,15 +22,14 @@ void VeinPost(void (*f)(uint64_t data), uint64_t data);
 using namespace vein;
 
 namespace {
-/// A `std::function` for Blood to hold: what a timer or the frame clock calls.
-template <class R, class... A> struct Held final : IUnknown {
-    explicit Held(std::function<R(A...)> f) : f(std::move(f)) {}
-    std::function<R(A...)> f;
+/// A `std::function` for Blood to hold: what a timer calls.
+struct Held final : IUnknown {
+    explicit Held(std::function<void()> f) : f(std::move(f)) {}
+    std::function<void()> f;
     std::atomic<ULONG> count{1};
     HRESULT STDMETHODCALLTYPE QueryInterface(REFIID iid, void **o) override { *o = iid == __uuidof(IUnknown) ? this : nullptr; if (*o) AddRef(); return *o ? S_OK : E_NOINTERFACE; }
     ULONG STDMETHODCALLTYPE AddRef() override { return ++count; }
     ULONG STDMETHODCALLTYPE Release() override { ULONG n = --count; if (!n) delete this; return n; }
-    static R call(A... a, IUnknown *me) { return static_cast<Held *>(me)->f(a...); }
 };
 std::string written(const char *format, va_list all) {
     va_list again;
@@ -43,7 +42,6 @@ std::string written(const char *format, va_list all) {
 }
 /// Runs one that was handed over as a number, once.
 void ran(uint64_t p) { const std::unique_ptr<std::function<void()>> f(reinterpret_cast<std::function<void()> *>(p)); (*f)(); }
-Com<IUnknown> hold(IUnknown *made) { Com<IUnknown> c; c.Attach(made); return c; }
 
 /// main.blood's answers, for C++ to refer to.
 struct { App app; std::wstring data, cache, resources; } known;
@@ -94,10 +92,13 @@ Hooks &hooks() { static auto &h = *new Hooks; return h; }
 
 double now() { return VeinNow(); }
 void post(std::function<void()> fn) { VeinPost(ran, uint64_t(new std::function(std::move(fn)))); }
-Timer after(uint32_t ms, std::function<void()> fn) { return VeinAfter(ms, Held<void>::call, hold(new Held<void>(std::move(fn))).Get()); }
+Timer after(uint32_t ms, std::function<void()> fn) {
+    Com<IUnknown> held;
+    held.Attach(new Held(std::move(fn)));
+    return VeinAfter(ms, [](IUnknown *me) { static_cast<Held *>(me)->f(); }, held.Get());
+}
 void cancel(Timer t) { VeinCancel(t); }
 void wakeFrames() { VeinWakeFrames(); }
-Ticket frames(std::function<bool(double)> tick) { return VeinFrames(Held<bool, double>::call, hold(new Held<bool, double>(std::move(tick))).Get()); }
 
 std::wstring wide(std::string_view s) {
     if (s.empty()) return {};

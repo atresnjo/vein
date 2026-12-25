@@ -761,9 +761,8 @@ double now();
 using Timer = uint64_t;
 Timer after(uint32_t ms, std::function<void()> fn);
 void cancel(Timer t);
-/// Calls `tick` before each composition with `now()` until it answers false.
+/// What is called before each composition, by a number: `host.frames` in Blood.
 using Ticket = uint64_t;
-Ticket frames(std::function<bool(double ms)> tick);
 
 // ---- The environment
 
