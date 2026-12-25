@@ -23,5 +23,13 @@ void VeinDisk(void (*f)(uint64_t data), uint64_t data);
 /// Encrypted for this user of this computer, and open again; none when that fails.
 plain::Reader VeinSealed(const uint8_t *bytes, uint64_t size);
 plain::Reader VeinUnsealed(const uint8_t *bytes, uint64_t size);
+
+// desktop
+/// The window nobody sees, which hears what Windows tells every window and what is sent to this app: `sys::ear`.
+HWND VeinEar();
+/// `f` hears `message` when it reaches the ear, as with `sys::onMessage`. When it answers true, `*result` is the answer.
+void VeinOnEar(uint32_t message, bool (*f)(WPARAM wp, LPARAM lp, LRESULT *result));
+/// A message for the ear that no other file has: `sys::ownMessage`.
+uint32_t VeinOwnMessage();
 }
 }

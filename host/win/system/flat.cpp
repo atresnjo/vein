@@ -22,4 +22,11 @@ static plain::Reader lendSome(const std::optional<std::string> &s) { return s ? 
 static std::string_view bytesOf(const uint8_t *b, uint64_t n) { return {reinterpret_cast<const char *>(b), n}; }
 extern "C" plain::Reader VeinSealed(const uint8_t *b, uint64_t size) { return lendSome(sys::sealed(bytesOf(b, size))); }
 extern "C" plain::Reader VeinUnsealed(const uint8_t *b, uint64_t size) { return lendSome(sys::unsealed(bytesOf(b, size))); }
+
+// desktop
+extern "C" HWND VeinEar() { return sys::ear(); }
+extern "C" void VeinOnEar(uint32_t message, bool (*f)(WPARAM, LPARAM, LRESULT *)) {
+    sys::onMessage(message, [f](WPARAM a, LPARAM b) -> std::optional<LRESULT> { LRESULT r = 0; if (f(a, b, &r)) return r; return std::nullopt; });
+}
+extern "C" uint32_t VeinOwnMessage() { return sys::ownMessage(); }
 }
