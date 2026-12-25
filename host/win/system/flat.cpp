@@ -15,7 +15,7 @@ extern "C" plain::Reader VeinFailureWords(uint32_t error) { return lend(sys::fai
 extern "C" plain::Reader VeinReadFile(const char *path, uint64_t n, bool *there) {
     auto all = sys::readFile(wide({path, n}));
     *there = all.has_value();
-    return lend(all.value_or(""));
+    return lend(all ? std::move(*all) : std::string());
 }
 extern "C" bool VeinWriteFile(const char *path, uint64_t n, const char *bytes, uint64_t size) { return sys::writeFile(wide({path, n}), {bytes, size}); }
 extern "C" void VeinDisk(void (*f)(uint64_t), uint64_t data) { sys::disk().run([=] { f(data); }); }
@@ -139,8 +139,10 @@ extern "C" void VeinKeepPairs(const char *file, uint64_t n, const uint8_t *pairs
     sys::keepPairs(wide({file, n}).c_str(), sys::takePairs(r));
 }
 
-// dialogs: dialogs.blood
-extern "C" void VeinAsk(void (*show)(HWND, IUnknown *), IUnknown *data) { sys::ask([show, its = Com<IUnknown>(data)](HWND over) { show(over, its.Get()); }); }
+// dialogs: dialogs.blood, dialogs_panel.blood, dialogs_look.blood
+extern "C" plain::Reader VeinRealPathOf(HANDLE open) { return lend(narrow(sys::realPath(open))); }
+extern "C" plain::Reader VeinRealPath(const char *path, uint64_t n) { return lend(narrow(sys::realPath(wide({path, n})))); }
+extern "C" uint32_t VeinPlaceFile(const char *from, uint64_t n, const char *to, uint64_t m, bool copy) { return sys::placeFile(wide({from, n}), wide({to, m}), copy); }
 
 // desktop
 extern "C" HWND VeinEar() { return sys::ear(); }
@@ -148,4 +150,10 @@ extern "C" void VeinOnEar(uint32_t message, bool (*f)(WPARAM, LPARAM, LRESULT *)
     sys::onMessage(message, [f](WPARAM a, LPARAM b) -> std::optional<LRESULT> { LRESULT r = 0; if (f(a, b, &r)) return r; return std::nullopt; });
 }
 extern "C" uint32_t VeinOwnMessage() { return sys::ownMessage(); }
+extern "C" void VeinOnMail(const char *name, uint64_t n) {
+    static auto &names = *new std::deque<std::string>; // `onMail` keeps the name
+    sys::onMail(names.emplace_back(name, n).c_str());
+}
+extern "C" void VeinMail(const char *name, uint64_t n, const uint8_t *body, uint64_t size) { sys::mail(std::string(name, n).c_str(), std::string(reinterpret_cast<const char *>(body), size)); }
+extern "C" void VeinDiskFinish() { sys::disk().finish(); }
 }

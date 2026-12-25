@@ -113,7 +113,7 @@ windows_host() {
   if fresh "$kept/blood" host/package.blood "$kept/files" $(cat "$kept/files") "$(command -v blood)" "$HOME/.blood/default" bin/vein tools/windows/env.sh tools/windows/host.pl && [ -f "$kept/obj/list" ]; then return; fi
   touch "$kept/began"
   stage "$kept" win "$USES"
-  (cd "$kept" && blood build host --emit cdylib --emit-ir --target "$wtriple" -o ir) >&2 9>&- || return 1
+  host_code "$kept" --emit cdylib --emit-ir --target "$wtriple" -o ir 9>&- || return 1
   windows_blood "$kept/ir" "$kept/obj" host 9>&- || return 1
   mv "$kept/began" "$kept/blood"
 }
@@ -215,7 +215,7 @@ windows_installer() {
   installer="build/installer-windows-$arch"; mkdir -p "$installer"
   exec 9> "$installer/turn"; perl -MFcntl=:flock -e 'open my $turn, ">&=9" or die; flock $turn, LOCK_EX' # packages of several apps make the same
   stage_installer "$installer"
-  { (cd "$installer" && blood build host --emit cdylib --emit-ir --target "$wtriple" -o ir) >&2 && windows_blood "$installer/ir" "$installer/obj" host; } 9>&- || die "the installer did not compile"
+  { host_code "$installer" --emit cdylib --emit-ir --target "$wtriple" -o ir && windows_blood "$installer/ir" "$installer/obj" host; } 9>&- || die "the installer did not compile"
   exec 9>&-
 }
 

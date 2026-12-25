@@ -219,13 +219,6 @@ inline void trim() { VeinPicTrim(); }
 extern "C" void VeinImageLabel(const Node *n, OutText *out);
 inline std::string label(const Node &n) { std::string s; VeinImageLabel(&n, reinterpret_cast<OutText *>(&s)); return s; }
 
-// ---- Drawing without a window, for the service `picture`
-
-/// draw/flat.cpp sets it: draws the operations of a canvas into `d`, whose `dc` belongs to `gfx().d2d` and is not the shared one,
-/// `size` points large. Colors are `argb(color, dark)`; there is no window (`d.window` is null).
-using Paint = std::function<void(Draw &d, Reader ops, Size size, bool dark)>;
-void onPaint(Paint paint);
-
 // ---- Symbols: symbol.blood
 
 extern "C" bool VeinHasSymbol(const char *name, uint64_t length);
