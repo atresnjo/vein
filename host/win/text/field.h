@@ -19,8 +19,6 @@ public:
 protected:
     ~Acts() = default;
 };
-/// The one that has the focus in `w`, else what is selected in its texts; null when there is neither.
-Acts *acting(Window &w);
 /// The entries of the menu for a text: undo and redo, cut, copy, paste and delete, select all. What is not to be had is off.
 std::vector<menu::Item> actItems(Node &n, Acts &a);
 /// Opens it at a point of the node, `before` first (corrections, a link's own).
