@@ -236,15 +236,24 @@ public class VeinRichEdit extends VeinBox {
         SpannableStringBuilder piece = new SpannableStringBuilder();
         ArrayList<VeinRichEditStyle.Line> lines = new ArrayList<>();
         ArrayList<int[]> at = new ArrayList<>();
+        // A span that ends where the piece ends and keeps what is typed at its end would grow over all that is appended
+        // after it: the heading's look over the whole document. Shut while the piece grows, open again after.
+        ArrayList<Object> shut = new ArrayList<>();
         for (int i = 0; i < count && r.more(); i++) {
             int a = piece.length();
             VeinRichEditStyle.Line l = VeinRichEditStyle.block(r, piece, rooms);
+            for (Object o : piece.getSpans(a, piece.length(), Object.class)) {
+                if (piece.getSpanEnd(o) != piece.length() || (piece.getSpanFlags(o) & Spanned.SPAN_POINT_MARK_MASK) != Spanned.SPAN_EXCLUSIVE_INCLUSIVE) continue;
+                piece.setSpan(o, piece.getSpanStart(o), piece.length(), Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+                shut.add(o);
+            }
             boolean breaks = more || i + 1 < count;
             if (breaks) piece.append('\n');
             else tail = l;
             lines.add(l);
             at.add(new int[] { a, piece.length() });
         }
+        for (Object o : shut) piece.setSpan(o, piece.getSpanStart(o), piece.getSpanEnd(o), Spanned.SPAN_EXCLUSIVE_INCLUSIVE);
         for (int i = 0; i < lines.size(); i++) VeinRichEditStyle.dress(piece, lines.get(i), at.get(i)[0], at.get(i)[1], !more && i == lines.size() - 1);
         if (count == 0 && !more) return true;
         String now = piece.toString();
