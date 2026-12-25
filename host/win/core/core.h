@@ -285,14 +285,27 @@ void reveal(Node *scroll, float y);
 /// A press that moves content by hand let go.
 void scrollLetGo(Node *scroll);
 
+// ---- color.blood
+
+}
+extern "C" {
+/// `argb` of host.h, with a `VeinColor` in its two halves.
+uint32_t VeinColorArgb(uint32_t light, uint32_t dark);
+uint32_t VeinColorArgbIn(uint32_t light, uint32_t dark, bool night);
+void VeinForgetColors();
+void VeinPaperColors(bool on);
+bool VeinOnPaper();
+}
+namespace vein {
+/// The palette is read again: dark, the accent or the app's choice changed.
+inline void forgetColors() { VeinForgetColors(); }
+/// Everything is light while something is drawn for paper.
+inline void paperColors(bool on) { VeinPaperColors(on); }
+inline bool onPaper() { return VeinOnPaper(); }
+
 // ---- app.cpp
 
 std::optional<bool> chosenDark();
-/// The palette is read again: dark, the accent or the app's choice changed. color.cpp
-void forgetColors();
-/// Everything is light while something is drawn for paper. color.cpp
-void paperColors(bool on);
-bool onPaper();
 void lifeChanged(bool active);
 /// A window shows, or one went: the app may be in the background now.
 void lifeLooks();

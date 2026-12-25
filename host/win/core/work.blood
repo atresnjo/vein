@@ -1,0 +1,140 @@
+/// `Cmds.work`: jobs of the app's Blood off the main thread, one after the other. A newer one with the same key takes the place
+/// of one before it. One thread does them: it starts with the first job and ends when none came for ten seconds, so an app
+/// without work has none.
+namespace host.win.core.work
+
+/// One job: a number of its own, its key, the box the app gave it, and the app's code that it belongs to.
+@derive(Copy) struct Job { id: u64, keyed: bool, key: u64, box: u64, code: u64 }
+/// What came of a job, on its way to the main thread: the box of its message, or `NONE`.
+@derive(Copy) struct Made { job: Job, box: u64 }
+
+/// By key, the only job whose message is wanted; and the number of the last job. On the main thread.
+@derive(Copy) struct Newest { by: win.Table<u64>, last: u64 }
+const NEWEST: win.Fixed<Newest> = win.fixed("host.win.core.work.newest")
+
+/// The jobs waiting, the event that wakes the thread, and whether it runs. Several threads use it: inside `TURN.with`.
+@derive(Copy) struct Waiting { jobs: win.List<Job>, wake: u64, there: bool }
+const WAITING: win.Fixed<Waiting> = win.fixed("host.win.core.work.waiting")
+const TURN: win.Lock = win.lock("host.win.core.work.turn")
+
+/// What the app's code is asked to do with a box.
+const DO: u32 = 0
+const DROP_JOB: u32 = 1
+const DROP_MADE: u32 = 2
+const NONE: u64 = 0xffff_ffff_ffff_ffff
+/// How long the thread waits for the next job, in milliseconds.
+const IDLE: u64 = 10000
+
+pub fn load() needs { host.win.All, std.Unsafe } {
+    host.on_call("work", { _, move r => asked(r) })
+}
+
+/// A job with its key, empty for none, and its box; a box of 0 only drops the one before with that key.
+fn asked(args: host.Reader) needs { host.win.All, std.Unsafe } {
+    let r = args
+    let name = r.str()
+    let box = r.u64()
+    let keyed = name.len() > 0
+    let key = if keyed { win.key(name) } else { 0 }
+    if keyed { replaced(key) }
+    if box == 0 { return }
+    let id = NEWEST.edit({ mut s => numbered(mut s, keyed, key) })
+    let job = Job { id, keyed, key, box, code: host.C.VeinCodeNow() }
+    let start = TURN.with({ => queued(job) })
+    let _ = win.SetEvent(win.HANDLE { raw: TURN.with({ => WAITING.get().wake }) })
+    // The main thread's stack, as the same code may run on both.
+    if start { host.thread("vein.work", 8 << 20, 0u64, { _ => work() }) }
+}
+/// A number for a new job, which is the newest of its key.
+fn numbered(mut s: Newest, keyed: bool, key: u64) -> u64 needs { host.win.All, std.Unsafe } {
+    s.last += 1
+    if keyed { s.by.set(key, s.last) }
+    s.last
+}
+/// Nothing comes of the job before with this key: the app lets go of it while it waits, or of its message when it is done.
+fn replaced(key: u64) needs { host.win.All, std.Unsafe } {
+    let by = NEWEST.get().by
+    if by.get(key) is .Some(id) {
+        by.remove(key)
+        if TURN.with({ => taken(id) }) is .Some(j) { let _ = labor(j.code, DROP_JOB, j.box) }
+    }
+}
+/// A job out of line, while it waits.
+fn taken(id: u64) -> Option<Job> needs { host.win.All, std.Unsafe } {
+    let jobs = WAITING.get().jobs
+    if jobs.find({ j => j.id == id }) is .Some(i) {
+        let j = jobs.get(i)
+        jobs.remove(i)
+        return .Some(j)
+    }
+    .None
+}
+/// Puts a job in line: whether the thread has to be started.
+fn queued(job: Job) -> bool needs { host.win.All, std.Unsafe } {
+    WAITING.edit({ mut s =>
+        s.jobs.push(job)
+        if s.wake == 0 { s.wake = win.CreateEventW(0, 0, 0, win.no_text()).raw }
+        let start = !s.there
+        s.there = true
+        start
+    })
+}
+
+/// The thread: each job as it comes, until none came for a while.
+fn work() needs { host.win.All, std.Unsafe } {
+    let wake = win.HANDLE { raw: TURN.with({ => WAITING.get().wake }) }
+    let until = win.GetTickCount64() + IDLE
+    loop {
+        let now = win.GetTickCount64()
+        let ending = now >= until
+        if TURN.with({ => next(ending) }) is .Some(j) {
+            done(j)
+            until = win.GetTickCount64() + IDLE
+            continue
+        }
+        if ending { break }
+        // Should waiting fail, the thread ends, and the next job starts another.
+        if win.WaitForSingleObject(wake, (until - now).to_u32()) == win.WAIT_FAILED { until = 0 }
+    }
+    host.C.VeinAppThreadLeave()
+}
+/// The first job in line, out of it. When there is none and the thread ends, the next job starts another.
+fn next(ending: bool) -> Option<Job> needs { host.win.All, std.Unsafe } {
+    WAITING.edit({ mut s => first(mut s, ending) })
+}
+fn first(mut s: Waiting, ending: bool) -> Option<Job> needs { host.win.All, std.Unsafe } {
+    if s.jobs.len() == 0 {
+        if ending { s.there = false }
+        return .None
+    }
+    let j = s.jobs.get(0)
+    s.jobs.remove(0)
+    .Some(j)
+}
+fn done(j: Job) needs { host.win.All, std.Unsafe } {
+    let box = labor(j.code, DO, j.box)
+    host.later(Made { job: j, box }, { m => made(m) })
+}
+
+/// On the main thread: the app hears what came of a job, or lets go of it when a newer one with its key took its place.
+fn made(m: Made) needs { host.win.All, std.Unsafe } {
+    let j = m.job
+    let by = NEWEST.get().by
+    let wanted = !j.keyed || (by.get(j.key) ?? 0) == j.id
+    if wanted && j.keyed { by.remove(j.key) }
+    if m.box == NONE { return }
+    if !wanted { let _ = labor(j.code, DROP_MADE, m.box); return }
+    let body: Vec<u8> = Vec.new()
+    put(mut body, m.box, 8)
+    host.event(host.EV_WORK, 0, if host.C.VeinCodeKept() { 1.0 } else { 0.0 }, 0.0, body)
+}
+
+/// The app's code at work with a box, on any thread: what it made, or `NONE`.
+fn labor(code: u64, what: u32, box: u64) -> u64 needs { host.win.All, std.Unsafe } {
+    let said: Vec<u8> = Vec.new()
+    put(mut said, what.to_u64(), 4)
+    put(mut said, box, 8)
+    host.C.VeinCodeWork(code, said)
+}
+/// The `n` lower bytes of a number, the lowest first.
+fn put(mut b: Vec<u8>, v: u64, n: u64) { for i in 0..n { b.push((v >> (8 * i) & 255).to_u8()) } }
