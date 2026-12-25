@@ -43,9 +43,7 @@ IUnknown *VeinOverLine(const char *s, uint64_t n, float size, uint32_t weight, f
     return line;
 }
 void VeinOverLineDraw(IUnknown *line, Draw *d, plain::Point at, uint32_t argb) { static_cast<Line *>(line)->page.draw(*d, at, {argb, argb}); }
-plain::Reader VeinOverRecentFiles() { return lend(sys::recentFiles()); }
 void VeinOverOpened(const char *path, uint64_t n) { sys::mail("opened", sys::list({std::string(path, n)}).b); }
-void VeinOverForgetRecentFiles() { sys::forgetRecentFiles(); }
 
 // ---- Overlays and sheets
 
