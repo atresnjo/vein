@@ -24,7 +24,6 @@ static struct {
     Ref under;
     uint32_t button = 0;
     bool pressed = false;      // the core was told of the press
-    Pan pan;
     Ref twists;
     Timer rests = 0, settles = 0;
     Point rested;              // where it was when it lifted a row, or what it holds
@@ -48,8 +47,8 @@ static void dropPress() {
 }
 /// What scrolls under it goes on by itself.
 static void release(Point speed) {
-    panEnd(hand.pan, speed);
-    if (Node *n = hand.under.get()) { Pan all = panFrom(n, 3); panEnd(all, {}); }
+    panEnd(speed);
+    if (Node *n = hand.under.get()) panLet(n);
 }
 /// All of it ends without having done anything.
 static void giveUp() {
@@ -145,10 +144,10 @@ static void decide(const Finger &f) {
         // One that goes both ways goes where the finger does.
         const auto [x, y] = scrollWays(n);
         hand.does = SCROLLS;
-        hand.pan = panFrom(n, x && y ? 3 : way);
+        panFrom(n, x && y ? 3 : way);
         pressTaken();
         if (Node *typing = hand.window->focused(); typing && typing->types() && scrolls(n).dismiss) hand.window->focus(nullptr);
-        if (hand.does == SCROLLS) panBy(hand.pan, {dx, dy});
+        if (hand.does == SCROLLS) panBy({dx, dy});
         return;
     }
     if (!hand.pressed) { hand.does = SPENT; return; }
@@ -163,7 +162,7 @@ static void begins(const Finger &f, uint32_t button) {
     hand.does = PRESSES;
     hand.pressed = hand.selects = false;
     hand.button = button;
-    hand.pan = {};
+    panDrop();
     // Menus, overlays that close and open rows hear of it as of the mouse.
     if (passed(button ? WM_RBUTTONDOWN : WM_LBUTTONDOWN, button ? MK_RBUTTON : MK_LBUTTON, f.at)) { hand.does = PASSED; return; }
     if (hand.fingers.empty()) return;
@@ -272,7 +271,7 @@ static void oneLeft(size_t gone, double ms) {
     f.speed.add(ms, f.at);
     hand.under = Ref(n);
     hand.does = SCROLLS;
-    hand.pan = panFrom(n, 3);
+    panFrom(n, 3);
 }
 
 // ---- All of them
@@ -311,7 +310,7 @@ static void contact(Window &w, uint32_t id, uint32_t kind, Phase phase, Point p,
         const Does before = hand.does;
         moves(f);
         if (hand.fingers.empty() || hand.fingers[0].id != id) return;
-        if (before == SCROLLS && hand.does == SCROLLS) panBy(hand.pan, {p.x - was.x, p.y - was.y});
+        if (before == SCROLLS && hand.does == SCROLLS) panBy({p.x - was.x, p.y - was.y});
         else if (before == ROLLS && hand.does == ROLLS) rollBy({p.x - was.x, p.y - was.y});
         else if (before == SWIPES && hand.does == SWIPES) swipeBy(p.x - was.x);
     }

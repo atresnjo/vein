@@ -6,38 +6,61 @@
 
 namespace vein::touch {
 
-// ---- slide.cpp: scroll views that a finger moves, and that go on by themselves
+// ---- slide.blood: scroll views that a finger moves, and that go on by themselves
 
-/// How fast a finger is, in points a second: what it did in the last tenth of one, nothing after a rest.
+/// How fast a finger is, in points a second: what it did in the last tenth of one, nothing after a rest. Goes with finger.cpp,
+/// for `Speed` of gesture.blood.
 class Speed {
 public:
-    void add(double ms, Point at);
-    Point now(double ms) const;
+    void add(double ms, Point at) { all[count++ % 16] = {ms, at}; }
+    Point now(double ms) const {
+        if (count < 2) return {};
+        const auto &last = all[(count - 1) % 16];
+        // It rested before it was lifted.
+        if (ms - last.ms > 100) return {};
+        auto first = last;
+        for (uint32_t i = 2; i <= (count < 16 ? count : 16u); i++) {
+            const auto &one = all[(count - i) % 16];
+            if (last.ms - one.ms > 100) break;
+            first = one;
+        }
+        const double gone = last.ms - first.ms;
+        if (gone < 1) return {};
+        const float k = float(1000 / gone);
+        return {(last.at.x - first.at.x) * k, (last.at.y - first.at.y) * k};
+    }
 private:
     struct { double ms = 0; Point at; } all[16];
     uint32_t count = 0;
 };
 
-/// A finger on the content. What the innermost scroll view has no room for goes to those around it.
-struct Pan {
-    std::vector<Ref> views; // the innermost first
-    uint32_t ways = 0;      // 1 sideways, 2 up and down
-    Ref last;               // the one that moved last
-};
-/// Which ways a finger can scroll `n`, a scroll view.
-uint32_t panWays(Node *n);
-/// The scroll views from `n` outward that go one of `ways`.
-Pan panFrom(Node *n, uint32_t ways);
+}
+extern "C" {
+uint32_t VeinPanWays(vein::Node *n);
+void VeinPanFrom(vein::Node *n, uint32_t ways);
+void VeinPanBy(vein::plain::Point by);
+void VeinPanEnd(vein::plain::Point speed);
+void VeinPanDrop();
+void VeinPanLet(vein::Node *n);
+bool VeinSlideHalt(vein::Node *n);
+}
+namespace vein::touch {
+
+/// Which ways a finger can scroll `n`, a scroll view: 1 sideways, 2 up and down.
+inline uint32_t panWays(Node *n) { return VeinPanWays(n); }
+/// The finger of the hand is on the content from here on: the scroll views from `n` outward that go one of `ways` move with it.
+/// What the innermost has no room for goes to those around it.
+inline void panFrom(Node *n, uint32_t ways) { VeinPanFrom(n, ways); }
 /// The finger went `by`, and the content with it.
-void panBy(Pan &p, Point by);
+inline void panBy(Point by) { VeinPanBy(plain::of(by)); }
 /// It let go with that speed.
-void panEnd(Pan &p, Point speed);
+inline void panEnd(Point speed) { VeinPanEnd(plain::of(speed)); }
+/// It pans no more, and lets go of nothing.
+inline void panDrop() { VeinPanDrop(); }
+/// What the finger held around `n` comes to rest.
+inline void panLet(Node *n) { VeinPanLet(n); }
 /// Stops the scroll views around `n` that go on by themselves. True when one did.
-bool halt(Node *n);
-/// Goes from where it is to within its ends, or to a stop. `first` runs once it is held, which may change where they are.
-void settle(Node *scroll, const std::function<void()> &first = nullptr);
-/// A scale past its limits resists.
-float resisted(float scale, float low, float high);
+inline bool halt(Node *n) { return VeinSlideHalt(n); }
 
 // ---- roll.blood
 
