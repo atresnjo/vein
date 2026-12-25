@@ -1,0 +1,189 @@
+/// Files another app only promises, such as a picture in a mail: they are written once they were dropped.
+namespace host.win.drop.promised
+
+/// `path` begins with the folders it lies in, and `size` counts only when `sized`.
+@derive(Copy) pub struct Promised { pub path: win.Text, pub folder: bool, priv sized: bool, priv size: u64, priv index: i32 }
+
+/// A part of a name another app gave, as one Windows takes; empty for one that leads elsewhere.
+fn cleaned(name: str) -> str {
+    let s = ""
+    for c in name.chars() { if c < 32 || "<>:\"/\\|?*".contains(std.text.from_scalar(c)) { s.push("_") } else { s.push(std.text.from_scalar(c)) } }
+    let n = s.len()
+    while n > 0 && (s.byte(n - 1) == '.' || s.byte(n - 1) == ' ') { n -= 1 }
+    let s = s[0..n].clone()
+    // Names of devices, also with an ending.
+    let stem = s.split(".")[0].lower()
+    let port = stem.len() == 4 && (stem.starts_with("com") || stem.starts_with("lpt")) && stem.byte(3) >= '0' && stem.byte(3) <= '9'
+    if port || stem == "con" || stem == "prn" || stem == "aux" || stem == "nul" { "_$s" } else { s }
+}
+
+fn format(name: str) -> u16 needs { host.win.All, std.Unsafe } { win.RegisterClipboardFormatW(win.w(name)).to_u16() }
+pub fn attributes(path: str) -> u32 needs { host.win.All, std.Unsafe } { win.GetFileAttributesW(win.w(host.win.system.files.long_path(path))) }
+
+pub fn promised(data: win.IDataObject) -> Vec<Promised> needs { host.win.All, std.Unsafe } {
+    let all: Vec<Promised> = Vec.new()
+    let f = win.FORMATETC { cfFormat: format("FileGroupDescriptorW"), dwAspect: win.DVASPECT_CONTENT, lindex: -1, tymed: win.TYMED_HGLOBAL }
+    let m = win.STGMEDIUM {}
+    if data.GetData(mut f, mut m) < 0 { return all }
+    defer win.ReleaseStgMedium(mut m)
+    if m.tymed != win.TYMED_HGLOBAL { return all }
+    let size = win.GlobalSize(m.hGlobal)
+    let at = win.GlobalLock(m.hGlobal)
+    if at == 0 { return all }
+    defer win.GlobalUnlock(m.hGlobal)
+    let count = if size >= 4 { win.nth<u32>(at, 0) } else { 0 }
+    for i in 0..count.to_u64() {
+        // The count, then one after the other.
+        if 4 + (i + 1) * win.size_FILEDESCRIPTORW.to_u64() > size { break }
+        let d = win.nth<win.FILEDESCRIPTORW>(at + 4, i)
+        let path = ""
+        // What is in a folder says so in its name.
+        for part in win.words(d.cFileName[..]).replace("/", "\\").split("\\") {
+            let clean = cleaned(part)
+            if clean.len() > 0 { path = if path.len() == 0 { clean } else { "$path\\$clean" } }
+        }
+        if path.len() == 0 { continue }
+        all.push(Promised {
+            path: win.kept(path), index: i.to_i32(),
+            folder: d.dwFlags & win.unsigned(win.FD_ATTRIBUTES) != 0 && d.dwFileAttributes & win.FILE_ATTRIBUTE_DIRECTORY != 0,
+            sized: d.dwFlags & win.unsigned(win.FD_FILESIZE) != 0, size: d.nFileSizeHigh.to_u64() << 32 | d.nFileSizeLow.to_u64(),
+        })
+    }
+    all
+}
+
+/// The bytes at an address into a file.
+fn store(f: win.HANDLE, at: u64, size: u64) -> bool needs { host.win.All, std.Unsafe } {
+    let n = win.cell(0u32)
+    defer n.release()
+    let done: u64 = 0
+    while done < size {
+        if win.WriteFile(f, at + done, (if size - done < 0x400_0000 { size - done } else { 0x400_0000 }).to_u32(), n.at(), 0) == 0 || n.get() == 0 { return false }
+        done += n.get().to_u64()
+    }
+    true
+}
+fn pour(f: win.HANDLE, s: win.IStream) -> bool needs { host.win.All, std.Unsafe } {
+    // Some hand it over read to its end.
+    let _ = s.Seek(win.LARGE_INTEGER {}, win.STREAM_SEEK_SET, 0)
+    let room = win.Rt.calloc(1, 0x4_0000)
+    defer win.Rt.free(room)
+    let n = win.cell(0u32)
+    defer n.release()
+    loop {
+        let hr = s.Read(room, 0x4_0000, n.at())
+        if hr < 0 || !store(f, room, n.get().to_u64()) { return false }
+        if n.get() == 0 || hr == win.S_FALSE { return true }
+    }
+}
+fn make_one(data: win.IDataObject, p: Promised, path: str) -> bool needs { host.win.All, std.Unsafe } {
+    let f = win.FORMATETC { cfFormat: format("FileContents"), dwAspect: win.DVASPECT_CONTENT, lindex: p.index, tymed: win.TYMED_ISTREAM | win.TYMED_HGLOBAL | win.TYMED_ISTORAGE }
+    let m = win.STGMEDIUM {}
+    if data.GetData(mut f, mut m) < 0 { return false }
+    let long = win.w(host.win.system.files.long_path(path))
+    let ok = false
+    if m.tymed == win.TYMED_ISTORAGE && m.hGlobal.raw != 0 {
+        // A whole mail.
+        let to = win.none<win.IStorage>()
+        if win.StgCreateDocfile(long, win.STGM_READWRITE | win.STGM_SHARE_EXCLUSIVE | win.STGM_CREATE, 0, mut to) >= 0 {
+            ok = win.IStorage { raw: m.hGlobal.raw }.CopyTo(0, .None, 0, to.it()) >= 0 && to.it().Commit(win.STGC_DEFAULT) >= 0
+        }
+        to.release()
+    } else {
+        let to = win.CreateFileW(long, win.GENERIC_WRITE, 0, 0, win.CREATE_NEW, win.FILE_ATTRIBUTE_NORMAL, win.HANDLE { raw: 0 })
+        if to != win.INVALID_HANDLE_VALUE {
+            if m.tymed == win.TYMED_ISTREAM && m.hGlobal.raw != 0 { ok = pour(to, win.IStream { raw: m.hGlobal.raw }) }
+            if m.tymed == win.TYMED_HGLOBAL {
+                let size = win.GlobalSize(m.hGlobal)
+                ok = store(to, win.GlobalLock(m.hGlobal), if p.sized && p.size < size { p.size } else { size })
+                let _ = win.GlobalUnlock(m.hGlobal)
+            }
+            let _ = win.CloseHandle(to)
+        }
+    }
+    win.ReleaseStgMedium(mut m)
+    if !ok { let _ = win.DeleteFileW(long) }
+    ok
+}
+
+/// `name` with a number, when there is one of that name.
+fn free_place(folder: str, name: str) -> str needs { host.win.All, std.Unsafe } {
+    let dot = name.rfind(".") ?? name.len()
+    let (path, n) = ("$folder\\$name", 2u32)
+    while attributes(path) != win.INVALID_FILE_ATTRIBUTES {
+        path = "$folder\\${name[0..dot]} ($n)${name[dot..]}"
+        n += 1
+    }
+    path
+}
+/// On any thread with COM. Answers the outermost of what was made.
+fn make(data: win.IDataObject, all: win.List<Promised>, folder: str) -> Vec<str> needs { host.win.All, std.Unsafe } {
+    let made: Vec<str> = Vec.new()
+    if !host.C.VeinMakeFolder(host.of(folder)) { return made }
+    for i in 0..all.len() {
+        let p = all.get(i)
+        let path = p.path.get()
+        let name = host.win.system.files.name_of(path)
+        let inside = if name.len() < path.len() { "$folder\\${host.win.system.files.folder_of(path)}" } else { folder.clone() }
+        let to = if p.folder { "$inside\\$name" } else { free_place(inside, name) }
+        if !(if p.folder { host.C.VeinMakeFolder(host.of(to)) } else { host.C.VeinMakeFolder(host.of(inside)) && make_one(data, p, to) }) { win.log("a dropped file did not come: $name"); continue }
+        let top = if name.len() < path.len() { "$folder\\${path.split("\\")[0]}" } else { to }
+        if !made.contains(top) { made.push(top) }
+    }
+    made
+}
+
+/// What waits for the files: whom to tell and where they were dropped.
+@derive(Copy) struct Wanted { node: host.Ref, at: host.Point, stream: u64, all: win.List<Promised>, folder: win.Text }
+@derive(Copy) struct Made { node: host.Ref, at: host.Point, paths: win.List<win.Text> }
+
+/// Has the files written into a folder of their own, and tells the node on the UI thread where they are.
+pub fn receive(data: win.IDataObject, files: Vec<Promised>, node: host.Ref, at: host.Point) needs { host.win.All, std.Unsafe } {
+    let all: win.List<Promised> = win.List.new()
+    for p in files { all.push(p) }
+    let name = host.C.VeinUniqueName().rest()
+    let folder = host.C.VeinFileOf(host.of("temp:$name")).rest()
+    let wanted = Wanted { node, at, stream: 0, all, folder: win.kept(folder) }
+    // One that can goes on in the background, so that neither app stands still meanwhile.
+    let later: win.Own<win.IDataObjectAsyncCapability> = win.query(data)
+    defer later.release()
+    let can: i32 = 0
+    if !later.empty() && later.it().GetAsyncMode(mut can) >= 0 && can != 0 {
+        let passed = win.none<win.IStream>()
+        if win.CoMarshalInterThreadInterfaceInStream(win.IDataObject.lineage(0) ?? win.IUNKNOWN, win.IUnknown { raw: data.raw }, mut passed) >= 0 {
+            if later.it().StartOperation(win.IBindCtx { raw: 0 }) >= 0 {
+                wanted.stream = passed.give()
+                host.apart(wanted, { w => written(w) })
+                return
+            }
+            let _ = win.CoReleaseMarshalData(passed.it())
+        }
+        passed.release()
+    }
+    // What it holds is gone once this drop is over.
+    done(wanted, make(data, all, wanted.folder.get()))
+}
+/// On a thread of its own.
+fn written(w: Wanted) needs { host.win.All, std.Unsafe } {
+    let data = win.none<win.IDataObject>()
+    let made: Vec<str> = Vec.new()
+    if win.CoGetInterfaceAndReleaseStream(win.IStream { raw: w.stream }, mut data) >= 0 {
+        made = make(data.it(), w.all, w.folder.get())
+        let later: win.Own<win.IDataObjectAsyncCapability> = win.query(data.it())
+        let none = made.len() == 0
+        let _ = later.it().EndOperation(if none { win.E_FAIL } else { win.S_OK }, win.IBindCtx { raw: 0 }, if none { win.DROPEFFECT_NONE } else { win.DROPEFFECT_COPY })
+        later.release()
+    }
+    data.release()
+    done(w, made)
+}
+fn done(w: Wanted, paths: Vec<str>) needs { host.win.All, std.Unsafe } {
+    let m = Made { node: w.node, at: w.at, paths: win.List.new() }
+    for p in paths { m.paths.push(win.kept(p)) }
+    host.later(m, { m => arrived(m) })
+}
+fn arrived(m: Made) needs { host.win.All, std.Unsafe } {
+    let all: Vec<str> = Vec.new()
+    for i in 0..m.paths.len() { all.push(m.paths.get(i).get()) }
+    host.win.drop.drop.arrived(m.node, m.at, all)
+}

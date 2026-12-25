@@ -1,0 +1,215 @@
+/// What an input method does to the text of a code editor. It counts in UTF-16 units and in the text as it is after its
+/// change; Blood counts in bytes, and has one range that is composed: what comes is told as the text that range has then.
+namespace host.win.code.typing
+
+const NOWHERE: u32 = host.win.code.sheet.NOWHERE
+
+// ---- As in ../text/input.h
+
+/// A part of what is being composed, in the whole text, and how the input method wants it to look: `at` and `to` of that are
+/// not used.
+@derive(Copy) pub struct Clause { pub at: u32, pub length: u32, pub look: host.win.code.ink.Mark }
+/// One step of an input method. Places are in the whole text; `from`, `to` and the composed range count after the change.
+pub struct Step {
+    /// What goes, and what comes in its place; both can be nothing.
+    pub at: u32 = 0, pub length: u32 = 0, pub text: Vec<u16> = []
+    /// The selection, with the caret at `to`, which can be the lesser.
+    pub from: u32 = 0, pub to: u32 = 0
+    /// The text from `start` on is not final yet.
+    pub composing: bool = false, pub start: u32 = 0, pub count: u32 = 0
+    pub clauses: Vec<Clause> = []
+}
+/// The part of the text an input method is told: where that begins and ends, and the selection, in units of the whole.
+@derive(Copy) pub struct Shown { pub at: u32, pub end: u32, pub base: u32, pub from: u32, pub to: u32, pub backwards: bool }
+
+/// All of the text, or the lines around what is selected and composed; of a line without an end, a part. `at` and `end` are
+/// places in the text, for `Mirror.slice`; `base` is the first in units.
+pub fn shown(mut s: host.win.code.sheet.Sheet) -> Shown {
+    let f = s.now
+    let (from, to) = (0u32, s.text.size())
+    if to > 65536 {
+        let (a, b) = (f.from(), f.head)
+        if f.composes() { a = least(a, f.marked); b = most(b, f.marked_to) }
+        // After a change was missed they can lie past the text.
+        a = least(a, to)
+        b = least(b, to)
+        from = s.text.start(a)
+        to = s.text.stop(b)
+        if to - from > 65536 {
+            from = most(from, a / 32768 * 32768)
+            to = least(to, most(from + 65536, (b / 32768 + 1) * 32768))
+            if to - from > 262144 { to = from + 262144 }
+            // Not in the middle of a character.
+            from = whole(mut s, from)
+            to = whole(mut s, to)
+        }
+    }
+    let (base, end) = (s.text.units(from), s.text.units(to))
+    Shown { at: from, end: to, base, from: clamp(s.text.units(f.from()), base, end), to: clamp(s.text.units(f.to()), base, end), backwards: f.head < f.anchor }
+}
+fn whole(mut s: host.win.code.sheet.Sheet, place: u32) -> u32 { let n = s.text.units(place); s.text.place(n) }
+/// The box a stretch in units shows in, in the node's points: around all of its lines, or the caret when it is nothing.
+pub fn box_of(mut s: host.win.code.sheet.Sheet, from: u32, to: u32, ask: (host.win.code.laid.Laid, u64, host.win.code.laid.Ask) -> f32) -> host.win.code.sheet.Rect {
+    let (a, b) = (s.text.place(from), s.text.place(to))
+    if b > a {
+        let all = s.boxes(a, b, ask)
+        if all.len() > 0 {
+            let r = all[0]
+            for o in all {
+                let (x, y) = (host.win.code.sheet.most(r.x + r.w, o.x + o.w), host.win.code.sheet.most(r.y + r.h, o.y + o.h))
+                r.x = host.win.code.sheet.least(r.x, o.x)
+                r.y = host.win.code.sheet.least(r.y, o.y)
+                r.w = x - r.x
+                r.h = y - r.y
+            }
+            return r
+        }
+    }
+    s.caret(a, ask) ?? host.win.code.sheet.Rect { x: s.now.gutter, y: 0.0, w: 1.0, h: s.now.row }
+}
+
+// ---- What is told
+
+/// A step on its way to Blood, which may hear of it in several events. After each of them the editor may be another one.
+pub struct Compose {
+    pub step: Step
+    /// The text as it will be around the change, and where that begins, in units; how many units it all has then.
+    priv there: Vec<u16>, priv first: u32, priv all: u32
+    /// What the input method knew as selected.
+    priv from: u32, priv to: u32
+    /// What was composed before, and whether something was.
+    priv start: u32, priv end: u32, priv was: bool
+    priv stage: Stage = .Begins
+    /// `Code.types` as it was.
+    priv typed: bool
+}
+@derive(Copy, Eq) enum Stage { Begins, Goes, Composes, Follows, Done }
+
+/// How much of the text around the change is looked at.
+const AROUND: u32 = 65536
+/// Nothing when it is not to be told. `Code.types` is set until `end`.
+pub fn begin(mut c: host.win.code.code.Code, move step: Step) -> Option<Compose> {
+    if c.ignores || c.read_only() { return .None }
+    let typed = std.mem.replace(mut c.types, true)
+    let known = shown(mut c.sheet)
+    let (f, units) = (c.sheet.now, c.sheet.text.all_units())
+    let gone = step.at.wrapping_add(step.length)
+    let (a, at) = (c.sheet.text.place(if step.at > AROUND { step.at - AROUND } else { 0 }), c.sheet.text.place(step.at))
+    let (b, end) = (c.sheet.text.place(gone), c.sheet.text.place(gone.wrapping_add(AROUND)))
+    let there = c.sheet.text.slice(a, at)
+    let first = step.at - least(there.len().to_u32(), step.at)
+    there.append_copy(step.text)
+    there.append_copy(c.sheet.text.slice(b, end))
+    let all = units - least(step.length, units) + step.text.len().to_u32()
+    let (start, stop) = (c.sheet.text.units(f.marked), c.sheet.text.units(f.marked_to))
+    .Some(Compose { step, there, first, all, from: known.from, to: known.to, start, end: stop, was: f.composes(), typed })
+}
+/// The next event, or none when all was told.
+pub fn Compose.next(mut k: Compose, mut c: host.win.code.code.Code) -> Option<host.win.code.code.Event> {
+    if k.stage == .Begins {
+        k.stage = .Goes
+        // It turns to another part of the text: what was composed is final.
+        let away = k.changes() && (k.step.at > k.end || k.step.at.wrapping_add(k.step.length) < k.start)
+        if k.was && (away || (k.step.composing && k.step.count > 0 && k.step.start < k.start)) {
+            k.was = false
+            return .Some(host.win.code.code.Event { code: host.win.code.code.TOLD_COMMIT })
+        }
+    }
+    if k.stage == .Goes {
+        k.stage = .Done
+        let e = k.goes(mut c)
+        if !(e is .None) { return e }
+    }
+    if k.stage == .Composes {
+        k.stage = .Done
+        let (from, to) = (c.sheet.text.units(c.sheet.now.from()), c.sheet.text.units(c.sheet.now.to()))
+        let (a, b) = (least(k.step.from, k.step.to), most(k.step.from, k.step.to))
+        if !k.changes() && k.step.start == k.start && k.step.start.wrapping_add(k.step.count) == k.end && from == a && to == b { return .None }
+        return .Some(k.compose(k.composed(), NOWHERE, NOWHERE))
+    }
+    if k.stage == .Follows {
+        k.stage = .Done
+        return .Some(k.compose(k.composed(), NOWHERE, NOWHERE))
+    }
+    .None
+}
+fn Compose.goes(mut k: Compose, mut c: host.win.code.code.Code) -> Option<host.win.code.code.Event> {
+    let (at, start, count) = (k.step.at, k.step.start, k.step.count)
+    let gone = at.wrapping_add(k.step.length)
+    let more = if k.changes() { k.step.text.len().to_i64() - k.step.length.to_i64() } else { 0 }
+    if k.was {
+        if k.step.composing {
+            k.stage = .Composes
+            // What lies before the new range is final, as when a Korean syllable is complete and the next one begins.
+            return if count > 0 && start > k.start { .Some(typed(k.after(k.start, start), NOWHERE, NOWHERE)) } else { .None }
+        }
+        let done = k.after(k.start, most(k.start, (k.end.to_i64() + more).to_u32()))
+        if done.is_empty() { return .Some(composed([], 0, 0, NOWHERE, NOWHERE)) }
+        let f = c.sheet.now
+        if done == c.sheet.text.slice(f.marked, f.marked_to) { return .Some(host.win.code.code.Event { code: host.win.code.code.TOLD_COMMIT }) }
+        return .Some(typed(done, NOWHERE, NOWHERE))
+    }
+    if k.step.composing && count > 0 {
+        // The part of the change before the range is final, and what the range covered goes.
+        if k.changes() && at < start { k.stage = .Follows; return k.put(mut c, k.after(at, start), at, gone, false) }
+        let had = start.to_i64() + count.to_i64() - more
+        return k.put(mut c, k.composed(), start, if had > start.to_i64() { had.to_u32() } else { start }, true)
+    }
+    if k.changes() { k.put(mut c, k.step.text, at, gone, false) } else { .None }
+}
+fn Compose.changes(k: Compose) -> bool { k.step.length > 0 || k.step.text.len() > 0 }
+/// The text as it will be, between two places in units.
+fn Compose.after(k: Compose, from: u32, to: u32) -> [u16] {
+    let end = k.first + k.there.len().to_u32()
+    let a = clamp(from, k.first, end)
+    k.there[(a - k.first).to_u64()..(clamp(to, a, end) - k.first).to_u64()]
+}
+fn Compose.composed(k: Compose) -> [u16] { k.after(k.step.start, k.step.start.wrapping_add(k.step.count)) }
+/// Text for a range in units of the text as it is, or for what is selected when that is the range; `marks` when it is composed.
+fn Compose.put(k: Compose, mut c: host.win.code.code.Code, s: [u16], from: u32, to: u32, marks: bool) -> Option<host.win.code.code.Event> {
+    let (a, b, f) = (c.sheet.text.place(from), c.sheet.text.place(to), c.sheet.now)
+    if (a == f.from() && b == f.to()) || (from == k.from && to == k.to) { a = NOWHERE; b = NOWHERE }
+    if marks { return .Some(k.compose(s, a, b)) }
+    if s.len() == 0 && a == NOWHERE { return if f.anchor == f.head { .None } else { .Some(host.win.code.code.run(host.win.code.code.DELETE, false)) } }
+    .Some(typed(s, a, b))
+}
+fn Compose.compose(k: Compose, s: [u16], from: u32, to: u32) -> host.win.code.code.Event {
+    let (at, n) = (k.step.start, s.len().to_u32())
+    let a = clamp(least(k.step.from, k.step.to), at, at.wrapping_add(n)) - at
+    let b = clamp(most(k.step.from, k.step.to), at, at.wrapping_add(n)) - at
+    composed(s, a, b, from, to)
+}
+fn typed(s: [u16], from: u32, to: u32) -> host.win.code.code.Event { host.win.code.code.typed(std.bytes.of_str(host.win.term.wide.narrow(s)), from, to) }
+/// `a` and `b` are the units of `s` that are selected.
+fn composed(s: [u16], a: u32, b: u32, from: u32, to: u32) -> host.win.code.code.Event {
+    let e = host.win.code.code.Event { code: host.win.code.code.TOLD_COMPOSED }
+    let head = host.win.term.wide.narrow(s[..a.to_u64()]).len().to_u32()
+    let some = host.win.term.wide.narrow(s[a.to_u64()..b.to_u64()]).len().to_u32()
+    for n in [from, to, head, some] { host.win.term.bytes.put_u32(mut e.body, n) }
+    host.win.term.bytes.put_str(mut e.body, host.win.term.wide.narrow(s))
+    e
+}
+/// After the last event, but not while operations are being applied: then nothing Blood did with it has come yet.
+pub fn Compose.settle(k: Compose, mut c: host.win.code.code.Code, mut todo: Vec<host.win.code.code.Do>) {
+    if !k.step.composing {
+        // Blood may have done more with it, such as closing a bracket: then the caret is where it says.
+        let (a, b) = (c.sheet.text.place(k.step.from), c.sheet.text.place(k.step.to))
+        let there = least(a, b) == c.sheet.now.from() && most(a, b) == c.sheet.now.to()
+        if !there && c.sheet.text.all_units() == k.all { todo.push(.Say(.Select { anchor: a, head: b })) }
+        return
+    }
+    c.sheet.marks.clear()
+    if c.sheet.now.composes() {
+        for q in k.step.clauses {
+            let (at, to) = (c.sheet.text.place(q.at), c.sheet.text.place(q.at.wrapping_add(q.length)))
+            c.sheet.marks.push(host.win.code.ink.Mark { at, to, ..q.look })
+        }
+    }
+    todo.push(.Redraw)
+}
+/// Always the last, when the editor is still there.
+pub fn Compose.end(k: Compose, mut c: host.win.code.code.Code) { c.types = k.typed }
+
+fn clamp(v: u32, lo: u32, hi: u32) -> u32 { if v < lo { lo } else if hi < v { hi } else { v } }
+fn least(a: u32, b: u32) -> u32 { if a < b { a } else { b } }
+fn most(a: u32, b: u32) -> u32 { if a > b { a } else { b } }

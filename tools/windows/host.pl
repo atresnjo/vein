@@ -4,6 +4,7 @@
 #   - A trap ends the app with a line in its log and a crash report (host/win/core/blood.cpp). As Blood has it, an export would
 #     answer zeros and a callback would end the app without a word.
 #   - A callback that captures something is refused: Windows calls it when what it captured is gone, or on another thread.
+#   - An export that takes a struct without `move` is refused: Blood would take the struct's address there, and C++ gives the struct.
 #   - The few functions that win/rt.blood and the generated `..._on` name and Blood cannot write are added.
 use strict; use warnings;
 my ($from, $to) = @ARGV;
@@ -11,13 +12,14 @@ open my $in, "<", $from or die "$from: $!\n"; my @lines = <$in>; close $in;
 my $runtime = grep { /^define private void \@__blood_trap_common_lib\(/ } @lines;
 my $theirs = qr/(?:__blood|__b2_|blood|qfnthunk|qconst_|\.)/; # how names of Blood's own begin
 
-my (@captured, $in_callback); my ($jumps, $told) = (0, 0);
+my (@captured, $in_callback, @wrong); my ($jumps, $told) = (0, 0);
 for (@lines) {
   # In a constant text nothing is a name.
   s/(c"[^"]*")|([\@\$]"?)(?=$theirs)/$1 \/\/ "$2host."/ge;
   s/([:=])(?=$theirs)/$1host./g if m{^!\d+ = !\{!"/alternatename:};
   if (/^define|^\@/) {
     my $mine = s/\bdllexport //;
+    if ($mine && /\@(\w+)\((.*)\)/) { my ($name, $takes) = ($1, $2); push @wrong, [$name, $1 + 1] while $takes =~ /\bptr readonly %p(\d+)\b(?!_)/g }
     # A definition that others could see, with a name that may be the app's as well.
     die "$from defines $1, which tools/windows/host.pl does not know\n"
       if !$mine && !/^(?:define|\@\S+ =) (?:private|internal|available_externally|external)\b/ && /^(?:define[^\@]*)?\@"?((?!host\.)[^\s("]+)/;
@@ -39,7 +41,12 @@ for (@lines) {
     . "  %new = add i64 %old, %by\n  ret i64 %new\n}\n" if /^declare i64 \@vein_add\(i64, i64\)/;
   $_ = "define internal void \@vein_fence() alwaysinline nounwind {\n  fence seq_cst\n  ret void\n}\n" if /^declare void \@vein_fence\(\)/;
 }
-if (@captured) {
+for (@wrong) {
+  my ($name, $n) = @$_;
+  my ($at) = `grep -rnF '\@export("$name")' host/win --include='*.blood'` =~ /^([^:]+:\d+):/;
+  print STDERR $at // $from, ": `$name` takes a struct as its argument $n without `move`, and would get an address\n";
+}
+if (@captured || @wrong) {
   # host.win.drop.drop.watch is `watch` in host/win/drop/drop.blood.
   for (@captured) {
     my ($file, $name) = /^(.*?)\.((?:[A-Z]\w*\.)?\w+)$/ ? ($1 =~ tr{.}{/}r . ".blood", $2) : ("", $_);

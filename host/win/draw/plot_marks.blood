@@ -1,0 +1,612 @@
+/// The marks of a chart (plot/pen.blood) without drawing them. A chart sends all its marks each time one changes; this
+/// knows them again by their keys and moves them from where they are drawn: marks that glide from their old numbers to
+/// the new ones, marks on a scale along with it, new ones in and old ones out. It reads the marks for drawing, makes the
+/// shapes of slices and hatching, and measures the labels of the axes, for the chart to leave them their room. The
+/// drawing, with Direct2D, and the frames are plot.cpp's; host/shared/plot.blood does all of it on Apple.
+namespace host.win.draw.plot_marks
+
+/// What the colors of the system are now, as `0xAARRGGBB`: `argb` of host.h, for colors whose high bytes are 0.
+pub trait Tones { fn now(t: Self, c: host.win.draw.read.Color) -> u32 }
+/// How a line of words measures: what `say` of art.cpp answers, with an ellipsis where it is wider than `most`
+/// (unless that is 0). `ok` is false where it has no layout.
+@derive(Copy) pub struct Said { pub width: f32, pub height: f32, pub ok: bool }
+pub trait Measures { fn measured(m: Self, words: str, size: f32, weight: u32, mono: bool, most: f32) -> Said }
+
+// ---- Colors and looks
+
+/// The system's, or mixed with one.
+fn named(c: host.win.draw.read.Color) -> bool { c.light >> 24 == 0 && c.dark >> 24 == 0 }
+fn plain<T: Tones>(c: host.win.draw.read.Color, tones: T) -> host.win.draw.read.Color {
+    if !named(c) { return c }
+    let n = tones.now(c)
+    host.win.draw.read.Color { light: n, dark: n }
+}
+/// A color between two, as things look now where one of them is the system's. What is left of a color without its
+/// alpha would be a name: it is clear.
+pub fn between<T: Tones>(a: host.win.draw.read.Color, b: host.win.draw.read.Color, t: f32, tones: T) -> host.win.draw.read.Color {
+    if a == b { return b }
+    let (x, y) = (plain(a, tones), plain(b, tones))
+    let c = host.win.draw.read.Color { light: host.win.draw.plot_time.lerp(x.light, y.light, t), dark: host.win.draw.plot_time.lerp(x.dark, y.dark, t) }
+    if named(c) { host.win.draw.read.NO_COLOR } else { c }
+}
+
+/// The look `t` of the way from `a` to `b`, written to `out` in place of what it had; false when they are not of the
+/// same shape.
+pub fn blend<T: Tones>(a: [u8], b: [u8], t: f32, mut out: std.bytes.Bytes, tones: T) -> bool {
+    let (p, q) = (host.win.draw.read.Reader { at: 0 }, host.win.draw.read.Reader { at: 0 })
+    out.clear()
+    while q.at < b.len() {
+        let op = q.u32(b)
+        if p.at >= a.len() || p.u32(a) != op { return false }
+        let .Some(spec) = host.win.draw.plot_time.fields(op) else { return false }
+        host.win.draw.read.put_u32(mut out, op)
+        let letters: [u8] = spec
+        for f in letters {
+            if f == host.win.draw.plot_time.C_ { let x = p.color(a); let y = q.color(b); host.win.draw.read.put_color(mut out, between(x, y, t, tones)) }
+            else if f == host.win.draw.plot_time.U_ { let _ = p.u32(a); host.win.draw.read.put_u32(mut out, q.u32(b)) }
+            else if f == host.win.draw.plot_time.S_ { let _ = p.text(a); let s = q.text(b); host.win.draw.read.put_text(mut out, b, s) }
+            else { let x = p.f32(a); let y = q.f32(b); host.win.draw.read.put_f32(mut out, x + (y - x) * t) }
+        }
+    }
+    p.at >= a.len()
+}
+/// Appends a look with its places moved: those that `x` and `y` would draw where these are. Answers how much it added.
+pub fn moved(a: [u8], x: host.win.draw.plot_time.Along, y: host.win.draw.plot_time.Along, mut out: std.bytes.Bytes) -> u64 {
+    let before = out.len()
+    if x.same() && y.same() { out.push_bytes(a); return a.len() }
+    let r = host.win.draw.read.Reader { at: 0 }
+    while r.at < a.len() {
+        let op = r.u32(a)
+        let .Some(spec) = host.win.draw.plot_time.fields(op) else { break }
+        host.win.draw.read.put_u32(mut out, op)
+        let letters: [u8] = spec
+        for f in letters {
+            if f == host.win.draw.plot_time.X_ { host.win.draw.read.put_f32(mut out, ((r.f32(a).to_f64() - x.t) / x.k).to_f32()) }
+            else if f == host.win.draw.plot_time.Y_ { host.win.draw.read.put_f32(mut out, ((r.f32(a).to_f64() - y.t) / y.k).to_f32()) }
+            else if f == host.win.draw.plot_time.W_ { host.win.draw.read.put_f32(mut out, (r.f32(a).to_f64() / x.k).to_f32()) }
+            else if f == host.win.draw.plot_time.H_ { host.win.draw.read.put_f32(mut out, (r.f32(a).to_f64() / y.k).to_f32()) }
+            else if f == host.win.draw.plot_time.C_ { host.win.draw.read.put_color(mut out, r.color(a)) }
+            else if f == host.win.draw.plot_time.S_ { let s = r.text(a); host.win.draw.read.put_text(mut out, a, s) }
+            else { host.win.draw.read.put_u32(mut out, r.u32(a)) }
+        }
+    }
+    out.len() - before
+}
+fn equal(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() { if a[i] != b[i] { return false } }
+    true
+}
+
+// ---- The marks of a chart
+
+/// A mark: where in the arguments it says how it comes in and how it looks; whether it is fading in or being uncovered
+/// (`come`) and whether its look is changing (`go`); and where in `from_` the look is that it changes from, unless it
+/// `grows` from how it comes in.
+@derive(Copy) pub struct Item {
+    pub key: u64,
+    pub flags: u32,
+    pub in_: u64, pub in_length: u64, pub ops: u64, pub length: u64,
+    pub come: host.win.draw.plot_time.Way, pub go: host.win.draw.plot_time.Way,
+    pub from_: u64, pub from_length: u64,
+    pub grows: bool, pub appears: bool,
+}
+const NO_SCALE: host.win.draw.plot_time.Scale = host.win.draw.plot_time.Scale { on: 0, lo: 0.0, hi: 0.0, a: 0.0, b: 0.0 }
+
+/// A chart's marks as they came last, and those on their way.
+pub struct Plot {
+    /// What came last, and the bytes that marks that leave are drawn from.
+    pub given: std.bytes.Bytes = std.bytes.Bytes.new(),
+    pub left: std.bytes.Bytes = std.bytes.Bytes.new(),
+    /// The looks that marks move from, and one that is on its way.
+    pub from_: std.bytes.Bytes = std.bytes.Bytes.new(),
+    pub scratch: std.bytes.Bytes = std.bytes.Bytes.new(),
+    pub items: Vec<Item> = Vec.new(),
+    /// Their bytes are in `left`.
+    pub leaving: Vec<Item> = Vec.new(),
+    pub size: host.win.draw.matrix.Size = host.win.draw.matrix.Size { w: 0.0, h: 0.0 },
+    pub plot: host.win.draw.matrix.Rect = host.win.draw.matrix.NO_RECT,
+    pub chart: u64 = 0,
+    pub turn: u32 = 0, pub hovered: u32 = 0, pub asked: u32 = 0,
+    pub shown: bool = false,
+    pub scale: [host.win.draw.plot_time.Scale; 3] = [NO_SCALE; 3],
+    /// The ends the scales glide from.
+    pub lo: [f64; 3] = [0.0; 3], pub hi: [f64; 3] = [0.0; 3],
+    pub glide: host.win.draw.plot_time.Way = host.win.draw.plot_time.NO_WAY,
+    /// Of what is drawn, in seconds: the same for all parts of a window.
+    pub time: f64 = 0.0,
+}
+
+fn move_of(mut r: host.win.draw.read.Reader, b: [u8]) -> host.win.draw.plot_time.Move {
+    let kind = r.u32(b)
+    let (a, bb, c, d) = (r.num(b), r.num(b), r.num(b), r.num(b))
+    let secs = r.num(b)
+    host.win.draw.plot_time.Move { kind, a, b: bb, c, d, secs, delay: r.num(b) }
+}
+fn scale_of(mut r: host.win.draw.read.Reader, b: [u8]) -> host.win.draw.plot_time.Scale {
+    let on = r.u32(b)
+    let (lo, hi) = (r.f64(b), r.f64(b))
+    let a = r.num(b)
+    host.win.draw.plot_time.Scale { on, lo, hi, a, b: r.num(b) }
+}
+
+/// The ends scale `i` shows at `now`.
+pub fn Plot.ends(p: Plot, i: u64, now: f64) -> (f64, f64) { host.win.draw.plot_time.ends(p.scale[i], p.lo[i], p.hi[i], p.glide, now) }
+/// From where marks were sent for on scale `i` to where they show at `now`.
+pub fn Plot.map(p: Plot, i: u64, now: f64) -> host.win.draw.plot_time.Along {
+    let (low, high) = p.ends(i, now)
+    host.win.draw.plot_time.map(p.scale[i], low, high)
+}
+fn back_x(back: [host.win.draw.plot_time.Along; 3], flags: u32) -> host.win.draw.plot_time.Along {
+    if flags & host.win.draw.plot_time.MAP_X != 0 { back[0] } else { host.win.draw.plot_time.SAME }
+}
+fn back_y(back: [host.win.draw.plot_time.Along; 3], flags: u32) -> host.win.draw.plot_time.Along {
+    if flags & host.win.draw.plot_time.MAP_Y != 0 { back[1] } else if flags & host.win.draw.plot_time.MAP_Z != 0 { back[2] } else { host.win.draw.plot_time.SAME }
+}
+
+/// How an item looks at `now`: in `out` when it is on its way and answers true, else in `args` at `i.ops`.
+pub fn look<T: Tones>(i: Item, args: [u8], from: [u8], now: f64, mut out: std.bytes.Bytes, tones: T) -> bool {
+    if !i.go.on { return false }
+    let t = host.win.draw.plot_time.progress(i.go, now)
+    let was = if i.grows { args[i.in_..i.in_ + i.in_length] } else { from[i.from_..i.from_ + i.from_length] }
+    blend(was, args[i.ops..i.ops + i.length], t, mut out, tones)
+}
+/// Appends how an item looks at `now` with its places moved, as `moved`.
+fn moved_look<T: Tones>(i: Item, args: [u8], from: [u8], now: f64, x: host.win.draw.plot_time.Along, y: host.win.draw.plot_time.Along, mut scratch: std.bytes.Bytes, mut out: std.bytes.Bytes, tones: T) -> u64 {
+    if look(i, args, from, now, mut scratch, tones) { moved(scratch.view_of(), x, y, mut out) } else { moved(args[i.ops..i.ops + i.length], x, y, mut out) }
+}
+
+/// Takes what the chart sent, at `now` seconds; `still` with Reduce Motion. `came` has the charts that came in before,
+/// and at which turn, for those that come in once. Answers what to measure the labels for (`measure`), or 0.
+pub fn Plot.take<T: Tones>(mut p: Plot, move next: std.bytes.Bytes, now: f64, still: bool, mut came: Map<u64, u32>, tones: T) -> u32 {
+    let b = next.view_of()
+    let r = host.win.draw.read.Reader { at: 0 }
+    let chart = r.u64(b)
+    let (turn, how) = (r.u32(b), r.u32(b))
+    let size = host.win.draw.matrix.Size { w: r.num(b), h: r.num(b) }
+    let (px, py, pw, ph) = (r.num(b), r.num(b), r.num(b), r.num(b))
+    let plot = host.win.draw.matrix.Rect { x: px, y: py, w: pw, h: ph }
+    let hovered = r.u32(b)
+    let (appear, update, hover) = (move_of(mut r, b), move_of(mut r, b), move_of(mut r, b))
+    let scale = [scale_of(mut r, b), scale_of(mut r, b), scale_of(mut r, b)]
+    let ask = r.u32(b)
+    if !(size.w > 0.0) || !(size.h > 0.0) { return 0 }
+
+    // Another chart in the same place is not new numbers of this one.
+    let first = !p.shown || chart != p.chart || turn != p.turn
+    let resized = p.shown && (size.w != p.size.w || size.h != p.size.h)
+    let comes = first && how & 2 != 0 && !still
+    if comes && how & 1 != 0 {
+        comes = came.lookup(chart) != .Some(turn)
+        came.insert(chart, turn)
+    }
+    let moves = !first && !resized && !still
+
+    // The scales: what they show now is what they glide from, and `back` has where a point of the new ones was on the
+    // old ones, which looks to move from are put in the place of.
+    let (glides, low, high, back) = (false, [0.0f64; 3], [0.0f64; 3], [host.win.draw.plot_time.SAME; 3])
+    for i in 0..3u64 {
+        let (l, h) = p.ends(i, now)
+        let s = host.win.draw.plot_time.rescale(scale[i], p.scale[i], l, h, moves)
+        low[i] = s.lo
+        high[i] = s.hi
+        back[i] = s.back
+        glides = glides || s.glides
+    }
+
+    let old = std.mem.replace(mut p.items, Vec.new())
+    let old_leaving = std.mem.replace(mut p.leaving, Vec.new())
+    let given = std.mem.replace(mut p.given, std.bytes.Bytes.new())
+    let old_from = std.mem.replace(mut p.from_, std.bytes.Bytes.new())
+    let old_left = std.mem.replace(mut p.left, std.bytes.Bytes.new())
+    let scratch = std.mem.replace(mut p.scratch, std.bytes.Bytes.new())
+    let (was_bytes, was_from) = (given.view_of(), old_from.view_of())
+    let (items, leaving, from, left) = (Vec.new<Item>(), Vec.new<Item>(), std.bytes.Bytes.new(), std.bytes.Bytes.new())
+    let (stays, places, at) = (Vec.filled(old.len(), false), Map.new<u64, u64>(), 0u64)
+    while r.at + 28 <= b.len() {
+        let m = Item { key: r.u64(b), flags: 0, in_: 0, in_length: 0, ops: 0, length: 0, come: host.win.draw.plot_time.NO_WAY, go: host.win.draw.plot_time.NO_WAY, from_: 0, from_length: 0, grows: false, appears: false }
+        m.flags = r.u32(b)
+        let (start, run) = (r.num(b), r.num(b))
+        m.in_length = r.u32(b).to_u64()
+        m.length = r.u32(b).to_u64()
+        m.in_ = r.at
+        m.ops = m.in_ + m.in_length
+        if m.in_length + m.length > b.len() - r.at { break }
+        r.at += m.in_length + m.length
+        // Mostly the marks are in the order they were in.
+        let k = old.len()
+        if !first && at < old.len() && old[at].key == m.key { k = at }
+        else if !first && !old.is_empty() {
+            if places.len() == 0 { for j in 0..old.len() { places.insert(old[j].key, j) } }
+            k = places.lookup(m.key) ?? old.len()
+        }
+        at += 1
+        if k < old.len() {
+            let was = old[k]
+            stays[k] = true
+            m.come = was.come
+            m.appears = was.appears
+            // The same points on another scale are other numbers.
+            let (x, y) = (back_x(back, was.flags), back_y(back, was.flags))
+            let same = was.length == m.length && x.same() && y.same() && equal(was_bytes[was.ops..was.ops + was.length], b[m.ops..m.ops + m.length])
+            let going = !host.win.draw.plot_time.over(was.go, now) && !still
+            if going && was.grows && was.appears && m.in_length > 0 { m.go = was.go; m.grows = true } // still coming in, to another look
+            else if same && going && !resized {
+                m.go = was.go
+                m.grows = was.grows && m.in_length > 0
+                if !m.grows && was.from_length > 0 { m.from_ = from.len(); m.from_length = was.from_length; from.push_bytes(was_from[was.from_..was.from_ + was.from_length]) }
+                else if !m.grows { m.go.on = false }
+            } else if !same && moves && m.flags & host.win.draw.plot_time.GLIDE != 0 {
+                m.from_ = from.len()
+                m.from_length = moved_look(was, was_bytes, was_from, now, x, y, mut scratch, mut from, tones)
+                m.go = host.win.draw.plot_time.way(if hovered != p.hovered { hover } else { update }, now)
+            }
+        } else if (comes || moves) && m.flags & host.win.draw.plot_time.STILL == 0 {
+            let w = host.win.draw.plot_time.way(if comes { appear } else { update }, now)
+            if comes { w.start = start; w.run = run }
+            m.appears = comes
+            if m.in_length > 0 { m.go = w; m.grows = true } else { m.come = w }
+        }
+        if still { m.come.on = false; m.go.on = false }
+        items.push(m)
+    }
+    if moves {
+        // Marks that are gone go out the way they came in; those that already did go on.
+        for j in 0..old.len() {
+            let m = old[j]
+            if stays[j] || m.flags & host.win.draw.plot_time.STILL != 0 { continue }
+            let (x, y, out) = (back_x(back, m.flags), back_y(back, m.flags), m)
+            let grown = m.in_length > 0
+            out.from_ = left.len()
+            out.from_length = moved_look(m, was_bytes, was_from, now, x, y, mut scratch, mut left, tones)
+            out.ops = left.len()
+            out.length = if grown { moved(was_bytes[m.in_..m.in_ + m.in_length], x, y, mut left) } else { moved_look(m, was_bytes, was_from, now, x, y, mut scratch, mut left, tones) }
+            out.grows = false
+            out.go = if grown { host.win.draw.plot_time.way(update, now) } else { host.win.draw.plot_time.NO_WAY }
+            out.come = if grown { host.win.draw.plot_time.NO_WAY } else { host.win.draw.plot_time.way(update, now) }
+            leaving.push(out)
+        }
+        let gone = old_left.view_of()
+        for m in old_leaving {
+            if host.win.draw.plot_time.over(m.go, now) && host.win.draw.plot_time.over(m.come, now) { continue }
+            let (x, y, out) = (back_x(back, m.flags), back_y(back, m.flags), m)
+            out.from_ = left.len()
+            out.from_length = moved(gone[m.from_..m.from_ + m.from_length], x, y, mut left)
+            out.ops = left.len()
+            out.length = moved(gone[m.ops..m.ops + m.length], x, y, mut left)
+            leaving.push(out)
+        }
+    }
+    let asks = ask != 0 && (ask != p.asked || chart != p.chart)
+    p.given = move next
+    p.left = move left
+    p.from_ = move from
+    p.scratch = move scratch
+    p.items = move items
+    p.leaving = move leaving
+    if glides || !moves {
+        p.lo = low
+        p.hi = high
+        p.glide = if glides { host.win.draw.plot_time.way(update, now) } else { host.win.draw.plot_time.NO_WAY }
+    }
+    p.scale = scale
+    p.size = size
+    p.plot = plot
+    p.chart = chart
+    p.turn = turn
+    p.hovered = hovered
+    p.asked = ask
+    p.shown = true
+    p.time = now
+    if asks { ask } else { 0 }
+}
+
+/// Whether something is on its way at its time: frames are wanted.
+pub fn Plot.moving(p: Plot) -> bool {
+    if !host.win.draw.plot_time.over(p.glide, p.time) { return true }
+    for i in p.items { if !host.win.draw.plot_time.over(i.go, p.time) || !host.win.draw.plot_time.over(i.come, p.time) { return true } }
+    for i in p.leaving { if !host.win.draw.plot_time.over(i.go, p.time) || !host.win.draw.plot_time.over(i.come, p.time) { return true } }
+    false
+}
+/// Forgets the ways that came to their end, so that nothing is mixed any more.
+pub fn Plot.rest(mut p: Plot) {
+    for i in mut p.items { i.go.on = false; i.come.on = false }
+    p.leaving.clear()
+    p.left.clear()
+    p.from_.clear()
+    p.glide.on = false
+}
+
+// ---- Drawing
+
+/// How a mark is drawn now: its scales, its alpha, and the rectangles it is kept inside, if any: the part of a mark that
+/// is uncovered so far, and the plot for one inside it. Keep inside one with a layer where the transform turns things
+/// (`turns`), else with a clip along the axes.
+@derive(Copy) pub struct Pose {
+    pub x: host.win.draw.plot_time.Along, pub y: host.win.draw.plot_time.Along,
+    pub flags: u32, pub plot: host.win.draw.matrix.Rect, pub alpha: f32,
+    pub part: Option<host.win.draw.matrix.Rect>, pub inside: Option<host.win.draw.matrix.Rect>,
+}
+/// Where marks on each scale show at `at`: on paper, where everything has arrived, `at` is the largest number.
+pub fn Plot.axes(p: Plot, at: f64) -> [host.win.draw.plot_time.Along; 3] { [p.map(0, at), p.map(1, at), p.map(2, at)] }
+/// How a mark is drawn at `at`, one of `items` when it `stays`, else of `leaving`; none when it does not show.
+pub fn Plot.pose(p: Plot, i: Item, stays: bool, at: f64, axes: [host.win.draw.plot_time.Along; 3]) -> Option<Pose> {
+    let come = host.win.draw.plot_time.progress(i.come, at)
+    let uncovers = stays && i.flags & host.win.draw.plot_time.UNCOVER != 0 && i.appears
+    let alpha: f32 = if !stays && i.come.on { 1.0 - come } else if uncovers { 1.0 } else { come }
+    if !(alpha > 0.003) || (uncovers && come <= 0.0) { return .None }
+    // Room for what a line's ends and dots reach past the plot.
+    let part: Option<host.win.draw.matrix.Rect> = if uncovers && come < 1.0 {
+        let wide = (p.plot.w + 16.0) * come
+        .Some(host.win.draw.matrix.Rect { x: if p.scale[0].a > p.scale[0].b { p.plot.x + p.plot.w + 8.0 - wide } else { p.plot.x - 8.0 }, y: -1000.0, w: wide, h: p.size.h + 2000.0 })
+    } else { .None }
+    let inside: Option<host.win.draw.matrix.Rect> = if i.flags & host.win.draw.plot_time.CLIP != 0 { .Some(p.plot.grown(6.0)) } else { .None }
+    let y = if i.flags & host.win.draw.plot_time.MAP_Y != 0 { axes[1] } else if i.flags & host.win.draw.plot_time.MAP_Z != 0 { axes[2] } else { host.win.draw.plot_time.SAME }
+    .Some(Pose { x: if i.flags & host.win.draw.plot_time.MAP_X != 0 { axes[0] } else { host.win.draw.plot_time.SAME }, y, flags: i.flags, plot: p.plot, alpha: alpha.min(1.0), part, inside })
+}
+/// How a mark looks at `at`: true when `scratch` has it, else it is in its bytes at `i.ops` (`given` when it stays,
+/// `left` when it leaves).
+pub fn Plot.blended<T: Tones>(mut p: Plot, i: Item, stays: bool, at: f64, tones: T) -> bool {
+    let out = std.mem.replace(mut p.scratch, std.bytes.Bytes.new())
+    let done = if stays { look(i, p.given.view_of(), p.from_.view_of(), at, mut out, tones) } else { look(i, p.left.view_of(), p.left.view_of(), at, mut out, tones) }
+    p.scratch = move out
+    done
+}
+/// Whether keeping inside a rectangle needs a layer: where the transform turns things.
+pub fn turns(m: host.win.draw.matrix.Matrix) -> bool { (m.m12 != 0.0 || m.m21 != 0.0) && (m.m11 != 0.0 || m.m22 != 0.0) }
+/// Whether a tick is outside the plot.
+pub fn outside(pose: Pose, x: f32, y: f32) -> bool {
+    let p = pose.plot
+    pose.flags & host.win.draw.plot_time.TICKS != 0 && ((pose.flags & host.win.draw.plot_time.MAP_X != 0 && (x < p.x - 3.0 || x > p.x + p.w + 3.0))
+        || (pose.flags & (host.win.draw.plot_time.MAP_Y | host.win.draw.plot_time.MAP_Z) != 0 && (y < p.y - 3.0 || y > p.y + p.h + 3.0)))
+}
+
+/// Words of a mark, in the order of their fields.
+pub struct Words {
+    pub color: host.win.draw.read.Color, pub back: host.win.draw.read.Color,
+    pub alpha: f32, pub x: f32, pub y: f32, pub ax: f32, pub ay: f32, pub x_low: f32, pub x_high: f32, pub y_low: f32, pub y_high: f32,
+    pub max_w: f32, pub max_h: f32, pub size: f32, pub back_alpha: f32, pub radius: f32, pub pad_x: f32, pub pad_y: f32,
+    pub fits: bool, pub weight: u32, pub mono: bool,
+    pub text: host.win.draw.read.Span,
+}
+pub fn read_words(mut r: host.win.draw.read.Reader, b: [u8]) -> Words {
+    let color = r.color(b)
+    let alpha = r.num(b)
+    let f = [0.0f32; 10]
+    for i in 0..10u64 { f[i] = r.num(b) }
+    let fits = r.flag(b)
+    let size = r.num(b)
+    let weight = r.u32(b)
+    let mono = r.flag(b)
+    let back = r.color(b)
+    let (back_alpha, radius, pad_x, pad_y) = (r.num(b), r.num(b), r.num(b), r.num(b))
+    Words { color, back, alpha, x: f[0], y: f[1], ax: f[2], ay: f[3], x_low: f[4], x_high: f[5], y_low: f[6], y_high: f[7], max_w: f[8], max_h: f[9],
+        size, back_alpha, radius, pad_x, pad_y, fits, weight, mono, text: r.text(b) }
+}
+/// Where words are and how wide they may be (`most`, 0 for as wide as they are), for a point on the scales; none where
+/// they have no room. They are drawn `pad_x`, `pad_y` inside `to`, over a box with `radius` round corners.
+@derive(Copy) pub struct Placed { pub to: host.win.draw.matrix.Rect, pub most: f32 }
+pub fn Words.place<M: Measures>(w: Words, b: [u8], mx: host.win.draw.plot_time.Along, my: host.win.draw.plot_time.Along, m: M) -> Option<Placed> {
+    let text = host.win.draw.read.words(b, w.text)
+    if text.is_empty() || !(w.size > 0.0) { return .None }
+    let (said, most) = (m.measured(text, w.size, w.weight, w.mono, 0.0), 0.0f32)
+    if !said.ok || (w.max_h > 0.0 && said.height > w.max_h + 0.5) || (w.fits && w.max_w > 0.0 && said.width > w.max_w + 0.5) { return .None }
+    if w.max_w > 0.0 && said.width > w.max_w { said = m.measured(text, w.size, w.weight, w.mono, w.max_w); most = w.max_w }
+    if !said.ok { return .None }
+    let to = host.win.draw.matrix.Rect { x: 0.0, y: 0.0, w: said.width + 2.0 * w.pad_x, h: said.height + 2.0 * w.pad_y }
+    to.x = mx.on(w.x) - w.ax * to.w
+    to.y = my.on(w.y) - w.ay * to.h
+    if w.x_high > w.x_low { to.x = to.x.min(w.x_high - to.w).max(w.x_low) }
+    if w.y_high > w.y_low { to.y = to.y.min(w.y_high - to.h).max(w.y_low) }
+    .Some(Placed { to, most })
+}
+
+/// A color with the alpha it is drawn with, and where it lies along a gradient.
+@derive(Copy) pub struct Ink { pub color: host.win.draw.read.Color, pub alpha: f32, pub at: f32 }
+/// What a mark draws next with the path it has made. Each that draws asks for the geometry of the path, which serves
+/// the next ones until the path changes (`Marks.changed`): shapes are kept by their order while no mark moves.
+pub enum Mark {
+    /// The path changed, or nothing is drawn.
+    Nothing,
+    /// Drawn where `alpha` times the pose's is above 0.003 and they are `place`d, over a box of `back` in `back_alpha`
+    /// times the pose's alpha where that is above 0.
+    Words(Words),
+    Fill { color: host.win.draw.read.Color, alpha: f32 },
+    Stroke { color: host.win.draw.read.Color, alpha: f32, line: host.win.draw.trace.Line },
+    /// Lines across the path: `hatching`, or all of it filled where they are as wide as the steps between them.
+    Hatch { color: host.win.draw.read.Color, alpha: f32, step: f32, width: f32, angle: f32 },
+    /// The path, or its stroke with `line`, filled with colors along a way (`shading`).
+    Shade { way: u32, along: [f32; 5], stops: Vec<Ink>, line: Option<host.win.draw.trace.Line> },
+    Done,
+}
+/// Reads the operations of a look one after another, for a pose.
+pub struct Marks { pub path: host.win.draw.trace.Trace, pub changed: bool, hidden: bool, r: host.win.draw.read.Reader }
+pub fn Marks.new() -> Marks { Marks { path: host.win.draw.trace.Trace.new(), changed: true, hidden: false, r: host.win.draw.read.Reader { at: 0 } } }
+fn line_of(width: f32, round: bool, dash: f32, gap: f32) -> host.win.draw.trace.Line {
+    let l = host.win.draw.trace.Line { width, cap: if round { 1 } else { 0 }, join: if round { 1 } else { 0 } }
+    if dash > 0.0 { l.dash.push(dash); l.dash.push(if gap > 0.0 { gap } else { dash }) }
+    l
+}
+pub fn Marks.next(mut h: Marks, b: [u8], pose: Pose) -> Mark {
+    if !h.r.left(b) { return .Done }
+    let op = h.r.u32(b)
+    if op == host.win.draw.plot_time.P_TEXT {
+        let w = read_words(mut h.r, b)
+        return if outside(pose, pose.x.on(w.x), pose.y.on(w.y)) { .Nothing } else { .Words(w) }
+    }
+    let .Some(spec) = host.win.draw.plot_time.fields(op) else { return .Done }
+    let (f, c, u, n, m) = ([0.0f32; 20], [host.win.draw.read.NO_COLOR; 6], 0u32, 0u64, 0u64)
+    let letters: [u8] = spec
+    for k in letters {
+        if k == host.win.draw.plot_time.C_ { c[m] = h.r.color(b); m += 1; continue }
+        if k == host.win.draw.plot_time.U_ { u = h.r.u32(b); continue }
+        let v = h.r.num(b)
+        f[n] = if k == host.win.draw.plot_time.X_ { pose.x.on(v) } else if k == host.win.draw.plot_time.Y_ { pose.y.on(v) }
+            else if k == host.win.draw.plot_time.W_ { (pose.x.k * v.to_f64()).to_f32() } else if k == host.win.draw.plot_time.H_ { (pose.y.k * v.to_f64()).to_f32() } else { v }
+        n += 1
+    }
+    if op < host.win.draw.plot_time.P_FILL || op == host.win.draw.plot_time.P_BOX || op == host.win.draw.plot_time.P_SLICE { h.changed = true }
+    if op == host.win.draw.plot_time.P_BEGIN { h.path.clear(); return .Nothing }
+    if op == host.win.draw.plot_time.P_MOVE { h.hidden = outside(pose, f[0], f[1]); if !h.hidden { h.path.move_to(f[0], f[1]) }; return .Nothing }
+    if op == host.win.draw.plot_time.P_LINE { if !h.hidden { h.path.line_to(f[0], f[1]) }; return .Nothing }
+    if op == host.win.draw.plot_time.P_CUBIC { h.path.cubic_to(f[0], f[1], f[2], f[3], f[4], f[5]); return .Nothing }
+    if op == host.win.draw.plot_time.P_ARC { h.path.arc(f[0], f[1], f[2], f[3], f[4], u != 0); return .Nothing }
+    if op == host.win.draw.plot_time.P_CLOSE { h.path.close(); return .Nothing }
+    if op == host.win.draw.plot_time.P_ELLIPSE { if f[2] > 0.0 && f[3] > 0.0 { h.path.ellipse(f[0], f[1], f[2], f[3]) }; return .Nothing }
+    if op == host.win.draw.plot_time.P_BOX {
+        if f[2].abs() > 0.01 && f[3].abs() > 0.01 { h.path.round(host.win.draw.matrix.Rect { x: f[0], y: f[1], w: f[2], h: f[3] }, [f[4], f[5], f[6], f[7]]) }
+        return .Nothing
+    }
+    if op == host.win.draw.plot_time.P_SLICE { slice(mut h.path, f); return .Nothing }
+    if h.path.empty() { return .Nothing }
+    let alpha = pose.alpha
+    if op == host.win.draw.plot_time.P_FILL { return .Fill { color: c[0], alpha: f[0] * alpha } }
+    if op == host.win.draw.plot_time.P_STROKE {
+        if !(f[1] > 0.0) { return .Nothing }
+        return .Stroke { color: c[0], alpha: f[0] * alpha, line: line_of(f[1], u != 0, f[2], f[3]) }
+    }
+    if op == host.win.draw.plot_time.P_HATCH { return .Hatch { color: c[0], alpha: f[0] * alpha, step: f[1], width: f[2], angle: f[3] } }
+    if op == host.win.draw.plot_time.P_STROKE_FADE && !(f[6] > 0.0) { return .Nothing }
+    let stops: Vec<Ink> = Vec.new()
+    let along = [f[0], f[1], f[2], f[3], f[4]]
+    if op == host.win.draw.plot_time.P_STOPS {
+        for i in 0..host.win.draw.plot_time.STOPS { stops.push(Ink { color: c[i], alpha: f[6 + 2 * i] * alpha, at: f[5 + 2 * i].max(0.0).min(1.0) }) }
+        return .Shade { way: u, along, stops, line: .None }
+    }
+    stops.push(Ink { color: c[0], alpha: f[0] * alpha, at: 0.0 })
+    stops.push(Ink { color: c[1], alpha: f[1] * alpha, at: 1.0 })
+    for i in 1..5u64 { along[i] = f[i + 1] }
+    .Shade { way: 0, along, stops, line: if op == host.win.draw.plot_time.P_STROKE_FADE { .Some(line_of(f[6], u != 0, f[7], f[8])) } else { .None } }
+}
+
+/// Colors along a way, with the inks of the stops as they show now: 0 from the point `along[1], along[2]` to
+/// `along[3], along[4]`, 1 at the angle `along[0]` across the shape as CSS has it, 2 out from the point halfway between
+/// the two to them, 3 out from the shape's middle to its corners. `bounds` are the shape's.
+pub fn shading(way: u32, along: [f32; 5], move stops: Vec<host.win.draw.gradient.Stop>, bounds: host.win.draw.matrix.Rect) -> host.win.draw.gradient.Brush {
+    let (a, b) = (host.win.draw.matrix.Point { x: along[1], y: along[2] }, host.win.draw.matrix.Point { x: along[3], y: along[4] })
+    if way == 0 { return host.win.draw.gradient.linear(move stops, a, b) }
+    if way == 2 { return host.win.draw.gradient.radial(move stops, host.win.draw.matrix.Point { x: (a.x + b.x) / 2.0, y: (a.y + b.y) / 2.0 }, std.f32.hypot(b.x - a.x, b.y - a.y) / 2.0) }
+    if way >= 3 { return host.win.draw.gradient.radial(move stops, host.win.draw.matrix.Point { x: bounds.x + bounds.w / 2.0, y: bounds.y + bounds.h / 2.0 }, std.f32.hypot(bounds.w, bounds.h) / 2.0) }
+    host.win.draw.gradient.across(move stops, bounds, along[0])
+}
+
+/// Lines across, on a page that is turned, so that they lie the same way under every mark: kept inside the shape and
+/// `clip`, drawn with `turn` before the transform there is, from `page.x - 1` to `page.x + page.w + 1` at each of `rows`.
+pub struct Hatching { pub clip: host.win.draw.matrix.Rect, pub turn: host.win.draw.matrix.Matrix, pub page: host.win.draw.matrix.Rect, pub rows: Vec<f32> }
+/// For a shape with those bounds in a chart with those; none where nothing of it shows.
+pub fn hatching(shape: host.win.draw.matrix.Rect, bounds: host.win.draw.matrix.Rect, step: f32, angle: f32) -> Option<Hatching> {
+    let (right, bottom) = ((shape.x + shape.w).min(bounds.x + bounds.w), (shape.y + shape.h).min(bounds.y + bounds.h))
+    let (x, y) = (shape.x.max(bounds.x), shape.y.max(bounds.y))
+    let in_ = host.win.draw.matrix.Rect { x, y, w: right - x, h: bottom - y }
+    if !(in_.w > 0.0) || !(in_.h > 0.0) { return .None }
+    let a = angle * std.f32.PI / 180.0
+    let (cs, sn) = (a.cos(), a.sin())
+    let turn = host.win.draw.matrix.Matrix { m11: cs, m12: sn, m21: -sn, m22: cs, dx: 0.0, dy: 0.0 }
+    let page = host.win.draw.matrix.boxed(host.win.draw.matrix.Matrix { m11: cs, m12: -sn, m21: sn, m22: cs, dx: 0.0, dy: 0.0 }, in_)
+    let (rows, s) = (Vec.new<f32>(), step.to_f64())
+    let at = (page.y.to_f64() / s).floor() * s
+    while at <= (page.y + page.h + step).to_f64() { rows.push(at.to_f32()); at += s }
+    .Some(Hatching { clip: in_, turn, page, rows })
+}
+
+// ---- Slices
+
+const TAU: f64 = 6.283185307179586
+/// An arc around a point `far` out at `at` from the middle; angles are from 12 o'clock, clockwise.
+fn corner(mut p: host.win.draw.trace.Trace, cx: f64, cy: f64, far: f64, at: f64, r: f64, from: f64, sweep: f64) {
+    let (x, y) = (cx + std.f64.sin(at) * far, cy - std.f64.cos(at) * far)
+    if r > 0.0 { p.arc(x.to_f32(), y.to_f32(), r.to_f32(), (from - TAU / 4.0).to_f32(), (from + sweep - TAU / 4.0).to_f32(), sweep < 0.0) }
+    else { p.line_to(x.to_f32(), y.to_f32()) }
+}
+fn arc(mut p: host.win.draw.trace.Trace, cx: f64, cy: f64, r: f64, from: f64, to: f64, backward: bool) { p.arc(cx.to_f32(), cy.to_f32(), r.to_f32(), from.to_f32(), to.to_f32(), backward) }
+/// Adds a slice as d3's `arc` has it, around `f[0], f[1]` between the radii `f[2]`, `f[3]` and the angles `f[4]`,
+/// `f[5]`, with a gap `f[6]` (as wide at the hole as at the rim) and corners `f[7]` that fit.
+pub fn slice(mut p: host.win.draw.trace.Trace, given: [f32; 20]) {
+    let (cx, cy, quarter) = (given[0].to_f64(), given[1].to_f64(), TAU / 4.0)
+    let (r0, r1) = (given[2].min(given[3]).max(0.0).to_f64(), given[2].max(given[3]).to_f64())
+    let (lo, hi) = (given[4].min(given[5]).to_f64(), given[4].max(given[5]).to_f64())
+    let span = hi - lo
+    if r1 <= 0.001 || span < 0.0001 { return }
+    if span >= TAU - 0.0001 {
+        p.move_to((cx + r1).to_f32(), cy.to_f32())
+        arc(mut p, cx, cy, r1, 0.0, TAU, false)
+        p.close()
+        if r0 > 0.0 {
+            p.move_to((cx + r0).to_f32(), cy.to_f32())
+            arc(mut p, cx, cy, r0, 0.0, -TAU, true)
+            p.close()
+        }
+        return
+    }
+    let (half, h, narrow) = (std.f64.sin(span / 2.0), r1 * std.f64.sin(given[6].to_f64().max(0.0).min(TAU / 2.0) / 2.0), span < TAU / 2.0)
+    if narrow && r1 * half <= h { return }
+    let rc = given[7].to_f64().min((r1 - r0) / 2.0).min((r1 - h) / 2.0).max(0.0)
+    let rc1 = if narrow { rc.min((r1 * half - h) / (1.0 + half)).max(0.0) } else { rc }
+    let d1 = r1 - rc1
+    let oa = if d1 > 0.0 { std.f64.asin(((h + rc1) / d1).min(1.0)).min(span / 2.0) } else { 0.0 }
+    let (r, ia, rc0) = (r0, 0.0f64, 0.0f64)
+    if h > 0.0 {
+        let meet = if narrow { h / half } else { 0.0 }
+        if meet >= r1 { r = r1; ia = span / 2.0 } else if narrow && meet > r0 { r = meet; ia = span / 2.0 } else { r = r0.max(h); ia = std.f64.asin((h / r).min(1.0)) }
+    }
+    let d0 = r
+    if rc > 0.0 && r0 > h && r == r0 {
+        rc0 = if narrow && half < 1.0 { rc.min((r0 * half - h) / (1.0 - half)).max(0.0) } else { rc }
+        d0 = r0 + rc0
+        ia = std.f64.asin(((h + rc0) / d0).min(1.0)).min(span / 2.0)
+    }
+    let one = host.win.draw.trace.Trace.new()
+    corner(mut one, cx, cy, d1, lo + oa, rc1, lo - quarter, quarter + oa)
+    if span > 2.0 * oa { arc(mut one, cx, cy, r1, lo + oa - quarter, hi - oa - quarter, false) }
+    corner(mut one, cx, cy, d1, hi - oa, rc1, hi - oa, quarter + oa)
+    corner(mut one, cx, cy, d0, hi - ia, rc0, hi + quarter, quarter - ia)
+    if d0 - rc0 > 0.0 && span > 2.0 * ia { arc(mut one, cx, cy, d0 - rc0, hi - ia - quarter, lo + ia - quarter, true) }
+    corner(mut one, cx, cy, d0, lo + ia, rc0, lo + ia + TAU / 2.0, quarter - ia)
+    one.close()
+    p.add(one)
+}
+
+// ---- Labels
+
+/// Around things; nothing at first.
+@derive(Copy) pub struct Around { pub left: f32, pub top: f32, pub right: f32, pub bottom: f32 }
+const NOTHING: Around = Around { left: std.f32.MAX, top: std.f32.MAX, right: -std.f32.MAX, bottom: -std.f32.MAX }
+pub fn Around.none(a: Around) -> bool { a.right < a.left }
+fn Around.add(mut a: Around, r: host.win.draw.matrix.Rect) {
+    a.left = a.left.min(r.x); a.top = a.top.min(r.y); a.right = a.right.max(r.x + r.w); a.bottom = a.bottom.max(r.y + r.h)
+}
+/// Around the words and lines of a look, and how tall the tallest word is.
+pub fn reached<M: Measures>(b: [u8], m: M) -> (Around, f32) {
+    let (all, tall, r) = (NOTHING, 0.0f32, host.win.draw.read.Reader { at: 0 })
+    while r.left(b) {
+        let op = r.u32(b)
+        let .Some(spec) = host.win.draw.plot_time.fields(op) else { break }
+        if op == host.win.draw.plot_time.P_TEXT {
+            if read_words(mut r, b).place(b, host.win.draw.plot_time.SAME, host.win.draw.plot_time.SAME, m) is .Some(at) { tall = tall.max(at.to.h); all.add(at.to) }
+        } else if op == host.win.draw.plot_time.P_MOVE || op == host.win.draw.plot_time.P_LINE { // its tick
+            let x = r.num(b)
+            all.add(host.win.draw.matrix.Rect { x, y: r.num(b), w: 0.0, h: 0.0 })
+        } else { let letters: [u8] = spec; for f in letters { r.skip(if f == host.win.draw.plot_time.C_ { 2 } else { 1 }) } }
+    }
+    (all, tall)
+}
+/// What tells the chart how far the labels of its axes reach past the plot, and how tall they are: event
+/// `ON_LABELS` with `ask` first. Send it later, not while Blood waits, and only while the chart is the same.
+pub fn Plot.measure<M: Measures>(p: Plot, ask: u32, m: M) -> std.bytes.Bytes {
+    let (most, tall, b) = ([0.0f32; 4], 0.0f32, p.given.view_of())
+    for i in p.items {
+        if i.flags & (host.win.draw.plot_time.AT_LEFT | host.win.draw.plot_time.AT_TOP | host.win.draw.plot_time.AT_RIGHT | host.win.draw.plot_time.AT_BOTTOM) == 0 { continue }
+        let (r, high) = reached(b[i.ops..i.ops + i.length], m)
+        tall = tall.max(high)
+        if r.none() { continue }
+        if i.flags & host.win.draw.plot_time.AT_LEFT != 0 { most[0] = most[0].max(p.plot.x - r.left) }
+        if i.flags & host.win.draw.plot_time.AT_TOP != 0 { most[1] = most[1].max(p.plot.y - r.top) }
+        if i.flags & host.win.draw.plot_time.AT_RIGHT != 0 { most[2] = most[2].max(r.right - p.plot.x - p.plot.w) }
+        if i.flags & host.win.draw.plot_time.AT_BOTTOM != 0 { most[3] = most[3].max(r.bottom - p.plot.y - p.plot.h) }
+    }
+    let out = std.bytes.Bytes.new()
+    host.win.draw.read.put_u32(mut out, ask)
+    for n in most { host.win.draw.read.put_f32(mut out, n) }
+    host.win.draw.read.put_f32(mut out, tall)
+    out
+}

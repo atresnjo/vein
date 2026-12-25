@@ -3,6 +3,10 @@
 #pragma once
 #include "clipboard.h"
 
+// drop.blood
+extern "C" void VeinDropWatch(vein::Node *n);
+extern "C" bool VeinDropWantsFiles(const vein::Node *n);
+
 namespace vein::drag {
 
 /// What becomes of it, as OLE counts: several where it says what is allowed, one where it says what was done.
@@ -28,7 +32,7 @@ struct Takes {
 void takes(Node *n, Takes how);
 void takesNot(Node *n);
 /// The app itself takes files here: `View.dropping` on the node or around it.
-bool wantsFiles(const Node *n);
+inline bool wantsFiles(const Node *n) { return VeinDropWantsFiles(n); }
 
 /// Something to carry away.
 struct Carry {
@@ -49,7 +53,7 @@ void carry(Node *from, Carry c);
 // ---- For the files of this folder
 
 /// Watches the window of a node for drops and for presses that carry something away.
-void watch(Node *n);
+inline void watch(Node *n) { VeinDropWatch(n); }
 /// The node whose press may turn into a drag. drag.cpp
 void pressed(Window &w, Point p);
 /// Whether a step of the pointer began one.
@@ -63,11 +67,5 @@ void finger(Window &w, Point p, bool down, bool lost = false);
 /// The message comes from the mouse that stands in for a finger.
 bool standsIn();
 const Node *carrying();
-
-/// A file another app has not made yet. promised.cpp
-struct Promised { std::vector<std::wstring> path; bool folder = false; std::optional<uint64_t> size; LONG index = 0; };
-std::vector<Promised> promised(IDataObject *data);
-/// Has the files written into a folder of their own; `then` hears on the main thread where they are.
-void receive(IDataObject *data, std::vector<Promised> all, std::function<void(std::vector<std::string>)> then);
 
 }

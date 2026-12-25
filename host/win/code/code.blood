@@ -1,0 +1,800 @@
+/// The code editor (component `code`, facets 540 to 543). Blood has the text, the carets and all that is done with them
+/// (base/code_editor.blood); here is what the view does with keys, the pointer, scrolling and what is dragged: what is typed,
+/// pressed, dropped and scrolled is told to Blood, and what it answers is shown. The rows are sheet.blood, input methods
+/// typing.blood, assistive technology words.blood.
+///
+/// Each function here says what there is to do as a list of `Do`, in its order. Once something in it was told to Blood the
+/// editor may be another one or gone; so what depends on how it is by then is asked for when its turn comes, and when it is
+/// gone the rest is left.
+namespace host.win.code.code
+
+// ---- What is told of an editor
+
+pub const TOLD_SEEN: u32 = 6400
+pub const TOLD_FONT: u32 = 6401
+pub const TOLD_COMMAND: u32 = 6402
+pub const TOLD_TYPED: u32 = 6403
+pub const TOLD_COMPOSED: u32 = 6404
+pub const TOLD_COMMIT: u32 = 6405
+pub const TOLD_PRESS: u32 = 6406
+pub const TOLD_SELECT: u32 = 6407
+pub const TOLD_PASTE: u32 = 6408
+pub const TOLD_HOVER: u32 = 6409
+pub const TOLD_MORE: u32 = 6410
+pub const TOLD_GOT: u32 = 6411
+pub const TOLD_LOST: u32 = 6412
+pub const TOLD_FACES: u32 = 6413
+pub const PRESS_DOWN: u32 = 0
+pub const PRESS_MOVED: u32 = 1
+pub const PRESS_UP: u32 = 2
+pub const PRESS_MENU: u32 = 3
+pub const PRESS_TAP: u32 = 4
+pub const PRESS_SELECTED: u32 = 5
+pub const HOVER_REST: u32 = 0
+pub const HOVER_MOVED: u32 = 1
+pub const HOVER_LEFT: u32 = 2
+// Commands by their place in `CODE_COMMANDS` of base/code_keys.blood.
+pub const SELECT_ALL: u32 = 17
+pub const SINGLE: u32 = 25
+pub const BACKSPACE: u32 = 31
+pub const DELETE: u32 = 32
+pub const UNDO: u32 = 57
+pub const REDO: u32 = 58
+pub const COPY: u32 = 59
+pub const CUT: u32 = 60
+pub const COMPLETE: u32 = 71
+
+/// An event for Blood, as `emit` of the host takes one. One that comes `later` is posted: it is told once what is going on is
+/// over, if the editor is still there.
+pub struct Event { pub code: u32, pub what: f32 = 0.0, pub body: std.bytes.Bytes = std.bytes.Bytes.new(), pub later: bool = false }
+
+pub fn run(does: u32, grow: bool) -> Event {
+    let e = Event { code: TOLD_COMMAND, what: does.to_f32() }
+    host.win.term.bytes.put_flag(mut e.body, grow)
+    e
+}
+/// Text for what is selected when `from` and `to` are `NOWHERE`, else for that stretch.
+pub fn typed(s: [u8], from: u32, to: u32) -> Event {
+    let e = Event { code: TOLD_TYPED }
+    host.win.term.bytes.put_u32(mut e.body, from)
+    host.win.term.bytes.put_u32(mut e.body, to)
+    host.win.term.bytes.put_data(mut e.body, s)
+    e
+}
+pub fn paste(s: [u8]) -> Option<Event> {
+    if s.len() == 0 { return .None }
+    let e = Event { code: TOLD_PASTE }
+    host.win.term.bytes.put_data(mut e.body, s)
+    .Some(e)
+}
+
+// ---- What there is to do
+
+/// Something to be told whose words depend on how things are when its turn comes: `Code.say` has them, if there are any then.
+@derive(Copy) pub enum Say {
+    Press { phase: u32, at: host.win.code.sheet.Point, clicks: u32, mods: u32 }
+    /// Where the pointer is, with those keys held.
+    Hover { what: u32, mods: u32 }
+    /// It no longer rests on anything. The timer of `Do.Rest` ends as well.
+    Leave
+    Select { anchor: u32, head: u32 }
+    /// From a place to the caret, unless Blood hears of what was typed there only later.
+    SelectFrom(u32)
+    /// A selection goes on where the pointer is now, if it scrolled since.
+    Pulled { was: host.win.code.sheet.Far, mods: u32 }
+}
+pub enum Do {
+    Tell(Event)
+    Say(Say)
+    /// What Blood does not know yet of what shows, the fonts and the text: all that `unsaid` has.
+    Seen
+    /// The node draws again; the text is somewhere else, for `Typing.placed`; what the pointer is to look like may be another.
+    Redraw, Placed
+    /// `Typing.finish`; the same with `Code.ignores` around it, since Blood ended what was composed itself.
+    Finish, Forget
+    /// `Typing.focus`; `renewed`, with that before it when there is something in it; `changed`.
+    Types(bool), Renewed(Option<bool>), Changed
+    /// `access::wordsChanged` and `selectionChanged`.
+    WordsChanged, SelectionChanged
+    /// Calls `blink` each time Windows' caret blinks, from now on; ends it. Takes away the caret of Windows' own.
+    Wake, DropCaret
+    /// The pointer is hidden until it moves.
+    HidePointer
+    /// Calls `faded` after 900 ms, `rested` after `rests` ms, `pull` every 40 ms until told otherwise.
+    Fade, Rest, Pull(bool)
+    /// Calls `glide` before each frame with this number, and `glided` after what that did, until this says no; ends it.
+    Glide(u32), Still
+    /// The second half of a press, `Code.down`.
+    Down(Press)
+    /// Something is held over that point, or no longer: `Code.drop_at`.
+    Drop(Option<host.win.code.sheet.Point>)
+    /// `Code.show_place`.
+    Show(u32)
+    /// `Code.menu_at` once this press is over; the system's menu, if `wants_menu` still says so.
+    MenuSoon { at: host.win.code.sheet.Point, phase: u32 }
+    Menu { at: host.win.code.sheet.Point, by_key: bool }
+    /// What is on the clipboard goes in, by `paste`; what is selected is carried away, by `Code.carry`; the node takes the focus.
+    Paste, Carry, Focus
+}
+
+/// What the host knows of this moment: `vein::now()`, pixels per point of its window (1 without one), whether motion is
+/// reduced, the keys M_* that are held.
+@derive(Copy) pub struct Moment { pub now: f64, pub scale: f32 = 1.0, pub calm: bool = false, pub mods: u32 = 0 }
+
+// As in host.h.
+pub const P_DOWN: u32 = 1
+pub const P_MOVE: u32 = 2
+pub const P_UP: u32 = 4
+pub const P_CANCEL: u32 = 8
+pub const P_HOVER: u32 = 16
+pub const P_WHEEL: u32 = 32
+pub const P_LEAVE: u32 = 64
+pub const M_SHIFT: u32 = 1
+pub const M_CTRL: u32 = 2
+pub const M_ALT: u32 = 4
+pub const M_WIN: u32 = 8
+pub const HAND_FINGER: u32 = 1
+@derive(Copy) pub struct Press {
+    pub phase: u32, pub at: host.win.code.sheet.Point = host.win.code.sheet.Point {}, pub delta: host.win.code.sheet.Point = host.win.code.sheet.Point {}
+    pub button: u32 = 0, pub clicks: u32 = 0, pub mods: u32 = 0, pub wheel: [i32; 2] = [0, 0], pub hand: u32 = 0
+}
+/// The keys held as Blood counts them for an editor.
+fn keys(mods: u32) -> u32 { (if mods & M_SHIFT != 0 { 1 } else { 0 }) | (if mods & M_ALT != 0 { 4 } else { 0 }) | (if mods & M_CTRL != 0 { 8 } else { 0 }) }
+
+/// What a press does: selects, may carry what is selected away, moves a bar, opens a menu.
+@derive(Copy, Eq) pub enum Held { Not, Selects, Lifts, Bars, Menu }
+/// A chord of facet 543, as `Key::is` takes it, and its command. Shift with it takes the selection along when it `grows`.
+pub struct Bound { pub chord: str, pub does: u32, pub grows: bool }
+
+pub struct Code {
+    pub sheet: host.win.code.sheet.Sheet = host.win.code.sheet.Sheet.new()
+    /// The node's own.
+    pub frame: host.win.code.sheet.Size = host.win.code.sheet.Size {}
+    pub bound: Vec<Bound> = []
+    // Typing: a step of an input method is being told; what it says now is nothing new; Blood had something composed
+    pub types: bool = false, pub ignores: bool = false
+    priv composed: bool = false, priv locked: bool = false
+    /// The first half of a character that comes in two.
+    priv high: u16 = 0
+    /// Escape had nothing to do: the next Tab leaves the editor.
+    priv leaving: bool = false
+    priv said_rev: u32 = 0, priv said_anchor: u32 = 0, priv said_head: u32 = 0
+    // The pointer
+    pub held: Held = .Not
+    pub pointer: host.win.code.sheet.Point = host.win.code.sheet.Point {}
+    priv pressed: host.win.code.sheet.Point = host.win.code.sheet.Point {}, priv clicks: u32 = 1
+    priv folding: bool = false, priv hovering: bool = false, priv carried: bool = false, priv pulling: bool = false
+    /// Over a bar, or the one that is held: 1 the one below, 2 the one at the side; and where on it.
+    priv over: bool = false, priv grabbed: u32 = 0, priv grab: f32 = 0.0
+    priv bars_until: f64 = 0.0, priv touch_until: f64 = 0.0, priv pushed: f64 = 0.0, priv fading: bool = false
+    priv glide_from: host.win.code.sheet.Far = host.win.code.sheet.Far {}, priv goal: host.win.code.sheet.Far = host.win.code.sheet.Far {}, priv began: f64 = 0.0
+    /// The number of the glide it is on, 0 for none, and how many there were.
+    priv gliding: u32 = 0, priv glides: u32 = 0
+}
+pub fn Code.new() -> Code { Code {} }
+pub fn Code.read_only(c: Code) -> bool { c.sheet.now.flags & host.win.code.sheet.READ_ONLY != 0 }
+
+// ---- Telling Blood
+
+/// The words for something to be told now, or none when there is nothing to tell. `busy`: operations are being applied, and
+/// events wait.
+pub fn Code.say(mut c: Code, s: Say, busy: bool, ask: (host.win.code.laid.Laid, u64, host.win.code.laid.Ask) -> f32) -> Option<Event> {
+    match s {
+        .Press { phase, at, clicks, mods } => .Some(c.press_told(phase, at, clicks, mods, ask))
+        .Hover { what, mods } => .Some(c.hover_told(what, mods, ask))
+        .Leave => if std.mem.replace(mut c.hovering, false) { .Some(c.hover_told(HOVER_LEFT, 0, ask)) } else { .None }
+        .Select { anchor, head } => c.select(anchor, head)
+        .SelectFrom(at) => if !busy && c.sheet.now.head > at { let head = c.sheet.now.head; c.select(at, head) } else { .None }
+        .Pulled { was, mods } => {
+            if was == c.sheet.scroll { return .None }
+            let (at, clicks) = (c.pointer, c.clicks)
+            .Some(c.press_told(PRESS_MOVED, at, clicks, mods, ask))
+        }
+    }
+}
+fn Code.select(c: Code, anchor: u32, head: u32) -> Option<Event> {
+    if anchor == c.sheet.now.anchor && head == c.sheet.now.head && c.sheet.carets.len() <= 1 { return .None }
+    let e = Event { code: TOLD_SELECT }
+    host.win.term.bytes.put_u32(mut e.body, anchor)
+    host.win.term.bytes.put_u32(mut e.body, head)
+    .Some(e)
+}
+fn Code.press_told(c: Code, phase: u32, p: host.win.code.sheet.Point, clicks: u32, mods: u32, ask: (host.win.code.laid.Laid, u64, host.win.code.laid.Ask) -> f32) -> Event {
+    let s: view host.win.code.sheet.Sheet = c.sheet
+    let at = s.place(p, true, ask)
+    // Once it goes on, a press that left the text for the numbers still selects by letters.
+    if phase == PRESS_MOVED && at.part != host.win.code.sheet.ON_TEXT {
+        let on = s.place(host.win.code.sheet.Point { x: most(p.x, s.now.gutter + s.now.pad), y: p.y }, false, ask)
+        at.at = on.at
+        at.over = on.over
+    }
+    let e = Event { code: TOLD_PRESS }
+    for n in [phase, at.at, if at.over { 1 } else { 0 }, if clicks > 1 { clicks } else { 1 }, keys(mods)] { host.win.term.bytes.put_u32(mut e.body, n) }
+    host.win.term.bytes.put_f32(mut e.body, p.x - s.text_left())
+    host.win.term.bytes.put_f32(mut e.body, (p.y.to_f64() + s.scroll.y - s.now.pad.to_f64()).to_f32())
+    host.win.term.bytes.put_u32(mut e.body, at.part)
+    e
+}
+fn Code.hover_told(c: Code, what: u32, mods: u32, ask: (host.win.code.laid.Laid, u64, host.win.code.laid.Ask) -> f32) -> Event {
+    let left = what == HOVER_LEFT
+    let at = if left { host.win.code.sheet.Placed {} } else { c.sheet.place(c.pointer, false, ask) }
+    let on = at.over && c.pointer.x >= c.sheet.now.gutter && !c.over
+    let e = Event { code: TOLD_HOVER }
+    for n in [at.at, if on { what } else { HOVER_LEFT }, if left { 0 } else { keys(mods) }] { host.win.term.bytes.put_u32(mut e.body, n) }
+    e
+}
+/// For `Do.Seen`: what shows, when that matters to Blood, and what it does not know of the fonts and the text yet, one at a
+/// time. `step` starts at 0; a node without a slot is not to be asked.
+pub fn unsaid(mut s: host.win.code.sheet.Sheet, mut step: u32) -> Option<Event> {
+    if step == 0 && s.waits() { step = 6 }
+    while step < 6 {
+        step += 1
+        match step {
+            1 => if std.mem.replace(mut s.got, false) {
+                let e = Event { code: TOLD_GOT }
+                host.win.term.bytes.put_u32(mut e.body, s.rev)
+                return .Some(e)
+            }
+            2 => if std.mem.replace(mut s.lost, false) { return .Some(Event { code: TOLD_LOST }) }
+            3 => if std.mem.replace(mut s.sized, false) {
+                let e = Event { code: TOLD_FONT }
+                put_advances(mut e.body, s.faces[0])
+                host.win.term.bytes.put_f32(mut e.body, s.faces[0].line())
+                return .Some(e)
+            }
+            4 => if std.mem.replace(mut s.measured, false) {
+                let e = Event { code: TOLD_FACES }
+                host.win.term.bytes.put_u32(mut e.body, s.turn())
+                for i in 1..s.faces.len() { put_advances(mut e.body, s.faces[i]) }
+                return .Some(e)
+            }
+            5 => if s.shows() is .Some(r) {
+                let e = Event { code: TOLD_SEEN }
+                for n in [r.x, r.y, r.w, r.h] { host.win.term.bytes.put_f32(mut e.body, n) }
+                return .Some(e)
+            }
+            _ => if s.now.flags & host.win.code.sheet.HAS_MORE != 0 && !std.mem.replace(mut s.asked, true) {
+                return .Some(Event { code: TOLD_MORE, later: true })
+            }
+        }
+    }
+    .None
+}
+fn put_advances(mut to: std.bytes.Bytes, f: host.win.code.laid.Face) { for a in f.advances { host.win.term.bytes.put_f32(mut to, a) } }
+
+// ---- What came
+
+/// Once a batch is in, and what came of it has a place. Nothing waits after it but what is told.
+pub fn Code.settle(mut c: Code, t: Moment, mut todo: Vec<Do>, ask: (host.win.code.laid.Laid, u64, host.win.code.laid.Ask) -> f32) {
+    c.sheet.view = c.frame
+    let changed = c.sheet.settle(ask)
+    let was = c.sheet.scroll
+    c.sheet.scroll = c.snapped(c.sheet.held(was), t)
+    if c.sheet.wants() is .Some(to) { c.stop_gliding(mut todo); c.sheet.scroll = c.snapped(to, t) }
+    let moved = c.sheet.scroll != was
+    if moved { c.seen(t, mut todo) }
+    let f = c.sheet.now
+    let composes = f.composes()
+    let dropped = std.mem.replace(mut c.composed, composes) && !composes
+    if !composes { c.sheet.marks.clear() }
+    // Blood ended it by itself: the input method has to begin anew.
+    if dropped && !c.types { todo.push(.Forget) }
+    let locked = c.read_only()
+    if std.mem.replace(mut c.locked, locked) != locked { todo.push(.Renewed(if c.sheet.active { .Some(!locked) } else { .None })) }
+    if changed && !c.types { todo.push(.Changed) }
+    todo.push(.Placed)
+    if c.sheet.rev != c.said_rev { c.said_rev = c.sheet.rev; todo.push(.WordsChanged) }
+    if f.anchor != c.said_anchor || f.head != c.said_head { c.said_anchor = f.anchor; c.said_head = f.head; todo.push(.SelectionChanged) }
+    if changed { c.wake(mut todo) }
+    todo.push(.Redraw)
+    if moved { todo.push(.Say(.Leave)) }
+    todo.push(.Seen) // may bring the next batch
+}
+/// Facet 543: "left 0+ delete 31 ...".
+pub fn Code.chords(mut c: Code, all: [u8]) {
+    c.bound.clear()
+    let i: u64 = 0
+    loop {
+        let chord = word(all, mut i)
+        if chord.is_empty() { return }
+        let does = word(all, mut i)
+        let n: u64 = 0
+        for k in std.bytes.of_str(does) { if k < '0' || k > '9' || n > 0xFFFFFFFF { break }; n = n * 10 + (k - '0').to_u64() }
+        c.bound.push(Bound { chord, does: if n > 0xFFFFFFFF { 0xFFFFFFFF } else { n.to_u32() }, grows: does.ends_with("+") })
+    }
+}
+fn word(s: [u8], mut i: u64) -> str {
+    while i < s.len() && s[i] <= ' ' { i += 1 }
+    let from = i
+    while i < s.len() && s[i] > ' ' { i += 1 }
+    std.text.from_utf8_lossy(s[from..i])
+}
+
+// ---- Scrolling
+
+const BAR: f32 = 12.0
+fn Code.snapped(c: Code, p: host.win.code.sheet.Far, t: Moment) -> host.win.code.sheet.Far {
+    let k = t.scale.to_f64()
+    c.sheet.held(host.win.code.sheet.Far { x: (p.x * k).round() / k, y: (p.y * k).round() / k })
+}
+/// Whether there is something to scroll to, sideways and down.
+pub fn Code.ways(c: Code) -> (bool, bool) {
+    let all = c.sheet.size()
+    (c.sheet.now.width > 0.0 && all.w > c.frame.w + 0.5, all.h > c.frame.h + 0.5)
+}
+pub fn Code.move_to(mut c: Code, to: host.win.code.sheet.Far, t: Moment, mut todo: Vec<Do>) {
+    let p = c.snapped(to, t)
+    if p == c.sheet.scroll { return }
+    c.sheet.scroll = p
+    c.seen(t, mut todo)
+    todo.push(.Redraw)
+    todo.push(.Placed)
+    todo.push(.Say(.Leave))
+    todo.push(.Seen)
+}
+fn Code.stop_gliding(mut c: Code, mut todo: Vec<Do>) { if c.gliding != 0 { c.gliding = 0; todo.push(.Still) } }
+fn Code.glide_to(mut c: Code, to: host.win.code.sheet.Far, t: Moment, mut todo: Vec<Do>) {
+    let p = c.sheet.held(to)
+    if t.calm { c.stop_gliding(mut todo); c.move_to(p, t, mut todo); return }
+    c.glide_from = c.sheet.scroll
+    c.goal = p
+    c.began = t.now
+    if c.gliding != 0 { return }
+    c.glides = if c.glides == std.u32.MAX { 1 } else { c.glides + 1 }
+    c.gliding = c.glides
+    todo.push(.Glide(c.gliding))
+}
+/// A step of the glide with that number, at the time its frame has. Whether it is there then, for `glided`.
+pub fn Code.glide(mut c: Code, mine: u32, ms: f64, t: Moment, mut todo: Vec<Do>) -> bool {
+    if c.gliding != mine { return true }
+    let part = ((ms - c.began) / 200.0).max(0.0).min(1.0)
+    let left = 1.0 - part
+    let k = 1.0 - left * left * left
+    let (from, to) = (c.glide_from, c.goal)
+    c.move_to(host.win.code.sheet.Far { x: from.x + (to.x - from.x) * k, y: from.y + (to.y - from.y) * k }, t, mut todo)
+    part >= 1.0
+}
+/// After that was done: whether another step comes.
+pub fn Code.glided(mut c: Code, mine: u32, there: bool) -> bool {
+    if c.gliding != mine { return false }
+    if there { c.gliding = 0 }
+    !there
+}
+/// False when it is for what is around the editor.
+fn Code.wheeled(mut c: Code, p: Press, t: Moment, mut todo: Vec<Do>) -> bool {
+    let (x, y) = c.ways()
+    let across = p.delta.x.abs() > p.delta.y.abs()
+    if p.mods & M_CTRL != 0 || !(if across { x } else { y }) { return false }
+    // A touchpad's steps are no whole notches, and it is still one when a step happens to be.
+    let precise = p.hand != 0 || p.wheel[if across { 0 } else { 1 }] % 120 != 0 || t.now < c.touch_until
+    if precise && p.hand == 0 { c.touch_until = t.now + 150.0 }
+    let from = if c.gliding != 0 && !precise { c.goal } else { c.sheet.scroll }
+    let to = host.win.code.sheet.Far { x: from.x - (if across { p.delta.x.to_f64() } else { 0.0 }), y: from.y - (if across { 0.0 } else { p.delta.y.to_f64() }) }
+    if precise { c.stop_gliding(mut todo); c.move_to(to, t, mut todo) } else { c.glide_to(to, t, mut todo) }
+    true
+}
+/// `most` is how far it scrolls that way.
+@derive(Copy) pub struct Bar { pub track: host.win.code.sheet.Rect, pub thumb: host.win.code.sheet.Rect, pub most: f64 }
+/// 1 the bar below, 2 the one at the side.
+pub fn Code.bar(c: Code, which: u32) -> Option<Bar> {
+    let (x, y) = c.ways()
+    let below = which == 1
+    if !(if below { x } else { y }) { return .None }
+    let (f, all, frame, scroll) = (c.sheet.now, c.sheet.size(), c.frame, c.sheet.scroll)
+    let start = if below { f.left } else { f.top }
+    let length = (if below { frame.w - f.right } else { frame.h - f.bottom }) - start - (if x && y { BAR } else { 0.0 })
+    if length < 24.0 { return .None }
+    let (shown, whole) = if below { (frame.w, all.w) } else { (frame.h, all.h) }
+    let span = most(length * shown / whole, 24.0)
+    let most = (whole - shown).to_f64()
+    let at = start + ((length - span).to_f64() * ((if below { scroll.x } else { scroll.y }) / most)).to_f32()
+    let side = if below { frame.h - f.bottom - BAR } else { frame.w - f.right - BAR }
+    .Some(Bar { track: along(below, side, start, length), thumb: along(below, side, at, span), most })
+}
+fn along(below: bool, side: f32, from: f32, long: f32) -> host.win.code.sheet.Rect {
+    if below { host.win.code.sheet.Rect { x: from, y: side, w: long, h: BAR } } else { host.win.code.sheet.Rect { x: side, y: from, w: BAR, h: long } }
+}
+fn Code.over_bar(c: Code, p: host.win.code.sheet.Point) -> bool {
+    for i in [1u32, 2] { if c.bar(i) is .Some(b) { if b.track.contains(p) { return true } } }
+    false
+}
+/// The bars show for a while.
+fn Code.seen(mut c: Code, t: Moment, mut todo: Vec<Do>) {
+    c.bars_until = t.now + 850.0
+    if !std.mem.replace(mut c.fading, true) { todo.push(.Fade) }
+}
+pub fn Code.faded(mut c: Code, t: Moment, mut todo: Vec<Do>) {
+    c.fading = c.over || c.grabbed != 0 || t.now < c.bars_until
+    todo.push(if c.fading { .Fade } else { .Redraw })
+}
+/// The bars over all that `ink.draw` has.
+pub fn Code.draw_bars(c: Code, mut all: Vec<host.win.code.ink.Shape>, on: host.win.code.ink.On, dark: bool, now: f64) {
+    let wide = c.over || c.grabbed != 0
+    if on.paper || !(wide || now < c.bars_until) { return }
+    let ink: host.win.code.ink.Ink = if on.plain { .System(host.win.code.ink.WINDOW_TEXT) }
+        else if dark { .Own(host.win.code.ink.Shade { r: 1.0, g: 1.0, b: 1.0, a: 0.54 }) }
+        else { .Own(host.win.code.ink.Shade { r: 0.0, g: 0.0, b: 0.0, a: 0.45 }) }
+    let thick: f32 = if wide { 6.0 } else { 2.0 }
+    for i in [1u32, 2] {
+        let .Some(b) = c.bar(i) else { continue }
+        let r = b.thumb
+        let (x, y, w, h) = if i == 1 { (r.x + 2.0, r.y + r.h - thick - 3.0, r.w - 4.0, thick) } else { (r.x + r.w - thick - 3.0, r.y + 2.0, thick, r.h - 4.0) }
+        all.push(.Round { area: host.win.code.ink.Area { left: x, top: y, right: x + w, bottom: y + h }, radius: thick / 2.0, ink })
+    }
+}
+fn Code.press_bar(mut c: Code, p: host.win.code.sheet.Point, t: Moment, mut todo: Vec<Do>) -> bool {
+    for i in [1u32, 2] {
+        let .Some(b) = c.bar(i) else { continue }
+        if !b.track.contains(p) { continue }
+        c.stop_gliding(mut todo)
+        let (here, a, span) = if i == 1 { (p.x, b.thumb.x, b.thumb.w) } else { (p.y, b.thumb.y, b.thumb.h) }
+        if here >= a && here < a + span { c.grabbed = i; c.grab = here - a; todo.push(.Redraw); return true }
+        let by = (if here < a { -0.875 } else { 0.875 }) * (if i == 1 { c.frame.w } else { c.frame.h }).to_f64()
+        let from = c.sheet.scroll
+        c.glide_to(host.win.code.sheet.Far { x: from.x + (if i == 1 { by } else { 0.0 }), y: from.y + (if i == 1 { 0.0 } else { by }) }, t, mut todo)
+        return true
+    }
+    false
+}
+fn Code.drag_bar(mut c: Code, p: host.win.code.sheet.Point, t: Moment, mut todo: Vec<Do>) {
+    let .Some(b) = c.bar(c.grabbed) else { return }
+    let below = c.grabbed == 1
+    let (room, a) = if below { (b.track.w - b.thumb.w, p.x - c.grab - b.track.x) } else { (b.track.h - b.thumb.h, p.y - c.grab - b.track.y) }
+    let to = b.most * (if room > 0.0 { clamp(a / room, 0.0, 1.0).to_f64() } else { 0.0 })
+    let from = c.sheet.scroll
+    c.move_to(if below { host.win.code.sheet.Far { x: to, y: from.y } } else { host.win.code.sheet.Far { x: from.x, y: to } }, t, mut todo)
+}
+/// Shows a place, for what does not go through Blood.
+pub fn Code.show_place(mut c: Code, at: u32, t: Moment, mut todo: Vec<Do>, ask: (host.win.code.laid.Laid, u64, host.win.code.laid.Ask) -> f32) {
+    let (p, f) = (c.sheet.scroll, c.sheet.now)
+    let y = if c.sheet.caret(at, ask) is .Some(r) {
+        if r.x < f.gutter { p.x += (r.x - f.gutter - 20.0).to_f64() } else if r.x > c.frame.w - 20.0 { p.x += (r.x - c.frame.w + 40.0).to_f64() }
+        r.y
+    } else { (f.pad.to_f64() + c.sheet.text.line(at).to_f64() * f.row.to_f64() - p.y).to_f32() } // as near as can be told of a row nobody sent
+    if y < 0.0 { p.y += y.to_f64() } else if y + f.row > c.frame.h { p.y += (y + f.row - c.frame.h).to_f64() }
+    c.stop_gliding(mut todo)
+    c.move_to(p, t, mut todo)
+}
+
+// ---- The caret
+
+fn Code.wake(mut c: Code, mut todo: Vec<Do>) { c.sheet.lit = true; todo.push(.Wake) }
+/// Whether the caret blinks, given how long Windows' own takes: 0 or 0xFFFFFFFF when that does not.
+pub fn Code.blinks(c: Code, ms: u32) -> bool { c.sheet.active && ms != 0 && ms != 0xFFFFFFFF }
+/// Whether it goes on blinking: it rests after a while, as Windows' own.
+pub fn Code.blink(mut c: Code, now: f64, until: f64) -> bool {
+    c.sheet.lit = !c.sheet.lit || now > until
+    !(c.sheet.lit && now > until)
+}
+/// The node's points to those of its window, as `Node::toWindow` has it: 11, 12, 21, 22, 31, 32.
+pub fn to_window(m: [f32; 6], r: host.win.code.sheet.Rect) -> host.win.code.sheet.Rect {
+    let (x, y, right, bottom) = (r.x, r.y, r.x + r.w, r.y + r.h)
+    let (ax, ay) = (x * m[0] + y * m[2] + m[4], x * m[1] + y * m[3] + m[5])
+    let (bx, by) = (right * m[0] + bottom * m[2] + m[4], right * m[1] + bottom * m[3] + m[5])
+    host.win.code.sheet.Rect { x: least(ax, bx), y: least(ay, by), w: (bx - ax).abs(), h: (by - ay).abs() }
+}
+/// In pixels of the window, for a caret of Windows' own that nobody sees, for the magnifier and others that follow it.
+@derive(Copy, Eq) pub struct Mirrored { pub left: i32, pub top: i32, pub high: i32 }
+pub fn mirrored(m: [f32; 6], caret: host.win.code.sheet.Rect, scale: f32) -> Mirrored {
+    let r = to_window(m, caret)
+    let high = (r.h * scale).round().to_i32()
+    Mirrored { left: (r.x * scale).round().to_i32(), top: (r.y * scale).round().to_i32(), high: if high > 1 { high } else { 1 } }
+}
+
+// ---- Keys
+
+pub const VK_BACK: u32 = 0x08
+pub const VK_TAB: u32 = 0x09
+pub const VK_RETURN: u32 = 0x0D
+pub const VK_SHIFT: u32 = 0x10
+pub const VK_CONTROL: u32 = 0x11
+pub const VK_MENU: u32 = 0x12
+pub const VK_ESCAPE: u32 = 0x1B
+pub const VK_PRIOR: u32 = 0x21
+pub const VK_DOWN: u32 = 0x28
+pub const VK_INSERT: u32 = 0x2D
+pub const VK_DELETE: u32 = 0x2E
+pub const VK_LWIN: u32 = 0x5B
+pub const VK_RWIN: u32 = 0x5C
+pub const VK_APPS: u32 = 0x5D
+pub const VK_F10: u32 = 0x79
+
+/// What becomes of a key before it is looked at: nothing here; `Code.key` hears of it, after `Typing.finish` or at once.
+@derive(Copy, Eq) pub enum Before { Not, Finish, On }
+pub fn Code.before_key(mut c: Code, vk: u32, down: bool, mods: u32, composing: bool) -> Before {
+    if !down { return .Not }
+    let was = c.leaving
+    c.leaving = vk == VK_SHIFT && was
+    if vk == VK_SHIFT || vk == VK_CONTROL || vk == VK_MENU || vk == VK_LWIN || vk == VK_RWIN { return .Not }
+    if vk == VK_TAB && (c.read_only() || was) { return .Not }
+    // A key that is the text's own ends what is being composed; an input method takes those it wants before.
+    let own = mods & M_CTRL != 0 || vk == VK_BACK || vk == VK_DELETE || vk == VK_RETURN || vk == VK_TAB || vk == VK_ESCAPE || (vk >= VK_PRIOR && vk <= VK_DOWN)
+    if composing && own { .Finish } else { .On }
+}
+/// Whether the editor used it. `is` answers whether the key is a chord, as `Key::is`.
+pub fn Code.key(mut c: Code, vk: u32, mods: u32, mut todo: Vec<Do>, is: (str) -> bool, ask: (host.win.code.laid.Laid, u64, host.win.code.laid.Ask) -> f32) -> bool {
+    if vk == VK_APPS || (vk == VK_F10 && mods == M_SHIFT) {
+        let at = if c.sheet.caret(c.sheet.now.head, ask) is .Some(r) {
+            host.win.code.sheet.Point { x: clamp(r.x, 0.0, c.frame.w), y: clamp(r.y + r.h, 0.0, c.frame.h) }
+        } else { host.win.code.sheet.Point { x: c.sheet.now.gutter, y: 0.0 } }
+        todo.push(.MenuSoon { at, phase: PRESS_SELECTED })
+        return true
+    }
+    for i in 0..c.bound.len() {
+        let (does, grows) = (c.bound[i].does, c.bound[i].grows)
+        let plain = is(c.bound[i].chord)
+        if !plain && !(grows && mods & M_SHIFT != 0 && is("shift+${c.bound[i].chord}")) { continue }
+        if !c.may(does) { c.leaving = does == SINGLE; continue }
+        todo.push(.Say(.Leave))
+        // The keys of the text hide the pointer, as typing does; copying does not.
+        if does != COPY && does != SELECT_ALL { todo.push(.HidePointer) }
+        todo.push(.Tell(run(does, !plain)))
+        return true
+    }
+    if c.read_only() { return false }
+    let v: u32 = 'V'
+    if (mods & M_CTRL != 0 && mods & M_ALT == 0 && vk == v) || (mods == M_SHIFT && vk == VK_INSERT) { act(.Paste, mut todo); return true }
+    if vk == VK_RETURN && mods & (M_CTRL | M_ALT | M_WIN) == 0 {
+        todo.push(.HidePointer)
+        todo.push(.Say(.Leave))
+        todo.push(.Tell(typed(b"\n", host.win.code.sheet.NOWHERE, host.win.code.sheet.NOWHERE)))
+        return true
+    }
+    false
+}
+/// Whether there is something to do for a command now.
+fn Code.may(c: Code, does: u32) -> bool {
+    if does == SINGLE { return c.sheet.now.flags & host.win.code.sheet.WANTS_ESCAPE != 0 }
+    !c.read_only() || !((does >= BACKSPACE && does <= REDO) || does == CUT || does == COMPLETE)
+}
+/// A unit of WM_CHAR. Whether the editor used it.
+pub fn Code.char(mut c: Code, unit: u16, mut todo: Vec<Do>) -> bool {
+    if c.read_only() { return false }
+    if host.win.term.wide.is_high(unit) { c.high = unit; return true }
+    let low = host.win.term.wide.is_low(unit)
+    if low && c.high == 0 { return true }
+    let high = std.mem.replace(mut c.high, 0)
+    // Return and the others below a space are keys.
+    if (unit < ' ' && unit != '\n') || unit == 0x7F { return true }
+    if low { c.write([high, unit], mut todo) } else { c.write([unit], mut todo) }
+    true
+}
+/// The character of WM_UNICHAR, which is answered with TRUE whatever comes of it. 0xFFFF only asks whether it is known.
+pub fn Code.unichar(mut c: Code, char: u32, mut todo: Vec<Do>) -> bool {
+    if char == 0xFFFF { return true }
+    if c.read_only() { return false }
+    let s: Vec<u16> = []
+    host.win.term.wide.put(mut s, char)
+    c.write(s, mut todo)
+    true
+}
+fn Code.write(mut c: Code, s: [u16], mut todo: Vec<Do>) {
+    c.leaving = false
+    todo.push(.Finish)
+    todo.push(.HidePointer)
+    todo.push(.Say(.Leave))
+    todo.push(.Tell(typed(std.bytes.of_str(host.win.term.wide.narrow(s)), host.win.code.sheet.NOWHERE, host.win.code.sheet.NOWHERE)))
+}
+pub fn Code.focus(mut c: Code, on: bool, mut todo: Vec<Do>) {
+    c.sheet.active = on
+    c.leaving = false
+    todo.push(.Types(on && !c.read_only()))
+    if !on { todo.push(.DropCaret); todo.push(.Drop(.None)) }
+    c.wake(mut todo)
+    todo.push(.Redraw)
+}
+
+// ---- Menus
+
+/// What an Edit menu has, as `text::Act`.
+@derive(Copy, Eq) pub enum Act { Undo, Redo, Cut, Copy, Paste, Delete, SelectAll }
+/// `words`: there is text on the clipboard.
+pub fn Code.can(c: Code, a: Act, words: bool) -> bool {
+    let (f, edits, some) = (c.sheet.now, !c.read_only(), c.sheet.text.size() > 0)
+    match a {
+        .Undo => edits && f.flags & host.win.code.sheet.CAN_UNDO != 0
+        .Redo => edits && f.flags & host.win.code.sheet.CAN_REDO != 0
+        // Without a selection these are for the whole line.
+        .Cut => edits && some
+        .Copy | .SelectAll => some
+        .Paste => edits && words
+        .Delete => edits && f.anchor != f.head
+    }
+}
+pub fn act(a: Act, mut todo: Vec<Do>) {
+    todo.push(.Finish)
+    todo.push(match a {
+        .Undo => .Tell(run(UNDO, false)), .Redo => .Tell(run(REDO, false)), .Cut => .Tell(run(CUT, false)), .Copy => .Tell(run(COPY, false))
+        .Paste => .Paste, .Delete => .Tell(run(DELETE, false)), .SelectAll => .Tell(run(SELECT_ALL, false))
+    })
+}
+/// Asks Blood for a menu, and has the system's open unless the app has its own: at a press, or at what is selected.
+pub fn Code.menu_at(c: Code, at: host.win.code.sheet.Point, phase: u32, t: Moment, mut todo: Vec<Do>) {
+    todo.push(.Say(.Press { phase, at, clicks: 1, mods: if phase == PRESS_MENU { t.mods } else { 0 } }))
+    todo.push(.Menu { at, by_key: phase == PRESS_SELECTED })
+}
+pub fn Code.wants_menu(c: Code) -> bool { c.sheet.now.flags & host.win.code.sheet.SYSTEM_MENU != 0 }
+
+// ---- The pointer
+
+/// A press on a fold only folds, and one on a bar only scrolls: neither brings the focus.
+pub fn Code.focuses(c: Code, p: host.win.code.sheet.Point, ask: (host.win.code.laid.Laid, u64, host.win.code.laid.Ask) -> f32) -> bool {
+    if c.held != .Not { !c.folding && c.held != .Bars } else { c.sheet.place(p, true, ask).part != host.win.code.sheet.ON_FOLDS }
+}
+@derive(Copy, Eq) pub enum Cursor { Text, Arrow, Hand }
+/// Where it is `Text` a finger that rests selects.
+pub fn Code.cursor(c: Code, p: host.win.code.sheet.Point, ask: (host.win.code.laid.Laid, u64, host.win.code.laid.Ask) -> f32) -> Cursor {
+    if c.over_bar(p) { return .Arrow }
+    let part = c.sheet.place(p, true, ask).part
+    if part == host.win.code.sheet.ON_TEXT { .Text } else if part == host.win.code.sheet.ON_FOLDS { .Hand } else { .Arrow }
+}
+/// Ctrl went down or up while the pointer is over it: what is under that may be a link now.
+pub fn Code.turned(c: Code, t: Moment, mut todo: Vec<Do>) { if c.held == .Not { todo.push(.Say(.Hover { what: HOVER_MOVED, mods: t.mods })) } }
+/// How long the pointer has to rest before that is told.
+pub fn Code.rests(c: Code) -> u32 { if c.hovering { 50 } else { 150 } }
+pub fn Code.rested(mut c: Code, t: Moment, mut todo: Vec<Do>) {
+    if c.held != .Not { return }
+    c.hovering = true
+    todo.push(.Say(.Hover { what: HOVER_REST, mods: t.mods }))
+}
+fn Code.pulls(mut c: Code, on: bool, mut todo: Vec<Do>) { if std.mem.replace(mut c.pulling, on) != on { todo.push(.Pull(on)) } }
+/// The pointer rests outside while something is selected: it goes on there.
+pub fn Code.pull(mut c: Code, t: Moment, mut todo: Vec<Do>) {
+    if c.held != .Selects { c.pulls(false, mut todo); return }
+    let was = c.sheet.scroll
+    let (x, y) = (past(c.pointer.x, c.sheet.now.gutter, c.frame.w).to_f64(), past(c.pointer.y, 0.0, c.frame.h).to_f64())
+    c.move_to(host.win.code.sheet.Far { x: was.x + x, y: was.y + y }, t, mut todo)
+    todo.push(.Say(.Pulled { was, mods: t.mods }))
+}
+/// How far to scroll for a pointer that is that far out.
+fn past(at: f32, from: f32, to: f32) -> f32 {
+    let by = if at < from { at - from } else if at > to { at - to } else { 0.0 }
+    if by == 0.0 { 0.0 } else { clamp(by * 0.3, -60.0, 60.0) + (if by < 0.0 { -1.0 } else { 1.0 }) }
+}
+fn Code.over_selection(c: Code, p: host.win.code.sheet.Point, ask: (host.win.code.laid.Laid, u64, host.win.code.laid.Ask) -> f32) -> bool {
+    let f = c.sheet.now
+    if f.anchor == f.head || c.sheet.carets.len() > 1 { return false }
+    for r in c.sheet.boxes(f.from(), f.to(), ask) { if r.contains(p) { return true } }
+    false
+}
+/// Whether it is the editor's.
+pub fn Code.press(mut c: Code, p: Press, t: Moment, mut todo: Vec<Do>) -> bool {
+    if p.phase == P_HOVER {
+        let (moved, over) = (p.at.x != c.pointer.x || p.at.y != c.pointer.y, c.over_bar(p.at))
+        c.pointer = p.at
+        if over != c.over { c.over = over; c.seen(t, mut todo); todo.push(.Redraw) }
+        if over { todo.push(.Say(.Leave)); return true }
+        if !moved { return true }
+        if p.mods & M_CTRL != 0 { c.hovering = true; todo.push(.Say(.Hover { what: HOVER_MOVED, mods: t.mods })) }
+        todo.push(.Rest)
+        return true
+    }
+    if p.phase == P_LEAVE {
+        if c.over { c.over = false; c.seen(t, mut todo); todo.push(.Redraw) }
+        todo.push(.Say(.Leave))
+        return false
+    }
+    if p.phase == P_WHEEL { return c.wheeled(p, t, mut todo) }
+    if p.phase == P_DOWN {
+        if p.button > 1 { return false }
+        c.pointer = p.at
+        c.pressed = p.at
+        c.leaving = false
+        c.folding = false
+        if p.button == 0 && p.hand != HAND_FINGER && c.press_bar(p.at, t, mut todo) { c.held = .Bars; return true }
+        todo.push(.Finish)
+        todo.push(.Say(.Leave))
+        todo.push(.Down(p))
+        return true
+    }
+    if p.phase == P_MOVE {
+        c.pointer = p.at
+        if c.held == .Bars { if c.grabbed != 0 { c.drag_bar(p.at, t, mut todo) }; return true }
+        if c.held == .Lifts {
+            if (p.at.x - c.pressed.x).abs() < 4.0 && (p.at.y - c.pressed.y).abs() < 4.0 { return true }
+            c.held = .Not
+            todo.push(.Carry)
+            return true
+        }
+        if c.held != .Selects { return true }
+        c.pulls(p.at.x < 0.0 || p.at.x > c.frame.w || p.at.y < 0.0 || p.at.y > c.frame.h, mut todo)
+        todo.push(.Say(.Press { phase: PRESS_MOVED, at: p.at, clicks: c.clicks, mods: p.mods }))
+        return true
+    }
+    if p.phase != P_UP && p.phase != P_CANCEL { return false }
+    let was = std.mem.replace(mut c.held, .Not)
+    c.pulls(false, mut todo)
+    if was == .Bars { c.grabbed = 0; c.seen(t, mut todo); todo.push(.Redraw) }
+    if was == .Selects { todo.push(.Say(.Press { phase: PRESS_UP, at: if p.phase == P_UP { p.at } else { c.pointer }, clicks: c.clicks, mods: p.mods })) }
+    if p.phase == P_CANCEL { return true }
+    // It was only a click after all.
+    if was == .Lifts { for phase in [PRESS_DOWN, PRESS_UP] { todo.push(.Say(.Press { phase, at: p.at, clicks: 1, mods: p.mods })) } }
+    if was == .Menu { todo.push(.MenuSoon { at: p.at, phase: PRESS_MENU }) }
+    true
+}
+/// The rest of a press, once what was composed is final.
+pub fn Code.down(mut c: Code, p: Press, mut todo: Vec<Do>, ask: (host.win.code.laid.Laid, u64, host.win.code.laid.Ask) -> f32) {
+    if p.button == 1 { c.held = .Menu; return }
+    c.stop_gliding(mut todo)
+    c.clicks = p.clicks
+    let part = c.sheet.place(p.at, true, ask).part
+    // What is selected may be on its way to elsewhere.
+    if c.sheet.active && p.clicks == 1 && p.mods == 0 && part == host.win.code.sheet.ON_TEXT && c.over_selection(p.at, ask) { c.held = .Lifts; return }
+    c.held = .Selects
+    c.folding = part == host.win.code.sheet.ON_FOLDS
+    todo.push(.Say(.Press { phase: PRESS_DOWN, at: p.at, clicks: p.clicks, mods: p.mods }))
+}
+
+// ---- Dragging text in and out
+
+// As in ../drop/drag.h.
+pub const NONE: u32 = 0
+pub const COPIES: u32 = 1
+pub const MOVES: u32 = 2
+/// Something over the editor: whether it has words, what who carries it allows, and whether it is the editor's own.
+@derive(Copy) pub struct Over { pub at: host.win.code.sheet.Point, pub words: bool, pub allowed: u32, pub mods: u32, pub mine: bool }
+
+/// What would be done with it here. When the editor is gone after what there is to do, it is `NONE`.
+pub fn Code.dragged(mut c: Code, o: Over, t: Moment, mut todo: Vec<Do>) -> u32 {
+    if c.read_only() || !o.words { todo.push(.Drop(.None)); return NONE }
+    // Near an end it goes on there.
+    let edge = least(24.0, c.frame.h / 4.0)
+    let by: f32 = if o.at.y < edge { -1.0 } else if o.at.y > c.frame.h - edge { 1.0 } else { 0.0 }
+    if by != 0.0 && t.now > c.pushed + 40.0 {
+        c.pushed = t.now
+        let from = c.sheet.scroll
+        c.move_to(host.win.code.sheet.Far { x: from.x, y: from.y + (by * c.sheet.now.row).to_f64() }, t, mut todo)
+    }
+    todo.push(.Drop(.Some(o.at)))
+    let wish = if o.mine && o.mods & M_CTRL == 0 { MOVES } else { COPIES }
+    if o.allowed & wish != 0 { wish } else if o.allowed & COPIES != 0 { COPIES } else { o.allowed & MOVES }
+}
+/// Whether it has to be drawn again.
+pub fn Code.drop_at(mut c: Code, p: Option<host.win.code.sheet.Point>, ask: (host.win.code.laid.Laid, u64, host.win.code.laid.Ask) -> f32) -> bool {
+    let at: Option<u32> = if p is .Some(p) { .Some(c.sheet.place(p, false, ask).at) } else { .None }
+    at != std.mem.replace(mut c.sheet.drop, at)
+}
+/// Words were dropped, after `dragged` said how, `Do.Drop` of nothing and `Typing.finish`: `moves` when they are the editor's own
+/// and go from where they were.
+pub fn Code.land(mut c: Code, p: host.win.code.sheet.Point, words: [u8], moves: bool, mut todo: Vec<Do>, ask: (host.win.code.laid.Laid, u64, host.win.code.laid.Ask) -> f32) {
+    let (at, a, b) = (c.sheet.place(p, false, ask).at, c.sheet.now.from(), c.sheet.now.to())
+    if moves {
+        c.carried = false // moved here, and not by who carried it
+        if at >= a && at <= b { return }
+        // As one change, which one undo takes back.
+        let up = at < a
+        let moved = c.sheet.text.cut(a, b)
+        let n = moved.len().to_u32()
+        let all = c.sheet.text.cut(if up { at } else { b }, if up { a } else { at })
+        if up { moved.push_bytes(all); all = moved } else { all.push_bytes(moved) }
+        todo.push(.Tell(typed(all, if up { at } else { a }, if up { b } else { at })))
+        let anchor = if up { at } else { at - (b - a) }
+        todo.push(.Say(.Select { anchor, head: anchor + n }))
+    } else { c.put_at(at, words, mut todo) }
+    todo.push(.Focus)
+}
+/// Puts text at a place, where it is selected then.
+fn Code.put_at(c: Code, at: u32, s: [u8], mut todo: Vec<Do>) {
+    if s.len() == 0 { return }
+    if c.sheet.now.anchor == c.sheet.now.head && at == c.sheet.now.head { if paste(s) is .Some(e) { todo.push(.Tell(e)) } }
+    else { todo.push(.Tell(typed(s, at, at))) }
+    todo.push(.Say(.SelectFrom(at)))
+}
+/// Puts text in, in place of what is selected or at a point: `Acts::insert`, after `Typing.finish`.
+pub fn Code.insert(c: Code, s: [u8], p: Option<host.win.code.sheet.Point>, mut todo: Vec<Do>, ask: (host.win.code.laid.Laid, u64, host.win.code.laid.Ask) -> f32) {
+    if p is .Some(p) { c.put_at(c.sheet.place(p, false, ask).at, s, mut todo) }
+    else if paste(s) is .Some(e) { todo.push(.Tell(e)) }
+}
+/// What is carried away for `Do.Carry`, and what may be done with it.
+pub fn Code.carry(mut c: Code) -> (Vec<u8>, u32) {
+    c.carried = true
+    (c.sheet.text.cut(c.sheet.now.from(), c.sheet.now.to()), if c.read_only() { COPIES } else { COPIES | MOVES })
+}
+/// What became of it. Who carried it takes its own away when it was moved to elsewhere.
+pub fn Code.carried_off(mut c: Code, how: u32, mut todo: Vec<Do>) {
+    if std.mem.replace(mut c.carried, false) && how == MOVES && c.sheet.now.anchor != c.sheet.now.head { todo.push(.Tell(run(DELETE, false))) }
+}
+
+fn clamp(v: f32, lo: f32, hi: f32) -> f32 { if v < lo { lo } else if hi < v { hi } else { v } }
+fn least(a: f32, b: f32) -> f32 { if b < a { b } else { a } }
+fn most(a: f32, b: f32) -> f32 { if a < b { b } else { a } }
