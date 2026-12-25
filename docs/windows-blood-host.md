@@ -7,6 +7,9 @@
 
 **Changed since the first draft:**
 
+- **What lies in a `Kept` has a key**, a constant and one line per type: `impl host.win.code.kept.Content for Term { … }`, as at the top of
+  [kept.blood](../host/win/code/kept.blood). `std.hot`'s `box_take` and `box_put` work the key out at each call, which takes longer than all the rest:
+  use a `Kept` in their place. `kept.passed(v)` makes one that goes with a call or to another thread, `raw()` and `kept.at<T>(raw)` turn it into a number and back.
 - **Every type a state is made of says what it holds: `@derive(Copy, win.Held)`**, on the `T` of a `win.Kind`, `win.Fixed`, `host.Side`, `win.List`,
   `win.Table`, of `later`, `work` and `after`, and on the structs and enums inside that have a `win.Strong`, a `win.Text` or a list. Where it lacks, the
   build stops and names the type. A generic function that takes a state has `T: std.Copy + win.Held`. In return a `win.Strong` may be inside an `Option` or
