@@ -100,5 +100,15 @@ const uint8_t *VeinPixelsAt(const HeldPixels *p, uint32_t *w, uint32_t *h);
 void VeinPixelsFree(HeldPixels *p);
 /// Its pixels as `VeinPixelsNew` gives them, without a copy; it takes `p`. Null for none.
 pics::Pixels *VeinPixelsOut(HeldPixels *p);
+
+/// For web_win.blood. Runs `f` with `data` on a worker of load.cpp, the urgent ones first.
+void VeinPicWork(bool urgent, void (*f)(uint64_t data), uint64_t data);
+/// Runs `f` with `data` off the main thread, after all that was given to it before: the kept files are written so. The app waits
+/// for it when it ends. From the main thread.
+void VeinPicClerk(void (*f)(uint64_t data), uint64_t data);
+/// Tells what `pics::fetch` was given, which `got` holds: the bytes, or none and why.
+void VeinPicFetched(IUnknown *got, const uint8_t *bytes, uint64_t size, const char *error, uint64_t length);
+/// Runs what `pics::clearDisk` was given, which `done` holds.
+void VeinPicDone(IUnknown *done);
 }
 }
