@@ -118,7 +118,8 @@ private:
     mutable std::vector<Line> known;
     mutable float up = -1, down = 0; // of the letters around the baseline, whatever the lines' height
     void color(ID2D1DeviceContext *dc);
-    void drawRules(Draw &d, Point at, VeinColor fg);
+    /// Underlines and lines through; with `all` every one in that color, as on letters of a selection.
+    void drawRules(Draw &d, Point at, VeinColor fg, const D2D1_COLOR_F *all = nullptr);
 };
 /// Sets the words in a room; a height below 0 is no limit.
 Page set(const Words &w, float width, float height);
