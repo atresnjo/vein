@@ -11,6 +11,13 @@ const DROP: u32 = 3
 /// Facet 13: the files a node wants.
 @derive(Copy) struct Wants { moves: bool, kinds: win.Text }
 const WANTS: host.Side<Wants> = host.side("host.win.drop.wants")
+/// How a node takes what is dragged over it itself: what it gave to `takes`, which the node holds for as long as it is there.
+@derive(Copy) struct Taker { how: host.TakesCalls }
+const TAKER: host.Side<Taker> = host.side("host.win.drop.taker")
+/// For parts whose nodes take or carry more than the files of `View.dropping` and `View.drag_files`: texts and editors.
+pub fn takes(n: host.Node, how: host.TakesCalls) needs { host.win.All, std.Unsafe } { if !n.empty() { TAKER.set(n, Taker { how }); watch(n) } }
+/// What became of what a node carried away: tells its `TakesCalls`.
+pub fn carried(n: host.Node, how: u32) needs { host.win.All, std.Unsafe } { if TAKER.find(n) is .Some(t) { t.how.carried(n, how) } }
 
 // ---- Which files
 
@@ -64,19 +71,7 @@ const DOOR: win.Kind<Door> = win.kind("host.win.drop.door")
 
 fn files_of(data: win.IDataObject) -> win.List<win.Text> needs { host.win.All, std.Unsafe } {
     let all: win.List<win.Text> = win.List.new()
-    let f = win.FORMATETC { cfFormat: win.CF_HDROP.to_u16(), dwAspect: win.DVASPECT_CONTENT, lindex: -1, tymed: win.TYMED_HGLOBAL }
-    let m = win.STGMEDIUM {}
-    if data.GetData(mut f, mut m) < 0 { return all }
-    defer win.ReleaseStgMedium(mut m)
-    let drop = win.HDROP { raw: m.hGlobal.raw }
-    for i in 0..win.DragQueryFileW(drop, 0xffff_ffff, 0, 0) {
-        let n = win.DragQueryFileW(drop, i, 0, 0) + 1
-        let room = win.cells(Vec.filled(n.to_u64(), 0u16)[..])
-        let _ = win.DragQueryFileW(drop, i, room.at(), n)
-        let path = win.text(room.at())
-        room.release()
-        if host.win.system.files.is_whole(path) { all.push(win.kept(path)) }
-    }
+    for path in host.win.drop.board.files(host.win.drop.board.held(data)) { all.push(win.kept(path)) }
     all
 }
 fn is_folder(path: str) -> bool needs { host.win.All, std.Unsafe } {
@@ -135,7 +130,7 @@ fn leave(me: win.IDropTarget) needs { host.win.All, std.Unsafe } {
     DOOR.edit(me, { mut s => s.on = host.NONE.keep() })
     let n = s.on.get()
     if n.empty() { return }
-    if s.taken && host.C.VeinTakes(n) { host.C.VeinTakerLeft(n) } else if WANTS.find(n) is .Some(_) { tell(n, LEAVE, s.last, Vec.new()) }
+    if s.taken && TAKER.on(n) { if TAKER.find(n) is .Some(t) { t.how.left(n) } } else if WANTS.find(n) is .Some(_) { tell(n, LEAVE, s.last, Vec.new()) }
 }
 fn step(me: win.IDropTarget, keys: u32, p: win.POINTL, allowed: u32) -> u32 needs { host.win.All, std.Unsafe } {
     let s = DOOR.state(me)
@@ -146,11 +141,11 @@ fn step(me: win.IDropTarget, keys: u32, p: win.POINTL, allowed: u32) -> u32 need
     let at = host.Point { x: q.x.to_f32() / scale, y: q.y.to_f32() / scale }
     // Whoever is innermost and wants it.
     let (to, does, itself) = (host.NONE, win.DROPEFFECT_NONE, false)
-    let n = host.under_where(s.window, at, 0u32, { n, _ => host.C.VeinTakes(n) || WANTS.on(n) })
+    let n = host.under_where(s.window, at, 0u32, { n, _ => TAKER.on(n) || WANTS.on(n) })
     while !n.empty() && to.empty() {
-        if host.C.VeinTakes(n) {
+        if TAKER.find(n) is .Some(t) {
             let still = n.keep()
-            does = host.C.VeinTakerOver(n, s.data.get(), n.local(at), allowed, mods_of(keys)) & allowed
+            does = t.how.over(n, n.local(at), host.win.drop.board.held(s.data.get()), allowed, mods_of(keys), host.win.drop.carry.carrying()) & allowed
             if does != 0 { to = n; itself = true; break }
             let s = DOOR.state(me)
             if still.get().empty() || s.window.raw == 0 || !s.visits { return win.DROPEFFECT_NONE }
@@ -184,7 +179,12 @@ fn take(me: win.IDropTarget, keys: u32, allowed: u32, does: u32) -> u32 needs { 
     let n = s.on.get()
     if n.empty() { return win.DROPEFFECT_NONE }
     if !s.visits { return win.DROPEFFECT_NONE }
-    if s.taken && host.C.VeinTakes(n) { return host.C.VeinTakerDropped(n, s.data.get(), s.last, allowed, mods_of(keys)) & allowed }
+    if s.taken { if TAKER.find(n) is .Some(t) {
+        // Held here too, for what it does may end the drag.
+        let data = win.own(s.data.get())
+        defer data.release()
+        return t.how.dropped(n, s.last, host.win.drop.board.held(data.it()), allowed, mods_of(keys), host.win.drop.carry.carrying()) & allowed
+    } }
     let .Some(w) = WANTS.find(n) else { return win.DROPEFFECT_NONE }
     let paths = chosen(s, w.kinds.get())
     if paths.len() > 0 { tell(n, DROP, s.last, paths); return does }
@@ -249,11 +249,11 @@ fn heard(h: win.HWND, message: u32, a: u64, b: i64) -> i64 needs { host.win.All,
         let at = host.Point { x: win.low(b).to_f32() / scale, y: win.high(b).to_f32() / scale }
         if message == win.WM_LBUTTONDOWN {
             // A press that only closes a menu carries nothing away.
-            if host.C.VeinDragMayBegin(w, win.POINT { x: win.low(b), y: win.high(b) }) { host.C.VeinDragPressed(w, at) }
+            if !host.win.drop.carry.stands_in() && !host.win.overlay.menu.is_open() && !host.win.controls.flyout.closed_by(w, win.POINT { x: win.low(b), y: win.high(b) }) { host.win.drop.carry.pressed(w, at) }
         } else if message == win.WM_MOUSEMOVE {
-            if a & win.MK_LBUTTON.to_u64() != 0 && host.C.VeinDragStepped(w, at) { return 0 }
+            if a & win.MK_LBUTTON.to_u64() != 0 && host.win.drop.carry.stepped(w, at) { return 0 }
         } else if message == win.WM_LBUTTONUP || message == win.WM_RBUTTONDOWN || message == win.WM_MBUTTONDOWN {
-            host.C.VeinDragLetGo()
+            host.win.drop.carry.let_go()
         } else if message == win.WM_DESTROY {
             let _ = win.RevokeDragDrop(h)
             let door = d.door.get()
@@ -299,8 +299,7 @@ pub fn wants_files(move n: host.Node) -> bool needs { host.win.All, std.Unsafe }
     false
 }
 
-@export("VeinDropWatch") pub fn dropWatch(n: host.Node) { provide { std.Unsafe } { provide { host.win.All } { if !n.empty() { watch(n) } } } }
-@export("VeinDropWantsFiles") pub fn dropWantsFiles(n: host.Node) -> bool { provide { std.Unsafe } { provide { host.win.All } { wants_files(n) } } }
+@export("VeinDropTakes") pub fn c_takes(n: host.Node, how: u64) { provide { std.Unsafe } { provide { host.win.All } { takes(n, host.TakesCalls { raw: how }) } } }
 
 pub fn load() needs { host.win.All, std.Unsafe } {
     DOOR.begin()
