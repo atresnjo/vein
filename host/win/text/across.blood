@@ -1,0 +1,720 @@
+/// Selecting text that nobody types in on Windows: in one text, and across the texts of a view (`View.select_together`,
+/// facet 680, and a text view, facet 530). There is one selection in the app, and it needs no focus. This is the part
+/// without Windows: which texts take part and in what order, where a point falls, what each text has selected, what
+/// Copy takes, finding it again after the texts change, and what the keys and the pointer do to it. The nodes come
+/// through `Texts`; the host tells the texts what `Across.chose` asks, and has the tooltip, the menu and the timers.
+namespace host.win.text.across
+
+@derive(Copy) pub struct Point { pub x: f32 = 0.0, pub y: f32 = 0.0 }
+@derive(Copy) pub struct Rect { pub x: f32 = 0.0, pub y: f32 = 0.0, pub w: f32 = 0.0, pub h: f32 = 0.0 }
+
+/// Where a text is among those of the area: in which stretch between or in lists, which row of the list by its number
+/// and its key, and which text of that.
+@derive(Copy) pub struct Place { pub part: u32 = 0, pub row: i64 = -1, pub key: u64 = 0, pub text: u32 = 0 }
+
+/// Which comes first in reading order: below 0 for `a`, 0 when they are the same.
+pub fn order(a: Place, b: Place) -> i32 {
+    if a.part != b.part { return if a.part < b.part { -1 } else { 1 } }
+    if a.row != b.row { return if a.row < b.row { -1 } else { 1 } }
+    if a.text == b.text { 0 } else if a.text < b.text { -1 } else { 1 }
+}
+
+/// Not a list's header, footer or empty slot, which do not move with its items.
+pub fn is_item(p: Place) -> bool { p.row > 0 && p.row < 0xFFFF_FF00 }
+
+/// A place between two characters of a text, in UTF-16 units, which may have scrolled away. `upper`: the end of a line
+/// that breaks there by itself rather than the start of the next.
+@derive(Copy) pub struct Spot { pub place: Place = Place {}, pub at: u32 = 0, pub node: u64 = 0, pub upper: bool = false }
+/// A place that a text found under a point.
+@derive(Copy) pub struct Caret { pub at: u32 = 0, pub upper: bool = false }
+/// The end of a text, for a spot.
+pub const END: u32 = 0xFFFF_FFFF
+
+/// A text that takes part now: its node, its room in the area's points, the list's item it is in (0 for none), and how
+/// many UTF-16 units it has.
+@derive(Copy) pub struct Part { pub place: Place, pub node: u64, pub item: u64, pub frame: Rect, pub units: u32 }
+
+/// An item with a part selected, for when it has scrolled away: its texts' words, where they are in it, how high it is.
+pub struct Kept<W: Discard> { pub place: Place, pub texts: Vec<W> = [], pub frames: Vec<Rect> = [], pub height: f32 = 0.0 }
+
+// What Blood says of views and texts
+
+/// On a text view whose texts select together. Bytes: 1. base/md_view.blood
+pub const FACET_ACROSS: u32 = 530
+/// On each text of a text view. Bytes: block, start, selectable. base/md_view.blood
+pub const FACET_WORDS: u32 = 531
+/// On a view whose texts select together. Bytes: 1, or 2 where it is a list whose app copies all of it. vein/text.blood
+pub const FACET_TOGETHER: u32 = 680
+/// On a row of a list that selects together. Bytes: key low, key high, row. vein/list.blood
+pub const FACET_ROW: u32 = 681
+/// To a list whose app copies all of it: Copy after Select All. No body. vein/list.blood
+pub const ON_COPY_ALL: u32 = 5502
+/// To a text view: its selection changed. Bytes: `told_bytes`. base/md_view.blood
+pub const ON_SELECT: u32 = 6300
+
+/// What facets 530 and 680 said of a view: bit 1 a text view, bit 2 `select_together`; the slot that hears of the text
+/// view's selection, that of the list, and whether the list's app copies all of it.
+@derive(Copy) pub struct Together { pub bits: u32 = 0, pub hears: u32 = 0, pub whole: u32 = 0, pub copies: bool = false }
+/// A row of a list, from facet 681.
+@derive(Copy) pub struct Row { pub key: u64, pub row: i64 }
+/// What a text of a text view shows, from facet 531: its block, the byte of the block's words it starts at, whether it
+/// can be selected.
+@derive(Copy) pub struct Tag { pub block: u32, pub start: u32, pub selectable: bool }
+
+/// Takes facet 530 or 680 from `slot`, with no bytes when it goes. Answers whether the view no longer selects together:
+/// then a selection in it goes, else it is found again.
+pub fn Together.heard(mut t: Together, facet: u32, slot: u32, b: [u8]) -> bool {
+    let on = b.len() > 0
+    let bit: u32 = 1
+    if facet == FACET_ACROSS { if on { t.hears = slot } }
+    else { t.copies = on && u32_at(b, 0) == 2; t.whole = slot; bit = 2 }
+    t.bits = if on { t.bits | bit } else { t.bits & ~bit }
+    t.bits == 0
+}
+/// Facet 681's row; nil when it goes.
+pub fn read_row(b: [u8]) -> Option<Row> {
+    if b.len() == 0 { return .None }
+    .Some(Row { key: u32_at(b, 0).to_u64() | (u32_at(b, 4).to_u64() << 32), row: u32_at(b, 8).to_i64() })
+}
+/// Facet 531's tag; nil when it goes.
+pub fn read_tag(b: [u8]) -> Option<Tag> {
+    if b.len() == 0 { return .None }
+    .Some(Tag { block: u32_at(b, 0), start: u32_at(b, 4), selectable: u32_at(b, 8) != 0 })
+}
+fn u32_at(b: [u8], at: u64) -> u32 {
+    if at + 4 > b.len() { return 0 }
+    b[at].to_u32() | (b[at + 1].to_u32() << 8) | (b[at + 2].to_u32() << 16) | (b[at + 3].to_u32() << 24)
+}
+
+/// A text of a text view with a part selected, as 6300 tells it: its block, its start, and the selected part's first and
+/// last places in UTF-16 units of the text as it is copied.
+@derive(Copy) pub struct Told { pub block: u32, pub start: u32, pub from: u32, pub to: u32 }
+/// The body of 6300: whether a press is still held, how many texts, and each.
+pub fn told_bytes(dragging: bool, texts: [Told]) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.new()
+    b.push_u32_le(if dragging { 1 } else { 0 })
+    b.push_u32_le(texts.len().to_u32())
+    for x in texts { b.push_u32_le(x.block); b.push_u32_le(x.start); b.push_u32_le(x.from); b.push_u32_le(x.to) }
+    b
+}
+
+// The nodes
+
+/// The nodes of the window as the selection sees them now; node 0 is none. `W` is a text's words, as Copy takes them,
+/// kept while the item they are in scrolls away.
+pub trait Texts<W> {
+    /// Whether node `n` is there still.
+    fn alive(t: Self, n: u64) -> bool
+    /// The node that `n` is in, 0 for none.
+    fn up(t: Self, n: u64) -> u64
+    /// Its children that are neither hidden nor leaving, in their order, at the end of `out`.
+    fn kids(t: Self, n: u64, mut out: Vec<u64>)
+    /// What facets 530, 680, 681 and 531 said of it.
+    fn together(t: Self, n: u64) -> Together
+    fn row(t: Self, n: u64) -> Option<Row>
+    fn tag(t: Self, n: u64) -> Option<Tag>
+    /// Whether it is a text that can be selected now.
+    fn selectable(t: Self, n: u64) -> bool
+    /// Its frame, in the points of what it is in.
+    fn frame(t: Self, n: u64) -> Rect
+    /// The box around a box of its points, in the points of `area`.
+    fn box_in(t: Self, n: u64, r: Rect, area: u64) -> Rect
+    /// A point of the window in its points, and a point of its in the window's.
+    fn local(t: Self, n: u64, p: Point) -> Point
+    fn in_window(t: Self, n: u64, p: Point) -> Point
+    /// How many UTF-16 units its words have, and the words themselves.
+    fn units(t: Self, n: u64) -> u32
+    fn said(t: Self, n: u64) -> W
+    fn length(t: Self, w: W) -> u32
+    /// A stretch of words as Copy takes it: the words of the views in it, nothing for a picture.
+    fn copied(t: Self, w: W, from: u32, to: u32) -> str
+    /// How many units of that are in front of a place of its words.
+    fn copied_units(t: Self, n: u64, at: u32) -> u32
+    /// Whether its words run right to left.
+    fn runs_back(t: Self, n: u64) -> bool
+    /// The place nearest to a point of the text; the caret's box at a place; the first and last place of its line.
+    fn place_at(t: Self, n: u64, p: Point) -> Caret
+    fn caret_at(t: Self, n: u64, at: u32, upper: bool) -> Rect
+    fn line_at(t: Self, n: u64, at: u32, upper: bool) -> (u32, u32)
+}
+
+/// Where a word or a paragraph begins and ends, and the places Left and Right go to: the host answers them for a text's
+/// words through a closure `(node, stop, at) -> place`, with host/win/text/bounds.blood's `next`, `prev`, `next_word`,
+/// `prev_word`, `word(s, at, false)` and `paragraph`.
+@derive(Copy, Eq) pub enum Stop { Next, Prev, NextWord, PrevWord, WordStart, WordEnd, ParagraphStart, ParagraphEnd }
+
+/// The outermost view around `n` whose texts select together, else `n` itself.
+pub fn area_of<W, T: Texts<W>>(t: T, n: u64) -> u64 {
+    let found = n
+    let v = n
+    while v != 0 { if Texts.together(t, v).bits != 0 { found = v }; v = Texts.up(t, v) }
+    found
+}
+/// The text view that `n` is in, 0 for none: its selection is told to it.
+pub fn group_of<W, T: Texts<W>>(t: T, n: u64) -> u64 {
+    let v = n
+    while v != 0 { if Texts.together(t, v).bits & 1 != 0 { return v }; v = Texts.up(t, v) }
+    0
+}
+
+// The selection
+
+/// The press that is under way: where it began and where it is in the window's points, what it takes (1 characters,
+/// 2 words, 3 paragraphs), and the ends of what it took first.
+pub struct Hold { pub down: bool = false, pub moved: bool = false, pub start: Point = Point {}, pub at: Point = Point {}, pub unit: u32 = 1, pub first: Spot = Spot {}, pub last: Spot = Spot {} }
+/// So much of a text is to show as selected now; nothing when both are the same.
+@derive(Copy) pub struct Chose { pub node: u64, pub from: u32, pub to: u32 }
+
+/// The selection: the view it is in, where it began and where it goes to. `whole`: Select All in a list whose app copies
+/// all of it, where every item is selected, also those without views, until an end is moved.
+pub struct Across<W: Discard> {
+    pub area: u64 = 0
+    pub from: Option<Spot> = .None
+    pub to: Option<Spot> = .None
+    pub whole: bool = false
+    /// By key.
+    pub kept: Vec<Kept<W>> = []
+    /// The texts that show a part of it.
+    pub shown: Vec<u64> = []
+    /// What the texts are to show now: the host tells each text, and its text view (6300), and takes them away.
+    pub chose: Vec<Chose> = []
+    /// Waiting for the batch to be applied, to find it again.
+    pub asked: bool = false
+    /// The x that Up and Down go back to, below 0 for none.
+    pub goal: f32 = -1.0
+    pub hold: Hold = Hold {}
+}
+
+/// Whether the view is there and something is selected.
+pub fn Across.any<W, T: Texts<W>>(me: Across<W>, t: T) -> bool {
+    if me.area == 0 || !Texts.alive(t, me.area) { return false }
+    if me.whole { return true }
+    let .Some((a, b)) = me.ends() else { return false }
+    order(a.place, b.place) != 0 || a.at != b.at
+}
+/// The ends in reading order; nil without both.
+pub fn Across.ends<W>(me: Across<W>) -> Option<(Spot, Spot)> {
+    let .Some(a) = me.from else { return .None }
+    let .Some(b) = me.to else { return .None }
+    let o = order(a.place, b.place)
+    if o > 0 || (o == 0 && a.at > b.at) { .Some((b, a)) } else { .Some((a, b)) }
+}
+/// What is selected of a text at `p` of `n` units.
+pub fn Across.range<W>(me: Across<W>, p: Place, n: u32) -> (u32, u32) {
+    if me.whole { return (0, n) }
+    let .Some((a, b)) = me.ends() else { return (0, 0) }
+    let (x, y) = (order(p, a.place), order(p, b.place))
+    if x < 0 || y > 0 { return (0, 0) }
+    let start = if x != 0 { 0 } else { std.num.min(a.at, n) }
+    let end = if y != 0 { n } else { std.num.min(b.at, n) }
+    (start, std.num.max(start, end))
+}
+
+/// The texts that take part, in the order they are read. The views of a list are in no order: they go by row.
+pub fn Across.parts<W, T: Texts<W>>(me: Across<W>, t: T) -> Vec<Part> {
+    let all: Vec<Part> = []
+    let p = Place {}
+    let a = me.area
+    if a == 0 || !Texts.alive(t, a) { return all }
+    if Texts.selectable(t, a) { visit(t, a, mut p, 0, a, mut all) } else { walk(t, a, mut p, 0, a, mut all) }
+    all
+}
+fn walk<W, T: Texts<W>>(t: T, v: u64, mut p: Place, item: u64, area: u64, mut out: Vec<Part>) {
+    let kids: Vec<u64> = []
+    Texts.kids(t, v, mut kids)
+    if item == 0 {
+        let items: Vec<(i64, u64, u64)> = [] // row, key, node, by row and else as they were
+        for c in kids {
+            let .Some(r) = Texts.row(t, c) else { continue }
+            items.push((r.row, r.key, c))
+            let i = items.len() - 1
+            while i > 0 && items[i - 1].0 > r.row { items.swap(i - 1, i); i -= 1 }
+        }
+        if items.len() > 0 {
+            let part = p.part + 1
+            for (row, key, c) in items { let in_ = Place { part, row, key, text: 0 }; visit(t, c, mut in_, c, area, mut out) }
+            p = Place { part: part + 1, row: -1, key: 0, text: 0 }
+            return
+        }
+    }
+    for c in kids { visit(t, c, mut p, item, area, mut out) }
+}
+fn visit<W, T: Texts<W>>(t: T, n: u64, mut p: Place, item: u64, area: u64, mut out: Vec<Part>) {
+    // What is among the words of a text is copied with them, as the words it stands for.
+    if !Texts.selectable(t, n) { walk(t, n, mut p, item, area, mut out); return }
+    let f = Texts.frame(t, n)
+    out.push(Part { place: p, node: n, item, frame: Texts.box_in(t, n, Rect { x: 0.0, y: 0.0, w: f.w, h: f.h }, area), units: Texts.units(t, n) })
+    p.text += 1
+}
+
+/// A spot in a text, its place no further than its end.
+pub fn spot(p: Part, at: u32, upper: bool) -> Spot { Spot { place: p.place, at: std.num.min(at, p.units), node: p.node, upper } }
+/// Which of the texts is at a place.
+pub fn find(all: [Part], p: Place) -> Option<u64> {
+    for i in 0..all.len() { if order(all[i].place, p) == 0 { return .Some(i) } }
+    .None
+}
+
+/// The place nearest to a point of the window: on the lines of a text the nearest across, for cells side by side;
+/// between texts the end of the one above, else the start of the first.
+pub fn Across.at<W, T: Texts<W>>(me: Across<W>, t: T, in_window: Point, all: [Part]) -> Option<Spot> {
+    let a = me.area
+    if a == 0 || !Texts.alive(t, a) || all.len() == 0 { return .None }
+    let p = Texts.local(t, a, in_window)
+    let (on, above): (Option<u64>, Option<u64>) = (.None, .None)
+    let nearest = std.f32.MAX
+    for i in 0..all.len() {
+        let f = all[i].frame
+        if p.y > f.y + f.h {
+            let lower = if above is .Some(j) { f.y + f.h >= all[j].frame.y + all[j].frame.h - 0.5 } else { true }
+            if lower { above = .Some(i) }
+            continue
+        }
+        if p.y < f.y { continue }
+        let dx = std.f32.max(std.f32.max(f.x - p.x, p.x - (f.x + f.w)), 0.0)
+        if dx < nearest { nearest = dx; on = .Some(i) }
+    }
+    let .Some(i) = on else {
+        return if above is .Some(j) { .Some(spot(all[j], END, false)) } else { .Some(spot(all[0], 0, false)) }
+    }
+    let c = Texts.place_at(t, all[i].node, Texts.local(t, all[i].node, in_window))
+    .Some(spot(all[i], c.at, c.upper))
+}
+
+// Finding it again, and showing it
+
+/// Finds the ends again after the texts changed, and asks the texts to show what is selected. Answers the texts.
+/// Items that are still here are where they are now; the others moved as far as the first of these did, as items came
+/// or went before them.
+pub fn Across.refresh<W, T: Texts<W>>(mut me: Across<W>, t: T) -> Vec<Part> {
+    let a = me.area
+    if a == 0 || !Texts.alive(t, a) { me.clear(t); return [] }
+    let all = me.parts(t)
+    if me.whole && all.len() > 0 { me.from = .Some(spot(all[0], 0, false)); me.to = .Some(spot(all[all.len() - 1], END, false)) }
+    let here: Map<u64, Place> = Map.new()
+    for x in all { if x.item != 0 && !here.contains(x.place.key) { here.insert(x.place.key, x.place) } }
+    let m = Moved {}
+    if me.from is .Some(s) { look(here, s.place, mut m) }
+    if me.to is .Some(s) { look(here, s.place, mut m) }
+    for k in me.kept { look(here, k.place, mut m) }
+    if me.from is .Some(s) { me.from = .Some(found(here, m, s, all)) }
+    if me.to is .Some(s) { me.to = .Some(found(here, m, s, all)) }
+    for k in mut me.kept { k.place = now(here, m, k.place) }
+    me.show(t, all)
+    me.keep(t, all)
+    all
+}
+@derive(Copy) struct Moved { priv by: i64 = 0, priv parts: i32 = 0, priv found: bool = false }
+fn look(here: Map<u64, Place>, p: Place, mut m: Moved) {
+    if m.found || !is_item(p) { return }
+    let .Some(s) = here.lookup(p.key) else { return }
+    m = Moved { by: s.row - p.row, parts: s.part.to_i32() - p.part.to_i32(), found: true }
+}
+fn now(here: Map<u64, Place>, m: Moved, place: Place) -> Place {
+    let p = place
+    if p.row < 0 { return p }
+    if here.lookup(p.key) is .Some(s) { p.row = s.row; p.part = s.part }
+    else { if is_item(p) { p.row += m.by }; p.part = (p.part.to_i32() + m.parts).to_u32() }
+    p
+}
+/// A text that others came before or left is still the same node.
+fn found(here: Map<u64, Place>, m: Moved, s: Spot, all: [Part]) -> Spot {
+    let e = s
+    e.place = now(here, m, e.place)
+    for x in all { if x.node == e.node && x.place.key == e.place.key { e.place = x.place; e.at = std.num.min(e.at, x.units); break } }
+    e
+}
+/// Asks the texts that have a part, or had one, to show what they have now.
+fn Across.show<W, T: Texts<W>>(mut me: Across<W>, t: T, all: [Part]) {
+    let were = std.mem.take(mut me.shown)
+    for x in all {
+        let (a, b) = me.range(x.place, x.units)
+        let was = were.contains(x.node)
+        if a < b { me.shown.push(x.node) } else if !was { continue }
+        were.retain { r => r != x.node }
+        me.chose.push(Chose { node: x.node, from: a, to: b })
+    }
+    for r in were { if Texts.alive(t, r) { me.chose.push(Chose { node: r, from: 0, to: 0 }) } }
+}
+/// Keeps the words of the items the selection reaches, and forgets the others.
+fn Across.keep<W, T: Texts<W>>(mut me: Across<W>, t: T, all: [Part]) {
+    if me.whole || !me.any(t) { me.kept.clear(); return }
+    let .Some((lo, hi)) = me.ends() else { return }
+    let (a, b) = (Place { text: 0, ..lo.place }, Place { text: 0xFFFF_FFFF, ..hi.place })
+    let i: u64 = 0
+    while i < all.len() {
+        let end = i + 1
+        if all[i].item == 0 { i = end; continue }
+        while end < all.len() && all[end].item == all[i].item { end += 1 }
+        let p = all[i].place
+        if order(p, a) >= 0 && order(p, b) <= 0 {
+            let item = all[i].item
+            let o = Texts.box_in(t, item, Rect {}, me.area)
+            let k: Kept<W> = Kept { place: p, height: Texts.frame(t, item).h }
+            for j in i..end {
+                k.texts.push(Texts.said(t, all[j].node))
+                let f = all[j].frame
+                k.frames.push(Rect { x: f.x - o.x, y: f.y - o.y, w: f.w, h: f.h })
+            }
+            me.put(move k)
+        }
+        i = end
+    }
+    me.kept.retain { k => order(k.place, a) >= 0 && order(k.place, b) <= 0 }
+}
+fn Across.put<W>(mut me: Across<W>, move k: Kept<W>) {
+    let i: u64 = 0
+    while i < me.kept.len() && me.kept[i].place.key < k.place.key { i += 1 }
+    if i < me.kept.len() && me.kept[i].place.key == k.place.key { me.kept[i] = move k; return }
+    me.kept.push(move k)
+    let j = me.kept.len() - 1
+    while j > i { me.kept.swap(j - 1, j); j -= 1 }
+}
+
+/// Takes the selection away, and leaves the view.
+pub fn Across.clear<W, T: Texts<W>>(mut me: Across<W>, t: T) {
+    me.from = .None
+    me.to = .None
+    me.whole = false
+    me.kept.clear()
+    me.area = 0
+    me.goal = -1.0
+    for r in std.mem.take(mut me.shown) { if Texts.alive(t, r) { me.chose.push(Chose { node: r, from: 0, to: 0 }) } }
+}
+/// A selection in view `a`, the one there is if it is in that.
+pub fn Across.begin<W, T: Texts<W>>(mut me: Across<W>, t: T, a: u64) { if me.area != a { me.clear(t); me.area = a } }
+
+// Copy and Select All
+
+/// What Copy does: nothing, ask the list's app (5502 to `slot`), or put text on the clipboard.
+pub enum Copying { Nothing, All { slot: u32 }, Text { text: str } }
+
+/// What Copy takes: cells of a line apart by tabs, lines by line breaks, paragraphs by empty lines. The texts outside
+/// lists are a group for each part, and so is every item.
+pub fn Across.copied<W: std.Clone, T: Texts<W>>(mut me: Across<W>, t: T) -> str {
+    let all = me.refresh(t)
+    let groups: Vec<Kept<W>> = []
+    for k in me.kept { groups.push(k.clone()) }
+    let items = groups.len()
+    for x in all {
+        if x.item != 0 && !me.whole { continue }
+        let n = groups.len()
+        if n == items || groups[n - 1].place.part != x.place.part || groups[n - 1].place.row != x.place.row {
+            groups.push(Kept { place: x.place, height: if x.item != 0 { Texts.frame(t, x.item).h } else { 0.0 } })
+        }
+        let f = x.frame
+        if x.item != 0 { let o = Texts.box_in(t, x.item, Rect {}, me.area); f.x -= o.x; f.y -= o.y }
+        let last = groups.len() - 1
+        groups[last].texts.push(Texts.said(t, x.node))
+        groups[last].frames.push(f)
+    }
+    // In reading order, the same ones as they were.
+    let sorted = move groups
+    for g in 1..sorted.len() {
+        let i = g
+        while i > 0 && order(sorted[i - 1].place, sorted[i].place) > 0 { sorted.swap(i - 1, i); i -= 1 }
+    }
+    let out = ""
+    let (y, end, over): (f32, f32, f32) = (0.0, 0.0, 0.0) // where the last text is, and how much of its item is under it
+    let last: Option<u64> = .None
+    for gi in 0..sorted.len() {
+        for i in 0..sorted[gi].texts.len() {
+            // Outside lists a group may begin later than its part.
+            let p = sorted[gi].place
+            p.text += i.to_u32()
+            let (a, b) = me.range(p, Texts.length(t, sorted[gi].texts[i]))
+            if a >= b { continue }
+            let f = sorted[gi].frames[i]
+            let line = last == .Some(gi) && std.f32.abs(f.y - y) < 1.0
+            if last is .Some(l) {
+                let gap = if l == gi { f.y - end } else if sorted[l].place.part == sorted[gi].place.part && sorted[gi].place.row >= 0 { over + f.y } else { std.f32.MAX }
+                out.push(if line { "\t" } else if gap < 10.0 { "\n" } else { "\n\n" })
+            }
+            out.push(Texts.copied(t, sorted[gi].texts[i], a, b))
+            last = .Some(gi)
+            y = f.y
+            end = if line { std.f32.max(f.y + f.h, end) } else { f.y + f.h }
+            over = sorted[gi].height - end
+        }
+    }
+    out
+}
+/// Copy: after Select All in a list whose app copies all of it, that app is asked.
+pub fn Across.copying<W: std.Clone, T: Texts<W>>(mut me: Across<W>, t: T) -> Copying {
+    if !me.any(t) { return .Nothing }
+    let g = Texts.together(t, me.area)
+    if me.whole && g.copies { return .All { slot: g.whole } }
+    let s = me.copied(t)
+    if s.len() == 0 { .Nothing } else { .Text { text: s } }
+}
+/// Whether Copy, else Select All, can be had.
+pub fn Across.can<W, T: Texts<W>>(me: Across<W>, t: T, act: Act) -> bool {
+    if act == .Copy { me.any(t) } else { me.area != 0 && Texts.alive(t, me.area) }
+}
+/// Selects all the texts of the view.
+pub fn Across.select_all<W, T: Texts<W>>(mut me: Across<W>, t: T) {
+    let all = me.parts(t)
+    if all.len() == 0 { return }
+    me.from = .Some(spot(all[0], 0, false))
+    me.to = .Some(spot(all[all.len() - 1], END, false))
+    me.whole = Texts.together(t, me.area).copies
+    let _ = me.refresh(t)
+}
+/// Selects in one text alone, for assistive technology and a right click outside the selection.
+pub fn Across.select_text<W, T: Texts<W>>(mut me: Across<W>, t: T, n: u64, from: u32, to: u32) {
+    me.begin(t, area_of(t, n))
+    for x in me.parts(t) { if x.node == n { me.from = .Some(spot(x, from, false)); me.to = .Some(spot(x, to, false)) } }
+    me.whole = false
+    let _ = me.refresh(t)
+}
+/// Whether what text `n` has selected takes in place `at`: then a right click there keeps it.
+pub fn Across.covers<W, T: Texts<W>>(me: Across<W>, t: T, n: u64, at: u32) -> bool {
+    for x in me.parts(t) {
+        if x.node != n { continue }
+        let (a, b) = me.range(x.place, x.units)
+        if a < b && at >= a && at <= b { return true }
+    }
+    false
+}
+/// What a text view's texts have selected, as 6300 tells it to `group`.
+pub fn Across.told<W, T: Texts<W>>(me: Across<W>, t: T, group: u64) -> Vec<Told> {
+    let out: Vec<Told> = []
+    if !me.any(t) { return out }
+    for x in me.parts(t) {
+        let .Some(g) = Texts.tag(t, x.node) else { continue }
+        if group_of(t, x.node) != group { continue }
+        let (a, b) = me.range(x.place, x.units)
+        if a >= b { continue }
+        out.push(Told { block: g.block, start: g.start, from: Texts.copied_units(t, x.node, a), to: Texts.copied_units(t, x.node, b) })
+    }
+    out
+}
+
+/// A text or what holds texts changed. True when the host is to call `again` once the batch is applied.
+pub fn Across.changed<W>(mut me: Across<W>) -> bool {
+    if me.from is .None || me.asked { return false }
+    me.asked = true
+    true
+}
+pub fn Across.again<W, T: Texts<W>>(mut me: Across<W>, t: T) {
+    me.asked = false
+    if !(me.from is .None) { let _ = me.refresh(t) }
+}
+/// Takes the selection away: a press that is still held selects no further, and what lies under it is not pressed.
+/// True when the host is to stop the press' timer.
+pub fn Across.clear_selection<W, T: Texts<W>>(mut me: Across<W>, t: T) -> bool {
+    me.clear(t)
+    if !me.hold.down { return false }
+    me.hold = Hold { moved: true }
+    true
+}
+
+// Keys: Shift moves the end that moved last
+
+/// Vein's modifier bits (host/win/host.h).
+pub const M_SHIFT: u32 = 1
+pub const M_CTRL: u32 = 2
+pub const M_ALT: u32 = 4
+pub const M_WIN: u32 = 8
+/// A key as the selection hears it: the host makes these of Windows' virtual keys.
+@derive(Copy, Eq) pub enum Key { C, Insert, A, Left, Right, Up, Down, Home, End, Other }
+@derive(Copy, Eq) pub enum Act { Copy, SelectAll }
+/// What a key going down does: nothing here, Copy or Select All of who selects otherwise (the diff view), or ours.
+@derive(Copy, Eq) pub enum Keyed { No, Theirs { act: Act }, Copy, All, Extend }
+
+/// The rules for a key that the node with the focus did not take. `ours`: the selection is in this window and has a
+/// start; `theirs` answers whether who selects otherwise can do an act, asked for Ctrl+C, Ctrl+Insert and Ctrl+A only.
+pub fn keyed(key: Key, mods: u32, ours: bool, any: bool, theirs: (Act) -> bool) -> Keyed {
+    let copy = mods == M_CTRL && (key == .C || key == .Insert)
+    let all = mods == M_CTRL && key == .A
+    if copy || all {
+        let act: Act = if all { .SelectAll } else { .Copy }
+        if theirs(act) { return .Theirs { act } }
+    }
+    if !ours { return .No }
+    if copy { return if any { .Copy } else { .No } }
+    if all { return .All }
+    if mods & M_SHIFT == 0 || mods & (M_ALT | M_WIN) != 0 { return .No }
+    if key == .Left || key == .Right || key == .Up || key == .Down || key == .Home || key == .End { .Extend } else { .No }
+}
+
+/// What an extending key did: nothing here, or moved the end, with where the caret is to be seen now.
+@derive(Copy) pub enum Extended { No, Moved, Show { node: u64, at: Rect } }
+
+/// Moves the end that moved last: by a character, a word with Ctrl; Up and Down to the next line that is another,
+/// over the room between texts, to the very start or end with Ctrl; Home and End to those of the line, of all with Ctrl.
+pub fn Across.extend<W, T: Texts<W>>(mut me: Across<W>, t: T, key: Key, ctrl: bool, stops: (u64, Stop, u32) -> u32) -> Extended {
+    let all = me.refresh(t)
+    let .Some(to) = me.to else { return .No }
+    let .Some(i) = find(all, to.place) else { return .No }
+    let on = all[i]
+    let (first, last) = (all[0], all[all.len() - 1])
+    let next: Option<Spot> = .None
+    if key == .Up || key == .Down {
+        let forth = key == .Down
+        let c = me.caret_in(t, on, to)
+        if me.goal < 0.0 { me.goal = c.x }
+        if !ctrl {
+            let step = std.f32.max(c.h * 0.75, 4.0)
+            let (top, bottom) = (first.frame.y, last.frame.y + last.frame.h)
+            let by = if forth { step } else { -step }
+            let y = c.y + c.h / 2.0 + by
+            while next is .None && y > top - step && y < bottom + step {
+                let s = me.at(t, Texts.in_window(t, me.area, Point { x: me.goal, y }), all)
+                let .Some(s) = s else { break }
+                let .Some(j) = find(all, s.place) else { break }
+                let r = me.caret_in(t, all[j], s)
+                let middle = r.y + r.h / 2.0
+                if (if forth { middle > c.y + c.h } else { middle < c.y }) { next = .Some(s) }
+                y += by
+            }
+        }
+        if next is .None { next = .Some(if forth { spot(last, END, false) } else { spot(first, 0, false) }) }
+    } else {
+        me.goal = -1.0
+        if key == .Home || key == .End {
+            let end = key == .End
+            if ctrl { next = .Some(if end { spot(last, END, false) } else { spot(first, 0, false) }) }
+            else { let (a, b) = Texts.line_at(t, on.node, to.at, to.upper); next = .Some(spot(on, if end { b } else { a }, end)) }
+        } else {
+            // Forward is to the right where the text runs that way.
+            let ahead = (key == .Right) != Texts.runs_back(t, on.node)
+            let p = to.at
+            if (if ahead { p >= on.units } else { p == 0 }) {
+                if ahead && i + 1 < all.len() { next = .Some(spot(all[i + 1], 0, false)) } else if !ahead && i > 0 { next = .Some(spot(all[i - 1], END, false)) }
+            } else {
+                let how: Stop = if ctrl { if ahead { .NextWord } else { .PrevWord } } else if ahead { .Next } else { .Prev }
+                next = .Some(spot(on, stops(on.node, how, p), false))
+            }
+        }
+    }
+    let .Some(s) = next else { return .Moved }
+    me.to = .Some(s)
+    me.whole = false
+    let again = me.refresh(t)
+    let .Some(j) = find(again, s.place) else { return .Moved }
+    let r = Texts.caret_at(t, again[j].node, s.at, s.upper)
+    .Show { node: again[j].node, at: Rect { w: 2.0, ..r } }
+}
+fn Across.caret_in<W, T: Texts<W>>(me: Across<W>, t: T, p: Part, s: Spot) -> Rect {
+    Texts.box_in(t, p.node, Texts.caret_at(t, p.node, std.num.min(s.at, p.units), s.upper), me.area)
+}
+
+// The pointer
+
+/// The left button went down at `p` of text `n`: 1 click begins a selection there, with Shift it extends the one there
+/// is in the same view, 2 select a word, 3 the paragraph. False when `n` takes no part: then nothing is selected. The
+/// host first takes the keyboard from a node that can have it, and on true keeps the window and the views that scroll
+/// around `n` for the drag.
+pub fn Across.press<W, T: Texts<W>>(mut me: Across<W>, t: T, n: u64, p: Point, clicks: u32, shift: bool, stops: (u64, Stop, u32) -> u32) -> bool {
+    let a = area_of(t, n)
+    let start = Texts.in_window(t, n, p)
+    let more = shift && me.area == a && !(me.from is .None)
+    if !more { me.clear(t); me.area = a }
+    let all = me.parts(t)
+    let on: Option<Part> = .None
+    for x in all { if x.node == n { on = .Some(x) } }
+    let .Some(on) = on else { me.clear(t); return false }
+    let c = Texts.place_at(t, n, p)
+    let s = spot(on, c.at, c.upper)
+    me.hold = Hold { down: true, moved: more || clicks > 1, start, at: start, unit: if more || clicks == 0 { 1 } else { (clicks - 1) % 3 + 1 } }
+    me.whole = false
+    me.goal = -1.0
+    if more && me.from is .Some(f) { me.hold.first = f; me.hold.last = f; me.to = .Some(s) }
+    else {
+        let (x, y) = spread(me.hold.unit, s, s, n, stops)
+        me.hold.first = x
+        me.hold.last = y
+        me.from = .Some(x)
+        me.to = .Some(y)
+    }
+    let _ = me.refresh(t)
+    true
+}
+/// Both ends to those of the word or the paragraph they are in.
+fn spread(unit: u32, a: Spot, b: Spot, n: u64, stops: (u64, Stop, u32) -> u32) -> (Spot, Spot) {
+    if unit == 1 { return (a, b) }
+    let (x, y) = (a, b)
+    x.at = stops(n, if unit == 2 { .WordStart } else { .ParagraphStart }, a.at)
+    y.at = stops(n, if unit == 2 { .WordEnd } else { .ParagraphEnd }, b.at)
+    x.upper = false
+    y.upper = false
+    (x, y)
+}
+/// The pointer moved to `p` of the window while the press is held. True when it has begun to drag: the host then pulls
+/// on what scrolls every 30 ms while the press is held.
+pub fn Across.moves<W, T: Texts<W>>(mut me: Across<W>, t: T, p: Point, stops: (u64, Stop, u32) -> u32) -> bool {
+    me.hold.at = p
+    let (dx, dy) = (p.x - me.hold.start.x, p.y - me.hold.start.y)
+    if !me.hold.moved && dx * dx + dy * dy < 9.0 { return false }
+    me.hold.moved = true
+    me.reach(t, stops)
+    true
+}
+/// The selection goes to where the pointer is, by the unit of the press, never taking less than the press took first.
+pub fn Across.reach<W, T: Texts<W>>(mut me: Across<W>, t: T, stops: (u64, Stop, u32) -> u32) {
+    let all = me.parts(t)
+    let .Some(s) = me.at(t, me.hold.at, all) else { return }
+    // The press' own ends move with their texts, as those of the selection do.
+    if me.from is .Some(f) {
+        if me.hold.first.node == f.node { me.hold.first.place = f.place }
+        if me.hold.last.node == f.node { me.hold.last.place = f.place }
+    }
+    let (a, b) = if find(all, s.place) is .Some(i) { spread(me.hold.unit, s, s, all[i].node, stops) } else { (s, s) }
+    if before(a, me.hold.first) { me.from = .Some(me.hold.last); me.to = .Some(a) }
+    else { me.from = .Some(me.hold.first); me.to = .Some(if before(b, me.hold.last) { me.hold.last } else { b }) }
+    me.whole = false
+    let _ = me.refresh(t)
+}
+fn before(x: Spot, y: Spot) -> bool { let o = order(x.place, y.place); o < 0 || (o == 0 && x.at < y.at) }
+/// The press is let go. True when it had dragged or taken more than characters: then the host tells the text views
+/// that show a part (6300), as the press is over.
+pub fn Across.lift<W>(mut me: Across<W>) -> bool {
+    let told = me.hold.moved
+    me.hold.down = false
+    told
+}
+/// How far to scroll a view, one way, while the pointer is `at` outside of its seen stretch from `from` of `size`
+/// points: 0 inside.
+pub fn pull_by(at: f32, from: f32, size: f32) -> f32 {
+    let by = if at < from { at - from } else if at > from + size { at - from - size } else { 0.0 }
+    if by == 0.0 { return 0.0 }
+    std.f32.clamp(by * 0.3, -60.0, 60.0) + (if by < 0.0 { -1.0 } else { 1.0 })
+}
+
+// Links
+
+/// Where a link goes: what is before its first line break; a title may follow that.
+pub fn goes_to(link: str) -> str { let i = try { link.find("\n")? } catch { std.NotFound { .. } => link.len() }; link[0..i].clone() }
+/// A link as the pointer shows it: its title over it, a long one cut in the middle, its scheme and host whole. Lengths
+/// are in UTF-16 units, as Windows counts them; a cut does not split a character.
+pub fn where_to(link: str) -> str {
+    let url = goes_to(link)
+    let title: str = if url.len() < link.len() { link[url.len() + 1..link.len()].clone() } else { "" }
+    let ul = units(url)
+    if ul > 72 {
+        let scheme = try { url.find("://")? } catch { std.NotFound { .. } => url.len() }
+        let host_end = if scheme == url.len() { 0 } else { try { url.find_from("/", scheme + 3)? } catch { std.NotFound { .. } => url.len() } }
+        let keep = std.num.max(units(url[0..host_end]), 40)
+        if keep + 24 < ul { url = "${url[0..byte_at(url, keep, false)]}\u{2026}${url[byte_at(url, ul - 24, true)..url.len()]}" }
+    }
+    if title.len() == 0 { url } else { "$title\n$url" }
+}
+/// UTF-16 units of a text.
+fn units(s: str) -> u64 {
+    let n: u64 = 0
+    for c in s.chars() { n += if c >= 0x10000 { 2 } else { 1 } }
+    n
+}
+/// The byte where `u` UTF-16 units of `s` end: before a character they end in the middle of, or after it with `up`.
+fn byte_at(s: str, u: u64, up: bool) -> u64 {
+    let (i, n): (u64, u64) = (0, 0)
+    while i < s.len() && n < u {
+        let d = std.text.decode_char(s, i)
+        let w: u64 = if d.c >= 0x10000 { 2 } else { 1 }
+        if n + w > u && !up { break }
+        n += w
+        i += d.len
+    }
+    i
+}
