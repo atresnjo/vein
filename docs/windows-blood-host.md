@@ -650,7 +650,8 @@ pub fn drag(me: win.IUnknown, p: host.Point) needs { host.win.All, std.Unsafe } 
   both as `win.Strong`, and the editor's state only the plain interface, or the two would hold each other for good.
 - **Someone in Blood wants to derive while `Editor` is still C++:** the same interface and the same functions, in the part's `flat.cpp`,
   over a `struct BloodEditor final : Editor` that calls an `EditorCalls`. When `Editor` moves, that goes, and `host.C.VeinEditorDrag(e, p)`
-  becomes `edit.drag(e, p)`. `BloodSpeaks` in `host/win/core/flat_access.cpp` is one of these.
+  becomes `edit.drag(e, p)`. `BloodSpeaks` and `BloodWords` in `host/win/core/flat_access.cpp` were such, until
+  access/speakers.blood and words.blood asked the objects themselves.
 
 When the last C++ that derives from it is gone, the header, the exports and `Asked` go.
 
