@@ -59,7 +59,7 @@ tools/windows/cc -Ihost/win -fsyntax-only host/win/text/text.cpp    # one file; 
 
 Every `.cpp` in `host/win/*/` is compiled into the app. A file names the libraries it needs
 (`#pragma comment(lib, "d2d1.lib")`), so there is no list to edit. What only some apps use lies in
-`host/win/PART/use/NAME.cpp` and is linked when the app names `NAME` in `USES`.
+`host/win/PART/use/NAME.cpp`, with more of it in `NAME_….cpp`, and is linked when the app names `NAME` in `USES`.
 
 ## Folders
 
@@ -82,7 +82,7 @@ Every `.cpp` in `host/win/*/` is compiled into the app. A file names the librari
 | `host/win/draw/` | `draw.h`: paths, pens, gradients, recordings of what a node draws, words; `canvas.cpp`, `pictures.cpp`, `glyph.cpp`: canvases; `looks.h`: what decorates a box; `filter.cpp`: filters and backdrops; `hlsl.h`, `shader.h`: the apps' shaders; `effect.h`: shaders over nodes, windows, and what comes and goes; `plot.cpp`: charts; `shade.blood`: the fields of color pickers |
 | `host/win/desktop/` | `desktop.h`: the app among others: one copy, the taskbar, the notification area, the registry, icons |
 | `host/win/drop/` | `clipboard.h`: the clipboard and what a drag carries, in every format; `drag.h`: drops, and dragging out |
-| `host/win/media/` | `media.h`: media views by their key, addresses, what the user allows, pictures loaded in the background; `sound.blood`: short sounds and the voice; `mobile.blood`: "not supported"; `use/`: web, video, map, camera, recorder, dictation, the place |
+| `host/win/media/` | `media.blood`: media views by their key, addresses, what the user allows, pictures loaded in the background; `media.h`: what speech and location need of it as long as they are C++; `sound.blood`: short sounds and the voice; `mobile.blood`: "not supported"; `use/`: web, video, map, camera, recorder, dictation, the place |
 | `host/win/motion/` | `motion.h`: curves, springs, a number on its way (`clock.blood`), exits, scroll views by their id, drags that are followed |
 | `host/win/controls/` | In Blood: `look.blood` and `paint.blood`, Windows 11's look (colors, shapes, words, glyphs), for every part that draws one; `control.blood`: what all controls do alike; `button.blood`, `menus.blood`: buttons, and menus at a control; `flyout.blood`: a panel beside a control; `entry.blood`: a line that is typed in, inside a control |
 | `host/win/nav/` | In Blood: `room.blood`, what pages, tabs and columns share; `stack.blood`, `tabs.blood`, `split.blood`, `toolbar.blood` |
@@ -375,7 +375,7 @@ What other parts build on:
   and `drawSaid` are a line of words. A new look of a box goes in `Looks`: one decoration for all of them, so that they keep their order.
 - **Formulas** draw letters by their names in the font, STIX Two Math. Windows does not have it: the app brings it in its `fonts` folder.
 
-**Shaders** are written in Metal's language. `hlsl.cpp` makes HLSL of them, word by word, and `d3dcompiler_47.dll`, which is part of Windows,
+**Shaders** are written in Metal's language. `hlsl.blood` makes HLSL of them, word by word, and `d3dcompiler_47.dll`, which is part of Windows,
 compiles that on another thread the first time. Lines keep their numbers, so what the log says about a shader is about the app's own source.
 Each one is an effect of Direct2D. Not translated: templates, `auto`, textures and samplers of its own, and pointers other than to its
 numbers. One that does not compile draws nothing, and what it lies over shows as it is.
@@ -610,8 +610,8 @@ What other parts need to know:
 
 - Editions of Windows without media (N) lack Media Foundation: ask `media::ready()` before calling it, and say `NO_MEDIA`.
 - `keyTo` (`host.h`) is for a view with a window of its own that gets keys: the app's commands hear them first.
-- Fingers and pens on a web page are the page's, from the first touch to the last, so that it can be pinched and hears of touches: `web.cpp`
-  takes them in `hooks().hand`, before `touch/` does. When WebView2 does not take one, it comes as a wheel (`rolls`).
+- Fingers and pens on a web page are the page's, from the first touch to the last, so that it can be pinched and hears of touches:
+  `web_input.blood` takes them in `hooks().hand`, before `touch/` does. When WebView2 does not take one, it comes as a wheel (`rolls`).
 - A map drags (`drags`) and is pinched (`Node::pinch`) by itself; of a video only the time does, and all of its floating window.
 - The display stays on during a video by itself (`PowerSetRequest`).
 - Whoever ran `tools/windows/setup` before WebView2 was a part of it runs it again.
