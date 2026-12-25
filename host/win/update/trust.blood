@@ -51,3 +51,130 @@ pub fn publisher(s: Signer) -> Option<str> {
     if s.trust != .Trusted { return .None }
     .Some(if s.cert.firm != "" { s.cert.firm.clone() } else { s.cert.name.clone() })
 }
+
+// ---- What Windows says of a program
+
+/// Whether the program at `path` may take the place of this one; see `by_our_maker`.
+pub fn ours(path: [u16]) -> bool needs { host.win.All, std.Unsafe } {
+    let theirs = signer_of(path)
+    by_our_maker(theirs, signer_of(program()[..]))
+}
+
+/// Who signed the program at `path`. Windows is asked whether a certificate was taken back, all the way up, and asked again
+/// without that when nobody could say.
+pub fn signer_of(path: [u16]) -> Signer needs { host.win.All, std.Unsafe } {
+    let at = long_units(path)
+    let first = verify(at[..], true)
+    let last = if ask_again(first.e) { verify(at[..], false) } else { first }
+    let found: Option<Cert> = match last.names { .Read(c) => .Some(c.clone()), _ => .None }
+    let who = judged(last.e, last.why, found)
+    if who.trust == .Refused && !unsigned(last.e) {
+        let program = std.utf16.utf16_to_utf8_lossy(name_units(path))
+        if last.names is .Lossy { host.log("the names in the signature of $program cannot be read as they are") }
+        host.log("the signature of $program does not hold: ${host.C.VeinFailureWords(last.e).rest()}")
+    }
+    who
+}
+
+/// What `judged` takes as a signature that is missing, and logs nothing of.
+fn unsigned(e: u32) -> bool { e == NO_SIGNATURE || e == SUBJECT_FORM_UNKNOWN || e == PROVIDER_UNKNOWN }
+
+/// The names in the certificate of a signature Windows trusts.
+enum Names { Missing, Lossy, Read(Cert) }
+struct Checked { e: u32, why: u32, names: Names }
+
+/// `INVALID_HANDLE_VALUE`: Windows asks nobody.
+const NOBODY: win.HWND = win.HWND { raw: 0xffff_ffff_ffff_ffff }
+
+/// One check by WinVerifyTrust. `path` ends with a zero.
+fn verify(path: [u16], revoked: bool) -> Checked needs { host.win.All, std.Unsafe } {
+    let at = win.cells(path)
+    defer at.release()
+    let file = win.cell(win.WINTRUST_FILE_INFO { cbStruct: win.size_WINTRUST_FILE_INFO, pcwszFilePath: at.at() })
+    defer file.release()
+    let data = win.cell(win.WINTRUST_DATA {
+        cbStruct: win.size_WINTRUST_DATA,
+        dwUIChoice: win.WTD_UI_NONE,
+        fdwRevocationChecks: if revoked { win.WTD_REVOKE_WHOLECHAIN } else { win.WTD_REVOKE_NONE },
+        dwUnionChoice: win.WTD_CHOICE_FILE,
+        pFile: file.at(),
+        dwStateAction: win.WTD_STATEACTION_VERIFY,
+        dwProvFlags: win.WTD_DISABLE_MD2_MD4 | (if revoked { win.WTD_REVOCATION_CHECK_CHAIN_EXCLUDE_ROOT } else { win.WTD_REVOCATION_CHECK_NONE }),
+    })
+    defer data.release()
+    let how = host.C.VeinTrustAction()
+    let e = win.unsigned(win.WinVerifyTrust(NOBODY, how, data.at()))
+    let why = win.Rt.GetLastError()
+    let names = if e == 0 { names_in(data.get().hWVTStateData) } else { Names.Missing }
+    let closing = data.get()
+    closing.dwStateAction = win.WTD_STATEACTION_CLOSE
+    win.set_at(data.at(), closing)
+    let _ = win.WinVerifyTrust(NOBODY, how, data.at())
+    Checked { e, why, names: move names }
+}
+
+fn names_in(state: win.HANDLE) -> Names needs { host.win.All, std.Unsafe } {
+    let data = win.WTHelperProvDataFromStateData(state)
+    let signer = if data == 0 { 0u64 } else { win.WTHelperGetProvSignerFromChain(data, 0, 0, 0) }
+    let cert = if signer == 0 { 0u64 } else { win.WTHelperGetProvCertFromChain(signer, 0) }
+    if cert == 0 { return .Missing }
+    let context = win.get_at<win.CRYPT_PROVIDER_CERT>(cert).pCert
+    if context == 0 { return .Missing }
+    let (.Some(name), .Some(firm), .Some(country)) = (name_in(context, "2.5.4.3"), name_in(context, "2.5.4.10"), name_in(context, "2.5.4.6")) else { return .Lossy }
+    .Read(Cert { name: move name, firm: move firm, country: move country })
+}
+
+/// One name of the subject, by the object identifier of its kind; nothing when it is not text without a loss.
+/// `c` is the address of the certificate's `CERT_CONTEXT`.
+fn name_in(c: u64, oid: str) -> Option<str> needs { host.win.All, std.Unsafe } {
+    let which = std.bytes.of_str(oid)
+    which.push(0u8)
+    let kind = win.cells_of_bytes(which[..])
+    defer kind.release()
+    let n = win.CertGetNameStringW(c, win.CERT_NAME_ATTR_TYPE, 0, kind.at(), 0, 0)
+    let room = win.Rt.calloc(n.to_u64() + 1, 2)
+    defer win.Rt.free(room)
+    let _ = win.CertGetNameStringW(c, win.CERT_NAME_ATTR_TYPE, 0, kind.at(), room, n)
+    exact(win.units_at(room, n.to_u64())[..])
+}
+
+/// The path of this program, as Windows has it.
+fn program() -> Vec<u16> needs { host.win.All, std.Unsafe } {
+    let size: u32 = 260
+    loop {
+        let room = Vec.filled(size.to_u64(), 0u16)
+        let n = win.GetModuleFileNameW(win.HMODULE { raw: 0 }, mut room, size)
+        if n < size { room.truncate(n.to_u64()); return room }
+        size *= 2
+    }
+}
+
+/// A text Windows wrote, without the zeros at its end; nothing when it cannot be turned into text without a loss, as
+/// half of a pair of surrogates.
+pub fn exact(units: [u16]) -> Option<str> {
+    let n = units.len()
+    while n > 0 && units[n - 1] == 0 { n -= 1 }
+    try { .Some(std.utf16.utf16_to_utf8_strict(units[0..n])?) } catch { std.Malformed { .. } => .None }
+}
+
+/// The path with `\\?\` before it when it is too long without, `\\?\UNC\` for a server's, as `sys::longPath`; with a zero at
+/// the end. In UTF-16 as it came, so that no other file is looked at.
+pub fn long_units(p: [u16]) -> Vec<u16> {
+    let stroke: u16 = 92
+    let out: Vec<u16> = Vec.new()
+    let from: u64 = 0
+    if p.len() >= 248 && !(p.len() >= 4 && p[0] == stroke && p[1] == stroke && p[2] == 63 && p[3] == stroke) {
+        for u in [stroke, stroke, 63, stroke] { out.push(u) }
+        if p[0] == stroke && p[1] == stroke { for u in [85u16, 78, 67] { out.push(u) }; from = 1 }
+    }
+    for i in from..p.len() { out.push(p[i]) }
+    out.push(0)
+    out
+}
+
+/// The last part of a path, as `sys::nameOf`.
+pub fn name_units(p: [u16]) -> [u16] {
+    let i = p.len()
+    while i > 0 && p[i - 1] != 92 && p[i - 1] != 47 { i -= 1 }
+    p[i..p.len()]
+}

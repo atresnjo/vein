@@ -21,9 +21,9 @@ package on NuGet; they are under the BSD license. Whoever ran `setup` before tha
 ## Compiling C++
 
 ```sh
-tools/windows/cc -fsyntax-only host/win/text/fonts.cpp            # is it right? ARM64
-tools/windows/cc --x64 -fsyntax-only host/win/text/fonts.cpp      # and for x64
-tools/windows/cc -c host/win/text/fonts.cpp -o /tmp/fonts.obj      # an object
+tools/windows/cc -fsyntax-only host/win/text/layout.cpp           # is it right? ARM64
+tools/windows/cc --x64 -fsyntax-only host/win/text/layout.cpp     # and for x64
+tools/windows/cc -c host/win/text/layout.cpp -o /tmp/layout.obj     # an object
 ```
 
 `cc` is clang with the flags the build uses, and passes on whatever else you give it:
@@ -35,7 +35,7 @@ tools/windows/cc -c host/win/text/fonts.cpp -o /tmp/fonts.obj      # an object
 - **Libraries are named in the file that needs them**, so there is no list to edit:
   `#pragma comment(lib, "dwrite.lib")`. Files that use C++/WinRT name `windowsapp.lib`.
 - `mf.dll`, `mfplat.dll` and `mfreadwrite.dll`, which some editions of Windows lack, are loaded when something in them is
-  called first. Ask `media::ready()` (`host/win/media/media.h`) before.
+  called first. Ask `ready()` of `host/win/media/media.blood` before.
 - The C++ library goes into the `.exe`; the C library comes with Windows. Nothing has to be installed beside an app.
 - The Mac's disk does not tell `Windows.h` from `windows.h`. Write names in small letters all the same.
 - `x64` code runs on ARM64 Windows as well, but ask for the architecture at compile time with `_M_ARM64` and `_M_X64`,
@@ -57,7 +57,8 @@ Gallery/
 ```
 
 - **The host**: every `.cpp` in `host/win` and one folder below is compiled; for apps that name them in `USES` also
-  `host/win/*/use/NAME.cpp`, and the app's own `native/win/*.cpp`. `host` and `host/win` are on the include path. Files
+  `host/win/*/use/NAME.cpp` and `NAME_….cpp`, and the app's own `native/win/*.cpp`. `host` and `host/win` are on the include
+  path. Files
   register themselves with a static constructor, as `VEIN_LOAD` does; the linker keeps those.
 - **What the host has to have**: `wWinMain`, and what Blood calls: `vein_host_measure`, `vein_host_measure_words`,
   `vein_host_measure_base`, `vein_host_measure_native`, `vein_host_stand`, `vein_host_place` and `vein_host_font`, as in

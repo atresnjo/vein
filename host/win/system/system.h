@@ -134,9 +134,6 @@ Stop claim(const char *name, std::function<void()> gone);
 /// Events that wait for a view to listen, at most 16: the one that launched the app comes before there is a view.
 void onMail(const char *name);
 void mail(const char *name, std::string body);
-/// The documents opened last, the newest first, as the app keeps them. For the main thread. files_recent.cpp
-const std::vector<std::string> &recentFiles();
-void forgetRecentFiles();
 
 // ---- Files. files.cpp
 

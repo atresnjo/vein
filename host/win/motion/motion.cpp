@@ -161,10 +161,7 @@ bool Moves::step(double ms, bool reduced) {
         const Point by{std::exchange(to.pose.x, 0.f), std::exchange(to.pose.y, 0.f)};
         n.rests = product(product(poseMatrix(to.pose, room), poseMatrix(n.pose, room)), byPoints(by.x, by.y));
     } else n.rests.reset();
-    if (drive && veils) {
-        const double at = drive->inputAt(t);
-        if (std::isfinite(at)) tellBackdrop(n, clear == full ? 1.f : float(1 - std::clamp((at - full) / (clear - full), 0.0, 1.0)));
-    }
+    if (float share; drive && veils && drive->backdrop(t, full, clear, share)) tellBackdrop(n, share);
     if (old.image && old.left(ms) <= 0) { old = {}; decorates(); }
     if (!hiddenAway(n)) n.redraw();
     const double over = left(ms);
@@ -501,7 +498,7 @@ static void letGo(Node &n) {
         giveUp(*m);
         m->asks = false;
         m->settles = 0;
-        if (m->drive && m->drive->source != BY_TIME) { m->drive->deaf = true; if (m->drive->follow) std::exchange(m->drive->follow, nullptr)(); }
+        if (m->drive && m->drive->source != BY_TIME) { m->drive->deaf = true; m->drive->halt(); }
     }
     for (Node *c : n.children) letGo(*c);
     if (Node *in = n.inside(); in && in != &n) letGo(*in);

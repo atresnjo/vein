@@ -2,6 +2,10 @@
 #pragma once
 #include "system.h"
 
+/// The share sheet, one at a time: another takes its place. `over` is NULL for the window the user is in. `fields` are a text, a link,
+/// a title and a list of whole paths; `request` hears how it ended. dialogs_share.blood
+extern "C" void VeinShareSheet(HWND over, uint32_t request, const uint8_t *fields, uint64_t size);
+
 namespace vein::sys {
 
 /// Runs `show` on a thread of its own with a COM apartment, so that the app goes on while the dialog waits. Dialogs that hold
@@ -21,11 +25,6 @@ void closeColors();
 /// The font panel, in the same way. A size of 0 says that the user closed it.
 void openFonts(const std::string &family, float size, std::function<void(const std::string &family, float size)> to);
 void closeFonts();
-
-/// The share sheet, one at a time: another takes its place. `end` hears an `Outcome` with the name of what the user shared
-/// with, or with why it failed. `over` is NULL for the window the user is in.
-struct Sharing { std::string text, link, title; std::vector<std::wstring> files; };
-void share(HWND over, Sharing what, std::function<void(int32_t status, const std::string &words)> end);
 
 /// Prints a file, or the window the user is in for an empty path, after asking how. Answers `request`.
 void print(uint32_t request, const std::string &path);

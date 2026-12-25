@@ -1,7 +1,7 @@
 /// The cookies of the app's requests, kept as RFC 6265 and its successor want it: what a server may set, which go along
 /// with a request and in which order, which are let go, and how those with an end that lies ahead are written down
-/// between starts. Which domains are public (`co.uk`) is Windows' to say, and sealing the file for the user too.
-/// `system/cookies.cpp` does all of it until it is gone.
+/// between starts. Which domains are public (`co.uk`) is Windows' to say, and sealing the file for the user too. WinHTTP
+/// forgets its own cookies with the session, so it has none: `system/http.cpp` asks here, from any thread.
 namespace host.win.system.cookies
 
 pub const LONGEST: u64 = 4096         // bytes of a cookie's name and value
@@ -355,4 +355,203 @@ fn text(b: [u8], mut at: u64) -> str {
     let s = std.text.from_utf8_lossy(b[at..at + n])
     at += (n + 3) / 4 * 4
     s
+}
+
+// With Windows: one jar for the app, which WinHTTP's threads share
+
+/// A cookie as the jar holds it.
+@derive(Copy) struct Kept { name: win.Text, value: win.Text, domain: win.Text, path: win.Text, ends: i64, made: u64, used: u64, secure: bool, host_only: bool }
+/// `unread`: there is a file, and it could not be read: it stays.
+@derive(Copy) struct Held { all: win.List<Kept>, last: u64, loaded: bool, unread: bool }
+const HELD: win.Fixed<Held> = win.fixed("host.win.system.cookies.held")
+const TURN: win.Lock = win.lock("host.win.system.cookies.turn")
+/// Whether something waits to be written, which the second lock guards; the third is for writing.
+const CHANGED: win.Fixed<bool> = win.fixed("host.win.system.cookies.changed")
+const CHANGING: win.Lock = win.lock("host.win.system.cookies.changing")
+const WRITING: win.Lock = win.lock("host.win.system.cookies.writing")
+
+pub fn load() needs { host.win.All, std.Unsafe } {
+    // The last ones, which nobody wrote yet.
+    host.at_end({ => save() })
+}
+
+/// The headers with the cookies the app has for `to`. Any thread.
+pub fn with(headers: [host.win.system.http.Header], to: host.win.system.address.Address) -> Vec<host.win.system.http.Header> needs { host.win.All, std.Unsafe } {
+    TURN.with({ => lent(headers, to) })
+}
+/// Keeps those that an answer of `from` sets. Any thread.
+pub fn take(request: win.HINTERNET, from: host.win.system.address.Address) needs { host.win.All, std.Unsafe } {
+    let set: Vec<Cookie> = []
+    let index = 0u32
+    loop {
+        let .Some((line, at)) = set_cookie(request, index) else { break } // there are no more
+        let domain = public_asked(line, from)
+        if read(line, from, today(), domain.len() > 0 && public(domain)) is .Some(c) { set.push(c) }
+        index = if at > index { at } else { index + 1 }
+    }
+    if set.len() == 0 { return }
+    if TURN.with({ => taken(set[..], from.secure) }) { save_soon() }
+}
+
+/// Under `TURN`.
+fn lent(headers: [host.win.system.http.Header], to: host.win.system.address.Address) -> Vec<host.win.system.http.Header> needs { host.win.All, std.Unsafe } {
+    before()
+    let j = opened()
+    let out = j.with(headers, to, today())
+    // Only which were asked for last changed.
+    let all = HELD.get().all
+    for i in 0..j.all.len() {
+        let used = j.all[i].used
+        if all.get(i).used != used { all.edit(i, { mut k => k.used = used }) }
+    }
+    let last = j.last
+    HELD.edit({ mut h => h.last = last })
+    out
+}
+/// Under `TURN`. Whether one that stays between starts came or went.
+fn taken(set: [Cookie], secure: bool) -> bool needs { host.win.All, std.Unsafe } {
+    before()
+    let j = opened()
+    let keeps = j.take(set, secure, today())
+    closed(j)
+    keeps
+}
+
+/// The jar as it is held. Under `TURN`.
+fn opened() -> Jar needs { host.win.All, std.Unsafe } {
+    let h = HELD.get()
+    let j = Jar { all: Vec.with_capacity(h.all.len()), last: h.last }
+    for i in 0..h.all.len() {
+        let k = h.all.get(i)
+        j.all.push(Cookie { name: k.name.get(), value: k.value.get(), domain: k.domain.get(), path: k.path.get(), ends: k.ends, made: k.made, used: k.used, secure: k.secure, host_only: k.host_only })
+    }
+    j
+}
+/// Holds `j` in place of what was held. Under `TURN`.
+fn closed(j: Jar) needs { host.win.All, std.Unsafe } {
+    let all: win.List<Kept> = win.List.new()
+    for c in j.all {
+        all.push(Kept { name: win.kept(c.name), value: win.kept(c.value), domain: win.kept(c.domain), path: win.kept(c.path), ends: c.ends, made: c.made, used: c.used, secure: c.secure, host_only: c.host_only })
+    }
+    let last = j.last
+    HELD.edit({ mut h => h.all = all; h.last = last })
+}
+
+/// Seconds since 1970.
+fn today() -> i64 needs { host.win.All, std.Unsafe } {
+    let t = win.FILETIME {}
+    win.GetSystemTimeAsFileTime(mut t)
+    ((t.dwHighDateTime.to_u64() << 32 | t.dwLowDateTime.to_u64()).to_i64() - 116444736000000000) / 10000000
+}
+
+/// The `Set-Cookie` line of that index and the index of the next; nothing when there is none.
+fn set_cookie(request: win.HINTERNET, index: u32) -> Option<(str, u32)> needs { host.win.All, std.Unsafe } {
+    let first = header(request, index, 2048)
+    if first.ok { return .Some((first.text, first.next)) }
+    if !first.more { return .None }
+    let again = header(request, index, first.size + 2)
+    if again.ok { .Some((again.text, again.next)) } else { .None }
+}
+/// What `WinHttpQueryHeaders` gave: whether it did, the text, its size in bytes, and the index of the next; `more` when
+/// the text needs more room than it had, `size` then.
+struct Header { ok: bool, more: bool, text: str, size: u32, next: u32 }
+fn header(request: win.HINTERNET, index: u32, room: u32) -> Header needs { host.win.All, std.Unsafe } {
+    let units = win.Rt.calloc(room.to_u64() / 2 + 1, 2)
+    defer win.Rt.free(units)
+    let size = room
+    let at = win.cell(index)
+    defer at.release()
+    let ok = win.WinHttpQueryHeaders(request, win.WINHTTP_QUERY_SET_COOKIE, win.no_text(), units, mut size, at.at()) != 0
+    let more = !ok && win.Rt.GetLastError() == win.ERROR_INSUFFICIENT_BUFFER
+    Header { ok, more, text: if ok { win.text_of(units, size.to_u64() / 2) } else { "" }, size, next: at.get() }
+}
+
+/// Whether anybody may have a name under `domain`, such as `co.uk`: a cookie for all of it would go to strangers.
+/// Windows has the list.
+fn public(domain: str) -> bool needs { host.win.All, std.Unsafe } {
+    if !domain.contains(".") { return true }
+    let uri = win.none<win.IUri>()
+    let hr = win.CreateUri(win.w("http://$domain/"), win.Uri_CREATE_CANONICALIZE, 0, mut uri)
+    defer uri.release()
+    if hr < 0 { return true }
+    let own: u64 = 0
+    let none = uri.it().GetDomain(mut own) != win.S_OK || win.text(own).len() == 0
+    win.SysFreeString(own)
+    none
+}
+
+// Between starts
+
+/// The cookies of before, the first time. Under `TURN`.
+fn before() needs { host.win.All, std.Unsafe } {
+    if HELD.get().loaded { return }
+    HELD.edit({ mut h => h.loaded = true })
+    let path = kept_at()
+    let .Some(file) = host.win.system.files.read(path) else {
+        let there = win.GetFileAttributesW(win.w(host.win.system.files.long_path(path))) != win.INVALID_FILE_ATTRIBUTES
+        HELD.edit({ mut h => h.unread = there })
+        return
+    }
+    // Of another user or another computer they are nobody's, and begin anew.
+    let open = host.C.VeinUnsealed(file[..])
+    if !open.has() { host.log("the cookies of before cannot be read"); return }
+    closed(Jar.from(open.bytes()[..], today()))
+}
+fn kept_at() -> str needs { host.win.All, std.Unsafe } {
+    let folder = host.data_folder()
+    if folder.len() > 0 && !folder.ends_with("\\") { "$folder\\cookies.sealed" } else { "${folder}cookies.sealed" }
+}
+/// Any thread. The last one to write has the newest.
+fn save() needs { host.win.All, std.Unsafe } { WRITING.with({ => written() }) }
+/// Under `WRITING`.
+fn written() needs { host.win.All, std.Unsafe } {
+    if !CHANGING.with({ => CHANGED.edit({ mut c => swapped(mut c, false) }) }) { return }
+    let .Some(open) = TURN.with({ => kept() }) else { return }
+    let sealed = host.C.VeinSealed(open[..])
+    let (ok, bytes) = (sealed.has(), sealed.bytes())
+    let _ = host.C.VeinMakeFolder(host.of(host.data_folder()))
+    if ok && host.C.VeinWriteFile(host.of(kept_at()), bytes[..]) { return }
+    let e = win.Rt.GetLastError()
+    host.log("the cookies could not be kept: ${host.C.VeinFailureWords(e).rest()}")
+}
+/// What is written down, none while the file of before stays. Under `TURN`.
+fn kept() -> Option<Vec<u8>> needs { host.win.All, std.Unsafe } {
+    if HELD.get().unread { return .None }
+    .Some(opened().kept())
+}
+/// Several answers in a row are written once.
+fn save_soon() needs { host.win.All, std.Unsafe } {
+    if CHANGING.with({ => CHANGED.edit({ mut c => swapped(mut c, true) }) }) { return }
+    host.later(0u32, { _ => saving() })
+}
+fn saving() needs { host.win.All, std.Unsafe } { let _ = host.after(1.0, 0u32, { _ => to_disk() }) }
+fn to_disk() needs { host.win.All, std.Unsafe } { host.C.VeinDisk({ _ => save() }, 0) }
+fn swapped(mut b: bool, now: bool) -> bool { let was = b; b = now; was }
+
+// What `system/http.h` calls
+
+@export("VeinWithCookies") pub fn c_with(headers: u64, size: u64, name: u64, name_length: u64, path: u64, path_length: u64, secure: bool, out: u64) {
+    provide { std.Unsafe } { provide { host.win.All } { with_pairs(headers, size, server(name, name_length, path, path_length, secure), host.OutText { raw: out }) } }
+}
+@export("VeinTakeCookies") pub fn c_take(request: u64, name: u64, name_length: u64, path: u64, path_length: u64, secure: bool) {
+    provide { std.Unsafe } { provide { host.win.All } { take(win.HINTERNET { raw: request }, server(name, name_length, path, path_length, secure)) } }
+}
+/// The headers as `takePairs` reads them, and the same way back.
+fn with_pairs(at: u64, size: u64, to: host.win.system.address.Address, out: host.OutText) needs { host.win.All, std.Unsafe } {
+    let r = host.Reader { at, end: at + size }
+    let all: Vec<host.win.system.http.Header> = []
+    let n = r.u32()
+    while n > 0 && r.at < r.end {
+        let name = r.str()
+        all.push(host.win.system.http.Header { name, value: r.str() })
+        n -= 1
+    }
+    let b = host.bytes()
+    let sent = with(all[..], to)
+    b.u32(sent.len().to_u32())
+    for h in sent { b.str(h.name); b.str(h.value) }
+    host.C.VeinPutText(out, b.all())
+}
+fn server(name: u64, name_length: u64, path: u64, path_length: u64, secure: bool) -> host.win.system.address.Address needs { win.Rt } {
+    host.win.system.address.Address { scheme: "", user: "", host: std.text.from_utf8_lossy(win.bytes_at(name, name_length)[..]), path: std.text.from_utf8_lossy(win.bytes_at(path, path_length)[..]), fragment: "", port: 0, secure, foreign: false }
 }
