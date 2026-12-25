@@ -1,6 +1,6 @@
 // The C++ side of blood.h. Each goes when the part it calls is Blood.
 #include "blood.h"
-#include "../overlay/words.h"
+#include "../access/access.h"
 
 using namespace vein;
 
@@ -8,7 +8,6 @@ extern "C" {
 
 // ---- The terminal and assistive technology
 
-static_assert(words::Copy == 22 && words::Paste == 23 && words::SelectAll == 26); // term_win.blood has them for `VeinOwnWord`
 void VeinTypeLooks(access::Type *t, const char *family, uint64_t length, const LooksGiven *l) {
     t->family = wide({family, size_t(length)});
     t->size = l->size; t->weight = l->weight;
