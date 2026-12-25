@@ -8,6 +8,8 @@ new one. [blood-host.md](blood-host.md) tells the same of the Mac and iOS; what 
 
 **Changed since the first draft:**
 
+- **An object released before its state is stored is refused** by the build and `bin/vein host`: see "A state holds objects". New for it: `host.handed(o)`, for
+  a function that gives back a state with an object it made.
 - `win/api/list` has all that the C++ uses today; its first lines tell how to write a name. Add one on the line of its kind.
 - `win.RECT {}` in place of `win.zero_RECT()`; every field has a default.
 - `win.cell(v)` for a pointer that may be 0. `win.query` takes its type from the variable: `let o: win.Own<win.IStream> = win.query(i)`.
@@ -175,11 +177,31 @@ fn drawn(target: win.ID2D1RenderTarget) needs { host.win.All, std.Unsafe } fails
 | `win.own(i)` | one more reference to an object that another holds |
 | `let o: win.Own<win.IStream> = win.query(i)` | the object by another interface; `empty()` when it has none |
 | `win.strong(i)` | to put it in a state: the state counts it itself, so the `Own` is still released, but only after the state is stored: `strong` alone counts nothing |
+| `host.handed(o)` | the same for a state that this function gives back and its caller stores. It takes the `Own` and releases it when the loop goes on |
 
 **A state holds objects** with `win.Strong<I>`, as a member that is a `ComPtr`. States are the `T` of an object made in Blood, a
 `win.Fixed` (a `static` of C), what a node remembers, and what `later` and `work` carry. When another object is put there, or none,
 the old one is let go at once. So what you took out of a state with `get()` may be gone after an edit of it; `win.own(s.x.get())`
 where you need it longer. The same goes for a `win.Text` or an item of a `win.List`: read it before you take it out of the state or the list.
+
+**Release only after the state is stored.** Until then a `win.strong` is an address and nothing more, and what nobody else holds is gone
+with the `release`, also with a `defer` before the function gives the state back:
+
+```blood
+    // Wrong: `style` is gone before KEPT counts it.           // Right
+    let kept = win.strong(style.it())                          let kept = win.strong(style.it())
+    style.release()                                            KEPT.edit({ mut k => k.round = kept })
+    KEPT.edit({ mut k => k.round = kept })                     style.release()
+
+    // Wrong: the caller stores what is gone.                  // Right
+    let made: win.Own<win.IUnknown> = TCP.make()               let made: win.Own<win.IUnknown> = TCP.make()
+    defer made.release()                                       start(made.it())
+    start(made.it())                                           Listening { me: host.handed(made) }
+    Listening { me: win.strong(made.it()) }
+```
+
+The compiler cannot tell. `tools/windows/held.pl` can: every build for Windows and `bin/vein host` run it, and it names the line. It
+follows an object through the names, structs and closures of one function; what goes on through another function it does not see.
 
 A state is a `Copy` struct that starts as zeros. A `Vec`, a `str` or a `Map` cannot be in it. In their place: `win.Text`,
 `win.List<T>`, `win.Table<T>`, which many can hold; `win.List` and `win.Table` are one list for all who hold it.
