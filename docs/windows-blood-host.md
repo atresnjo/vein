@@ -14,7 +14,7 @@
   | It was | It is |
   |---|---|
   | `VeinHookX({ … })`, `VeinAskX`, `VeinToldX` | `host.win.core.hooks.on_x({ … })`, `ask_x`, `tell_x`; for the loop's own `host.win.core.loop.on_exec`, `on_pick_folder`, `on_copy`, `on_watch`, `on_round`, `on_coming`, `on_settled` |
-  | `VeinBusy()`, `VeinUseCode(…)`, `VeinPutIn(…)` and the rest of the loop | `host.win.core.loop.busy()`, `use_code(Code { … })`, `seat(…)` |
+  | `VeinBusy()`, `VeinUseCode(…)`, `VeinPutIn(…)` and the rest of the loop | `host.win.core.loop.busy()`, `use_code(Code { … })`, `attach(…)` |
   | `VeinAppTrap()`, `VeinAppTrapMessage()`, `VeinAppAgain()`, `VeinAppThreadLeave()` | `host.win.core.loop.Theirs.trap()`, `host.win.core.loop.trap_message()`, `Theirs.again()`, `Theirs.leave()` |
   | `VeinAfter`, `VeinEvery`, `VeinCancel`, `VeinFrames` | `host.win.core.time.after(300, { me => … }, box.it())`, `every`, `cancel`, `frames`; mostly `host.after` and the others beside it do |
   | `VeinPlainSpeaks()`, `VeinPlainWords()`, `VeinAboutText(…)` | `host.win.access.speakers.plain()`, `host.win.access.words.plain()`, `host.win.access.about.text(…)` |
@@ -331,7 +331,7 @@ fn enter(me: win.IDropTarget, data: win.IDataObject, at: win.POINTL, effect: win
   the longest ones then. From about 48 on it may happen: register them in several functions, as `load` of rich/node.blood does.
   Every service in the bundle of that function counts too, so what you add there of your own should be few services, not one for each thing.
 - A struct by value is `move` in the closure, and the compiler says so.
-- `done` ends the app when a method is missing. `win.rest(t)` before it lets the others answer `E_NOTIMPL`.
+- `done` ends the app when a method is missing, and `tools/windows/whole.pl` says so before, in every build for Windows and in `bin/vein host`. `win.rest(t)` before it lets the others answer `E_NOTIMPL`.
 - `win.IDropTarget_on.last(t, { me => … })` is for what has to happen when the object ends. What its state holds is let go by itself.
 - Of an object that comes in as an argument, you hold nothing. Keep it in a state, or `win.own` it.
 - An object that you give back goes with `out.give(win.own(x))`, a text with `out.set(win.given("…"))` where the caller frees it.
@@ -578,7 +578,7 @@ fn key(me: host.NodeCalls, n: host.Node, k: host.Key) -> bool needs { host.win.A
 - `host.its()` does what *a* node does, whoever made it: `host.its().inside(n)`.
 - `n.has(BELL)` tells whether a node is of this kind, and `BELL.state(n.calls())` is then its state.
 - `gone` is called when the node goes. What the state holds is let go by itself.
-- While `make` runs the node has no slot yet, and `n.keep()` refers to nothing. It does from the first `args` on, or after `host.win.core.loop.seat`.
+- While `make` runs the node has no slot yet, and `n.keep()` refers to nothing. It does from the first `args` on, or after `host.win.core.loop.attach`.
 - For a kind of node instead of a component: `host.on_kind(host.K_SWITCH, { slot, parent => host.made(SWITCH) })`.
 
 **What it says of itself**, and what an Edit menu does with it, are further interfaces of the same object, before `done`. access/speakers.blood

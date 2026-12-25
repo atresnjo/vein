@@ -5,7 +5,7 @@
 //
 // This file stays C++, while the rest of the host is Blood. Code of Blood's needs a stack, sound memory and its runtime, and after
 // a crash any of these may be what broke: the report would be lost just when it matters most. For the same reason nothing here
-// calls the rest of the host. It includes crash.h and what comes with Windows and C++, never core.h or host.h, and what it has to
+// calls the rest of the host. It includes crash.h and what comes with Windows and C++, nothing else of the host, and what it has to
 // know of the app it is told at the start.
 #include "crash.h"
 #include <windows.h>
