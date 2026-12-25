@@ -1,8 +1,7 @@
-// What the code editor, the terminal and rich text use of parts that are C++ still: input methods, menus, the clipboard, drags
+// What the code editor, the terminal and rich text use of parts that are C++ still: input methods, menus
 // and what is told to assistive technology.
 #pragma once
 #include "../blood.h"
-#include "../drop/drag.h"
 
 namespace vein {
 
@@ -36,15 +35,6 @@ MIDL_INTERFACE("6b1f0a52-3c1e-4d0c-9a51-7d1be5a10021") TypedCalls : public IUnkn
     virtual int STDMETHODCALLTYPE scope(Node *n) = 0;
 };
 
-// ---- drag::Takes and drag::Carry
-
-/// How a node made in Blood takes what is dragged over it. `what` is good during the call; the answers are `drag::COPY` and the like.
-MIDL_INTERFACE("6b1f0a52-3c1e-4d0c-9a51-7d1be5a10022") TakesCalls : public IUnknown {
-    virtual uint32_t STDMETHODCALLTYPE over(Node *n, plain::Point at, board::Held *what, uint32_t allowed, uint32_t mods, Node *from) = 0;
-    virtual void STDMETHODCALLTYPE left(Node *n) = 0;
-    virtual uint32_t STDMETHODCALLTYPE dropped(Node *n, plain::Point at, board::Held *what, uint32_t allowed, uint32_t mods, Node *from) = 0;
-};
-
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wreturn-type-c-linkage"
 extern "C" {
@@ -72,27 +62,6 @@ plain::Reader VeinOwnWord(uint32_t which);
 
 void VeinWordsChanged(Node *n);
 void VeinSelectionChanged(Node *n);
-
-/// While the node is there it takes what is dropped on it.
-void VeinDropTakes(Node *n, TakesCalls *how);
-bool VeinDropFilesWanted(const Node *n);
-/// Carries text away, and HTML and `own` under the name `kind` where they are not empty. `done` hears what became of it, unless
-/// the node is gone by then.
-void VeinCarryText(Node *from, const char *text, uint64_t length, const char *html, uint64_t htmlLength, const char *kind, uint64_t kindLength,
-                   const char *own, uint64_t ownLength, uint32_t allowed, void (*done)(Node *n, uint32_t how));
-
-/// What is on the clipboard: none when `there` is false.
-plain::Reader VeinBoardText(bool *there);
-bool VeinBoardHasText();
-bool VeinBoardCopyText(const char *text, uint64_t length);
-/// `use` is called with the clipboard open, or not at all when another app keeps it to itself.
-void VeinBoardRead(void (*use)(board::Held *what, IUnknown *data), IUnknown *data);
-bool VeinHeldHas(board::Held *what, const char *kind, uint64_t length);
-plain::Reader VeinHeldText(board::Held *what, bool *there);
-plain::Reader VeinHeldHtml(board::Held *what, bool *there);
-plain::Reader VeinHeldData(board::Held *what, const char *kind, uint64_t length, bool *there);
-/// A list of whole paths.
-plain::Reader VeinHeldFiles(board::Held *what);
 
 /// The first of `families` there is, and the collection it is in, which the caller releases; null for the system's.
 plain::Reader VeinFontFamily(const char *families, uint64_t length, bool mono, float size, IDWriteFontCollection **in);

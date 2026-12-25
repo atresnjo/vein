@@ -43,11 +43,6 @@ plain::Reader VeinWordsRects(access::Words *w, uint32_t at, uint32_t length);
 plain::Reader VeinWordsType(access::Words *w, uint32_t at);
 /// Every element of a window, a line each (`access::outlineOf`).
 plain::Reader VeinOutlineOf(Window *w);
-/// What the clipboard has: how many types, then of each its name, whether there are bytes, and the bytes.
-plain::Reader VeinClipboard();
-/// The clipboard holds these bytes and nothing else: `how` 0 as text, 1 as HTML, 2 as the type `kind`. False when another app has it.
-bool VeinSetClipboard(uint32_t how, const char *kind, uint64_t kindLength, const uint8_t *bytes, uint64_t size);
-
 // ---- work.blood
 
 /// The app's code that knows a job which is asked for now, and that code at work with one, on any thread: what it made, or
