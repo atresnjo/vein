@@ -31,5 +31,10 @@ HWND VeinEar();
 void VeinOnEar(uint32_t message, bool (*f)(WPARAM wp, LPARAM lp, LRESULT *result));
 /// A message for the ear that no other file has: `sys::ownMessage`.
 uint32_t VeinOwnMessage();
+/// Events that wait for a view to listen, the one that launched the app among them: `sys::onMail` and `sys::mail`.
+void VeinOnMail(const char *name, uint64_t length);
+void VeinMail(const char *name, uint64_t length, const uint8_t *body, uint64_t size);
+/// Waits for the file work that was asked for: `sys::disk().finish()`.
+void VeinDiskFinish();
 }
 }

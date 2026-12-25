@@ -6,19 +6,26 @@
 
 namespace vein::desk {
 
-// ---- The app as a whole. app.cpp
+// ---- The app as a whole. app.blood
 
+}
+extern "C" void VeinToFront();
+extern "C" void VeinOpenedAgain();
+extern "C" bool VeinShows();
+extern "C" bool VeinStartNext();
+extern "C" bool VeinPackaged();
+namespace vein::desk {
 /// Brings it to the front, with the windows `app hide` took away. Windows allows that only after the user did something in the
 /// app; otherwise its button in the taskbar flashes.
-void toFront();
+inline void toFront() { VeinToFront(); }
 /// The user opened it once more: the app hears of it, or its first window shows when none does.
-void openedAgain();
+inline void openedAgain() { VeinOpenedAgain(); }
 /// Whether one of its windows is there to be seen, or in the taskbar.
-bool shows();
+inline bool shows() { return VeinShows(); }
 /// Starts another copy, which waits until this one is gone. Then end this one with `quit`. False when it cannot.
-bool startNext();
+inline bool startNext() { return VeinStartNext(); }
 /// It was installed as a package (MSIX): Windows knows its links, files and notices from that, and starts it at login another way.
-bool packaged();
+inline bool packaged() { return VeinPackaged(); }
 
 // ---- Values in the registry, under the user's own key. registry.blood
 

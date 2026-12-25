@@ -28,9 +28,6 @@ RECT VeinMenuAtPointer();
 /// A symbol by the Mac's name, in the middle of `box`. picture/picture.h
 void VeinDrawSymbol(Draw *d, const char *name, uint64_t length, const Rect *box, float size, uint32_t weight, const D2D1_COLOR_F *ink, bool mirrored);
 
-// registry
-/// It was installed as a package (MSIX). app.cpp
-bool VeinPackaged();
 
 }
 }

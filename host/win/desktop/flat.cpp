@@ -52,7 +52,5 @@ extern "C" void VeinDrawSymbol(Draw *d, const char *name, uint64_t n, const Rect
     pics::drawSymbol(*d, {name, n}, *box, size, weight, *ink, mirrored);
 }
 
-// registry
-extern "C" bool VeinPackaged() { return desk::packaged(); }
 
 }
