@@ -1,5 +1,6 @@
 // What the files of this folder share: outcomes, more fields, words, the queue of file work, states and mail. common.cpp
-// has them, files.cpp files and their places.
+// has them, but for what Windows says of the program, of errors and of names, the owner of dialogs and the mail itself, which
+// are in common.blood and seen here through thin lines; files.cpp has files and their places.
 #pragma once
 #include <winsock2.h>
 #include <ws2tcpip.h>
@@ -19,8 +20,30 @@ namespace vein {
 
 namespace sys {
 
+// ---- common.blood, for the C++ of this folder and of others. Any thread, but mail on the main one.
+
+extern "C" {
+uint64_t VeinProgram(wchar_t *room, uint64_t size);
+int32_t VeinFailure(uint32_t error, std::string *words);
+void VeinNameNobodyHas(std::string *name);
+HWND VeinDialogOwner();
+void VeinMail(const char *name, uint64_t length, const char *body, uint64_t size);
+void VeinMailListen(const char *name, uint64_t length, uint32_t slot);
+void VeinMailLeave(const char *name, uint64_t length, uint32_t slot);
+}
+
 /// The app's .exe, and the folder it lies in.
-const std::wstring &program();
+inline const std::wstring &program() {
+    static const auto &path = *new std::wstring([] {
+        std::wstring s(MAX_PATH, 0);
+        for (;;) {
+            const uint64_t n = VeinProgram(s.data(), s.size());
+            if (n < s.size()) { s.resize(n); return s; }
+            s.resize(n);
+        }
+    }());
+    return path;
+}
 const std::wstring &programFolder();
 
 // ---- Outcomes
@@ -29,7 +52,7 @@ const std::wstring &programFolder();
 enum Outcome : int32_t { DONE, NOTHING, CANCELLED, DENIED, UNSUPPORTED, OFFLINE, TIMED_OUT, FAILED };
 struct Failure { int32_t outcome = FAILED; std::string words; };
 /// What Windows says about an error, and how it counts. An `HRESULT` does too.
-Failure failure(DWORD error);
+inline Failure failure(DWORD error) { Failure f; f.outcome = VeinFailure(error, &f.words); return f; }
 inline Failure failureNow() { return failure(GetLastError()); }
 
 /// `reply` from any thread.
@@ -52,7 +75,7 @@ std::string lower(std::string_view s);
 bool same(std::string_view a, std::string_view b);
 std::string joined(const std::vector<std::string> &all, std::string_view between);
 /// Random, for a name nothing else has.
-std::wstring uniqueName();
+inline std::wstring uniqueName() { std::string s; VeinNameNobodyHas(&s); return wide(s); }
 /// What Windows' functions that fill a buffer give: `fill` gets room and its size, and says how much there is or is needed.
 std::wstring filled(const std::function<DWORD(wchar_t *room, DWORD size)> &fill);
 
@@ -132,8 +155,13 @@ private:
 Stop claim(const char *name, std::function<void()> gone);
 
 /// Events that wait for a view to listen, at most 16: the one that launched the app comes before there is a view.
-void onMail(const char *name);
-void mail(const char *name, std::string body);
+inline void onMail(const char *name) {
+    onSource(name, [name = std::string(name)](uint32_t slot, Reader) -> Stop {
+        VeinMailListen(name.data(), name.size(), slot);
+        return [name, slot] { VeinMailLeave(name.data(), name.size(), slot); };
+    });
+}
+inline void mail(const char *name, std::string body) { VeinMail(name, strlen(name), body.data(), body.size()); }
 
 // ---- Files. files.cpp
 
@@ -178,7 +206,7 @@ inline void keepPairs(const wchar_t *file, Pairs all) {
 }
 
 /// The window dialogs open over, or NULL.
-HWND owner();
+inline HWND owner() { return VeinDialogOwner(); }
 
 }
 }
