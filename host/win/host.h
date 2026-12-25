@@ -200,6 +200,10 @@ struct Extra {
     virtual void gone(Node &) {}
 };
 
+/// On a view among words while a selection of the system's color is on them: what is drawn in it in the words' color, as a
+/// formula is, takes the color of the letters on the selection. Clear while there is none.
+struct Lit : Extra { VeinColor words{}, on{}; };
+
 /// What a part adds to how a node is drawn (gradients, shadows, masks, filters). The order for one node:
 /// push, under, the fill (or `fill`), filled, `Node::draw`, the children, over, the border (or `edge`), pop.
 struct Decor : Extra {

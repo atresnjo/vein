@@ -64,10 +64,20 @@ public:
         if (tint(this, looked)) fg = looked;
         if (!fg.light && !fg.dark) fg = {1, 1};
         Page &p = page();
-        if (from >= to || d.paper) { p.draw(d, corner(), fg); return; }
+        if (from >= to || d.paper) { light(0, 0, fg); p.draw(d, corner(), fg); return; }
         const Window *w = window();
         const Page::Chosen c{p.laid(from), p.laid(to, true), p.words.style.selection, false, !w || w->active()};
+        const bool ours = c.active && clear(c.color);
+        light(ours ? c.from : 0, ours ? c.to : 0, fg);
         p.draw(d, corner(), fg, &c);
+    }
+    /// The views among the words from `a` to `b` stand on the system's selection.
+    void light(uint32_t a, uint32_t b, VeinColor fg) {
+        for (Node *c : children) {
+            const access::Range r = standing(c);
+            const bool on = r.length && r.at >= a && r.at < b;
+            if (on || c->get<Lit>()) { Lit &l = c->ensure<Lit>(); l.words = fg; l.on = on ? ON_SELECTED : VeinColor{}; }
+        }
     }
     /// Letters lean out of their room, and a shadow lies beside them.
     float reach() override {

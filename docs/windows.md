@@ -48,10 +48,6 @@ Windows' emulation, and all its pages open. `bin/vein check gallery --windows` p
 | Installing | The installer, an update from a signed feed, removing it: nothing is left but what the app saved | Programs signed with a certificate |
 | Developing | `vein dev` with a save and a mistake, `script`, `check`, through a tunnel | Over a network |
 
-**Known faults**:
-
-- A formula in selected text keeps its dark letters. The Mac does the same.
-
 ## Building
 
 ```sh
@@ -320,7 +316,8 @@ What other parts build on, all in `host/win/text/`:
 - **Setting words**: `text/layout.h`; a node that uses facet 10 for words of its own is a `text::Restyled` to hear of it.
 
 The selection in texts needs no focus: it hears its keys through `hooks().selected`, after the node with the focus and before the
-shortcuts around that. A press on something that does nothing takes it away; a press on a button leaves it. Scripts have `mark`,
+shortcuts around that. A press on something that does nothing takes it away; a press on a button leaves it. A view among the words hears by
+`Lit` that it is selected, so that a formula has the color of the letters around it. Scripts have `mark`,
 `unmark`, `markover`, `commit` and `predict`, which do to the field with the focus what an input method would.
 
 Missing:

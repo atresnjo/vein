@@ -25,7 +25,10 @@ Rect boxed(const Matrix &m, Rect r) {
 }
 float stretch(const Matrix &m) { return std::sqrt(std::abs(m._11 * m._22 - m._12 * m._21)); }
 static D2D1_COLOR_F split(uint32_t n) { return {float(n >> 16 & 255) / 255, float(n >> 8 & 255) / 255, float(n & 255) / 255, float(n >> 24) / 255}; }
-D2D1_COLOR_F Tone::of(VeinColor c) const { return dark < 0 ? color(c) : split(argb(c, dark != 0)); }
+D2D1_COLOR_F Tone::of(VeinColor c) const {
+    if ((on.light || on.dark) && c.light == words.light && c.dark == words.dark) c = on;
+    return dark < 0 ? color(c) : split(argb(c, dark != 0));
+}
 
 // ---- Recordings
 

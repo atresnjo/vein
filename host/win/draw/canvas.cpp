@@ -417,7 +417,9 @@ public:
         if (plain) drawShapes(d);
         else {
             if (!kept.again) kept.again = [r = Ref(this)] { if (Node *n = r.get()) n->redraw(); };
-            canvas(d, reader(), {drawn.w, drawn.h}, {}, &kept);
+            Tone tone;
+            for (Node *n = parent; n; n = n->parent) if (auto *lit = n->get<Lit>()) { tone.words = lit->words; tone.on = lit->on; break; }
+            canvas(d, reader(), {drawn.w, drawn.h}, tone, &kept);
         }
         d.dc->PopAxisAlignedClip();
     }

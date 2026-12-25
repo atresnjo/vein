@@ -26,6 +26,7 @@ const Matrix PLAIN = {{{1, 0, 0, 1, 0, 0}}};
 /// How colors are read: as the app shows now, or as it would in the light or the dark.
 struct Tone {
     int dark = -1; // 0 light, 1 dark
+    VeinColor words{}, on{}; // a color that shows as another one (`Lit`)
     D2D1_COLOR_F of(VeinColor c) const;
 };
 
