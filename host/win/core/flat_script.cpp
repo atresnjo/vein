@@ -2,7 +2,6 @@
 // `VEIN_LOAD`, before the host's Blood is loaded.
 #include "core.h"
 #include "blood.h"
-#include "../drop/clipboard.h"
 
 namespace vein {
 
@@ -64,24 +63,5 @@ plain::Reader VeinWordsType(access::Words *w, uint32_t at) {
 }
 plain::Reader VeinOutlineOf(Window *w) { return lend(access::outlineOf(*w)); }
 
-plain::Reader VeinClipboard() {
-    Bytes b;
-    board::Now now;
-    const auto kinds = now ? now.kinds() : std::vector<std::string>();
-    b.u32(uint32_t(kinds.size()));
-    for (const std::string &kind : kinds) {
-        const auto bytes = now.data(kind);
-        b.str(kind); b.u32(bytes.has_value()); b.str(bytes.value_or(""));
-    }
-    return lent(b);
-}
-bool VeinSetClipboard(uint32_t how, const char *kind, uint64_t kindLength, const uint8_t *bytes, uint64_t size) {
-    board::Clip c;
-    std::string all(view(bytes, size));
-    if (how == 0) c.text = std::move(all);
-    else if (how == 1) c.html = std::move(all);
-    else c.data.push_back({std::string(view(kind, kindLength)), std::move(all)});
-    return board::copy(c);
-}
 }
 }
