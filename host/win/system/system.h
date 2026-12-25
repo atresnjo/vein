@@ -1,5 +1,6 @@
 // What the files of this folder share: outcomes, more fields, words, the queue of file work, states and mail. common.cpp
-// has them, files.cpp files and their places.
+// has them, but for what Windows says of the program, of errors and of names, the owner of dialogs and the mail itself, which
+// are in common.blood and seen here through thin lines; files.blood has files and their places.
 #pragma once
 #include <winsock2.h>
 #include <ws2tcpip.h>
@@ -19,8 +20,28 @@ namespace vein {
 
 namespace sys {
 
+// ---- common.blood, for the C++ of this folder and of others. Any thread, but mail on the main one.
+
+extern "C" {
+uint64_t VeinProgram(wchar_t *room, uint64_t size);
+int32_t VeinFailure(uint32_t error, std::string *words);
+void VeinNameNobodyHas(std::string *name);
+HWND VeinDialogOwner();
+void VeinMail(const char *name, uint64_t length, const char *body, uint64_t size);
+}
+
 /// The app's .exe, and the folder it lies in.
-const std::wstring &program();
+inline const std::wstring &program() {
+    static const auto &path = *new std::wstring([] {
+        std::wstring s(MAX_PATH, 0);
+        for (;;) {
+            const uint64_t n = VeinProgram(s.data(), s.size());
+            if (n < s.size()) { s.resize(n); return s; }
+            s.resize(n);
+        }
+    }());
+    return path;
+}
 const std::wstring &programFolder();
 
 // ---- Outcomes
@@ -29,7 +50,7 @@ const std::wstring &programFolder();
 enum Outcome : int32_t { DONE, NOTHING, CANCELLED, DENIED, UNSUPPORTED, OFFLINE, TIMED_OUT, FAILED };
 struct Failure { int32_t outcome = FAILED; std::string words; };
 /// What Windows says about an error, and how it counts. An `HRESULT` does too.
-Failure failure(DWORD error);
+inline Failure failure(DWORD error) { Failure f; f.outcome = VeinFailure(error, &f.words); return f; }
 inline Failure failureNow() { return failure(GetLastError()); }
 
 /// `reply` from any thread.
@@ -51,7 +72,7 @@ std::string lower(std::string_view s);
 bool same(std::string_view a, std::string_view b);
 std::string joined(const std::vector<std::string> &all, std::string_view between);
 /// Random, for a name nothing else has.
-std::wstring uniqueName();
+inline std::wstring uniqueName() { std::string s; VeinNameNobodyHas(&s); return wide(s); }
 /// What Windows' functions that fill a buffer give: `fill` gets room and its size, and says how much there is or is needed.
 std::wstring filled(const std::function<DWORD(wchar_t *room, DWORD size)> &fill);
 
@@ -97,16 +118,12 @@ private:
 Queue &disk();
 /// Runs `work` on a thread of Windows' pool, in no order.
 void aside(std::function<void()> work);
-/// Runs `work` on a thread with a COM apartment of its own, for what waits for the user or has messages.
-void apart(std::function<void()> work);
 
 /// A window nobody sees, which hears what Windows tells every window, and what is sent to this app.
 HWND ear();
 /// Answers `message` when it reaches the ear. Several may hear one; the last answer counts.
 using Heard = std::function<std::optional<LRESULT>(WPARAM, LPARAM)>;
 void onMessage(UINT message, Heard heard);
-/// A message for the ear that no other file has.
-UINT ownMessage();
 
 // ---- States and mail
 
@@ -126,49 +143,54 @@ private:
     uint64_t next = 0;
 };
 
-/// For a source that shows something while a view describes it: each change of the view stops the source and starts it
-/// anew, so what shows goes only when no newer `claim` of that name came. A source returns it.
-Stop claim(const char *name, std::function<void()> gone);
+inline void mail(const char *name, std::string body) { VeinMail(name, strlen(name), body.data(), body.size()); }
 
-/// Events that wait for a view to listen, at most 16: the one that launched the app comes before there is a view.
-void onMail(const char *name);
-void mail(const char *name, std::string body);
+// ---- Files. files.blood has them; what only looks at the text is here.
 
-// ---- Files. files.cpp
+}
+struct OutText; // a std::string, as ../blood.h has it
+extern "C" {
+// A text goes in as UTF-8. Those that answer a number answer what went wrong, or 0.
+uint32_t VeinFilesMade(const char *path, uint64_t length);
+uint32_t VeinFilesRead(const char *path, uint64_t length, OutText *out);
+uint32_t VeinFilesSaved(const char *path, uint64_t length, const uint8_t *bytes, uint64_t size);
+}
+namespace sys {
 
-/// The file a path of files.blood names; empty when it leads out of its place.
-std::wstring fileOf(std::string_view path);
+/// True for 0; else `GetLastError` says what went wrong.
+inline bool told(DWORD error) { if (error) SetLastError(error); return !error; }
+
 /// With `\\?\` before it when it is too long without.
-std::wstring longPath(const std::wstring &path);
-bool isWhole(std::wstring_view path);
-bool makeFolder(const std::wstring &path);
-std::wstring folderOf(const std::wstring &path);
-std::wstring nameOf(const std::wstring &path);
-std::optional<std::string> readFile(const std::wstring &path);
+inline std::wstring longPath(const std::wstring &p) {
+    if (p.size() < MAX_PATH - 12 || p.rfind(L"\\\\?\\", 0) == 0) return p;
+    return p.rfind(L"\\\\", 0) == 0 ? L"\\\\?\\UNC" + p.substr(1) : L"\\\\?\\" + p;
+}
+/// The folder it lies in, empty when it names none; `C:\` keeps its stroke.
+inline std::wstring folderOf(const std::wstring &p) {
+    size_t cut = p.find_last_of(L"\\/");
+    if (cut == p.npos) return {};
+    return p.substr(0, cut == 2 && p[1] == L':' ? 3 : cut);
+}
+/// A folder, and those it lies in.
+inline bool makeFolder(const std::wstring &path) {
+    if (path.empty()) return false;
+    const std::string p = narrow(path);
+    return told(VeinFilesMade(p.data(), p.size()));
+}
+inline std::optional<std::string> readFile(const std::wstring &path) {
+    const std::string p = narrow(path);
+    std::string all;
+    if (!told(VeinFilesRead(p.data(), p.size(), reinterpret_cast<OutText *>(&all)))) return std::nullopt;
+    return all;
+}
 /// Beside its place first, so that there is never half a file.
-bool writeFile(const std::wstring &path, std::string_view bytes);
-/// Moves over what is there, and tries again while something else has the file open.
-bool moveOver(const std::wstring &from, const std::wstring &to);
-/// Something in a folder.
-std::wstring under(const std::wstring &folder, std::wstring_view name);
-bool isFolder(const std::wstring &path);
-/// `path` is `folder` or lies in it.
-bool isInside(const std::wstring &path, const std::wstring &folder);
-/// Where a file or folder really is, with links followed; `path` itself when there is nothing.
-std::wstring realPath(const std::wstring &path);
-std::wstring realPath(HANDLE open);
-/// Moves or copies a file or a folder, in place of what is there. What went wrong, or 0.
-DWORD placeFile(const std::wstring &from, const std::wstring &to, bool copy);
-
-/// What a file of the app's own keeps by name, beside the settings. settings.cpp
-Pairs keptPairs(const wchar_t *file);
-void keepPairs(const wchar_t *file, Pairs all);
-/// Encrypted for this user of this computer.
-std::optional<std::string> sealed(std::string_view open);
-std::optional<std::string> unsealed(std::string_view sealed);
+inline bool writeFile(const std::wstring &path, std::string_view bytes) {
+    const std::string p = narrow(path);
+    return told(VeinFilesSaved(p.data(), p.size(), reinterpret_cast<const uint8_t *>(bytes.data()), bytes.size()));
+}
 
 /// The window dialogs open over, or NULL.
-HWND owner();
+inline HWND owner() { return VeinDialogOwner(); }
 
 }
 }
