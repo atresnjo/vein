@@ -479,7 +479,10 @@ final class VeinTextSet {
     static StaticLayout lay(Words w, int width, int lines) {
         CharSequence s = w.text;
         int wide = Math.max(1, width);
-        StaticLayout.Builder b = StaticLayout.Builder.obtain(s, 0, s.length(), w.paint, wide)
+        // A StaticLayout keeps to its lines only when it puts in an ellipsis: one line that is clipped is laid out
+        // wide enough not to break, and VeinText cuts it at its edge.
+        int room = lines == 1 && w.cut == null ? Math.max(wide, (int) Math.ceil(Layout.getDesiredWidth(s, w.paint)) + 1) : wide;
+        StaticLayout.Builder b = StaticLayout.Builder.obtain(s, 0, s.length(), w.paint, room)
             .setAlignment(w.align)
             .setTextDirection(w.dir)
             .setIncludePad(false)
@@ -498,6 +501,11 @@ final class VeinTextSet {
         int n = l.getLineCount();
         if (n == 0) return false;
         return l.getEllipsisCount(n - 1) > 0 || l.getLineEnd(n - 1) < l.getText().length();
+    }
+    /** How tall its first `lines` lines are (0: all); more are there when they are clipped, not cut with an ellipsis. */
+    static float high(Layout l, int lines) {
+        int n = l.getLineCount();
+        return lines > 0 && n > lines ? l.getLineBottom(lines - 1) : l.getHeight();
     }
     /** The widest line. */
     static float widest(Layout l) {
@@ -526,7 +534,7 @@ final class VeinTextSet {
         Words w = build(empty ? SPACE : text, data, Type.read(how), look(size, weight, mono, lines, density, scale), 0);
         StaticLayout l = lay(w, width(w, maxPx, lines), lines);
         float wide = empty ? 0 : widest(l);
-        float high = l.getHeight();
+        float high = high(l, lines);
         return ((long) Float.floatToIntBits(wide) << 32) | (Float.floatToIntBits(high) & 0xFFFFFFFFL);
     }
     /** `vein_host_measure_base`: how far under its top the first line stands, in pixels. */

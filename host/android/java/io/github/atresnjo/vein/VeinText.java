@@ -194,6 +194,7 @@ public class VeinText extends ViewGroup {
         ensure();
         if (laid == null) return;
         c.save();
+        if (words.cut == null && look.lines > 0) c.clipRect(padL, padT, getWidth() - padR, getHeight() - padB); // `Cut.Clip`
         c.translate(padL, padT);
         if (shrunk != 1) c.scale(shrunk, shrunk);
         if (words.boxed) boxes(c);
