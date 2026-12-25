@@ -5,7 +5,7 @@
 
 namespace vein {
 
-/// The method of `media::Doer`, for a node made in Blood: an object with `NodeCalls` that has this too. It answers `request`, once.
+/// What a media view has beside `NodeCalls` when "media.do" reaches it by its key. It answers `request`, once.
 MIDL_INTERFACE("6b1f0a52-3c1e-4d0c-9a51-7d1be5a10031") DoerCalls : public IUnknown {
     virtual void STDMETHODCALLTYPE act(Node *n, uint32_t op, plain::Reader args, uint32_t request) = 0;
 };
