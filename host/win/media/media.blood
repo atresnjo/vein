@@ -1,6 +1,42 @@
-/// What the media files of the Windows host share. Here is what needs nothing of Windows: addresses, what the user allows, how
-/// a picture lies in a box.
+/// What the media files of the Windows host share: media views by their key, addresses, what the user allows, and pictures that are
+/// loaded.
 namespace host.win.media.media
+
+/// Events, as in native/media.blood and the mobile package.
+pub const ON_PLAY_LOAD: u32 = 3400
+pub const ON_PLAY_TIME: u32 = 3401
+pub const ON_PLAY_END: u32 = 3402
+pub const ON_PLAY_WAIT: u32 = 3403
+pub const ON_PLAY_STATE: u32 = 3404
+pub const ON_PLAY_FLOAT: u32 = 3405
+pub const ON_MEDIA_FAIL: u32 = 3406
+pub const ON_RECORD_LEVEL: u32 = 3410
+pub const ON_RECORD_DONE: u32 = 3411
+pub const ON_WEB_START: u32 = 3420
+pub const ON_WEB_LOAD: u32 = 3421
+pub const ON_WEB_STATE: u32 = 3422
+pub const ON_WEB_MESSAGE: u32 = 3423
+pub const ON_WEB_ASK: u32 = 3424
+pub const ON_WEB_GONE: u32 = 3425
+pub const ON_WEB_DOWNLOAD: u32 = 5900
+pub const ON_MAP_MOVE: u32 = 3430
+pub const ON_MAP_PICK: u32 = 3431
+pub const ON_CAMERA_CODE: u32 = 3440
+pub const ON_LOCATED: u32 = 3450
+pub const ON_LOCATE_FAIL: u32 = 3451
+pub const ON_MOTION_FAIL: u32 = 3471
+pub const ON_HEARD_START: u32 = 3480
+pub const ON_HEARD: u32 = 3481
+pub const ON_HEARD_END: u32 = 3482
+
+/// How a call went, as `sys::Outcome`.
+pub const DONE: i32 = 0
+pub const NOTHING: i32 = 1
+pub const CANCELLED: i32 = 2
+pub const DENIED: i32 = 3
+pub const UNSUPPORTED: i32 = 4
+pub const TIMED_OUT: i32 = 6
+pub const FAILED: i32 = 7
 
 /// What `allow.*` answers, as mobile's `Allowed`.
 pub const ALLOW_NOT_ASKED: u32 = 0
@@ -57,6 +93,11 @@ pub fn Consents.allowed(c: Consents) -> u32 {
     if c.user == .Deny || c.unpackaged == .Deny || c.own == .Deny { return ALLOW_DENIED }
     if c.own == .Prompt { ALLOW_NOT_ASKED } else { ALLOW_GRANTED }
 }
+/// For speech recognition: `policy` is the rule of who looks after the computer, `accepted` the user's word, each none where there is none.
+pub fn speech(policy: Option<u32>, accepted: Option<u32>) -> u32 {
+    if policy is .Some(0) { return ALLOW_RESTRICTED }
+    match accepted { .None => ALLOW_NOT_ASKED, .Some(0) => ALLOW_DENIED, .Some(_) => ALLOW_GRANTED }
+}
 /// Neither the user nor who looks after the computer says no.
 pub fn may(allowed: u32) -> bool { allowed != ALLOW_DENIED && allowed != ALLOW_RESTRICTED }
 
@@ -77,3 +118,393 @@ pub fn within(w: u32, h: u32, most: u32) -> (u32, u32) {
     (shorter(w, longer, most), shorter(h, longer, most))
 }
 priv fn shorter(n: u32, longer: u32, most: u32) -> u32 { std.num.max(1, (n.to_u64() * most.to_u64() / longer.to_u64()).to_u32()) }
+
+// ---- Media views by their key
+
+/// A media view that commands reach by its key, through "media.do", is an object that has `host.DoerCalls` beside `host.NodeCalls`.
+/// The last one with a key has it.
+const DOERS: win.Fixed<win.Table<host.Ref>> = win.fixed("host.win.media.media.doers")
+
+/// What `args` was given as the key. `had` is the one before, "" for none.
+pub fn keep(n: host.Node, key: str, had: str) needs { host.win.All, std.Unsafe } {
+    if key != had { lose(n, had) }
+    let me = n.keep()
+    DOERS.edit({ mut all => all.set(win.key(key), me) })
+}
+/// For `gone`.
+pub fn lose(n: host.Node, key: str) needs { host.win.All, std.Unsafe } {
+    let (all, k) = (DOERS.get(), win.key(key))
+    if all.get(k) is .Some(who) && who == n.keep() { all.remove(k) }
+}
+/// Hands `op` to the view with that key, which answers `request`. False when there is none.
+pub fn act(key: str, op: u32, move args: host.Reader, request: u32) -> bool needs { host.win.All, std.Unsafe } {
+    let .Some(who) = DOERS.get().get(win.key(key)) else { return false }
+    let n = who.get()
+    if n.empty() { return false }
+    let calls: win.Own<host.DoerCalls> = win.query(n.calls())
+    defer calls.release()
+    if calls.empty() { return false }
+    calls.it().act(n, op, args, request)
+    true
+}
+
+/// For the views that are C++ still: media.cpp has "media.do" and asks here for those it has not.
+@export("VeinDoerAct") pub fn c_act(key: [u8], op: u32, move args: host.Reader, request: u32) -> bool {
+    provide { std.Unsafe } { provide { host.win.All } { act(std.bytes.to_str(key) ?? "", op, move args, request) } }
+}
+
+// ---- Events and answers. From any thread
+
+const MAIN: win.Fixed<u32> = win.fixed("host.win.media.media.main")
+
+pub fn load() needs { host.win.All, std.Unsafe } {
+    MAIN.set(win.Rt.GetCurrentThreadId())
+    LOADING.begin()
+    let _: win.IUnknown = LOADING.face()
+    LOADING.done()
+    STILL.begin()
+    let _: win.IUnknown = STILL.face()
+    STILL.done()
+}
+pub fn on_main() -> bool needs { host.win.All, std.Unsafe } { win.Rt.GetCurrentThreadId() == MAIN.get() }
+
+@derive(Copy) struct Said { node: host.Ref, code: u32, b: f32, body: win.Text }
+/// `emit` for a node while it is still there.
+pub fn tell(node: host.Ref, code: u32, b: f32, body: [u8]) needs { host.win.All, std.Unsafe } {
+    if on_main() { let n = node.get(); if !n.empty() { n.emit(code, b, body) }; return }
+    host.later(Said { node, code, b, body: win.kept_bytes(body) }, { s => told(s) })
+}
+fn told(s: Said) needs { host.win.All, std.Unsafe } { let n = s.node.get(); if !n.empty() { n.emit(s.code, s.b, s.body.bytes()) } }
+
+@derive(Copy) struct Answer { request: u32, status: i32, body: win.Text }
+/// `host.reply`, once.
+pub fn answer(request: u32, status: i32, body: [u8]) needs { host.win.All, std.Unsafe } {
+    if on_main() { host.reply(request, status, body); return }
+    host.later(Answer { request, status, body: win.kept_bytes(body) }, { a => host.reply(a.request, a.status, a.body.bytes()) })
+}
+pub fn answer_text(request: u32, status: i32, text: str) needs { host.win.All, std.Unsafe } { answer(request, status, host.of(text)) }
+pub fn unsupported(request: u32) needs { host.win.All, std.Unsafe } { answer_text(request, UNSUPPORTED, "not supported") }
+pub fn allowed(request: u32, is: u32) needs { host.win.All, std.Unsafe } {
+    let b = host.bytes()
+    b.u32(is)
+    answer(request, DONE, b.all())
+}
+
+/// What Windows, its media or COM say of an error.
+pub fn said(hr: i32) -> str needs { host.win.All, std.Unsafe } {
+    let code = win.unsigned(hr)
+    let words = Vec.filled(4096, 0u16)
+    let how = win.FORMAT_MESSAGE_IGNORE_INSERTS
+    let n = win.FormatMessageW(how | win.FORMAT_MESSAGE_FROM_SYSTEM, 0, code, 0, mut words[..], 4096, 0)
+    if n == 0 {
+        // Media Foundation keeps its words in a library of its own, which nobody loaded for them.
+        let own = win.LoadLibraryExW(win.w("mferror.dll"), win.HANDLE { raw: 0 }, win.LOAD_LIBRARY_AS_DATAFILE | win.LOAD_LIBRARY_SEARCH_SYSTEM32)
+        if own.raw != 0 { n = win.FormatMessageW(how | win.FORMAT_MESSAGE_FROM_HMODULE, own.raw, code, 0, mut words[..], 4096, 0) }
+    }
+    tidy(win.words(words[0..n.to_u64()]), code)
+}
+/// `GetLastError` as an outcome and its words. Right after the call that failed.
+pub fn failure_now() -> (i32, str) needs { host.win.All, std.Unsafe } {
+    let hr = win.last()
+    let error = win.unsigned(hr) & 0xffff
+    (host.win.system.outcome.of(error).code(), said(hr))
+}
+
+const THERE: win.Fixed<u32> = win.fixed("host.win.media.media.there")
+const STARTS: win.Lock = win.lock("host.win.media.media.starts")
+/// Whether this Windows has its media at all, which some editions lack. Starts it the first time.
+pub fn ready() -> bool needs { host.win.All, std.Unsafe } {
+    STARTS.with({ =>
+        if THERE.get() == 0 { THERE.set(if started() { 1 } else { 2 }) }
+        THERE.get() == 1
+    })
+}
+fn started() -> bool needs { host.win.All, std.Unsafe } {
+    for one in ["mfplat.dll", "mfreadwrite.dll", "mf.dll"] {
+        if win.LoadLibraryExW(win.w(one), win.HANDLE { raw: 0 }, win.LOAD_LIBRARY_SEARCH_SYSTEM32).raw == 0 { return false }
+    }
+    win.MFStartup(win.MF_VERSION, win.MFSTARTUP_FULL) >= 0
+}
+
+// ---- Addresses
+
+/// The file an address or a path of files.blood leads to; "" when it is none, or outside of its place.
+pub fn path_of(address: str) -> str needs { host.win.All, std.Unsafe } {
+    if address.is_empty() { return "" }
+    let scheme = scheme_of(address)
+    if scheme.is_empty() { return host.C.VeinFileOf(host.of(address)).rest() }
+    if scheme != "file" { return "" }
+    let (path, n) = (Vec.filled(32768, 0u16), 32768u32)
+    if win.PathCreateFromUrlW(win.w(address), mut path[..], mut n, 0) < 0 { return "" }
+    win.words(path[..])
+}
+/// A web address as it is, or the `file:` address of a path; "" for nothing.
+pub fn link(address: str) -> str needs { host.win.All, std.Unsafe } {
+    if address.is_empty() { "" } else if scheme_of(address).is_empty() { link_of(host.C.VeinFileOf(host.of(address)).rest()) } else { address.clone() }
+}
+/// The `file:` address of a file.
+pub fn link_of(file: str) -> str needs { host.win.All, std.Unsafe } {
+    if file.is_empty() { return "" }
+    let (url, n) = (Vec.filled(32768, 0u16), 32768u32)
+    if win.UrlCreateFromPathW(win.w(file), mut url[..], mut n, 0) < 0 { return "" }
+    win.words(url[..])
+}
+/// A path for a call of Windows', which takes no long one as it is.
+pub fn at(file: str) -> win.Wide { win.w(host.win.system.files.long_path(file)) }
+/// A new file in the temporary folder.
+pub fn temp(extension: str) -> str needs { host.win.All, std.Unsafe } {
+    let room = win.Rt.calloc(1024, 2)
+    defer win.Rt.free(room)
+    let n = win.GetTempPathW(1024, room)
+    "${win.text_of(room, if n < 1024 { n.to_u64() } else { 0 })}${host.C.VeinUniqueName().rest()}.$extension"
+}
+
+// ---- What the user allows
+
+/// Whether the user lets programs like this one use the "webcam", the "microphone", the "location" or "speech" recognition.
+pub fn privacy(what: str) -> u32 needs { host.win.All, std.Unsafe } {
+    if what == "speech" {
+        // Dictation goes through Microsoft's servers, which the user turns on once for all apps.
+        return speech(registry(win.HKEY_LOCAL_MACHINE, "SOFTWARE\\Policies\\Microsoft\\InputPersonalization", "AllowInputPersonalization")
+            registry(win.HKEY_CURRENT_USER, "Software\\Microsoft\\Speech_OneCore\\Settings\\OnlineSpeechPrivacy", "HasAccepted"))
+    }
+    let store = "Software\\Microsoft\\Windows\\CurrentVersion\\CapabilityAccessManager\\ConsentStore\\$what"
+    let rule = if what == "webcam" { "LetAppsAccessCamera" } else if what == "microphone" { "LetAppsAccessMicrophone" } else { "LetAppsAccessLocation" }
+    let name = Vec.filled(32768, 0u16)
+    let n = win.GetModuleFileNameW(win.HMODULE { raw: 0 }, mut name[..], 32768)
+    // What was said to this program stands under its path, written with "#" for "\".
+    let own = win.words(name[0..n.to_u64()]).replace("\\", "#")
+    Consents {
+        rule: registry(win.HKEY_LOCAL_MACHINE, "Software\\Policies\\Microsoft\\Windows\\AppPrivacy", rule) ?? 0
+        computer: consent(win.HKEY_LOCAL_MACHINE, store), user: consent(win.HKEY_CURRENT_USER, store)
+        unpackaged: consent(win.HKEY_CURRENT_USER, "$store\\NonPackaged"), own: consent(win.HKEY_CURRENT_USER, "$store\\NonPackaged\\$own")
+    }.allowed()
+}
+fn consent(root: win.HKEY, key: str) -> Consent needs { host.win.All, std.Unsafe } {
+    let v = win.Rt.calloc(16, 2)
+    defer win.Rt.free(v)
+    let n = win.cell(32u32)
+    defer n.release()
+    if win.RegGetValueW(root, win.w(key), win.w("Value"), win.RRF_RT_REG_SZ, 0, v, n.at()) != 0 { return .Nothing }
+    Consent.from_word(win.text(v))
+}
+/// A number of the registry; none when it is not there.
+pub fn registry(root: win.HKEY, key: str, name: str) -> Option<u32> needs { host.win.All, std.Unsafe } {
+    let v = win.cell(0u32)
+    defer v.release()
+    let n = win.cell(4u32)
+    defer n.release()
+    if win.RegGetValueW(root, win.w(key), win.w(name), win.RRF_RT_REG_DWORD, 0, v.at(), n.at()) == 0 { .Some(v.get()) } else { .None }
+}
+
+@derive(Copy) struct Looks { request: u32, what: win.Text, timer: u64, away: bool }
+const LOOKS: win.Fixed<win.Table<Looks>> = win.fixed("host.win.media.media.looks")
+/// Answers an `allow.*` with what `privacy` says. When `asking` and the user was not asked yet, Windows' page for it opens, and the
+/// answer comes once they chose or are back in the app.
+pub fn ask_privacy(request: u32, asking: bool, what: str) needs { host.win.All, std.Unsafe } {
+    let is = privacy(what)
+    if !asking || is != ALLOW_NOT_ASKED || host.C.VeinScripted() || host.C.VeinOpenOutside(host.of("ms-settings:privacy-$what")) != 0 { allowed(request, is); return }
+    let timer = host.every(0.5, request, { mut request => look(request) })
+    let kind = win.kept(what)
+    LOOKS.edit({ mut all => all.set(request.to_u64(), Looks { request, what: kind, timer, away: false }) })
+}
+fn look(request: u32) needs { host.win.All, std.Unsafe } {
+    let all = LOOKS.get()
+    let .Some(l) = all.get(request.to_u64()) else { return }
+    let inside = win.GetForegroundWindow()
+    let whose = win.cell(0u32)
+    defer whose.release()
+    let _ = win.GetWindowThreadProcessId(inside, whose.at())
+    let here = inside.raw != 0 && whose.get() == win.GetCurrentProcessId()
+    if !here { l.away = true; all.set(request.to_u64(), l) }
+    let is = privacy(l.what.get())
+    if is == ALLOW_NOT_ASKED && !(here && l.away) { return }
+    all.remove(request.to_u64())
+    host.cancel(l.timer)
+    allowed(request, is)
+}
+
+// ---- Pictures
+
+/// On a thread of Windows' pool, with COM.
+@inline pub fn aside<T: std.Copy>(move state: T, f: (T) -> ()) needs { host.win.All, std.Unsafe } {
+    host.work(move state, { s =>
+        let hr = win.CoInitializeEx(0, win.COINIT_MULTITHREADED | win.COINIT_DISABLE_OLE1DDE)
+        f(s)
+        if hr >= 0 { win.CoUninitialize() }
+    })
+}
+
+/// A picture that was loaded, in memory, as Direct2D takes it: BGRA, premultiplied. Any thread makes it, the main thread draws it.
+@derive(Copy) struct Still { w: u32, h: u32, pixels: win.Text, bitmap: win.Strong<win.ID2D1Bitmap1>, made: u32 }
+const STILL: win.Kind<Still> = win.kind("host.win.media.media.still")
+
+pub fn still(w: u32, h: u32, pixels: [u8]) -> win.Own<win.IUnknown> needs { host.win.All, std.Unsafe } {
+    let s: win.Own<win.IUnknown> = STILL.make()
+    let all = win.kept_bytes(pixels)
+    STILL.edit(s.it(), { mut s => s.w = w; s.h = h; s.pixels = all })
+    s
+}
+pub fn size_of(still: win.IUnknown) -> (u32, u32) needs { host.win.All, std.Unsafe } { let s = STILL.state(still); (s.w, s.h) }
+pub fn pixels_of(still: win.IUnknown) -> Vec<u8> needs { host.win.All, std.Unsafe } { STILL.state(still).pixels.bytes() }
+/// For the shared device context, for as long as the still is there and the device the same; none when it cannot be made.
+pub fn bitmap_of(still: win.IUnknown, dc: win.ID2D1DeviceContext) -> win.ID2D1Bitmap needs { host.win.All, std.Unsafe } {
+    let (s, now) = (STILL.state(still), host.gfx().generation)
+    if !s.bitmap.empty() && s.made == now { return win.ID2D1Bitmap { raw: s.bitmap.get().raw } }
+    let bitmap = win.none<win.ID2D1Bitmap1>()
+    let pixels = s.pixels.bytes()
+    let how = win.D2D1_BITMAP_PROPERTIES1 { pixelFormat: win.D2D1_PIXEL_FORMAT { format: win.DXGI_FORMAT_B8G8R8A8_UNORM, alphaMode: win.D2D1_ALPHA_MODE_PREMULTIPLIED }, dpiX: 96.0, dpiY: 96.0 }
+    let hr = dc.CreateBitmap_2(win.D2D1_SIZE_U { width: s.w, height: s.h }, win.Rt.of_bytes(pixels[..]), s.w * 4, how, mut bitmap)
+    defer bitmap.release()
+    STILL.edit(still, { mut s => s.bitmap = win.strong(bitmap.it()); s.made = now })
+    win.ID2D1Bitmap { raw: if hr < 0 { 0 } else { bitmap.it().raw } }
+}
+/// From its bytes. On a thread with COM. No side is longer than `most`.
+pub fn decode(bytes: [u8], most: u32) -> win.Own<win.IUnknown> needs { host.win.All, std.Unsafe } fails { win.Failed } {
+    if bytes.len() > 0xffff_ffff { fail win.Failed { code: win.E_OUTOFMEMORY } }
+    let wic = win.none<win.IWICImagingFactory>()
+    defer wic.release()
+    win.check(win.CoCreateInstance(win.CLSID_WICImagingFactory, win.IUnknown { raw: 0 }, win.CLSCTX_INPROC_SERVER, mut wic))?
+    let stream = win.none<win.IWICStream>()
+    defer stream.release()
+    win.check(wic.it().CreateStream(mut stream))?
+    win.check(stream.it().InitializeFromMemory(bytes, bytes.len().to_u32()))?
+    let decoder = win.none<win.IWICBitmapDecoder>()
+    defer decoder.release()
+    win.check(wic.it().CreateDecoderFromStream(win.IStream { raw: stream.it().raw }, 0, win.WICDecodeMetadataCacheOnDemand, mut decoder))?
+    let frame = win.none<win.IWICBitmapFrameDecode>()
+    defer frame.release()
+    win.check(decoder.it().GetFrame(0, mut frame))?
+    let (w, h) = (0u32, 0u32)
+    win.check(frame.it().GetSize(mut w, mut h))?
+    if w == 0 || h == 0 { fail win.Failed { code: win.WINCODEC_ERR_BADIMAGE } }
+    let from = win.IWICBitmapSource { raw: frame.it().raw }
+    let smaller = win.none<win.IWICBitmapScaler>()
+    defer smaller.release()
+    let (to_w, to_h) = within(w, h, most)
+    if to_w != w || to_h != h {
+        win.check(wic.it().CreateBitmapScaler(mut smaller))?
+        win.check(smaller.it().Initialize(from, to_w, to_h, win.WICBitmapInterpolationModeFant))?
+        from = win.IWICBitmapSource { raw: smaller.it().raw }
+    }
+    let plain = win.none<win.IWICFormatConverter>()
+    defer plain.release()
+    win.check(wic.it().CreateFormatConverter(mut plain))?
+    win.check(plain.it().Initialize(from, win.GUID_WICPixelFormat32bppPBGRA, win.WICBitmapDitherTypeNone, win.IWICPalette { raw: 0 }, 0.0, win.WICBitmapPaletteTypeCustom))?
+    let pixels = Vec.filled(to_w.to_u64() * to_h.to_u64() * 4, 0u8)
+    let size = pixels.len().to_u32()
+    win.check(plain.it().CopyPixels(0, to_w * 4, size, mut pixels[..]))?
+    still(to_w, to_h, pixels[..])
+}
+
+/// Whether a file was written in the last so many days.
+fn young(file: str, days: u32) -> bool needs { host.win.All, std.Unsafe } {
+    let d = win.cell(win.WIN32_FILE_ATTRIBUTE_DATA {})
+    defer d.release()
+    if win.GetFileAttributesExW(at(file), win.GetFileExInfoStandard, d.at()) == 0 { return false }
+    let now = win.FILETIME {}
+    win.GetSystemTimeAsFileTime(mut now)
+    ticks(now) - ticks(d.get().ftLastWriteTime) < days.to_i64() * 86400 * 10000000
+}
+fn ticks(t: win.FILETIME) -> i64 { t.dwHighDateTime.to_i64() * 0x1_0000_0000 + t.dwLowDateTime.to_i64() }
+
+/// One picture on its way. `then` is the address of what is told, 0 once it was or nobody wants it any more. For the main thread.
+@derive(Copy) struct Loading { then: u64, data: win.Strong<win.IUnknown>, web: u64, from: win.Text, keep: win.Text }
+const LOADING: win.Kind<Loading> = win.kind("host.win.media.media.loading")
+/// What `then` is given.
+@derive(Copy) pub struct Told { pub data: win.Strong<win.IUnknown>, pub still: win.Strong<win.IUnknown>, pub why: win.Text }
+
+/// Loads a web address or a file. `then` is told once, on the main thread and never from within this call, unless `stop` comes before: the
+/// still, or none and why. It captures nothing. `keep` is a file the bytes of a picture from the web are kept in, and read from as long as
+/// they are younger than `days`, or when the web has none.
+@inline pub fn fetch<T: std.Copy>(from: str, keep: str, days: u32, move state: T, then: (T, win.IUnknown, str) -> ()) -> win.Own<win.IUnknown> needs { host.win.All, std.Unsafe } {
+    let code = win.Code.LPTHREAD_START_ROUTINE({ box => { let t = win.unboxed<Told>(win.IUnknown { raw: box }); then(win.unboxed<T>(t.data.get()), t.still.get(), t.why.get()); 0 } })
+    begin(from, keep, days, code, win.boxed(move state))
+}
+/// Nothing is told any more.
+pub fn stop(load: win.IUnknown) needs { host.win.All, std.Unsafe } {
+    if load.raw == 0 { return }
+    let web = LOADING.edit(load, { mut l => let web = l.web; l.then = 0; l.web = 0; l.data = win.strong(win.IUnknown { raw: 0 }); web })
+    if web != 0 { host.C.VeinMediaDrop(web) }
+}
+
+@derive(Copy) struct Work { me: win.Strong<win.IUnknown>, file: win.Text, bytes: win.Text, days: u32, why: win.Text }
+@derive(Copy) struct Came { me: win.Strong<win.IUnknown>, still: win.Strong<win.IUnknown>, why: win.Text, asks: bool }
+
+pub fn begin(from: str, keep: str, days: u32, then: u64, move data: win.Own<win.IUnknown>) -> win.Own<win.IUnknown> needs { host.win.All, std.Unsafe } {
+    let me: win.Own<win.IUnknown> = LOADING.make()
+    let (address, file) = (win.kept(from), win.kept(keep))
+    LOADING.edit(me.it(), { mut l => l.then = then; l.data = win.strong(data.it()); l.from = address; l.keep = file })
+    data.release()
+    let scheme = scheme_of(from)
+    let w = Work { me: win.strong(me.it()), file: win.kept(keep), bytes: win.kept(""), days: std.num.max(days, 1), why: win.kept("") }
+    if scheme.is_empty() || scheme == "file" { w.file = win.kept(path_of(from)); w.days = 0; aside(w, { w => read(w) }) }
+    else if !keep.is_empty() { aside(w, { w => read(w) }) }
+    else { host.later(w, { w => ask(w.me.get()) }) }
+    me
+}
+/// With days, a file that was kept: when it is too old or none, the web is asked.
+fn read(w: Work) needs { host.win.All, std.Unsafe } {
+    let file = w.file.get()
+    let came = Came { me: w.me, still: win.strong(win.IUnknown { raw: 0 }), why: win.kept(""), asks: w.days != 0 }
+    if w.days != 0 && !young(file, w.days) { host.later(came, { c => arrived(c) }); return }
+    let there = false
+    let bytes = host.C.VeinMediaRead(host.of(file), mut there).bytes()
+    decoded(came, bytes[..], if there { 0 } else { win.hresult(win.ERROR_FILE_NOT_FOUND) })
+}
+fn decoded(c: Came, bytes: [u8], error: i32) needs { host.win.All, std.Unsafe } {
+    let came = c
+    if error < 0 { came.why = win.kept(said(error)); host.later(came, { c => arrived(c) }); return }
+    unpack(came, bytes) catch { win.Failed { code } => { came.why = win.kept(said(code)); host.later(came, { c => arrived(c) }) } }
+}
+fn unpack(c: Came, bytes: [u8]) needs { host.win.All, std.Unsafe } fails { win.Failed } {
+    let s = decode(bytes, 4096)?
+    defer s.release()
+    let came = c
+    came.still = win.strong(s.it())
+    came.why = win.kept("")
+    host.later(came, { c => arrived(c) })
+}
+fn arrived(c: Came) needs { host.win.All, std.Unsafe } {
+    let l = LOADING.state(c.me.get())
+    if l.then == 0 { return }
+    if c.still.empty() && c.asks { ask(c.me.get()); return }
+    let told = win.boxed(Told { data: l.data, still: c.still, why: c.why })
+    defer told.release()
+    LOADING.edit(c.me.get(), { mut l => l.then = 0; l.web = 0; l.data = win.strong(win.IUnknown { raw: 0 }) })
+    win.Rt.run(l.then, told.it().raw)
+}
+fn ask(me: win.IUnknown) needs { host.win.All, std.Unsafe } {
+    let l = LOADING.state(me)
+    if l.then == 0 { return }
+    let web = host.C.VeinMediaFetch(host.of(l.from.get()), host.of("image/*"), { status, move body, me => answered(status, body, me) }, me)
+    LOADING.edit(me, { mut l => l.web = web })
+}
+fn answered(status: i32, body: host.Reader, me: win.IUnknown) needs { host.win.All, std.Unsafe } {
+    let l = LOADING.state(me)
+    if l.then == 0 { return }
+    LOADING.edit(me, { mut l => l.web = 0 })
+    let w = Work { me: win.strong(me), file: l.keep, bytes: win.kept(""), days: 0, why: win.kept("") }
+    if status >= 200 && status <= 299 {
+        w.bytes = win.kept_bytes(body.bytes()[..])
+        aside(w, { w => unpacked(w) })
+        return
+    }
+    // What was kept is better than nothing, however old it is.
+    w.why = win.kept(if status < 0 { body.rest() } else { "the server answered $status" })
+    aside(w, { w => kept_still(w) })
+}
+fn unpacked(w: Work) needs { host.win.All, std.Unsafe } {
+    let (bytes, keep) = (w.bytes.bytes(), w.file.get())
+    let came = Came { me: w.me, still: win.strong(win.IUnknown { raw: 0 }), why: win.kept(""), asks: false }
+    let good = true
+    unpack(came, bytes[..]) catch { win.Failed { code } => { good = false; came.why = win.kept(said(code)); host.later(came, { c => arrived(c) }) } }
+    if good && !keep.is_empty() && host.C.VeinMakeFolder(host.of(host.win.system.files.folder_of(keep))) { let _ = host.C.VeinMediaWrite(host.of(keep), bytes[..]) }
+}
+fn kept_still(w: Work) needs { host.win.All, std.Unsafe } {
+    let came = Came { me: w.me, still: win.strong(win.IUnknown { raw: 0 }), why: w.why, asks: false }
+    let there = false
+    let bytes = if w.file.empty() { Vec.new() } else { host.C.VeinMediaRead(host.of(w.file.get()), mut there).bytes() }
+    if !there { host.later(came, { c => arrived(c) }); return }
+    unpack(came, bytes[..]) catch { win.Failed { .. } => host.later(came, { c => arrived(c) }) }
+}
