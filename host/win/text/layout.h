@@ -144,7 +144,7 @@ inline std::pair<std::wstring, Com<IDWriteFontCollection>> family(std::string_vi
     return f;
 }
 /// Gives every emoji of `s` that is asked for as a picture the font with the pictures.
-inline void paintEmoji(IDWriteTextLayout *l, std::wstring_view s) { VeinTextPaintEmoji(l, s.data(), s.size()); }
+inline void paintEmoji(IDWriteTextLayout *l, std::wstring_view s) { if (s.find(wchar_t(0xFE0F)) != s.npos) VeinTextPaintEmoji(l, s.data(), s.size()); }
 /// Adds a font from its file's bytes; its family, or "" when it is none.
 inline std::string addFont(std::string_view file) { std::string family; VeinTextAddFont(reinterpret_cast<const uint8_t *>(file.data()), file.size(), out(family)); return family; }
 }
