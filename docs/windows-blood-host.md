@@ -232,13 +232,13 @@ fn enter(me: win.IDropTarget, data: win.IDataObject, at: win.POINTL, effect: win
 
 - `load` runs once at the start of the app, before there is a window. A file with a `load` needs to be named nowhere.
 - Mark the interface in the list with `+` to get its `…_on`. `QueryInterface`, `AddRef` and `Release` are there by themselves.
-  There may be as many as you like: their methods are all in one `extern service`. A service of its own is another matter: Blood has room
-  for about 120 in a bundle, and with more `blood build` says only `the request is invalid`, while `blood check` is content.
+  There may be as many as you like: their methods are all in one `extern service`.
 - **Several interfaces:** `let u: win.ITfInputScope = KIND.face()` and its methods. The object answers for each, and for what each
   inherits from. The first is its identity. `KIND.as<win.ITfInputScope>(me)` is the same object by another of them.
 - **The closures capture nothing.** They are C functions; what they need is in the state. The build refuses one that captures.
 - **Not too many in one function.** `bin/vein host` accepts it, but the build ends with "the request is invalid" and names nothing. From
-  about 48 on it may happen: register them in several functions, as `load` of rich/node.blood does.
+  about 48 on it may happen: register them in several functions, as `load` of rich/node.blood does. Every
+  service in the bundle of that function counts too, so what you add there of your own should be few services, not one for each thing.
 - A struct by value is `move` in the closure, and the compiler says so.
 - `done` ends the app when a method is missing. `win.rest(t)` before it lets the others answer `E_NOTIMPL`.
 - `win.IDropTarget_on.last(t, { me => … })` is for what has to happen when the object ends. What its state holds is let go by itself.
