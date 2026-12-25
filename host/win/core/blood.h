@@ -2,6 +2,7 @@
 // in flat_*.cpp beside it.
 #pragma once
 #include "../blood.h"
+#include "crash.h"
 
 namespace vein {
 extern "C" {
