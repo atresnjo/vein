@@ -4,7 +4,7 @@
 
 /// The share sheet, one at a time: another takes its place. `over` is NULL for the window the user is in. `fields` are a text, a link,
 /// a title and a list of whole paths; `request` hears how it ended. dialogs_share.blood
-extern "C" void VeinShare(HWND over, uint32_t request, const uint8_t *fields, uint64_t size);
+extern "C" void VeinShareSheet(HWND over, uint32_t request, const uint8_t *fields, uint64_t size);
 
 namespace vein::sys {
 
