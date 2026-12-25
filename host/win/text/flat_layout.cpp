@@ -1,7 +1,5 @@
-// What layout.h and blood_layout.h declare in C++: how words, styles and pages cross to layout.blood, and the pictures among
-// words for it.
+// What layout.h declares in C++: how words, styles and pages cross to layout.blood.
 #include "layout.h"
-#include "attached.h"
 
 namespace vein::text {
 
@@ -106,42 +104,3 @@ const std::vector<Page::Line> &Page::lines() const {
 }
 }
 
-namespace vein {
-namespace {
-/// A picture among words, held for as long as a text shows it.
-struct Held final : IUnknown {
-    explicit Held(pics::PicRef p) : pic(std::move(p)) {}
-    pics::PicRef pic;
-    ULONG count = 1;
-    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID id, void **out) override {
-        *out = id == __uuidof(IUnknown) ? this : nullptr;
-        if (!*out) return E_NOINTERFACE;
-        AddRef();
-        return S_OK;
-    }
-    ULONG STDMETHODCALLTYPE AddRef() override { return ++count; }
-    ULONG STDMETHODCALLTYPE Release() override { const ULONG left = --count; if (!left) delete this; return left; }
-};
-}
-
-extern "C" {
-IUnknown *VeinTextAttached(const uint8_t *source, uint64_t length, float w, float h, uint32_t slot, plain::Size *pixels) {
-    *pixels = {0, 0};
-    Reader r{source, source + length};
-    const pics::Source src = pics::readSource(r);
-    pics::PicRef pic = text::attached(src, {w, h}, slot);
-    if (!pic) return nullptr;
-    *pixels = plain::of(pic->pixels);
-    return new Held(std::move(pic));
-}
-void VeinTextPictureDraw(IUnknown *picture, ID2D1DeviceContext *dc, float x, float y, float w, float h) {
-    if (!picture || !dc) return;
-    const pics::PicRef &pic = static_cast<Held *>(picture)->pic;
-    ID2D1Bitmap1 *b = pic ? pic->bitmap() : nullptr;
-    if (!b) return;
-    const Rect r = pics::placed(pic->points(), {w, h}, pics::FIT);
-    const D2D1_RECT_F box{x + r.x, y + r.y, x + r.x + r.w, y + r.y + r.h};
-    dc->DrawBitmap(b, &box, 1, D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC);
-}
-}
-}
