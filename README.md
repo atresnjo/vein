@@ -21,7 +21,8 @@ What differs:
 - An app is pure Blood, compiled to machine code. No JavaScript engine runs it, and there is no bridge to one.
 - The host, the part that talks to UIKit and AppKit, is Blood too. There is no Objective-C or Swift in it.
 - It runs on iPhone, Mac and Windows 11, not on Android. The [Windows part](docs/windows.md) is new: it has run in a virtual
-  machine, and on no real PC yet. There Vein draws the controls itself, after those of Windows 11, and the host is C++.
+  machine, and on no real PC yet. There Vein draws the controls itself, after those of Windows 11. The host is
+  Blood too, but for the file that reports a crash.
 - Vein draws some things itself: charts, drawings, formulas, the code editor's text, and on the Mac also plain text.
 - It is young, and there are far fewer libraries.
 
