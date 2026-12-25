@@ -1,0 +1,856 @@
+/// What drawing an SVG file decides before anything is drawn: how large it is and where it lies, what a node covers,
+/// how far references are followed, and what paints, strokes, markers, clips and filters come to. The host draws what
+/// this decides with Direct2D; words are set by a `Words` of its own, with DirectWrite.
+namespace host.win.picture.svg_plan
+
+pub const MOST_VISITS: u64 = 400000
+/// Pixels of all that is drawn aside at a time.
+pub const MOST_LAYERS: f64 = 50331648.0
+const MOST_DEEP: u64 = host.win.picture.svg_read.MOST_DEEP
+const PI: f64 = host.win.picture.svg_path.PI
+
+fn length(t: [u8], whole: f64, em: f64, none: f64) -> f64 { host.win.picture.svg_path.length(t, whole, em, none) }
+fn share(t: [u8], none: f64) -> f64 { host.win.picture.svg_path.share(t, none) }
+fn then(p: host.win.picture.svg_path.M, q: host.win.picture.svg_path.M) -> host.win.picture.svg_path.M { host.win.picture.svg_path.then(p, q) }
+fn moved(x: f64, y: f64) -> host.win.picture.svg_path.M { host.win.picture.svg_path.moved(x, y) }
+fn sized(x: f64, y: f64) -> host.win.picture.svg_path.M { host.win.picture.svg_path.sized(x, y) }
+fn transform_of(t: [u8]) -> host.win.picture.svg_path.M { host.win.picture.svg_path.transform_of(t) }
+fn eq(a: [u8], b: [u8]) -> bool { a == b }
+fn has(t: [u8], w: [u8]) -> bool { std.bytes.find(t, 0, t.len(), w) < t.len() }
+fn starts(t: [u8], with: [u8]) -> bool { t.len() >= with.len() && t[0..with.len()] == with }
+
+@derive(Copy) pub struct Size { w: f64 = 0.0, h: f64 = 0.0 }
+
+/// How `b` lies in `view`, by `preserveAspectRatio`.
+pub fn fitted(b: host.win.picture.svg_path.Rect, view: host.win.picture.svg_path.Rect, how: [u8]) -> host.win.picture.svg_path.M {
+    if b.w <= 0.0 || b.h <= 0.0 { return moved(view.x, view.y) }
+    let sx = view.w / b.w
+    let sy = view.h / b.h
+    if has(how, "none") { return then(then(moved(-b.x, -b.y), sized(sx, sy)), moved(view.x, view.y)) }
+    let k = if has(how, "slice") { std.f64.max(sx, sy) } else { std.f64.min(sx, sy) }
+    let rx = view.w - b.w * k
+    let ry = view.h - b.h * k
+    let x = view.x + (if has(how, "xMin") { 0.0 } else if has(how, "xMax") { rx } else { rx / 2.0 })
+    let y = view.y + (if has(how, "YMin") { 0.0 } else if has(how, "YMax") { ry } else { ry / 2.0 })
+    then(then(moved(-b.x, -b.y), sized(k, k)), moved(x, y))
+}
+
+/// A `viewBox`; none unless it has four numbers and a size.
+pub fn box_of(t: [u8]) -> Option<host.win.picture.svg_path.Rect> {
+    let v = host.win.picture.svg_path.numbers(t, 4)
+    if v.len() != 4 || v[2] <= 0.0 || v[3] <= 0.0 { return .None }
+    .Some(host.win.picture.svg_path.Rect { x: v[0], y: v[1], w: v[2], h: v[3] })
+}
+
+/// What a percentage of a radius is of.
+pub fn diagonal(v: Size) -> f64 { ((v.w * v.w + v.h * v.h) / 2.0).sqrt() }
+
+/// The node `href` names in the file, as `#id`.
+pub fn href(f: host.win.picture.svg_read.File, n: u64) -> Option<u64> {
+    let h: [u8] = f.nodes[n].get("href")
+    if starts(h, "#") { f.id(h[1..]) } else { .None }
+}
+
+/// An attribute of a paint server, from the one it names when it has none itself.
+pub fn of(f: host.win.picture.svg_read.File, n: u64, k: [u8]) -> view str {
+    let at: Option<u64> = .Some(n)
+    for _ in 0..16u64 {
+        let .Some(i) = at else { break }
+        if f.nodes[i].index(k) is .Some(j) { return f.nodes[i].at[j].value }
+        at = href(f, i)
+    }
+    ""
+}
+
+/// The node named by attribute `k`, when it is a `tag`.
+pub fn wanted(f: host.win.picture.svg_read.File, n: u64, k: [u8], tag: [u8]) -> Option<u64> {
+    if !f.nodes[n].has(k) { return .None }
+    let .Some(to) = f.id(host.win.picture.svg_read.named(f.nodes[n].get(k))) else { return .None }
+    if f.nodes[to].is(tag) { .Some(to) } else { .None }
+}
+
+/// Whether a node is not drawn where it stands, but only where something else takes it.
+pub fn skipped(tag: str) -> bool {
+    tag == "defs" || tag == "symbol" || tag == "clipPath" || tag == "mask" || tag == "marker" || tag == "pattern" || tag == "linearGradient"
+        || tag == "radialGradient" || tag == "filter" || tag == "style" || tag == "title" || tag == "desc" || tag == "metadata" || tag == "script"
+        || tag == "foreignObject" || tag == "stop"
+}
+
+/// What a `switch` draws: the first node in it that asks for nothing that is not here.
+pub fn chosen(f: host.win.picture.svg_read.File, n: u64) -> Option<u64> {
+    for k in f.nodes[n].kids {
+        let kid = f.nodes[k]
+        if !kid.tag.is_empty() && !kid.has("requiredExtensions") && !kid.is("foreignObject") { return .Some(k) }
+    }
+    .None
+}
+
+// ---- Following
+
+/// Sets the words of `text` nodes, which takes the system's fonts.
+pub trait Words {
+    /// The outline of the words of the `text` node `n` where they stand, in its units. It counts what it visits in `w`.
+    fn outline(mut t: Self, mut w: Walk, f: host.win.picture.svg_read.File, n: u64, s: host.win.picture.svg_read.Look) -> host.win.picture.svg_path.Path
+}
+
+/// How far a drawing has come: what percentages are of, the nodes visited, how deep it is, and the references being
+/// followed. They bound what a file can make it do.
+pub struct Walk { view: Size = Size {}, visits: u64 = 0, deep: u64 = 0, within: Vec<u64> = [] }
+
+/// Counts one more node; false when that is too many.
+pub fn Walk.step(mut w: Walk) -> bool {
+    w.visits += 1
+    w.visits <= MOST_VISITS
+}
+/// Whether `n` may be followed now: it is not within itself, not too deep and not too much. Then `leave` it afterwards.
+pub fn Walk.enter(mut w: Walk, n: Option<u64>) -> bool {
+    let .Some(i) = n else { return false }
+    if w.deep >= MOST_DEEP || !w.step() || w.within.contains(i) { return false }
+    w.within.push(i)
+    w.deep += 1
+    true
+}
+pub fn Walk.leave(mut w: Walk, n: u64) {
+    w.deep -= 1
+    for i in 0..w.within.len() {
+        if w.within[i] == n {
+            let last = w.within.len() - 1
+            w.within[i] = w.within[last]
+            w.within.truncate(last)
+            return
+        }
+    }
+}
+/// A length across, or down, of attribute `k`.
+pub fn Walk.x(w: Walk, node: host.win.picture.svg_read.Node, k: [u8], s: host.win.picture.svg_read.Look, none: f64) -> f64 { length(node.get(k), w.view.w, s.size, none) }
+pub fn Walk.y(w: Walk, node: host.win.picture.svg_read.Node, k: [u8], s: host.win.picture.svg_read.Look, none: f64) -> f64 { length(node.get(k), w.view.h, s.size, none) }
+
+// ---- Shapes
+
+/// The outline of a shape; none for what is no shape.
+pub fn Walk.shape<T: Words>(mut w: Walk, mut t: T, f: host.win.picture.svg_read.File, n: u64, s: host.win.picture.svg_read.Look) -> Option<host.win.picture.svg_path.Path> {
+    let node = f.nodes[n]
+    let p = host.win.picture.svg_path.Path {}
+    if node.is("path") { return .Some(host.win.picture.svg_path.path_of(node.get("d"))) }
+    if node.is("rect") {
+        let wide = w.x(node, "width", s, 0.0)
+        let high = w.y(node, "height", s, 0.0)
+        if wide <= 0.0 || high <= 0.0 { return .Some(p) }
+        let rx = w.x(node, "rx", s, -1.0)
+        let ry = w.y(node, "ry", s, -1.0)
+        if rx < 0.0 { rx = ry }
+        if ry < 0.0 { ry = rx }
+        p.rect(host.win.picture.svg_path.Rect { x: w.x(node, "x", s, 0.0), y: w.y(node, "y", s, 0.0), w: wide, h: high }, std.f64.min(rx, wide / 2.0), std.f64.min(ry, high / 2.0))
+        return .Some(p)
+    }
+    let circle = node.is("circle")
+    if circle || node.is("ellipse") {
+        let rx = if circle { length(node.get("r"), diagonal(w.view), s.size, 0.0) } else { w.x(node, "rx", s, -1.0) }
+        let ry = if circle { rx } else { w.y(node, "ry", s, -1.0) }
+        if rx < 0.0 { rx = ry }
+        if ry < 0.0 { ry = rx }
+        if rx > 0.0 && ry > 0.0 { p.ellipse(host.win.picture.svg_path.P { x: w.x(node, "cx", s, 0.0), y: w.y(node, "cy", s, 0.0) }, rx, ry) }
+        return .Some(p)
+    }
+    if node.is("line") {
+        p.start(host.win.picture.svg_path.P { x: w.x(node, "x1", s, 0.0), y: w.y(node, "y1", s, 0.0) })
+        p.line(host.win.picture.svg_path.P { x: w.x(node, "x2", s, 0.0), y: w.y(node, "y2", s, 0.0) })
+        return .Some(p)
+    }
+    let closed = node.is("polygon")
+    if closed || node.is("polyline") {
+        let points: [u8] = node.get("points")
+        let at = host.win.picture.svg_path.Scan {}
+        loop {
+            let .Some(x) = at.number(points) else { break }
+            let .Some(y) = at.number(points) else { break }
+            if p.is_empty() { p.start(host.win.picture.svg_path.P { x, y }) } else { p.line(host.win.picture.svg_path.P { x, y }) }
+        }
+        if closed && !p.is_empty() { p.close() }
+        return .Some(p)
+    }
+    if node.is("text") { return .Some(Words.outline(mut t, mut w, f, n, s)) }
+    .None
+}
+
+/// What a node covers in the space around it, or in its `own`, without strokes; null for nothing. Paints, clips, masks
+/// and filters go by its own.
+pub fn Walk.bounds<T: Words>(mut w: Walk, mut t: T, f: host.win.picture.svg_read.File, n: u64, up: host.win.picture.svg_read.Look, own: bool) -> host.win.picture.svg_path.Rect {
+    let node = f.nodes[n]
+    if node.tag.is_empty() || w.deep >= MOST_DEEP || !w.step() { return host.win.picture.svg_path.Rect {} }
+    let s = host.win.picture.svg_read.inside(f, up, n)
+    let r = host.win.picture.svg_path.Rect {}
+    if w.shape(mut t, f, n, s) is .Some(p) { r = p.bounds() }
+    else if node.is("image") { r = host.win.picture.svg_path.Rect { x: w.x(node, "x", s, 0.0), y: w.y(node, "y", s, 0.0), w: w.x(node, "width", s, 0.0), h: w.y(node, "height", s, 0.0) } }
+    else if node.is("use") {
+        let to = href(f, n)
+        if w.enter(to) {
+            let k = to ?? 0
+            r = if f.nodes[k].is("symbol") || f.nodes[k].is("svg") { w.bounds_of_kids(mut t, f, k, host.win.picture.svg_read.inside(f, s, k)) } else { w.bounds(mut t, f, k, s, false) }
+            w.leave(k)
+        }
+        if !r.null() { r.x += w.x(node, "x", s, 0.0); r.y += w.y(node, "y", s, 0.0) }
+    } else if node.is("g") || node.is("a") || node.is("svg") || node.is("switch") { r = w.bounds_of_kids(mut t, f, n, s) }
+    if own || !node.has("transform") { r } else { transform_of(node.get("transform")).box(r) }
+}
+pub fn Walk.bounds_of_kids<T: Words>(mut w: Walk, mut t: T, f: host.win.picture.svg_read.File, n: u64, s: host.win.picture.svg_read.Look) -> host.win.picture.svg_path.Rect {
+    let all = host.win.picture.svg_path.Rect {}
+    w.deep += 1
+    for k in f.nodes[n].kids { all.cover(w.bounds(mut t, f, k, s, false)) }
+    w.deep -= 1
+    all
+}
+
+// ---- The picture
+
+/// How large a file says its picture is, or as far as what it draws; none for one of no size or a size past reason.
+pub fn Walk.size_of<T: Words>(mut w: Walk, mut t: T, f: host.win.picture.svg_read.File) -> Option<Size> {
+    let root = f.nodes[f.root]
+    let wide = side(root.get("width"))
+    let high = side(root.get("height"))
+    if box_of(root.get("viewBox")) is .Some(b) {
+        if wide <= 0.0 && high <= 0.0 { wide = b.w; high = b.h }
+        else if wide <= 0.0 { wide = high * b.w / b.h }
+        else if high <= 0.0 { high = wide * b.h / b.w }
+    } else if wide <= 0.0 || high <= 0.0 {
+        w.view = Size { w: if wide > 0.0 { wide } else { 100.0 }, h: if high > 0.0 { high } else { 100.0 } }
+        let all = w.bounds_of_kids(mut t, f, f.root, host.win.picture.svg_read.inside(f, host.win.picture.svg_read.Look {}, f.root))
+        if wide <= 0.0 { wide = if all.null() { 0.0 } else { all.right() } }
+        if high <= 0.0 { high = if all.null() { 0.0 } else { all.bottom() } }
+    }
+    if !(wide > 0.0 && high > 0.0) || wide > 1e6 || high > 1e6 { return .None }
+    .Some(Size { w: wide, h: high })
+}
+fn side(said: str) -> f64 {
+    let t: [u8] = host.win.picture.svg_path.trim(said)
+    if eq(t, "auto") || (!t.is_empty() && t[t.len() - 1] == '%') { 0.0 } else { length(t, 0.0, 16.0, 0.0) }
+}
+
+/// How the whole picture of `size` is drawn into `w` by `h` pixels: through `m`, with what percentages are of, and the
+/// pixels a unit of the outermost picture has.
+pub struct Frame { m: host.win.picture.svg_path.M, view: Size, base: f64 }
+
+pub fn frame(f: host.win.picture.svg_read.File, size: Size, w: f64, h: f64) -> Frame {
+    let m = sized(w / size.w, h / size.h)
+    let base = m.area().sqrt()
+    let root = f.nodes[f.root]
+    if box_of(root.get("viewBox")) is .Some(b) {
+        let all = host.win.picture.svg_path.Rect { x: 0.0, y: 0.0, w: size.w, h: size.h }
+        return Frame { m: then(fitted(b, all, root.get("preserveAspectRatio")), m), view: Size { w: b.w, h: b.h }, base }
+    }
+    Frame { m, view: size, base }
+}
+
+/// The `image` nodes with an SVG file of their own in base64, and where that begins in their `href`: at most 64. They are
+/// read and drawn before the picture.
+pub fn svg_images(f: host.win.picture.svg_read.File) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    for i in 0..f.nodes.len() {
+        if !f.nodes[i].is("image") { continue }
+        let t: [u8] = f.nodes[i].get("href")
+        let at = std.bytes.find_byte(t, 0, t.len(), ',')
+        if !starts(t, "data:image/svg") || at == t.len() || !has(t[0..at], ";base64") { continue }
+        if out.len() == 64 { break }
+        out.push((i, at + 1))
+    }
+    out
+}
+/// The pixels a picture in a picture is drawn at.
+pub fn drawn_size(size: Size) -> (u32, u32) {
+    let k = std.f64.min(1024.0 / std.f64.max(size.w, size.h), 4.0)
+    (std.f64.max(size.w * k, 1.0).to_u32(), std.f64.max(size.h * k, 1.0).to_u32())
+}
+/// Where the base64 of a picture in the file begins in its `href`: one of pixels in a `data:` URL. What lies elsewhere is
+/// not loaded, and an SVG one is drawn before (`svg_images`).
+pub fn picture_data(h: [u8]) -> Option<u64> {
+    let at = std.bytes.find(h, 0, h.len(), ";base64,")
+    if !starts(h, "data:") || at == h.len() || starts(h, "data:image/svg") { .None } else { .Some(at + 8) }
+}
+
+/// Where a picture of `wide` by `high` pixels is drawn for an `image` node: within `r`, through `m` from its pixels.
+/// `sharp`: its pixels are not smoothed.
+pub struct Placed { r: host.win.picture.svg_path.Rect, m: host.win.picture.svg_path.M, sharp: bool }
+
+pub fn Walk.placed(w: Walk, f: host.win.picture.svg_read.File, n: u64, s: host.win.picture.svg_read.Look, wide: f64, high: f64) -> Option<Placed> {
+    let node = f.nodes[n]
+    let own = host.win.picture.svg_path.Rect { x: 0.0, y: 0.0, w: wide, h: high }
+    let r = host.win.picture.svg_path.Rect { x: w.x(node, "x", s, 0.0), y: w.y(node, "y", s, 0.0), w: w.x(node, "width", s, -1.0), h: w.y(node, "height", s, -1.0) }
+    if r.w < 0.0 { r.w = if r.h >= 0.0 { r.h * own.w / own.h } else { own.w } }
+    if r.h < 0.0 { r.h = r.w * own.h / own.w }
+    if r.w <= 0.0 || r.h <= 0.0 { return .None }
+    let how: [u8] = node.get("image-rendering")
+    .Some(Placed { r, m: fitted(own, r, node.get("preserveAspectRatio")), sharp: eq(how, "pixelated") || eq(how, "optimizeSpeed") })
+}
+
+/// A nested picture, or a symbol where `use` puts it: as large as `r`, with `inner` from its units into that, and what
+/// percentages are of in it. `clip`: what lies outside `r` does not show.
+pub struct Nest { r: host.win.picture.svg_path.Rect, inner: host.win.picture.svg_path.M, view: Size, clip: bool }
+
+/// `wide` and `high` are those `use` gives it, empty for its own.
+pub fn Walk.nest(w: Walk, f: host.win.picture.svg_read.File, n: u64, s: host.win.picture.svg_read.Look, wide: [u8], high: [u8]) -> Option<Nest> {
+    let node = f.nodes[n]
+    let was = w.view
+    let r = host.win.picture.svg_path.Rect { x: 0.0, y: 0.0, w: length(if wide.is_empty() { node.get("width") } else { wide }, was.w, s.size, was.w), h: length(if high.is_empty() { node.get("height") } else { high }, was.h, s.size, was.h) }
+    if r.w <= 0.0 || r.h <= 0.0 { return .None }
+    let over: [u8] = node.get("overflow")
+    let clip = !eq(over, "visible") && !eq(over, "auto")
+    if box_of(node.get("viewBox")) is .Some(b) { return .Some(Nest { r, inner: fitted(b, r, node.get("preserveAspectRatio")), view: Size { w: b.w, h: b.h }, clip }) }
+    .Some(Nest { r, inner: host.win.picture.svg_path.M {}, view: Size { w: r.w, h: r.h }, clip })
+}
+
+// ---- What goes around
+
+@derive(Copy, Eq) pub enum Blend { Multiply, Screen, Overlay, Darken, Lighten, ColorDodge, ColorBurn, HardLight, SoftLight, Difference, Exclusion, Hue, Saturation, Color, Luminosity, Plus }
+
+/// How `mix-blend-mode` or `feBlend` says to mix; none for `normal` and what is not known.
+pub fn blend_of(t: [u8]) -> Option<Blend> {
+    if eq(t, "multiply") { .Some(.Multiply) } else if eq(t, "screen") { .Some(.Screen) } else if eq(t, "overlay") { .Some(.Overlay) }
+    else if eq(t, "darken") { .Some(.Darken) } else if eq(t, "lighten") { .Some(.Lighten) } else if eq(t, "color-dodge") { .Some(.ColorDodge) }
+    else if eq(t, "color-burn") { .Some(.ColorBurn) } else if eq(t, "hard-light") { .Some(.HardLight) } else if eq(t, "soft-light") { .Some(.SoftLight) }
+    else if eq(t, "difference") { .Some(.Difference) } else if eq(t, "exclusion") { .Some(.Exclusion) } else if eq(t, "hue") { .Some(.Hue) }
+    else if eq(t, "saturation") { .Some(.Saturation) } else if eq(t, "color") { .Some(.Color) } else if eq(t, "luminosity") { .Some(.Luminosity) }
+    else if eq(t, "plus-lighter") { .Some(.Plus) } else { .None }
+}
+
+/// The filter a node is drawn through: none, a `filter` node of the file, or the first node of a file made of what
+/// `filter: blur(2px)` says.
+pub enum Filter { Nothing, In(u64), Own(host.win.picture.svg_read.File) }
+
+/// What goes around what a node draws: the clip path, mask and filter it names, its opacity, how it mixes, and the box
+/// those go by, null when none needs it.
+pub struct Around {
+    clip: Option<u64> = .None
+    mask: Option<u64> = .None
+    filter: Filter = .Nothing
+    opacity: f64 = 1.0
+    blend: Option<Blend> = .None
+    b: host.win.picture.svg_path.Rect = host.win.picture.svg_path.Rect {}
+}
+
+/// Whether the node is drawn as it is.
+pub fn Around.bare(a: Around) -> bool { a.clip is .None && a.mask is .None && a.filter is .Nothing && a.opacity == 1.0 && a.blend is .None }
+
+/// What goes around node `n`, drawn through `m`; none when nothing of it shows. `soft`: a filter is taken.
+pub fn Walk.around<T: Words>(mut w: Walk, mut t: T, f: host.win.picture.svg_read.File, n: u64, s: host.win.picture.svg_read.Look, m: host.win.picture.svg_path.M, soft: bool) -> Option<Around> {
+    let node = f.nodes[n]
+    let a = Around { clip: wanted(f, n, "clip-path", "clipPath"), mask: wanted(f, n, "mask", "mask"), opacity: share(node.get("opacity"), 1.0), blend: blend_of(node.get("mix-blend-mode")) }
+    let said = host.win.picture.svg_path.trim(node.get("filter"))
+    if soft && !said.is_empty() && said != "none" {
+        if said.starts_with("url(") {
+            if wanted(f, n, "filter", "filter") is .Some(i) { a.filter = .In(i) }
+        } else if written(said) is .Some(own) {
+            if !own.nodes[own.root].kids.is_empty() { a.filter = .Own(own) }
+        }
+    }
+    if a.opacity <= 0.0 { return .None }
+    if a.bare() { return .Some(a) }
+    if m.area() < 1e-12 { return .None }
+    if a.clip.is_some() || a.mask.is_some() || !(a.filter is .Nothing) {
+        a.b = if node.up is .Some(up) { w.bounds(mut t, f, n, host.win.picture.svg_read.natural(f, .Some(up)), true) } else { w.bounds_of_kids(mut t, f, n, s) }
+    }
+    .Some(a)
+}
+
+/// The `x`, `y`, `width` and `height` of a pattern, a mask or a filter, by its units; `from` and `across` of the box it
+/// goes by when it has none.
+pub fn Walk.box_in(w: Walk, f: host.win.picture.svg_read.File, n: u64, b: host.win.picture.svg_path.Rect, user: bool, s: host.win.picture.svg_read.Look, from: f64, across: f64) -> host.win.picture.svg_path.Rect {
+    let whole = if user { w.view } else { Size { w: 1.0, h: 1.0 } }
+    let r = host.win.picture.svg_path.Rect {
+        x: length(of(f, n, "x"), whole.w, s.size, from * whole.w), y: length(of(f, n, "y"), whole.h, s.size, from * whole.h)
+        w: length(of(f, n, "width"), whole.w, s.size, across * whole.w), h: length(of(f, n, "height"), whole.h, s.size, across * whole.h)
+    }
+    if user { r } else { host.win.picture.svg_path.Rect { x: b.x + r.x * b.w, y: b.y + r.y * b.h, w: r.w * b.w, h: r.h * b.h } }
+}
+
+/// Where a mask is drawn aside, for what covers `b`; none when it goes by a box and there is none.
+pub fn Walk.mask_box(w: Walk, f: host.win.picture.svg_read.File, n: u64, b: host.win.picture.svg_path.Rect, s: host.win.picture.svg_read.Look) -> Option<host.win.picture.svg_path.Rect> {
+    let node = f.nodes[n]
+    let user = node.get("maskUnits") == "userSpaceOnUse"
+    if (!user || node.get("maskContentUnits") == "objectBoundingBox") && b.null() { return .None }
+    .Some(w.box_in(f, n, b, user, s, -0.1, 1.2))
+}
+
+/// One shape of a clip path: its outline in the units of what is clipped and how it is filled, and the clip path `more`
+/// it is clipped by itself, with the box that one goes by and where it stands.
+pub struct Piece {
+    path: host.win.picture.svg_path.Path
+    even_odd: bool
+    more: Option<u64> = .None
+    more_box: host.win.picture.svg_path.Rect = host.win.picture.svg_path.Rect {}
+    at: host.win.picture.svg_path.M = host.win.picture.svg_path.M {}
+}
+
+/// The shapes of clip path `node` for what covers `b`, to be joined. It is entered first and left after.
+pub fn Walk.pieces<T: Words>(mut w: Walk, mut t: T, f: host.win.picture.svg_read.File, node: u64, b: host.win.picture.svg_path.Rect) -> Vec<Piece> {
+    let out: Vec<Piece> = []
+    let s = host.win.picture.svg_read.natural(f, .Some(node))
+    let m = transform_of(f.nodes[node].get("transform"))
+    if f.nodes[node].get("clipPathUnits") == "objectBoundingBox" { m = if b.null() { sized(0.0, 0.0) } else { then(m, host.win.picture.svg_path.into(b)) } }
+    for k in f.nodes[node].kids {
+        let kid = f.nodes[k]
+        if kid.tag.is_empty() || kid.get("display") == "none" || !w.step() { continue }
+        let look = host.win.picture.svg_read.inside(f, s, k)
+        let from = k
+        let at = m
+        if kid.is("use") {
+            let .Some(to) = href(f, k) else { continue }
+            from = to
+            at = then(then(moved(w.x(kid, "x", look, 0.0), w.y(kid, "y", look, 0.0)), transform_of(kid.get("transform"))), m)
+            look = host.win.picture.svg_read.inside(f, look, to)
+        }
+        if look.hidden { continue }
+        let .Some(p) = w.shape(mut t, f, from, look) else { continue }
+        if p.is_empty() { continue }
+        let piece = Piece { path: p.through(then(transform_of(f.nodes[from].get("transform")), at)), even_odd: look.clip_even_odd, at }
+        if wanted(f, k, "clip-path", "clipPath") is .Some(more) {
+            piece.more = .Some(more)
+            piece.more_box = w.bounds(mut t, f, k, s, true)
+        }
+        out.push(piece)
+    }
+    out
+}
+
+/// The pixels of a bitmap to draw `area` aside in, for what is drawn through `m` and shows within `clip`, when `layers`
+/// pixels are aside already; none when nothing of it shows or there is no room.
+pub fn aside_place(area: host.win.picture.svg_path.Rect, m: host.win.picture.svg_path.M, clip: host.win.picture.svg_path.Rect, layers: f64) -> Option<host.win.picture.svg_path.Rect> {
+    let r = host.win.picture.svg_path.shared(m.box(area), clip)
+    if r.null() { return .None }
+    let x = std.f64.floor(r.x)
+    let y = std.f64.floor(r.y)
+    let w = std.f64.ceil(r.right()) - x
+    let h = std.f64.ceil(r.bottom()) - y
+    if w * h + layers > MOST_LAYERS || w > 8192.0 || h > 8192.0 { return .None }
+    .Some(host.win.picture.svg_path.Rect { x, y, w, h })
+}
+
+/// Whether `r` drawn through `m` covers all of `clip` upright, so that cutting to it changes nothing.
+pub fn covers(r: host.win.picture.svg_path.Rect, m: host.win.picture.svg_path.M, clip: host.win.picture.svg_path.Rect) -> bool {
+    let all = m.box(r)
+    m.level() && all.x <= clip.x + 0.01 && all.y <= clip.y + 0.01 && all.right() >= clip.right() - 0.01 && all.bottom() >= clip.bottom() - 0.01
+}
+
+// ---- Paints
+
+/// What a paint comes to: nothing, a color with its opacity in it, or the pattern or gradient of a node.
+@derive(Copy) pub enum Brush { Nothing, Solid(host.win.picture.svg_read.Ink), Pattern(u64), Gradient(u64) }
+
+fn faded(k: host.win.picture.svg_read.Ink, o: f64) -> host.win.picture.svg_read.Ink { host.win.picture.svg_read.Ink { a: std.f64.clamp(k.a * o, 0.0, 1.0), ..k } }
+
+/// What paint `p` comes to at opacity `o`. A pattern or gradient that draws nothing leaves nothing.
+pub fn brush_of(f: host.win.picture.svg_read.File, p: host.win.picture.svg_read.Paint, o: f64, s: host.win.picture.svg_read.Look) -> Brush {
+    if p.kind == .Nothing || o <= 0.0 { return .Nothing }
+    if p.kind == .Ref {
+        let n = f.id(f.text(p.name))
+        if n is .Some(i) {
+            if f.nodes[i].is("pattern") { return .Pattern(i) }
+            if f.nodes[i].is("linearGradient") || f.nodes[i].is("radialGradient") { return .Gradient(i) }
+        }
+        if p.ink.a <= 0.0 { return .Nothing }
+    }
+    .Solid(faded(if p.kind == .Current { s.color } else { p.ink }, o))
+}
+
+@derive(Copy, Eq) pub enum Spread { Pad, Reflect, Repeat }
+/// A stop of a gradient: where, and its color with all opacities in it.
+@derive(Copy) pub struct Stop { at: f64, ink: host.win.picture.svg_read.Ink }
+/// A gradient, through `m`: along the line from `from` to `to`, or `round` around `to` as far as `radius` with its
+/// focus at `from`.
+pub struct Gradient {
+    stops: Vec<Stop>
+    spread: Spread
+    m: host.win.picture.svg_path.M
+    round: bool
+    from: host.win.picture.svg_path.P
+    to: host.win.picture.svg_path.P
+    radius: f64 = 0.0
+}
+/// What a gradient comes to: one color all over, or the gradient.
+pub enum Shade { Solid(host.win.picture.svg_read.Ink), Graded(Gradient) }
+
+/// Gradient `n` at opacity `o` for what covers `b`; none when nothing is drawn.
+pub fn Walk.gradient(w: Walk, f: host.win.picture.svg_read.File, n: u64, o: f64, s: host.win.picture.svg_read.Look, b: host.win.picture.svg_path.Rect) -> Option<Shade> {
+    let from: Vec<u64> = []
+    let has: Option<u64> = .Some(n)
+    for _ in 0..16u64 {
+        let .Some(i) = has else { break }
+        if !from.is_empty() { break }
+        for k in f.nodes[i].kids { if f.nodes[k].is("stop") && from.len() < 1000 { from.push(k) } }
+        has = href(f, i)
+    }
+    let stops: Vec<Stop> = []
+    let low = 0.0
+    for k in from {
+        let said: [u8] = f.nodes[k].get("stop-color")
+        let v = if host.win.picture.svg_read.same_word(said, "currentColor") { host.win.picture.svg_read.natural(f, .Some(k)).color } else { host.win.picture.svg_read.ink(said) ?? host.win.picture.svg_read.Ink {} }
+        low = std.f64.max(low, share(f.nodes[k].get("offset"), 0.0))
+        stops.push(Stop { at: low, ink: faded(v, share(f.nodes[k].get("stop-opacity"), 1.0) * o) })
+    }
+    let user = of(f, n, "gradientUnits") == "userSpaceOnUse"
+    let round = f.nodes[n].is("radialGradient")
+    // Nothing to go by: nothing is drawn.
+    if stops.is_empty() || (!user && (b.null() || b.w <= 0.0 || b.h <= 0.0)) { return .None }
+    let whole = if user { w.view } else { Size { w: 1.0, h: 1.0 } }
+    let m = transform_of(of(f, n, "gradientTransform"))
+    if !user { m = then(m, host.win.picture.svg_path.into(b)) }
+    if m.area() < 1e-12 { return .None }
+    let spread: [u8] = of(f, n, "spreadMethod")
+    let last = stops[stops.len() - 1].ink
+    let g = Gradient { stops: [], spread: if eq(spread, "reflect") { .Reflect } else if eq(spread, "repeat") { .Repeat } else { .Pad }, m, round, from: host.win.picture.svg_path.P {}, to: host.win.picture.svg_path.P {} }
+    if round {
+        let q = host.win.picture.svg_path.P { x: length(of(f, n, "cx"), whole.w, s.size, 0.5 * whole.w), y: length(of(f, n, "cy"), whole.h, s.size, 0.5 * whole.h) }
+        let p = host.win.picture.svg_path.P {
+            x: if of(f, n, "fx").is_empty() { q.x } else { length(of(f, n, "fx"), whole.w, s.size, 0.0) }
+            y: if of(f, n, "fy").is_empty() { q.y } else { length(of(f, n, "fy"), whole.h, s.size, 0.0) }
+        }
+        let d = diagonal(whole)
+        let r1 = length(of(f, n, "r"), d, s.size, 0.5 * d)
+        let r0 = std.f64.max(length(of(f, n, "fr"), d, s.size, 0.0), 0.0)
+        if r1 <= 0.0 || r0 >= r1 { return .Some(.Solid(last)) }
+        // A focus outside is drawn in to the edge.
+        let away = std.f64.hypot(p.x - q.x, p.y - q.y)
+        let most = (r1 - r0) * 0.999
+        if away > most && away > 0.0 { p = host.win.picture.svg_path.P { x: q.x + (p.x - q.x) * most / away, y: q.y + (p.y - q.y) * most / away } }
+        // The circle it begins at: its stops begin that much further out.
+        if r0 > 0.0 { for one in mut stops { one.at = (r0 + one.at * (r1 - r0)) / r1 } }
+        g.from = p
+        g.to = q
+        g.radius = r1
+    } else {
+        g.from = host.win.picture.svg_path.P { x: length(of(f, n, "x1"), whole.w, s.size, 0.0), y: length(of(f, n, "y1"), whole.h, s.size, 0.0) }
+        g.to = host.win.picture.svg_path.P { x: length(of(f, n, "x2"), whole.w, s.size, whole.w), y: length(of(f, n, "y2"), whole.h, s.size, 0.0) }
+        // Without a length, all of it is the last color.
+        if std.f64.hypot(g.to.x - g.from.x, g.to.y - g.from.y) < 1e-9 { return .Some(.Solid(last)) }
+    }
+    g.stops = stops
+    .Some(.Graded(g))
+}
+
+/// One cell of a pattern, drawn aside as `w` by `h` pixels and repeated: the kids of node `kids` through `inner`, where
+/// percentages are of `view`; the cell is drawn through `place` at opacity `o`.
+pub struct Tile { kids: u64, w: f64, h: f64, inner: host.win.picture.svg_path.M, view: Size, place: host.win.picture.svg_path.M }
+
+/// Pattern `n` for what covers `b`, drawn through `m`; none when nothing is drawn.
+pub fn Walk.tile(w: Walk, f: host.win.picture.svg_read.File, n: u64, s: host.win.picture.svg_read.Look, b: host.win.picture.svg_path.Rect, m: host.win.picture.svg_path.M) -> Option<Tile> {
+    let has: Option<u64> = .Some(n)
+    for _ in 0..16u64 {
+        let .Some(i) = has else { break }
+        if !f.nodes[i].kids.is_empty() { break }
+        has = href(f, i)
+    }
+    let user = of(f, n, "patternUnits") == "userSpaceOnUse"
+    let boxed = of(f, n, "patternContentUnits") == "objectBoundingBox"
+    let .Some(kids) = has else { return .None }
+    if f.nodes[kids].kids.is_empty() || ((!user || boxed) && (b.null() || b.w <= 0.0 || b.h <= 0.0)) { return .None }
+    let cell = w.box_in(f, n, b, user, s, 0.0, 0.0)
+    if cell.w <= 0.0 || cell.h <= 0.0 { return .None }
+    let v = box_of(of(f, n, "viewBox"))
+    let inner = if v is .Some(one) { fitted(one, host.win.picture.svg_path.Rect { x: 0.0, y: 0.0, w: cell.w, h: cell.h }, of(f, n, "preserveAspectRatio")) }
+        else if boxed { host.win.picture.svg_path.M { a: b.w, d: b.h, e: b.x - cell.x, f: b.y - cell.y } } else { moved(-cell.x, -cell.y) }
+    let place = then(moved(cell.x, cell.y), transform_of(of(f, n, "patternTransform")))
+    let all = then(place, m)
+    if all.area() < 1e-12 { return .None }
+    let wide = std.f64.clamp(std.f64.ceil(cell.w * all.sx() - 0.01), 1.0, 4096.0)
+    let high = std.f64.clamp(std.f64.ceil(cell.h * all.sy() - 0.01), 1.0, 4096.0)
+    let view = if v is .Some(one) { Size { w: one.w, h: one.h } } else { w.view }
+    .Some(Tile { kids, w: wide, h: high, inner: then(inner, sized(wide / cell.w, high / cell.h)), view, place: then(sized(cell.w / wide, cell.h / high), place) })
+}
+
+// ---- Strokes
+
+/// How a line is drawn: `path` stroked `width` wide, with dashes and where they begin in widths, and `dots`, the
+/// points a line never leaves, filled as its ends would be; all through `m`.
+pub struct Pen {
+    path: host.win.picture.svg_path.Path
+    dots: host.win.picture.svg_path.Path
+    width: f64
+    dashes: Vec<f64>
+    dash_at: f64
+    m: host.win.picture.svg_path.M
+}
+
+/// The stroke of `path` of node `n`, drawn through `m` where a unit of the outermost picture is `base` pixels; none
+/// when there is none.
+pub fn Walk.pen(w: Walk, f: host.win.picture.svg_read.File, n: u64, s: host.win.picture.svg_read.Look, path: host.win.picture.svg_path.Path, m: host.win.picture.svg_path.M, base: f64) -> Option<Pen> {
+    if s.stroke.kind == .Nothing || s.width <= 0.0 || s.stroke_opacity <= 0.0 || path.is_empty() { return .None }
+    let dash: Vec<f64> = []
+    let sum = 0.0
+    let t: [u8] = f.text(s.dashes)
+    let at: u64 = 0
+    while at < t.len() && dash.len() < 32 {
+        while at < t.len() && (host.win.picture.svg_path.blank(t[at]) || t[at] == ',') { at += 1 }
+        let to = at
+        while to < t.len() && !host.win.picture.svg_path.blank(t[to]) && t[to] != ',' { to += 1 }
+        if to > at {
+            let one = std.f64.max(0.0, length(t[at..to], w.view.w, s.size, 0.0))
+            dash.push(one)
+            sum += one
+        }
+        at = to
+    }
+    if dash.len() % 2 == 1 { for i in 0..dash.len() { dash.push(dash[i]) } }
+    // So many dashes would never end.
+    let r = path.bounds()
+    if sum <= 0.0 || r.null() || (r.w + r.h) / sum > 100000.0 { dash.clear() }
+    let (lines, dots) = apart(path, s.width, s.cap)
+    let width = s.width
+    let dash_at = s.dash_at
+    let to = m
+    if f.nodes[n].get("vector-effect") == "non-scaling-stroke" && m.area() > 1e-12 && s.stroke.kind != .Ref {
+        lines = lines.through(m)
+        dots = host.win.picture.svg_path.Path {}
+        to = host.win.picture.svg_path.M {}
+        width = width * base
+        dash_at = dash_at * base
+        for d in mut dash { d = d * base }
+    }
+    for d in mut dash { d = d / width }
+    .Some(Pen { path: lines, dots, width, dashes: dash, dash_at: dash_at / width, m: to })
+}
+
+/// The figures of a path that go somewhere, and dots for those that never leave their point, which Direct2D may leave
+/// out.
+fn apart(path: host.win.picture.svg_path.Path, width: f64, cap: host.win.picture.svg_read.Cap) -> (host.win.picture.svg_path.Path, host.win.picture.svg_path.Path) {
+    let p = host.win.picture.svg_path.Path {}
+    let dots = host.win.picture.svg_path.Path {}
+    let i: u64 = 0
+    let at: u64 = 0
+    let n = path.steps.len()
+    while i < n {
+        let to = i
+        let end = at
+        let r = host.win.picture.svg_path.Rect {}
+        loop {
+            let k: u64 = match path.steps[to] { .Curve => 3, .Close => 0, _ => 1 }
+            for j in 0..k { r.add(path.points[end + j]) }
+            end += k
+            to += 1
+            if to >= n || path.steps[to] == .Move { break }
+        }
+        let dot = r.w < 1e-9 && r.h < 1e-9
+        if dot && to - i > 1 {
+            let k = width / 2.0
+            if cap == .Round { dots.ellipse(host.win.picture.svg_path.P { x: r.x, y: r.y }, k, k) }
+            else if cap == .Square { dots.rect(host.win.picture.svg_path.Rect { x: r.x - k, y: r.y - k, w: width, h: width }, 0.0, 0.0) }
+        }
+        if !dot {
+            for j in i..to { p.steps.push(path.steps[j]) }
+            for j in at..end { p.points.push(path.points[j]) }
+        }
+        i = to
+        at = end
+    }
+    (p, dots)
+}
+
+// ---- Markers
+
+/// A marker where a path bends: node `node`, its kids drawn in `look` through `inner` and then `m`, which goes on from
+/// the transform of the path. `clip`: only within `r`. `shows`: it has a size; it is entered all the same.
+pub struct Mark { node: u64, m: host.win.picture.svg_path.M, inner: host.win.picture.svg_path.M, r: host.win.picture.svg_path.Rect, clip: bool, shows: bool, look: host.win.picture.svg_read.Look }
+
+/// The marker at bend `i` of `all`, of a shape that looks as `s`; none where there is none.
+pub fn Walk.mark(w: Walk, f: host.win.picture.svg_read.File, s: host.win.picture.svg_read.Look, all: Vec<host.win.picture.svg_path.Bend>, i: u64) -> Option<Mark> {
+    let b = all[i]
+    let id = if i == 0 { s.marker_start } else if i == all.len() - 1 { s.marker_end } else { s.marker_mid }
+    let found = f.id(f.text(id))
+    if all.len() == 1 && found is .None { found = f.id(f.text(s.marker_end)) }
+    let .Some(n) = found else { return .None }
+    let node = f.nodes[n]
+    if !node.is("marker") { return .None }
+    let turns: [u8] = node.get("orient")
+    let a = length(turns, 0.0, 1.0, 0.0) * PI / 180.0
+    if starts(turns, "auto") {
+        let came = std.f64.hypot(b.before.x, b.before.y)
+        let goes = std.f64.hypot(b.after.x, b.after.y)
+        let dx = (if came > 0.0 { b.before.x / came } else { 0.0 }) + (if goes > 0.0 { b.after.x / goes } else { 0.0 })
+        let dy = (if came > 0.0 { b.before.y / came } else { 0.0 }) + (if goes > 0.0 { b.after.y / goes } else { 0.0 })
+        a = if std.f64.hypot(dx, dy) < 1e-9 { std.f64.atan2(b.before.y, b.before.x) } else { std.f64.atan2(dy, dx) }
+        if i == 0 && eq(turns, "auto-start-reverse") { a += PI }
+    }
+    let own = host.win.picture.svg_read.natural(f, .Some(n))
+    own.marks = true
+    own.mark_fill = s.fill
+    own.mark_stroke = s.stroke
+    own.mark_color = s.color
+    let k = if node.get("markerUnits") == "userSpaceOnUse" { 1.0 } else { s.width }
+    let r = host.win.picture.svg_path.Rect { x: 0.0, y: 0.0, w: length(node.get("markerWidth"), w.view.w, own.size, 3.0), h: length(node.get("markerHeight"), w.view.h, own.size, 3.0) }
+    let mark = Mark { node: n, m: host.win.picture.svg_path.M {}, inner: host.win.picture.svg_path.M {}, r, clip: node.get("overflow") != "visible", shows: r.w > 0.0 && r.h > 0.0 && k > 0.0, look: own }
+    if !mark.shows { return .Some(mark) }
+    let v = box_of(node.get("viewBox"))
+    if v is .Some(one) { mark.inner = fitted(one, r, node.get("preserveAspectRatio")) }
+    let (vw, vh) = if v is .Some(one) { (one.w, one.h) } else { (r.w, r.h) }
+    let at = mark.inner.at(host.win.picture.svg_path.P { x: length(node.get("refX"), vw, 1.0, 0.0), y: length(node.get("refY"), vh, 1.0, 0.0) })
+    mark.m = then(then(then(moved(-at.x, -at.y), sized(k, k)), host.win.picture.svg_path.turned(a)), moved(b.at.x, b.at.y))
+    .Some(mark)
+}
+
+// ---- Filters
+
+/// Whether filter `n` can be drawn for what covers `b`: it has steps, not too many, and all of them known here.
+pub fn known(f: host.win.picture.svg_read.File, n: u64, b: host.win.picture.svg_path.Rect) -> bool {
+    let kids = f.nodes[n].kids
+    if kids.is_empty() || kids.len() >= 64 || b.null() { return false }
+    for k in kids {
+        let t = f.nodes[k].tag
+        if !t.is_empty() && t != "feGaussianBlur" && t != "feOffset" && t != "feFlood" && t != "feColorMatrix" && t != "feComposite" && t != "feBlend"
+            && t != "feMerge" && t != "feDropShadow" && t != "feMorphology" && t != "feComponentTransfer" { return false }
+    }
+    true
+}
+
+/// Where filter `n` is drawn aside for what covers `b`.
+pub fn Walk.filter_box(w: Walk, f: host.win.picture.svg_read.File, n: u64, b: host.win.picture.svg_path.Rect, s: host.win.picture.svg_read.Look) -> host.win.picture.svg_path.Rect {
+    w.box_in(f, n, b, f.nodes[n].get("filterUnits") == "userSpaceOnUse", s, -0.1, 1.2)
+}
+
+/// `blur(2px)` and `drop-shadow(1px 2px 2px #0008)` as the filter they stand for; none for other functions.
+pub fn written(t: str) -> Option<host.win.picture.svg_read.File> {
+    let b: [u8] = t
+    let xml = "<svg><filter color-interpolation-filters='sRGB' x='-50%' y='-50%' width='200%' height='200%'>"
+    let any = false
+    let at: u64 = 0
+    loop {
+        let open = std.bytes.find_byte(b, at, b.len(), '(')
+        if open == b.len() { break }
+        let (w0, w1) = host.win.picture.svg_path.trimmed(b, at, open)
+        let what = b[w0..w1]
+        let to = open + 1
+        let deep: i64 = 1
+        while to < b.len() {
+            if b[to] == '(' { deep += 1 } else if b[to] == ')' { deep -= 1 }
+            if deep == 0 { break }
+            to += 1
+        }
+        let inner: view str = t[open + 1..to]
+        at = std.num.min(to + 1, b.len())
+        if eq(what, "blur") {
+            xml.push("<feGaussianBlur stdDeviation='")
+            std.text.push_f64(mut xml, length(inner, 0.0, 16.0, 0.0), 6)
+            xml.push("'/>")
+        } else if eq(what, "drop-shadow") {
+            // Its lengths, and its color before or after them.
+            let lengths: Vec<f64> = []
+            let color = ""
+            let c: [u8] = inner
+            let i: u64 = 0
+            while i < c.len() {
+                while i < c.len() && host.win.picture.svg_path.blank(c[i]) { i += 1 }
+                let end = i
+                let nested: i64 = 0
+                while end < c.len() && (nested != 0 || !host.win.picture.svg_path.blank(c[end])) {
+                    if c[end] == '(' { nested += 1 } else if c[end] == ')' { nested -= 1 }
+                    end += 1
+                }
+                let word: view str = inner[i..end]
+                i = end
+                if word.is_empty() { continue }
+                let first = word.byte(0)
+                if (first >= '0' && first <= '9') || first == '.' || first == '-' || first == '+' { lengths.push(length(word, 0.0, 16.0, 0.0)) } else { color = word.to_owned() }
+            }
+            if lengths.len() < 2 { return .None }
+            xml.push("<feDropShadow dx='")
+            std.text.push_f64(mut xml, lengths[0], 6)
+            xml.push("' dy='")
+            std.text.push_f64(mut xml, lengths[1], 6)
+            xml.push("' stdDeviation='")
+            std.text.push_f64(mut xml, if lengths.len() > 2 { lengths[2] } else { 0.0 }, 6)
+            xml.push("'")
+            if !color.is_empty() && !color.contains("'") && !color.contains("<") && !color.contains("&") { xml.push(" flood-color='$color'") }
+            xml.push("/>")
+        } else { return .None }
+        any = true
+    }
+    if !any { return .None }
+    xml.push("</filter></svg>")
+    host.win.picture.svg_read.parse(xml)
+}
+
+/// What an `feFunc` makes of values from 0 to 1: the values of a table, or 256 of them; none leaves them.
+pub fn table(e: host.win.picture.svg_read.Node) -> Vec<f64> {
+    let out: Vec<f64> = []
+    let kind: [u8] = e.get("type")
+    let v = host.win.picture.svg_path.numbers(e.get("tableValues"), 256)
+    let slope = length(e.get("slope"), 1.0, 1.0, 1.0)
+    let up = length(e.get("intercept"), 1.0, 1.0, 0.0)
+    let high = length(e.get("amplitude"), 1.0, 1.0, 1.0)
+    let power = length(e.get("exponent"), 1.0, 1.0, 1.0)
+    let offset = length(e.get("offset"), 1.0, 1.0, 0.0)
+    let linear = eq(kind, "linear")
+    let gamma = eq(kind, "gamma")
+    if eq(kind, "table") && v.len() > 1 { return v }
+    if linear || gamma || ((eq(kind, "discrete") || eq(kind, "table")) && !v.is_empty()) {
+        for i in 0..256u64 {
+            let x = i.to_f64() / 255.0
+            let y = if linear { slope * x + up } else if gamma { high * std.f64.pow(x, power) + offset } else { v[std.num.min((x * v.len().to_f64()).to_u64(), v.len() - 1)] }
+            out.push(std.f64.clamp(y, 0.0, 1.0))
+        }
+    }
+    out
+}
+
+/// The matrix of an `feColorMatrix`: rows are what comes out, columns red, green, blue, alpha and one, as in the file.
+pub fn color_matrix(k: host.win.picture.svg_read.Node) -> [f64; 20] {
+    let x: [f64; 20] = [1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0]
+    let kind: [u8] = k.get("type")
+    let v = host.win.picture.svg_path.numbers(k.get("values"), 20)
+    let three: [f64; 9] = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0]
+    if kind.is_empty() || eq(kind, "matrix") {
+        if v.len() == 20 { for i in 0..20u64 { x[i] = v[i] } }
+        return x
+    }
+    if eq(kind, "saturate") {
+        let q = if v.is_empty() { 1.0 } else { v[0] }
+        three = [0.213 + 0.787 * q, 0.715 - 0.715 * q, 0.072 - 0.072 * q, 0.213 - 0.213 * q, 0.715 + 0.285 * q, 0.072 - 0.072 * q, 0.213 - 0.213 * q, 0.715 - 0.715 * q, 0.072 + 0.928 * q]
+    } else if eq(kind, "hueRotate") {
+        let (z, q) = std.f64.sin_cos((if v.is_empty() { 0.0 } else { v[0] }) * PI / 180.0)
+        three = [0.213 + q * 0.787 - z * 0.213, 0.715 - q * 0.715 - z * 0.715, 0.072 - q * 0.072 + z * 0.928, 0.213 - q * 0.213 + z * 0.143, 0.715 + q * 0.285 + z * 0.140,
+            0.072 - q * 0.072 - z * 0.283, 0.213 - q * 0.213 - z * 0.787, 0.715 - q * 0.715 + z * 0.715, 0.072 + q * 0.928 + z * 0.072]
+    } else if eq(kind, "luminanceToAlpha") {
+        let none: [f64; 20] = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.2125, 0.7154, 0.0721, 0.0, 0.0]
+        return none
+    } else { return x }
+    for i in 0..9u64 { x[i / 3 * 5 + i % 3] = three[i] }
+    x
+}
+
+/// `stdDeviation`, across and down; `none` when it has none.
+pub fn deviations(k: host.win.picture.svg_read.Node, none: f64) -> host.win.picture.svg_path.P {
+    let v = host.win.picture.svg_path.numbers(k.get("stdDeviation"), 2)
+    let x = if v.is_empty() { none } else { std.f64.max(0.0, v[0]) }
+    host.win.picture.svg_path.P { x, y: if v.len() > 1 { std.f64.max(0.0, v[1]) } else { x } }
+}
+
+/// The color of an `feFlood` or `feDropShadow` with its opacity as alpha; `color` is the color of the text, `linear` whether
+/// the filter works in linear light.
+pub fn flood(k: host.win.picture.svg_read.Node, color: host.win.picture.svg_read.Ink, linear: bool) -> host.win.picture.svg_read.Ink {
+    let t: [u8] = k.get("flood-color")
+    let v = if host.win.picture.svg_read.same_word(t, "currentColor") { color } else { host.win.picture.svg_read.ink(t) ?? host.win.picture.svg_read.Ink {} }
+    let o = std.f64.clamp(v.a * share(k.get("flood-opacity"), 1.0), 0.0, 1.0)
+    if !linear { return host.win.picture.svg_read.Ink { a: o, ..v } }
+    host.win.picture.svg_read.Ink { r: lit(v.r), g: lit(v.g), b: lit(v.b), a: o }
+}
+fn lit(c: f64) -> f64 { if c <= 0.04045 { c / 12.92 } else { std.f64.pow((c + 0.055) / 1.055, 2.4) } }
+
+/// How far an `feOffset` or `feDropShadow` moves, in pixels as it is drawn through `m`; `boxed` when its units are of
+/// box `b`.
+pub fn offset(k: host.win.picture.svg_read.Node, s: host.win.picture.svg_read.Look, b: host.win.picture.svg_path.Rect, boxed: bool, m: host.win.picture.svg_path.M) -> host.win.picture.svg_path.P {
+    let none = if k.is("feDropShadow") { 2.0 } else { 0.0 }
+    let turn = host.win.picture.svg_path.M { a: m.a, b: m.b, c: m.c, d: m.d }
+    turn.at(host.win.picture.svg_path.P { x: length(k.get("dx"), 1.0, s.size, none) * (if boxed { b.w } else { 1.0 }), y: length(k.get("dy"), 1.0, s.size, none) * (if boxed { b.h } else { 1.0 }) })
+}
+
+/// The radius of an `feMorphology` in pixels, `sx` and `sy` of them a unit; none for what it does not change.
+pub fn radius(k: host.win.picture.svg_read.Node, sx: f64, sy: f64) -> Option<host.win.picture.svg_path.P> {
+    let v = host.win.picture.svg_path.numbers(k.get("radius"), 2)
+    let x = if v.is_empty() { 0.0 } else { v[0] * sx }
+    let y = (if v.is_empty() { 0.0 } else if v.len() > 1 { v[1] } else { v[0] }) * sy
+    if x > 0.0 && y > 0.0 && std.f64.max(x, y) < 200.0 { .Some(host.win.picture.svg_path.P { x, y }) } else { .None }
+}
+
+@derive(Copy, Eq) pub enum Composite { Over, In, Out, Atop, Xor, Lighter, Arithmetic }
+/// The `operator` of an `feComposite`.
+pub fn composite_of(t: [u8]) -> Composite {
+    if eq(t, "in") { .In } else if eq(t, "out") { .Out } else if eq(t, "atop") { .Atop } else if eq(t, "xor") { .Xor }
+    else if eq(t, "lighter") { .Lighter } else if eq(t, "arithmetic") { .Arithmetic } else { .Over }
+}
