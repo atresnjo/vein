@@ -1,0 +1,770 @@
+/// The host's own menus, drawn as Windows 11 draws its flyouts: context menus, the menu bar, menus of status items and of controls.
+/// One is open at a time, with its submenus. They are panels, so they may leave the window; Windows draws their acrylic and shadow.
+/// They follow the pointer (also one button held from what opened them), the keyboard, the access letters and the user's contrast
+/// colors, and are there for assistive technology. What the keys lead to and where the rows lie is in items.blood.
+///
+///     let at = host.win.overlay.menu.Where { by_key, ..host.win.overlay.menu.at(n.window(), host.win.overlay.menu.anchor_of(n)) }
+///     host.win.overlay.menu.open([host.win.overlay.items.item("doc.on.doc|Copy", "cmd+c", .Call(1))], at, who)
+///
+/// Nothing waits: `open` comes back at once, and `who` hears what was chosen after the menu closed.
+namespace host.win.overlay.menu
+
+/// Where a menu opens. `menu.at` makes one with the direction the app runs in.
+@derive(Copy)
+pub struct Where {
+    /// The window it belongs to; none for a menu of its own, an icon's in the taskbar.
+    pub over: host.Window = host.Window { raw: 0 }
+    /// In pixels of the screen; without a size, for a menu at a point.
+    pub anchor: host.win.overlay.place.Pixels = host.win.overlay.place.Pixels {}
+    pub side: host.win.overlay.place.Side = .Below
+    /// For `On`, the item's place in the list.
+    pub on: i32 = 0
+    /// The ends line up, not the starts.
+    pub end: bool = false
+    pub rtl: bool = false
+    /// A key opened it: the first item is highlighted.
+    pub by_key: bool = false
+    /// Points it is wide at least.
+    pub width: f32 = 0.0
+    /// It is one of the bar of menus, which hears of the pointer outside of it and of the arrows that no submenu takes.
+    pub bar: bool = false
+}
+pub fn at(over: host.Window, anchor: host.win.overlay.place.Pixels) -> Where needs { host.win.All } { Where { over, anchor, rtl: host.C.VeinRightToLeft(host.NONE) } }
+
+/// What a node covers now, in pixels of the screen, for `anchor`.
+pub fn anchor_of(n: host.Node) -> host.win.overlay.place.Pixels needs { host.win.All, std.Unsafe } {
+    let w = n.window()
+    if w.empty() { return host.win.overlay.place.Pixels {} }
+    let r = host.win.overlay.place.in_window(n)
+    let (a, b) = (w.screen(host.Point { x: r.x, y: r.y }), w.screen(host.Point { x: r.x + r.w, y: r.y + r.h }))
+    host.win.overlay.place.Pixels { left: a.x, top: a.y, right: b.x, bottom: b.y }
+}
+/// The pointer, as an anchor.
+pub fn anchor_at_pointer() -> host.win.overlay.place.Pixels needs { host.win.All } {
+    let p = host.C.VeinPointerAt()
+    host.win.overlay.place.Pixels { left: p.x, top: p.y, right: p.x, bottom: p.y }
+}
+
+// ---- The look
+
+/// Colors of the menus, 0xAARRGGBB, as they are now.
+@derive(Copy)
+pub struct Look {
+    pub text: u32, pub second: u32, pub faint: u32, pub danger: u32, pub hover: u32, pub pressed: u32, pub rule: u32, pub solid: u32
+    /// Of the words on what is highlighted.
+    pub on: u32
+    /// The user has a contrast theme on: these are its colors.
+    pub contrast: bool
+}
+pub fn look() -> Look needs { host.win.All } {
+    if host.C.VeinContrast() {
+        let (text, high) = (host.C.VeinContrastColor(win.COLOR_WINDOWTEXT.to_i32()), host.C.VeinContrastColor(win.COLOR_HIGHLIGHT.to_i32()))
+        return Look {
+            text, second: text, danger: text, rule: text, hover: high, pressed: high, contrast: true
+            faint: host.C.VeinContrastColor(win.COLOR_GRAYTEXT.to_i32()), on: host.C.VeinContrastColor(win.COLOR_HIGHLIGHTTEXT.to_i32()), solid: host.C.VeinContrastColor(win.COLOR_WINDOW.to_i32())
+        }
+    }
+    let text = either(0xE4000000, 0xFFFFFFFF)
+    Look {
+        text, on: text, second: either(0x9E000000, 0xC5FFFFFF), faint: either(0x5C000000, 0x5DFFFFFF), danger: either(0xFFC42B1C, 0xFFFF99A4), contrast: false
+        hover: either(0x09000000, 0x0FFFFFFF), pressed: either(0x06000000, 0x0AFFFFFF), rule: either(0x0F000000, 0x15FFFFFF), solid: either(0xFFF9F9F9, 0xFF2C2C2C)
+    }
+}
+fn either(light: u32, dark: u32) -> u32 needs { host.win.All } { host.C.VeinArgb(host.Color { light, dark }) }
+
+// ---- One list of items, in a panel
+
+/// An item in a state, with its words as they are set and where it lies.
+@derive(Copy)
+priv struct Row {
+    kind: host.win.overlay.items.Kind, mark: host.win.overlay.items.Mark, off: bool, danger: bool, opens: bool, windows: bool
+    run: host.win.overlay.items.Run
+    title: win.Text, symbol: win.Text, chord: win.Text
+    items: win.List<Row>
+    words: win.Strong<win.IUnknown>, words_size: host.Size
+    keys: win.Strong<win.IUnknown>, keys_size: host.Size
+    y: f32, h: f32
+}
+/// `lit` and `down` are the rows that are highlighted and pressed, counted from 1 as assistive technology does; 0 for none.
+@derive(Copy) priv struct View { rows: win.List<Row>, columns: host.win.overlay.items.Columns, full: f32, width: f32, scroll: f32, lit: u32, down: u32, rtl: bool }
+priv const VIEW: win.Kind<View> = win.kind("host.win.overlay.menu.view")
+
+fn kept(items: Vec<host.win.overlay.items.Item>) -> win.List<Row> needs { win.Rt, std.Unsafe } {
+    let all: win.List<Row> = win.List.new()
+    for i in items { all.push(Row {
+        kind: i.kind, mark: i.mark, off: i.off, danger: i.danger, opens: i.opens, windows: i.windows, run: i.run
+        title: win.kept(i.title), symbol: win.kept(i.symbol), chord: win.kept(i.chord), items: kept(i.items)
+        words: win.strong(win.IUnknown { raw: 0 }), words_size: host.Size {}, keys: win.strong(win.IUnknown { raw: 0 }), keys_size: host.Size {}, y: 0.0, h: 0.0
+    }) }
+    all
+}
+fn given(rows: win.List<Row>) -> Vec<host.win.overlay.items.Item> needs { win.Rt, std.Unsafe } {
+    let all: Vec<host.win.overlay.items.Item> = []
+    for n in 0..rows.len() {
+        let r = rows.get(n)
+        all.push(host.win.overlay.items.Item {
+            kind: r.kind, mark: r.mark, off: r.off, danger: r.danger, opens: r.opens, windows: r.windows, run: r.run
+            title: r.title.get(), symbol: r.symbol.get(), chord: r.chord.get(), items: given(r.items)
+        })
+    }
+    all
+}
+fn View.lie(v: View) -> host.win.overlay.items.Rows needs { win.Rt, std.Unsafe } {
+    let rows: Vec<host.win.overlay.items.Row> = Vec.with_capacity(v.rows.len())
+    for n in 0..v.rows.len() { let r = v.rows.get(n); rows.push(host.win.overlay.items.Row { y: r.y, h: r.h }) }
+    host.win.overlay.items.Rows { rows: move rows, full: v.full, width: v.width }
+}
+fn View.takes(v: View, row: u32) -> bool needs { win.Rt, std.Unsafe } {
+    if row == 0 || row.to_u64() > v.rows.len() { return false }
+    let r = v.rows.get(row.to_u64() - 1)
+    r.kind is .Item && !r.off
+}
+fn View.opens(v: View, row: u32) -> bool needs { win.Rt, std.Unsafe } { v.takes(row) && v.rows.get(row.to_u64() - 1).opens }
+fn some(row: u32) -> Option<u64> { if row == 0 { .None } else { .Some(row.to_u64() - 1) } }
+fn number(at: Option<u64>) -> u32 { match at { .Some(n) => n.to_u32() + 1, .None => 0 } }
+
+/// The rows of a new list, or of one that changed: at least `least` points wide.
+fn measured(items: Vec<host.win.overlay.items.Item>, least: f32) -> View needs { host.win.All, std.Unsafe } {
+    let (rows, speaks) = (kept(items), host.C.VeinSpeaksIn())
+    let (keys, words): (Vec<f32>, Vec<f32>) = ([], [])
+    for n in 0..items.len() {
+        if !(items[n].kind is .Item) || items[n].chord.is_empty() { keys.push(0.0); continue }
+        let takes = host.Size {}
+        let line: win.Own<win.IUnknown> = win.owned(host.C.VeinOverLine(host.of(host.win.overlay.words.keys(items[n].chord, speaks)), 12.0, 400, host.win.overlay.items.WIDEST, -1, mut takes).raw)
+        let it = win.strong(line.it())
+        rows.edit(n, { mut r => r.keys = it; r.keys_size = takes })
+        line.release()
+        keys.push(takes.w)
+    }
+    let columns = host.win.overlay.items.columns(items, keys[..])
+    for n in 0..items.len() {
+        if items[n].kind is .Line { words.push(0.0); continue }
+        let (head, takes) = (items[n].kind is .Header, host.Size {})
+        let line: win.Own<win.IUnknown> = win.owned(host.C.VeinOverLine(host.of(items[n].title), if head { 12.0 } else { 14.0 }, if head { 600 } else { 400 }, columns.room(items[n].kind), -1, mut takes).raw)
+        let it = win.strong(line.it())
+        rows.edit(n, { mut r => r.words = it; r.words_size = takes })
+        line.release()
+        words.push(takes.w)
+    }
+    let lie = host.win.overlay.items.rows(items, columns, words[..], least)
+    for n in 0..items.len() { let at = lie.rows[n]; rows.edit(n, { mut r => r.y = at.y; r.h = at.h }) }
+    View { rows, columns, full: lie.full, width: lie.width, scroll: 0.0, lit: 0, down: 0, rtl: false }
+}
+
+fn scroll_to(n: host.Node, to: f32) needs { host.win.All, std.Unsafe } {
+    let me = n.calls()
+    if VIEW.state(me).scroll == to { return }
+    VIEW.edit(me, { mut s => s.scroll = to })
+    n.redraw()
+}
+fn scroll_by(n: host.Node, by: f32) needs { host.win.All, std.Unsafe } { let v = VIEW.state(n.calls()); scroll_to(n, v.lie().scrolled(v.scroll, by, n.frame().h)) }
+/// Has a row in sight, clear of the arrows.
+fn show(n: host.Node, row: u32) needs { host.win.All, std.Unsafe } {
+    let .Some(at) = some(row) else { return }
+    let v = VIEW.state(n.calls())
+    scroll_to(n, v.lie().shown(at, v.scroll, n.frame().h))
+}
+fn light(n: host.Node, row: u32) needs { host.win.All, std.Unsafe } {
+    let me = n.calls()
+    if VIEW.state(me).lit == row { return }
+    VIEW.edit(me, { mut s => s.lit = row })
+    n.redraw()
+    if row != 0 { host.C.VeinCtlHighlighted(n, row) }
+}
+fn press_down(n: host.Node, row: u32) needs { host.win.All, std.Unsafe } {
+    let me = n.calls()
+    if VIEW.state(me).down == row { return }
+    VIEW.edit(me, { mut s => s.down = row })
+    n.redraw()
+}
+/// The row at a point of it.
+fn row_at(n: host.Node, v: View, p: host.Point) -> u32 needs { host.win.All, std.Unsafe } { let f = n.frame(); number(v.lie().at(p, host.Size { w: f.w, h: f.h }, v.scroll)) }
+
+fn inside(n: host.Node, p: host.Point) -> bool needs { std.Unsafe } { let f = n.frame(); p.x >= 0.0 && p.y >= 0.0 && p.x < f.w && p.y < f.h }
+
+fn draw(me: host.NodeCalls, n: host.Node, d: host.Draw) needs { host.win.All, std.Unsafe } {
+    let (v, l, f, own) = (VIEW.state(me), look(), n.frame(), n.window())
+    if l.contrast || own.empty() || !host.C.VeinWindowFrosted(own) {
+        let all = host.Rect { w: f.w, h: f.h }
+        host.win.controls.paint.fill(d, all, 8.0, l.solid)
+        host.win.controls.paint.stroke(d, all, 8.0, l.rule)
+    }
+    let more = v.full > f.h + 0.5
+    let above = if more && v.scroll > 0.5 { host.win.overlay.items.ZONE } else { 0.0 }
+    let below = if more && v.scroll < v.full - f.h - 0.5 { host.win.overlay.items.ZONE } else { 0.0 }
+    d.dc().PushAxisAlignedClip(win.D2D1_RECT_F { top: above, right: f.w, bottom: f.h - below }, win.D2D1_ANTIALIAS_MODE_PER_PRIMITIVE)
+    for i in 0..v.rows.len() {
+        let r = v.rows.get(i)
+        if r.y - v.scroll + r.h > above && r.y - v.scroll < f.h - below { draw_row(d, l, v, i.to_u32() + 1, r, f.w) }
+    }
+    d.dc().PopAxisAlignedClip()
+    let x = f.w / 2.0
+    if above > 0.0 { bent(d, x - 4.0, 12.0, x, 8.0, x + 4.0, 12.0, l.second) }
+    if below > 0.0 { bent(d, x - 4.0, f.h - 12.0, x, f.h - 8.0, x + 4.0, f.h - 12.0, l.second) }
+}
+fn stroke(d: host.Draw, ax: f32, ay: f32, bx: f32, by: f32, c: u32) needs { host.win.All, std.Unsafe } {
+    host.win.controls.paint.segment(d, host.Point { x: ax, y: ay }, host.Point { x: bx, y: by }, c, 1.25)
+}
+/// Two lines that meet at `b`.
+fn bent(d: host.Draw, ax: f32, ay: f32, bx: f32, by: f32, cx: f32, cy: f32, c: u32) needs { host.win.All, std.Unsafe } { stroke(d, ax, ay, bx, by, c); stroke(d, bx, by, cx, cy, c) }
+pub fn inked(d: host.Draw, line: win.Strong<win.IUnknown>, x: f32, y: f32, c: u32) needs { host.win.All, std.Unsafe } {
+    // One that is all clear is nothing to draw.
+    if !line.empty() && c >> 24 != 0 { host.C.VeinOverLineDraw(line.get(), d, host.Point { x, y }, c) }
+}
+
+/// Where something of width `w` begins that is at `x` from the start.
+fn View.flip(v: View, wide: f32, x: f32, w: f32) -> f32 { if v.rtl { wide - x - w } else { x } }
+
+fn draw_row(d: host.Draw, l: Look, v: View, row: u32, r: Row, wide: f32) needs { host.win.All, std.Unsafe } {
+    let (top, mid) = (r.y - v.scroll, r.y - v.scroll + r.h / 2.0)
+    let start = host.win.overlay.items.SIDE + host.win.overlay.items.PAD
+    if r.kind is .Line {
+        // As wide as the menu, a pixel high.
+        let (thick, y) = (d.scale().round().max(1.0) / d.scale(), (mid * d.scale()).round() / d.scale())
+        host.win.controls.paint.fill(d, host.Rect { y, w: wide, h: thick }, 0.0, l.rule)
+        return
+    }
+    if r.kind is .Header { inked(d, r.words, v.flip(wide, start, r.words_size.w), top + (r.h - r.words_size.h) / 2.0 + 2.0, l.second); return }
+    let lit = row == v.lit && !r.off
+    if lit { host.win.controls.paint.fill(d, host.Rect { x: host.win.overlay.items.SIDE, y: top + 2.0, w: wide - 2.0 * host.win.overlay.items.SIDE, h: r.h - 4.0 }, 4.0, if row == v.down { l.pressed } else { l.hover }) }
+    let ink = if r.off { l.faint } else if l.contrast && lit { l.on } else if r.danger { l.danger } else { l.text }
+    let soft = if r.off { l.faint } else if l.contrast && lit { l.on } else { l.second }
+    let x = start
+    if v.columns.marks {
+        let c = v.flip(wide, x, 16.0) + 8.0
+        match r.mark {
+            .Check => bent(d, c - 5.0, mid, c - 1.5, mid + 3.5, c + 5.0, mid - 3.5, ink)
+            .Dash => stroke(d, c - 4.0, mid, c + 4.0, mid, ink)
+            .Dot => host.win.controls.paint.circle(d, host.Point { x: c, y: mid }, 2.5, ink)
+            .Unmarked => ()
+        }
+        x += host.win.overlay.items.GLYPHS
+    }
+    if v.columns.symbols {
+        if !r.symbol.empty() { host.C.VeinCtlDrawSymbol(d, r.symbol.bytes(), host.Rect { x: v.flip(wide, x, 16.0), y: mid - 8.0, w: 16.0, h: 16.0 }, 14.0, 400, ink, v.rtl) }
+        x += host.win.overlay.items.GLYPHS
+    }
+    inked(d, r.words, v.flip(wide, x, r.words_size.w), mid - r.words_size.h / 2.0, ink)
+    let end = wide - start
+    if r.opens {
+        let half = host.win.overlay.items.ARROW / 2.0
+        let (c, way): (f32, f32) = (v.flip(wide, end - 2.0 * half, 2.0 * half) + half, if v.rtl { -2.0 } else { 2.0 })
+        bent(d, c - way, mid - 4.0, c + way, mid, c - way, mid + 4.0, soft)
+        end -= host.win.overlay.items.ARROW + host.win.overlay.items.BETWEEN
+    }
+    if !r.chord.empty() { inked(d, r.keys, v.flip(wide, end - r.keys_size.w, r.keys_size.w), mid - r.keys_size.h / 2.0, soft) }
+}
+
+// ---- For assistive technology: part n is row n
+
+fn about(me: host.SpeaksCalls, n: host.Node, part: u32, mut says: host.Says, texts: host.About) needs { host.win.All, std.Unsafe } {
+    let v = VIEW.state(me)
+    if part == 0 { says.role = host.R_MENU; says.rows = v.rows.len().to_i64(); return }
+    if part.to_u64() > v.rows.len() { return }
+    let r = v.rows.get(part.to_u64() - 1)
+    says.role = match r.kind {
+        .Line => host.R_SEPARATOR
+        .Header => host.R_TEXT
+        .Item => match r.mark { .Dot => host.R_MENU_RADIO, .Unmarked => host.R_MENU_ITEM, _ => host.R_MENU_CHECK }
+    }
+    says.disabled = r.off
+    says.checked = match r.mark { .Unmarked => 0, .Dash => 3, _ => 2 }
+    says.popup = r.opens
+    says.expanded = if !r.opens { 0 } else if unfolded(n, part) { 2 } else { 1 }
+    says.presses = r.kind is .Item && !r.off
+    texts.say(host.ABOUT_NAME, r.title.get())
+    texts.say(host.ABOUT_HINT, host.win.overlay.words.keys(r.chord.get(), host.C.VeinSpeaksIn()))
+}
+fn pieces(me: host.SpeaksCalls, part: u32, out: host.OutPieces) needs { host.win.All, std.Unsafe } {
+    if part == 0 { for i in 0..VIEW.state(me).rows.len() { out.push(i.to_u32() + 1, host.NONE) } }
+}
+fn placed(me: host.SpeaksCalls, n: host.Node, part: u32, mut out: host.Rect) needs { host.win.All, std.Unsafe } {
+    let (v, f) = (VIEW.state(me), n.frame())
+    out = host.Rect { w: f.w, h: f.h }
+    if part == 0 || part.to_u64() > v.rows.len() { return }
+    let r = v.rows.get(part.to_u64() - 1)
+    out.y = r.y - v.scroll
+    out.h = r.h
+}
+fn go(me: host.SpeaksCalls, n: host.Node, part: u32) needs { host.win.All, std.Unsafe } { if VIEW.state(me).takes(part) { light(n, part); show(n, part) } }
+/// A row that something is to happen to later, and the list it is in as it was.
+@derive(Copy) priv struct Spot { level: u64, row: u32, view: host.Ref }
+fn pressed(me: host.SpeaksCalls, n: host.Node, part: u32) -> bool needs { host.win.All, std.Unsafe } {
+    if !VIEW.state(me).takes(part) { return false }
+    let (levels, view) = (NOW.get().levels, n.keep())
+    let .Some(level) = levels.find({ l => l.view == view }) else { return false }
+    // It answers before the menu goes.
+    host.later(Spot { level, row: part, view }, { s => press_later(s) })
+    true
+}
+fn press_later(s: Spot) needs { host.win.All, std.Unsafe } {
+    let levels = NOW.get().levels
+    if s.level < levels.len() && levels.get(s.level).view == s.view { choose(s.level, s.row, true) }
+}
+
+// ---- What is open
+
+/// `from` is the row of the level before that it came from.
+@derive(Copy) priv struct Level { panel: host.Window, view: host.Ref, from: u32, place: host.win.overlay.place.Pixels }
+@derive(Copy)
+priv struct Now {
+    /// The menu, its submenu, and so on.
+    levels: win.List<Level>
+    at: Where
+    who: win.Strong<host.MenuCalls>
+    /// A submenu that opens, or closes, when the pointer stays, and for which level and row.
+    waits: u64, waits_level: u64, waits_row: u32
+    /// The pointer rests on the arrow of a menu that is too tall.
+    rolls: u64
+    /// Where the pointer was.
+    last: win.POINT
+    /// The button that opened it is held, and has gone on into it; and which one it was, `MK_LBUTTON` or `MK_RBUTTON`.
+    armed: bool, held: u32
+}
+priv const NOW: win.Fixed<Now> = win.fixed("host.win.overlay.menu.now")
+
+fn count() -> u64 needs { win.Rt, std.Unsafe } { NOW.get().levels.len() }
+fn view(level: u64) -> host.Node needs { host.win.All, std.Unsafe } { NOW.get().levels.get(level).view.get() }
+fn unfolded(n: host.Node, row: u32) -> bool needs { host.win.All, std.Unsafe } {
+    let (levels, me) = (NOW.get().levels, n.keep())
+    for l in 1..std.num.max(levels.len(), 1) { if levels.get(l - 1).view == me && levels.get(l).from == row { return true } }
+    false
+}
+pub fn is_open() -> bool needs { host.win.All, std.Unsafe } { count() > 0 }
+
+fn stop_waiting() needs { host.win.All, std.Unsafe } { let t = NOW.get().waits; NOW.edit({ mut s => s.waits = 0 }); host.cancel(t) }
+fn stop_rolling() needs { host.win.All, std.Unsafe } { let t = NOW.get().rolls; NOW.edit({ mut s => s.rolls = 0 }); host.cancel(t) }
+fn shut(from: u64) needs { host.win.All, std.Unsafe } {
+    stop_waiting()
+    stop_rolling()
+    while count() > from {
+        let levels = NOW.get().levels
+        let l = levels.get(levels.len() - 1)
+        let n = l.view.get()
+        levels.remove(levels.len() - 1)
+        host.C.VeinPutAway(n)
+        host.C.VeinClosePanel(l.panel)
+    }
+}
+fn finish(run: host.win.overlay.items.Run) needs { host.win.All, std.Unsafe } {
+    if count() == 0 { return }
+    host.C.VeinCtlHighlighted(host.NONE, 0)
+    shut(0)
+    // Either call may open another menu.
+    let who = win.own(NOW.get().who.get())
+    NOW.edit({ mut s => s.at = Where {}; s.who = win.strong(host.MenuCalls { raw: 0 }); s.armed = false })
+    who.it().closed()
+    if run is .Call(number) { who.it().chose(number.to_u32()) } else { host.win.overlay.bar.run(run) }
+    who.release()
+}
+/// Closes it without a choice.
+pub fn close() needs { host.win.All, std.Unsafe } { finish(.Nothing) }
+
+/// Where a menu at `anchor` may be, and the pixels per point there.
+fn ground(at: Where, anchor: host.win.overlay.place.Pixels) -> (host.win.overlay.place.Pixels, f32) needs { host.win.All, std.Unsafe } {
+    let monitor = win.MonitorFromRect(anchor.rect(), win.MONITOR_DEFAULTTONEAREST)
+    let work = host.win.overlay.place.work_area(monitor) ?? host.win.overlay.place.Pixels {}
+    if at.over.empty() {
+        let (x, y): (u32, u32) = (96, 96)
+        let _ = win.GetDpiForMonitor(monitor, win.MDT_EFFECTIVE_DPI, mut x, mut y)
+        return (work, x.to_f32() / 96.0)
+    }
+    if host.C.VeinScripted() {
+        let around = host.C.VeinHostOf(at.over)
+        let r = win.RECT {}
+        if win.GetWindowRect((if around.empty() { at.over } else { around }).hwnd(), mut r) != 0 { work = host.win.overlay.place.from_rect(r) }
+    }
+    (work, at.over.scale())
+}
+/// Makes and places one level. `row` is the item it belongs to, on the screen; none for the menu itself.
+fn add(items: Vec<host.win.overlay.items.Item>, row: Option<host.win.overlay.place.Pixels>, from: u32) needs { host.win.All, std.Unsafe } {
+    let s = NOW.get()
+    let (at, sub) = (s.at, row is .Some(_))
+    let over = if s.levels.len() == 0 { at.over } else { s.levels.get(s.levels.len() - 1).panel }
+    let anchor = row ?? at.anchor
+    let (room, dots) = ground(at, anchor)
+    let v = measured(items, if sub { 0.0 } else { at.width })
+    v.rtl = at.rtl
+    let place = host.win.overlay.place.menu(host.win.overlay.place.Menu { anchor, room, dots, side: at.side, sub, end: at.end, rtl: at.rtl, on: v.lie().middle(at.on.to_i64()) }, host.Size { w: v.width, h: v.full })
+
+    let n = host.made(VIEW)
+    VIEW.edit(n.calls(), { mut s => s = v })
+    let panel = host.C.VeinOpenPanel(over, false, true)
+    host.C.VeinPutIn(n, panel.root())
+    host.its().setFrame(n, host.Rect { w: (place.right - place.left).to_f32() / dots, h: (place.bottom - place.top).to_f32() / dots }, false)
+    NOW.edit({ mut s => s.levels.push(Level { panel, view: n.keep(), from, place }) })
+    if !sub && at.side is .On && at.on >= 0 && at.on.to_u64() < items.len() { light(n, at.on.to_u32() + 1); show(n, at.on.to_u32() + 1) }
+    host.C.VeinPlacePanel(panel, place.rect(), dots)
+    host.C.VeinCtlChanged(n)
+}
+
+/// Opens a menu, in place of one that is open. Nothing opens without items. It comes back at once: `who` hears that the menu
+/// closed, and then what was chosen.
+pub fn open(items: Vec<host.win.overlay.items.Item>, at: Where, who: host.MenuCalls) needs { host.win.All, std.Unsafe } {
+    close()
+    let all = items.clone()
+    host.win.overlay.items.tidy(mut all)
+    // The menu has the pointer from here on, also when a button is still held. The app hears of it, and may close the window.
+    if all.len() > 0 { host.C.VeinCancelPress() }
+    if all.is_empty() || (!at.over.empty() && !at.over.open()) { who.closed(); return }
+    let last = win.POINT {}
+    let _ = win.GetCursorPos(mut last)
+    let held = if win.GetKeyState(win.VK_RBUTTON.to_i32()) < 0 { win.MK_RBUTTON } else if win.GetKeyState(win.VK_LBUTTON.to_i32()) < 0 { win.MK_LBUTTON } else { 0 }
+    NOW.edit({ mut s => s.at = at; s.who = win.strong(who); s.last = last; s.held = held; s.armed = false })
+    add(all, .None, 0)
+    if at.by_key { light_first(0); show(view(0), VIEW.state(view(0).calls()).lit) }
+    // One without a window has the keyboard itself, and hears so that the user went elsewhere.
+    if at.over.empty() && !host.C.VeinScripted() {
+        let h = NOW.get().levels.get(0).panel.hwnd()
+        let _ = win.SetForegroundWindow(h)
+        let _ = win.SetFocus(h)
+    }
+}
+fn light_first(level: u64) needs { host.win.All, std.Unsafe } { let n = view(level); light(n, number(host.win.overlay.items.step(given(VIEW.state(n.calls()).rows), .None, false))) }
+
+/// Other items in the open menu, or other marks: it stays where it is.
+pub fn change(items: Vec<host.win.overlay.items.Item>) needs { host.win.All, std.Unsafe } {
+    if count() == 0 { return }
+    let all = items.clone()
+    host.win.overlay.items.tidy(mut all)
+    if all.is_empty() { close(); return }
+    shut(1)
+    let level = NOW.get().levels.get(0)
+    let n = level.view.get()
+    let old = VIEW.state(n.calls())
+    let v = measured(all, NOW.get().at.width.max(n.frame().w))
+    v.rtl = old.rtl
+    v.lit = if v.takes(old.lit) { old.lit } else { 0 }
+    v.down = old.down
+    let work = host.win.overlay.place.work_area(win.MonitorFromRect(level.place.rect(), win.MONITOR_DEFAULTTONEAREST)) ?? host.win.overlay.place.Pixels {}
+    let dots = level.panel.scale()
+    let place = host.win.overlay.place.changed(level.place, work, host.Size { w: v.width, h: v.full }, dots)
+    let h = (place.bottom - place.top).to_f32() / dots
+    v.scroll = v.lie().scrolled(old.scroll, 0.0, h)
+    VIEW.edit(n.calls(), { mut s => s = v })
+    host.its().setFrame(n, host.Rect { w: (place.right - place.left).to_f32() / dots, h }, false)
+    NOW.edit({ mut s => s.levels.edit(0, { mut l => l.place = place }) })
+    host.C.VeinPlacePanel(level.panel, place.rect(), dots)
+    n.redraw()
+    host.C.VeinCtlChanged(n)
+}
+
+// ---- Choosing
+
+fn open_row(level: u64, row: u32, by_key: bool) needs { host.win.All, std.Unsafe } {
+    let (n, levels) = (view(level), NOW.get().levels)
+    let v = VIEW.state(n.calls())
+    if !v.opens(row) { return }
+    if levels.len() > level + 1 && levels.get(level + 1).from == row {
+        if by_key && VIEW.state(view(level + 1).calls()).lit == 0 { light_first(level + 1) }
+        return
+    }
+    shut(level + 1)
+    let r = v.rows.get(row.to_u64() - 1)
+    let items = given(r.items)
+    if r.windows {
+        items.push(host.win.overlay.items.line())
+        for w in move host.win.overlay.bar.windows() { items.push(move w) }
+    }
+    host.win.overlay.items.tidy(mut items)
+    if items.is_empty() { return }
+    light(n, row)
+    let l = NOW.get().levels.get(level)
+    add(items, .Some(host.win.overlay.place.row(l.place, r.y - VIEW.state(n.calls()).scroll, r.h, l.panel.scale())), row)
+    if by_key { let last = count() - 1; light_first(last); show(view(last), VIEW.state(view(last).calls()).lit) }
+}
+fn choose(level: u64, row: u32, by_key: bool) needs { host.win.All, std.Unsafe } {
+    let v = VIEW.state(view(level).calls())
+    if v.opens(row) { open_row(level, row, by_key) } else if v.takes(row) { finish(v.rows.get(row.to_u64() - 1).run) }
+}
+
+// ---- The pointer
+
+fn level_at(p: win.POINT) -> Option<u64> needs { win.Rt, std.Unsafe } {
+    let levels = NOW.get().levels
+    let l = levels.len()
+    while l > 0 {
+        l -= 1
+        if levels.get(l).place.has(p) { return .Some(l) }
+    }
+    .None
+}
+fn in_level(l: Level, p: win.POINT) -> host.Point needs { host.win.All } {
+    let dots = l.panel.scale()
+    host.Point { x: ((p.x - l.place.left).to_f32() + 0.5) / dots, y: ((p.y - l.place.top).to_f32() + 0.5) / dots }
+}
+/// The row of a level that the pointer is on.
+fn under(level: u64, p: win.POINT) -> u32 needs { host.win.All, std.Unsafe } {
+    let l = NOW.get().levels.get(level)
+    let n = l.view.get()
+    row_at(n, VIEW.state(n.calls()), in_level(l, p))
+}
+
+@derive(Copy) priv struct Roll { level: u64, by: f32 }
+fn roll(r: Roll) needs { host.win.All, std.Unsafe } { if r.level < count() { scroll_by(view(r.level), r.by) } }
+
+/// Highlights what the pointer is on, and has submenus follow it after the moment the user set for that.
+fn hover(p: win.POINT) needs { host.win.All, std.Unsafe } {
+    let levels = NOW.get().levels
+    let last = levels.get(levels.len() - 1).view.get()
+    // Outside, the rows that lead to an open submenu stay lit; the last list forgets.
+    let .Some(l) = level_at(p) else { light(last, 0); stop_waiting(); stop_rolling(); return }
+    let n = levels.get(l).view.get()
+    let (v, at) = (VIEW.state(n.calls()), in_level(levels.get(l), p))
+    // Over an arrow at its end a tall menu goes on by itself.
+    let way = v.lie().rolls(at.y, v.scroll, n.frame().h)
+    if way == 0.0 { stop_rolling() }
+    else if NOW.get().rolls == 0 { let t = host.every(0.016, Roll { level: l, by: way * 5.0 }, { mut r => roll(r) }); NOW.edit({ mut s => s.rolls = t }) }
+    let on = if way != 0.0 { 0 } else { row_at(n, v, at) }
+    let lit = if v.takes(on) { on } else { 0 }
+    let was = NOW.get()
+    if was.waits != 0 && (was.waits_level != l || was.waits_row != lit) { stop_waiting() }
+    light(n, lit)
+    // In a submenu, the rows it came from are lit again.
+    for k in 0..l { light(levels.get(k).view.get(), levels.get(k + 1).from) }
+    let deeper = levels.len() > l + 1
+    if deeper { light(last, 0) }
+    if NOW.get().waits != 0 || (if deeper { levels.get(l + 1).from == lit } else { !v.opens(lit) }) { return }
+    let ms = win.cell(400u32)
+    let _ = win.SystemParametersInfoW(win.SPI_GETMENUSHOWDELAY, 0, ms.at(), 0)
+    let t = host.after(ms.get().to_f64() / 1000.0, Spot { level: l, row: lit, view: n.keep() }, { s => waited(s) })
+    ms.release()
+    NOW.edit({ mut s => s.waits = t; s.waits_level = l; s.waits_row = lit })
+}
+fn waited(s: Spot) needs { host.win.All, std.Unsafe } {
+    NOW.edit({ mut now => now.waits = 0 })
+    if s.level >= count() || NOW.get().levels.get(s.level).view != s.view { return }
+    let v = VIEW.state(view(s.level).calls())
+    if v.lit != s.row { return }
+    if v.opens(s.row) { open_row(s.level, s.row, false) } else { shut(s.level + 1) }
+}
+
+fn pointed(msg: u32, wp: u64, p: win.POINT, mut result: i64) needs { host.win.All, std.Unsafe } {
+    let on = level_at(p)
+    if on is .None && NOW.get().at.bar && host.win.overlay.bar.beyond(msg, p) { return }
+    let now = NOW.get()
+    if now.levels.len() == 0 { return }
+    match msg {
+        win.WM_MOUSEMOVE => {
+            // Windows says so when nothing moved, too: what the keys lit stays.
+            if p == now.last { return }
+            NOW.edit({ mut s => s.last = p; s.armed = s.armed || (s.held.to_u64() & wp != 0 && on is .Some(_)) })
+            hover(p)
+            if on is .Some(l) && wp & (win.MK_LBUTTON | win.MK_RBUTTON).to_u64() != 0 { let n = view(l); press_down(n, VIEW.state(n.calls()).lit) }
+        }
+        win.WM_LBUTTONDOWN | win.WM_RBUTTONDOWN | win.WM_MBUTTONDOWN | win.WM_XBUTTONDOWN | win.WM_LBUTTONDBLCLK | win.WM_RBUTTONDBLCLK => {
+            // The press that closes it does nothing else.
+            let .Some(l) = on else { close(); return }
+            NOW.edit({ mut s => s.last = p; s.armed = true; s.held = 0 })
+            if msg != win.WM_LBUTTONDOWN && msg != win.WM_RBUTTONDOWN { return }
+            let (n, row) = (view(l), under(l, p))
+            let lit = if VIEW.state(n.calls()).takes(row) { row } else { 0 }
+            light(n, lit)
+            press_down(n, lit)
+            open_row(l, lit, false)
+        }
+        win.WM_LBUTTONUP | win.WM_RBUTTONUP => {
+            for l in 0..now.levels.len() { press_down(view(l), 0) }
+            NOW.edit({ mut s => s.armed = false; s.held = 0 })
+            // Letting go of what opened it is no choice.
+            let .Some(l) = on else { return }
+            if !now.armed { return }
+            let row = under(l, p)
+            if !VIEW.state(view(l).calls()).opens(row) { choose(l, row, false) }
+        }
+        win.WM_MOUSEWHEEL => if on is .Some(l) { scroll_by(view(l), win.high((wp & 0xFFFF_FFFF).to_i64()).to_f32() / -120.0 * 3.0 * host.win.overlay.items.ROW) }
+        win.WM_MOUSEHWHEEL => result = 1
+        _ => ()
+    }
+}
+
+// ---- The keyboard
+
+/// Back from a submenu to the item it came from.
+fn fold(level: u64) needs { host.win.All, std.Unsafe } {
+    shut(level)
+    let n = view(level - 1)
+    let lit = VIEW.state(n.calls()).lit
+    if lit != 0 { host.C.VeinCtlHighlighted(n, lit) }
+}
+fn go_to(n: host.Node, at: Option<u64>) needs { host.win.All, std.Unsafe } { if at is .Some(_) { stop_waiting(); light(n, number(at)); show(n, number(at)) } }
+fn typed(k: host.Key) -> bool needs { host.win.All, std.Unsafe } {
+    if count() == 0 || !k.down() { return false }
+    let (deep, at) = (count() - 1, NOW.get().at)
+    let n = view(deep)
+    let v = VIEW.state(n.calls())
+    let means = host.win.overlay.items.means(k.vk(), k.mods(), k.repeat(), at.rtl)
+    match means {
+        .Nothing => ()
+        .Close => close()
+        .Leave => { close(); return false }
+        .Choose => choose(deep, v.lit, true)
+        .Next | .Previous | .First | .Last => go_to(n, host.win.overlay.items.goes(given(v.rows), some(v.lit), means))
+        .Into => if v.opens(v.lit) { open_row(deep, v.lit, true) } else if at.bar { host.win.overlay.bar.sideways(false) }
+        .Out => if deep > 0 { fold(deep) } else if at.bar { host.win.overlay.bar.sideways(true) }
+        .Escape => if deep > 0 { fold(deep) } else { close() }
+        .Letter => {
+            // The items that start with it: the only one is chosen, of several the next is lit.
+            let .Some(c) = host.win.overlay.items.letter(k.chord()) else { return true }
+            match host.win.overlay.items.lettered(given(v.rows), some(v.lit), c) {
+                .Nothing => ()
+                .Only(i) => { light(n, number(.Some(i))); choose(deep, number(.Some(i)), true) }
+                .Next(i) => go_to(n, .Some(i))
+            }
+        }
+    }
+    true
+}
+
+// ---- The windows
+
+fn is_panel(w: host.Window) -> bool needs { win.Rt, std.Unsafe } { NOW.get().levels.find({ l => l.panel == w }) is .Some(_) }
+/// Whether a window is the menu's own, or one under it.
+fn ours(h: win.HWND) -> bool needs { host.win.All, std.Unsafe } {
+    let w = if h.raw == 0 { host.Window { raw: 0 } } else { host.window_of(h) }
+    if w.empty() { return false }
+    let over = NOW.get().at.over
+    is_panel(w) || (!over.empty() && host.C.VeinHostOf(w) == host.C.VeinHostOf(over))
+}
+fn heard(w: host.Window, msg: u32, wp: u64, lp: i64, mut result: i64) -> bool needs { host.win.All, std.Unsafe } {
+    if count() == 0 { return false }
+    let panel = is_panel(w)
+    result = 0
+    match msg {
+        win.WM_MOUSEMOVE | win.WM_LBUTTONDOWN | win.WM_LBUTTONUP | win.WM_LBUTTONDBLCLK | win.WM_RBUTTONDOWN | win.WM_RBUTTONUP | win.WM_RBUTTONDBLCLK | win.WM_MBUTTONDOWN | win.WM_XBUTTONDOWN => {
+            let p = win.POINT { x: win.low(lp), y: win.high(lp) }
+            let _ = win.ClientToScreen(w.hwnd(), mut p)
+            if msg == win.WM_MOUSEMOVE && panel {
+                let t = win.TRACKMOUSEEVENT { cbSize: win.size_TRACKMOUSEEVENT, dwFlags: win.TME_LEAVE, hwndTrack: w.hwnd() }
+                let _ = win.TrackMouseEvent(mut t)
+            }
+            pointed(msg, wp, p, mut result)
+            true
+        }
+        win.WM_MOUSEWHEEL | win.WM_MOUSEHWHEEL => { pointed(msg, wp, win.POINT { x: win.low(lp), y: win.high(lp) }, mut result); true }
+        win.WM_MOUSELEAVE => {
+            let p = win.POINT {}
+            let _ = win.GetCursorPos(mut p)
+            if panel && level_at(p) is .None { hover(p) }
+            panel
+        }
+        win.WM_SETCURSOR => {
+            if win.low(lp) != win.HTCLIENT.to_i32() { return false }
+            let _ = win.SetCursor(win.LoadCursorW(win.HINSTANCE { raw: 0 }, win.numbered(win.IDC_ARROW)))
+            result = 1
+            true
+        }
+        // The title bar still does what it does.
+        win.WM_NCLBUTTONDOWN | win.WM_NCRBUTTONDOWN | win.WM_NCMBUTTONDOWN => { close(); false }
+        // Alt and F10 close it, and do not open the bar of menus at once.
+        win.WM_SYSKEYDOWN | win.WM_SYSKEYUP => {
+            if wp != win.VK_MENU.to_u64() { return false }
+            if msg == win.WM_SYSKEYDOWN && lp & 0x4000_0000 == 0 { close() }
+            true
+        }
+        win.WM_ACTIVATE => { if wp & 0xFFFF == win.WA_INACTIVE.to_u64() && !ours(win.HWND { raw: lp.to_u64() }) { host.soon({ => close() }) }; false }
+        win.WM_ACTIVATEAPP => { if wp == 0 { host.soon({ => close() }) }; false }
+        win.WM_CAPTURECHANGED => { NOW.edit({ mut s => s.held = 0 }); false }
+        win.WM_MOVE | win.WM_SIZE | win.WM_DPICHANGED => { if !panel && is_host(w) { host.soon({ => close() }) }; false }
+        win.WM_DISPLAYCHANGE => { host.soon({ => close() }); false }
+        win.WM_SETTINGCHANGE | win.WM_THEMECHANGED => { for l in 0..count() { view(l).redraw() }; false }
+        _ => false
+    }
+}
+fn is_host(w: host.Window) -> bool needs { host.win.All, std.Unsafe } { let over = NOW.get().at.over; !over.empty() && w == host.C.VeinHostOf(over) }
+fn closing(w: host.Window) needs { host.win.All, std.Unsafe } {
+    // It is `shut` that closes its own.
+    if count() > 0 && !is_panel(w) && (w == NOW.get().at.over || is_host(w)) { close() }
+}
+
+pub fn load() needs { host.win.All, std.Unsafe } {
+    VIEW.begin()
+    let t: host.NodeCalls = VIEW.face()
+    host.NodeCalls_on.draw(t, { me, n, d => draw(me, n, d) })
+    host.NodeCalls_on.hits(t, { _, n, move p => inside(n, p) })
+    win.like(t, host.plain())
+    let s: host.SpeaksCalls = VIEW.face()
+    host.SpeaksCalls_on.axAbout(s, { me, n, part, mut says, texts => about(me, n, part, mut says, texts) })
+    host.SpeaksCalls_on.axPieces(s, { me, _, part, out => pieces(me, part, out) })
+    host.SpeaksCalls_on.axPlace(s, { me, n, part, mut out => placed(me, n, part, mut out) })
+    host.SpeaksCalls_on.axFocus(s, { me, _ => VIEW.state(me).lit })
+    host.SpeaksCalls_on.axGo(s, { me, n, part => go(me, n, part) })
+    host.SpeaksCalls_on.axPress(s, { me, n, part => pressed(me, n, part) })
+    win.like(s, host.C.VeinPlainSpeaks())
+    VIEW.done()
+    host.C.VeinHookMessage({ w, msg, wp, lp, mut result => heard(w, msg, wp, lp, mut result) })
+    host.C.VeinHookKey({ _, k => typed(k) })
+    host.C.VeinHookClosing({ w => closing(w) })
+}
+
+// ---- For C++, in menu.h and flat.cpp: the items as bytes, each with its kind, mark, flags, words, four numbers for its `Run`, and
+// what is in it. `Runs` in flat.cpp has the same numbers.
+
+pub fn write(items: Vec<host.win.overlay.items.Item>, mut b: host.Bytes) {
+    b.u32(items.len().to_u32())
+    for i in items {
+        b.u32(match i.kind { .Item => 0, .Line => 1, .Header => 2 })
+        b.u32(match i.mark { .Unmarked => 0, .Check => 1, .Dash => 2, .Dot => 3 })
+        b.u32((if i.off { 1u32 } else { 0 }) | (if i.danger { 2u32 } else { 0 }) | (if i.opens { 4u32 } else { 0 }) | (if i.windows { 8u32 } else { 0 }))
+        b.str(i.title)
+        b.str(i.symbol)
+        b.str(i.chord)
+        for n in numbers(i.run) { b.u32(n) }
+        write(i.items, mut b)
+    }
+}
+pub fn read(mut r: host.Reader) -> Vec<host.win.overlay.items.Item> needs { host.win.All, std.Unsafe } {
+    let all: Vec<host.win.overlay.items.Item> = []
+    let count = r.u32()
+    for _ in 0..count {
+        if r.at >= r.end { break }
+        let (kind, mark, flags) = (r.u32(), r.u32(), r.u32())
+        let i = host.win.overlay.items.Item { title: r.str(), symbol: r.str(), chord: r.str(), off: flags & 1 != 0, danger: flags & 2 != 0, opens: flags & 4 != 0, windows: flags & 8 != 0 }
+        i.kind = match kind { 1 => .Line, 2 => .Header, _ => .Item }
+        i.mark = match mark { 1 => .Check, 2 => .Dash, 3 => .Dot, _ => .Unmarked }
+        let run: [u32; 4] = [r.u32(), r.u32(), r.u32(), r.u32()]
+        i.run = meant(run)
+        i.items = read(mut r)
+        all.push(move i)
+    }
+    all
+}
+fn numbers(run: host.win.overlay.items.Run) -> [u32; 4] {
+    match run {
+        .Nothing => [0, 0, 0, 0]
+        .Call(n) => [1, n.to_u32(), 0, 0]
+        .Chosen(n) => [2, n, 0, 0]
+        .Tap(r) => [3, r.slot, r.id.to_u32(), (r.id >> 32).to_u32()]
+        .Role(n) => [4, n, 0, 0]
+        .Recent(n) => [5, n.to_u32(), (n >> 32).to_u32(), 0]
+        .Forget => [6, 0, 0, 0]
+        .Window(n) => [7, n.to_u32(), (n >> 32).to_u32(), 0]
+    }
+}
+pub fn meant(n: [u32; 4]) -> host.win.overlay.items.Run {
+    match n[0] {
+        1 => .Call(n[1].to_u64())
+        2 => .Chosen(n[1])
+        3 => .Tap(host.Ref { slot: n[1], id: n[2].to_u64() | n[3].to_u64() << 32 })
+        4 => .Role(n[1])
+        5 => .Recent(n[1].to_u64() | n[2].to_u64() << 32)
+        6 => .Forget
+        7 => .Window(n[1].to_u64() | n[2].to_u64() << 32)
+        _ => .Nothing
+    }
+}
+
+fn open_from_c(items: host.Reader, over: host.Window, anchor: win.RECT, side: u32, on: i32, flags: u32, width: f32, who: host.MenuCalls) needs { host.win.All, std.Unsafe } {
+    let r = items
+    let at = Where { over, anchor: host.win.overlay.place.from_rect(anchor), on, width, end: flags & 1 != 0, rtl: flags & 2 != 0, by_key: flags & 4 != 0 }
+    at.side = match side { 1 => .Above, 2 => .After, 3 => .On, _ => .Below }
+    open(read(mut r), at, who)
+}
+fn change_from_c(items: host.Reader) needs { host.win.All, std.Unsafe } { let r = items; change(read(mut r)) }
+@export("VeinMenuOpen") pub fn c_open(move items: host.Reader, over: host.Window, move anchor: win.RECT, side: u32, on: i32, flags: u32, width: f32, who: host.MenuCalls) {
+    provide { std.Unsafe } { provide { host.win.All } { open_from_c(items, over, anchor, side, on, flags, width, who) } }
+}
+@export("VeinMenuChange") pub fn c_change(move items: host.Reader) { provide { std.Unsafe } { provide { host.win.All } { change_from_c(items) } } }
+@export("VeinMenuClose") pub fn c_close() { provide { std.Unsafe } { provide { host.win.All } { close() } } }
+@export("VeinMenuIsOpen") pub fn c_is_open() -> bool { provide { std.Unsafe } { provide { host.win.All } { is_open() } } }
+@export("VeinMenuAnchorOf") pub fn c_anchor_of(n: host.Node, out: u64) { provide { std.Unsafe } { provide { host.win.All } { win.set_at<win.RECT>(out, anchor_of(n).rect()) } } }
