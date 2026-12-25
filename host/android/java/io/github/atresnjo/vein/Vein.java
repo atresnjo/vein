@@ -58,7 +58,8 @@ public final class Vein {
     static final Handler main = new Handler(Looper.getMainLooper());
     private static final WeakHashMap<View, Integer> slots = new WeakHashMap<>();
     /** The holder each holder's `inside()` belongs to: a sheet's or an overlay's box, painted and touched for its node. */
-    private static final WeakHashMap<View, View> holders = new WeakHashMap<>();
+    // The holder holds its inside: kept weakly too, or the entry and the holder with all in it would never go.
+    private static final WeakHashMap<View, java.lang.ref.WeakReference<View>> holders = new WeakHashMap<>();
 
     // ---- Telling a node
     //
@@ -84,7 +85,7 @@ public final class Vein {
     private static int slotOf(View v) {
         if (v == null) return 0;
         Integer s = slots.get(v);
-        if (s == null) { View h = holders.get(v); s = h == null ? null : slots.get(h); }
+        if (s == null) { java.lang.ref.WeakReference<View> w = holders.get(v); View h = w == null ? null : w.get(); s = h == null ? null : slots.get(h); }
         return s == null ? 0 : s;
     }
     /** Whether the node the ticket was taken for is still there. */
@@ -118,7 +119,7 @@ public final class Vein {
         slots.put(v, slot);
         VeinAccess.adopt(v);
         ViewGroup in = v instanceof Holder ? ((Holder) v).inside() : null;
-        if (in != null && in != v) holders.put(in, v);
+        if (in != null && in != v) holders.put(in, new java.lang.ref.WeakReference<>(v));
     }
     /** Whether the view is still a node's: `remove` forgets its slot before it takes it out, `order` does not. */
     static boolean known(View v) { return slots.containsKey(v); }
