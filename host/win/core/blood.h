@@ -72,14 +72,19 @@ void VeinTitleBarsFollow();
 
 // ---- pointer.blood
 
-/// Whether a look of its own follows the pointer (node.cpp).
+/// Whether a look of its own follows the pointer and shows its states, S_WITHIN among them (`hasLooks` of node.cpp).
 bool VeinPointerHasLooks(const Node *n);
-/// A press on a row in it gives it the focus: a list that has it for all of its rows (focus.cpp's `takesRows`).
-bool VeinPointerTakesRows(Node *n, Window *w);
-/// A press came: the focus no longer shows as the keyboard moved it (focus.cpp's `clicked`).
-void VeinPointerClicked();
 /// Whether a press `y` points down a window moves it, where nothing in it takes the press: it drags from anywhere, or
 /// that is its own title bar with the buttons in it.
 bool VeinPointerOnBar(Window *w, float y);
+
+// ---- focus.blood and keys.blood
+
+/// What has the keyboard in a window of the core's, null for none; and whether the window has it.
+void VeinWinSetFocused(Window *w, Node *n);
+void VeinWinSetKey(Window *w, bool on);
+/// A key to hand on, until `VeinKeyFree`.
+Key *VeinKeyNew(uint32_t vk, uint32_t scan, bool down, bool repeat, uint32_t mods, const char *chord, uint64_t length);
+void VeinKeyFree(Key *k);
 }
 }

@@ -224,7 +224,6 @@ bool VeinIsIn(const Node *n, const Node *around) { return isIn(n, around); }
 Node *VeinUnder(Window *w, plain::Point p) { return under(*w, p); }
 Node *VeinUnderWhere(Window *w, plain::Point p, bool (*wanted)(Node *, IUnknown *), IUnknown *data) { return under(*w, p, [&](Node &n) { return wanted(&n, data); }); }
 plain::Rect VeinSeenOf(const Node *n) { return plain::of(seenOf(*n)); }
-bool VeinCanFocus(Node *n) { return canFocus(*n); }
 bool VeinClips(const Node *n) { return clips(*n); }
 
 // ---- Windows
@@ -263,25 +262,12 @@ void VeinActOnFront(uint32_t what) { actOnFront(what); }
 // ---- Keys. The pointer and fingers are pointer.blood's
 
 plain::Reader VeinKeyChord(const Key *k) { return readerOf(k->chord); }
-bool VeinKeyIs(const Key *k, const char *chord, uint64_t length) { return k->is(view(chord, length)); }
 const Key *VeinKey(uint32_t vk, uint32_t scan, bool down, bool repeat, uint32_t mods, const char *chord, uint64_t length) {
     static Key k;
     k = {vk, scan, down, repeat, mods, std::string(view(chord, length))};
     return &k;
 }
-const Key *VeinKeyFor(const char *chord, uint64_t length) { static Key k; k = keyFor(view(chord, length)); return &k; }
-bool VeinKeyToFocus(Window *w, const Key *k) { return keyToFocus(*w, *k); }
-bool VeinKeyTo(Window *w, uint32_t vk, uint32_t scan, bool down, bool repeat) { return keyTo(*w, vk, scan, down, repeat); }
-bool VeinChordToFocus(Window *w, const char *chord, uint64_t length) { return chordToFocus(*w, view(chord, length)); }
-plain::Reader VeinShortcuts() {
-    Bytes b;
-    const auto all = shortcuts();
-    b.u32(uint32_t(all.size()));
-    for (const Shortcut &s : all) { b.u32(s.slot); b.str(s.menu); b.str(s.title); b.str(s.chord); b.u32(s.off); }
-    return lend(std::move(b.b));
-}
 bool VeinTell(const char *service, uint64_t length, const uint8_t *args, uint64_t size) { return tell(view(service, length), view(args, size)); }
-void VeinFocusNext(Node *from, bool forward) { focusNext(from, forward); }
 
 // ---- Registering
 
