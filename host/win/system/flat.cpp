@@ -6,20 +6,12 @@
 #include <map>
 
 namespace vein {
-extern "C" bool VeinMakeFolder(const char *path, uint64_t n) { return sys::makeFolder(wide({path, n})); }
 extern "C" plain::Reader VeinFileOf(const char *path, uint64_t n) { return lend(narrow(sys::fileOf({path, n}))); }
 extern "C" plain::Reader VeinUniqueName() { return lend(narrow(sys::uniqueName())); }
 
 // Shared by the files that moved
 extern "C" plain::Reader VeinFailureWords(uint32_t error) { return lend(sys::failure(error).words); }
-extern "C" plain::Reader VeinReadFile(const char *path, uint64_t n, bool *there) {
-    auto all = sys::readFile(wide({path, n}));
-    *there = all.has_value();
-    return lend(all.value_or(""));
-}
-extern "C" bool VeinWriteFile(const char *path, uint64_t n, const char *bytes, uint64_t size) { return sys::writeFile(wide({path, n}), {bytes, size}); }
 extern "C" void VeinDisk(void (*f)(uint64_t), uint64_t data) { sys::disk().run([=] { f(data); }); }
-extern "C" uint32_t VeinMoveOver(const char *from, uint64_t n, const char *to, uint64_t m) { return sys::moveOver(wide({from, n}), wide({to, m})) ? 0 : GetLastError(); }
 
 // http.h: http_win.blood
 namespace sys {

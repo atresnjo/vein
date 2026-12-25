@@ -120,7 +120,7 @@ pub fn is_inside(path: str, folder: str) -> bool {
 pub enum Named {
     /// A whole path, from a dialog: it is made whole by Windows and used as it is.
     Whole(str)
-    /// `rest` in `place`, which `kept` checks once Windows made both whole.
+    /// `rest` in `place`, which `file_of` checks once Windows made both whole.
     In { place: Place, rest: str }
     /// A name before the colon that is no place's: such a path leads nowhere.
     Nowhere
@@ -142,7 +142,7 @@ pub fn named(path: str) -> Named {
 /// What Windows makes whole for `rest` in a place that it made whole.
 pub fn joined(place: str, rest: str) -> str { "$place\\$rest" }
 
-/// The file, when the whole path stays in its place.
+/// The file, when the whole path stays in its place. `file_of` asks the same of Windows, with `within`.
 pub fn kept(whole: str, place: str) -> Option<str> {
     if is_inside(whole, place) { .Some(whole.clone()) } else { .None }
 }
@@ -212,24 +212,514 @@ pub fn again(how: Retry, error: u32, wait: u32) -> bool {
     }
 }
 
-// ---- What files.cpp still does in C++, for the Blood of this folder
 
-/// The file a path of `files.blood` names, empty when it leads out of its place.
-pub fn file_of(path: str) -> str needs { host.win.All, std.Unsafe } { host.C.VeinFileOf(host.of(path)).rest() }
-/// All of a file, or nothing when it cannot be read.
-pub fn read(path: str) -> Option<Vec<u8>> needs { host.win.All, std.Unsafe } {
-    let there = false
-    let all = host.C.VeinReadFile(host.of(path), mut there).bytes()
-    if there { .Some(all) } else { .None }
+/// Where a link to a folder leads, from what `FSCTL_GET_REPARSE_POINT` gives of it, in UTF-16 units: the name it shows, else the
+/// one it substitutes. Nothing when it is neither a symbolic link nor a junction.
+pub fn link_target(b: [u8]) -> Option<Vec<u16>> {
+    if b.len() < 16 { return .None }
+    let tag = pair(b, 0) | pair(b, 2) << 16
+    if tag != SYMLINK.to_u64() && tag != MOUNT_POINT.to_u64() { return .None }
+    // The names follow the four lengths, and a symbolic link's flags.
+    let names: u64 = if tag == SYMLINK.to_u64() { 20 } else { 16 }
+    let shown = pair(b, 14) / 2
+    let (at, n) = if shown == 0 { (pair(b, 8) / 2, pair(b, 10) / 2) } else { (pair(b, 12) / 2, shown) }
+    let start = names + at * 2
+    if start + n * 2 > b.len() { return .None }
+    let all: Vec<u16> = []
+    for i in 0..n { all.push(pair(b, start + i * 2).to_u16()) }
+    .Some(all)
 }
-/// Beside its place first, so that there is never half a file. On false, `win.Rt.GetLastError()` says why.
-pub fn write(path: str, bytes: [u8]) -> bool needs { host.win.All, std.Unsafe } { host.C.VeinWriteFile(host.of(path), bytes) }
-pub fn make_folder(path: str) -> bool needs { host.win.All, std.Unsafe } { host.C.VeinMakeFolder(host.of(path)) }
-pub fn long(path: str) -> str { long_path(path) }
+/// Two bytes, the lower first.
+fn pair(b: [u8], at: u64) -> u64 { b[at].to_u64() | b[at + 1].to_u64() << 8 }
+
+// ---- With Windows
+
+/// As Windows takes it: with `\\?\` before it when it is long.
+fn deep(path: str) -> win.Wide { win.w(long_path(path)) }
+fn shared() -> u32 { win.FILE_SHARE_READ | win.FILE_SHARE_WRITE | win.FILE_SHARE_DELETE }
+fn is_open(h: win.HANDLE) -> bool { h.raw != win.INVALID_HANDLE_VALUE.raw }
+fn unique() -> str needs { host.win.All, std.Unsafe } { host.C.VeinUniqueName().rest() }
 /// What Windows says of an error, as the words of a failed reply.
 pub fn words(error: u32) -> str needs { host.win.All, std.Unsafe } { host.C.VeinFailureWords(error).rest() }
+pub fn long(path: str) -> str { long_path(path) }
+
+/// True for 0; else `GetLastError` says what went wrong.
+fn told(error: u32) -> bool needs { host.win.All } {
+    if error != 0 { win.SetLastError(error) }
+    error == 0
+}
+
+/// What a function that fills room with a text gives: `fill` gets the room and how many units it has, and answers how many it
+/// wrote, or how many it needs when they do not fit. Empty when it fails.
+@inline fn filled(fill: (u64, u32) -> u32) -> str needs { host.win.All, std.Unsafe } {
+    loop (size: u32 = win.MAX_PATH) {
+        let room = win.cells(Vec.filled(size.to_u64(), 0u16)[..])
+        let n = fill(room.at(), size)
+        let got = if n < size { win.text_of(room.at(), n.to_u64()) } else { "" }
+        room.release()
+        if n < size { break got }
+        continue(n + 1)
+    }
+}
+
+// ---- Which file a path names
+
+/// The whole path without `.` and `..`, as Windows makes it; empty when there is none.
+fn full(p: str) -> str needs { host.win.All, std.Unsafe } { trimmed(filled({ room, size => win.GetFullPathNameW(win.w(p), size, room, 0) })) }
+fn documents() -> str needs { host.win.All, std.Unsafe } {
+    let at: u64 = 0
+    let hr = win.SHGetKnownFolderPath(win.FOLDERID_Documents, win.KF_FLAG_CREATE, win.HANDLE { raw: 0 }, mut at)
+    let folder = win.taken(at)
+    if hr < 0 { "" } else { folder }
+}
+fn folder(place: Place) -> str needs { host.win.All, std.Unsafe } {
+    match place {
+        .Data => host.data_folder(),
+        .Cache => host.cache_folder(),
+        .Temp => filled({ room, size => win.GetTempPathW(size, room) }),
+        .Documents => documents(),
+        .App => host.resource_folder(),
+    }
+}
+
+/// The file a path of `files.blood` names; empty when it leads out of its place. Both are made whole by Windows first.
+pub fn file_of(path: str) -> str needs { host.win.All, std.Unsafe } {
+    match named(path) {
+        .Whole(p) => full(p),
+        .Nowhere => "",
+        .In { place, rest } => {
+            let there = full(folder(place))
+            let whole = full(joined(there, rest))
+            if whole == there || within(whole, there) { whole } else { "" }
+        },
+    }
+}
+
+/// `path` is `folder` or lies in it, without regard to case as Windows compares names: what `is_inside` does, with Windows' table.
+pub fn within(path: str, folder: str) -> bool needs { host.win.All, std.Unsafe } {
+    let (p, f) = (std.utf16.utf8_to_utf16(path), std.utf16.utf8_to_utf16(folder))
+    let n = f.len()
+    if n == 0 || p.len() < n || !alike_units(p[0..n], f[..]) { return false }
+    p.len() == n || f[n - 1] == 92 || p[n] == 92
+}
+/// The same name without regard to case, as Windows compares names.
+pub fn same_name(a: str, b: str) -> bool needs { host.win.All, std.Unsafe } {
+    alike_units(std.utf16.utf8_to_utf16(a)[..], std.utf16.utf8_to_utf16(b)[..])
+}
+fn alike_units(a: [u16], b: [u16]) -> bool needs { host.win.All } {
+    let n = win.lent_units(a, { x => win.lent_units(b, { y => win.Dll.CompareStringOrdinal(x, a.len().to_i32(), y, b.len().to_i32(), 1) }) })
+    n == win.CSTR_EQUAL.to_i32()
+}
+
+/// A folder, or a link to one.
+pub fn is_folder(path: str) -> bool needs { host.win.All, std.Unsafe } {
+    let a = win.GetFileAttributesW(deep(path))
+    a != win.INVALID_FILE_ATTRIBUTES && a & win.FILE_ATTRIBUTE_DIRECTORY != 0
+}
+/// Where a file or folder really is, with links followed; `path` itself when there is nothing.
+pub fn real_path(path: str) -> str needs { host.win.All, std.Unsafe } {
+    let h = win.CreateFileW(deep(path), 0, shared(), 0, win.OPEN_EXISTING, win.FILE_FLAG_BACKUP_SEMANTICS, win.HANDLE { raw: 0 })
+    let real = if is_open(h) { real_of(h) } else { "" }
+    if is_open(h) { let _ = win.CloseHandle(h) }
+    if real.is_empty() { path.clone() } else { real }
+}
+/// Where what is open really is, without `\\?\`; empty when Windows does not say.
+pub fn real_of(open: win.HANDLE) -> str needs { host.win.All, std.Unsafe } {
+    let s = loop (size: u32 = win.MAX_PATH) {
+        let room: Vec<u16> = Vec.filled(size.to_u64(), 0u16)
+        let n = win.GetFinalPathNameByHandleW(open, mut room[..], size, win.FILE_NAME_NORMALIZED | win.VOLUME_NAME_DOS)
+        if n < size { break std.utf16.utf16_to_utf8_lossy(room[0..n.to_u64()]) }
+        continue(n + 1)
+    }
+    if s.starts_with("\\\\?\\UNC\\") { "\\\\${s[8..s.len()]}" } else if s.starts_with("\\\\?\\") { s[4..s.len()].clone() } else { s }
+}
+
+// ---- Reading and writing
+
+/// All of a file, or nothing when it cannot be read; then `GetLastError` says why.
+pub fn read(path: str) -> Option<Vec<u8>> needs { host.win.All, std.Unsafe } {
+    let all: Vec<u8> = []
+    if !told(read_into(path, mut all)) { return .None }
+    .Some(all)
+}
+/// What went wrong, or 0.
+fn read_into(path: str, mut all: Vec<u8>) -> u32 needs { host.win.All, std.Unsafe } {
+    let f = win.CreateFileW(deep(path), win.GENERIC_READ, shared(), 0, win.OPEN_EXISTING, win.FILE_FLAG_SEQUENTIAL_SCAN, win.HANDLE { raw: 0 })
+    if !is_open(f) { return win.GetLastError() }
+    let e = read_open(f, mut all)
+    let _ = win.CloseHandle(f)
+    e
+}
+fn read_open(f: win.HANDLE, mut all: Vec<u8>) -> u32 needs { host.win.All, std.Unsafe } {
+    let size = win.LARGE_INTEGER {}
+    if win.GetFileSizeEx(f, mut size) == 0 { return win.GetLastError() }
+    let n = win.cell(0u32)
+    defer n.release()
+    let (room, had, e) = (0u64, 0u64, 0u32)
+    loop {
+        // A pipe or a growing file says less, or more, than its size.
+        let left = size.QuadPart - had.to_i64()
+        let more: u64 = if left < 1 << 16 { 1 << 16 } else if left > 1 << 26 { 1 << 26 } else { left.to_u64() }
+        let larger = win.Rt.realloc(room, had + more)
+        if larger == 0 { e = win.ERROR_NOT_ENOUGH_MEMORY; break }
+        room = larger
+        if win.ReadFile(f, room + had, more.to_u32(), n.at(), 0) == 0 { e = win.GetLastError(); break }
+        had += n.get().to_u64()
+        if n.get() == 0 { break }
+    }
+    if e == 0 { all = win.bytes_at(room, had) }
+    win.Rt.free(room)
+    e
+}
+
+/// Beside its place first, so that there is never half a file. What a link names is replaced, not the link. On false,
+/// `GetLastError` says why.
+pub fn write(path: str, bytes: [u8]) -> bool needs { host.win.All, std.Unsafe } { told(saved(path, bytes)) }
+/// The same; what went wrong, or 0.
+pub fn saved(named: str, bytes: [u8]) -> u32 needs { host.win.All, std.Unsafe } {
+    let what = win.GetFileAttributesW(deep(named))
+    let path = if what != win.INVALID_FILE_ATTRIBUTES && what & win.FILE_ATTRIBUTE_REPARSE_POINT != 0 { real_path(named) } else { named.clone() }
+    let beside = "$path.${unique()[0..8]}.new"
+    let f = win.CreateFileW(deep(beside), win.GENERIC_WRITE, 0, 0, win.CREATE_NEW, win.FILE_ATTRIBUTE_NORMAL, win.HANDLE { raw: 0 })
+    if !is_open(f) { return win.GetLastError() }
+    let e = written(f, bytes)
+    if e == 0 && win.FlushFileBuffers(f) == 0 { e = win.GetLastError() }
+    let _ = win.CloseHandle(f)
+    if e == 0 { e = moved_over(beside, path) }
+    if e != 0 { let _ = win.DeleteFileW(deep(beside)) }
+    e
+}
+/// All of `bytes` to what is open. What went wrong, or 0.
+fn written(f: win.HANDLE, bytes: [u8]) -> u32 needs { host.win.All, std.Unsafe } {
+    let done = win.cell(0u32)
+    defer done.release()
+    let at: u64 = 0
+    while at < bytes.len() {
+        let n = std.num.min(bytes.len() - at, 1u64 << 26)
+        if win.lent_bytes(bytes[at..at + n], { p => win.WriteFile(f, p, n.to_u32(), done.at(), 0) }) == 0 { return win.GetLastError() }
+        at += done.get().to_u64()
+    }
+    0
+}
+/// At the end of a file, or a new one. What went wrong, or 0.
+fn appended(path: str, bytes: [u8]) -> u32 needs { host.win.All, std.Unsafe } {
+    loop (wait: u32 = FIRST_WAIT) {
+        let f = win.CreateFileW(deep(path), win.FILE_APPEND_DATA, shared(), 0, win.OPEN_EXISTING, win.FILE_ATTRIBUTE_NORMAL, win.HANDLE { raw: 0 })
+        if is_open(f) {
+            let e = written(f, bytes)
+            let _ = win.CloseHandle(f)
+            break e
+        }
+        let e = win.GetLastError()
+        if e == win.ERROR_FILE_NOT_FOUND { break saved(path, bytes) }
+        if !again(.Append, e, wait) { break e }
+        win.Sleep(wait)
+        continue(wait * 2)
+    }
+}
+
+/// Moves over what is there, and tries again while something else has the file open. What went wrong, or 0.
+pub fn moved_over(from: str, to: str) -> u32 needs { host.win.All, std.Unsafe } {
+    loop (wait: u32 = FIRST_WAIT) {
+        if win.MoveFileExW(deep(from), deep(to), win.MOVEFILE_REPLACE_EXISTING | win.MOVEFILE_WRITE_THROUGH) != 0 { break 0u32 }
+        // A virus scanner or the search index has it open for a moment.
+        let e = win.GetLastError()
+        if !again(.Move, e, wait) { break e }
+        win.Sleep(wait)
+        continue(wait * 2)
+    }
+}
+
+/// A folder, and those it lies in. On false, `GetLastError` says why; for an empty path it says nothing.
+pub fn make_folder(path: str) -> bool needs { host.win.All, std.Unsafe } { !path.is_empty() && told(made(path)) }
+/// The same; what went wrong, or 0.
+pub fn made(path: str) -> u32 needs { host.win.All, std.Unsafe } {
+    if path.is_empty() { return win.ERROR_PATH_NOT_FOUND }
+    // First, since making the root of a drive is denied rather than answered with that it is there.
+    if is_folder(path) || win.CreateDirectoryW(deep(path), 0) != 0 { return 0 }
+    let e = win.GetLastError()
+    if e == win.ERROR_ALREADY_EXISTS { return if is_folder(path) { 0 } else { e } }
+    let up = folder_of(path)
+    if e != win.ERROR_PATH_NOT_FOUND || up.len() >= path.len() { return e }
+    let inner = made(up)
+    if inner != 0 { return inner }
+    if win.CreateDirectoryW(deep(path), 0) != 0 { 0 } else { win.GetLastError() }
+}
+
+// ---- What is there, and copying, moving and deleting it. Each answers what went wrong, or 0.
+
+fn nothing() -> Found { found(0, 0, 0, 0) }
+fn ticks(t: win.FILETIME) -> u64 { t.dwHighDateTime.to_u64() << 32 | t.dwLowDateTime.to_u64() }
+fn found_in(d: win.WIN32_FIND_DATAW) -> Found {
+    found(d.dwFileAttributes, d.dwReserved0, d.nFileSizeHigh.to_u64() << 32 | d.nFileSizeLow.to_u64(), ticks(d.ftLastWriteTime))
+}
+fn name_in(d: win.WIN32_FIND_DATAW) -> str { win.words(d.cFileName[..]) }
+fn is_dots(d: win.WIN32_FIND_DATAW) -> bool {
+    let c = d.cFileName
+    c[0] == 46 && (c[1] == 0 || (c[1] == 46 && c[2] == 0))
+}
+
+fn look_at(path: str, mut f: Found) -> u32 needs { host.win.All, std.Unsafe } {
+    let d = win.cell(win.WIN32_FILE_ATTRIBUTE_DATA {})
+    defer d.release()
+    if win.GetFileAttributesExW(deep(path), win.GetFileExInfoStandard, d.at()) == 0 { return win.GetLastError() }
+    let a = d.get()
+    let tag: u32 = 0
+    if a.dwFileAttributes & win.FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+        let one = win.WIN32_FIND_DATAW {}
+        let h = win.FindFirstFileW(deep(path), mut one)
+        if is_open(h) { tag = one.dwReserved0; let _ = win.FindClose(h) }
+    }
+    f = found(a.dwFileAttributes, tag, a.nFileSizeHigh.to_u64() << 32 | a.nFileSizeLow.to_u64(), ticks(a.ftLastWriteTime))
+    0
+}
+/// `one` for each in a folder but `.` and `..`, until it answers an error.
+@inline fn each_in(folder: str, one: (win.WIN32_FIND_DATAW) -> u32) -> u32 needs { host.win.All, std.Unsafe } {
+    let first = win.cell(win.WIN32_FIND_DATAW {})
+    let h = win.FindFirstFileExW(deep(under(folder, "*")), win.FindExInfoBasic, first.at(), win.FindExSearchNameMatch, 0, win.FIND_FIRST_EX_LARGE_FETCH)
+    let e = if is_open(h) { 0 } else { win.GetLastError() }
+    let d = first.get()
+    first.release()
+    if is_open(h) {
+        loop {
+            if !is_dots(d) { e = one(d); if e != 0 { break } }
+            if win.FindNextFileW(h, mut d) == 0 { e = unless_done(win.GetLastError()); break }
+        }
+        let _ = win.FindClose(h)
+    } else if e == win.ERROR_FILE_NOT_FOUND { e = 0 } // an empty drive has not even the two dots
+    e
+}
+fn unless_done(error: u32) -> u32 { if error == win.ERROR_NO_MORE_FILES { 0 } else { error } }
+
+/// Lets a file that may not be written go or be replaced.
+fn loosen(path: str, attributes: u32) needs { host.win.All, std.Unsafe } {
+    if loosened(attributes) is .Some(a) { let _ = win.SetFileAttributesW(deep(path), a) }
+}
+/// Of a link only the link.
+fn remove_all(path: str, what: Found) -> u32 needs { host.win.All, std.Unsafe } {
+    if what.folder && !what.link {
+        let e = each_in(path, { d => remove_all(under(path, name_in(d)), found_in(d)) })
+        if e != 0 { return e }
+    }
+    loosen(path, what.attributes)
+    let p = long_path(path)
+    loop (wait: u32 = FIRST_WAIT) {
+        let gone = if what.folder { win.RemoveDirectoryW(win.w(p)) } else { win.DeleteFileW(win.w(p)) }
+        if gone != 0 { break 0u32 }
+        // What was in it goes when the last that has it open lets go.
+        let e = win.GetLastError()
+        if !again(.Remove, e, wait) { break e }
+        win.Sleep(wait)
+        continue(wait * 2)
+    }
+}
+fn remove_at(path: str) -> u32 needs { host.win.All, std.Unsafe } {
+    let what = nothing()
+    let e = look_at(path, mut what)
+    if e != 0 { e } else { remove_all(path, what) }
+}
+fn copy_all(from: str, to: str, what: Found) -> u32 needs { host.win.All, std.Unsafe } {
+    let (a, b) = (long_path(from), long_path(to))
+    if what.link && what.folder { return copy_link(a, b) }
+    if !what.folder {
+        return if win.CopyFileExW(win.w(a), win.w(b), 0, 0, 0, win.COPY_FILE_FAIL_IF_EXISTS | win.COPY_FILE_COPY_SYMLINK) != 0 { 0 } else { win.GetLastError() }
+    }
+    if win.CreateDirectoryExW(win.w(a), win.w(b), 0) == 0 && win.CreateDirectoryW(win.w(b), 0) == 0 { return win.GetLastError() }
+    each_in(from, { d => copy_in(from, to, d) })
+}
+fn copy_in(from: str, to: str, d: win.WIN32_FIND_DATAW) -> u32 needs { host.win.All, std.Unsafe } {
+    let name = name_in(d)
+    copy_all(under(from, name), under(to, name), found_in(d))
+}
+/// A link to a folder becomes another such link, to where the first leads. Both paths are as Windows takes them.
+fn copy_link(from: str, to: str) -> u32 needs { host.win.All, std.Unsafe } {
+    let h = win.CreateFileW(win.w(from), win.FILE_READ_ATTRIBUTES, shared(), 0, win.OPEN_EXISTING, win.FILE_FLAG_BACKUP_SEMANTICS | win.FILE_FLAG_OPEN_REPARSE_POINT, win.HANDLE { raw: 0 })
+    if !is_open(h) { return win.GetLastError() }
+    let size = win.MAXIMUM_REPARSE_DATA_BUFFER_SIZE
+    let room = win.cells(Vec.filled(size.to_u64(), 0u8)[..])
+    let got = win.cell(0u32)
+    let e = if win.DeviceIoControl(h, win.FSCTL_GET_REPARSE_POINT, 0, 0, room.at(), size, got.at(), 0) != 0 { 0 } else { win.GetLastError() }
+    let point = win.bytes_at(room.at(), size.to_u64())
+    room.release()
+    got.release()
+    let _ = win.CloseHandle(h)
+    if e != 0 { return e }
+    let .Some(target) = link_target(point[..]) else { return win.ERROR_REPARSE_TAG_INVALID }
+    target.push(0)
+    let at = std.utf16.utf8_to_utf16(to)
+    at.push(0)
+    if linked(at[..], target[..], win.SYMBOLIC_LINK_FLAG_DIRECTORY | win.SYMBOLIC_LINK_FLAG_ALLOW_UNPRIVILEGED_CREATE) { return 0 }
+    // Windows before developer mode knew of it does not take the flag.
+    let first = win.GetLastError()
+    if first != win.ERROR_INVALID_PARAMETER { return first }
+    if linked(at[..], target[..], win.SYMBOLIC_LINK_FLAG_DIRECTORY) { 0 } else { win.GetLastError() }
+}
+fn linked(at: [u16], target: [u16], flags: u32) -> bool needs { host.win.All } {
+    win.lent_units(at, { a => win.lent_units(target, { t => win.Dll.CreateSymbolicLinkW(a, t, flags) }) }) != 0
+}
+
+/// Moves or copies a file or a folder, in place of what is there: across drives, and a folder with what is in it.
+pub fn place_file(from: str, to: str, copy: bool) -> u32 needs { host.win.All, std.Unsafe } {
+    let (a, b) = (nothing(), nothing())
+    let lost = look_at(from, mut a)
+    if lost != 0 { return lost }
+    // Only the case of its letters.
+    if same_name(from, to) { return if copy || from == to || win.MoveFileExW(deep(from), deep(to), 0) != 0 { 0 } else { win.GetLastError() } }
+    if a.folder && !a.link && within(to, from) { return win.ERROR_INVALID_PARAMETER }
+    let up = made(folder_of(to))
+    if up != 0 { return up }
+    let there = look_at(to, mut b) == 0
+    let folders = there && (a.folder || b.folder)
+    if there && !folders { loosen(to, b.attributes) }
+    if !copy && !folders {
+        let e = moved_over(from, to)
+        if e != win.ERROR_NOT_SAME_DEVICE { return e }
+    }
+    // Beside its place first, so that a copy that fails leaves what was there.
+    let beside = under(folder_of(to), unique())
+    let moved = !copy && win.MoveFileExW(deep(from), deep(beside), 0) != 0
+    let e = if moved { 0 } else { copy_all(from, beside, a) }
+    if e == 0 && folders { e = remove_all(to, b) }
+    if e == 0 { e = moved_over(beside, to) }
+    if e != 0 {
+        if moved { let _ = win.MoveFileExW(deep(beside), deep(from), 0) } else { let _ = remove_at(beside) }
+        return e
+    }
+    if copy || moved { 0 } else { remove_all(from, a) }
+}
+
+// ---- The services
+
+/// What a service does on the disk's queue.
+@derive(Copy, Eq) enum Work { Read, Write, Delete, Folder, Move, List }
+/// For whom, on which file, and what it was given: `to` of a move, the bytes of a write, and whether to append, copy, or list a
+/// folder's.
+@derive(Copy) struct Job { request: u32, work: Work, at: win.Text, named: win.Text, to: win.Text, bytes: win.Text, flag: bool }
+@derive(Copy) struct Answer { request: u32, status: i32, body: win.Text }
+
+pub fn load() needs { host.win.All, std.Unsafe } {
+    host.on_call("file.read", { request, move args => asked(request, .Read, args) })
+    host.on_call("file.write", { request, move args => asked(request, .Write, args) })
+    host.on_call("file.delete", { request, move args => asked(request, .Delete, args) })
+    host.on_call("file.folder", { request, move args => asked(request, .Folder, args) })
+    host.on_call("file.move", { request, move args => asked(request, .Move, args) })
+    host.on_call("file.list", { request, move args => asked(request, .List, args) })
+}
+
+/// Reads what the service was given in its order: the path, then a move's name and whether to copy, a write's flag and bytes, or
+/// whether to list what is in a folder.
+fn asked(request: u32, work: Work, args: host.Reader) needs { host.win.All, std.Unsafe } {
+    let r = args
+    let path = r.str()
+    let (to, bytes, flag): (str, Vec<u8>, bool) = match work {
+        .Write => { let more = r.flag(); ("", r.data(), more) },
+        .Move => { let name = r.str(); let copy = r.flag(); (name, Vec.new(), copy) },
+        .List => ("", Vec.new(), r.flag()),
+        _ => ("", Vec.new(), false),
+    }
+    // The place a thing moves to is asked for before the place it comes from.
+    let goal = if work == .Move { file_of(to) } else { "" }
+    if work == .Move && goal.is_empty() { return refused(request, to) }
+    let at = file_of(path)
+    if at.is_empty() { return refused(request, path) }
+    disk(Job { request, work, at: win.kept(at), named: win.kept(path), to: win.kept(goal), bytes: win.kept_bytes(bytes[..]), flag }, { j => worked(j) })
+}
+fn refused(request: u32, path: str) needs { host.win.All, std.Unsafe } {
+    host.reply(request, host.win.system.outcome.Outcome.Denied.code(), host.of(outside(path))[..])
+}
+
+/// On the disk's queue.
+fn worked(j: Job) needs { host.win.All, std.Unsafe } {
+    let at = j.at.get()
+    let body: Vec<u8> = []
+    let e = match j.work {
+        .Read => read_into(at, mut body),
+        .Write => wrote(at, j.bytes.bytes()[..], j.flag, mut body),
+        .Delete => remove_at(at),
+        .Folder => made(at),
+        .Move => place_file(at, j.to.get(), j.flag),
+        .List => listed(at, j.flag, mut body),
+    }
+    if e == 0 { return answer(j.request, 0, body[..]) }
+    if is_missing(e) { return answer(j.request, host.win.system.outcome.Outcome.Nothing.code(), host.of(missing(j.named.get()))[..]) }
+    let f = host.win.system.outcome.failure(e, words(e))
+    answer(j.request, f.outcome.code(), host.of(f.words)[..])
+}
+/// `reply` from any thread.
+fn answer(request: u32, status: i32, body: [u8]) needs { host.win.All, std.Unsafe } {
+    host.later(Answer { request, status, body: win.kept_bytes(body) }, { a => replied(a) })
+}
+fn replied(a: Answer) needs { host.win.All, std.Unsafe } { host.reply(a.request, a.status, a.body.bytes()[..]) }
+
+/// The answer is the whole path.
+fn wrote(at: str, bytes: [u8], more: bool, mut body: Vec<u8>) -> u32 needs { host.win.All, std.Unsafe } {
+    let up = made(folder_of(at))
+    if up != 0 { return up }
+    let e = if more { appended(at, bytes) } else { saved(at, bytes) }
+    if e == 0 { body = host.of(at) }
+    e
+}
+
+/// One that is listed.
+struct Entry { name: str, f: Found }
+
+/// What is in a folder, or what is at the path: for each its kind, size, when it was written and its name.
+fn listed(at: str, inside: bool, mut body: Vec<u8>) -> u32 needs { host.win.All, std.Unsafe } {
+    let all: Vec<Entry> = []
+    if inside {
+        let e = each_in(at, { d => kept_in(mut all, d) })
+        if e != 0 { return e }
+        // As Explorer sorts: 2 before 10.
+        all.sort_by { a, b => logical(a.name, b.name) }
+    } else {
+        let one = nothing()
+        let e = look_at(at, mut one)
+        if e != 0 { return e }
+        let name = name_of(at)
+        all.push(Entry { name: if name.is_empty() { at.clone() } else { name }, f: one })
+    }
+    let b = host.bytes()
+    for one in all {
+        b.u32(kind(one.f))
+        b.u64(one.f.size)
+        b.u64(one.f.changed)
+        b.str(one.name)
+    }
+    body = b.all().to_vec()
+    0
+}
+fn kept_in(mut all: Vec<Entry>, d: win.WIN32_FIND_DATAW) -> u32 { all.push(Entry { name: name_in(d), f: found_in(d) }); 0 }
+fn logical(a: str, b: str) -> std.Ordering needs { host.win.All, std.Unsafe } {
+    let n = win.StrCmpLogicalW(win.w(a), win.w(b))
+    if n < 0 { .Less } else if n > 0 { .Greater } else { .Equal }
+}
 
 /// Runs `f` off the UI thread, after the file work that came before, with COM there. The app does not end before it is done.
 @inline pub fn disk<T: std.Copy>(move state: T, f: (T) -> ()) needs { host.win.All, std.Unsafe } {
     host.C.VeinDisk({ box => { f(win.unboxed<T>(win.IUnknown { raw: box })); win.let_loose(box) } }, win.boxed(move state).give())
+}
+
+// ---- For the C++ that is left: system.h calls these `sys::fileOf`, `readFile` and so on. A text goes in as UTF-8.
+
+fn text(bytes: [u8]) -> str { std.text.from_utf8_lossy(bytes) }
+@export("VeinFilesOf") pub fn c_file_of(path: [u8], out: host.OutWide) { provide { std.Unsafe } { provide { host.win.All } { out.set(file_of(text(path))) } } }
+@export("VeinFilesMade") pub fn c_made(path: [u8]) -> u32 { provide { std.Unsafe } { provide { host.win.All } { made(text(path)) } } }
+@export("VeinMakeFolder") pub fn c_make_folder(path: [u8]) -> bool { provide { std.Unsafe } { provide { host.win.All } { make_folder(text(path)) } } }
+@export("VeinFilesRead") pub fn c_read(path: [u8], out: host.OutText) -> u32 { provide { std.Unsafe } { provide { host.win.All } { read_out(text(path), out) } } }
+@export("VeinFilesSaved") pub fn c_saved(path: [u8], bytes: [u8]) -> u32 { provide { std.Unsafe } { provide { host.win.All } { saved(text(path), bytes) } } }
+@export("VeinWriteFile") pub fn c_write(path: [u8], bytes: [u8]) -> bool { provide { std.Unsafe } { provide { host.win.All } { write(text(path), bytes) } } }
+@export("VeinMoveOver") pub fn c_move_over(from: [u8], to: [u8]) -> u32 { provide { std.Unsafe } { provide { host.win.All } { moved_over(text(from), text(to)) } } }
+@export("VeinFilesPlaced") pub fn c_placed(from: [u8], to: [u8], copy: bool) -> u32 {
+    provide { std.Unsafe } { provide { host.win.All } { place_file(text(from), text(to), copy) } }
+}
+@export("VeinFilesIsFolder") pub fn c_is_folder(path: [u8]) -> bool { provide { std.Unsafe } { provide { host.win.All } { is_folder(text(path)) } } }
+@export("VeinFilesRealPath") pub fn c_real_path(path: [u8], out: host.OutWide) { provide { std.Unsafe } { provide { host.win.All } { out.set(real_path(text(path))) } } }
+@export("VeinFilesRealPathOf") pub fn c_real_path_of(open: u64, out: host.OutWide) {
+    provide { std.Unsafe } { provide { host.win.All } { out.set(real_of(win.HANDLE { raw: open })) } }
+}
+fn read_out(path: str, out: host.OutText) -> u32 needs { host.win.All, std.Unsafe } {
+    let all: Vec<u8> = []
+    let e = read_into(path, mut all)
+    if e == 0 { host.C.VeinPutText(out, all[..]) }
+    e
 }
