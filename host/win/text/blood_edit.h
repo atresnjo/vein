@@ -1,11 +1,10 @@
-// What host/win/text/edit.blood asks of the C++ of text/edit.h: the methods that a class derived from `text::Editor`
-// overrides. The exports of edit.blood are declared in edit.h.
+// What the editor of a field (edit.blood) asks of its node (field.blood).
 #pragma once
 #include "../blood.h"
 
 namespace vein {
 
-/// What `text::Editor` asks of the class that derives from it. Of C++, for as long as the editor is there.
+/// The methods of the object that has the editor, which is there for as long as the editor is.
 MIDL_INTERFACE("123f6101-1cb4-422a-802e-a7aa528ce1bf") EditorCalls : public IUnknown {
     /// The place nearest to a point, and whether that is the end of the line the point is on.
     virtual uint32_t STDMETHODCALLTYPE placeAt(plain::Point p, bool *upper) = 0;
