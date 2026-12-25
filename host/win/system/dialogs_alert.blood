@@ -121,3 +121,279 @@ pub fn layout(a: Across, title: Option<i32>, about: Option<i32>, check: bool) ->
         width: a.width, height: strip + 2 * p12 + a.high,
     }
 }
+
+// ---- In Windows. A dialog runs on a thread of its own, and all of it stays on that one
+
+/// `cancel` is the button Escape presses.
+@derive(Copy) struct Alert {
+    app: win.Text, title: win.Text, about: win.Text, text: win.Text, hint: win.Text, check: win.Text,
+    buttons: win.List<win.Text>, cancel: Option<u64>, tone: u32, flags: u32, mirrored: bool,
+}
+@derive(Copy) struct Asked { request: u32, alert: Alert }
+@derive(Copy) struct Said { button: Option<u64>, checked: bool, text: win.Text }
+@derive(Copy) struct Answered { request: u32, said: Said }
+
+pub fn load() needs { host.win.All, std.Unsafe } {
+    ASKS.begin()
+    let _: win.IUnknown = ASKS.face()
+    ASKS.done()
+    host.on_call("alert", { request, move args => asked(request, args) })
+}
+fn asked(request: u32, args: host.Reader) needs { host.win.All, std.Unsafe } {
+    let r = args
+    let title = win.kept(r.str())
+    let about = win.kept(r.str())
+    let names = buttons(r.strs())
+    let tone = r.u32()
+    let escape = cancel(r.u32(), names.len())
+    let _ = r.u32() // The one that destroys something: Windows' dialogs show it as the others.
+    let flags = r.u32()
+    let text = win.kept(r.str())
+    let hint = win.kept(r.str())
+    let check = win.kept(r.str())
+    if host.C.VeinScripted() { return host.reply(request, 1, []) }
+    let all: win.List<win.Text> = win.List.new()
+    for name in names { all.push(win.kept(name)) }
+    let alert = Alert { app: win.kept(host.app_name()), title, about, text, hint, check, buttons: all, cancel: escape, tone, flags, mirrored: host.win.system.dialogs.mirrored() }
+    host.win.system.dialogs.ask(Asked { request, alert }, { over, a => show(over, a) })
+}
+fn show(over: win.HWND, a: Asked) needs { host.win.All, std.Unsafe } {
+    let said = if a.alert.flags & FIELD != 0 { with_field(over, a.alert) } else { of_system(over, a.alert) }
+    host.later(Answered { request: a.request, said }, { a => tell(a) })
+}
+fn tell(a: Answered) needs { host.win.All, std.Unsafe } {
+    let (button, status) = answered(a.said.button)
+    let b = host.bytes()
+    b.u32(button.to_u32()); b.u32(if a.said.checked { 1 } else { 0 }); b.str(a.said.text.get())
+    host.reply(a.request, status.to_i32(), b.all())
+}
+/// It ended without a button.
+fn nothing() -> Said needs { host.win.All, std.Unsafe } { Said { button: .None, checked: false, text: win.kept("") } }
+/// The program, whose windows they are.
+fn us() -> win.HINSTANCE needs { host.win.All } { win.HINSTANCE { raw: win.GetModuleHandleW(win.no_text()).raw } }
+
+// The system's
+
+fn of_system(over: win.HWND, a: Alert) -> Said needs { host.win.All, std.Unsafe } {
+    // The words of the buttons one after the other, each with its end.
+    let units: Vec<u16> = []
+    let begins: Vec<u64> = []
+    for i in 0..a.buttons.len() {
+        begins.push(units.len())
+        let w = win.w(plainly(a.buttons.get(i).get()))
+        for u in w.units() { units.push(u) }
+        units.push(0)
+    }
+    let words = win.cells(units[..])
+    defer words.release()
+    let each: Vec<win.TASKDIALOG_BUTTON> = []
+    for i in 0..begins.len() { each.push(win.TASKDIALOG_BUTTON { nButtonID: id_of(a.cancel, i), pszButtonText: win.two64(words.at() + begins[i] * 2) }) }
+    let all = win.cells(each[..])
+    defer all.release()
+    let app = win.wide(a.app.get())
+    defer app.release()
+    let title = win.wide(a.title.get())
+    defer title.release()
+    let about = win.wide(a.about.get())
+    defer about.release()
+    let check = win.wide(a.check.get())
+    defer check.release()
+    let how = win.TDF_SIZE_TO_CONTENT | (if a.cancel is .Some(_) { win.TDF_ALLOW_DIALOG_CANCELLATION } else { 0u32 })
+        | (if over.raw != 0 && a.flags & ALONE == 0 { win.TDF_POSITION_RELATIVE_TO_WINDOW } else { 0u32 }) | (if a.mirrored { win.TDF_RTL_LAYOUT } else { 0u32 })
+    let icon: u64 = match sign(a.tone, false) { .Error => win.TD_ERROR_ICON, .Warning => win.TD_WARNING_ICON, .None => 0 }
+    let c = win.TASKDIALOGCONFIG {
+        cbSize: win.size_TASKDIALOGCONFIG, hwndParent: win.two64(over.raw), dwFlags: how.to_i32(), pszWindowTitle: win.two64(app.at()), hMainIcon: win.two64(icon),
+        pszMainInstruction: win.two64(if a.title.empty() { 0 } else { title.at() }), pszContent: win.two64(if a.about.empty() { 0 } else { about.at() }),
+        cButtons: each.len().to_u32(), pButtons: all.at(), nDefaultButton: id_of(a.cancel, 0),
+        pszVerificationText: win.two64(if a.check.empty() { 0 } else { check.at() }),
+        pfCallback: win.two64(win.Code.PFTASKDIALOGCALLBACK({ w, what, _, _, _ => { if what == win.TDN_CREATED { let _ = win.SetForegroundWindow(w) }; win.S_OK } })),
+    }
+    let pressed = win.cell(0i32)
+    defer pressed.release()
+    let checked = win.cell(0i32)
+    defer checked.release()
+    let hr = win.TaskDialogIndirect(c, pressed.at(), 0, checked.at())
+    if hr < 0 { host.log("an alert did not open: ${win.reason(hr)}"); return nothing() }
+    Said { button: button_of(a.cancel, a.buttons.len(), pressed.get()), checked: checked.get() != 0, text: win.kept("") }
+}
+
+// With a field
+
+const TYPED: u32 = 50
+const CHECKED: u32 = 51
+/// The dialog and what is in it; what is not there is 0. `strip` is where the buttons' part begins.
+@derive(Copy) struct Asks {
+    alert: Alert, said: Said, over: win.HWND, dialog: win.HWND,
+    sign: win.HWND, title: win.HWND, about: win.HWND, field: win.HWND, check: win.HWND, buttons: win.List<win.HWND>,
+    plain: win.HFONT, big: win.HFONT, icon: win.HICON, strip: i32,
+}
+const ASKS: win.Kind<Asks> = win.kind("host.win.system.dialogs_alert")
+
+fn with_field(over: win.HWND, a: Alert) -> Said needs { host.win.All, std.Unsafe } {
+    let me: win.Own<win.IUnknown> = ASKS.make()
+    defer me.release()
+    let none = nothing()
+    ASKS.edit(me.it(), { mut s => s.alert = a; s.said = none; s.over = over })
+    // A DLGTEMPLATE without items, menu, class and title. Windows wants it at a multiple of four.
+    let style = win.WS_POPUP | win.WS_CAPTION | win.DS_MODALFRAME | (if a.cancel is .Some(_) { win.WS_SYSMENU } else { 0u32 })
+    let template = win.cells([style, if a.mirrored { win.WS_EX_LAYOUTRTL } else { 0 }, 0, 0, 0, 0])
+    defer template.release()
+    let ended = win.DialogBoxIndirectParamW(us(), template.at(), over, win.Code.DLGPROC({ w, m, a, b => heard(w, m, a, b) }), me.it().raw.to_i64())
+    if ended == -1 { host.log("an alert did not open: ${win.reason(win.last())}") }
+    let s = ASKS.state(me.it())
+    drop_fonts(s)
+    if s.icon.raw != 0 { let _ = win.DestroyIcon(s.icon) }
+    s.said
+}
+fn drop_fonts(s: Asks) needs { host.win.All } { for f in [s.plain, s.big] { if f.raw != 0 { let _ = win.DeleteObject(win.HGDIOBJ { raw: f.raw }) } } }
+
+fn heard(w: win.HWND, message: u32, a: u64, b: i64) -> i64 needs { host.win.All, std.Unsafe } {
+    if message == win.WM_INITDIALOG {
+        let _ = win.SetWindowLongPtrW(w, win.DWLP_USER.to_i32(), b)
+        open(win.IUnknown { raw: b.to_u64() }, w)
+        return 0 // it chose the focus
+    }
+    let raw = win.GetWindowLongPtrW(w, win.DWLP_USER.to_i32()).to_u64()
+    if raw == 0 { return 0 }
+    let me = win.IUnknown { raw }
+    let dc = win.HDC { raw: a }
+    if message == win.WM_COMMAND {
+        command(me, (a & 0xffff).to_u32(), (a >> 16 & 0xffff).to_u32())
+        1
+    } else if message == win.WM_CTLCOLORSTATIC {
+        let _ = win.SetTextColor(dc, win.GetSysColor(win.COLOR_WINDOWTEXT.to_i32()))
+        let _ = win.SetBkColor(dc, win.GetSysColor(win.COLOR_WINDOW.to_i32()))
+        win.GetSysColorBrush(win.COLOR_WINDOW.to_i32()).raw.to_i64()
+    } else if message == win.WM_ERASEBKGND {
+        let r = win.RECT {}
+        let _ = win.GetClientRect(w, mut r)
+        let strip = ASKS.state(me).strip
+        let _ = win.FillRect(dc, win.RECT { left: r.left, top: r.top, right: r.right, bottom: strip }, win.GetSysColorBrush(win.COLOR_WINDOW.to_i32()))
+        let _ = win.FillRect(dc, win.RECT { left: r.left, top: strip, right: r.right, bottom: r.bottom }, win.GetSysColorBrush(win.COLOR_BTNFACE.to_i32()))
+        let _ = win.SetWindowLongPtrW(w, win.DWLP_MSGRESULT.to_i32(), 1)
+        1
+    } else if message == win.WM_DPICHANGED { place(me, false); 1 } else { 0 }
+}
+fn command(me: win.IUnknown, id: u32, what: u32) needs { host.win.All, std.Unsafe } {
+    let s = ASKS.state(me)
+    if id == TYPED { if what == win.EN_CHANGE && s.buttons.len() > 0 { typed(s) }; return }
+    if what != win.BN_CLICKED { return }
+    let .Some(b) = button_of(s.alert.cancel, s.buttons.len(), id.to_i32()) else { return }
+    if may_press(b, s.alert.flags, win.GetWindowTextLengthW(s.field).to_u64()) { end(me, b) }
+}
+
+/// A control in the dialog. Its place comes with the layout.
+fn add(w: win.HWND, kind: str, text: str, style: u32, id: i32, edge: u32) -> win.HWND needs { host.win.All, std.Unsafe } {
+    win.CreateWindowExW(edge, win.w(kind), win.w(text), win.WS_CHILD | win.WS_VISIBLE | style, 0, 0, 0, 0, w, win.HMENU { raw: win.unsigned(id).to_u64() }, us(), 0)
+}
+fn open(me: win.IUnknown, w: win.HWND) needs { host.win.All, std.Unsafe } {
+    // The layout follows the screen's scale by itself.
+    let _ = win.SetDialogDpiChangeBehavior(w, win.DDC_DISABLE_ALL, win.DDC_DISABLE_ALL)
+    let s = ASKS.state(me)
+    let a = s.alert
+    let _ = win.SetWindowTextW(w, win.w(a.app.get()))
+    s.dialog = w
+    if sign(a.tone, true) != .None { s.sign = add(w, "STATIC", "", win.SS_ICON | win.SS_REALSIZECONTROL, -1, 0) }
+    if !a.title.empty() { s.title = add(w, "STATIC", a.title.get(), win.SS_NOPREFIX | win.SS_EDITCONTROL, -1, 0) }
+    if !a.about.empty() { s.about = add(w, "STATIC", a.about.get(), win.SS_NOPREFIX | win.SS_EDITCONTROL, -1, 0) }
+    s.field = add(w, "EDIT", a.text.get(), win.WS_TABSTOP | win.ES_AUTOHSCROLL | (if a.flags & HIDDEN != 0 { win.ES_PASSWORD } else { 0u32 }), TYPED.to_i32(), win.WS_EX_CLIENTEDGE)
+    let _ = win.w(a.hint.get()).lent({ at => win.SendMessageW(s.field, win.EM_SETCUEBANNER, 1, at.to_i64()) })
+    if !a.check.empty() { s.check = add(w, "BUTTON", plainly(a.check.get()), win.WS_TABSTOP | win.BS_AUTOCHECKBOX, CHECKED.to_i32(), 0) }
+    let all: win.List<win.HWND> = win.List.new()
+    for i in 0..a.buttons.len() {
+        all.push(add(w, "BUTTON", plainly(a.buttons.get(i).get()), win.WS_TABSTOP | (if i == 0 { win.BS_DEFPUSHBUTTON } else { win.BS_PUSHBUTTON }), id_of(a.cancel, i), 0))
+    }
+    s.buttons = all
+    ASKS.edit(me, { mut now => now = s })
+    let _ = win.SendMessageW(w, win.DM_SETDEFID, id_of(a.cancel, 0).to_u64(), 0)
+    typed(s)
+    place(me, true)
+    let _ = win.SetForegroundWindow(w)
+    let _ = win.SetFocus(s.field)
+    let _ = win.SendMessageW(s.field, win.EM_SETSEL, 0, -1)
+}
+fn typed(s: Asks) needs { host.win.All, std.Unsafe } {
+    let _ = win.EnableWindow(s.buttons.get(0), if may_press(0, s.alert.flags, win.GetWindowTextLengthW(s.field).to_u64()) { 1 } else { 0 })
+}
+/// How large words are, in lines as wide as `room` at most, or in one line where that is 0.
+fn measure(w: win.HWND, font: win.HFONT, text: str, room: i32) -> (i32, i32) needs { host.win.All, std.Unsafe } {
+    let dc = win.GetDC(w)
+    let was = win.SelectObject(dc, win.HGDIOBJ { raw: font.raw })
+    let r = win.RECT { right: room }
+    let words = win.w(text)
+    let _ = win.DrawTextW(dc, words, words.len().to_i32(), mut r, win.DT_CALCRECT | win.DT_NOPREFIX | (if room != 0 { win.DT_WORDBREAK | win.DT_EDITCONTROL } else { win.DT_SINGLELINE }))
+    let _ = win.SelectObject(dc, was)
+    let _ = win.ReleaseDC(w, dc)
+    (r.right, r.bottom)
+}
+/// The words of the system's messages on a screen of `dpi`, and larger and heavier for the title.
+fn fonts(dpi: u32) -> (win.HFONT, win.HFONT) needs { host.win.All, std.Unsafe } {
+    let m = win.cell(win.NONCLIENTMETRICSW { cbSize: win.size_NONCLIENTMETRICSW })
+    defer m.release()
+    let _ = win.SystemParametersInfoForDpi(win.SPI_GETNONCLIENTMETRICS, win.size_NONCLIENTMETRICSW, m.at(), 0, dpi)
+    let f = m.get().lfMessageFont
+    let plain = win.CreateFontIndirectW(f)
+    f.lfHeight = host.win.system.dialogs.mul_div(f.lfHeight, 4, 3)
+    f.lfWeight = win.FW_SEMIBOLD.to_i32()
+    (plain, win.CreateFontIndirectW(f))
+}
+fn put(h: win.HWND, font: win.HFONT, at: Option<Place>) needs { host.win.All, std.Unsafe } {
+    let .Some(p) = at else { return }
+    if h.raw == 0 { return }
+    if font.raw != 0 { let _ = win.SendMessageW(h, win.WM_SETFONT, font.raw, 1) }
+    let _ = win.SetWindowPos(h, win.HWND { raw: 0 }, p.x, p.y, p.w, p.h, win.SWP_NOZORDER | win.SWP_NOACTIVATE)
+}
+fn place(me: win.IUnknown, first: bool) needs { host.win.All, std.Unsafe } {
+    let s = ASKS.state(me)
+    let (a, w) = (s.alert, s.dialog)
+    let dpi = win.GetDpiForWindow(w)
+    let (plain, big) = fonts(dpi)
+    let words: Vec<i32> = []
+    for i in 0..a.buttons.len() { words.push(measure(w, plain, a.buttons.get(i).get(), 0).0) }
+    let across = across(dpi, measure(w, plain, "X", 0).1, words[..], s.sign.raw != 0)
+    let title: Option<i32> = if s.title.raw != 0 { .Some(measure(w, big, a.title.get(), across.room).1) } else { .None }
+    let about: Option<i32> = if s.about.raw != 0 { .Some(measure(w, plain, a.about.get(), across.room).1) } else { .None }
+    let to = layout(across, title, about, s.check.raw != 0)
+    let icon = win.HICON { raw: 0 }
+    if to.sign is .Some(p) {
+        let which = if sign(a.tone, true) == .Error { win.IDI_ERROR } else { win.IDI_WARNING }
+        let _ = win.LoadIconWithScaleDown(win.HINSTANCE { raw: 0 }, win.numbered(which), p.w, p.h, mut icon)
+        let _ = win.SendMessageW(s.sign, win.STM_SETICON, icon.raw, 0)
+    }
+    ASKS.edit(me, { mut s => s.plain = plain; s.big = big; s.icon = icon; s.strip = to.strip })
+    put(s.sign, win.HFONT { raw: 0 }, to.sign)
+    put(s.title, big, to.title)
+    put(s.about, plain, to.about)
+    put(s.field, plain, .Some(to.field))
+    put(s.check, plain, to.check)
+    for i in 0..s.buttons.len() { put(s.buttons.get(i), plain, .Some(to.buttons[i])) }
+    // Nothing shows the old ones any more.
+    drop_fonts(s)
+    if s.icon.raw != 0 { let _ = win.DestroyIcon(s.icon) }
+
+    let r = win.RECT { right: to.width, bottom: to.height }
+    let _ = win.AdjustWindowRectExForDpi(mut r, win.unsigned(win.GetWindowLongW(w, win.GWL_STYLE)), 0, win.unsigned(win.GetWindowLongW(w, win.GWL_EXSTYLE)), dpi)
+    let (width, height) = (r.right - r.left, r.bottom - r.top)
+    if !first {
+        let _ = win.SetWindowPos(w, win.HWND { raw: 0 }, 0, 0, width, height, win.SWP_NOMOVE | win.SWP_NOZORDER | win.SWP_NOACTIVATE)
+        let _ = win.InvalidateRect(w, 0, 1)
+        return
+    }
+    let screen = win.cell(win.MONITORINFO { cbSize: win.size_MONITORINFO })
+    defer screen.release()
+    let _ = win.GetMonitorInfoW(win.MonitorFromWindow(if s.over.raw != 0 { s.over } else { w }, win.MONITOR_DEFAULTTONEAREST), screen.at())
+    let work = screen.get().rcWork
+    let inside = work
+    if s.over.raw != 0 && a.flags & ALONE == 0 { let _ = win.GetWindowRect(s.over, mut inside) }
+    let (x, y) = host.win.system.dialogs.centered(edges(inside), edges(work), width, height)
+    // On a screen of another scale it hears so, and lays itself out again.
+    let _ = win.SetWindowPos(w, win.HWND { raw: 0 }, x, y, width, height, win.SWP_NOZORDER | win.SWP_NOACTIVATE)
+}
+fn edges(r: win.RECT) -> host.win.system.dialogs.Rect { host.win.system.dialogs.Rect { left: r.left, top: r.top, right: r.right, bottom: r.bottom } }
+fn end(me: win.IUnknown, button: u64) needs { host.win.All, std.Unsafe } {
+    let s = ASKS.state(me)
+    let checked = s.check.raw != 0 && win.SendMessageW(s.check, win.BM_GETCHECK, 0, 0) == win.BST_CHECKED.to_i64()
+    let said = Said { button: .Some(button), checked, text: win.kept(host.win.system.dialogs.text_of(s.field)) }
+    ASKS.edit(me, { mut s => s.said = said })
+    let _ = win.EndDialog(s.dialog, 1)
+}
