@@ -35,6 +35,8 @@ new one. [blood-host.md](blood-host.md) tells the same of the Mac and iOS; what 
 - `host.thread` for a loop on a thread of its own; `VeinAppTrap`, `VeinAppTrapMessage` and `VeinAppThreadLeave` for who runs code of the app's.
 - **Memory that is free goes back to Windows when the outermost callback of a thread is over**, no longer after each one that Windows
   calls from inside a call of yours. A loop that runs for long and waits calls `win.give_back()` before the wait: see "Threads".
+- **A thing that others know by its address**, as a node or a window: `win.state_of(box)` and `win.box_of(state)`. See the end of "Objects" below. `List.all` and
+  `List.put` read and write a whole list at once.
 - When the build says no more than "the request is invalid", `bin/vein` tells now what that has meant so far, and names the longest functions.
 - **The clipboard and dragging out are Blood**: `host.win.drop.board` and `host.win.drop.carry`; docs/windows.md, section 7, tells which
   function is for what. `VeinBoard…`, `VeinHeld…`, `VeinCarryText`, `VeinDropTakes`, `VeinDropFilesWanted`, `VeinKeepPicture`,
@@ -170,6 +172,22 @@ where you need it longer. The same goes for a `win.Text` or an item of a `win.Li
 
 A state is a `Copy` struct that starts as zeros. A `Vec`, a `str` or a `Map` cannot be in it. In their place: `win.Text`,
 `win.List<T>`, `win.Table<T>`, which many can hold; `win.List` and `win.Table` are one list for all who hold it.
+
+**A thing that others know by its address**, for as long as it lives, is a box: a node, a window. Its handle is the address of its state, so a
+field that holds nothing is read and written where it lies, and what holds something goes through the box.
+
+```blood
+@derive(Copy) @repr(C) struct Fields { calls: u64, slot: u32, kind: u32, …, children: win.List<host.Node>, … }
+
+let n = host.Node { raw: win.state_of(win.IUnknown { raw: win.boxed(fields).give() }) }      // it lives until the last line
+win.set_at<u32>(n.raw + 8, slot)                                                             // a field alone
+win.in_box<Fields, ()>(win.box_of(n.raw), { mut f => f.children.push(one) })                 // one that holds
+win.let_loose(win.box_of(n.raw).raw)                                                         // its fields let go of what they hold
+```
+
+`in_box` reads all fields and writes all back, so nothing inside may write one by its address, or call what does. Once a list is there, all
+who read it have the same one: `win.nth<win.List<host.Node>>(n.raw + 64, 0).push(one)` needs no `in_box`. With 456 bytes of fields, on a
+Mac: 20,000 nodes with a side each are made in 12 ms, gone through in 0.2 ms, and a million fields found by slot and written in 11 ms.
 
 ## WinRT
 
