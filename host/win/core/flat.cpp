@@ -1,7 +1,6 @@
 // host.h for the host's Blood: what ../blood.h declares, a line each. flat_access.cpp has what assistive technology and the
 // menus of texts ask of a node.
 #include "../blood.h"
-#include "../system/system.h"
 
 using namespace vein;
 
