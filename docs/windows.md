@@ -306,12 +306,12 @@ tooltip of links; pictures among words (6301), which `attached.h` loads once for
 
 What other parts build on, all in `host/win/text/`:
 
-- **An editor of its own** (16, 17): an editor of `edit.blood` (`EditorCalls` in `blood_edit.h` is what it asks of its node) has the letters, the selection, undo, the clipboard and all
+- **An editor of its own** (16, 17): an editor of `edit.blood` (its `EditorCalls` is what it asks of its node) has the letters, the selection, undo, the clipboard and all
   keys of Windows, and asks it where things are (`placeAt`, `caretAt`, `lineAt`). `key` and `press` go to it from the node's own.
   After `type` and `replace` the caller tells the app itself; keys and the clipboard call `edited` and `moved`. It is Blood
   (`edit.blood`): what the class reads (`value`, `caret`) is a copy, told when each call ends; `edited`, `moved` and `pasteOther`
   come after that and may call the editor again. Caret and word stops are ICU's, as in the rest of Windows.
-- **Input methods**: the same node's object is a `TypedTextCalls` too (`blood_input.h`), and has a text store from `input.made`
+- **Input methods**: the same node's object is a `TypedTextCalls` too (`input.blood`), and has a text store from `input.made`
   (`input.blood`), which it lets go of with `close` in its `last`. `focus`, `changed`, `placed` and `finish` say what happened; an input
   method answers with `type_`. The methods get no node, so the object keeps a `host.Ref` to it, and they do nothing once that is
   gone. Plain typing comes as `WM_CHAR` to `Node::message`.
