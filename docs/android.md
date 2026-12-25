@@ -1,8 +1,9 @@
 # Vein on Android
 
 The plan for Vein on Android phones, and the contract for whoever writes a part of it. A Vein app shows real Android
-views there, as it shows real UIKit and AppKit views on Apple's systems. The host is Blood, as on Apple; a thin layer of
-Java is there only where Android wants classes of its own.
+views there, as it shows real UIKit and AppKit views on Apple's systems. Most of the Android host is Java: about 35,600
+lines in 126 files, against about 5,600 lines of Blood in `host/android` and 700 in `jvm/`.
+[Why most of it is Java](#why-most-of-it-is-java) says why.
 
 Everything here has been compiled and linked, and the `.apk` looked at: `bin/vein build gallery --android` makes
 `build/gallery-android/Gallery.apk`, 7.8 MB, which `aapt2`, `zipalign -c -P 16` and `apksigner verify` accept. Nothing
@@ -162,10 +163,27 @@ at the start of a line, once per file.
 Every function that talks to Java says `needs { host.android.All, std.Unsafe }`. An export provides both, in two steps,
 as on Apple.
 
-### How much is Blood, how little Java
+### Why most of it is Java
 
-Blood does the work: the loop, reading operations, the node tree, colors, light and dark, units, timers, files, which
-view a node gets and what it is told. Java is only what Android demands as classes, and each method is a few lines:
+Counted on 2026-12-25: 126 Java files with about 35,600 lines (2,351 of them `VeinImageSymbols.java`, which
+`host/android/draw/symbols/make.py` writes), and 72 Blood files under `host/android` with about 5,600 lines, besides the
+700 of `jvm/`. On Apple the host is nearly all Blood; on Android it is the other way round, for these reasons:
+
+- **Android's views are Java classes that are subclassed.** Drawing (`onDraw`), touches (`onTouchEvent`,
+  `onInterceptTouchEvent`), measuring and placing (`onMeasure`, `onLayout`), the keyboard (`onCreateInputConnection`),
+  scrolling, insets, accessibility nodes and drag and drop are methods a view overrides. Blood cannot subclass a Java
+  class, so each kind of view, with what it does, is a Java class. On Apple Blood makes classes at run time with
+  `objc.Add`; JNI has nothing like it.
+- **Listeners and callbacks are Java interfaces**: animators, gestures, text watchers, `OnBackInvokedCallback`, media,
+  location, sensors, the web view's clients. Each needs a Java object.
+- **A call from Blood to Java is costly and long to write**: a method looked up once, then a call through `JNIEnv`'s
+  table, local references, and an exception checked after each. Work that makes many small calls, such as drawing a
+  path, laying out text with spans or following a finger, is cheaper and shorter as one Java method that Blood calls
+  once.
+
+Blood still decides what is shown: the loop, reading operations, the node tree, which view a node gets and what it is
+told, colors of both looks, units, timers and files. Java holds how each kind of view draws itself and answers the
+finger and the keyboard. The core's classes:
 
 | Java | Why it is Java |
 |---|---|
@@ -175,8 +193,8 @@ view a node gets and what it is told. Java is only what Android demands as class
 | `VeinScroll` | the system's `ScrollView` or `HorizontalScrollView` around a box of the content's size |
 | `Vein` | the native methods the host registers, and the static methods it calls; text measuring beside `VeinText` |
 
-A part adds Java only for classes: a `View` subclass, a listener, a callback. Its files are named by its part (below), in
-the same package, and the host calls their static methods through `jvm`.
+Each part has Java classes of its own for its views, listeners and callbacks, named by the part (below), in the same
+package; the host calls their static methods through `jvm`.
 
 ### Blood calls Java: `jvm`
 
