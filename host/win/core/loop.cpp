@@ -143,7 +143,7 @@ static void leave(Node *n) {
     if (Node *in = n->inside(); in && in != n) leave(in);
     Node *const before = std::exchange(going, n);
     pointerGone(*n);
-    focusGone(*n);
+    focusGone(*n, true);
     n->gone();
     for (size_t i = 0; i < n->extras.size(); i++) n->extras[i].second->gone(*n);
     going = before;

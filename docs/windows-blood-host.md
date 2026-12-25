@@ -29,6 +29,10 @@ new one. [blood-host.md](blood-host.md) tells the same of the Mac and iOS; what 
   writes the user's registry; `VeinPackaged`, `VeinStartNext`, `VeinRegOpens` and `VeinIconOfApp` are what they take of `desktop`.
 - **WinRT** is there: `win.factory`, `win.activated`, `win.wait`, and `….of(state, { … })` for events and ends. See "WinRT" below.
 - `host.thread` for a loop on a thread of its own; `VeinAppTrap`, `VeinAppTrapMessage` and `VeinAppThreadLeave` for who runs code of the app's.
+- **The clipboard and dragging out are Blood**: `host.win.drop.board` and `host.win.drop.carry`; docs/windows.md, section 7, tells which
+  function is for what. `VeinBoard…`, `VeinHeld…`, `VeinCarryText`, `VeinDropTakes`, `VeinDropFilesWanted`, `VeinKeepPicture`,
+  `VeinRichCopy`, `VeinMediaCarried`, `VeinClipboard` and `VeinSetClipboard` are not in `host.C` any more. `TakesCalls` is in
+  `drop/blood.h` and has a fourth method, `carried`, in place of the function that `VeinCarryText` got: whoever has `TakesCalls` gives it.
 - `win.Two64`, for a field that lies where Blood cannot put it: `hwndParent: win.two64(w.raw)`, and `x.hwndParent.whole()`.
 
 ## What is where
@@ -232,13 +236,13 @@ fn enter(me: win.IDropTarget, data: win.IDataObject, at: win.POINTL, effect: win
 
 - `load` runs once at the start of the app, before there is a window. A file with a `load` needs to be named nowhere.
 - Mark the interface in the list with `+` to get its `…_on`. `QueryInterface`, `AddRef` and `Release` are there by themselves.
-  There may be as many as you like: their methods are all in one `extern service`. A service of its own is another matter: Blood has room
-  for about 120 in a bundle, and with more `blood build` says only `the request is invalid`, while `blood check` is content.
+  There may be as many as you like: their methods are all in one `extern service`.
 - **Several interfaces:** `let u: win.ITfInputScope = KIND.face()` and its methods. The object answers for each, and for what each
   inherits from. The first is its identity. `KIND.as<win.ITfInputScope>(me)` is the same object by another of them.
 - **The closures capture nothing.** They are C functions; what they need is in the state. The build refuses one that captures.
 - **Not too many in one function.** `bin/vein host` accepts it, but the build ends with "the request is invalid" and names nothing. From
-  about 48 on it may happen: register them in several functions, as `load` of rich/node.blood does.
+  about 48 on it may happen: register them in several functions, as `load` of rich/node.blood does. Every
+  service in the bundle of that function counts too, so what you add there of your own should be few services, not one for each thing.
 - A struct by value is `move` in the closure, and the compiler says so.
 - `done` ends the app when a method is missing. `win.rest(t)` before it lets the others answer `E_NOTIMPL`.
 - `win.IDropTarget_on.last(t, { me => … })` is for what has to happen when the object ends. What its state holds is let go by itself.
@@ -664,7 +668,8 @@ So never keep the offset of a field, or a `Node *` as something else than a `hos
 ## One file moves
 
 `host/win/drop` shows it whole: `drop.blood` is a window procedure and an object that Windows calls, `promised.blood` reads what other apps
-give and works on a thread of its own, `blood.h` and `flat.cpp` are what it uses of the C++, `drag.h` what is left for the C++ that uses it.
+give and works on a thread of its own, `board.blood` is the clipboard, `formats.blood` what of it needs no Windows and has tests on any
+computer. `blood.h` has the interface that C++ gives too, `drag.h` and `clipboard.h` are what is left for the C++ that uses them.
 
 1. Create `X.blood` beside `X.cpp`, with the same functions. Everything of the C++ host it calls is in `host.C` or a method of
    `host.Node`; add what is missing to the part's `blood.h`, and its body to `flat.cpp` beside it. Structs that cross by value are
@@ -691,7 +696,6 @@ Blood already keeps its header with thin functions. The order in the last column
 | Animation | `motion` | 1,400 | |
 | Text, input methods | `text` | 4,800 | |
 | Accessibility | `access` | 2,800 | `text` for what it reads of it |
-| The clipboard, dragging out | `drop`, without the drops, which are Blood | 900 | |
 | Controls | `controls` | 4,800 | `text`, `overlay` |
 | Menus, sheets, popovers | `overlay` | 2,200 | |
 | Navigation, toolbars | `nav` | 1,600 | `controls`, `overlay` |

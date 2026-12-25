@@ -224,7 +224,6 @@ bool VeinIsIn(const Node *n, const Node *around) { return isIn(n, around); }
 Node *VeinUnder(Window *w, plain::Point p) { return under(*w, p); }
 Node *VeinUnderWhere(Window *w, plain::Point p, bool (*wanted)(Node *, IUnknown *), IUnknown *data) { return under(*w, p, [&](Node &n) { return wanted(&n, data); }); }
 plain::Rect VeinSeenOf(const Node *n) { return plain::of(seenOf(*n)); }
-bool VeinCanFocus(Node *n) { return canFocus(*n); }
 bool VeinClips(const Node *n) { return clips(*n); }
 
 // ---- Windows
@@ -260,42 +259,15 @@ void VeinHidePanel(Window *panel) { hidePanel(panel); }
 void VeinClosePanel(Window *panel) { closePanel(panel); }
 void VeinActOnFront(uint32_t what) { actOnFront(what); }
 
-// ---- Keys, the pointer, fingers
+// ---- Keys. The pointer and fingers are pointer.blood's
 
-uint32_t VeinMods() { return mods(); }
 plain::Reader VeinKeyChord(const Key *k) { return readerOf(k->chord); }
-bool VeinKeyIs(const Key *k, const char *chord, uint64_t length) { return k->is(view(chord, length)); }
 const Key *VeinKey(uint32_t vk, uint32_t scan, bool down, bool repeat, uint32_t mods, const char *chord, uint64_t length) {
     static Key k;
     k = {vk, scan, down, repeat, mods, std::string(view(chord, length))};
     return &k;
 }
-const Key *VeinKeyFor(const char *chord, uint64_t length) { static Key k; k = keyFor(view(chord, length)); return &k; }
-bool VeinKeyToFocus(Window *w, const Key *k) { return keyToFocus(*w, *k); }
-bool VeinKeyTo(Window *w, uint32_t vk, uint32_t scan, bool down, bool repeat) { return keyTo(*w, vk, scan, down, repeat); }
-bool VeinChordToFocus(Window *w, const char *chord, uint64_t length) { return chordToFocus(*w, view(chord, length)); }
-plain::Reader VeinShortcuts() {
-    Bytes b;
-    const auto all = shortcuts();
-    b.u32(uint32_t(all.size()));
-    for (const Shortcut &s : all) { b.u32(s.slot); b.str(s.menu); b.str(s.title); b.str(s.chord); b.u32(s.off); }
-    return lend(std::move(b.b));
-}
 bool VeinTell(const char *service, uint64_t length, const uint8_t *args, uint64_t size) { return tell(view(service, length), view(args, size)); }
-void VeinFocusNext(Node *from, bool forward) { focusNext(from, forward); }
-void VeinCancelPress() { cancelPress(); }
-void VeinPressTaken() { pressTaken(); }
-bool VeinAskMenu(Node *under) { return askMenu(under); }
-POINT VeinPointerAt() { return pointerAt(); }
-void VeinCursorChanged(Node *n) { cursorChanged(n); }
-Node *VeinUnderFinger(Window *w, plain::Point p) { return underFinger(*w, p); }
-void VeinHandDown(Window *w, plain::Point p, Node *under, uint32_t hand, uint32_t button, bool waits) { handDown(*w, p, under, hand, button, waits); }
-void VeinHandMoved(Window *w, plain::Point p, bool up) { handMoved(*w, p, up); }
-void VeinHandDrags() { handDrags(); }
-bool VeinHandSelects() { return handSelects(); }
-void VeinPenHovers(Window *w, plain::Point p) { penHovers(w, p); }
-uint32_t VeinDragWays(Node *n, plain::Point at) { return dragWays(*n, at); }
-bool VeinHearsHold(const Node *n) { return hearsHold(*n); }
 
 // ---- Registering
 
@@ -374,7 +346,7 @@ void VeinToldScrolled(Node *n) { hooks().scrolled(*n); }
 void VeinHookScrolls(NodeHook f) { hooks().scrolls = nodes(f); }
 void VeinToldScrolls(Node *n) { hooks().scrolls(*n); }
 void VeinHookPointer(void (*f)(Window *, uint32_t, plain::Point, Node *)) { hooks().pointer = [f](Window &w, uint32_t phase, Point p, Node *under) { f(&w, phase, plain::of(p), under); }; }
-void VeinToldPointer(Window *w, uint32_t phase, plain::Point p, Node *under) { hooks().pointer(*w, phase, p, under); }
+void VeinToldPointer(Window *w, uint32_t phase, plain::Point p, Node *under) { if (hooks().pointer) hooks().pointer(*w, phase, p, under); }
 void VeinHookSettled(void (*f)()) { hooks().settled = f; }
 void VeinToldSettled() { hooks().settled(); }
 void VeinHookPlates(void (*f)(Node *, OutNodes *)) { hooks().plates = [f](Node &anchor) { std::vector<Node *> all; f(&anchor, out(all)); return all; }; }
@@ -385,7 +357,7 @@ Node *const *VeinAskPlates(Node *anchor, uint32_t *count) {
     return all.data();
 }
 void VeinHookMenu(void (*f)(Node *, bool)) { hooks().menu = [f](Node &n, bool byKey) { f(&n, byKey); }; }
-void VeinToldMenu(Node *n, bool byKey) { hooks().menu(*n, byKey); }
+void VeinToldMenu(Node *n, bool byKey) { if (hooks().menu) hooks().menu(*n, byKey); }
 
 using WindowHook = void (*)(Window *);
 static auto ofWindow(WindowHook f) { return [f](Window &w) { f(&w); }; }
@@ -416,10 +388,8 @@ void VeinStopFrames(Ticket t) { stopFrames(t); }
 
 // ---- The environment
 
-bool VeinReduceMotion() { return reduceMotion(); }
 float VeinTextScale() { return textScale(); }
 plain::Reader VeinLanguage() { return lend(language()); }
-uint32_t VeinSpeaksIn() { return speaks(); }
 plain::Reader VeinLocaleTag() { return lend(localeTag()); }
 plain::Reader VeinLanguages() { return lend(languages()); }
 }

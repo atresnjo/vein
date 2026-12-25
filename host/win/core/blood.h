@@ -27,8 +27,6 @@ bool VeinQuitting();
 Window *VeinMainWindow();
 /// Whether a window of the core's was shown, even when it is minimized now.
 bool VeinWindowShows(const Window *w);
-/// The next press is a first one, however soon it comes.
-void VeinForgetClicks();
 /// What a window shows, as a PNG, without the visuals of other devices.
 plain::Reader VeinWindowPicture(Window *w);
 /// Does the verb of a script that was registered with `onVerb` or `host.on_verb`; false when none has that name. `words` is a
@@ -45,11 +43,6 @@ plain::Reader VeinWordsRects(access::Words *w, uint32_t at, uint32_t length);
 plain::Reader VeinWordsType(access::Words *w, uint32_t at);
 /// Every element of a window, a line each (`access::outlineOf`).
 plain::Reader VeinOutlineOf(Window *w);
-/// What the clipboard has: how many types, then of each its name, whether there are bytes, and the bytes.
-plain::Reader VeinClipboard();
-/// The clipboard holds these bytes and nothing else: `how` 0 as text, 1 as HTML, 2 as the type `kind`. False when another app has it.
-bool VeinSetClipboard(uint32_t how, const char *kind, uint64_t kindLength, const uint8_t *bytes, uint64_t size);
-
 // ---- work.blood
 
 /// The app's code that knows a job which is asked for now, and that code at work with one, on any thread: what it made, or
@@ -59,20 +52,34 @@ uint64_t VeinCodeWork(uint64_t code, const uint8_t *said, uint64_t length);
 /// Events are heard again after a trap, so what they name has to stay.
 bool VeinCodeKept();
 
-// ---- color.blood
-
-/// What the app chose to wear: 0 as the system, 1 light, 2 dark.
-uint32_t VeinChosenDark();
-
 // ---- scroll.blood
 
-/// Looks again at what is under a pointer that rests, after things moved.
-void VeinRepick();
-/// What is asked for is what lies under a finger: thin bars do not count.
-bool VeinForFingers();
 /// Whether the pointer meets `n` at `p`, in its own points, its slop included.
 bool VeinNodeInside(Node *n, plain::Point p);
 /// Calls `f(data)`: a callback `void (*)(IUnknown *)` that C++ handed over with its state, kept as a number.
 void VeinRunHeld(uint64_t f, IUnknown *data);
+
+// ---- app.blood
+
+/// Draws every window again, when the app chose to look light or dark; and their title bars follow.
+void VeinRedrawAll();
+void VeinTitleBarsFollow();
+
+// ---- pointer.blood
+
+/// Whether a look of its own follows the pointer and shows its states, S_WITHIN among them (`hasLooks` of node.cpp).
+bool VeinPointerHasLooks(const Node *n);
+/// Whether a press `y` points down a window moves it, where nothing in it takes the press: it drags from anywhere, or
+/// that is its own title bar with the buttons in it.
+bool VeinPointerOnBar(Window *w, float y);
+
+// ---- focus.blood and keys.blood
+
+/// What has the keyboard in a window of the core's, null for none; and whether the window has it.
+void VeinWinSetFocused(Window *w, Node *n);
+void VeinWinSetKey(Window *w, bool on);
+/// A key to hand on, until `VeinKeyFree`.
+Key *VeinKeyNew(uint32_t vk, uint32_t scan, bool down, bool repeat, uint32_t mods, const char *chord, uint64_t length);
+void VeinKeyFree(Key *k);
 }
 }

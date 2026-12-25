@@ -1,10 +1,8 @@
-// The C++ side of color.blood: what it asks of app.cpp, and host.h's colors, which are its.
+// The C++ side of color.blood: host.h's colors, which are its.
 #include "blood.h"
 #include "core.h"
 
 using namespace vein;
-
-extern "C" uint32_t VeinChosenDark() { const auto own = chosenDark(); return own ? 1 + *own : 0; }
 
 namespace vein {
 bool dark() { return VeinDark(); }
