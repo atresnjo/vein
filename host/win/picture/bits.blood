@@ -1,0 +1,265 @@
+/// Pixels as an object made in Blood: blue, green, red and alpha, a byte each, premultiplied, sRGB; rows without gaps, the top one
+/// first. The object never changes once it is made, and threads share it freely. Its memory is its own (`calloc`), never a Blood
+/// `Vec`: a picture that there is no memory for is none, and never ends the app. What is copied goes in bands. What uses codecs is
+/// for any thread that has COM, what uses the screen's device for the main thread.
+namespace host.win.picture.bits
+
+@derive(Copy) struct Bits { at: u64, w: u32, h: u32 }
+const BITS: win.Kind<Bits> = win.kind("host.win.picture.bits")
+
+pub fn load() needs { host.win.All, std.Unsafe } {
+    BITS.begin()
+    let t: win.IUnknown = BITS.face()
+    win.Basis.last(t.raw, { me => freed(win.IUnknown { raw: me }) })
+    BITS.agile()
+    BITS.done()
+}
+fn freed(me: win.IUnknown) needs { host.win.All, std.Unsafe } {
+    let at = BITS.state(me).at
+    if at != 0 { win.Rt.free(at) }
+}
+
+/// Bytes copied at a time.
+const BAND: u64 = 4194304
+
+/// Rows of `row` bytes that go into a band.
+fn band_rows(row: u64) -> u64 { std.num.max(1u64, BAND / std.num.max(row, 1u64)) }
+
+/// Cleared ones, `w` by `h`; none when there is no memory for them, or more than `file.MOST_PIXELS`.
+pub fn made(w: u32, h: u32) -> win.Own<win.IUnknown> needs { host.win.All, std.Unsafe } {
+    if w == 0 || h == 0 || w.to_u64() * h.to_u64() > host.win.picture.file.MOST_PIXELS { return win.none() }
+    let at = win.Rt.calloc(w.to_u64() * h.to_u64(), 4)
+    if at == 0 { return win.none() }
+    let b: win.Own<win.IUnknown> = BITS.make()
+    BITS.edit(b.it(), { mut s => s = Bits { at, w, h } })
+    b
+}
+
+/// A copy of `bytes`, `w` by `h`; none when they are fewer, or there is no memory.
+pub fn of_bytes(bytes: [u8], w: u32, h: u32) -> win.Own<win.IUnknown> needs { host.win.All, std.Unsafe } {
+    let n = w.to_u64() * h.to_u64() * 4
+    if bytes.len() < n { return win.none() }
+    let b = made(w, h)
+    if !b.empty() { win.put_bytes(at(b.it()), bytes[0..n]) }
+    b
+}
+
+/// Where its bytes are, 0 for none. They are there for as long as the object is.
+pub fn at(b: win.IUnknown) -> u64 needs { host.win.All, std.Unsafe } { if b.raw == 0 { 0 } else { BITS.state(b).at } }
+/// Its width and height, 0, 0 for none.
+pub fn size(b: win.IUnknown) -> (u32, u32) needs { host.win.All, std.Unsafe } {
+    if b.raw == 0 { return (0, 0) }
+    let s = BITS.state(b)
+    (s.w, s.h)
+}
+/// How many bytes it has.
+pub fn length(b: win.IUnknown) -> u64 needs { host.win.All, std.Unsafe } {
+    let (w, h) = size(b)
+    w.to_u64() * h.to_u64() * 4
+}
+/// A copy of its bytes, for small ones.
+pub fn bytes(b: win.IUnknown) -> Vec<u8> needs { host.win.All, std.Unsafe } { if b.raw == 0 { Vec.new() } else { win.bytes_at(at(b), length(b)) } }
+
+// ---- Made of others
+
+/// What a source of the codecs has; none when it is damaged or there is no memory. In bands: a codec that is cancelled or fails
+/// ends early.
+pub fn read(from: win.IWICBitmapSource) -> win.Own<win.IUnknown> needs { host.win.All, std.Unsafe } {
+    if from.raw == 0 { return win.none() }
+    let plain = win.none<win.IWICBitmapSource>()
+    defer plain.release()
+    if win.WICConvertBitmapSource(win.GUID_WICPixelFormat32bppPBGRA, from, mut plain) < 0 { return win.none() }
+    let (w, h) = (0u32, 0u32)
+    if plain.it().GetSize(mut w, mut h) < 0 { return win.none() }
+    let b = made(w, h)
+    if b.empty() || copied(plain.it(), at(b.it()), w, h) { return b }
+    b.release()
+    win.none()
+}
+/// A codec writes to a list, so each band goes through one of ours, which is small.
+fn copied(from: win.IWICBitmapSource, to: u64, w: u32, h: u32) -> bool needs { host.win.All, std.Unsafe } {
+    let row = w.to_u64() * 4
+    let band = band_rows(row)
+    let room = Vec.filled(std.num.min(band, h.to_u64()) * row, 0u8)
+    let y: u64 = 0
+    while y < h.to_u64() {
+        let rows = std.num.min(band, h.to_u64() - y)
+        let n = rows * row
+        if host.win.picture.pixels.band_of(from, y.to_u32(), w, rows.to_u32(), mut room[0..n]) < 0 { return false }
+        win.put_bytes(to + y * row, room[0..n])
+        y += rows
+    }
+    true
+}
+
+/// `bits`, which are `from_w` by `from_h`, made `w` by `h`.
+pub fn scaled(bits: [u8], from_w: u32, from_h: u32, w: u32, h: u32) -> win.Own<win.IUnknown> needs { host.win.All, std.Unsafe } {
+    let f = host.win.picture.pixels.codecs()
+    if f.raw == 0 || bits.len() == 0 || bits.len() > 0xFFFF_FFFF { return win.none() }
+    let from = win.none<win.IWICBitmap>()
+    defer from.release()
+    let _ = f.CreateBitmapFromMemory(from_w, from_h, win.GUID_WICPixelFormat32bppPBGRA, from_w * 4, bits.len().to_u32(), bits, mut from)
+    if from.it().raw == 0 { return win.none() }
+    let s = win.none<win.IWICBitmapScaler>()
+    defer s.release()
+    if f.CreateBitmapScaler(mut s) < 0 { return win.none() }
+    let source = win.IWICBitmapSource { raw: from.it().raw }
+    // Fant averages what falls into a pixel, so that a much smaller picture does not flicker.
+    let mode = if w < from_w || h < from_h { win.WICBitmapInterpolationModeFant } else { win.WICBitmapInterpolationModeHighQualityCubic }
+    if s.it().Initialize(source, w, h, mode) < 0 && s.it().Initialize(source, w, h, win.WICBitmapInterpolationModeFant) < 0 { return win.none() }
+    read(win.IWICBitmapSource { raw: s.it().raw })
+}
+
+/// Another of them, turned as EXIF's orientation 2 to 8 says; one more reference to the same for any other. None when there is no
+/// memory: both are there while it is turned.
+pub fn upright(b: win.IUnknown, o: u32) -> win.Own<win.IUnknown> needs { host.win.All, std.Unsafe } {
+    if b.raw == 0 { return win.none() }
+    if o < 2 || o > 8 { return win.own(b) }
+    let (w, h) = size(b)
+    let out = if o >= 5 { made(h, w) } else { made(w, h) }
+    if !out.empty() { host.win.picture.pixels.turn_at(at(b), w.to_u64(), h.to_u64(), o, at(out.it())) }
+    out
+}
+
+/// Blurred in place, close to a bell curve `sigma` pixels wide; for one that nobody else has seen yet.
+pub fn soften(b: win.IUnknown, sigma: f32) needs { host.win.All, std.Unsafe } {
+    if b.raw == 0 { return }
+    let (w, h) = size(b)
+    host.win.picture.pixels.soften_at(at(b), w.to_u64(), h.to_u64(), sigma)
+}
+
+/// The first picture of any file Windows can read, upright, no side longer than `longest` (0 for no limit); or none and the words.
+pub fn decoded(file: [u8], longest: u32) -> (win.Own<win.IUnknown>, str) needs { host.win.All, std.Unsafe } { host.win.picture.decode.decoded(file, longest) }
+
+// ---- Drawn
+
+/// What is drawn into, between `begun` and `ended`: references that `ended` gives back.
+@derive(Copy) struct Begun { dc: u64, target: u64, copy: u64, draw: host.Draw, w: u32, h: u32 }
+
+/// What `paint` draws, `w` by `h` points at `scale` pixels a point, rounded up; none when there is no device or memory for them.
+/// On a context of its own, for the shared one may be in the middle of a frame. Waits for the device.
+@inline pub fn drawn<T: std.Copy>(w: f32, h: f32, scale: f32, move state: T, paint: (host.Draw, T) -> ()) -> win.Own<win.IUnknown> needs { host.win.All, std.Unsafe } {
+    let b = begun(w, h, scale)
+    if b.draw.raw == 0 { return win.none() }
+    paint(b.draw, state)
+    ended(b)
+}
+fn side(points: f32, scale: f32) -> u32 {
+    let px = std.f32.ceil(points * scale - 0.01)
+    // Past the largest bitmap there is, which is refused after.
+    if px >= 16777216.0 { 16777216 } else if px >= 1.0 { px.to_u32() } else { 1 }
+}
+fn begun(w: f32, h: f32, scale: f32) -> Begun needs { host.win.All, std.Unsafe } {
+    let none = Begun { dc: 0, target: 0, copy: 0, draw: host.Draw { raw: 0 }, w: 0, h: 0 }
+    let size = win.D2D1_SIZE_U { width: side(w, scale), height: side(h, scale) }
+    let dc = win.none<win.ID2D1DeviceContext>()
+    defer dc.release()
+    if host.gfx().d2d.CreateDeviceContext(win.D2D1_DEVICE_CONTEXT_OPTIONS_NONE, mut dc) < 0 { return none }
+    let dpi = 96.0 * scale
+    if std.num.max(size.width, size.height) > dc.it().GetMaximumBitmapSize() { return none }
+    let target = win.none<win.ID2D1Bitmap1>()
+    defer target.release()
+    let copy = win.none<win.ID2D1Bitmap1>()
+    defer copy.release()
+    if host.win.picture.pixels.targets(dc.it(), size, dpi, mut target, mut copy) < 0 { return none }
+    let d = host.win.core.draw.picture_draw(dc.it(), scale)
+    if d.raw == 0 { return none }
+    dc.it().SetTarget(win.ID2D1Image { raw: target.it().raw })
+    dc.it().SetDpi(dpi, dpi)
+    dc.it().SetTextAntialiasMode(win.D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE)
+    dc.it().BeginDraw()
+    let clear = win.cell(win.D2D1_COLOR_F {})
+    defer clear.release()
+    dc.it().Clear(clear.at())
+    Begun { dc: win.own(dc.it()).give(), target: win.own(target.it()).give(), copy: win.own(copy.it()).give(), draw: d, w: size.width, h: size.height }
+}
+fn ended(b: Begun) -> win.Own<win.IUnknown> needs { host.win.All, std.Unsafe } {
+    let dc: win.Own<win.ID2D1DeviceContext> = win.owned(b.dc)
+    defer dc.release()
+    let target: win.Own<win.ID2D1Bitmap1> = win.owned(b.target)
+    defer target.release()
+    let copy: win.Own<win.ID2D1Bitmap1> = win.owned(b.copy)
+    defer copy.release()
+    host.win.core.draw.free_picture_draw(b.draw)
+    let hr = dc.it().EndDraw(0, 0)
+    dc.it().SetTarget(win.ID2D1Image { raw: 0 })
+    if hr < 0 { return win.none() }
+    read_back(copy.it(), target.it(), b.w, b.h)
+}
+/// What was drawn into `target`, `w` by `h`, through `copy`; none when that fails.
+pub fn read_back(copy: win.ID2D1Bitmap1, target: win.ID2D1Bitmap1, w: u32, h: u32) -> win.Own<win.IUnknown> needs { host.win.All, std.Unsafe } {
+    let m = win.D2D1_MAPPED_RECT {}
+    if copy.CopyFromBitmap(0, win.ID2D1Bitmap { raw: target.raw }, 0) < 0 || copy.Map(win.D2D1_MAP_OPTIONS_READ, mut m) < 0 { return win.none() }
+    let b = made(w, h)
+    if !b.empty() {
+        let to = at(b.it())
+        let row = w.to_u64() * 4
+        for y in 0..h.to_u64() { let _ = win.Rt.copy(to + row * y, m.bits + m.pitch.to_u64() * y, row) }
+    }
+    let _ = copy.Unmap()
+    b
+}
+
+/// `image` (as `host.C.VeinPicture` gives one) drawn into `size` points at `scale` pixels a point.
+pub fn of_image(image: win.ID2D1Image, size: host.Size, scale: f32) -> win.Own<win.IUnknown> needs { host.win.All, std.Unsafe } {
+    if image.raw == 0 { return win.none() }
+    drawn(size.w, size.h, scale, image, { d, i => image_drawn(d, i) })
+}
+fn image_drawn(d: host.Draw, image: win.ID2D1Image) needs { host.win.All, std.Unsafe } {
+    d.dc().DrawImage(image, 0, 0, win.D2D1_INTERPOLATION_MODE_LINEAR, win.D2D1_COMPOSITE_MODE_SOURCE_OVER)
+}
+
+// ---- Given away
+
+/// A PNG of them, of no bytes when that fails.
+pub fn png(b: win.IUnknown) -> Vec<u8> needs { host.win.All, std.Unsafe } {
+    let (w, h) = size(b)
+    if w == 0 { return Vec.new() }
+    host.win.picture.pixels.encoded_at(at(b), length(b), w, h, host.win.picture.pixels.PNG, 1.0) catch { win.Failed { .. } => Vec.new() }
+}
+
+/// For the shell's drag image: 32 bits, top down, its colors not multiplied by the alpha, for `IDragSourceHelper` does that itself.
+/// The caller's to delete; none when that fails. Any thread.
+pub fn hbitmap(b: win.IUnknown) -> win.HBITMAP needs { host.win.All, std.Unsafe } {
+    let (w, h) = size(b)
+    if w == 0 { return win.HBITMAP { raw: 0 } }
+    let header = win.BITMAPINFOHEADER { biSize: win.size_BITMAPINFOHEADER, biWidth: w.to_i32(), biHeight: -h.to_i32(), biPlanes: 1, biBitCount: 32, biCompression: win.BI_RGB }
+    let to: u64 = 0
+    let made = win.CreateDIBSection(win.HDC { raw: 0 }, win.BITMAPINFO { bmiHeader: header }, win.DIB_RGB_COLORS, mut to, win.HANDLE { raw: 0 }, 0)
+    if made.raw == 0 || to == 0 { return made }
+    let from = at(b)
+    let row = w.to_u64() * 4
+    let band = band_rows(row)
+    let y: u64 = 0
+    while y < h.to_u64() {
+        let rows = std.num.min(band, h.to_u64() - y)
+        win.put_bytes(to + y * row, host.win.picture.pixels.straight_bits(win.bytes_at(from + y * row, rows * row)[..])[..])
+        y += rows
+    }
+    made
+}
+
+// ---- For the C++ that is left: picture.h (desktop's `pics::decoded`) and the clipboard's entries in flat.cpp
+
+@export("VeinBitsAt") pub fn c_at(b: u64, w: u64, h: u64) -> u64 { provide { std.Unsafe } { provide { host.win.All } { told_at(win.IUnknown { raw: b }, w, h) } } }
+fn told_at(b: win.IUnknown, w: u64, h: u64) -> u64 needs { host.win.All, std.Unsafe } {
+    let (wide, high) = size(b)
+    win.set_at<u32>(w, wide)
+    win.set_at<u32>(h, high)
+    at(b)
+}
+@export("VeinBitsDecoded") pub fn c_decoded(file: [u8], longest: u32, why: u64) -> u64 {
+    provide { std.Unsafe } { provide { host.win.All } { decoded_told(file, longest, why) } }
+}
+fn decoded_told(file: [u8], longest: u32, why: u64) -> u64 needs { host.win.All, std.Unsafe } {
+    let (b, words) = decoded(file, longest)
+    if b.empty() && why != 0 && !words.is_empty() { host.C.VeinPutText(host.OutText { raw: why }, words) }
+    b.give()
+}
+@export("VeinBitsPng") pub fn c_png(b: u64, out: u64) {
+    provide { std.Unsafe } { provide { host.win.All } { host.C.VeinPutText(host.OutText { raw: out }, png(win.IUnknown { raw: b })[..]) } }
+}
+@export("VeinBitsOfImage") pub fn c_of_image(image: u64, move size: host.Size, scale: f32) -> u64 {
+    provide { std.Unsafe } { provide { host.win.All } { of_image(win.ID2D1Image { raw: image }, size, scale).give() } }
+}
+@export("VeinBitsBitmap") pub fn c_bitmap(b: u64) -> u64 { provide { std.Unsafe } { provide { host.win.All } { hbitmap(win.IUnknown { raw: b }).raw } } }
