@@ -667,7 +667,7 @@ fn letters(n: host.Node) -> u32 needs { host.win.All, std.Unsafe } {
 }
 ```
 
-`host.win.access.speakers.speaks(n)` tells whether it says anything. For `axAbout`, begin with `host.says()` and `host.C.VeinAboutNew()`, and read a text
+`host.win.access.speakers.speaks(n)` tells whether it says anything. For `axAbout`, begin with `host.says()` and `host.win.access.about.made()` (and `free`), and read a text
 with `host.C.VeinAboutText(texts, host.ABOUT_NAME).rest()`. Words are a face `host.WordsCalls` of an object made in Blood, `win.like(t, host.C.VeinPlainWords())`,
 and `axWords` lends it: the node's own object, `X.as(me)`, or one the node's state holds as a `win.Strong`. Who asks holds them while asking
 (`words.held`), for what is asked may take the node away. Their answers go into boxes of access/words.blood: `put_units`, `put_rect` and `tell` fill

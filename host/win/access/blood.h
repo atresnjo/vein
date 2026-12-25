@@ -15,9 +15,5 @@ extern "C" {
 /// What `axPieces` of `s`, a node's own, answers of it or its part, 16 bytes each: the part, 4 bytes of nothing, the node. While
 /// what it answers into is a C++ vector (`OutPieces`, `VeinPutPiece`).
 plain::Reader VeinAccessPieces(SpeaksCalls *s, Node *n, uint32_t part);
-/// An `About` of its own to ask a node with, for as long as what it says may ask another one: `VeinAboutNew` has one for
-/// all. `VeinAccessAboutFree` lets it go.
-access::About *VeinAccessAboutMake();
-void VeinAccessAboutFree(access::About *a);
 }
 }

@@ -105,20 +105,21 @@ MIDL_INTERFACE("6b1f0a52-3c1e-4d0c-9a51-7d1be5a10002") DecorCalls : public IUnkn
 /// Top left, top right, bottom right, bottom left.
 struct Corners { float of[4]; };
 
-/// What `access::About` has besides texts, with the values of one that says nothing.
+/// What a node says of itself besides texts, with the values of one that says nothing. `role` is one of access/roles.blood.
 struct Says {
     uint32_t role, checked, expanded, level;
     bool selected, disabled, busy, invalid, popup, presses, one, sets, steps;
     float min, max, now, step;
     int64_t row, col, rows, cols;
 };
-/// Its texts, for `VeinAboutSay`.
+/// Its texts, for `VeinAboutSay`: a box of access/about.blood has them.
 enum { ABOUT_NAME, ABOUT_VALUE, ABOUT_HINT, ABOUT_MORE, ABOUT_TEST, ABOUT_KEYS };
+struct About;
 
-/// The methods of `access::Speaks`. An object with `NodeCalls` that has these as well makes a node that is one.
+/// What a node says of itself: an object with `NodeCalls` has these as well. access/speakers.blood asks it.
 MIDL_INTERFACE("6b1f0a52-3c1e-4d0c-9a51-7d1be5a10003") SpeaksCalls : public IUnknown {
     /// `says` has what counts when nothing is said, and `texts` takes the texts.
-    virtual void STDMETHODCALLTYPE axAbout(Node *n, uint32_t part, Says *says, access::About *texts) = 0;
+    virtual void STDMETHODCALLTYPE axAbout(Node *n, uint32_t part, Says *says, About *texts) = 0;
     virtual void STDMETHODCALLTYPE axPieces(Node *n, uint32_t part, OutPieces *out) = 0;
     virtual uint32_t STDMETHODCALLTYPE axAround(Node *n, uint32_t part) = 0;
     virtual void STDMETHODCALLTYPE axPlace(Node *n, uint32_t part, Rect *out) = 0;
@@ -236,11 +237,9 @@ SpeaksCalls *VeinAnySpeaks();
 bool VeinSpeaks(Node *n);
 bool VeinActs(Node *n);
 ActsCalls *VeinAnyActs();
-/// Texts of an `About`.
-void VeinAboutSay(access::About *a, uint32_t what, const char *text, uint64_t length);
-plain::Reader VeinAboutText(const access::About *a, uint32_t what);
-/// An `About` to ask with, until the next call.
-access::About *VeinAboutNew();
+/// Texts of an `About`: access/about.blood has them.
+void VeinAboutSay(About *a, uint32_t what, const char *text, uint64_t length);
+plain::Reader VeinAboutText(const About *a, uint32_t what);
 /// For `like`: words that are only read. access/words.blood has it.
 WordsCalls *VeinPlainWords();
 
