@@ -6,6 +6,9 @@
 //     menu::Where at{node->window(), menu::anchorOf(*node)};
 //     menu::open({menu::item("doc.on.doc|Copy", "cmd+c", [] { ... })}, at);
 //
+// It is written in menu.blood, bar.blood and context.blood. This is what C++ still has of it: the functions of items stay on this side,
+// in flat.cpp, and Blood knows them by number.
+//
 // Nothing waits: `open` comes back at once, and what was chosen runs after the menu closed.
 #pragma once
 #include "../host.h"
@@ -23,9 +26,9 @@ struct Item {
     uint32_t mark = UNMARKED;
     bool off = false;              // cannot be chosen
     bool danger = false;           // deletes something: in red
-    bool opens = false;            // has a submenu: `items`, or what `fill` gives when it opens
+    bool opens = false;            // has a submenu: `items`
     std::vector<Item> items;
-    std::function<std::vector<Item>()> fill;
+    bool windows = false;          // its submenu ends with the app's windows, as they are when it opens
     std::function<void()> run;
 };
 /// An item of a title as Blood writes it, "symbol|Title" or just the title; "-" is a line.
@@ -47,9 +50,6 @@ struct Where {
     bool byKey = false;            // a key opened it: the first item is highlighted
     float width = 0;               // points it is wide at least
     std::function<void()> closed;  // it is gone, before what was chosen runs
-    // For a bar of menus, while one of it is open:
-    std::function<bool(UINT msg, POINT at)> beyond; // the pointer outside of the menu; true when the bar used the message
-    std::function<bool(int by)> sideways;           // Left (-1) or Right (1) that no submenu takes
 };
 /// What a node covers now, in pixels of the screen, for `anchor`.
 RECT anchorOf(const Node &n);
@@ -72,12 +72,5 @@ void change(std::vector<Item> items);
 /// Windows' words, ready to be opened. `chosen` hears which one of the app's items it was: `emit(slot, 3301, n)` is the
 /// answer Blood waits for.
 std::vector<Item> read(Reader &r, const std::function<void(int n)> &chosen);
-
-/// Colors of the menus' look, for what is drawn like one.
-struct Look {
-    D2D1_COLOR_F text, second, faint, danger, hover, pressed, rule, solid, hoverText;
-    bool contrast;                 // the user has a contrast theme on: these are its colors
-};
-Look look();
 
 }

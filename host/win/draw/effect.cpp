@@ -508,29 +508,30 @@ void passThrough(Node &target, Node &at, const std::vector<Node *> &without, boo
 /// New ones that come through a shader, until they have their place.
 static std::vector<Ref> &arriving() { static auto &all = *new std::vector<Ref>; return all; }
 static bool passesHere(Node &n) {
-    auto *f = dynamic_cast<over::Floating *>(&n);
+    const auto f = over::floating(&n);
     return f && !f->panel && !f->away && !scripted() && passes(n);
 }
 static bool passing(Node &n) {
-    if (!passesHere(n)) return n.parent && dynamic_cast<over::Floating *>(n.parent) && passesHere(*n.parent);
-    auto *f = static_cast<over::Floating *>(&n);
-    Window *w = f->home();
+    if (!passesHere(n)) return n.parent && passesHere(*n.parent);
+    const auto f = over::floating(&n);
+    Window *w = f->home;
     if (!f->closing || !f->box || !w || !w->root()) return true;
     // It leaves: a picture with it, and then the window without.
     passThrough(n, *w->root(), {}, true);
-    if (f->cover) std::exchange(f->cover, nullptr)->leave(0);
+    over::cover(n, false);
     return true;
 }
 static void arrive(Window &w) {
     for (size_t i = 0; i < arriving().size();) {
-        auto *f = dynamic_cast<over::Floating *>(arriving()[i].get());
-        if (f && !f->closing && (!f->box || f->home() != &w)) { i++; continue; }
+        Node *n = arriving()[i].get();
+        const auto f = over::floating(n);
+        if (f && !f->closing && (!f->box || f->home != &w)) { i++; continue; }
         arriving().erase(arriving().begin() + ptrdiff_t(i));
-        if (!f || f->closing || !passesHere(*f) || !w.root()) continue;
+        if (!f || f->closing || !passesHere(*n) || !w.root()) continue;
         std::vector<Node *> without{f->box};
         // It is there at once, for the shader brings it.
-        if (f->cover) { f->cover->come(0); without.push_back(f->cover); }
-        passThrough(*f, *w.root(), without, false);
+        if (f->cover) { over::cover(*n, true); without.push_back(f->cover); }
+        passThrough(*n, *w.root(), without, false);
     }
 }
 
@@ -545,7 +546,7 @@ VEIN_LOAD {
         t.numbers = readNumbers(r);
         t.secs = r.f32();
         programOf(t.source, [] {}); // ready by the time it leaves
-        if (!n->last.known && dynamic_cast<over::Floating *>(n)) arriving().push_back(Ref(n));
+        if (!n->last.known && over::floating(n)) arriving().push_back(Ref(n));
     });
     motion::onPasses(passing);
     hooks().drawing = [](Window &w) {
