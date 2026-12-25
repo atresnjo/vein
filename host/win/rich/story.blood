@@ -1,0 +1,382 @@
+/// The text of the rich text editor: what the document says of it, kept in step with that and with what is typed, so that a
+/// change sets only the paragraphs it is in. What base/rich_view.blood writes is read here, by its rules.
+namespace host.win.rich.story
+
+/// The text, and where everything in it is once it is placed.
+pub struct Story {
+    /// Never empty.
+    pub paras: Vec<Para>,
+    /// Each look there is, and how far the letters of each reach, as far as that is measured.
+    priv looks: Looks,
+    priv faces: Vec<Face>,
+    /// How many looks there may be before those nobody has any more are dropped.
+    priv many: u64 = 256,
+    /// What has no letter runs as the view does.
+    pub from_right: bool = false,
+    /// The room, how high all of it is, and how wide its widest line.
+    pub width: f32 = 0.0, pub high: f32 = 0.0, pub widest_line: f32 = 0.0,
+    pub placed: bool = false
+}
+pub fn Story.new() -> Story {
+    let looks = no_looks()
+    let _ = number_of(mut looks, Run {})
+    let paras: Vec<Para> = []
+    paras.push(Para { text: [], pieces: [], dress: Dress { mark: [], bars: [], boxes: [] } })
+    Story { paras, looks, faces: [] }
+}
+
+// Looks
+
+/// Looks by their numbers. They are found by what they hash to: `last` has the newest look for a hash, and `before` for each
+/// look the one before it with the same hash, or itself.
+struct Looks { priv all: Vec<Run>, priv last: Map<u64, u32>, priv before: Vec<u32> }
+priv fn no_looks() -> Looks { Looks { all: [], last: Map.new(), before: [] } }
+priv fn number_of(mut looks: Looks, move run: Run) -> u32 {
+    let hash = run.hash()
+    let n = looks.all.len().to_u32()
+    let before = n
+    if looks.last.get_view(hash) is .Some(newest) {
+        let i = newest.to_owned()
+        before = i
+        loop {
+            if looks.all[i] == run { return i }
+            if looks.before[i] == i { break }
+            i = looks.before[i]
+        }
+    }
+    looks.last.insert(hash, n)
+    looks.before.push(before)
+    looks.all.push(run)
+    n
+}
+
+/// The look of a piece, an atom or a paragraph's base.
+pub fn Story.look(s: Story, run: u32) -> view Run { s.looks.all[run] }
+/// How far its letters reach. By guess until it is measured.
+pub fn Story.face(s: Story, run: u32) -> Face { if run.to_u64() < s.faces.len() { s.faces[run] } else { Face.guess(s.look(run).points()) } }
+/// Asks for the faces of the looks that are new. Before paragraphs are set or anything is asked of them.
+pub fn Story.measure(mut s: Story, face: Run -> Face) { for i in s.faces.len()..s.looks.all.len() { s.faces.push(face(s.looks.all[i])) } }
+
+/// Drops the looks nobody has any more: colors that changed and links that were taken out would else stay for good.
+priv fn tidy(mut s: Story) {
+    if s.looks.all.len() <= s.many { return }
+    let now: Vec<u32> = Vec.filled(s.looks.all.len(), 0)
+    for p in s.paras {
+        now[p.dress.base] = 1
+        for one in p.pieces { now[one.run] = 1 }
+    }
+    let faces: Vec<Face> = []
+    let kept = no_looks()
+    let old = std.mem.replace(mut s.looks, no_looks())
+    let i: u64 = 0
+    for run in move old.all {
+        if now[i] != 0 {
+            if i < s.faces.len() { faces.push(s.faces[i]) }
+            now[i] = number_of(mut kept, run)
+        }
+        i += 1
+    }
+    s.many = std.num.max(256, 2 * kept.all.len())
+    s.looks = kept
+    s.faces = faces
+    for p in mut s.paras {
+        p.dress.base = now[p.dress.base]
+        for one in mut p.pieces { one.run = now[one.run] }
+        for one in mut p.atoms { one.run = now[one.run] }
+    }
+}
+
+// Reading
+
+/// A number that a layout can work with, whatever came.
+priv fn sane(f: f32, lowest: f32, highest: f32) -> f32 { if f.is_finite() { f.clamp(lowest, highest) } else { lowest } }
+pub fn read_color(mut r: host.win.term.bytes.Reader) -> Color {
+    let light = r.u32()
+    Color { light, dark: r.u32() }
+}
+/// How many letters look so, and the look.
+pub fn read_run(mut r: host.win.term.bytes.Reader) -> (u32, Run) {
+    let length = r.u32()
+    let flags = r.u32()
+    let size = sane(r.f32(), 1.0, 2000.0)
+    let weight = r.u32()
+    let fg = read_color(mut r)
+    let a = Run { flags, size, weight, fg, bg: read_color(mut r) }
+    if flags & LINK != 0 { a.link = r.str(); a.title = r.str() }
+    if flags & FAMILY != 0 { a.family = r.str() }
+    if flags & WORDS != 0 { a.atom = r.u32(); a.words = r.str() }
+    if flags & VIEW != 0 { a.atom = r.u32() }
+    (length, a)
+}
+priv fn cut(all: [Piece], from: u32, to: u32) -> Vec<Piece> {
+    let some: Vec<Piece> = []
+    let at: u32 = 0
+    for p in all {
+        let (a, b) = (std.num.max(at, from), std.num.min(at + p.length, to))
+        if a < b { some.push(Piece { length: b - a, run: p.run }) }
+        at += p.length
+    }
+    some
+}
+priv fn add(looks: Looks, mut all: Vec<Piece>, p: Piece) {
+    if p.length == 0 { return }
+    let n = all.len()
+    // Two atoms that look the same stay two.
+    if n > 0 && all[n - 1].run == p.run && looks.all[p.run].flags & (WORDS | VIEW) == 0 { all[n - 1].length += p.length } else { all.push(p) }
+}
+/// Reads one block: a paragraph, or one for each line of code.
+priv fn read_block(mut s: Story, mut r: host.win.term.bytes.Reader, mut out: Vec<Para>, turned: ([u16], bool) -> bool) {
+    let (flags, level, align) = (r.u32(), r.u32(), r.u32())
+    let (inset, tail) = (sane(r.f32(), 0.0, 100000.0), sane(r.f32(), 0.0, 100000.0))
+    let (above, below) = (sane(r.f32(), 0.0, 100000.0), sane(r.f32(), 0.0, 100000.0))
+    let share = sane(r.f32(), 0.0, 100.0)
+    let marker = read_color(mut r)
+    let mark = host.win.term.wide.of(r.str())
+    let depth = r.u32()
+    let n = r.u32()
+    let bar = read_color(mut r)
+    let bars: Vec<f32> = []
+    while n > 0 && r.more() { bars.push(r.f32()); n -= 1 }
+    let boxes: Vec<Box> = []
+    n = r.u32()
+    while n > 0 && r.more() {
+        let (number, side) = (r.u32(), r.u32())
+        let (place, end, over, under) = (r.f32(), r.f32(), r.f32(), r.f32())
+        let back = read_color(mut r)
+        boxes.push(Box { number, first: side & 1 != 0, last: side & 2 != 0, place, end, over, under, back, bar: read_color(mut r) })
+        n -= 1
+    }
+    let back = read_color(mut r)
+    let (_, look) = read_run(mut r)
+    let spacing = (share - 1.0).max(0.0) * look.size * 1.2
+    let base = number_of(mut s.looks, look)
+    let words = host.win.term.wide.of(r.str())
+    let pieces: Vec<Piece> = []
+    let size = words.len().to_u32()
+    let at: u32 = 0
+    n = r.u32()
+    while n > 0 && r.more() {
+        let (said, one) = read_run(mut r)
+        let length = std.num.min(said, size - at)
+        if length > 0 { add(s.looks, mut pieces, Piece { length, run: number_of(mut s.looks, one) }) }
+        at += length
+        n -= 1
+    }
+    add(s.looks, mut pieces, Piece { length: size - at, run: base })
+
+    let code = flags & L_CODE != 0
+    let rtl = turned(words, !code && s.from_right)
+    let room: f32 = if code { 7.0 } else { 0.0 }
+    // In a block of many lines, those behind are passed over once, and not again for each line.
+    let (piece, passed, from): (u64, u32, u32) = (0, 0, 0)
+    loop {
+        let to = line_end(words, from)
+        let (first, last) = (from == 0, to == size)
+        while piece < pieces.len() && passed + pieces[piece].length <= from { passed += pieces[piece].length; piece += 1 }
+        let mine: Vec<Piece> = []
+        let (k, a) = (piece, passed)
+        while from < to && k < pieces.len() && a < to {
+            let b = a + pieces[k].length
+            let length = std.num.min(b, to) - std.num.max(a, from)
+            mine.push(Piece { length, run: pieces[k].run })
+            a = b
+            k += 1
+        }
+        let dress = Dress {
+            flags: if first { flags } else { flags & ~L_TASK }, level, align, depth, inset, tail, spacing,
+            above: if first { above + room } else { 0.0 }, below: if last { below + room } else { 0.0 },
+            marker, bar, back, mark: if first { mark.clone() } else { [] }, bars: bars.clone(), boxes: boxes.clone(), base, first, last
+        }
+        for b in mut dress.boxes { b.first = b.first && first; b.last = b.last && last }
+        out.push(Para { text: words.view_of()[from..to].to_vec(), pieces: mine, dress, rtl })
+        if last { break }
+        from = to + 1
+    }
+}
+/// Where the line a place is on ends.
+priv fn line_end(s: [u16], from: u32) -> u32 {
+    let i = from
+    while i < s.len() && s[i] != BREAK { i += 1 }
+    i
+}
+
+// The text
+
+pub fn Story.length(s: Story) -> u32 { s.paras[s.paras.len() - 1].to() }
+pub fn Story.text(s: Story) -> Vec<u16> {
+    let all: Vec<u16> = Vec.with_capacity(s.length().to_u64())
+    let i: u64 = 0
+    for p in s.paras {
+        if i > 0 { all.push(BREAK) }
+        all.append_copy(p.text)
+        i += 1
+    }
+    all
+}
+pub fn Story.slice(s: Story, from: u32, to: u32) -> Vec<u16> {
+    let some: Vec<u16> = []
+    let end = std.num.min(to, s.length())
+    if from >= end { return some }
+    let i = s.para_of(from)
+    while i < s.paras.len() && s.paras[i].from < end {
+        let p = s.paras[i]
+        let (a, b) = (std.num.max(from, p.from) - p.from, std.num.min(end - p.from, p.text.len().to_u32()))
+        for c in p.text.view_of()[a..b] { some.push(c) }
+        if end > p.to() && i + 1 < s.paras.len() { some.push(BREAK) }
+        i += 1
+    }
+    some
+}
+/// The paragraph a place is in.
+pub fn Story.para_of(s: Story, at: u32) -> u64 {
+    let i = s.paras.view_of().partition_point({ p => p.from <= at })
+    if i == 0 { 0 } else { i - 1 }
+}
+/// The look a place in a paragraph has, that of the letter before it for a caret. `at` is from the paragraph's start.
+pub fn Para.run(p: Para, at: u32) -> u32 {
+    let end: u32 = 0
+    for one in p.pieces {
+        end += one.length
+        if end >= std.num.max(at, 1) { return one.run }
+    }
+    p.dress.base
+}
+/// The look of a letter, or none at the end of a paragraph.
+pub fn Story.letter(s: Story, at: u32) -> Option<view Run> {
+    let p = s.paras[s.para_of(at)]
+    let end = p.from
+    for one in p.pieces {
+        end += one.length
+        if at < end { return .Some(s.look(one.run)) }
+    }
+    .None
+}
+/// The link around a letter, as far as it goes on, or an empty stretch.
+pub fn Story.link_at(s: Story, at: u32) -> (u32, u32) {
+    let p = s.paras[s.para_of(at)]
+    let from = p.from
+    let (a, b): (u32, u32) = (0, 0)
+    // A piece of the link found so far, if there is one.
+    let run: Option<u32> = .None
+    for one in p.pieces {
+        let to = from + one.length
+        let none = s.look(one.run).link.is_empty()
+        let other = if run is .Some(r) { r != one.run && s.look(r).link != s.look(one.run).link } else { false }
+        if none || other {
+            if b > at && a <= at { return (a, b) }
+            run = .None
+            a = 0
+            b = 0
+        }
+        if !none {
+            if run is .None { a = from }
+            run = .Some(one.run)
+            b = to
+        }
+        from = to
+    }
+    if b > at && a <= at { (a, b) } else { (0, 0) }
+}
+priv fn number(mut s: Story) {
+    let at: u32 = 0
+    for p in mut s.paras {
+        p.from = at
+        at += p.text.len().to_u32() + 1
+    }
+    s.placed = false
+}
+/// Puts `now` where the paragraphs from `a` up to `b` are.
+priv fn splice(mut all: Vec<Para>, a: u64, b: u64, move now: Vec<Para>) {
+    let (olds, news) = (b - a, now.len())
+    let both = std.num.min(olds, news)
+    let i: u64 = 0
+    for p in move now {
+        if i < both { all[a + i] = p } else { all.push(p) }
+        i += 1
+    }
+    let n = all.len()
+    if news > olds { std.slice.rotate(mut all, b, n - (news - olds), n) }
+    if olds > news { std.slice.rotate(mut all, a + news, b, n); all.truncate(n - (olds - news)) }
+}
+/// An edit of the user's: `with` for a stretch, looking like `run`, or as the paragraph does. `turned` says whether words run
+/// from right to left: by their first letter that has a direction, or, where its second argument says so, when they have no
+/// letter at all.
+pub fn Story.edit(mut s: Story, at: u32, length: u32, with: [u16], run: Option<Run>, turned: ([u16], bool) -> bool) {
+    let (i, j) = (s.para_of(at), s.para_of(at + length))
+    let a = std.num.min(at - s.paras[i].from, s.paras[i].text.len().to_u32())
+    let ends = s.paras[j].text.len().to_u32()
+    let b = std.num.min(at + length - s.paras[j].from, ends)
+    let look = if run is .Some(r) { number_of(mut s.looks, r.clone()) } else { s.paras[i].dress.base }
+    let text: Vec<u16> = Vec.with_capacity(a.to_u64() + with.len() + (ends - b).to_u64())
+    let pieces: Vec<Piece> = []
+    for c in s.paras[i].text.view_of()[0..a] { text.push(c) }
+    for c in with { text.push(c) }
+    for c in s.paras[j].text.view_of()[b..ends] { text.push(c) }
+    for one in cut(s.paras[i].pieces, 0, a) { add(s.looks, mut pieces, one) }
+    add(s.looks, mut pieces, Piece { length: with.len().to_u32(), run: look })
+    for one in cut(s.paras[j].pieces, b, ends) { add(s.looks, mut pieces, one) }
+
+    let code = s.paras[i].has(L_CODE)
+    let now: Vec<Para> = []
+    let from: u32 = 0
+    loop {
+        let to = line_end(text, from)
+        let mine = text.view_of()[from..to].to_vec()
+        // Code runs as the whole of it does, which the document knows.
+        let rtl = if code { s.paras[i].rtl } else { turned(mine, s.from_right) }
+        now.push(Para { text: mine, pieces: cut(pieces, from, to), dress: s.paras[i].dress.clone(), rtl })
+        if to == text.len() { break }
+        from = to + 1
+    }
+    splice(mut s.paras, i, j + 1, now)
+    number(mut s)
+    tidy(mut s)
+}
+priv fn alike(a: Para, b: Para) -> bool { a.rtl == b.rtl && a.text == b.text && a.pieces == b.pieces && a.dress == b.dress }
+/// The words of paragraphs, each with its line break but for the last where the text ends with it.
+priv fn words_of(all: [Para], more: bool) -> Vec<u16> {
+    let some: Vec<u16> = []
+    for i in 0..all.len() {
+        some.append_copy(all[i].text)
+        if more || i + 1 < all.len() { some.push(BREAK) }
+    }
+    some
+}
+/// Reads the `count` blocks that follow in `r`, for the text from `from` up to the last `left` units; `more`: paragraphs
+/// follow. Paragraphs that stayed as they are keep what they were set to, and `moves` learns what became of the places. False
+/// when that does not fit the text there is.
+pub fn Story.patch(mut s: Story, mut r: host.win.term.bytes.Reader, from: u32, left: u32, more: bool, count: u32, mut moves: Moves, turned: ([u16], bool) -> bool) -> bool {
+    let now: Vec<Para> = []
+    let blocks: u32 = 0
+    while blocks < count && r.more() { read_block(mut s, mut r, mut now, turned); blocks += 1 }
+    if now.is_empty() && !more { return true }
+    let size = s.length()
+    if from > size || left > size - from { return false }
+    // It is whole paragraphs that change.
+    let end = size - left
+    let a = s.para_of(from)
+    if s.paras[a].from != from { return false }
+    let b = s.paras.len()
+    if more { b = s.para_of(end); if s.paras[b].from != end || b < a { return false } } else if left > 0 { return false }
+
+    let (was, is_now) = (words_of(s.paras.view_of()[a..b], more), words_of(now, more))
+    let (olds, news) = (was.len(), is_now.len())
+    let (head, tail): (u64, u64) = (0, 0)
+    let least = std.num.min(olds, news)
+    while head < least && was[head] == is_now[head] { head += 1 }
+    while tail < least - head && was[olds - 1 - tail] == is_now[news - 1 - tail] { tail += 1 }
+    if head > 0 && host.win.term.wide.is_high(is_now[head - 1]) { head -= 1 }
+    if tail > 0 && host.win.term.wide.is_low(is_now[news - tail]) { tail -= 1 }
+    if olds > head + tail || news > head + tail {
+        moves.all.push(Move { at: from + head.to_u32(), length: (olds - head - tail).to_u32(), put: (news - head - tail).to_u32() })
+    }
+
+    let (n, most) = (now.len(), std.num.min(b - a, now.len()))
+    let (first, last): (u64, u64) = (0, 0)
+    while first < most && alike(s.paras[a + first], now[first]) { std.mem.swap(mut s.paras[a + first], mut now[first]); first += 1 }
+    while last < most - first && alike(s.paras[b - 1 - last], now[n - 1 - last]) { std.mem.swap(mut s.paras[b - 1 - last], mut now[n - 1 - last]); last += 1 }
+    splice(mut s.paras, a, b, now)
+    number(mut s)
+    tidy(mut s)
+    true
+}
