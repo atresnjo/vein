@@ -54,7 +54,7 @@ Windows' emulation, and all its pages open. `bin/vein check gallery --windows` p
 tools/windows/setup                       # once per Mac: clang, lld and the Windows SDK
 bin/vein build gallery --windows          # build/gallery-windows-arm64/Gallery
 bin/vein build gallery --windows --x64    # build/gallery-windows-x64/Gallery
-tools/windows/cc -Ihost/win -fsyntax-only host/win/core/node.cpp    # one file; with --x64 for the other
+tools/windows/cc -Ihost/win -fsyntax-only host/win/core/crash.cpp    # one file; with --x64 for the other
 ```
 
 Every `.cpp` in `host/win/*/` is compiled into the app. A file names the libraries it needs
@@ -77,8 +77,8 @@ Every `.cpp` in `host/win/*/` is compiled into the app. A file names the librari
 | `host/win/core/core.h` | what these files share. Other folders use `host.h` alone |
 | `host/win/text/` | In Blood: `layout.blood` sets, measures and draws every text, with `style.blood` and `cut.blood`; `text.blood` is the text node and what Blood asks while it lays out; `fonts.blood`; `edit.blood` with `editor.blood` and `bounds.blood` has the letters, selection, undo and keys of a text that is edited; `input.blood` is the store of input methods; `field.blood` fields and areas, their paragraphs `sheet.blood`; `select.blood` selecting text nobody types in; `acts.blood` the menu of texts; `spell.blood` misspelled words; `attached.blood` pictures among words. What C++ of other parts still uses: `input.h` for the loop, `field.h` (a node that is a `text::Acts`) |
 | `host/win/overlay/` | In Blood: `menu.blood`, the host's own menus, for every part that opens one; `overlay.blood`: what floats above a window; `words.blood`: Windows' words for menus and keys |
-| `host/win/system/` | `system.h`: outcomes, file work off the main thread, states and mail, files and their places, one part for each thing that shows; `http_win.blood`: requests, for every part that loads something; `dialogs_panel.blood`: the color and font panels, also for controls |
-| `host/win/picture/` | `picture.h`: pictures by where they come from, pixels to files and back, drawing into a picture, symbols. `loading.blood`: what is in memory and loads that several wait for, decoded on the threads of `workers.blood`; `web.blood`, `web_win.blood`: downloads and what is kept on the disk; `decode.blood` (with `decode_reel.blood` for animations and `decode_pdf.blood` for PDF pages through WinRT), `svg.blood`, `hash.blood`: files to pixels; `pixels.blood`: pixels to files and bitmaps, drawn into; `easel.blood`: drawing off the main thread; `shrink_win.blood`, with `shrink.blood` for what it decides without Windows: the services `picture.shrink`, `picture.kind` and `picture`; `held.blood`: pictures by their source held and drawn, for the Blood of other parts; `image_node.blood`: the component `image`, with `image.blood` for what it decides without Windows; `symbol.blood`: symbols |
+| `host/win/system/` | In Blood: `common.blood`: the ear, queues of work off the main thread, mail, what Windows says of the program and of errors; `files.blood`: files and their places; `http_win.blood`: requests, for every part that loads something; `dialogs_panel.blood`: the color and font panels, also for controls. `system.h` has thin lines over them for the C++ that is left (core/dev.cpp, core/loop.cpp) |
+| `host/win/picture/` | In Blood: `pic.blood`: a decoded picture, its frames as `bits.blood` objects (pixels in memory of their own), and their bitmaps on the device. `loading.blood`: what is in memory and loads that several wait for, decoded on the threads of `workers.blood`; `web.blood`, `web_win.blood`: downloads and what is kept on the disk; `decode.blood` (with `decode_reel.blood` for animations and `decode_pdf.blood` for PDF pages through WinRT), `svg.blood`, `hash.blood`: files to pictures; `pixels.blood`: codecs, pixels to files, turned and softened; `easel.blood`: drawing off the main thread; `shrink_win.blood`, with `shrink.blood` for what it decides without Windows: the services `picture.shrink`, `picture.kind` and `picture`; `held.blood`: pictures by their source held and drawn, for the Blood of other parts; `image_node.blood`: the component `image`, with `image.blood` for what it decides without Windows; `symbol.blood`: symbols. What other parts still call of C++ here, until they call `bits.blood` themselves: `picture.h` (`pics::decoded`, for desktop/flat.cpp) and the thin entries of `blood.h`/`flat.cpp` (for desktop/icon.blood and drop's board.blood and carry.blood) |
 | `host/win/draw/` | `art.blood`: shapes, pens, gradients, recordings of what a node draws, words; `trace.blood`: paths; `canvas.blood`, `glyph.blood`: canvases; `looks.blood`, `looks_win.blood`: what decorates a box; `filter.blood`, `filter_win.blood`: filters and backdrops; `hlsl.blood`, `shader.blood`: the apps' shaders, with `shader_logic.blood`; `effect.blood`: shaders over nodes, windows, and what comes and goes, with `effect_logic.blood`; `plot.blood`, `plot_marks.blood`: charts; `shade.blood`: the fields of color pickers |
 | `host/win/desktop/` | In Blood: the app among others: `app.blood` one copy and quitting, `taskbar.blood`, `status.blood` the notification area, `registry.blood`, `icon.blood`, `hotkey.blood`; `flat.cpp` keeps only the decoding of a picture file for `icon.blood` |
 | `host/win/drop/` | `board.blood`: the clipboard and what a drag carries; `formats.blood`: how each format is written; `drop.blood`: drops; `carry.blood`: dragging out |
@@ -337,19 +337,22 @@ Written, and tried as [State](#state) says: `K_ICON` with facet 190; the compone
 `image.prefetch`, `image.clear`, `picture.kind`, `picture.shrink`, `place`, `place.reveal`. The service `picture` is in
 `picture/shrink_win.blood`, and draws with `draw/canvas.blood`.
 
-What other parts build on, all in `picture/picture.h`:
+What other parts build on, in Blood:
 
-- **A picture in something you draw** (4, 16): keep a `pics::Held` and call `get` with the source and the box in each `draw`. It
-  answers with what there is, loads what is missing, and calls back when there is more: call `redraw()` on your node then.
-  `pics::readSource` reads what `put_src` wrote, `placed` says where a picture lies in its box, and `Pic::bitmap` gives a bitmap of today's
-  device; do not keep that one. `pics::load` is the same without a drawing.
-- **A picture at once**: `pics::atOnce` reads and decodes one that needs no download, for a drawing that cannot wait.
-- **Files and pixels**: `pics::decoded`, `png`, `jpeg`; `pics::drawn` draws anything into pixels. **The alpha of drag images**: pixels are
-  premultiplied everywhere but in the `HBITMAP` of `pics::bitmapOf`, since `IDragSourceHelper` multiplies by itself.
-- **Symbols**: `pics::drawSymbol`, and `hasSymbol`. `size` is that of the letters beside it; the symbol's square is 1.3 times as large
-  (`symbolSize`). Pass `mirrored` for right to left: only those that point along the text turn around. Blood calls
+- **A picture in something you draw** (4, 16): keep a `host.win.picture.held.holding()` and call `held.get` with the source and the box in
+  each `draw`. It answers with what there is, loads what is missing, and tells the `Waiter` when there is more: redraw your node then.
+  `held.cached` and `held.at_once` (which reads and decodes one that needs no download, for a drawing that cannot wait) answer at once,
+  `loading.get` loads one without a drawing. `held.draw` draws one into its box.
+- **A picture** is an object of `host.win.picture.pic`: `pixels`, `points`, `frames`, `frame_at`, `cost`, `alone`, `facts`; `draw` draws a frame
+  and `bitmap` gives a bitmap of today's device, made when it is asked for and dropped when nothing asked for a while: do not keep it.
+  `pic.made` makes one of frames.
+- **Pixels** are an object of `host.win.picture.bits`: BGRA, premultiplied, sRGB, rows without gaps; it never changes, and threads share it.
+  `made`, `of_bytes`, `at`, `size`, `bytes`; `decoded` a file, `drawn` draws anything, `of_image` draws an image, `png` a file of it.
+  Its memory is its own: what there is no memory for is none, and never ends the app. **The alpha of drag images**: pixels are
+  premultiplied everywhere but in the `HBITMAP` of `bits.hbitmap`, since `IDragSourceHelper` multiplies by itself.
+- **Symbols**: `pics::drawSymbol` in `picture/picture.h`, and `hasSymbol`. `size` is that of the letters beside it; the symbol's square is
+  1.3 times as large (`symbolSize`). Pass `mirrored` for right to left: only those that point along the text turn around. Blood calls
   `host.win.picture.symbol.draw` and `host.win.picture.symbol_shapes.has` itself.
-- What an `image` says to a screen reader is `pics::label(node)`.
 
 **Symbols** have SF Symbols' names. `symbol_names.blood` has about 1300 of them: a sign of Segoe Fluent Icons, or a path of Fluent UI
 System Icons (`symbol_paths.blood`) where Segoe has none, or where a filled one and its outline would not match. Names it does not have
@@ -515,7 +518,7 @@ What other parts need to know:
   `makeFolder` of `system.h` for the C++ that is left. A path that leads out of the app's folders names no file.
 - **`host.win.system.dialogs.ask(request, state, { over, s => … })`** is for a dialog of a part's own: it waits for its turn in the line of
   dialogs. `system/dialogs_panel.blood` opens the color panel and the font panel for part 13's `color` and `font` controls too.
-- **`sys::owner`** is the window a dialog goes over: never a panel, and NULL when none is on the screen.
+- **`host.win.system.common.owner`** is the window a dialog goes over: never a panel, and NULL when none is on the screen.
 - **`sys::claim`** is for a source that shows something there is only one of, such as a panel: when Blood describes it anew, it stays.
 - **Folders** are watched with all in them, by `ReadDirectoryChangesExW`. Git's own files are told apart from the others, as on the Mac.
 - **Recents** are in a file of the app's own, at most 10, and told to Windows with `SHAddToRecentDocs`. The jump list shows only files
@@ -538,7 +541,7 @@ Mac: `host/shared/system/http.blood`, `socket.blood`, `tcp.blood`, `network.bloo
 
 Written, and tried as [State](#state) says: `system/http_win.blood`, `socket_win.blood`, `tcp_win.blood`, `network.blood`. Certificates are checked as Windows
 does it by itself, and no option here changes that. Other parts load with `fetch` of `system/http_win.blood`,
-and the C++ that is left with `sys::fetch` of `system/http.h`: it has the app's one session with its cookies and the user's proxies, follows
+and it has the app's one session with its cookies and the user's proxies, follows
 redirects, and saves into a file. Whether Windows knows of no way out is `offline` of `system/network.blood`.
 
 What differs from the Mac, or is left out:
