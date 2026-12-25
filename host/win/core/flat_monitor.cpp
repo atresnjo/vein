@@ -8,8 +8,6 @@
 using namespace vein;
 
 extern "C" {
-plain::Reader VeinVariable(const char *name, uint64_t length) { return lend(variable(std::string(name, length).c_str())); }
-uint64_t VeinNodeCount() { return nodeCount(); }
 uint64_t VeinFootprint() {
     PROCESS_MEMORY_COUNTERS_EX2 m{};
     m.cb = sizeof m;
