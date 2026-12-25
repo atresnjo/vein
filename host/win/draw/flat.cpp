@@ -1,6 +1,7 @@
-// The C++ side of blood.h, until texts and pictures are Blood.
+// The C++ side of blood.h, until texts, pictures, motion and nodes are Blood.
 #include "blood.h"
 #include "draw.h"
+#include "../motion/motion.h"
 #include "../picture/picture.h"
 #include "../text/layout.h"
 #include <map>
@@ -64,6 +65,11 @@ void VeinArtPicture(Draw *d, ID2D1DeviceContext *dc, const char *source, uint64_
     } else pic = pics::atOnce(src, {pics::bucket({to.w, to.h}, dots), pics::STRETCH, 0, 0, false, dots});
     if (ID2D1Bitmap1 *bitmap = pic ? pic->bitmap() : nullptr) dc->DrawBitmap(bitmap, of(to).d2d(), 1, D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC);
 }
+
+void VeinArtInto(Draw *d, ID2D1DeviceContext *dc, bool picture) { d->dc = dc; d->picture = picture; }
+bool VeinArtBegins(const Draw *d, const Node *n) { return d->sheet < 0 || d->sheet == n->last.from; }
+bool VeinArtKnown(const Node *n) { return n->last.known; }
+bool VeinArtFrameWay(Node *n, void *way) { return motion::frameWay(*n, *static_cast<motion::Way *>(way)); }
 }
 #pragma clang diagnostic pop
 
