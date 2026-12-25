@@ -1,6 +1,6 @@
 // What select.blood asks of the C++ of host/win/text: what a text that can be selected answers (`text::Selectable`), who
 // selects otherwise (the diff view, as `text::selectOtherwise` was told), and the menu. flat_select.cpp has the bodies. The
-// clipboard is code/blood.h's `VeinBoardCopyText`.
+// clipboard is drop/board.blood.
 #pragma once
 #include "../blood.h"
 
