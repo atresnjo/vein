@@ -85,7 +85,7 @@ final class VeinDrawDecor {
         d.bg = bg; d.border = border; d.borderPx = borderPx; d.radiusPx = radiusPx; d.flags = flags;
         if (v.getBackground() != d.back) v.setBackground(d.back);
         if (v.getForeground() != d.front) v.setForeground(d.front);
-        v.setElevation((flags & Vein.F_SHADOW) != 0 && d.shades.length == 0 ? 3 * VeinDraw.density() : 0);
+        v.setElevation(0); // the shadow is drawn (`cast`): elevation would draw the view over the siblings after it
         d.outline();
         d.changed();
         return true;
@@ -234,7 +234,9 @@ final class VeinDrawDecor {
     }
     private boolean even(float[] c) { return c[0] == c[1] && c[1] == c[2] && c[2] == c[3]; }
     private Path shape() { RectF r = bounds(); return VeinDraw.rounded(r, radii(r.width(), r.height())); }
-    private boolean hasOuter() { for (Shade s : shades) if (!s.inset) return true; return false; }
+    private boolean hasOuter() { for (Shade s : cast()) if (!s.inset) return true; return false; }
+    /** The shadows it draws: its own, or for `shadow` of the style the plain one, as iOS draws it. */
+    private Shade[] cast() { return shades.length == 0 && (flags & Vein.F_SHADOW) != 0 ? PLAIN : shades; }
     private Path insetShape() {
         if (inset == null) return null;
         RectF b = bounds();
@@ -284,7 +286,8 @@ final class VeinDrawDecor {
             if (r.width() <= 0 || r.height() <= 0) return;
             float[] k = radii(r.width(), r.height());
             Path shape = VeinDraw.rounded(r, k);
-            for (int i = shades.length - 1; i >= 0; i--) if (!shades[i].inset) outer(c, r, k, shape, shades[i]);
+            Shade[] cast = cast();
+            for (int i = cast.length - 1; i >= 0; i--) if (!cast[i].inset) outer(c, r, k, shape, cast[i]);
             c.save();
             Path in = insetShape();
             if (in != null) c.clipPath(in);
@@ -492,4 +495,10 @@ final class VeinDrawDecor {
         private static float dist(float x0, float y0, float x1, float y1) { return (float) Math.hypot(x1 - x0, y1 - y0); }
     }
     private static final class Shade { float x, y, blur, spread; long color; boolean inset; }
+    private static final Shade[] PLAIN = plain();
+    private static Shade[] plain() {
+        Shade s = new Shade();
+        s.y = 4; s.blur = 12; s.color = (0x1F000000L << 32) | 0x1F000000L; // black at 12 %, light and dark
+        return new Shade[] {s};
+    }
 }

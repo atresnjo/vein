@@ -80,8 +80,9 @@ public class VeinBox extends ViewGroup {
         outline();
         setClickable((flags & (Vein.F_TAP | Vein.F_DOUBLE | Vein.F_PRESS)) != 0);
     }
-    /** The fill under the children and the border above them, as on Apple; a shadow by elevation. */
+    /** The fill under the children and the border above them, as on Apple; a shadow is VeinDrawDecor's to draw. */
     static void decorate(View v, GradientDrawable fill, GradientDrawable edge, int bg, int border, float borderPx, float radiusPx, int flags) {
+        if ((flags & Vein.F_SHADOW) != 0) VeinDrawDecor.ensure(v);
         if (VeinDrawDecor.paint(v, bg, border, borderPx, radiusPx, flags)) return;
         fill.setColor(bg);
         fill.setCornerRadius(radiusPx);
@@ -92,7 +93,6 @@ public class VeinBox extends ViewGroup {
             edge.setCornerRadius(radiusPx);
             v.setForeground(edge);
         } else v.setForeground(null);
-        v.setElevation((flags & Vein.F_SHADOW) != 0 ? 3 * Vein.density : 0);
     }
     /** Facet 206. */
     void clip(boolean on) { clips = on; outline(); }
