@@ -1,4 +1,4 @@
-// What menus in Blood have of the parts that are C++ still, and what they ask of who opens them.
+// What menus ask of who opens them.
 #pragma once
 #include "../blood.h"
 
@@ -11,7 +11,4 @@ MIDL_INTERFACE("6b1f0a52-3c1e-4d0c-9a51-7d1be5a10201") MenuCalls : public IUnkno
     /// The menu is gone, with a choice or without. It comes too when nothing opened.
     virtual void STDMETHODCALLTYPE closed() = 0;
 };
-
-/// Opens one of the files opened last. The mail that brings it to the app is C++ still.
-extern "C" void VeinOverOpened(const char *path, uint64_t length);
 }
