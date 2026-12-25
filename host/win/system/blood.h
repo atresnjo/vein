@@ -37,9 +37,13 @@ plain::Reader VeinUnsealed(const uint8_t *bytes, uint64_t size);
 plain::Reader VeinKeptPairs(const char *file, uint64_t length);
 void VeinKeepPairs(const char *file, uint64_t length, const uint8_t *pairs, uint64_t size);
 
-// dialogs: dialogs.blood
-/// `sys::ask`: `show` runs on a thread of its own with a COM apartment, once no other dialog is open. On the UI thread.
-void VeinAsk(void (*show)(HWND over, IUnknown *data), IUnknown *data);
+// dialogs: dialogs.blood, dialogs_panel.blood, dialogs_look.blood
+/// Where an open file or folder really is, with links followed.
+plain::Reader VeinRealPathOf(HANDLE open);
+/// Where a path really is, with links followed; the path itself when there is nothing.
+plain::Reader VeinRealPath(const char *path, uint64_t length);
+/// `sys::placeFile`: moves or copies a file or a folder, in place of what is there. What went wrong, or 0.
+uint32_t VeinPlaceFile(const char *from, uint64_t fromLength, const char *to, uint64_t toLength, bool copy);
 
 // desktop
 /// The window nobody sees, which hears what Windows tells every window and what is sent to this app: `sys::ear`.
@@ -49,4 +53,13 @@ void VeinOnEar(uint32_t message, bool (*f)(WPARAM wp, LPARAM lp, LRESULT *result
 /// A message for the ear that no other file has: `sys::ownMessage`.
 uint32_t VeinOwnMessage();
 }
+
+// dialogs: dialogs_panel.blood
+/// Who hears the color panel or the font panel, for the C++ of dialogs.h: a color, 0xAARRGGBB, or a family and a size, and that
+/// the user closed it.
+MIDL_INTERFACE("6b1f0a52-3c1e-4d0c-9a51-7d1be5a10091") PanelCalls : public IUnknown {
+    virtual void STDMETHODCALLTYPE color(uint32_t argb) = 0;
+    virtual void STDMETHODCALLTYPE font(const char *family, uint64_t length, float size) = 0;
+    virtual void STDMETHODCALLTYPE closed() = 0;
+};
 }
