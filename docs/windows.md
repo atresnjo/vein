@@ -54,7 +54,7 @@ Windows' emulation, and all its pages open. `bin/vein check gallery --windows` p
 tools/windows/setup                       # once per Mac: clang, lld and the Windows SDK
 bin/vein build gallery --windows          # build/gallery-windows-arm64/Gallery
 bin/vein build gallery --windows --x64    # build/gallery-windows-x64/Gallery
-tools/windows/cc -Ihost/win -fsyntax-only host/win/core/node.cpp    # one file; with --x64 for the other
+tools/windows/cc -Ihost/win -fsyntax-only host/win/core/crash.cpp    # one file; with --x64 for the other
 ```
 
 Every `.cpp` in `host/win/*/` is compiled into the app. A file names the libraries it needs
