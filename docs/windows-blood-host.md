@@ -25,16 +25,19 @@ new one. [blood-host.md](blood-host.md) tells the same of the Mac and iOS; what 
 - Two states of the same name (`win.kind`, `win.fixed`, `host.side`) are refused by the build. A lock may have the name of what it guards.
 - `LINE.edit(…)` and `LINE.in_box(…)` change what several threads share. `load` runs before `VeinHookInstead` is asked.
 - `host.apart` is Blood now and ends the host when Windows has no thread for it, as `host.thread` does. `VeinApart` is gone.
-- **Updates and the installation are Blood.** `desktop/registry_win.blood` reads and
+- **Updates and the installation are Blood.** `desktop/registry.blood` reads and
   writes the user's registry; `VeinPackaged`, `VeinStartNext`, `VeinRegOpens` and `VeinIconOfApp` are what they take of `desktop`.
 - **Requests are Blood.** `host.win.system.http_win.fetch(ask, state, { s, e => … })` gets something from the web and tells it on the UI thread;
   `answer(e.fetch)` is the head, `drop` ends it. `VeinFetch` is gone.
 - **Alerts and printing are Blood.** A dialog of a part's own goes through `host.win.system.dialogs.ask(state, { over, s => … })`: on a thread of
   its own, one after the other.
 - **WinRT** is there: `win.factory`, `win.activated`, `win.wait`, and `….of(state, { … })` for events and ends. See "WinRT" below.
-- `host.thread` for a loop on a thread of its own; `VeinAppTrap`, `VeinAppTrapMessage` and `VeinAppThreadLeave` for who runs code of the app's.
+- `host.thread` for a loop on a thread of its own; `VeinAppTrap`, `VeinAppTrapMessage`, `VeinAppAgain` and `VeinAppThreadLeave` for who runs code of the app's.
+  They are Blood now; the name `"vein_app.NAME"` in an `extern service` is a function of the app's runtime.
 - **Memory that is free goes back to Windows when the outermost callback of a thread is over**, no longer after each one that Windows
   calls from inside a call of yours. A loop that runs for long and waits calls `win.give_back()` before the wait: see "Threads".
+- **A thing that others know by its address**, as a node or a window: `win.state_of(box)` and `win.box_of(state)`. See the end of "Interfaces and who owns an object". `List.all` and
+  `List.put` read and write a whole list at once.
 - When the build says no more than "the request is invalid", `bin/vein` tells now what that has meant so far, and names the longest functions.
 - **The clipboard and dragging out are Blood**: `host.win.drop.board` and `host.win.drop.carry`; docs/windows.md, section 7, tells which
   function is for what. `VeinBoard…`, `VeinHeld…`, `VeinCarryText`, `VeinDropTakes`, `VeinDropFilesWanted`, `VeinKeepPicture`,
@@ -171,6 +174,22 @@ where you need it longer. The same goes for a `win.Text` or an item of a `win.Li
 A state is a `Copy` struct that starts as zeros. A `Vec`, a `str` or a `Map` cannot be in it. In their place: `win.Text`,
 `win.List<T>`, `win.Table<T>`, which many can hold; `win.List` and `win.Table` are one list for all who hold it.
 
+**A thing that others know by its address**, for as long as it lives, is a box: a node, a window. Its handle is the address of its state, so a
+field that holds nothing is read and written where it lies, and what holds something goes through the box.
+
+```blood
+@derive(Copy) @repr(C) struct Fields { calls: u64, slot: u32, kind: u32, …, children: win.List<host.Node>, … }
+
+let n = host.Node { raw: win.state_of(win.IUnknown { raw: win.boxed(fields).give() }) }      // it lives until the last line
+win.set_at<u32>(n.raw + 8, slot)                                                             // a field alone
+win.in_box<Fields, ()>(win.box_of(n.raw), { mut f => f.children.push(one) })                 // one that holds
+win.let_loose(win.box_of(n.raw).raw)                                                         // its fields let go of what they hold
+```
+
+`in_box` reads all fields and writes all back, so nothing inside may write one by its address, or call what does. Once a list is there, all
+who read it have the same one: `win.nth<win.List<host.Node>>(n.raw + 64, 0).push(one)` needs no `in_box`. With 456 bytes of fields, on a
+Mac: 20,000 nodes with a side each are made in 12 ms, gone through in 0.2 ms, and a million fields found by slot and written in 11 ms.
+
 ## WinRT
 
 Toasts, speech, Hello, sharing and other newer parts of Windows. In C++ that was C++/WinRT; here it is COM as above, with texts as `str`:
@@ -293,7 +312,8 @@ safely to where it is used. The closures capture nothing.
 - **The app's Blood** is reached by the C names it exports (`vein_open`, `vein_send`, `vein_take`), in an `extern service`. What it has of
   its runtime has the same names as the host's own, so those are `host.C.VeinAppTrap()`, `VeinAppTrapMessage()` and `VeinAppThreadLeave()`: a trap
   in the app's code is not one of the host's, and the call answers 0. Ask on the same thread, right after the call. The last one gives
-  the thread's memory back before it ends, for one that lies idle. A thread that runs code of the app's has 8 MB of stack.
+  the thread's memory back before it ends, for one that lies idle. `VeinAppAgain()` is for code that is tried out, as in `vein dev`: after a
+  trap the app may be called again. Another function of the app's runtime is `"vein_app.NAME"` in an `extern service`. A thread that runs code of the app's has 8 MB of stack.
 - **What takes long** has a thread of its own, `host.apart` or `host.thread`: `host.work` lends one of a pool that others wait for.
 - **A loop on a thread** has a way out, or Blood refuses it: `if win.WaitForSingleObject(s.wanted, win.INFINITE) != 0 { break }`.
 
