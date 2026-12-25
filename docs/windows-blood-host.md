@@ -33,6 +33,9 @@ new one. [blood-host.md](blood-host.md) tells the same of the Mac and iOS; what 
   its own, one after the other.
 - **WinRT** is there: `win.factory`, `win.activated`, `win.wait`, and `….of(state, { … })` for events and ends. See "WinRT" below.
 - `host.thread` for a loop on a thread of its own; `VeinAppTrap`, `VeinAppTrapMessage` and `VeinAppThreadLeave` for who runs code of the app's.
+- **Memory that is free goes back to Windows when the outermost callback of a thread is over**, no longer after each one that Windows
+  calls from inside a call of yours. A loop that runs for long and waits calls `win.give_back()` before the wait: see "Threads".
+- When the build says no more than "the request is invalid", `bin/vein` tells now what that has meant so far, and names the longest functions.
 - **The clipboard and dragging out are Blood**: `host.win.drop.board` and `host.win.drop.carry`; docs/windows.md, section 7, tells which
   function is for what. `VeinBoard…`, `VeinHeld…`, `VeinCarryText`, `VeinDropTakes`, `VeinDropFilesWanted`, `VeinKeepPicture`,
   `VeinRichCopy`, `VeinMediaCarried`, `VeinClipboard` and `VeinSetClipboard` are not in `host.C` any more. `TakesCalls` is in
@@ -244,9 +247,9 @@ fn enter(me: win.IDropTarget, data: win.IDataObject, at: win.POINTL, effect: win
 - **Several interfaces:** `let u: win.ITfInputScope = KIND.face()` and its methods. The object answers for each, and for what each
   inherits from. The first is its identity. `KIND.as<win.ITfInputScope>(me)` is the same object by another of them.
 - **The closures capture nothing.** They are C functions; what they need is in the state. The build refuses one that captures.
-- **Not too many in one function.** `bin/vein host` accepts it, but the build ends with "the request is invalid" and names nothing. From
-  about 48 on it may happen: register them in several functions, as `load` of rich/node.blood does. Every
-  service in the bundle of that function counts too, so what you add there of your own should be few services, not one for each thing.
+- **Not too many in one function.** `bin/vein host` accepts it, but Blood ends the build with "the request is invalid", and `bin/vein` names
+  the longest ones then. From about 48 on it may happen: register them in several functions, as `load` of rich/node.blood does.
+  Every service in the bundle of that function counts too, so what you add there of your own should be few services, not one for each thing.
 - A struct by value is `move` in the closure, and the compiler says so.
 - `done` ends the app when a method is missing. `win.rest(t)` before it lets the others answer `E_NOTIMPL`.
 - `win.IDropTarget_on.last(t, { me => … })` is for what has to happen when the object ends. What its state holds is let go by itself.
@@ -283,6 +286,10 @@ safely to where it is used. The closures capture nothing.
 - An object that Windows calls on several threads locks what it shares. `KIND.agile()` says that it may be called on any thread.
 - **A thread's memory** needs no care. Each runtime of Blood, the host's and the app's, gives back what it had for a thread when that
   thread ends, also for one that used both, and for one that Windows made.
+- **Free memory** goes back to Windows when the outermost callback of a thread is over, not after one that Windows calls from inside a
+  call of yours. A loop on a thread is inside its first callback for as long as it runs, so it says itself when: `win.give_back()` before a
+  wait that may take long, as `work` of text/spell.blood does. Not while there is more to do, for what is
+  given back has to be got again: `labor` of picture/workers.blood asks first whether it would have to wait.
 - **The app's Blood** is reached by the C names it exports (`vein_open`, `vein_send`, `vein_take`), in an `extern service`. What it has of
   its runtime has the same names as the host's own, so those are `host.C.VeinAppTrap()`, `VeinAppTrapMessage()` and `VeinAppThreadLeave()`: a trap
   in the app's code is not one of the host's, and the call answers 0. Ask on the same thread, right after the call. The last one gives
