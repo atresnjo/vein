@@ -247,7 +247,7 @@ or stack cookie) leaves nothing here, only in Windows' own error reports.
 
 **Scripts** (`VEIN_SCRIPT`) know the Mac's verbs: `type`, `key`, `focus`, `sel`, `click`, `pull`, `link`, `dark`, `ax`, `runs`, `clip`, `setclip`, `resetstats`,
 `stats`, `scrollbench`, `mark`, `unmark`, `markover`, `commit`, `predict`, and `finger` and `pen` (`finger down 1 100 200`, `finger move 1 100 120`, `finger up 1`: which one, and where in the first window), beside those that name an event. Keys and the mouse come as messages to the window. `cmd` is Ctrl. A field, an
-editor or the terminal is found and read through its `access::Words`. Not here: `do` and `calls`, which name what only a Mac has.
+editor or the terminal is found and read through its `WordsCalls`. Not here: `do` and `calls`, which name what only a Mac has.
 
 For Apple only, and to stay so: facets 150 (but for its flag that Escape asks first), 300, 521 and 523; `keyboard_bar`; notices from a server, the photo library, sensors,
 and what an iPhone's screen can do (`mobile.push*`, `mobile.pick`, `mobile.badge`, `mobile.turn` and others). The Mac answers those with
@@ -716,7 +716,7 @@ by the style of the window; a maximized window with a backdrop is without that s
 - `axAbout` says its role, name, value and states; what Blood says of the node counts before that. `axPress`, `axSet`, `axStep`,
   `axSelect` and `axExpand` do what the user asks for. All are asked again each time, so nothing has to be kept up to date.
 - Tabs, segments, days, links and menu items that are no nodes are *parts*, by numbers of their own: `axPieces`, `axPlace`.
-- What is edited, selected or read by letters, words and lines gives an `access::Words` from `axWords`: fields, editors, the
+- What is edited, selected or read by letters, words and lines gives its `WordsCalls` from `axWords`: fields, editors, the
   terminal. Without it a field has a name but no text. `text/text.blood` is an example.
 - It says what changes without Blood with the functions of `host.win.access`: `changed`, `words_changed`, `selection_changed`, `focus_moved`; and `highlighted` for the item of
   a menu that gets its keys through `hooks().key`, as the keyboard stays elsewhere then.

@@ -29,8 +29,6 @@ bool VeinQuitting();
 Window *VeinMainWindow();
 /// Whether a window of the core's was shown, even when it is minimized now.
 bool VeinWindowShows(const Window *w);
-/// How words look at a place, as `script.blood` reads it.
-plain::Reader VeinWordsType(access::Words *w, uint32_t at);
 
 // ---- loop.blood. First what it asks of the C++
 

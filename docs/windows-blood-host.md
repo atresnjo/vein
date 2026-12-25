@@ -531,8 +531,8 @@ fn key(me: host.NodeCalls, n: host.Node, k: host.Key) -> bool needs { host.win.A
 - While `make` runs the node has no slot yet, and `n.keep()` refers to nothing. It does from the first `args` on, or after `VeinPutIn`.
 - For a kind of node instead of a component: `host.on_kind(host.K_SWITCH, { slot, parent => host.made(SWITCH) })`.
 
-**What it says of itself**, and what an Edit menu does with it, are further interfaces of the same object, before `done`. C++ then finds
-the node to be an `access::Speaks` or a `text::Acts`:
+**What it says of itself**, and what an Edit menu does with it, are further interfaces of the same object, before `done`. access/speakers.blood
+finds them by asking the object:
 
 ```blood
     let s: host.SpeaksCalls = BELL.face()
@@ -558,7 +558,7 @@ changes. Two things go through it: what they call, and what they override.
 
 | The class has | What to do |
 |---|---|
-| only methods to override: `access::Speaks`, `access::Words` | nothing. The bridge is there |
+| only methods to override: `SpeaksCalls`, `WordsCalls` | nothing. The bridge is there |
 | both in one: `text::Editor`, `board::Held`, `controls::Control` | as below |
 | no methods, only functions: `text::set` | one line each |
 
@@ -654,24 +654,24 @@ pub fn drag(me: win.IUnknown, p: host.Point) needs { host.win.All, std.Unsafe } 
 
 When the last C++ that derives from it is gone, the header, the exports and `Asked` go.
 
-### `access::Speaks` and `access::Words`
+### What a node says, and its words
 
-C++ goes on writing `class Slider : public Node, public access::Speaks`, also when `access` is Blood. Blood asks every node the same way:
+A node made in Blood says what it is with `host.SpeaksCalls` beside its `host.NodeCalls` (`win.like(s, host.C.VeinPlainSpeaks())`), and has an Edit
+menu with `host.ActsCalls`. access/speakers.blood finds them by asking the node's object; no C++ casts a node. Blood asks every node the same way:
 
 ```blood
 fn letters(n: host.Node) -> u32 needs { host.win.All, std.Unsafe } {
-    let words = host.C.VeinAnySpeaks().axWords(n)
-    if words.raw == 0 { return 0 }
-    let w: win.Own<host.WordsCalls> = win.owned(host.C.VeinWordsCalls(words).raw)
+    let w = host.win.access.words.held(host.win.access.speakers.words(n))
     defer w.release()
-    w.it().length()
+    if w.empty() { 0 } else { w.it().length() }
 }
 ```
 
-`host.C.VeinSpeaks(n)` tells whether it says anything. For `axAbout`, begin with `host.says()` and `host.C.VeinAboutNew()`, and read a text with
-`host.C.VeinAboutText(texts, host.ABOUT_NAME).rest()`. Words made in Blood are an object with `host.WordsCalls`, `win.like(t, host.C.VeinPlainWords())`; `axWords`
-answers `host.C.VeinWordsMake(calls)`, which is kept in the state and given to `VeinWordsFree` in `gone`: it holds the object, and the two would
-never go. They are freed after what runs now, for whoever has them may still ask. The methods of `WordsCalls` get no node, so the object keeps a `host.Ref` to it.
+`host.win.access.speakers.speaks(n)` tells whether it says anything. For `axAbout`, begin with `host.says()` and `host.C.VeinAboutNew()`, and read a text
+with `host.C.VeinAboutText(texts, host.ABOUT_NAME).rest()`. Words are a face `host.WordsCalls` of an object made in Blood, `win.like(t, host.C.VeinPlainWords())`,
+and `axWords` lends it: the node's own object, `X.as(me)`, or one the node's state holds as a `win.Strong`. Who asks holds them while asking
+(`words.held`), for what is asked may take the node away. Their answers go into boxes of access/words.blood: `put_units`, `put_rect` and `tell` fill
+them, `slice`, `rects` and `looks` read them. The methods of `WordsCalls` get no node, so an object of its own keeps a `host.Ref` to it.
 
 ### What input methods type in
 
@@ -744,6 +744,6 @@ Blood already keeps its header with thin functions. The order in the last column
 
 - One part has one owner. Another part's file is changed only for a `blood.h` line, and its owner hears of it.
 - A file moves whole or not at all, and the Gallery works after each.
-- Within a part, begin with files that nobody derives from. `text::Editor`, `access::Speaks` and `access::Words` are
-  derived from in other parts: their headers go when the last of those moved.
+- Within a part, begin with files that nobody derives from. A class that
+  other parts derive from goes when the last of those moved.
 - Nothing is kept in both languages for longer than the header needs.
