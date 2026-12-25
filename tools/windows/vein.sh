@@ -79,7 +79,7 @@ R
 compile() {
   dir=$1; from=$2; how=$3; shift 3
   mkdir -p "$dir"; : > "$dir/list.$$"; : > "$dir/stale.$$"
-  newest=$(ls -t bin/vein tools/windows/env.sh tools/windows/vein.sh $(find host/win "$from/native/win" -name "*.h" 2>/dev/null) | head -1) # only what is there: ls may order the rest wrongly beside a missing one
+  newest=$(ls -t bin/vein tools/windows/env.sh tools/windows/vein.sh $(find "$from/win" "$from/native/win" -name "*.h" 2>/dev/null) | head -1) # only what is there: ls may order the rest wrongly beside a missing one
   for f in "$@"; do
     [ -f "$f" ] || continue
     o="$dir/$(echo "${f#"$from"/}" | tr / -).o"
@@ -121,7 +121,7 @@ windows_host() {
 # For `vein dev`: what a .dll with new code takes from the program, Blood's runtime and the C functions Blood calls.
 windows_exports() {
   {
-    "$nm" --defined-only --extern-only --format=posix "$(cat "$out/obj/rt")" $(cat "$objs/list" "$out/use/list" "$kept/obj/list") | awk '$1 ~ /^_*blood/ || $1 ~ /^vein_/ { print $1 }'
+    "$nm" --defined-only --extern-only --format=posix "$(cat "$out/obj/rt")" $(cat "$objs/list" "$kept/obj/list") | awk '$1 ~ /^_*blood/ || $1 ~ /^vein_/ { print $1 }'
     [ ! -s "$out/native/list" ] || "$nm" --defined-only --extern-only --format=posix $(cat "$out/native/list") | awk '$2 == "T" && $1 ~ /^[A-Za-z][A-Za-z_0-9]*$/ { print $1 }'
   } 2>/dev/null | LC_ALL=C sort -u | sed 's|.*|/export:&|'
 }
@@ -161,15 +161,13 @@ build_windows() {
   windows_host & host_job=$!
   windows_code || exit 1
 
-  # As on the other systems: the host's files, the parts an app names in USES, and the app's own in native/win.
+  # The host's one file in C++, and those of the app in native/win: functions of C that its Blood calls. They see nothing of the host.
   # The names and lines for the .pdb change nothing in the program.
-  flags="$windows_flags -std=c++20 -O2 -gcodeview -gline-tables-only -fdebug-compilation-dir=. -Wall -Ihost -Ihost/win"
-  compile "$objs" host "$flags" host/win/*.cpp host/win/*/*.cpp
-  parts=""; for u in $USES; do parts="$parts host/win/*/use/$u.cpp host/win/*/use/${u}_*.cpp"; done
-  compile "$out/use" host "$flags" $parts
+  flags="$windows_flags -std=c++20 -O2 -gcodeview -gline-tables-only -fdebug-compilation-dir=. -Wall"
+  compile "$objs" host "$flags" host/win/core/crash.cpp
   compile "$out/native" "apps/$app" "$flags" "apps/$app"/native/win/*.cpp
   wait $host_job || die "the host's Blood did not compile"
-  lists="$objs/list $out/use/list $out/native/list $kept/obj/list"
+  lists="$objs/list $out/native/list $kept/obj/list"
   all=$(cat $lists)
 
   windows_resources
