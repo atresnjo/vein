@@ -220,6 +220,8 @@ public final class VeinControlButton extends VeinControl {
         if (arrow != null) { arrow.setEnabled(!off); arrow.setBackgroundTintList(w.getBackgroundTintList()); }
         w.setMinimumHeight(px(TALL[at]));
         String said = label.isEmpty() ? text : label;
+        // Only a symbol, which nobody named, as the help button: what it plainly means, as boxes have it (VeinAccess).
+        if (said.isEmpty() && w instanceof ImageButton) said = VeinAccessWords.symbol(sym);
         if (arrow != null) arrow.setContentDescription(said);
         if (w instanceof ImageButton) {
             ImageButton b = (ImageButton) w;
