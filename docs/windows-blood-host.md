@@ -169,11 +169,15 @@ A window procedure, a timer or a hook is `win.Code.` and the name of its type: `
 | `host.apart(state, { s => … })` | on a thread of its own with a COM apartment, for what waits long |
 | `win.lock("name").with({ … })` | a `Fixed` that several threads use |
 
-`state` is a `Copy` struct (or a number) and carries `win.Strong`s safely to where it is used. The closures capture nothing.
+`state` is a `Copy` struct (or a number): no `Vec`, `str` or `Map`. What needs those lies on the heap, in a `Kept`
+([kept.blood](../host/win/code/kept.blood) says how), and the state holds where. It carries `win.Strong`s
+safely to where it is used. The closures capture nothing.
 
 - The UI thread is a single-threaded apartment: its objects are only called there. A thread of the pool that uses COM begins with
   `win.CoInitializeEx` and ends with `win.CoUninitialize`.
 - Blood runs on any thread that Windows calls it on, with the same code.
+- What registers in `load` comes too late for `hooks().instead`: it is asked before the host's Blood is loaded, so what answers there
+  is C++ for now.
 - An object that Windows calls on several threads locks what it shares. `KIND.agile()` says that it may be called on any thread.
 
 ## When something fails
@@ -181,8 +185,9 @@ A window procedure, a timer or a hook is `win.Code.` and the name of its type: `
 - **A failed `HRESULT`** is a value like others. `win.check(hr)?` in a function that `fails { win.Failed }` stops there and gives back
   what is held. At a method that Windows calls, turn it into an answer: `carried(me) catch { win.Failed { code } => code }`.
 - **`GetLastError`:** `win.last()` right after the call, as an `HRESULT`.
-- **A trap** (an index out of range, an overflow) ends the app, with the place in the log and in the crash report, as a crash of the C++
-  does. Nothing goes on with a wrong answer.
+- **A trap** (an index out of range, an overflow) ends the app, as a crash of the C++ does, also in a function that Windows calls. The
+  message on the screen, the log and the crash report say what it was and in which function, not on which line: `bounds_check in
+  host.win.drop.drop.over: index 900 out of bounds for len 2`. The report has the stack, with what called it.
 - **C++ exceptions** must not come up through Blood. A C++ function that Blood calls catches its own.
 
 ## The rest of the host, seen from Blood
@@ -502,7 +507,7 @@ give and works on a thread of its own, `blood.h` and `flat.cpp` are what it uses
 3. The header stays while C++ includes it, and its functions become one line each: `inline void watch(Node *n) { VeinDropWatch(n); }`, with
    the exports declared above them. The last C++ file that includes it takes it along.
 4. Delete `X.cpp`. A `load` in the Blood file runs in place of `VEIN_LOAD`.
-5. `bin/vein host`, both builds, and use the part in the Gallery.
+5. `bin/vein host`, both builds, and use the part in the Gallery. Never two builds at once in one clone: they take each other's files away.
 
 ## The parts
 
