@@ -25,7 +25,6 @@ protected:
 extern "C" {
 void VeinActsItems(Node *n, OutText *out);
 void VeinActsHidePointer();
-void VeinActsPasted(OutText *out);
 }
 /// The entries of the menu for a text: undo and redo, cut, copy, paste and delete, select all. What is not to be had is off.
 /// acts.blood has them; flat_select.cpp gives them the functions of C++.
@@ -35,7 +34,4 @@ void actMenu(Node &n, Acts &a, Point at, bool byKey, std::vector<menu::Item> bef
 
 /// The pointer hides while the user types, when Windows is set to that, until it moves.
 inline void hidePointer() { VeinActsHidePointer(); }
-/// What is on the clipboard besides text, as paths: files, or a picture written as a PNG into the temporary folder. A
-/// picture beside text is left out: that is text with a picture of itself.
-std::vector<std::string> pastedFiles();
 }
