@@ -12,4 +12,7 @@ extern "C" void VeinLettersIn(Draw *d, const char *text, uint64_t n, const Rect 
     desk::lettersIn(*d, wide({text, n}), *box, size, *ink);
 }
 
+// registry
+extern "C" bool VeinPackaged() { return desk::packaged(); }
+
 }

@@ -19,16 +19,27 @@ bool startNext();
 /// It was installed as a package (MSIX): Windows knows its links, files and notices from that, and starts it at login another way.
 bool packaged();
 
-// ---- Values in the registry, under the user's own key. registry.cpp
+// ---- Values in the registry, under the user's own key. registry.blood
 
-std::optional<std::wstring> regText(const std::wstring &key, const wchar_t *name);
-std::string regBytes(const std::wstring &key, const wchar_t *name);
+}
+extern "C" wchar_t *VeinRegText(const wchar_t *key, const wchar_t *name); // the caller's to free with CoTaskMemFree
+extern "C" uint32_t VeinRegPut(const wchar_t *key, const wchar_t *name, const wchar_t *value);
+extern "C" uint32_t VeinRegDrop(const wchar_t *key, const wchar_t *name);
+extern "C" void VeinRegOpens();
+namespace vein::desk {
+inline std::optional<std::wstring> regText(const std::wstring &key, const wchar_t *name) {
+    wchar_t *t = VeinRegText(key.c_str(), name);
+    if (!t) return std::nullopt;
+    std::wstring s(t);
+    CoTaskMemFree(t);
+    return s;
+}
 /// Makes the key when it is missing; `name` is null for its default value.
-DWORD regPut(const std::wstring &key, const wchar_t *name, const std::wstring &value);
+inline DWORD regPut(const std::wstring &key, const wchar_t *name, const std::wstring &value) { return VeinRegPut(key.c_str(), name, value.c_str()); }
 /// One that is gone already is no error.
-DWORD regDrop(const std::wstring &key, const wchar_t *name);
+inline DWORD regDrop(const std::wstring &key, const wchar_t *name) { return VeinRegDrop(key.c_str(), name); }
 /// Tells Windows how to open the app's links and files, when that changed. Off the main thread.
-void regOpens();
+inline void regOpens() { VeinRegOpens(); }
 
 // ---- Its button in the taskbar. taskbar.blood
 
