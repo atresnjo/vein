@@ -160,7 +160,6 @@ void VeinAccessFocusMoved(Node *n);
 void VeinAccessHighlighted(Node *n, uint32_t part);
 void VeinAccessAnnounce(const char *text, uint64_t length, bool urgent);
 bool VeinAccessAsked();
-void VeinAccessNameOf(Node *n, OutText *out);
 void VeinAccessAboutOf(Node *n, About *out);
 Node *VeinAccessElementOf(Node *n);
 void VeinAccessOutlineOf(Window *w, OutText *out);
@@ -192,8 +191,6 @@ inline void announce(std::string_view text, bool urgent) { VeinAccessAnnounce(te
 
 /// Whether what runs now was asked for by assistive technology: a menu opens at its node then, and not at the pointer.
 inline bool asked() { return VeinAccessAsked(); }
-/// How the node is called: its label, else the words in it.
-inline std::string nameOf(Node *n) { std::string s; VeinAccessNameOf(n, reinterpret_cast<OutText *>(&s)); return s; }
 /// What Blood said of a node and what it says itself, together.
 inline About aboutOf(Node *n) { About a; VeinAccessAboutOf(n, &a); return a; }
 /// The nearest node around `n`, `n` included, that the user meets as one; null when it is hidden.
