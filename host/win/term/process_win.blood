@@ -1,0 +1,388 @@
+// Adapted from other work and changed; see THIRD_PARTY.md.
+//
+/// Programs that run beside the app and what they write, for `system.spawn` (system/process.blood), and `Cmds.exec`. Each has a
+/// job of its own and a thread of its own, which waits, hands what happened to `Run` (process_run.blood), and does what that says.
+/// The main thread has `Programs` (process.blood). The two share nothing but the orders of a program, by its number.
+namespace host.win.term.process_win
+
+/// `Programs`, in a box of the main thread's.
+const ALL: win.Fixed<u64> = win.fixed("host.win.term.process_win.all")
+
+pub fn load() needs { host.win.All, std.Unsafe } {
+    ALL.set(std.hot.box_new<host.win.term.process.Programs>(host.win.term.process.Programs {}))
+    host.on_source<u64>("program", { slot, move args => source(slot, args) }, { id => stopped(id) })
+    host.on_call("program.write", { _, move args => asked("program.write", args) })
+    host.on_call("program.end", { _, move args => asked("program.end", args) })
+    host.on_call("program.stop", { _, move args => asked("program.stop", args) })
+    host.on_call("program.signal", { _, move args => asked("program.signal", args) })
+    host.C.VeinHookExec({ request, move args, move input => exec(request, args, input) })
+}
+
+// ---- Orders: the main thread gives them, the thread of a program takes them
+
+/// Until its thread is done with it.
+@derive(Copy) struct Line { there: win.HANDLE, orders: win.List<u64> }
+const LINES: win.Fixed<win.Table<Line>> = win.fixed("host.win.term.process_win.lines")
+/// Every use of `LINES` is in it.
+const TURN: win.Lock = win.lock("host.win.term.process_win.turn")
+
+/// The event that tells of new orders, 0 when there is none to be had.
+fn open_line(id: u64) -> win.HANDLE needs { host.win.All, std.Unsafe } {
+    let there = win.CreateEventW(0, 0, 0, win.no_text())
+    if there.raw != 0 { TURN.with({ => add_line(id, there) }) }
+    there
+}
+fn add_line(id: u64, there: win.HANDLE) needs { host.win.All, std.Unsafe } {
+    let all = LINES.get()
+    all.set(id, Line { there, orders: win.List.new() })
+    LINES.set(all)
+}
+/// To one whose thread is done it goes nowhere.
+fn order(id: u64, move what: host.win.term.process_run.Order) needs { host.win.All, std.Unsafe } {
+    let box = std.hot.box_new_shared<host.win.term.process_run.Order>(what)
+    if !TURN.with({ => add_order(id, box) }) { std.hot.box_drop<host.win.term.process_run.Order>(box) }
+}
+fn add_order(id: u64, box: u64) -> bool needs { host.win.All, std.Unsafe } {
+    let all = LINES.get()
+    let .Some(line) = all.get(id) else { return false }
+    line.orders.push(box)
+    all.set(id, line)
+    let _ = win.SetEvent(line.there)
+    true
+}
+fn take_orders(id: u64) -> Vec<u64> needs { host.win.All, std.Unsafe } {
+    let all = LINES.get()
+    let .Some(line) = all.get(id) else { return [] }
+    let boxes: Vec<u64> = []
+    for i in 0..line.orders.len() { boxes.push(line.orders.get(i)) }
+    line.orders = win.List.new()
+    all.set(id, line)
+    boxes
+}
+fn close_line(id: u64) needs { host.win.All, std.Unsafe } { for box in TURN.with({ => remove_line(id) }) { std.hot.box_drop<host.win.term.process_run.Order>(box) } }
+fn remove_line(id: u64) -> Vec<u64> needs { host.win.All, std.Unsafe } {
+    let left = take_orders(id)
+    let all = LINES.get()
+    if all.get(id) is .Some(line) {
+        host.win.term.launch_win.shut(line.there)
+        all.remove(id)
+    }
+    left
+}
+
+// ---- On the main thread
+
+/// Nothing in `f` tells the app anything, for that may lead back here.
+fn programs<R>(f: (mut host.win.term.process.Programs) -> R) -> R needs { host.win.All, std.Unsafe } {
+    std.hot.with_box_mut<host.win.term.process.Programs, R>(ALL.get(), f)
+}
+
+fn source(slot: u32, args: host.Reader) -> u64 needs { host.win.All, std.Unsafe } {
+    let bytes = args.bytes()
+    match programs({ mut all => all.start(slot, bytes[..], { => home() }) }) {
+        .Again { id, size } => { order(id, .Resize(size)); id }
+        .New { id, before, how } => {
+            if before is .Some(old) { order(old, .End(host.win.term.process_run.CANCELLED)) }
+            begin(id, how)
+            id
+        }
+    }
+}
+/// The folder of the user.
+fn home() -> Vec<u16> needs { host.win.All, std.Unsafe } {
+    let at: u64 = 0
+    let hr = win.SHGetKnownFolderPath(win.FOLDERID_Profile, 0, win.HANDLE { raw: 0 }, mut at)
+    let path = if hr < 0 || at == 0 { [] } else { win.units_at(at, win.Rt.wcslen(at)) }
+    win.Rt.CoTaskMemFree(at)
+    path
+}
+/// Stops it, unless the same is started again in this batch: then only the size of its terminal changed.
+fn stopped(id: u64) needs { host.win.All, std.Unsafe } {
+    programs({ mut all => all.stopped(id) })
+    host.after_commit(id, { id => left(id) })
+}
+fn left(id: u64) needs { host.win.All, std.Unsafe } { if programs({ mut all => all.left(id) }) { order(id, .End(host.win.term.process_run.CANCELLED)) } }
+
+fn asked(call: str, args: host.Reader) needs { host.win.All, std.Unsafe } {
+    let bytes = args.bytes()
+    if call == "program.signal" && programs({ mut all => all.unknown_signal(bytes[..]) }) {
+        host.log("Windows has no signals User1 and User2: a program does not hear of them")
+    }
+    if programs({ mut all => all.asked(call, bytes[..]) }) is .Some((id, what)) { order(id, what) }
+}
+
+/// What a thread has for the app. After a piece of a flow, below `NOBODY`, the thread hears that the app had it.
+@derive(Copy) struct Said { id: u64, code: u32, flow: u64, body: u64 }
+const NOBODY: u64 = 99
+fn tell(id: u64, code: u32, move body: Vec<u8>, flow: u64) needs { host.win.All, std.Unsafe } {
+    host.later(Said { id, code, flow, body: std.hot.box_new_shared<Vec<u8>>(body) }, { s => told(s) })
+}
+fn told(s: Said) needs { host.win.All, std.Unsafe } {
+    let body = std.hot.box_into_inner<Vec<u8>>(s.body)
+    if programs({ mut all => all.slot(s.id) }) is .Some(slot) { host.emit(slot, s.code, 0.0, body[..]) }
+    if s.flow != NOBODY { order(s.id, .Had(s.flow)) }
+}
+fn over(id: u64) needs { host.win.All, std.Unsafe } { programs({ mut all => all.over(id) }) }
+
+// ---- Threads. They live as long as a program does, so they are not the pool's, and none of them uses COM.
+
+struct Start { id: u64, there: win.HANDLE, how: host.win.term.process_run.How }
+fn begin(id: u64, move how: host.win.term.process_run.How) needs { host.win.All, std.Unsafe } {
+    host.win.term.launch_win.hear_ctrl_c()
+    let there = open_line(id)
+    let error = win.Rt.GetLastError()
+    if there.raw != 0 {
+        let box = std.hot.box_new_shared<Start>(Start { id, there, how })
+        let thread = win.CreateThread(0, 0, win.Code.LPTHREAD_START_ROUTINE({ box => run(box) }), box, 0, 0)
+        if thread.raw != 0 { host.win.term.launch_win.shut(thread); return }
+        error = win.Rt.GetLastError()
+        std.hot.box_drop<Start>(box)
+        close_line(id)
+    }
+    tell(id, host.win.term.process_run.ON_LOST, host.win.term.process_run.say_lost(host.win.term.launch_win.said(error)), NOBODY)
+    host.later(id, { id => over(id) })
+}
+fn run(box: u64) -> u32 needs { host.win.All, std.Unsafe } {
+    let Start { id, there, how } = std.hot.box_into_inner<Start>(box)
+    let r = host.win.term.process_run.run(how)
+    let p = place(id, there)
+    if !r.done {
+        try {
+            let started = p.start(how)?
+            r.started(started, how.takes, p.console.raw != 0, win.GetTickCount64())
+        } catch { host.win.term.launch.Lost { why, words } => r.lost(host.win.term.launch.Lost { why, words }) }
+    }
+    p.carry(mut r)
+    while !r.done { p.step(mut r) }
+    p.close()
+    0
+}
+
+/// What the thread of a program has of Windows. It closes all of it at its end, however far it came.
+struct Place {
+    id: u64
+    there: win.HANDLE       // tells of orders
+    job: win.HANDLE = win.HANDLE { raw: 0 }
+    process: win.HANDLE = win.HANDLE { raw: 0 }
+    console: win.HPCON = win.HPCON { raw: 0 }
+    /// Those of the flows, by their numbers in process_run.blood, and after them the two of the sinks.
+    ends: Vec<host.win.term.process_pipe.End>
+}
+const SINKS: u64 = 3
+fn place(id: u64, there: win.HANDLE) -> Place {
+    let ends: Vec<host.win.term.process_pipe.End> = []
+    for _ in 0..SINKS + 2 { ends.push(host.win.term.process_pipe.End {}) }
+    Place { id, there, ends }
+}
+fn Place.close(mut p: Place) needs { host.win.All, std.Unsafe } {
+    p.close_console()
+    for i in 0..p.ends.len() { p.ends[i].close() }
+    host.win.term.launch_win.shut(p.process)
+    // The last handle: what still runs in it ends.
+    host.win.term.launch_win.shut(p.job)
+}
+fn Place.close_console(mut p: Place) needs { host.win.All, std.Unsafe } {
+    host.win.term.launch_win.close_later(p.console)
+    p.console = win.HPCON { raw: 0 }
+}
+
+/// The program's ends of its pipes. It has its own when it runs, and as long as we have them too, we do not hear that it closed them.
+priv linear struct Theirs { into: host.win.term.launch_win.Held, out: host.win.term.launch_win.Held, errors: host.win.term.launch_win.Held }
+fn Theirs.close(move t: Theirs) needs { host.win.All, std.Unsafe } {
+    let Theirs { into, out, errors } = move t
+    into.close()
+    out.close()
+    errors.close()
+}
+fn none() -> host.win.term.launch_win.Held { host.win.term.launch_win.held(win.HANDLE { raw: 0 }) }
+
+/// Its number.
+fn Place.start(mut p: Place, how: host.win.term.process_run.How) -> u32 needs { host.win.All, std.Unsafe } fails { host.win.term.launch.Lost } {
+    let theirs = try {
+        p.job = host.win.term.launch_win.new_job()?.give()
+        if how.command.terminal {
+            p.open_console(how.size, host.win.term.process_run.INTO, host.win.term.process_run.OUTPUT)?
+            Theirs { into: none(), out: none(), errors: none() }
+        } else { p.pipes(how.takes)? }
+    } catch { win.Failed { code } => fail host.win.term.launch_win.said(win.unsigned(code)) }
+    defer theirs.close()
+    if !how.command.terminal {
+        // It runs without one too.
+        let size = host.win.term.process_run.Size { cols: 120, rows: 30 }
+        try { p.open_console(size, host.win.term.process_run.KEYS, host.win.term.process_run.SCREEN)? } catch { win.Failed { .. } => () }
+    }
+    p.launch(how.command, theirs)?
+}
+fn Place.launch(mut p: Place, c: host.win.term.launch.Command, theirs: Theirs) -> u32 needs { host.win.All, std.Unsafe } fails { host.win.term.launch.Lost } {
+    let given = host.win.term.launch_win.Given { into: theirs.into.it(), out: theirs.out.it(), errors: theirs.errors.it() }
+    let got = host.win.term.launch_win.start(c, p.job, p.console, given)?
+    p.process = got.process
+    got.id
+}
+/// A console of ours, with what is written to it and what it shows.
+fn Place.open_console(mut p: Place, size: host.win.term.process_run.Size, typed: u64, shown: u64) needs { host.win.All, std.Unsafe } fails { win.Failed } {
+    let c = host.win.term.launch_win.console(size)?
+    p.console = c.console
+    p.ends[SINKS + typed] = host.win.term.process_pipe.open(host.win.term.launch_win.held(c.typed), host.win.term.process_run.CHUNK)
+    p.ends[shown] = host.win.term.process_pipe.open(host.win.term.launch_win.held(c.shown), host.win.term.process_run.PIECE)
+}
+/// What a program without a console writes, and what it reads: nothing, unless it `takes`.
+fn Place.pipes(mut p: Place, takes: bool) -> Theirs needs { host.win.All, std.Unsafe } fails { win.Failed } {
+    let out = p.flow(host.win.term.process_run.OUTPUT)?
+    let errors = try { p.flow(host.win.term.process_run.ERRORS)? } catch { win.Failed { code } => { out.close(); fail win.Failed { code } } }
+    let into = try { if takes { p.sink()? } else { host.win.term.launch_win.nothing()? } } catch {
+        win.Failed { code } => { out.close(); errors.close(); fail win.Failed { code } }
+    }
+    Theirs { into, out, errors }
+}
+fn Place.flow(mut p: Place, which: u64) -> host.win.term.launch_win.Held needs { host.win.All, std.Unsafe } fails { win.Failed } {
+    let (ours, theirs) = host.win.term.launch_win.pipe(true, true)?.ends()
+    p.ends[which] = host.win.term.process_pipe.open(ours, host.win.term.process_run.PIECE)
+    theirs
+}
+fn Place.sink(mut p: Place) -> host.win.term.launch_win.Held needs { host.win.All, std.Unsafe } fails { win.Failed } {
+    let (ours, theirs) = host.win.term.launch_win.pipe(false, true)?.ends()
+    p.ends[SINKS + host.win.term.process_run.INTO] = host.win.term.process_pipe.open(ours, host.win.term.process_run.CHUNK)
+    theirs
+}
+
+// ---- Round and round
+
+/// The first of these that happens, none when nothing does in time.
+fn Place.wait(p: Place, all: [host.win.term.process_run.Wait], ms: u32) -> Option<host.win.term.process_run.Wait> needs { host.win.All, std.Unsafe } {
+    let on: Vec<win.HANDLE> = []
+    for w in all { on.push(match w { .Orders => p.there, .Flow(i) => p.ends[i].event, .Sink(i) => p.ends[SINKS + i].event, .Process => p.process }) }
+    let list = host.win.term.launch_win.listed(on[..])
+    defer win.Rt.free(list)
+    let got = win.WaitForMultipleObjects(on.len().to_u32(), list, 0, ms)
+    // Not again at once.
+    if got == win.WAIT_FAILED { win.Sleep(10) }
+    if got.to_u64() < all.len() { .Some(all[got.to_u64()]) } else { .None }
+}
+/// Waits for the next thing that happens, and sees to it.
+fn Place.step(mut p: Place, mut r: host.win.term.process_run.Run) needs { host.win.All, std.Unsafe } {
+    while r.reads() is .Some(i) {
+        if !p.ends[i].ask() { r.no_more(i); p.carry(mut r) }
+    }
+    if r.done { return }
+    match p.wait(r.waits()[..], r.wait_ms(win.GetTickCount64())) {
+        .Some(.Orders) => { for box in TURN.with({ => take_orders(p.id) }) { r.hear(std.hot.box_into_inner<host.win.term.process_run.Order>(box)); p.carry(mut r) } }
+        .Some(.Flow(i)) => { let (bytes, ends) = p.ends[i].take(); r.came(i, bytes[..], ends, win.GetTickCount64()) }
+        .Some(.Sink(i)) => r.wrote(i, p.ends[SINKS + i].wrote())
+        .Some(.Process) => r.exited(p.code())
+        .None => {}
+    }
+    p.carry(mut r)
+    while r.tick(win.GetTickCount64(), { => win.WaitForSingleObject(p.process, 0) != win.WAIT_OBJECT_0 }, { i => p.ends[i].has() }) { p.carry(mut r) }
+}
+fn Place.code(p: Place) -> u32 needs { host.win.All, std.Unsafe } { let code: u32 = 0; let _ = win.GetExitCodeProcess(p.process, mut code); code }
+
+/// Does what is to be done, and what comes of that before the rest.
+fn Place.carry(mut p: Place, mut r: host.win.term.process_run.Run) needs { host.win.All, std.Unsafe } {
+    let all = std.mem.replace(mut r.todo, [])
+    for one in move all {
+        p.act(mut r, one)
+        if !r.todo.is_empty() { p.carry(mut r) }
+    }
+}
+fn Place.act(mut p: Place, mut r: host.win.term.process_run.Run, move one: host.win.term.process_run.Do) needs { host.win.All, std.Unsafe } {
+    match one {
+        .Tell { code, body } => tell(p.id, code, body, NOBODY)
+        .Hand { flow, code, body } => tell(p.id, code, body, flow)
+        .Write(i) => { if !p.ends[SINKS + i].write(r.piece(i)) { r.wrote(i, .None) } }
+        .CloseFlow(i) => p.ends[i].close()
+        .CloseSink(i) => p.ends[SINKS + i].close()
+        .CloseConsole => p.close_console()
+        .Resize(size) => { let _ = win.ResizePseudoConsole(p.console, win.COORD { X: size.cols, Y: size.rows }) }
+        .Hold(still) => host.win.term.launch_win.hold(p.job, still)
+        .CloseWindows => host.win.term.launch_win.close_windows(p.job)
+        .Look => r.left(!host.win.term.launch_win.inside(p.job).is_empty(), win.GetTickCount64())
+        .Kill => { if win.TerminateProcess(p.process, 1) != 0 { r.killed() } }
+        .EndJob => { let _ = win.TerminateJobObject(p.job, 1) }
+        .Finish => { close_line(p.id); host.later(p.id, { id => over(id) }) }
+    }
+}
+
+// ---- `Cmds.exec`
+
+/// The one job of all of these, made for the first. What they leave running ends with the app.
+const COMMON: win.Fixed<win.HANDLE> = win.fixed("host.win.term.process_win.common")
+fn common() -> win.HANDLE needs { host.win.All, std.Unsafe } fails { win.Failed } {
+    if COMMON.get().raw == 0 { COMMON.set(host.win.term.launch_win.new_job()?.give()) }
+    COMMON.get()
+}
+struct Exec { request: u32, job: win.HANDLE, command: host.win.term.launch.Command, input: Vec<u8> }
+fn exec(request: u32, args: host.Reader, input: host.Reader) needs { host.win.All, std.Unsafe } {
+    let r = args
+    let all = r.strs()
+    let .Some(command) = host.win.term.process_once.command(all[..]) else { lost(request, host.win.term.launch.ERROR_FILE_NOT_FOUND); return }
+    host.win.term.launch_win.hear_ctrl_c()
+    let job = try { common()? } catch { win.Failed { code } => { lost(request, win.unsigned(code)); return } }
+    let box = std.hot.box_new_shared<Exec>(Exec { request, job, command, input: input.bytes() })
+    let thread = win.CreateThread(0, 0, win.Code.LPTHREAD_START_ROUTINE({ box => run_once(box) }), box, 0, 0)
+    if thread.raw != 0 { host.win.term.launch_win.shut(thread); return }
+    let error = win.Rt.GetLastError()
+    std.hot.box_drop<Exec>(box)
+    lost(request, error)
+}
+fn lost(request: u32, error: u32) needs { host.win.All, std.Unsafe } {
+    answer(request, host.win.term.process_once.LOST, std.bytes.of_str(host.win.term.launch_win.said(error).words))
+}
+@derive(Copy) struct Answer { request: u32, status: i32, body: u64 }
+fn answer(request: u32, status: i32, move body: Vec<u8>) needs { host.win.All, std.Unsafe } {
+    host.later(Answer { request, status, body: std.hot.box_new_shared<Vec<u8>>(body) }, { a => answered(a) })
+}
+fn answered(a: Answer) needs { host.win.All, std.Unsafe } {
+    let body = std.hot.box_into_inner<Vec<u8>>(a.body)
+    host.reply(a.request, a.status, body[..])
+}
+
+fn run_once(box: u64) -> u32 needs { host.win.All, std.Unsafe } {
+    let Exec { request, job, command, input } = std.hot.box_into_inner<Exec>(box)
+    let p = place(0, win.HANDLE { raw: 0 })
+    p.job = job
+    let (status, said) = try { p.once(command, input)? } catch {
+        host.win.term.launch.Lost { words, .. } => (host.win.term.process_once.LOST, std.bytes.of_str(words))
+    }
+    p.job = win.HANDLE { raw: 0 }
+    p.close()
+    answer(request, status, said)
+    0
+}
+fn Place.once(mut p: Place, command: host.win.term.launch.Command, move input: Vec<u8>) -> (i32, Vec<u8>)
+    needs { host.win.All, std.Unsafe } fails { host.win.term.launch.Lost } {
+    p.start_once(command)?
+    let o = host.win.term.process_once.once(input)
+    p.carry_once(mut o)
+    loop {
+        while o.reads() is .Some(i) {
+            if !p.ends[i].ask() { o.no_more(i); p.carry_once(mut o) }
+        }
+        if o.done { break }
+        match p.wait(o.waits()[..], o.wait_ms()) {
+            .Some(.Flow(i)) => { let (bytes, ends) = p.ends[i].take(); o.came(i, bytes[..], ends) }
+            .Some(.Sink(i)) => o.wrote(p.ends[SINKS + i].wrote())
+            .Some(.Process) => o.exited()
+            _ => o.quiet()
+        }
+        p.carry_once(mut o)
+        if o.done { break }
+    }
+    o.answer(p.code())
+}
+fn Place.start_once(mut p: Place, command: host.win.term.launch.Command) needs { host.win.All, std.Unsafe } fails { host.win.term.launch.Lost } {
+    let theirs = try { p.pipes(true)? } catch { win.Failed { code } => fail host.win.term.launch_win.said(win.unsigned(code)) }
+    defer theirs.close()
+    let _ = p.launch(command, theirs)?
+}
+fn Place.carry_once(mut p: Place, mut o: host.win.term.process_once.Once) needs { host.win.All, std.Unsafe } {
+    for one in std.mem.replace(mut o.todo, []) {
+        match one {
+            .Write(i) => { if !p.ends[SINKS + i].write(o.piece()) { o.wrote(.None) } }
+            .CloseFlow(i) => p.ends[i].close()
+            .CloseSink(i) => p.ends[SINKS + i].close()
+            _ => {}
+        }
+        if !o.todo.is_empty() { p.carry_once(mut o) }
+    }
+}
