@@ -563,13 +563,6 @@ bool tell(std::string_view service, std::string_view args = {});
 bool scripted();
 /// Moves the focus to the next stop of Tab after (before) `from`.
 void focusNext(Node *from, bool forward);
-/// Ends a press that is held now, as if Windows had taken the pointer: what opened a menu does not hear of the rest.
-void cancelPress();
-/// The press that is held is for something else from now on: what it was on hears P_CANCEL and nothing happens on release.
-/// Who follows the pointer beside it (`hooks().pointer`, facet 640) goes on hearing.
-void pressTaken();
-/// Asks the app for the context menu of what a press meets, as the right button does. False when nothing there has one.
-bool askMenu(Node *under);
 /// Where on the screen the pointer is: the finger or pen that pressed last, or the mouse once that moved.
 POINT pointerAt();
 /// `cursor` or `systemCursor` of a node answers something else now.
@@ -578,26 +571,6 @@ void cursorChanged(Node *n);
 bool canFocus(Node &n);
 /// What is outside of it does not show.
 bool clips(const Node &n);
-
-// ---- Fingers and pens: touch/ finds out what they are for, and the core presses with them as with the mouse
-
-/// `under` for a finger, which goes through the scroll bars.
-Node *underFinger(Window &w, Point p);
-/// A finger or a pen is down on `under`. While it `waits` it may still be for something else, a scroll view say: what is
-/// under it looks pressed after a moment, and hears no moves.
-void handDown(Window &w, Point p, Node *under, uint32_t hand, uint32_t button, bool waits);
-/// It is elsewhere, or was lifted there. A tap is told then.
-void handMoved(Window &w, Point p, bool up);
-/// One that waited drags what it is on.
-void handDrags();
-/// It rested on a text: a word is selected, and more as it moves. False when nothing there selects.
-bool handSelects();
-/// A pen above the window, not touching it; null when it went.
-void penHovers(Window *w, Point p);
-/// Which ways a drag from `at`, in its own points, is for `n` itself: 1 sideways, 2 up and down.
-uint32_t dragWays(Node &n, Point at);
-/// Blood asked to hear when the pointer is held on it (facet 111).
-bool hearsHold(const Node &n);
 
 // ---- Scrolling
 
