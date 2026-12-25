@@ -1,4 +1,4 @@
-// Requests to a server, for the C++ of this host that loads something: picture/web.cpp and socket.cpp. The Blood is http_win.blood and
+// Requests to a server, for the C++ of this host that loads something: socket.cpp. The Blood is http_win.blood and
 // address.blood; the bodies are in flat.cpp.
 #pragma once
 #include "blood.h"

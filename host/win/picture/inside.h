@@ -3,10 +3,12 @@
 #include "picture.h"
 #include "../system/system.h"
 #include "../blood.h"
+#include "blood.h"
 #include <cstring>
 #include <algorithm>
 #include <cmath>
 #include <unordered_map>
+#include <atomic>
 
 namespace vein::pics {
 
@@ -51,14 +53,7 @@ inline std::string encoded(const Pixels &p, Format format, float quality, HRESUL
     return file;
 }
 
-// ---- decode.cpp
-
-/// The picture for `want`, from a file's bytes; null and `why`. On a worker.
-PicRef decode(std::string_view file, const Want &want, float scale, std::string &why);
-/// Its own size from its head; 0, 0 for what is no picture.
-Size measure(std::string_view file);
-/// How much of its own size a picture is decoded at: `own` is pixels for bitmaps, points for drawings.
-double factor(Size own, float scale, const Want &want);
+// ---- decode.blood
 
 /// What the head of a file says of its picture.
 struct Head {
@@ -66,28 +61,44 @@ struct Head {
     bool moves = false, lossy = false; // `lossy`: of a kind that is decoded at a part of its size
     std::string mime, extension;
 };
+extern "C" {
+IUnknown *VeinDecode(const char *file, uint64_t length, plain::Size px, uint32_t fit, float blur, uint32_t page, bool frames, float screen, float scale, OutText *why);
+void VeinMeasure(const char *file, uint64_t length, plain::Size *size);
+double VeinFactor(plain::Size own, float scale, plain::Size px, uint32_t fit, float screen);
+bool VeinHeadOf(const char *file, uint64_t length, HeadSeen *head, OutText *mime, OutText *extension, OutText *why);
+Pixels *VeinShrunk(const char *file, uint64_t length, double part, OutText *why);
+bool VeinInflated(const char *deflated, uint64_t length, uint64_t most, OutText *out);
+}
+/// The picture for `want`, from a file's bytes; null and `why`. On a worker.
+inline PicRef decode(std::string_view file, const Want &want, float scale, std::string &why) {
+    return unheld(VeinDecode(file.data(), file.size(), plain::of(want.px), want.fit, want.blur, want.page, want.frames, want.screen, scale, out(why)));
+}
+/// Its own size from its head; 0, 0 for what is no picture.
+inline Size measure(std::string_view file) { plain::Size s{0, 0}; VeinMeasure(file.data(), file.size(), &s); return s; }
+/// How much of its own size a picture is decoded at: `own` is pixels for bitmaps, points for drawings.
+inline double factor(Size own, float scale, const Want &want) { return VeinFactor(plain::of(own), scale, plain::of(want.px), want.fit, want.screen); }
 /// Bitmaps alone. Empty, and `why`, for anything else.
-std::optional<Head> headOf(std::string_view file, std::string &why);
+inline std::optional<Head> headOf(std::string_view file, std::string &why) {
+    HeadSeen seen{};
+    Head h;
+    if (!VeinHeadOf(file.data(), file.size(), &seen, out(h.mime), out(h.extension), out(why))) return {};
+    h.w = seen.w; h.h = seen.h; h.frames = seen.frames; h.moves = seen.moves; h.lossy = seen.lossy;
+    return h;
+}
 /// The first picture made smaller, by `part` of its size at most 1, never rounded up.
-std::shared_ptr<Pixels> shrunk(std::string_view file, double part, std::string &why);
+inline std::shared_ptr<Pixels> shrunk(std::string_view file, double part, std::string &why) { return std::shared_ptr<Pixels>(VeinShrunk(file.data(), file.size(), part, out(why))); }
+/// What DEFLATE packed. Nothing when it is damaged or longer than `most`.
+inline std::optional<std::string> inflated(std::string_view deflated, size_t most) {
+    std::string all;
+    if (!VeinInflated(deflated.data(), deflated.size(), most, out(all))) return {};
+    return all;
+}
 
-std::optional<std::string> inflated(std::string_view deflated, size_t most);
+// ---- web_win.blood
 
-// ---- web.cpp
-
+extern "C" void VeinPicSiteOf(const char *url, uint64_t length, OutText *out);
 /// Scheme, host and port of a web address, empty for any other. Any thread.
-std::string siteOf(const std::string &url);
-/// The number of the headers its site is asked with now, 0 for none.
-uint32_t headersOf(const std::string &url);
-/// Sets a site's headers. True when they differ from before.
-bool setHeaders(const std::string &site, sys::Pairs headers);
-/// Downloads, or takes what is kept on the disk, and answers once on the main thread: the bytes, or null and why.
-using Fetched = std::function<void(std::shared_ptr<const std::string> bytes, const std::string &error)>;
-uint64_t fetch(const std::string &url, bool urgent, Fetched got);
-void urge(uint64_t fetch);
-void stopFetch(uint64_t fetch);
-/// Forgets every download on the disk, then runs `done`.
-void clearDisk(std::function<void()> done);
+inline std::string siteOf(const std::string &url) { std::string s; VeinPicSiteOf(url.data(), url.size(), out(s)); return s; }
 
 // ---- hash.blood
 
@@ -107,14 +118,16 @@ inline PixelsRef thumbHash(std::string_view base64) { std::string b; const uint6
 inline PixelsRef blurHash(std::string_view hash) { std::string b; const uint64_t n = VeinBlurHash(hash.data(), hash.size(), out(b)); return fromHash(n, b); }
 inline std::string unbase64(std::string_view text) { std::string b; VeinUnbase64(text.data(), text.size(), out(b)); return b; }
 
-// ---- load.cpp
+// ---- workers.blood
 
 /// Runs `work` on a worker with COM, the urgent ones first.
-void work(bool urgent, std::function<void()> work);
-/// Images that show something of a site load it again.
-extern std::function<void(const std::string &site)> siteChanged;
-/// The placeholder for a hash, on the main thread, at once when it is kept.
-void hashed(const std::string &thumb, const std::string &blur, std::function<void(PicRef)> got);
+extern "C" void VeinPicWork(bool urgent, DWORD (WINAPI *code)(void *box), void *box);
+inline DWORD WINAPI runWork(void *box) {
+    const std::unique_ptr<std::function<void()>> f(static_cast<std::function<void()> *>(box));
+    try { (*f)(); } catch (...) {}
+    return 0;
+}
+inline void work(bool urgent, std::function<void()> what) { VeinPicWork(urgent, runWork, new std::function<void()>(std::move(what))); }
 
 // ---- easel.blood
 
