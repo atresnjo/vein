@@ -155,7 +155,6 @@ const ROOM: u64 = 65536 // bytes read at once
 @derive(Copy) struct Socket {
     slot: u32,
     url: win.Text,
-    server: win.Text, path: win.Text, safe: bool, // for its cookies
     every: u32, patience: u32,
     own: win.HINTERNET,                 // a session, for one that asks for signs of life
     connection: win.HINTERNET, request: win.HINTERNET, socket: win.HINTERNET,
@@ -187,7 +186,7 @@ const NAMED: win.Fixed<win.Table<u64>> = win.fixed("host.win.system.socket.named
 /// A stream of events, which asks again when it broke, for what comes after the last one it had. It hears its request itself.
 @derive(Copy) struct Stream {
     slot: u32, url: win.Text, headers: win.Text, // the app's, as `takePairs` reads them
-    fetch: u64, again: u64, over: bool,
+    fetch: win.Strong<win.IUnknown>, again: u64, over: bool,
     line: win.Text, data: win.Text, name: win.Text, last: win.Text, retry: u32, after_return: bool, begun: bool,
 }
 const STREAM: win.Kind<Stream> = win.kind("host.win.system.socket.stream")
@@ -215,9 +214,10 @@ pub fn load() needs { host.win.All, std.Unsafe } {
     SOCKET.done()
     STREAM.begin()
     let e: host.FetchCalls = STREAM.face()
-    host.FetchCalls_on.head(e, { me, status, kind => headed(me, status, kind) })
-    host.FetchCalls_on.part(e, { me, bytes => came_in(me, bytes) })
-    host.FetchCalls_on.end(e, { me, failed, outcome, words => stream_ended(me, failed, outcome, words) })
+    host.FetchCalls_on.head(e, { me, status, _, headers => headed(me, status, headers) })
+    host.FetchCalls_on.sent(e, { _, _, _ => () })
+    host.FetchCalls_on.part(e, { me, bytes, _, _ => came_in(me, bytes) })
+    host.FetchCalls_on.end(e, { me, failed, outcome, words, _ => stream_ended(me, failed, outcome, words) })
     STREAM.done()
     host.on_source("socket", { slot, move r => socket_started(slot, r) }, { s => socket_stopped(s) })
     host.on_call("socket.send", { _, move r => asked_send(r) })
@@ -272,19 +272,13 @@ fn asked_close(args: host.Reader) needs { host.win.All, std.Unsafe } {
 fn start(me: win.IUnknown, args: host.Reader) needs { host.win.All, std.Unsafe } {
     let r = args
     let url = r.str()
-    let headers = pairs(mut r)
+    let headers = host.win.system.http.pairs(mut r)
     let _ = r.u32() // `again`
     let every = r.u32()
     let patience = patience(r.u32())
     let _ = host.C.VeinOffline() // to know it when this fails
-    let to = host.C.VeinAddress(host.of(url), host.of("ws"), host.of("wss"))
-    if !to.has() { lost(me, .Failed, "not a socket's address: $url"); return }
-    let a = to
-    let (_, _, server, path) = (a.str(), a.str(), a.str(), a.str())
-    let _ = a.str()
-    let _ = a.u32()
-    let safe = a.flag()
-    SOCKET.edit(me, { mut s => s.url = win.kept(url); s.server = win.kept(server); s.path = win.kept(path); s.safe = safe; s.every = every; s.patience = patience })
+    if host.win.system.http.parsed(url, "ws", "wss").is_none() { lost(me, .Failed, "not a socket's address: $url"); return }
+    SOCKET.edit(me, { mut s => s.url = win.kept(url); s.every = every; s.patience = patience })
     let limit = host.after(OPENING.to_f64() / 1000.0, Ref { me: win.strong(me) }, { r => opening_over(r) })
     SOCKET.edit(me, { mut s => s.limit = limit })
     let e = begin(me, headers[..])
@@ -296,7 +290,7 @@ fn begin(me: win.IUnknown, headers: [host.win.system.http.Header]) -> u32 needs 
     let s = SOCKET.state(me)
     if s.every != 0 {
         // Only a session has it, and only until something is opened with it. Windows asks ten times before it gives up.
-        let own = host.C.VeinNewSession()
+        let own = host.win.system.http.new_session()
         SOCKET.edit(me, { mut x => x.own = own })
         let (time, interval) = keepalive(s.every, s.patience)
         let ask = win.cell(win.tcp_keepalive { onoff: 1, keepalivetime: time, keepaliveinterval: interval })
@@ -304,9 +298,8 @@ fn begin(me: win.IUnknown, headers: [host.win.system.http.Header]) -> u32 needs 
         if own.raw != 0 && win.WinHttpSetOption(own, win.WINHTTP_OPTION_TCP_KEEPALIVE, ask.at(), win.size_tcp_keepalive) == 0 { host.log("a socket cannot ask for a sign of life: ${win.Rt.GetLastError()}") }
     }
     let own = SOCKET.state(me).own
-    let (connection, request) = (win.HINTERNET { raw: 0 }, win.HINTERNET { raw: 0 })
-    let url = s.url.get()
-    let e = host.C.VeinOpenRequest(host.of(url), host.of("ws"), host.of("wss"), host.of("GET"), if own.raw != 0 { own } else { host.C.VeinWebSession() }, mut connection, mut request)
+    let to = server_of(me)
+    let (e, connection, request) = host.win.system.http.open_request(to, "GET", if own.raw != 0 { own } else { host.win.system.http.web_session() })
     SOCKET.edit(me, { mut x => x.connection = connection; x.request = request })
     if e != 0 { return e }
     let holder = win.boxed(Holder { me: win.strong(me), upgraded: false })
@@ -324,21 +317,19 @@ fn begin(me: win.IUnknown, headers: [host.win.system.http.Header]) -> u32 needs 
     defer old.release()
     let _ = win.WinHttpSetOption(request, win.WINHTTP_OPTION_ENABLE_HTTP_PROTOCOL, old.at(), 4)
     if win.WinHttpSetOption(request, win.WINHTTP_OPTION_UPGRADE_TO_WEB_SOCKET, 0, 0) == 0 { return win.Rt.GetLastError() }
-    let tidy = host.C.VeinTidyHeaders(encoded(headers)[..], host.of(url), host.of("ws"), host.of("wss"))
-    let t = tidy
-    let sent = host.win.system.cookies.with(pairs(mut t)[..], server_of(me))
-    let e = host.C.VeinAddHeaders(request, encoded(sent[..])[..])
+    let sent = host.win.system.cookies.with(host.win.system.http.tidied(headers, to)[..], to)
+    let e = host.win.system.http.add_headers(request, sent[..])
     if e != 0 { return e }
     if win.WinHttpSendRequest(request, win.no_text(), 0, 0, 0, 0, raw) != 0 { 0 } else { win.Rt.GetLastError() }
 }
+/// The server, which `start` found to be one.
 fn server_of(me: win.IUnknown) -> host.win.system.address.Address needs { host.win.All, std.Unsafe } {
-    let s = SOCKET.state(me)
-    host.win.system.address.Address { scheme: "", user: "", host: s.server.get(), path: s.path.get(), fragment: "", port: 0, secure: s.safe, foreign: false }
+    host.win.system.http.parsed(SOCKET.state(me).url.get(), "ws", "wss") ?? host.win.system.address.Address { scheme: "", user: "", host: "", path: "/", fragment: "", port: 0, secure: false, foreign: false }
 }
 fn answered(me: win.IUnknown) needs { host.win.All, std.Unsafe } {
     let request = SOCKET.state(me).request
     host.win.system.cookies.take(request, server_of(me))
-    let status = host.C.VeinStatusOf(request)
+    let status = host.win.system.http.status_of(request)
     if status != win.HTTP_STATUS_SWITCH_PROTOCOLS { lost(me, .Failed, "no socket, but status $status"); return }
     let holder = win.boxed(Holder { me: win.strong(me), upgraded: true })
     let socket = win.WinHttpWebSocketCompleteUpgrade(request, holder.it().raw)
@@ -528,7 +519,7 @@ fn leave(me: win.IUnknown) needs { host.win.All, std.Unsafe } {
 
 /// Why it ended: an error of WinHTTP's, with the flags of a secure failure.
 fn lost_by(me: win.IUnknown, error: u32, secure: u32) needs { host.win.All, std.Unsafe } {
-    let f = host.win.system.http.failure(error, host.C.VeinFailureWords(error).rest(), secure, host.C.VeinOffline())
+    let f = host.win.system.http.failed(error, secure)
     lost(me, f.outcome, f.words)
 }
 fn lost(me: win.IUnknown, outcome: host.win.system.outcome.Outcome, words: str) needs { host.win.All, std.Unsafe } {
@@ -591,42 +582,42 @@ fn ended(me: win.IUnknown) needs { host.win.All, std.Unsafe } {
 fn stream_started(slot: u32, args: host.Reader) -> Heard needs { host.win.All, std.Unsafe } {
     let r = args
     let url = r.str()
-    let headers = pairs(mut r)
+    let headers = host.win.system.http.pairs(mut r)
     let made: win.Own<host.FetchCalls> = STREAM.make()
     defer made.release()
     let me = made.it()
-    STREAM.edit(me, { mut s => s.slot = slot; s.url = win.kept(url); s.headers = win.kept_bytes(encoded(headers[..])[..]); s.retry = RETRY })
-    if !host.C.VeinAddress(host.of(url), host.of("http"), host.of("https")).has() { stream_lost(me, win.unsigned(host.win.system.outcome.Outcome.Failed.code()), "not a web address: $url", false) }
+    STREAM.edit(me, { mut s => s.slot = slot; s.url = win.kept(url); s.headers = win.kept_bytes(host.win.system.http.encoded(headers[..])[..]); s.retry = RETRY })
+    if host.win.system.http.parsed(url, "http", "https").is_none() { stream_lost(me, win.unsigned(host.win.system.outcome.Outcome.Failed.code()), "not a web address: $url", false) }
     else { stream(me) }
     Heard { me: win.strong(me) }
 }
 fn stream_stopped(h: Heard) needs { host.win.All, std.Unsafe } {
     let me = h.me.get()
-    let (again, fetch) = STREAM.edit(me, { mut s => s.over = true; let a = (s.again, s.fetch); s.again = 0; s.fetch = 0; a })
+    let fetch = win.own(STREAM.state(me).fetch.get())
+    defer fetch.release()
+    let again = STREAM.edit(me, { mut s => s.over = true; let a = s.again; s.again = 0; s.fetch = win.strong(win.IUnknown { raw: 0 }); a })
     host.cancel(again)
-    if fetch != 0 { host.C.VeinFetchDrop(fetch) }
+    if !fetch.empty() { host.win.system.http.drop(fetch.it()) }
 }
 fn stream(me: host.FetchCalls) needs { host.win.All, std.Unsafe } {
     STREAM.edit(me, { mut s => s.line = win.kept(""); s.data = win.kept(""); s.name = win.kept(""); s.after_return = false; s.begun = false })
     let s = STREAM.state(me)
-    let kept = s.headers.bytes()
-    let all = from_pairs(kept[..])
-    let sent = asked(all[..], std.text.from_utf8_lossy(s.last.bytes()[..]))
-    let made = 0u64
-    let why = host.C.VeinFetch(host.of(s.url.get()), encoded(sent[..])[..], QUIET, true, me, mut made)
-    if made == 0 {
-        let r = why
-        let outcome = r.u32()
-        stream_lost(me, outcome, r.str(), false)
-        return
+    let .Some(to) = host.win.system.http.parsed(s.url.get(), "http", "https") else { return }
+    let ask = host.win.system.http.asking(to)
+    ask.headers = asked(host.win.system.http.decoded(s.headers.bytes()[..])[..], std.text.from_utf8_lossy(s.last.bytes()[..]))
+    ask.patience = QUIET // a quiet stream is not a dead one
+    ask.plain = true
+    match host.win.system.http.fetch(ask, me) {
+        .Ok(f) => { STREAM.edit(me, { mut x => x.fetch = win.strong(f.it()) }); f.release() }
+        .Err(why) => stream_lost(me, win.unsigned(why.outcome.code()), why.words, false),
     }
-    STREAM.edit(me, { mut x => x.fetch = made })
 }
-fn headed(me: host.FetchCalls, status: u32, kind: [u8]) needs { host.win.All, std.Unsafe } {
+fn headed(me: host.FetchCalls, status: u32, headers: [u8]) needs { host.win.All, std.Unsafe } {
     let s = STREAM.state(me)
-    if s.over || s.fetch == 0 { return }
+    if s.over || s.fetch.empty() { return }
     // Any other answer ends the stream for good.
-    if !is_stream(status, std.text.from_utf8_lossy(kind)) { stream_lost(me, win.unsigned(host.win.system.outcome.Outcome.Failed.code()), "no event stream, but status $status", false) }
+    let kind = host.win.system.http.header(host.win.system.http.decoded(headers)[..], "Content-Type")
+    if !is_stream(status, kind) { stream_lost(me, win.unsigned(host.win.system.outcome.Outcome.Failed.code()), "no event stream, but status $status", false) }
     else { host.emit(s.slot, ON_STREAM, 0.0, []) }
 }
 fn came_in(me: host.FetchCalls, bytes: [u8]) needs { host.win.All, std.Unsafe } {
@@ -652,8 +643,10 @@ fn stream_ended(me: host.FetchCalls, failed: bool, outcome: u32, words: [u8]) ne
 fn stream_lost(me: host.FetchCalls, outcome: u32, words: str, comes_back: bool) needs { host.win.All, std.Unsafe } {
     let s = STREAM.state(me)
     if s.over { return }
-    STREAM.edit(me, { mut x => x.fetch = 0; x.over = !comes_back })
-    if s.fetch != 0 { host.C.VeinFetchDrop(s.fetch) }
+    let fetch = win.own(s.fetch.get())
+    defer fetch.release()
+    STREAM.edit(me, { mut x => x.fetch = win.strong(win.IUnknown { raw: 0 }); x.over = !comes_back })
+    if !fetch.empty() { host.win.system.http.drop(fetch.it()) }
     let retry = STREAM.state(me).retry
     if comes_back {
         let again = host.after(retry.to_f64() / 1000.0, Heard { me: win.strong(me) }, { h => asked_again(h) })
@@ -669,32 +662,6 @@ fn asked_again(h: Heard) needs { host.win.All, std.Unsafe } {
     if !STREAM.state(me).over { stream(me) }
 }
 
-// Headers as `takePairs` reads them
-
-fn pairs(mut r: host.Reader) -> Vec<host.win.system.http.Header> needs { host.win.All, std.Unsafe } {
-    let all: Vec<host.win.system.http.Header> = []
-    let n = r.u32()
-    while n > 0 && r.at < r.end {
-        let name = r.str()
-        all.push(host.win.system.http.Header { name, value: r.str() })
-        n -= 1
-    }
-    all
-}
-fn from_pairs(b: [u8]) -> Vec<host.win.system.http.Header> needs { host.win.All, std.Unsafe } {
-    let n = b.len()
-    win.lent_bytes(b, { at => pairs_at(at, n) })
-}
-fn pairs_at(at: u64, n: u64) -> Vec<host.win.system.http.Header> needs { host.win.All, std.Unsafe } {
-    let r = host.Reader { at, end: at + n }
-    pairs(mut r)
-}
-fn encoded(all: [host.win.system.http.Header]) -> Vec<u8> {
-    let b = host.bytes()
-    b.u32(all.len().to_u32())
-    for h in all { b.str(h.name); b.str(h.value) }
-    b.all().to_vec()
-}
 /// A copy where Windows can read it until it is freed; 0 for none.
 fn copied(b: [u8]) -> u64 needs { host.win.All, std.Unsafe } {
     if b.len() == 0 { return 0 }

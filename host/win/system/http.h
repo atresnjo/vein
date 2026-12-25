@@ -1,10 +1,21 @@
-// Requests to a server, for the parts of this host that load something. http.cpp
+// Requests to a server, for the parts of this host that load something. http.blood does them.
 #pragma once
 #include "blood.h"
 #include "system.h"
-#include <winhttp.h>
+#include <atomic>
 
 namespace vein::sys {
+
+extern "C" {
+/// http.blood. A text comes back as `Address::of` reads it.
+bool VeinHttpAddress(const char *url, uint64_t length, const char *plain, uint64_t plainLength, const char *secure, uint64_t secureLength, OutText *out);
+bool VeinHttpTo(const AddressGiven *from, const char *link, uint64_t length, OutText *out);
+void VeinHttpWhole(const AddressGiven *address, OutText *out);
+/// The request, which the caller releases; null with an outcome and its words in `why`.
+IUnknown *VeinHttpFetch(const AskGiven *ask, FetchCalls *ear, OutText *why);
+void VeinHttpCancel(IUnknown *fetch);
+void VeinHttpDrop(IUnknown *fetch);
+}
 
 /// A web address, taken apart. What may not stand in one is escaped, and its server's name written in ASCII.
 struct Address {
@@ -13,13 +24,26 @@ struct Address {
     uint16_t port = 0;
     bool secure = false;
 
-    std::string whole() const;
-    bool sameServer(const Address &other) const;
+    std::string whole() const { std::string s; const auto g = given(); VeinHttpWhole(&g, out(s)); return s; }
+    bool sameServer(const Address &o) const { return scheme == o.scheme && host == o.host && port == o.port; }
     /// Where a link found here leads; nothing when that is not on the web.
-    std::optional<Address> to(std::string_view link) const;
+    std::optional<Address> to(std::string_view link) const { std::string s; const auto g = given(); return VeinHttpTo(&g, link.data(), link.size(), out(s)) ? of(s) : std::nullopt; }
+
+    AddressGiven given() const {
+        return {scheme.data(), scheme.size(), user.data(), user.size(), host.data(), host.size(), path.data(), path.size(), fragment.data(), fragment.size(), port, secure};
+    }
+    static std::optional<Address> of(const std::string &b) {
+        Reader r{reinterpret_cast<const uint8_t *>(b.data()), reinterpret_cast<const uint8_t *>(b.data() + b.size())};
+        Address a;
+        a.scheme = r.str(); a.user = r.str(); a.host = r.str(); a.path = r.str(); a.fragment = r.str(); a.port = uint16_t(r.u32()); a.secure = r.flag();
+        return a;
+    }
 };
 /// Nothing when `url` is none, or its scheme is neither `plain` nor `secure`.
-std::optional<Address> address(std::string_view url, std::string_view plain = "http", std::string_view secure = "https");
+inline std::optional<Address> address(std::string_view url, std::string_view plain = "http", std::string_view secure = "https") {
+    std::string s;
+    return VeinHttpAddress(url.data(), url.size(), plain.data(), plain.size(), secure.data(), secure.size(), out(s)) ? Address::of(s) : std::nullopt;
+}
 
 struct Ask {
     Address to;
@@ -37,11 +61,10 @@ struct Answer {
     std::string url;              // after redirects
     Pairs headers;                // each name once
     /// "" when there is none; `name` in any case.
-    std::string_view header(std::string_view name) const;
+    std::string_view header(std::string_view name) const { for (auto &h : headers) if (same(h.first, name)) return h.second; return {}; }
 };
 
-/// A request on its way. WinHTTP's threads fill it and the main thread empties it; everything here is for the main
-/// thread, and what it hears comes there, never from within a call.
+/// A request on its way. Everything here is for the main thread, and what it hears comes there, never from within a call.
 class Fetch {
 public:
     struct Ear {
@@ -62,39 +85,66 @@ public:
     /// Ends without another word.
     virtual void drop() = 0;
 };
+
+namespace http {
+/// What a request of http.blood tells: the ear, and what is kept of the answer. The request holds it until it ended.
+struct Heard final : FetchCalls {
+    Fetch::Ear ear;
+    Answer all;
+    std::string body;
+    bool whole = false;
+    std::atomic<ULONG> count{1};
+    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID iid, void **o) override { *o = iid == __uuidof(IUnknown) || iid == __uuidof(FetchCalls) ? this : nullptr; if (*o) AddRef(); return *o ? S_OK : E_NOINTERFACE; }
+    ULONG STDMETHODCALLTYPE AddRef() override { return ++count; }
+    ULONG STDMETHODCALLTYPE Release() override { const ULONG n = --count; if (!n) delete this; return n; }
+    void STDMETHODCALLTYPE head(uint32_t status, const char *url, uint64_t n, const uint8_t *headers, uint64_t size) override {
+        all.status = status;
+        all.url.assign(url, n);
+        Reader r{headers, headers + size};
+        all.headers = takePairs(r);
+        if (auto f = ear.head; f && !whole) f();
+    }
+    void STDMETHODCALLTYPE sent(uint64_t done, uint64_t of) override { if (auto f = ear.sent) f(done, of); }
+    void STDMETHODCALLTYPE part(const uint8_t *b, uint64_t size, uint64_t got, uint64_t of) override { if (auto f = ear.part) f(std::string(reinterpret_cast<const char *>(b), size), got, of); }
+    void STDMETHODCALLTYPE end(bool failed, uint32_t outcome, const char *words, uint64_t n, const uint8_t *b, uint64_t size) override {
+        body.assign(reinterpret_cast<const char *>(b), size);
+        auto f = std::move(ear.end);
+        ear = {};
+        if (!f) return;
+        if (!failed) { f(nullptr); return; }
+        const Failure why{int32_t(outcome), std::string(words, n)};
+        f(&why);
+    }
+};
+struct Going final : Fetch {
+    Com<Heard> heard;
+    Com<IUnknown> code;
+    const Answer &answer() const override { return heard->all; }
+    std::string &body() override { return heard->body; }
+    void cancel() override { VeinHttpCancel(code.Get()); }
+    void drop() override { heard->ear = {}; VeinHttpDrop(code.Get()); }
+};
+}
 /// Sends it. It goes on by itself until it ends, whether or not anyone keeps it. Null, with the reason in `why`, when it
 /// cannot begin.
-std::shared_ptr<Fetch> fetch(Ask ask, Fetch::Ear ear, Failure &why);
-
-/// The one session of the app, with the user's proxies.
-HINTERNET webSession();
-/// Another like it, for what cannot be set once a session is in use. The caller closes it, after what was opened with it.
-HINTERNET newSession();
-/// Adds the headers, and those that every request has. The error, or 0.
-DWORD addHeaders(HINTERNET request, const Pairs &headers);
-/// The headers to send for these: each name once, without what would break out of its line, and with who asks, in which
-/// language. For the main thread.
-Pairs tidyHeaders(const Pairs &headers, const Address &to);
-extern "C" {
-/// cookies.blood: `headers` as `takePairs` reads them, and the same way back with the cookies for that server and path.
-void VeinWithCookies(const uint8_t *headers, uint64_t size, const char *host, uint64_t hostLength, const char *path, uint64_t pathLength, bool secure, OutText *out);
-void VeinTakeCookies(HINTERNET request, const char *host, uint64_t hostLength, const char *path, uint64_t pathLength, bool secure);
+inline std::shared_ptr<Fetch> fetch(Ask ask, Fetch::Ear ear, Failure &why) {
+    Bytes headers;
+    headers.u32(uint32_t(ask.headers.size()));
+    for (auto &[name, value] : ask.headers) { headers.str(name); headers.str(value); }
+    const AskGiven given{ask.to.given(), ask.verb.data(), ask.verb.size(), reinterpret_cast<const uint8_t *>(headers.b.data()), headers.b.size(),
+                         reinterpret_cast<const uint8_t *>(ask.body.data()), ask.body.size(), ask.from.data(), ask.from.size(), ask.into.data(), ask.into.size(),
+                         ask.patience, ask.follow, ask.whole, ask.plain};
+    auto f = std::make_shared<http::Going>();
+    f->heard.Attach(new http::Heard);
+    f->heard->ear = std::move(ear);
+    f->heard->whole = ask.whole;
+    f->heard->all.url = ask.to.whole();
+    std::string failed;
+    f->code.Attach(VeinHttpFetch(&given, f->heard.Get(), out(failed)));
+    if (f->code) return f;
+    Reader r{reinterpret_cast<const uint8_t *>(failed.data()), reinterpret_cast<const uint8_t *>(failed.data() + failed.size())};
+    why.outcome = int32_t(r.u32());
+    why.words = std::string(r.str());
+    return nullptr;
 }
-/// The headers with the cookies the app has for that address. They stay between starts. Any thread.
-inline Pairs withCookies(Pairs headers, const Address &to) {
-    Bytes b;
-    b.u32(uint32_t(headers.size()));
-    for (auto &[name, value] : headers) { b.str(name); b.str(value); }
-    std::string sent;
-    VeinWithCookies(reinterpret_cast<const uint8_t *>(b.b.data()), b.b.size(), to.host.data(), to.host.size(), to.path.data(), to.path.size(), to.secure, out(sent));
-    Reader r{reinterpret_cast<const uint8_t *>(sent.data()), reinterpret_cast<const uint8_t *>(sent.data() + sent.size())};
-    return takePairs(r);
-}
-/// Keeps those an answer of that address sets. Any thread.
-inline void takeCookies(const Address &from, HINTERNET request) { VeinTakeCookies(request, from.host.data(), from.host.size(), from.path.data(), from.path.size(), from.secure); }
-/// Opens a request on a connection of its own. Both are closed by who asked, the request first.
-DWORD openRequest(const Address &to, const std::string &verb, HINTERNET &connection, HINTERNET &request, HINTERNET session = webSession());
-uint32_t statusOf(HINTERNET request);
-/// Why a request ended. `secure` are the flags of WINHTTP_CALLBACK_STATUS_SECURE_FAILURE. For the main thread.
-Failure webFailure(DWORD error, DWORD secure = 0);
 }

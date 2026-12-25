@@ -61,35 +61,32 @@ plain::Reader VeinAlertTyped(HWND over, const char *title, uint64_t titleLength,
                              uint64_t buttonsLength, uint32_t tone, uint32_t flags, int32_t cancel, const char *text, uint64_t textLength,
                              const char *hint, uint64_t hintLength, const char *check, uint64_t checkLength, int32_t *button, bool *checked);
 
-// network: socket.blood
+// network: socket.blood, http.blood
 /// Windows knows that there is no way out. network.cpp
 bool VeinOffline();
-/// Of http.h. An address is its `url` with the schemes `address` takes for plain and secure.
-/// `address`: its scheme, user, host, path and fragment, its port and whether it is secure; none when it is not one.
-plain::Reader VeinAddress(const char *url, uint64_t length, const char *plain, uint64_t plainLength, const char *secure, uint64_t secureLength);
-HINTERNET VeinWebSession();
-HINTERNET VeinNewSession();
-/// `openRequest`; the error, or 0.
-uint32_t VeinOpenRequest(const char *url, uint64_t length, const char *plain, uint64_t plainLength, const char *secure, uint64_t secureLength, const char *verb, uint64_t verbLength,
-                         HINTERNET session, HINTERNET *connection, HINTERNET *request);
-/// `tidyHeaders`, the headers as `takePairs` reads them both ways.
-plain::Reader VeinTidyHeaders(const uint8_t *headers, uint64_t size, const char *url, uint64_t length, const char *plain, uint64_t plainLength, const char *secure, uint64_t secureLength);
-/// `addHeaders`; the error, or 0.
-uint32_t VeinAddHeaders(HINTERNET request, const uint8_t *headers, uint64_t size);
-uint32_t VeinStatusOf(HINTERNET request);
-/// What a `fetch` of `VeinFetch` hears, on the main thread and never from within a call.
+/// What a request of `VeinHttpFetch` hears, on the UI thread and never from within a call.
 MIDL_INTERFACE("6b1f0a52-3c1e-4d0c-9a51-7d1be5a10031") FetchCalls : public IUnknown {
-    /// The answer's status and its `Content-Type`.
-    virtual void STDMETHODCALLTYPE head(uint32_t status, const char *kind, uint64_t length) = 0;
-    virtual void STDMETHODCALLTYPE part(const uint8_t *bytes, uint64_t size) = 0;
-    /// `failed` with an outcome and its words; it went well without.
-    virtual void STDMETHODCALLTYPE end(bool failed, uint32_t outcome, const char *words, uint64_t length) = 0;
+    /// The answer is there, also of a request that wants all of it at the end: its status, its address after redirects, and
+    /// its headers as `takePairs` reads them.
+    virtual void STDMETHODCALLTYPE head(uint32_t status, const char *url, uint64_t urlLength, const uint8_t *headers, uint64_t size) = 0;
+    virtual void STDMETHODCALLTYPE sent(uint64_t done, uint64_t all) = 0;
+    /// `bytes` are empty when they go to a file; `all` is 0 when nobody told.
+    virtual void STDMETHODCALLTYPE part(const uint8_t *bytes, uint64_t size, uint64_t got, uint64_t all) = 0;
+    /// `failed` with an outcome and its words; without, all of the body of a request that wanted it at the end.
+    virtual void STDMETHODCALLTYPE end(bool failed, uint32_t outcome, const char *words, uint64_t length, const uint8_t *body, uint64_t size) = 0;
 };
-/// `fetch` of a GET of `url` with the headers as `takePairs` reads them, `patience` in milliseconds, and without compression when
-/// `plain`. `ear` is held until it ended. Gives a number for `VeinFetchDrop` in `made`, or 0 and an outcome and its words.
-plain::Reader VeinFetch(const char *url, uint64_t length, const uint8_t *headers, uint64_t size, uint32_t patience, bool plain, FetchCalls *ear, uint64_t *made);
-/// `drop`: it ends without another word.
-void VeinFetchDrop(uint64_t fetch);
+/// An `Address` of http.h, its texts good during the call.
+struct AddressGiven {
+    const char *scheme; uint64_t schemeLength; const char *user; uint64_t userLength; const char *host; uint64_t hostLength;
+    const char *path; uint64_t pathLength; const char *fragment; uint64_t fragmentLength; uint32_t port; bool secure;
+};
+/// An `Ask` of http.h, the same way: the headers as `takePairs` reads them.
+struct AskGiven {
+    AddressGiven to;
+    const char *verb; uint64_t verbLength; const uint8_t *headers; uint64_t headersSize; const uint8_t *body; uint64_t bodySize;
+    const wchar_t *from; uint64_t fromUnits; const wchar_t *into; uint64_t intoUnits;
+    uint32_t patience; bool follow, whole, plain;
+};
 }
 
 /// A dialog that waits for its turn: `show` runs on a thread of its own with a COM apartment, with the window it opens over or NULL.
