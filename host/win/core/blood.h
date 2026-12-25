@@ -10,14 +10,11 @@ extern "C" {
 
 /// What the parts of C++ that `run` starts are, in their order.
 void VeinStartCrashReports();
-bool VeinBegins();
-void VeinStartDevices();
 void VeinStartWindows();
 void VeinOpenMain();
 void VeinStartLoop();
 void VeinShowMain();
 void VeinCloseAll();
-void VeinEnds();
 /// A message is being handled from true to false: `Handling` of core.h.
 void VeinHandling(bool begins);
 bool VeinDrawWindows();

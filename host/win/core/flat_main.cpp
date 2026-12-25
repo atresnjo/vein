@@ -11,6 +11,7 @@ void VeinFilePath(const char *path, uint64_t length, OutWide *out);
 void VeinVariable(const char *name, uint64_t length, OutText *out);
 void VeinMaybeQuit();
 void VeinQuitNow();
+void VeinAtEndWith(void (*f)(uint64_t data), uint64_t data);
 void VeinWakeFrames();
 void VeinPost(void (*f)(uint64_t data), uint64_t data);
 }
@@ -29,6 +30,8 @@ template <class R, class... A> struct Held final : IUnknown {
     ULONG STDMETHODCALLTYPE Release() override { ULONG n = --count; if (!n) delete this; return n; }
     static R call(A... a, IUnknown *me) { return static_cast<Held *>(me)->f(a...); }
 };
+/// Runs one that was handed over as a number, once.
+void ran(uint64_t p) { const std::unique_ptr<std::function<void()>> f(reinterpret_cast<std::function<void()> *>(p)); (*f)(); }
 Com<IUnknown> hold(IUnknown *made) { Com<IUnknown> c; c.Attach(made); return c; }
 
 /// main.blood's answers, read once: a trap of the host's Blood is told with the app's name.
@@ -40,10 +43,6 @@ std::vector<std::string> texts(uint32_t which) {
     for (uint32_t n = r.u32(); n; n--) all.emplace_back(r.str());
     return all;
 }
-
-// `VEIN_LOAD` fills these before the host's Blood is loaded.
-auto &begins() { static auto &all = *new std::vector<std::function<bool()>>; return all; }
-auto &ends() { static auto &all = *new std::vector<std::function<void()>>; return all; }
 }
 
 extern "C" {
@@ -54,11 +53,6 @@ void VeinKnowApp() {
     known.data = wide(word(FOLDER_DATA)); known.cache = wide(word(FOLDER_CACHE)); known.resources = wide(word(FOLDER_RESOURCES));
 }
 void VeinStartCrashReports() { startCrashReports(); }
-void VeinAtLaunch(bool (*f)()) { atLaunch(f); }
-void VeinAtEnd(void (*f)()) { atEnd(f); }
-bool VeinBegins() { for (auto &fn : std::vector(begins())) if (!fn()) return false; return true; }
-void VeinEnds() { while (!ends().empty()) { auto fn = std::move(ends().back()); ends().pop_back(); fn(); } }
-void VeinStartDevices() { startDevices(); }
 void VeinStartWindows() { startWindows(); }
 void VeinOpenMain() { openMain(); }
 void VeinStartLoop() { startLoop(); }
@@ -77,24 +71,18 @@ std::wstring file(std::string_view path) { std::wstring s; VeinFilePath(path.dat
 std::string variable(const char *name) { std::string s; VeinVariable(name, strlen(name), out(s)); return s; }
 DWORD openOutside(const std::wstring &what) { const std::string s = narrow(what); return VeinOpenOutside(s.data(), s.size()); }
 void notYet(std::string_view what) { VeinNotYet(what.data(), what.size()); }
-void atLaunch(std::function<bool()> fn) { begins().push_back(std::move(fn)); }
-void atEnd(std::function<void()> fn) { ends().push_back(std::move(fn)); }
+void atEnd(std::function<void()> fn) { VeinAtEndWith(ran, uint64_t(new std::function(std::move(fn)))); }
 bool quitting() { return VeinQuitting(); }
-void quit() { VeinQuit(); }
 void maybeQuit() { VeinMaybeQuit(); }
 void quitNow() { VeinQuitNow(); ExitProcess(0); }
 Hooks &hooks() { static auto &h = *new Hooks; return h; }
 
 double now() { return VeinNow(); }
-void post(std::function<void()> fn) {
-    VeinPost([](uint64_t p) { const std::unique_ptr<std::function<void()>> f(reinterpret_cast<std::function<void()> *>(p)); (*f)(); }, uint64_t(new std::function(std::move(fn))));
-}
+void post(std::function<void()> fn) { VeinPost(ran, uint64_t(new std::function(std::move(fn)))); }
 Timer after(uint32_t ms, std::function<void()> fn) { return VeinAfter(ms, Held<void>::call, hold(new Held<void>(std::move(fn))).Get()); }
-Timer every(uint32_t ms, std::function<void()> fn) { return VeinEvery(ms, Held<void>::call, hold(new Held<void>(std::move(fn))).Get()); }
 void cancel(Timer t) { VeinCancel(t); }
 void wakeFrames() { VeinWakeFrames(); }
 Ticket frames(std::function<bool(double)> tick) { return VeinFrames(Held<bool, double>::call, hold(new Held<bool, double>(std::move(tick))).Get()); }
-void stopFrames(Ticket t) { VeinStopFrames(t); }
 
 std::wstring wide(std::string_view s) {
     if (s.empty()) return {};
