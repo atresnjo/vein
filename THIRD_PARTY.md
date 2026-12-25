@@ -36,7 +36,7 @@ They were translated and changed: to Blood, and for the Windows host to C++. The
 `vein/motion.blood`, `plot/flow.blood`, `plot/tree.blood`, `base/md_stream.blood`, `base/diff.blood`,
 `base/diff_patch.blood`, `base/code_edit.blood`, `base/code_text.blood`, `base/languages.blood`, `base/syntax.blood`,
 `base/grid.blood`, `base/color.blood`, `base/pagination.blood`, `base/emoji.blood`, `base/rich_history.blood`,
-`base/rich_step.blood`, `base/rich_schema.blood`, `base/rich_rules.blood`, `host/win/core/window.cpp`, `host/win/core/paint.cpp`, `host/win/core/window.blood`, `host/win/core/paint.blood`,
+`base/rich_step.blood`, `base/rich_schema.blood`, `base/rich_rules.blood`, `host/win/core/window.cpp`, `host/win/core/window.blood`, `host/win/core/paint.blood`,
 `host/win/drop/board.blood`, `host/win/drop/carry.blood`, `host/win/drop/drop.blood`, `host/win/drop/formats.blood`, `host/win/desktop/app.cpp`,
 `host/win/draw/art.blood`, `host/win/draw/conic.blood`, `host/win/draw/gradient.blood`,
 `host/win/draw/trace.blood`, `host/win/desktop/status.cpp`, `host/win/term/launch.blood`,

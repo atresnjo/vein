@@ -154,24 +154,15 @@ void VeinNodeSetLit(Node *n, VeinColor words, VeinColor on) { auto &l = n->ensur
 bool VeinDeveloping() { return developing(); }
 bool VeinScripted() { return scripted(); }
 
-// ---- Colors and devices
+// ---- Colors. The devices are draw.blood's
 
 uint32_t VeinArgb(VeinColor c) { return argb(c); }
 uint32_t VeinArgbIn(VeinColor c, bool dark) { return argb(c, dark); }
 D2D1_COLOR_F VeinColorNow(VeinColor c) { return color(c); }
-const Gfx *VeinGfx() { return &gfx(); }
 
-// ---- Drawing
+// ---- Drawing. Layers, clips, pictures and the brush are draw.blood's
 
-void VeinEnterLayer(Draw *d, const D2D1_LAYER_PARAMETERS1 *layer) { enter(*d, *layer); }
-void VeinEnterClip(Draw *d, const D2D1_RECT_F *clip) { enter(*d, *clip); }
-void VeinLeave(Draw *d) { leave(*d); }
-void VeinOutside(Draw *d, void (*f)(IUnknown *), IUnknown *data) { outside(*d, [&] { f(data); }); }
-bool VeinPunch(Draw *d, Node *n) { return punch(*d, *n); }
-ID2D1SolidColorBrush *VeinBrush(const D2D1_COLOR_F *c) { return brush(*c); }
-ID2D1Image *VeinPicture(Node *n) { return picture(*n).Detach(); }
 ID2D1Geometry *VeinShape(const Rect *r, const Corners *corners, bool smooth) { return shape(*r, corners->of, smooth).Detach(); }
-void VeinDrawForPaper(ID2D1DeviceContext *dc, Window *w) { drawForPaper(dc, *w); }
 bool VeinTint(const Node *n, VeinColor *out) { return tint(n, *out); }
 
 // ---- Nodes

@@ -17,7 +17,6 @@ extern "C" {
 void VeinSayPlainly(const char *text, uint64_t length) { sayPlainly(std::string(view(text, length))); }
 Window *VeinMainWindow() { return mainWindow(); }
 bool VeinWindowShows(const Window *w) { Win *one = w ? winOf(w->hwnd()) : nullptr; return one && one->visible; }
-plain::Reader VeinWindowPicture(Window *w) { Win *one = w ? winOf(w->hwnd()) : nullptr; return lend(one ? picture(*one) : std::string()); }
 
 bool VeinScriptVerb(const uint8_t *words, uint64_t length) {
     Reader r{words, words + length};

@@ -59,9 +59,11 @@ struct Handling { Handling(); ~Handling(); };
 void whenIdle(std::function<void()> f);
 /// A node without a slot is no longer one that a `Ref` finds.
 void forgotten(const Node &n);
-/// A window is being drawn: what Blood hears waits until it is done.
-bool drawing();
-struct Drawing { Drawing(); ~Drawing(); };
+extern "C" {
+bool VeinDrawing();
+}
+/// A window is being drawn: what Blood hears waits until it is done. draw.blood counts them.
+inline bool drawing() { return VeinDrawing(); }
 /// Milliseconds since 1970, or VEIN_NOW_MS.
 uint64_t nowMs();
 int32_t zoneMinutes();
@@ -71,13 +73,10 @@ int32_t zoneMinutes();
 }
 extern "C" {
 void VeinScriptStart(const uint8_t *path, uint64_t length);
-void VeinScriptCanvas();
 void VeinScriptFrame();
 }
 namespace vein {
 inline void startScript(const std::string &path) { VeinScriptStart(reinterpret_cast<const uint8_t *>(path.data()), path.size()); }
-/// Counted for its `stats`.
-inline void canvasDrawn() { VeinScriptCanvas(); }
 inline void frameShown() { VeinScriptFrame(); }
 
 // ---- node.cpp
@@ -106,90 +105,62 @@ struct Ring { float width = 0; VeinColor color{}; uint32_t line = 0; float gap =
 struct Shown { D2D1_COLOR_F bg, border; float width, opacity, scale; Ring ring; };
 Shown shown(Node &n);
 
-// ---- draw.cpp
+// ---- draw.blood; host.h's functions for devices and drawing are in flat_draw.cpp
 
-void startDevices();
-/// Something said the device is gone: makes all of them again, and has every window draw.
-void lostDevice(HRESULT why);
-inline bool isLost(HRESULT hr) { return hr == DXGI_ERROR_DEVICE_REMOVED || hr == DXGI_ERROR_DEVICE_RESET || hr == D2DERR_RECREATE_TARGET || hr == DXGI_ERROR_DRIVER_INTERNAL_ERROR; }
-void drawTree(Draw &d, Node &root, Rect visible);
-/// The box around `r` once `m` moved it, and what two have in common.
-Rect boxOf(const Matrix &m, Rect r);
-Rect overlap(Rect a, Rect b);
-inline bool straight(const Matrix &m) { return m._12 == 0 && m._21 == 0; }
-/// How a node is drawn now, `around` being the points it lies in: its own opacity and points, and how far it goes outside.
-struct Stand { Shown shown; float own; Matrix at; float reach; };
-/// False when neither it nor anything in it is drawn. `alone`: without its place and opacity.
-bool stand(Node &n, const Matrix &around, bool alone, Stand &out);
-/// What the window shows, as a PNG, without the visuals of other devices.
-std::string picture(Win &w);
+extern "C" {
+void VeinStartDevices();
+}
+inline void startDevices() { VeinStartDevices(); }
 
-// ---- paint.cpp
+// ---- paint.blood
 
-struct Composed;
-/// Draws what a window shows into sheets that DirectComposition puts together with the visuals of other devices.
+}
+extern "C" {
+/// A window's painter, which the caller releases.
+IUnknown *VeinPaintMake(vein::Window *w);
+void VeinPaintAll(IUnknown *p);
+void VeinPaintTouch(IUnknown *p, vein::Node *n);
+void VeinPaintStain(IUnknown *p, float x, float y, float w, float h);
+void VeinPaintLeft(IUnknown *p, vein::Node *n);
+bool VeinPaintDraw(IUnknown *p);
+void VeinPaintRest(IUnknown *p);
+void VeinPaintMoved(IUnknown *p);
+void VeinPaintDrop(IUnknown *p);
+/// Lent, as `Window::layer` is.
+IDCompositionVisual *VeinPaintAbove(IUnknown *p);
+/// `n` leaves for good: the window that has its visual lets go of that. And `n` is destroyed: no window knows it from here on.
+void VeinPaintGone(vein::Node *n);
+void VeinPaintEnds(vein::Node *n);
+}
+namespace vein {
+/// Draws what a window shows into sheets that DirectComposition puts together with the visuals of other devices. paint.blood
+/// does it; this is what the window holds of it.
 class Painter {
 public:
-    explicit Painter(Win &w);
-    ~Painter();
+    explicit Painter(Window &w) { code.Attach(VeinPaintMake(&w)); }
+    Painter(const Painter &) = delete;
+    Painter &operator=(const Painter &) = delete;
     /// All of it draws again; a node with all in it; what lies there, in points of the window.
-    void all();
-    void touch(Node &n);
-    void stain(Rect r);
+    void all() { VeinPaintAll(code.Get()); }
+    void touch(Node &n) { VeinPaintTouch(code.Get(), &n); }
+    void stain(Rect r) { VeinPaintStain(code.Get(), r.x, r.y, r.w, r.h); }
     /// `n` goes out of the window with all in it: what lies there draws again.
-    void left(Node &n);
+    void left(Node &n) { VeinPaintLeft(code.Get(), &n); }
     /// Draws and shows what changed. False when that was nothing, or it could not.
-    bool draw();
+    bool draw() { return VeinPaintDraw(code.Get()); }
     /// It does not show now.
-    void rest();
+    void rest() { VeinPaintRest(code.Get()); }
     /// The window is somewhere else on the screen, which its visuals may need to know.
-    void moved();
-    void drop();
-    void forget(Node &n);
-    IDCompositionVisual *above() const { return over.Get(); }
+    void moved() { VeinPaintMoved(code.Get()); }
+    void drop() { VeinPaintDrop(code.Get()); }
+    IDCompositionVisual *above() const { return VeinPaintAbove(code.Get()); }
     bool wantsGlass = false; // a node in it shows the system's backdrop
-    int failures = 0;        // frames in a row that did not come out
 
 private:
-    struct Survey;
-    /// The first has the window's color or is clear, those over it are clear. `layer` has the visuals that lie on it.
-    struct Sheet {
-        Com<IDCompositionVisual> picture, layer;
-        Com<IDXGISwapChain1> chain;
-        Com<ID2D1Bitmap1> bitmap;
-        std::vector<IDCompositionVisual *> has;
-    };
-    struct Reader { Node *node; Rect from; };
-    bool surroundings(const Node &n, Matrix &at, Rect &visible, float &opacity);
-    Rect mark(Node &n, const Matrix &around, Rect visible);
-    void placeVisuals();
-    void roundOff(Node &n, Composed &c);
-    void arrange();
-    void stack();
-    void tellVisuals();
-    bool ready();
-    HRESULT surface(Sheet &s);
-    bool failed(HRESULT hr, const char *what);
-    std::vector<RECT> pixelsOf(std::vector<Rect> parts);
-    bool drawSheet(size_t i, const std::vector<RECT> &parts, bool everything);
-
-    Win &win;
-    // What asked since the last frame, and what that one changed: all, or places in the window's points.
-    std::vector<Node *> touched;
-    std::vector<Rect> stains, earlier;
-    bool whole = true, earlierWhole = true;
-    std::vector<Reader> readers;          // what draws from what is below it, and from where
-    std::vector<Node *> visuals;          // nodes with one
-    std::vector<std::vector<Node *>> order; // those that show, by sheet
-    std::vector<Ref> news;                // whose placement is another
-    Com<IDCompositionTarget> composition;
-    Com<IDCompositionVisual> root, over;
-    std::vector<Sheet> sheets;
-    size_t used = 1, stacked = 0;         // sheets that are drawn, and that are in the window
-    SIZE has{};
-    float dots = 0;
-    uint32_t generation = 0;
+    Com<IUnknown> code;
 };
+/// `n` leaves for good: what its window keeps of a visual of its goes now, not when it is destroyed.
+inline void paintGone(Node &n) { if (n.last.known) VeinPaintGone(&n); }
 
 // ---- crash.cpp
 
