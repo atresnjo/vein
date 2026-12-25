@@ -11,8 +11,6 @@ extern "C" {
 /// Writes to where the log goes, without its "vein: ".
 void VeinSayPlainly(const char *text, uint64_t length);
 bool VeinQuitting();
-/// The app's first window, null before it is there.
-Window *VeinMainWindow();
 
 // ---- loop.blood
 
@@ -31,12 +29,6 @@ uint64_t VeinCodeNow();
 uint64_t VeinCodeWork(uint64_t code, const uint8_t *said, uint64_t length);
 /// Events are heard again after a trap, so what they name has to stay.
 bool VeinCodeKept();
-
-// ---- app.blood
-
-/// Draws every window again, when the app chose to look light or dark; and their title bars follow.
-void VeinRedrawAll();
-void VeinTitleBarsFollow();
 
 // ---- draw.blood
 
