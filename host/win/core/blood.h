@@ -7,12 +7,13 @@
 namespace vein {
 extern "C" {
 
+// ---- main.blood and time.blood
+
+/// Runs each `VEIN_LOAD`.
+void VeinLoads();
+
 // ---- monitor.blood
 
-/// Of the environment, UTF-8; empty when there is none.
-plain::Reader VeinVariable(const char *name, uint64_t length);
-/// How many nodes there are.
-uint64_t VeinNodeCount();
 /// For the performance monitor: what the Task Manager shows as the app's memory, and the screen's refreshes a second, 0
 /// unknown. C++ until Blood can have the structs: DWM_TIMING_INFO is packed, and PROCESS_MEMORY_COUNTERS_EX2 goes where the
 /// smaller PROCESS_MEMORY_COUNTERS is declared.
@@ -26,14 +27,41 @@ void VeinSayPlainly(const char *text, uint64_t length);
 bool VeinQuitting();
 /// Whether a window of the core's was shown, even when it is minimized now.
 bool VeinWindowShows(const Window *w);
-/// Does the verb of a script that was registered with `onVerb` or `host.on_verb`; false when none has that name. `words` is a
-/// list, the verb first.
-bool VeinScriptVerb(const uint8_t *words, uint64_t length);
 /// How words look at a place, as `script.blood` reads it.
 plain::Reader VeinWordsType(access::Words *w, uint32_t at);
 
-// ---- work.blood
+// ---- loop.blood. First what it asks of the C++
 
+/// The end of any node; `VeinNodeNew` is below, for windows.
+void VeinNodeDelete(Node *n);
+/// `Node::children`: one in at a place, one out, and all of them anew.
+void VeinNodePutChild(Node *n, uint32_t at, Node *child);
+void VeinNodeTakeChild(Node *n, Node *child);
+void VeinNodeSetChildren(Node *n, const uint64_t *all, uint64_t count);
+/// Tells what the parts keep on a node that it leaves.
+void VeinExtrasGone(Node *n);
+
+// And what others ask of it.
+
+/// A node without a slot that is destroyed is found no more.
+void VeinNodeForgotten(const Node *n);
+/// `f` with its data, once nothing is under way that may still be at work with what it ends.
+void VeinWhenIdle(void (*f)(IUnknown *data), IUnknown *data);
+/// As those in ../blood.h, for C++: `data` comes last, and stays.
+void VeinOnFacetHeld(uint32_t id, void (*f)(uint32_t slot, Node *n, plain::Reader bytes, void *data), void *data);
+void VeinOnKindHeld(uint32_t kind, Node *(*make)(uint32_t slot, uint32_t parent, void *data), void *data);
+void VeinOnCallHeld(const char *name, uint64_t length, void (*f)(uint32_t request, plain::Reader args, void *data), void *data);
+void VeinOnSourceHeld(const char *name, uint64_t length, IUnknown *(*start)(uint32_t slot, plain::Reader args, void *data), void (*stop)(IUnknown *data), void *data);
+/// `make` and `size` get the same `data`; `size` may be null. `words` is a list, the verb first.
+void VeinOnNativeHeld(const char *name, uint64_t length, Node *(*make)(void *data), plain::Size (*size)(plain::Reader args, float maxW, void *data), void *data);
+void VeinOnVerbHeld(const char *name, uint64_t length, void (*f)(plain::Reader words, void *data), void *data);
+/// Does the verb of a script that was registered with `onVerb` or `host.on_verb`; false when none has that name. `words` is a list, the verb first.
+bool VeinScriptVerb(const uint8_t *words, uint64_t length);
+/// `vein dev` puts itself between the host and the app's code, which without it is called as it is. `send` and `take` answer ~0 when the
+/// app cannot go on. `now` is the code that knows a job which is asked for now, and `work` that code at work with one, on any thread: what
+/// it made, or ~0 for nothing. `kept`: events are heard again after a trap, so what they name has to stay.
+void VeinUseCode(uint64_t (*open)(), uint64_t (*send)(uint64_t app, uint64_t events, uint64_t length), uint64_t (*take)(uint64_t app, uint64_t out, uint64_t length), uint64_t (*now)(),
+                 uint64_t (*work)(uint64_t code, uint64_t said, uint64_t length), bool kept);
 /// The app's code that knows a job which is asked for now, and that code at work with one, on any thread: what it made, or
 /// ~0 for nothing. `vein dev` puts itself in between. A trap in the app's code is seen to in there.
 uint64_t VeinCodeNow();
@@ -114,17 +142,6 @@ Node *VeinNodeNew();
 /// Moves `n`, which is among its parent's children, to just before `before` there; to the end for null. C++ for as long as the
 /// children of a node are.
 void VeinNodePutBefore(Node *n, Node *before);
-/// A message of a window is handled from the one to the other: `Handling` of core.h.
-void VeinHandlingBegin();
-void VeinHandlingEnd();
-/// Calls `f(data)` once nothing that is under way can still use what it takes away: `whenIdle` of core.h.
-void VeinWhenIdle(void (*f)(IUnknown *data), IUnknown *data);
-/// `maybeQuit` and `quitNow` of main.cpp.
-void VeinMaybeQuit();
-void VeinQuitNow();
-/// Milliseconds since 1970, or VEIN_NOW_MS; the minutes east of UTC. loop.cpp's.
-uint64_t VeinNowMs();
-int32_t VeinZoneMinutes();
 /// Whether anybody answers WM_GETOBJECT. Where nobody does, Windows does.
 bool VeinObjectHeard();
 

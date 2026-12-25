@@ -84,15 +84,6 @@ pub fn owner() -> win.HWND needs { host.win.All, std.Unsafe } {
     let w = host.win.core.window.front()
     if w.raw != 0 && win.IsWindowVisible(w.hwnd()) != 0 { w.hwnd() } else { win.HWND { raw: 0 } }
 }
-/// `owner` of system.h.
-@export("VeinDialogOwner") pub fn c_owner() -> u64 { provide { std.Unsafe } { provide { host.win.All } { owner().raw } } }
-
-// ---- Mail, for the C++ that still sends it (overlay/flat.cpp): `mail` of system.h
-
-@export("VeinMail") pub fn c_mail(name: u64, n: u64, body: u64, size: u64) {
-    provide { std.Unsafe } { provide { host.win.All } { mail(text_at(name, n), win.bytes_at(body, size)[..]) } }
-}
-fn text_at(at: u64, n: u64) -> str needs { host.win.All, std.Unsafe } { std.text.from_utf8_lossy(win.bytes_at(at, n)[..]) }
 
 // ---- What Windows says of the app and of errors. Any thread
 
@@ -162,7 +153,7 @@ pub fn unique_name() -> str needs { host.win.All, std.Unsafe } {
 // ---- A line of work
 
 /// A line of work off the UI thread: jobs run one after the other, in the order given, apart from other queues and the disk's. The
-/// app waits for it at exit (host.at_end), as sys::Queue did. The same name gives the same queue. Any thread.
+/// app waits for it at exit (host.at_end). The same name gives the same queue. Any thread.
 @derive(Copy) pub struct Queue { priv key: u64 }
 pub fn queue(name: str) -> Queue { Queue { key: win.key(name) } }
 
@@ -239,4 +230,76 @@ fn ends() needs { host.win.All, std.Unsafe } {
 fn finish_all() needs { host.win.All, std.Unsafe } {
     let keys = LINING.with({ => LINES.get().keys() })
     for key in keys { Queue { key }.finish() }
+}
+
+// ---- Work on a thread of the pool, in no order
+
+/// Runs `f` with `state` on a thread of Windows' pool with COM there (MTA), which may wait long. Any thread.
+@inline pub fn aside<T: std.Copy>(move state: T, f: (T) -> ()) needs { host.win.All, std.Unsafe } {
+    let code = win.Code.LPTHREAD_START_ROUTINE({ box => { f(win.unboxed<T>(win.IUnknown { raw: box })); win.let_loose(box); 0 } })
+    pooled(Job { code, box: win.boxed(move state).give() })
+}
+fn pooled(job: Job) needs { host.win.All, std.Unsafe } {
+    let held = win.boxed(job).give()
+    if win.Rt.TrySubmitThreadpoolCallback({ i, at => pool_ran(i, at) }, held, 0) == 0 { pool_ran(0, held) }
+}
+fn pool_ran(instance: u64, held: u64) needs { host.win.All, std.Unsafe } {
+    if instance != 0 { let _ = win.CallbackMayRunLong(instance) }
+    let job = win.unboxed<Job>(win.IUnknown { raw: held })
+    win.let_loose(held)
+    let com = win.CoInitializeEx(0, win.COINIT_MULTITHREADED | win.COINIT_DISABLE_OLE1DDE)
+    win.Rt.run(job.code, job.box)
+    if com >= 0 { win.CoUninitialize() }
+}
+/// The app waits for the queues at its end from here on, before what is registered for its end after this. From `load`.
+pub fn ready() needs { host.win.All, std.Unsafe } { ends() }
+
+// ---- The ear: a window nobody sees, which hears what Windows tells every window, and what is sent to this app
+
+/// Those who hear a message: `on_ear`'s code, which gets the address of a `Heard`.
+@derive(Copy) struct Hearing { all: win.List<u64> }
+/// Who hears what, by the message. On the UI thread.
+const EARS: win.Fixed<win.Table<Hearing>> = win.fixed("host.win.system.common.ears")
+const EAR: win.Fixed<u64> = win.fixed("host.win.system.common.ear")
+/// A message as one who hears it gets it, and what it answers.
+@derive(Copy) pub struct Heard { pub wp: u64, pub lp: i64, pub result: i64, pub answered: bool }
+
+/// The ear, made the first time. On the UI thread. Not a window for messages alone: that kind does not hear what Windows tells
+/// all of them.
+pub fn ear() -> win.HWND needs { host.win.All, std.Unsafe } {
+    let made = EAR.get()
+    if made != 0 { return win.HWND { raw: made } }
+    let app = win.HINSTANCE { raw: win.GetModuleHandleW(win.no_text()).raw }
+    let name = win.wide("VeinEar")
+    defer name.release()
+    let _ = win.RegisterClassExW(win.WNDCLASSEXW { cbSize: win.size_WNDCLASSEXW, lpfnWndProc: win.Code.WNDPROC({ w, m, a, b => heard(w, m, a, b) }), hInstance: app, lpszClassName: name.at() })
+    let h = win.CreateWindowExW(win.WS_EX_TOOLWINDOW, win.w("VeinEar"), win.w(""), win.WS_POPUP, 0, 0, 0, 0, win.HWND { raw: 0 }, win.HMENU { raw: 0 }, app, 0)
+    EAR.set(h.raw)
+    h
+}
+/// `f` hears `message` when it reaches the ear: several may hear one, and the last that answers true says what `result` is.
+/// On the UI thread.
+@inline pub fn on_ear(message: u32, f: (u64, i64, mut i64) -> bool) needs { host.win.All, std.Unsafe } {
+    hear(message, win.Code.LPTHREAD_START_ROUTINE({ at => { let h = win.get_at<Heard>(at); let r = h.result; if f(h.wp, h.lp, mut r) { win.set_at(at, Heard { wp: h.wp, lp: h.lp, result: r, answered: true }) }; 0 } }))
+}
+fn hear(message: u32, code: u64) needs { host.win.All, std.Unsafe } {
+    let key = message.to_u64()
+    let h = EARS.get().get(key) ?? Hearing { all: win.List.new() }
+    h.all.push(code)
+    EARS.edit({ mut t => t.set(key, h) })
+}
+fn heard(w: win.HWND, message: u32, a: u64, b: i64) -> i64 needs { host.win.All, std.Unsafe } {
+    let .Some(h) = EARS.get().get(message.to_u64()) else { return win.DefWindowProcW(w, message, a, b) }
+    // Those who begin to listen while it is heard wait for the next.
+    let all: Vec<u64> = []
+    for i in 0..h.all.len() { all.push(h.all.get(i)) }
+    let said: Option<i64> = .None
+    for code in all {
+        let one = win.cell(Heard { wp: a, lp: b, result: 0, answered: false })
+        win.Rt.run(code, one.at())
+        let told = one.get()
+        one.release()
+        if told.answered { said = .Some(told.result) }
+    }
+    said ?? win.DefWindowProcW(w, message, a, b)
 }
