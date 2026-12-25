@@ -347,19 +347,22 @@ static float ascent(float size, uint32_t weight, bool mono) {
     return set(read(t, Style()), NO_END, NO_END).baseline();
 }
 
+/// field.blood: its facet 10 or 616 changed, which a field or an area sets its words with. Any node may be told.
+extern "C" void VeinFieldRestyled(Node *n);
+
 VEIN_LOAD {
     onKind(K_TEXT, [](uint32_t, uint32_t) -> Node * { return new TextNode; });
     onFacet(10, [](uint32_t, Node *n, Reader r) {
         if (!n) return;
         if (r.has()) n->ensure<Type>().bytes.assign(reinterpret_cast<const char *>(r.at), size_t(r.end - r.at)); else n->drop<Type>();
         if (auto *t = textOf(n)) { t->stale(true); textsChanged(); }
-        if (auto *t = dynamic_cast<Restyled *>(n)) t->restyled();
+        if (auto *t = dynamic_cast<Restyled *>(n)) t->restyled(); else VeinFieldRestyled(n);
     });
     onFacet(616, [](uint32_t, Node *n, Reader r) {
         if (!n) return;
         if (r.has()) { auto &p = n->ensure<Pad>(); p.l = r.f32(); p.t = r.f32(); p.r = r.f32(); p.b = r.f32(); } else n->drop<Pad>();
         if (auto *t = textOf(n)) t->stale(false);
-        if (auto *t = dynamic_cast<Restyled *>(n)) t->restyled();
+        if (auto *t = dynamic_cast<Restyled *>(n)) t->restyled(); else VeinFieldRestyled(n);
     });
     onFacet(170, [](uint32_t, Node *n, Reader r) {
         if (!n) return;
