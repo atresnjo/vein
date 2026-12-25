@@ -164,13 +164,18 @@ std::string label(const Node &n);
 using Paint = std::function<void(Draw &d, Reader ops, Size size, bool dark)>;
 void onPaint(Paint paint);
 
-// ---- Symbols
+// ---- Symbols: symbol.blood
 
+extern "C" bool VeinHasSymbol(const char *name, uint64_t length);
+extern "C" float VeinSymbolSide(float size);
+extern "C" void VeinDrawSymbol(Draw *d, const char *name, uint64_t length, const Rect *box, float size, uint32_t weight, const D2D1_COLOR_F *ink, bool mirrored);
 /// Whether there is one of that name (SF Symbols' names: "chevron.right", "folder.badge.plus").
-bool hasSymbol(std::string_view name);
+inline bool hasSymbol(std::string_view name) { return VeinHasSymbol(name.data(), name.size()); }
 /// How large a symbol is with letters of `size` points around it, a weight as in fonts (400 regular), at 0, 0.
-Size symbolSize(std::string_view name, float size, uint32_t weight = 400);
+inline Size symbolSize(std::string_view, float size, uint32_t = 400) { const float side = VeinSymbolSide(size); return {side, side}; }
 /// Draws it in the middle of `box`, turned around when `mirrored` and the symbol has a direction to read in.
-void drawSymbol(Draw &d, std::string_view name, Rect box, float size, uint32_t weight, D2D1_COLOR_F ink, bool mirrored = false);
+inline void drawSymbol(Draw &d, std::string_view name, Rect box, float size, uint32_t weight, D2D1_COLOR_F ink, bool mirrored = false) {
+    VeinDrawSymbol(&d, name.data(), name.size(), &box, size, weight, &ink, mirrored);
+}
 
 }
