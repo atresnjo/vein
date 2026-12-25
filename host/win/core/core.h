@@ -191,12 +191,22 @@ void startCrashReports();
 /// The app is about to end by itself, for this reason: leaves one as well.
 void reportCrash(const char *why);
 
-// ---- monitor.cpp
+// ---- monitor.blood
 
+extern "C" {
+bool VeinMonitorBegin(bool loop);
+void VeinMonitorEnd();
+void VeinMonitorDrew(Window *w);
+}
 /// The main thread is at work for as long as this lives, for the performance monitor. `loop`: called by a message loop.
-struct Working { explicit Working(bool loop = false); ~Working(); bool mine = false; };
+struct Working {
+    explicit Working(bool loop = false) : mine(VeinMonitorBegin(loop)) {}
+    ~Working() { if (mine) VeinMonitorEnd(); }
+    Working(const Working &) = delete;
+    bool mine = false;
+};
 /// Something new shows in it.
-void windowDrew(Window &w);
+inline void windowDrew(Window &w) { frameShown(); VeinMonitorDrew(&w); }
 
 // ---- window.cpp
 
