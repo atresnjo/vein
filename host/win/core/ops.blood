@@ -1,0 +1,256 @@
+/// The conversation with Blood as bytes: events framed as vein/runtime.blood reads them, which events are told at all,
+/// the operations read from a batch as Blood's `put_*` wrote them, and the order of a node's children after operation 3.
+/// Applying an operation to the nodes stays with the caller.
+namespace host.win.core.ops
+
+pub const EV_REPLY: u32 = 8
+pub const EV_ENV: u32 = 14
+/// Slots from here on are the host's own: of nodes Blood removed that are on their way out, and of those it made itself.
+pub const OWN: u32 = 0xF000_0000
+
+// ---- Events
+
+fn header(mut b: std.bytes.Bytes, kind: u32, slot: u32, a: f32, c: f32, length: u64) {
+    b.push_u32_le(kind)
+    b.push_u32_le(slot)
+    b.push_u32_le(a.to_bits())
+    b.push_u32_le(c.to_bits())
+    b.push_u32_le(length.to_u32())
+}
+/// An event's bytes: kind, slot, two numbers, the body's length, the body, padding to four. The first of a batch comes
+/// after the time, an `EV_ENV` of 12 bytes that says when its events came and draws nothing.
+pub fn event(first: bool, ms: u64, zone: i32, kind: u32, slot: u32, a: f32, c: f32, body: [u8]) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.new()
+    if first {
+        header(mut b, EV_ENV, 1, 0.0, 0.0, 12)
+        b.push_u64_le(ms)
+        b.push_u32_le(zone.to_u32())
+    }
+    header(mut b, kind, slot, a, c, body.len())
+    b.push_bytes(body)
+    while b.len() % 4 != 0 { b.push_byte(0) }
+    b
+}
+/// Whether an event is told: not before the app is open or once it ends, not for a slot of the host's own but for an
+/// answer, and not from the node that leaves now (`going`, 0 for none) but for an answer or the environment.
+pub fn heard(kind: u32, slot: u32, open: bool, ending: bool, going: u32) -> bool {
+    if !open || ending || (slot >= OWN && kind != EV_REPLY) { return false }
+    !(going != 0 && slot == going && kind != EV_REPLY && kind != EV_ENV)
+}
+/// The slot of the host's own after `last`, which begins as `OWN`; after the last there is, `OWN` again.
+pub fn own_slot(last: u32) -> u32 { if last == 0xFFFF_FFFF { OWN } else { last + 1 } }
+/// A component's natural size as `vein_host_measure_native` answers: whole points, no wider than `max_w`.
+pub fn measured(w: f32, h: f32, max_w: f32) -> u64 {
+    let x = std.num.min(w.to_f64().ceil().to_f32(), max_w)
+    x.to_bits().to_u64() << 32 | h.to_f64().ceil().to_f32().to_bits().to_u64()
+}
+
+// ---- Reading
+
+/// Where some bytes of a batch are: a string, or a blob.
+@derive(Copy) pub struct Span { pub at: u64 = 0, pub length: u64 = 0 }
+pub fn Span.of(s: Span, b: [u8]) -> [u8] { b[s.at..s.at + s.length] }
+/// Reads fields in the order Blood's `put_*` wrote them. Past the end it reads zeros, and goes on counting.
+@derive(Copy) pub struct Reader { pub at: u64 = 0, pub end: u64 }
+pub fn reader(b: [u8]) -> Reader { Reader { at: 0, end: b.len() } }
+pub fn Reader.u32(mut r: Reader, b: [u8]) -> u32 {
+    let v: u32 = if r.at + 4 <= r.end { b[r.at].to_u32() | b[r.at + 1].to_u32() << 8 | b[r.at + 2].to_u32() << 16 | b[r.at + 3].to_u32() << 24 } else { 0 }
+    r.at += 4
+    v
+}
+pub fn Reader.flag(mut r: Reader, b: [u8]) -> bool { r.u32(b) != 0 }
+pub fn Reader.f32(mut r: Reader, b: [u8]) -> f32 { std.f32.from_bits(r.u32(b)) }
+pub fn Reader.color(mut r: Reader, b: [u8]) -> host.win.core.color.Color {
+    let light = r.u32(b)
+    host.win.core.color.Color { light, dark: r.u32(b) }
+}
+/// A string or a blob: its length, its bytes, padding to four. Empty when it would go past the end.
+pub fn Reader.str(mut r: Reader, b: [u8]) -> Span {
+    let n = r.u32(b).to_u64()
+    if r.at > r.end || n > r.end - r.at { return Span { at: std.num.min(r.at, r.end), length: 0 } }
+    let s = Span { at: r.at, length: n }
+    r.at += (n + 3) / 4 * 4
+    s
+}
+/// A place or a size: what is not finite is 0.
+fn place(mut r: Reader, b: [u8]) -> f32 { let f = r.f32(b); if f.to_f64().is_finite() { f } else { 0.0 } }
+fn texts(mut r: Reader, b: [u8]) -> Vec<Span> {
+    let all: Vec<Span> = []
+    let n = r.u32(b)
+    while n > 0 && r.at < r.end { all.push(r.str(b)); n -= 1 }
+    all
+}
+
+/// What `VeinPaint` has: 40 bytes.
+@derive(Copy) pub struct Paint {
+    pub bg: host.win.core.color.Color = host.win.core.color.Color {}, pub hover: host.win.core.color.Color = host.win.core.color.Color {}, pub border: host.win.core.color.Color = host.win.core.color.Color {},
+    pub border_width: f32 = 0.0, pub radius: f32 = 0.0, pub opacity: f32 = 0.0, pub flags: u32 = 0,
+}
+/// What `VeinText` has, but for the slot.
+@derive(Copy) pub struct Text { pub size: f32, pub weight: u32, pub mono: u32, pub fg: host.win.core.color.Color, pub align: u32, pub lines: u32, pub text: Span, pub data: Span }
+
+/// An operation: 1 to 13 change nodes, 20 and on ask for something.
+pub enum Op {
+    Create { slot: u32, kind: u32, parent: u32 },
+    Remove { slot: u32 },
+    Order { slot: u32, children: Vec<u32> },
+    Frame { slot: u32, moves: bool, x: f32, y: f32, w: f32, h: f32 },
+    Paint { slot: u32, paint: Paint },
+    Text { slot: u32, text: Text },
+    Value { slot: u32, value: u32, off: bool },
+    Content { slot: u32, w: f32, h: f32 },
+    /// A facet that is there: its bytes may be empty.
+    Facet { slot: u32, id: u32, bytes: Span },
+    /// A facet the node lost.
+    FacetGone { slot: u32, id: u32 },
+    Native { slot: u32, parent: u32, name: Span, args: Span },
+    Args { slot: u32, args: Span },
+    Listen { slot: u32, name: Span, args: Span },
+    Exec { request: u32, args: Vec<Span>, input: Span },
+    Load { request: u32, name: Span },
+    Save { name: Span, data: Span },
+    Sleep { request: u32, ms: u32 },
+    Haptic,
+    PickFolder { request: u32 },
+    Copy { text: Span },
+    Open { what: Span },
+    Focus { slot: u32 },
+    Reveal { slot: u32, y: f32 },
+    Title { text: Span },
+    ScrollTo { slot: u32, y: f32 },
+    Watch { paths: Vec<Span> },
+    SetEnv { name: Span, value: Span },
+    Call { request: u32, name: Span, args: Span },
+    /// One there is not: the app cannot go on.
+    Unknown { op: u32 },
+}
+/// The next operation of a batch.
+pub fn next(mut r: Reader, b: [u8]) -> Op {
+    let op = r.u32(b)
+    if op >= 14 { return ask(op, mut r, b) }
+    let slot = r.u32(b)
+    match op {
+        1 => { let kind = r.u32(b); .Create { slot, kind, parent: r.u32(b) } }
+        2 => .Remove { slot },
+        3 => {
+            let children: Vec<u32> = []
+            for _ in 0..r.u32(b) { children.push(r.u32(b)) }
+            .Order { slot, children }
+        }
+        4 => {
+            let moves = r.flag(b)
+            let x = place(mut r, b)
+            let y = place(mut r, b)
+            let w = place(mut r, b)
+            .Frame { slot, moves, x, y, w, h: place(mut r, b) }
+        }
+        5 => {
+            // As a whole, or nothing of it when it is cut short.
+            let whole = r.at + 40 <= r.end
+            let p = Paint {}
+            if whole { p = Paint { bg: r.color(b), hover: r.color(b), border: r.color(b), border_width: r.f32(b), radius: r.f32(b), opacity: r.f32(b), flags: r.u32(b) } }
+            else { r.at += 40 }
+            .Paint { slot, paint: p }
+        }
+        6 => {
+            let size = r.f32(b)
+            let weight = r.u32(b)
+            let mono = r.u32(b)
+            let fg = r.color(b)
+            let align = r.u32(b)
+            let lines = r.u32(b)
+            let text = r.str(b)
+            .Text { slot, text: Text { size, weight, mono, fg, align, lines, text, data: r.str(b) } }
+        }
+        7 => { let value = r.u32(b); .Value { slot, value, off: r.flag(b) } }
+        8 => { let w = place(mut r, b); .Content { slot, w, h: place(mut r, b) } }
+        9 => { let id = r.u32(b); .Facet { slot, id, bytes: r.str(b) } }
+        10 => .FacetGone { slot, id: r.u32(b) },
+        11 => { let parent = r.u32(b); let name = r.str(b); .Native { slot, parent, name, args: r.str(b) } }
+        12 => .Args { slot, args: r.str(b) },
+        13 => { let name = r.str(b); .Listen { slot, name, args: r.str(b) } }
+        _ => .Unknown { op },
+    }
+}
+fn ask(op: u32, mut r: Reader, b: [u8]) -> Op {
+    match op {
+        20 => { let request = r.u32(b); let args = texts(mut r, b); .Exec { request, args, input: r.str(b) } }
+        21 => { let request = r.u32(b); .Load { request, name: r.str(b) } }
+        22 => { let name = r.str(b); .Save { name, data: r.str(b) } }
+        23 => { let request = r.u32(b); .Sleep { request, ms: r.u32(b) } }
+        24 => { let _ = r.u32(b); .Haptic }
+        25 => .PickFolder { request: r.u32(b) },
+        26 => .Copy { text: r.str(b) },
+        27 => .Open { what: r.str(b) },
+        28 => { let slot = r.u32(b); let _ = r.u32(b); .Focus { slot } }
+        29 => { let slot = r.u32(b); .Reveal { slot, y: place(mut r, b) } }
+        30 => .Title { text: r.str(b) },
+        31 => { let slot = r.u32(b); .ScrollTo { slot, y: place(mut r, b) } }
+        32 => .Watch { paths: texts(mut r, b) },
+        33 => { let name = r.str(b); .SetEnv { name, value: r.str(b) } }
+        40 => { let request = r.u32(b); let name = r.str(b); .Call { request, name, args: r.str(b) } }
+        _ => .Unknown { op },
+    }
+}
+/// The file of `c.save` and `c.load`, in the app's data folder: the last part of the name Blood gave.
+pub fn stored(name: str) -> str {
+    let b = std.bytes.of_str(name)
+    let cut = b.len()
+    while cut > 0 && b[cut - 1] != 47 && b[cut - 1] != 92 { cut -= 1 }
+    name[cut..name.len()].clone()
+}
+
+// ---- The order of children
+
+/// A child as operation 3 finds it: whether it is on its way out, and whether it has a slot of Blood's (or one the host
+/// gave it to lie among those).
+@derive(Copy) pub struct Kid { pub id: u64, pub leaving: bool, pub slotted: bool }
+/// The children of a node after Blood listed `listed` in it, from the bottom up. What is listed and not in it yet comes
+/// in below what the host put there without a slot. What is on its way out keeps to the one it was above; what has no
+/// slot stays on top.
+pub fn order(kids: [Kid], listed: [u64]) -> Vec<u64> {
+    let all: Vec<Kid> = []
+    for k in kids { all.push(k) }
+    for id in listed {
+        if find(all.view_of(), id).is_some() { continue }
+        let at = all.len()
+        for i in 0..all.len() { if !all[i].slotted { at = i; break } }
+        // `at` is never past the end.
+        let one = Kid { id, leaving: false, slotted: true }
+        try { all.insert(at, one)? } catch { std.NotFound { .. } => all.push(one) }
+    }
+    // What leaves, and what is below it.
+    let stays: Vec<(Kid, u64, bool)> = []
+    let kept: Vec<Kid> = []
+    for i in 0..all.len() {
+        if all[i].leaving { stays.push((all[i], if i > 0 { all[i - 1].id } else { 0 }, i > 0)) } else { kept.push(all[i]) }
+    }
+    let now: Vec<Kid> = []
+    if listed.len() == kept.len() {
+        for id in listed { now.push(kid(kept.view_of(), id)) }
+    } else {
+        for k in kept { if !has(listed, k.id) { now.push(k) } }
+        for id in listed { now.push(kid(kept.view_of(), id)) }
+    }
+    for s in stays {
+        let (k, below, any) = s
+        let at: u64 = if !any { 0 } else { match find(now.view_of(), below) { .Some(i) => i + 1, .None => now.len() } }
+        try { now.insert(at, k)? } catch { std.NotFound { .. } => now.push(k) }
+    }
+    let out: Vec<u64> = []
+    for k in now { if k.slotted { out.push(k.id) } }
+    for k in now { if !k.slotted { out.push(k.id) } }
+    out
+}
+fn find(all: [Kid], id: u64) -> Option<u64> {
+    for i in 0..all.len() { if all[i].id == id { return .Some(i) } }
+    .None
+}
+fn has(all: [u64], id: u64) -> bool {
+    for one in all { if one == id { return true } }
+    false
+}
+fn kid(all: [Kid], id: u64) -> Kid {
+    for k in all { if k.id == id { return k } }
+    Kid { id, leaving: false, slotted: true }
+}
