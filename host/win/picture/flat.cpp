@@ -2,7 +2,6 @@
 // for drawing into a picture, and the clerk of web_win.blood. Each says what it waits for.
 #include "blood.h"
 #include "picture.h"
-#include "../system/system.h"
 #include <d2d1_1helper.h>
 
 using namespace vein;
@@ -16,12 +15,6 @@ void VeinPictureDrawFree(Draw *d) { delete d; }
 // Waits for desktop: `pics::drawn` in its C++.
 void VeinPicturePaint(Draw *d, const void *paint) {
     try { (*static_cast<const std::function<void(Draw &)> *>(paint))(*d); } catch (...) {}
-}
-
-// Waits for system: its queue in Blood.
-void VeinPicClerk(void (*f)(uint64_t data), uint64_t data) {
-    static auto &clerk = *new sys::Queue; // a queue of its own: what is kept waits for no other file work, nor holds it up
-    clerk.run([f, data] { f(data); });
 }
 
 // Wait for drop (board.blood, carry.blood) to call bits.blood. A `HeldPixels` is a bits object.
