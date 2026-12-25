@@ -68,18 +68,18 @@ Every `.cpp` in `host/win/*/` is compiled into the app. A file names the librari
 | `host/win/host.h` | the contract: nodes, drawing, input, registering, threads, the app |
 | `host/win/core/main.cpp` | `wWinMain`, the message loop, timers, `post`, the frame clock, the app's name and folders, the log |
 | `host/win/core/loop.cpp` | the conversation with Blood: events in, operations out; slots; what the parts registered |
-| `host/win/core/node.cpp`, `color.cpp`, `draw.cpp` | boxes, their looks and hit testing; colors; devices and drawing the tree |
+| `host/win/core/node.cpp`, `color.blood`, `draw.cpp` | boxes, their looks and hit testing; colors; devices and drawing the tree |
 | `host/win/core/paint.cpp` | what a window shows: which part is drawn again, and the sheets around visuals of other devices |
 | `host/win/core/window.cpp` | windows, their title bar, places, full screen, screens, the environment |
 | `host/win/core/pointer.cpp`, `focus.cpp`, `scroll.cpp` | the mouse; focus, keys and shortcuts; scroll views |
-| `host/win/core/app.cpp`, `work.cpp`, `script.blood` | appearance, languages, the app's life; `Cmds.work`; `VEIN_SCRIPT` and its verbs (`flat_script.cpp` keeps those that parts add with `onVerb`) |
+| `host/win/core/app.cpp`, `work.blood`, `script.blood` | appearance, languages, the app's life; `Cmds.work`; `VEIN_SCRIPT` and its verbs (`flat_script.cpp` keeps those that parts add with `onVerb`) |
 | `host/win/core/monitor.blood`, `crash.cpp` | the performance monitor and its panel; what is left of an app that crashed |
 | `host/win/core/core.h` | what these files share. Other folders use `host.h` alone |
 | `host/win/text/` | `layout.h`: setting a text in its room, measuring and drawing it; text nodes; fonts. `edit.h`: letters, selection, undo and keys of a text that is edited, without a look, done in `edit.blood` with `editor.blood` and `bounds.blood`; `sheet.h`: such a text as it is set, a paragraph at a time; `input.h`: input methods, whose store is `input.blood`; `field.h`: fields and areas, their menu; `select.h`: selecting text nobody types in, which `select.blood` does; `spell.h`: misspelled words |
 | `host/win/overlay/` | In Blood: `menu.blood`, the host's own menus, for every part that opens one; `overlay.blood`: what floats above a window; `words.blood`: Windows' words for menus and keys. `menu.h`, `overlay.h` and `words.h` are what C++ has of them |
 | `host/win/system/` | `system.h`: outcomes, file work off the main thread, states and mail, files and their places, one part for each thing that shows; `http.h`: requests, for every part that loads something; `dialogs.h`: the color and font panels, sharing and printing, for controls and menus |
 | `host/win/picture/` | `picture.h`: pictures by where they come from, pixels to files and back, drawing into a picture, symbols. `web.cpp`, `load.cpp`: downloads and what is kept; `decode.cpp`, `svg*.cpp`, `hash.blood`: files to pixels; `image.cpp`: the component; `symbol*.cpp`: symbols |
-| `host/win/draw/` | `draw.h`: paths, pens, gradients, recordings of what a node draws, words; `canvas.cpp`, `pictures.cpp`, `glyph.cpp`: canvases; `looks.h`: what decorates a box; `filter.cpp`: filters and backdrops; `hlsl.h`, `shader.h`: the apps' shaders; `effect.h`: shaders over nodes, windows, and what comes and goes; `plot.cpp`: charts; `shade.blood`: the fields of color pickers |
+| `host/win/draw/` | `art.blood`: shapes, pens, gradients, recordings of what a node draws, words, with `draw.h` for C++; `trace.blood`: paths; `canvas.blood`, `glyph.blood`: canvases; `looks.h`: what decorates a box; `filter.cpp`: filters and backdrops; `hlsl.h`, `shader.h`: the apps' shaders; `effect.h`: shaders over nodes, windows, and what comes and goes; `plot.blood`, `plot_marks.blood`: charts; `shade.blood`: the fields of color pickers |
 | `host/win/desktop/` | `desktop.h`: the app among others: one copy, the taskbar, the notification area, the registry, icons |
 | `host/win/drop/` | `clipboard.h`: the clipboard and what a drag carries, in every format; `drag.h`: drops, and dragging out |
 | `host/win/media/` | `media.blood`: media views by their key, addresses, what the user allows, pictures loaded in the background; `sound.blood`: short sounds and the voice; `mobile.blood`: "not supported"; `use/`: web, video, map, camera, recorder, dictation, the place |
@@ -91,7 +91,7 @@ Every `.cpp` in `host/win/*/` is compiled into the app. A file names the librari
 | `host/win/rich/` | The rich text editor, in Blood: `story.blood`, its text, read paragraph by paragraph and set only where it changed, and where everything in it is; `story_win.blood` and `draw_win.blood`, setting it with DirectWrite and drawing it; `editor.blood`, `hands.blood`, `reads.blood`, `board.blood`, what the document says and hears, keys and the pointer, assistive technology, copying, pasting and RTF, none of which knows Windows; `node.blood` with `node_talk.blood`, `node_hands.blood`, `node_reads.blood` and `board_win.blood`, the same asked of Windows. `blood.h`: what it needs of parts that are C++ still |
 | `host/win/touch/` | `finger.cpp`: what a finger or a pen is for; `slide.cpp`: scroll views under it; `roll.blood`: what scrolls itself; `zoom.blood`, `swipe.cpp`, `lift.cpp`, `refresh.blood`: two fingers, and what a list does with one; `blood.h`, `flat.cpp`: what their Blood uses of the C++ beside it. Nothing for other parts: what they need is in `host.h` |
 | `host/win/core/dev.cpp` | only with `--dev`: the line to the Mac of `vein dev`, taking new code, and the bar that shows errors |
-| `host/win/update/` | `trust.blood`: whose signature a program has, which `update.h` asks; `update.cpp`: feeds, downloads and installing; `swap.h`: putting a new version in the place of the old; `setup.cpp`: installing and removing; `words.h`: what the uninstaller says. The installer is Blood: `tools/windows/installer.blood`, a program of its own, with `installer.blood`, what it decides, `swap.blood` and `swap_win.blood`, the same as `swap.h`, and `words.blood` |
+| `host/win/update/` | In Blood: `update_win.blood`: feeds, downloads and installing, with `fetch.blood` and `archive.blood`, what they decide; `trust.blood`: whose signature a program has; `swap_win.blood` with `swap.blood`: putting a new version in the place of the old; `setup_win.blood` with `setup.blood`: installing and removing; `words.blood`: what they say. The installer is a program of its own, `tools/windows/installer.blood`, with `installer.blood`, what it decides |
 | `host/win/access/` | `access.h`: how a node describes itself to screen readers; `tree.cpp`: which elements there are; `provider.cpp`, `range.cpp`: UI Automation's questions about them and their text; `notice.cpp`: what is told without a question |
 
 ## How it starts and ends
@@ -334,7 +334,7 @@ Mac: `host/shared/image.blood`, `image_hash.blood`, `place.blood`, `host/mac/ima
 
 Written, and tried as [State](#state) says: `K_ICON` with facet 190; the component `image` with event 2900; `image.size`, `image.headers`,
 `image.prefetch`, `image.clear`, `picture.kind`, `picture.shrink`, `place`, `place.reveal`. The service `picture` is in
-`draw/pictures.cpp`.
+`draw/canvas.blood`.
 
 What other parts build on, all in `picture/picture.h`:
 
@@ -373,9 +373,9 @@ What other parts build on:
 
 - **Pages that pass through a shader** (14), in `draw/effect.h`: ask `art::passes(page)` before you move a page. When it says yes, leave
   your motion out and call `passThrough`; `endPassage` ends one early. Overlays do it by themselves.
-- **What a decoration draws with** (`draw/draw.h`, namespace `vein::art`): `Taking` takes what a node draws from its `push` to its `pop`;
-  `below` reads what lies under it; `Trace` is a path, with `styleOf` for its pen and `linear`, `radial` and `conic` for its gradients; `say`
-  and `drawSaid` are a line of words. A new look of a box goes in `Looks`: one decoration for all of them, so that they keep their order.
+- **What a decoration draws with** (`draw/art.blood`): `record` and `recorded` take what is drawn in between, in C++ `Taking` of `draw/draw.h`
+  from a node's `push` to its `pop`; `below` reads what lies under it; a `Trace` is a path, `shape` makes it one of Direct2D's, with `style`
+  for its pen and `brush` for a gradient; `say` and `Said.draw` are a line of words. A new look of a box goes in `Looks`: one decoration for all of them, so that they keep their order.
 - **Formulas** draw letters by their names in the font, STIX Two Math. Windows does not have it: the app brings it in its `fonts` folder.
 
 **Shaders** are written in Metal's language. `hlsl.blood` makes HLSL of them, word by word, and `d3dcompiler_47.dll`, which is part of Windows,
@@ -816,9 +816,10 @@ them, and what an update has to pass, is in [windows-build.md](windows-build.md)
 - **After a trap** Blood's functions answer 0 and keep a code for the thread. The core asks for it after each call and ends the
   app with it (`endTrapped`).
 - **An uninstaller has to know what is written.** Who writes something more for the app into the registry, or a file outside of its data folder, takes
-  it away in `forgetApp` in `update/setup.cpp`.
+  it away in `forget` in `update/setup.blood`, and in `carry_out` of `setup_win.blood` when it is of a new kind.
 - **The installer** has the bridge in it and the files of `update/` that `INSTALLER` in `bin/vein` names. They must not need anything else of the
-  host. `swap_win.blood` is one of them; the app takes it too, in place of `swap.h`, when its update and removal are Blood.
+  host. `swap_win.blood`, the exchange of two versions, is one of them, and the same for the app's updates. What the app alone does with Windows
+  is in `setup_win.blood` and `update_win.blood`.
 - `hooks().instead` runs before OLE, windows and the single copy. Arguments that begin with `--vein-` are the host's.
 
 What differs from the Mac, or is left out:
