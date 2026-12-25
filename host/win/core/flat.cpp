@@ -222,18 +222,8 @@ bool VeinWindowOpen(const Window *w) { return w->open(); }
 bool VeinWindowActive(const Window *w) { return w->active(); }
 float VeinWindowTitleBar(const Window *w) { return w->titleBar(); }
 float VeinWindowTitleButtons(const Window *w) { return w->titleButtons(); }
-void VeinWindowSetToolbar(Window *w, Node *bar, float height) { w->setToolbar(bar, height); }
 Node *VeinWindowToolbar(const Window *w) { return w->toolbar(); }
-Window *VeinWindowOf(HWND h) { return Window::of(h); }
 Window *const *VeinWindows(uint32_t *count) { const auto &all = windows(); *count = uint32_t(all.size()); return all.data(); }
-Window *VeinFront() { return front(); }
-Window *VeinHostOf(Window *w) { return hostOf(w); }
-Window *VeinOpenPanel(Window *over, bool aside, bool frosted) { return openPanel(over, aside, frosted); }
-void VeinPlacePanel(Window *panel, const RECT *to, float scale) { placePanel(panel, *to, scale); }
-void VeinThawPanel(Window *panel) { thawPanel(panel); }
-void VeinHidePanel(Window *panel) { hidePanel(panel); }
-void VeinClosePanel(Window *panel) { closePanel(panel); }
-void VeinActOnFront(uint32_t what) { actOnFront(what); }
 
 // ---- Keys. The pointer and fingers are pointer.blood's
 
@@ -365,7 +355,6 @@ void VeinStopFrames(Ticket t) { stopFrames(t); }
 
 // ---- The environment
 
-float VeinTextScale() { return textScale(); }
 plain::Reader VeinLanguage() { return lend(language()); }
 plain::Reader VeinLocaleTag() { return lend(localeTag()); }
 plain::Reader VeinLanguages() { return lend(languages()); }
