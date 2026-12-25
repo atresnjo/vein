@@ -56,10 +56,10 @@ sub read_headers {
   put_file("$p.cpp", includes($p) . "namespace vein_macro {\n" . join('', map { my $n = $_->{name}; $n =~ /::/ || $seen{$n}++ ? '' : "#ifdef $n\nauto k_$n = ($n);\n#endif\n" } @{$list{$p}{want}}) . "}\n");
   open my $h, '-|', "$cc -w -fsyntax-only -fno-color-diagnostics -Ihost -Ihost/win -Xclang -ast-dump $out/$p.cpp" or die;
   my @st = ([0, { kind => 'top' }]);
-  my ($file, $line, $const) = ('', 0);
+  my ($file, $line, $const, $field) = ('', 0);
   while (<$h>) {
     if (/^([| `-]+)DefinitionData (.*)/) { my $d = length($1) / 2; for (@st) { $_->[1]{pod} = 1 if $_->[0] == $d - 1 && $_->[1]{kind} eq "rec" && $2 =~ /\bpod\b/ } next }
-    if (/value: Int (-?\d+)/) { if ($const) { $T->{neg}{$const->{enum}} = 1 if $1 < 0; $const->{value} //= $1 } next }
+    if (/value: Int (-?\d+)/) { if ($const) { $T->{neg}{$const->{enum}} = 1 if $1 < 0; $const->{value} //= $1 } elsif ($field) { $field->{bits} //= $1; $field = undef } next }
     if (/^([| `-]+)(?:public|private|protected) '(?:struct |class )?(.+?)'/) {
       my $d = length($1) / 2; pop @st while $st[-1][0] >= $d;
       push @{$st[-1][1]{bases}}, $2 if $st[-1][0] == $d - 1 && $st[-1][1]{kind} eq 'rec';
@@ -86,7 +86,7 @@ sub read_headers {
     if ($kind eq 'UuidAttr') { $up->{uuid} = lc $1 if $rest =~ /"\{?([-0-9a-fA-F]+)\}?"/; next }
     if ($kind eq 'MaxFieldAlignmentAttr') { $up->{pack} = $1 / 8 if $rest =~ /(\d+)$/; next }
     if ($kind eq 'CompoundStmt') { $up->{body} = 1; next }
-    $const = undef;
+    $const = $field = undef;
     my $n;
     if ($kind eq 'NamespaceDecl' || $kind eq 'LinkageSpecDecl') {
       $n = { kind => 'top', c => $kind eq 'LinkageSpecDecl' && $rest =~ /\bC$/ ? 1 : $up->{c}, ns => $up->{ns} };
@@ -111,6 +111,7 @@ sub read_headers {
       $n = { kind => 'field', name => $1, type => $2 };
       $n->{rec} = $up->{inner} if $2 =~ /\((?:anonymous|unnamed)/;
       push @{$up->{fields}}, $n;
+      $field = $n;
     } elsif ($kind eq 'CXXMethodDecl' || $kind eq 'CXXDestructorDecl') {
       next unless $up->{kind} eq 'rec' && $rest =~ /^(?:(?:implicit|constexpr|used|referenced) )*(~?\w+) '(.*?)'(?::'.*?')?(.*)$/;
       my ($name, $type, $more) = ($1, $2, $3);
@@ -179,6 +180,7 @@ sub meaning {
   $m->{opt} = $o =~ /opt\b|opt_|_Reserved_|_Pre_maybenull_/;
   $m->{unique} = $s =~ /\[unique\]/;
   $m->{many} = $s =~ /reads|writes|updates|ecount|_count|size_is/;
+  $m->{many} = 0 if $s =~ m{_(?:reads|writes|updates)_(?:opt_)?\(1\)};
   $m->{bytes} = $s =~ /_bytes_|bcount/;
   $m->{ended} = $s =~ /_z_|_NLS_/;
   $m->{none} = $s !~ /\w/;
@@ -189,7 +191,7 @@ sub meaning {
 
 my %num = (void => 'void', bool => 'bool', char => 'u8', 'signed char' => 'i8', 'unsigned char' => 'u8', short => 'i16', 'unsigned short' => 'u16', wchar_t => 'u16',
   char16_t => 'u16', char8_t => 'u8', int => 'i32', long => 'i32', 'unsigned int' => 'u32', 'unsigned long' => 'u32', 'long long' => 'i64', 'unsigned long long' => 'u64',
-  __int64 => 'i64', 'unsigned __int64' => 'u64', float => 'f32', double => 'f64', uint64_t => 'u64', size_t => 'u64');
+  __int64 => 'i64', 'unsigned __int64' => 'u64', float => 'f32', double => 'f64', uint64_t => 'u64', size_t => 'u64', __size_t => 'u64');
 my %size = (bool => 1, u8 => 1, i8 => 1, u16 => 2, i16 => 2, u32 => 4, i32 => 4, f32 => 4, u64 => 8, i64 => 8, f64 => 8);
 
 sub polymorphic { my $r = shift; return $r->{poly} if exists $r->{poly}; $r->{poly} = 0; $r->{poly} = (grep { $_->{virtual} } @{$r->{methods}}) || (grep { my $b = $T->{rec}{$_ =~ s/.*:://r}; $b && polymorphic($b) } @{$r->{bases}}) ? 1 : 0 }
@@ -295,6 +297,7 @@ sub zero {
   my $k = $t->{k};
   return $t->{b} eq 'bool' ? 'false' : $t->{b} =~ /^f/ ? '0.0' : '0' if $k eq 'num';
   return bt($t) . ' { raw: 0 }' if $k eq 'handle' || $k eq 'iface';
+  return bt($t) . ' { a: 0, b: 0, c: 0, d: [0u8; 8] }' if $k eq 'struct' && is_guid($t);
   if ($k eq 'struct') { my $n = struct($t->{rec}); return "$n {}" }
   if ($k eq 'arr') { my $z = zero($t->{of}); my $b = bt($t->{of}); $z .= $b if $z =~ /^0/ && $b =~ /^[uif]\d+$/; return "[$z; $t->{n}]" }
   '0'
@@ -360,7 +363,7 @@ sub plan {
   for my $i (0 .. $#p) {
     my $t = $p[$i]{t} = ty($p[$i]{type});
     push @iid, $i if $t->{k} eq 'ptr' && is_guid($t->{to}) && ($p[$i]{name} // '') =~ /iid/i;
-    push @void, $i if $t->{k} eq 'ptr' && $t->{to}{k} eq 'ptr' && ($t->{to}{to}{b} // '') eq 'void';
+    push @void, $i if $t->{k} eq 'ptr' && $t->{to}{k} eq 'ptr' && ($t->{to}{to}{b} // '') eq 'void' || $t->{k} eq 'ptr' && @iid && $iid[-1] == $i - 1 && $t->{to}{k} eq 'ptr' && $t->{to}{to}{k} eq 'iface' && bt($t->{to}{to}) =~ /IUnknown$/;
   }
   my ($iid, $void) = @iid && @void ? ($iid[-1], $void[-1]) : (-1, -1);
   my %used;
@@ -589,7 +592,7 @@ sub flat { # the fields that Blood gets, each with its path in C
   }
   my @o = map { flat($T->{rec}{s/.*:://r}, $parts, $path) } @{$r->{bases}};
   for my $f (@f) {
-    if ($f->{bits}) { push @o, { bits => 1 } unless @o && $o[-1]{bits}; next }
+    if ($f->{bits}) { push @o, { bits => ty($f->{type}), names => [] } unless @o && $o[-1]{bits}; push @{$o[-1]{names}}, ($f->{name} // 'none') . " $f->{bits}"; next }
     if ($f->{rec}) { push @o, flat($f->{rec}, $parts, defined $f->{name} ? "$path$f->{name}." : $path); next }
     my $t = ty($f->{type});
     if ($t->{k} eq 'struct') { my ($s) = rec_size($t->{rec}); my ($u) = rec_size($t->{rec}, 1); if ($s != $u) { push @o, flat($t->{rec}, $parts, "$path$f->{name}."); next } }
@@ -598,7 +601,7 @@ sub flat { # the fields that Blood gets, each with its path in C
   }
   @o
 }
-my (%offsets, %blood);
+my (%offsets, %blood, %halves);
 sub b_size { my $t = shift; my $k = $t->{k}; if ($k eq 'struct') { return (16, 4) if is_guid($t); my $n = struct_name($t->{rec}); write_struct($t->{rec}, $n) if !$blood{$n} && own($t->{rec}); return $blood{$n} ? @{$blood{$n}} : rec_size($t->{rec}) } if ($k eq 'arr') { my ($s, $a) = b_size($t->{of}); return ($s * $t->{n}, $a) } c_size($t) }
 sub write_struct {
   my ($r, $n) = @_;
@@ -607,27 +610,32 @@ sub write_struct {
   my $total = shift @o;
   my ($at, $align, @f, %used) = (0, 1);
   my $pad = sub { my ($to, $why) = @_; return if $to <= $at; my $l = $to - $at; my $name = $why; $name = "${why}_$used{$why}" if $used{$why}++; push @f, "$name: [u8; $l] = [0u8; $l]"; $at = $to };
-  my $bits;
+  my ($bits, $note) = (undef, '');
+  # The bits of a word are not fields in Blood.
+  my $bit_fields = sub { my $to = shift; my ($s) = c_size($bits->{bits}); my $l = $to - $at; my $b = bt($bits->{bits}); $note .= "// `bits_`, from the lowest: " . join(', ', @{$bits->{names}}) . ".\n";
+    if ($at % $s || $l < $s) { $pad->($to, 'bits_') } else { push @f, "bits_: $b = 0"; $used{bits_}++; $at += $s; $align = $s if $s > $align } };
   for my $f (@{$r->{flat}}) {
-    if ($f->{bits}) { $bits = 1; next }
+    if ($f->{bits}) { $bits = $f; next }
     my ($s, $a) = b_size($f->{t});
     my $to = shift @o;
-    my $natural = int(($at + $a - 1) / $a) * $a;
+    my $half;
+    if (($to % $a || $r->{pack} && $total % $a) && $f->{t}{k} ne 'struct' && $a == $s && $to % ($a / 2) == 0 && $a > 2) { $half = "Two" . $a * 8; $halves{$a * 8} = 1; $a /= 2 }
     if ($to % $a) { bad("$n.$f->{path} lies at $to, where Blood cannot have it; name another part of it in the list"); return }
-    $pad->($to, $bits ? 'bits_' : 'pad_') if $bits || $natural != $to;
+    $bit_fields->($to) if $bits;
+    $pad->($to, 'pad_') if int(($at + $a - 1) / $a) * $a != $to;
     $bits = undef;
     my $name = nm($f->{n}); $name = nm($f->{path} =~ tr/./_/r) if $used{$name}++;
-    push @f, "$name: " . bt($f->{t}) . " = " . zero($f->{t});
+    push @f, "$name: " . ($half ? "$half = $half {}" : bt($f->{t}) . " = " . zero($f->{t}));
     $at = $to + $s; $align = $a if $a > $align;
   }
-  $pad->($total, 'bits_') if $bits;
+  $bit_fields->($total) if $bits;
   my $end = int(($at + $align - 1) / $align) * $align;
   if ($end < $total) { $pad->($total, 'pad_'); $end = $total }
   # The last bytes of a packed struct; it is only passed by its address then.
   bad("$n is $total bytes in C and $end in Blood") if $end != $total && !$r->{pack};
   $blood{$n} = [$end, $align];
   my $eq = (grep { !/^\w+: \[?(?:bool|[uif]\d+)\b/ } @f) ? '' : ', Eq';
-  $text{structs}{$n} = "\@derive(Copy$eq) \@repr(C) pub struct $n { " . join(', ', map { "pub $_" } @f) . " }\n"
+  $text{structs}{$n} = $note . "\@derive(Copy$eq) \@repr(C) pub struct $n { " . join(', ', map { "pub $_" } @f) . " }\n"
     . "pub const size_$n: u32 = $total\n";
 }
 
@@ -641,6 +649,19 @@ sub guid_ir { # `i32 290, i16 0, i16 0, [8 x i8] c"\C0..."`, or `[8 x i8] zeroin
   my ($a, $b, $c, $d) = ($1, $2, $3, $4 // '\00' x 8);
   $d =~ s/\\(..)/chr hex $1/ge;
   guid(sprintf '%08x%04x%04x%s', $a & 0xffffffff, $b & 0xffff, $c & 0xffff, unpack 'H*', $d)
+}
+# Some are only in uuid.lib: the object file with the name tells its section, and what is in that.
+sub guid_lib {
+  my $n = shift; my %in; my ($sec, $on);
+  my ($lib) = grep { -f } map { "$_/uuid.lib" } split ' ', $ENV{LIBS};
+  open my $h, '-|', "$ENV{DUMP} -t -s \"$lib\" 2>/dev/null" or die;
+  while (<$h>) {
+    if (/file format/) { ($sec, $on) = () }
+    elsif (/^\[ *\d+\]\(sec +(\d+)\).* \Q$n\E$/) { $sec = $1 }
+    elsif (/^Contents of section/) { $on = defined $sec && !--$sec }
+    elsif ($on && /^ 0+ ((?:[0-9a-f]{8} ){4})/) { my $x = $1 =~ tr/ //dr; close $h; return guid(unpack('H*', pack 'NnnH16', unpack 'VvvH16', pack 'H*', $x)) }
+  }
+  undef
 }
 sub text_ir { my ($s, $wide) = @_; my @u; if ($wide) { @u = map { $_ & 0xffff } $s =~ /i16 (-?\d+)/g } else { $s =~ /c"(.*)"/ or return; my $c = $1; $c =~ s/\\(..)/chr hex $1/ge; @u = unpack 'C*', $c }
   pop @u; my $o = ''; while (@u) { my $c = shift @u; if ($wide && $c >= 0xd800 && $c < 0xdc00 && @u) { $c = 0x10000 + (($c - 0xd800) << 10) + (shift(@u) - 0xdc00) } $o .= chr $c }
@@ -699,7 +720,8 @@ sub probe {
       if (is_guid($t)) { $s =~ s/^%\S+ // } else { $s =~ /\{ %struct\._GUID (.*), i32 (\d+) \}/ and ($s, $key) = ($1, $2) }
       my $u = $s ? guid_ir($s) : undef;
       if (!$u && $n =~ /^CLSID_(\w+)$/ && $T->{rec}{$1} && $T->{rec}{$1}{uuid}) { $u = guid($T->{rec}{$1}{uuid}) }
-      if (!$u) { bad("$n: the headers have no value for it"); next }
+      $u //= guid_lib($c) if is_guid($t);
+      if (!$u) { bad("$n: neither the headers nor uuid.lib have a value for it"); next }
       $text{constants}{$n} = defined $key ? "pub const $n: " . struct($t->{rec}) . ' = ' . struct($t->{rec}) . " { fmtid: $u, pid: $key }\n" : "pub const $n: GUID = $u\n";
       next;
     }
@@ -708,6 +730,7 @@ sub probe {
     if ($s =~ /^double (.*)/) { my $d = $1; $d = $d =~ /^0x(\w+)/ ? unpack('d>', pack 'H*', $1) : $d + 0; $d = sprintf '%.9g', $d; $d .= '.0' unless $d =~ /[.e]/; $d =~ s/e/.0e/ if $d !~ /\./; $text{constants}{$n} = "pub const $n: f32 = $d\n"; next }
     $s =~ /^i64 (-?\d+)$/ or do { bad("$n: not a constant"); next };
     my $x = $1;
+    $x = sprintf "%u", $x if $t->{number};
     if ($t->{k} eq 'handle') { $x = sprintf '%u', $x; my $h = handle($t->{b}); $text{constants}{$n} = "pub const $n: $h = $h { raw: $x }\n"; next }
     my $as = $value_as{$n} // ($t->{number} ? 'u64' : $t->{hr} || $t->{enum} ? $t->{b} : $x < 0 ? $x < -2147483648 ? 'i64' : 'i32' : $x < 4294967296 ? 'u32' : 'u64');
     $x = $x - 4294967296 if $as eq 'i32' && $x > 2147483647;
@@ -731,7 +754,7 @@ sub want {
   my $v = $T->{var}{"k_$n"};
   if (my $t = $T->{rec}{$n} || $T->{td}{$n} || $T->{enum}{$n} ? ty($n) : undef) {
     $t = ty($T->{td}{$n}) if $t->{k} eq 'ptr' && $t->{to}{k} eq 'struct' && 0;
-    if ($t->{k} eq 'iface') { $full{$short} = 1; iface($t->{rec}); return if $hand{$short}; plan_methods($t->{rec}); if ($w->{made}) { $made{$short} = $t->{rec}; plan_made($t->{rec}) } return }
+    if ($t->{k} eq 'iface') { $short = $t->{rec}{name}; $full{$short} = 1; iface($t->{rec}); return if $hand{$short}; plan_methods($t->{rec}); if ($w->{made}) { $made{$short} = $t->{rec}; plan_made($t->{rec}) } return }
     if ($t->{k} eq 'struct') { my $c = $t->{rec}{name}; $parts{$c} = $w->{parts}; struct($t->{rec}); return }
     if ($t->{enum}) { enum_values($T->{enum}{$t->{enum}}); return }
     if ($t->{k} eq 'handle') { handle($t->{b}); return }
@@ -743,7 +766,7 @@ sub want {
     my $t = ty($v);
     if ($t->{k} eq 'arr') { $t = { k => 'ptr', to => $t->{of} } }
     # `MAKEINTRESOURCE(1)` is a number in the clothes of a text.
-    $t = { %$t, number => 1 } if $t->{k} eq 'ptr' && (!$t->{const} || !is_text($t->{to}) && ($t->{to}{b} // '') ne 'u8');
+    $t = { %$t, number => 1 } if $t->{k} eq 'fn' || $t->{k} eq 'ptr' && (!$t->{const} || !is_text($t->{to}) && ($t->{to}{b} // '') ne 'u8');
     struct($t->{rec}) if $t->{k} eq 'struct';
     handle($t->{b}) if $t->{k} eq 'handle';
     value($n, $n, $t, $w->{as}); return;
@@ -829,7 +852,9 @@ for my $libs (sort keys %asked) {
 finish();
 
 put_file('win/api/libs', join '', map { "$_\n" } sort keys %extra);
-put_file('win/api/structs.blood', "namespace win\n$head\n" . all_of('handles') . all_of('structs')
+sub two { my ($w, $h) = @_; "/// A u$w that C keeps where a u$w cannot lie in Blood: `two$w(x)` makes it, `x.whole()` reads it.\n\@derive(Copy, Eq) \@repr(C) pub struct Two$w { pub low: u$h = 0, pub high: u$h = 0 }\n"
+  . "\@inline pub fn Two$w.whole(me: Two$w) -> u$w { me.low.to_u$w() | (me.high.to_u$w() << $h) }\npub fn two$w(x: u$w) -> Two$w { Two$w { low: (x & 0x" . 'f' x ($h / 4) . ").to_u$h(), high: (x >> $h).to_u$h() } }\n" }
+put_file('win/api/structs.blood', "namespace win\n$head\n" . join('', map { two($_, $_ / 2) } sort keys %halves) . all_of('handles') . all_of('structs')
   . ($hand{zero_GUID} ? '' : "pub fn zero_GUID() -> GUID { GUID { a: 0, b: 0, c: 0, d: [0u8; 8] } }\n"));
 put_file('win/api/constants.blood', "namespace win\n$head\n" . all_of('constants'));
 put_file('win/api/interfaces.blood', "namespace win\n$head\n" . all_of('iids') . all_of('interfaces')
