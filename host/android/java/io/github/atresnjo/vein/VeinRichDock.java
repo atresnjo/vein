@@ -86,7 +86,8 @@ final class VeinRichDock {
             // The list around it no longer scrolls with this finger.
             ViewParent p = v.getParent();
             if (p != null) p.requestDisallowInterceptTouchEvent(true);
-            if (!pointer) v.performHapticFeedback(android.view.HapticFeedbackConstants.LONG_PRESS);
+            // A mouse begins as it presses, and its click still chooses the tab.
+            if (!pointer) { VeinGesture.untap(v); v.performHapticFeedback(android.view.HapticFeedbackConstants.LONG_PRESS); }
             tell(1, last);
         }
         /** `ON_POINTER`'s bytes: the phase (1 began, 2 moved, 4 ended, 8 cancelled), where in the view, its size, how far from the start. */

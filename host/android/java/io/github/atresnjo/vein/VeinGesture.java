@@ -348,7 +348,7 @@ final class VeinGesture implements View.OnTouchListener {
                 boolean in = contains(v, l[0], l[1], true);
                 if (in != p.inside) {
                     p.inside = in;
-                    if (taps != 0 && !p.dragging && p.showing == null) { p.down = in; VeinMotion.down(v, in); }
+                    if (taps != 0 && !p.held && !p.dragging && p.showing == null) { p.down = in; VeinMotion.down(v, in); }
                 }
                 if (p.dragging) {
                     if ((mask & MOVE) != 0) pointerEvent(v, MOVE, rx, ry, p, dx, dy);
@@ -413,11 +413,16 @@ final class VeinGesture implements View.OnTouchListener {
         if (presses.get(v) == p) presses.remove(v);
         if (current == v) { current = null; claims = 0; }
     }
+    /** A finger held `v` for a part of its own: letting go is no tap any more, and `v` looks pressed no longer. */
+    static void untap(View v) { Press p = presses.get(v); if (p != null) untap(p); }
+    private static void untap(Press p) {
+        p.held = true;
+        if (p.down) { p.down = false; VeinMotion.down(p.v, false); }
+    }
     private static void held(View v, Press p) {
         p.holding = null;
         if (presses.get(v) != p || p.moved) return;
-        p.held = true;
-        if (p.down) { p.down = false; VeinMotion.down(v, false); }
+        untap(p);
         Hand h = hands.get(v);
         if (h != null && h.holdMs >= 0) {
             v.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS);

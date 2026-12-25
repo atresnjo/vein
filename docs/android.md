@@ -1100,7 +1100,7 @@ Their hand-drawn rows are elements for TalkBack (A8's `VeinAccessParts.Parts`), 
   the Mac.
 - **The dock**: a panel that is placed but not shown (520) is invisible and left out for TalkBack, with all it holds still
   laid out. A tab (521) hears a finger's long press and its moves (`ON_DOCK_HOLD`, 6200, with `ON_POINTER`'s bytes) and
-  the list around it no longer scrolls with it; a mouse starts at once and its click still reaches the tab; it hears the
+  the list around it no longer scrolls with it, and letting go is no tap (`VeinGesture.untap`); a mouse starts at once and its click still reaches the tab; it hears the
   touches through A6's `VeinGesture.beside`. An area (523) hears how far the keyboard covers it from below and the status
   bar from above (6202), at each step of the keyboard's motion from Android 11 and once more when it ends, before that
   after each layout. Facet 522, where the mouse button goes up for a tab torn off the window, is the Mac's: Android has
@@ -1407,7 +1407,6 @@ fixed; nothing ran, as before. How they were checked:
 
 Found and not changed, because the change would be large, or the fault is doubtful or rare:
 
-- **A dock tab** held long also taps when let go.
 - **A page's sound in the background** pauses with the page: a web page has no way to say that it should go on.
 - **A scroll view's position reaches motion at once** (`VeinMotion.heard` from `onScrollChanged`), also while Blood is
   itself calling Java. Read, and no fault: motion puts what it knows away before each call that can scroll, but for a
