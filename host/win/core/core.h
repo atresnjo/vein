@@ -234,23 +234,8 @@ void closeAll();
 /// Title bars are light or dark as the app is.
 void titleBarsFollow();
 
-// ---- pointer.cpp
+// ---- pointer.blood: below, once `Win` is there
 
-/// A message of the mouse; true when it was one.
-bool pointerMessage(Win &w, UINT msg, WPARAM wp, LPARAM lp, LRESULT &result);
-void cancelPointer(Win *w);
-/// Ends the press `w` holds, if there is one.
-void cancelPressIn(Win &w);
-/// The next press is a first one, however soon it comes.
-void forgetClicks();
-/// Looks again at what is under a pointer that rests, after things moved.
-void repick();
-void pointerGone(Node &n);
-/// What is asked for is what lies under a finger: bars that are thin do not count.
-bool forFingers();
-/// At `p` nothing takes a press, and the window moves with it.
-bool dragsWindow(Win &w, Point p);
-bool acts(Node &n);
 /// Whether a look of its own follows the pointer. node.cpp
 bool hasLooks(const Node &n);
 
@@ -413,4 +398,29 @@ public:
 Win *hostWin(Win *w);
 /// The window of a message, null for one that is not ours.
 Win *winOf(HWND h);
+
+// ---- pointer.blood
+
+extern "C" {
+bool VeinPointerMessage(Window *w, uint32_t msg, WPARAM wp, LPARAM lp, LRESULT *result);
+void VeinCancelPointer(Window *w);
+void VeinCancelPressIn(Window *w);
+void VeinRepick();
+void VeinPointerGone(Node *n);
+bool VeinDragsWindow(Window *w, float x, float y);
+bool VeinPointerActs(Node *n);
+}
+/// A message of the mouse; true when it was one.
+inline bool pointerMessage(Win &w, UINT msg, WPARAM wp, LPARAM lp, LRESULT &result) { return VeinPointerMessage(&w, msg, wp, lp, &result); }
+/// Ends the press, as if Windows had taken the pointer. With a window: only one that it holds, and the pointer left it.
+inline void cancelPointer(Win *w) { VeinCancelPointer(w); }
+/// Ends the press `w` holds, if there is one.
+inline void cancelPressIn(Win &w) { VeinCancelPressIn(&w); }
+/// Looks again at what is under a pointer that rests, after things moved.
+inline void repick() { VeinRepick(); }
+inline void pointerGone(Node &n) { VeinPointerGone(&n); }
+/// At `p` nothing takes a press, and the window moves with it.
+inline bool dragsWindow(Win &w, Point p) { return VeinDragsWindow(&w, p.x, p.y); }
+/// Whether a press acts on it: it is there to be met at all.
+inline bool acts(Node &n) { return VeinPointerActs(&n); }
 }

@@ -27,8 +27,6 @@ bool VeinQuitting();
 Window *VeinMainWindow();
 /// Whether a window of the core's was shown, even when it is minimized now.
 bool VeinWindowShows(const Window *w);
-/// The next press is a first one, however soon it comes.
-void VeinForgetClicks();
 /// What a window shows, as a PNG, without the visuals of other devices.
 plain::Reader VeinWindowPicture(Window *w);
 /// Does the verb of a script that was registered with `onVerb` or `host.on_verb`; false when none has that name. `words` is a
@@ -61,10 +59,6 @@ bool VeinCodeKept();
 
 // ---- scroll.blood
 
-/// Looks again at what is under a pointer that rests, after things moved.
-void VeinRepick();
-/// What is asked for is what lies under a finger: thin bars do not count.
-bool VeinForFingers();
 /// Whether the pointer meets `n` at `p`, in its own points, its slop included.
 bool VeinNodeInside(Node *n, plain::Point p);
 /// Calls `f(data)`: a callback `void (*)(IUnknown *)` that C++ handed over with its state, kept as a number.
@@ -75,5 +69,17 @@ void VeinRunHeld(uint64_t f, IUnknown *data);
 /// Draws every window again, when the app chose to look light or dark; and their title bars follow.
 void VeinRedrawAll();
 void VeinTitleBarsFollow();
+
+// ---- pointer.blood
+
+/// Whether a look of its own follows the pointer (node.cpp).
+bool VeinPointerHasLooks(const Node *n);
+/// A press on a row in it gives it the focus: a list that has it for all of its rows (focus.cpp's `takesRows`).
+bool VeinPointerTakesRows(Node *n, Window *w);
+/// A press came: the focus no longer shows as the keyboard moved it (focus.cpp's `clicked`).
+void VeinPointerClicked();
+/// Whether a press `y` points down a window moves it, where nothing in it takes the press: it drags from anywhere, or
+/// that is its own title bar with the buttons in it.
+bool VeinPointerOnBar(Window *w, float y);
 }
 }
