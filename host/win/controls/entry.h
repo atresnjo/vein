@@ -1,7 +1,9 @@
-// A line that is typed in, inside of a control: what a combo box, a search field, a field of tokens and the color picker have.
-// The control gives it its room and hands on what it hears; the look around it is the control's (`fieldPlate`).
+// A line that is typed in, inside of a control: what a combo box, a search field and a field of tokens have. The control gives it its
+// room and hands on what it hears; the look around it is the control's. Blood has it by the `VeinCtlEntry…` of blood.h, until
+// `text::Editor`, `text::Typing` and `text::Page` are Blood.
 #pragma once
-#include "control.h"
+#include "../host.h"
+#include "../access/access.h"
 #include "../text/edit.h"
 #include "../text/field.h"
 #include "../text/input.h"
@@ -11,13 +13,12 @@ namespace vein::controls {
 
 class Entry final : text::Editor, text::Typed {
 public:
-    explicit Entry(Control &of);
+    explicit Entry(Node &of);
     ~Entry() override;
 
     std::string hint;                       // shows while it is empty
     Rect room;                              // where the text is, in the control's points
     int scoped = 0;                         // an `InputScope`
-    uint32_t sends = 0;                     // the slot the app hears it from, when that is not the control's
     /// The user changed the text. It comes last, for it may be the end of the control.
     std::function<void()> changed;
     /// The app's value: what is typed goes back to it when the app, having heard of it, stays with the old one.
@@ -25,18 +26,17 @@ public:
     /// Another text, without the app.
     void put(std::string_view s, bool all = false);
     std::string said() const { return narrow(value()); }
-    bool empty() const { return value().empty(); }
     bool atStart() const { return !selects() && caret() == 0; }
     void style(float size, bool enabled);
     void selectAll();
 
-    void draw(Draw &d);
+    /// Its words and those of the hint, 0xAARRGGBB.
+    void draw(Draw &d, uint32_t ink, uint32_t faint);
     void focus(bool on, Focused how);
     bool key(const Key &k);
     bool message(UINT msg, WPARAM w, LPARAM l, LRESULT &result);
     void down(const Press &p);
     void moved(const Press &p) { drag(local(p.at)); }
-    void up() { pulls = false; }
     // For `text::Acts` of the control, which has the app's Edit menu work on it, and its own menu.
     bool can(text::Act a) const;
     void act(text::Act a);
@@ -44,8 +44,8 @@ public:
     /// Where the menu opens that a key asks for.
     Point below();
     bool composes() const { return composing; }
-    /// Sends the text to the app with this and goes back to the app's value where it stays with that.
-    void tell(uint32_t code);
+    /// Sends the text to the app with this, from a slot, and goes back to the app's value where it stays with that.
+    void tell(uint32_t slot, uint32_t code);
 
     /// For `axWords` of the control.
     access::Words *words() { return &reads; }
@@ -87,19 +87,16 @@ private:
     void follow();
     void wake();
     void settle();
-    Control &of;
+    Node &of;
     text::Typing typing;
     text::Page laid, hinted;
     std::wstring given;
     std::string hintSet;
     float size = 14, scale = 0, scroll = 0, hintWidth = 0;
-    bool fresh = false, active = false, lit = true, composing = false, controlled = false, waiting = false, pulls = false;
+    bool fresh = false, active = false, lit = true, composing = false, controlled = false, waiting = false;
     uint32_t markFrom = 0, markTo = 0;
     std::vector<text::Clause> clauses;
     wchar_t high = 0;
     Timer blinks = 0;
 };
-/// The box of a field: a thin edge and a stronger line below, which takes the accent with the focus.
-void fieldPlate(Draw &d, Rect r, State s, bool focused, Argb accent, Argb filled);
-
 }

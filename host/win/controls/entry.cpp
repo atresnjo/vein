@@ -6,7 +6,7 @@
 
 namespace vein::controls {
 
-Entry::Entry(Control &of) : reads(*this), of(of), typing(*this) { Editor::line = true; }
+Entry::Entry(Node &of) : reads(*this), of(of), typing(*this) { Editor::line = true; }
 Entry::~Entry() { cancel(blinks); }
 
 void Entry::style(float to, bool enabled) {
@@ -30,7 +30,7 @@ text::Page &Entry::page() {
 Point Entry::origin() {
     text::Page &p = page();
     const float wide = value().empty() ? 0 : p.used().w, high = p.lines().empty() ? 0 : p.lines()[0].height;
-    const float x = of.rtl() && wide < room.w ? room.x + room.w - wide : room.x - scroll;
+    const float x = rightToLeft(&of) && wide < room.w ? room.x + room.w - wide : room.x - scroll;
     return {x, room.y + std::floor((room.h - high) / 2)};
 }
 void Entry::follow() {
@@ -75,12 +75,12 @@ void Entry::settle() {
     of.redraw();
 }
 void Entry::give(std::string_view s) { given = wide(s); controlled = true; if (!waiting) settle(); }
-void Entry::tell(uint32_t code) {
+void Entry::tell(uint32_t slot, uint32_t code) {
     const Ref me(&of);
     waiting = busy();
-    emit(sends ? sends : of.slot, code, 0, said());
+    emit(slot, code, 0, said());
     if (!me) return;
-    if (waiting) of.later([this] { waiting = false; settle(); }); else settle();
+    if (waiting) post([this, me] { if (me) { waiting = false; settle(); } }); else settle();
 }
 void Entry::edited() {
     fresh = false;
@@ -101,27 +101,28 @@ void Entry::selectAll() { Editor::selectAll(); moved(); }
 
 // ---- Drawing
 
-void Entry::draw(Draw &d) {
-    const Palette &p = palette();
+static VeinColor same(uint32_t c) { return c >> 24 ? VeinColor{c, c} : VeinColor{0, 0}; }
+void Entry::draw(Draw &d, uint32_t ink, uint32_t faint) {
+    auto fill = [&](Rect r) { if (r.w > 0) d.dc->FillRectangle(r.d2d(), brush({(ink >> 16 & 255) / 255.f, (ink >> 8 & 255) / 255.f, (ink & 255) / 255.f, (ink >> 24) / 255.f})); };
     text::Page &t = page();
     const Point o = origin();
     d.dc->PushAxisAlignedClip({room.x - 1, 0, room.x + room.w + 2, of.drawn.h}, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
     if (value().empty() && !hint.empty()) {
         if (hintSet != hint || hintWidth != room.w) {
             text::Words w;
-            w.text = wide(hint); w.size = size * textScale(); w.lines = 1; w.align = of.rtl() ? 5 : 3;
+            w.text = wide(hint); w.size = size * textScale(); w.lines = 1; w.align = rightToLeft(&of) ? 5 : 3;
             hinted = text::set(w, room.w, -1);
             hintSet = hint; hintWidth = room.w;
         }
-        hinted.draw(d, {room.x, room.y + std::floor((room.h - hinted.used().h) / 2)}, same(readOnly ? p.off : p.second));
+        hinted.draw(d, {room.x, room.y + std::floor((room.h - hinted.used().h) / 2)}, same(faint));
     }
     const text::Page::Chosen c{from(), to(), {}, false, active};
-    t.draw(d, o, same(readOnly ? p.off : p.text), active && selects() && !composing ? &c : nullptr);
+    t.draw(d, o, same(ink), active && selects() && !composing ? &c : nullptr);
     if (composing) {
         auto under = [&](uint32_t a, uint32_t b, float thick, bool dots) {
             for (const Rect &r : t.rects(a, b - a)) {
                 const float y = o.y + r.y + r.h - thick, end = o.x + r.x + r.w - 1;
-                for (float x = o.x + r.x + 1; x < end; x += dots ? 3 : end) fill(d, {x, y, dots ? std::min(1.5f, end - x) : end - x, thick}, 0, p.text);
+                for (float x = o.x + r.x + 1; x < end; x += dots ? 3 : end - x) fill({x, y, dots ? std::min(1.5f, end - x) : end - x, thick});
             }
         };
         if (clauses.empty()) under(markFrom, markTo, 1, true);
@@ -131,20 +132,8 @@ void Entry::draw(Draw &d) {
         const Rect at = t.caret(caret(), upper());
         DWORD w = 1;
         SystemParametersInfoW(SPI_GETCARETWIDTH, 0, &w, 0);
-        fill(d, {std::round((o.x + at.x) * d.scale) / d.scale, o.y + at.y, float(std::max<DWORD>(w, 1)) / d.scale, at.h}, 0, p.text);
+        fill({std::round((o.x + at.x) * d.scale) / d.scale, o.y + at.y, float(std::max<DWORD>(w, 1)) / d.scale, at.h});
     }
-    d.dc->PopAxisAlignedClip();
-}
-void fieldPlate(Draw &d, Rect r, State s, bool focused, Argb accent, Argb filled) {
-    const Palette &p = palette();
-    const float round = 4;
-    fill(d, r, round, filled);
-    if (p.plain) { stroke(d, r, round, s == OFF ? p.lineOff : focused ? p.accent : p.line, focused ? 2 : 1); return; }
-    stroke(d, r, round, p.edge);
-    if (s == OFF) return;
-    const float line = focused ? 2 : 1;
-    d.dc->PushAxisAlignedClip({r.x, r.y + r.h - line, r.x + r.w, r.y + r.h}, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
-    if (focused) fill(d, r, round, accent); else stroke(d, r, round, p.line);
     d.dc->PopAxisAlignedClip();
 }
 
@@ -218,7 +207,7 @@ Rect Entry::boxOf(uint32_t a, uint32_t b) {
     const Point o = origin();
     return across(of, {r.x + o.x, r.y + o.y, r.w, r.h});
 }
-Rect Entry::box() { return across(of, of.all()); }
+Rect Entry::box() { return across(of, {0, 0, of.drawn.w, of.drawn.h}); }
 uint32_t Entry::placeOf(Point p) { return page().hit(local(of.local(p))); }
 
 std::vector<Rect> Entry::Reads::rects(access::Range r) {
