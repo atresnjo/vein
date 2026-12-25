@@ -1,0 +1,178 @@
+/// What nodes are seen through: filters of their colors, blur and shadow (facet 203), how an image is blended in, and
+/// the materials behind them (facet 204). filter.cpp, and `blendIn` of art.cpp
+namespace host.win.draw.filter
+
+// ---- Blends
+
+/// `D2D1_BLEND_MODE`, of `ID2D1DeviceContext6::BlendImage`.
+@derive(Copy, Eq) pub enum Mix { Multiply, Screen, Overlay, Darken, Lighten, ColorDodge, ColorBurn, SoftLight, HardLight, Difference, Exclusion, Hue, Saturation, Color, Luminosity, LinearBurn }
+/// `D2D1_COMPOSITE_MODE`, of `DrawImage`.
+@derive(Copy, Eq) pub enum Lay { SourceOver, DestinationOver, SourceIn, DestinationIn, SourceOut, DestinationOut, SourceAtop, DestinationAtop, Xor, Plus, SourceCopy, BoundedSourceCopy }
+/// How an image is drawn over what the target or the innermost layer has.
+@derive(Copy, Eq) pub enum Blend {
+    /// Mixed with `BlendImage`, or plainly over where the context is older than `ID2D1DeviceContext6`.
+    Mixed(Mix),
+    Laid(Lay),
+}
+const MIXES: [Mix; 16] = [.Multiply, .Multiply, .Screen, .Overlay, .Darken, .Lighten, .ColorDodge, .ColorBurn, .SoftLight, .HardLight, .Difference, .Exclusion, .Hue, .Saturation, .Color, .Luminosity]
+/// From 16 on: clear, copy, source in, out, atop, destination over, in, out, atop, xor, darker and lighter sum.
+const LAYS: [Lay; 12] = [.DestinationOut, .BoundedSourceCopy, .SourceAtop, .Xor, .SourceAtop, .DestinationOver, .DestinationIn, .DestinationOut, .DestinationOver, .Xor, .SourceOver, .Plus]
+/// One of `Blend` in vein/canvas.blood, 0 for normal.
+pub fn blend_in(mode: u32) -> Blend {
+    if mode == 26 { return .Mixed(.LinearBurn) }
+    if mode >= 1 && mode <= 15 { return .Mixed(MIXES[mode.to_u64()]) }
+    if mode >= 16 { return .Laid(LAYS[(std.num.min(mode, 27) - 16).to_u64()]) }
+    .Laid(.SourceOver)
+}
+
+// ---- Filters
+
+/// Four numbers for each of what goes in (red, green, blue, alpha, one), as `D2D1_MATRIX_5X4_F` has them: `m[i * 4 + k]`
+/// is how much of input `i` goes to output `k`.
+pub struct Matrix54 { pub m: [f32; 20] }
+/// First `a`, then `b`.
+pub fn then(a: Matrix54, b: Matrix54) -> Matrix54 {
+    let out = [0.0f32; 20]
+    for i in 0..5u64 {
+        for k in 0..4u64 {
+            let n = if i == 4 { b.m[16 + k] } else { 0.0 }
+            for j in 0..4u64 { n += a.m[i * 4 + j] * b.m[j * 4 + k] }
+            out[i * 4 + k] = n
+        }
+    }
+    Matrix54 { m: out }
+}
+/// `rows` say what red, green and blue become, each from the three; `more` is added to all.
+fn mixing(rows: [f32; 9], more: f32) -> Matrix54 {
+    let m = [0.0f32; 20]
+    for to in 0..3u64 { for from in 0..3u64 { m[from * 4 + to] = rows[to * 3 + from] }; m[16 + to] = more }
+    m[15] = 1.0
+    Matrix54 { m }
+}
+fn evenly(k: f32, more: f32) -> Matrix54 { mixing([k, 0.0, 0.0, 0.0, k, 0.0, 0.0, 0.0, k], more) }
+/// Between a color and the gray as bright as it is.
+fn saturated(s: f32) -> Matrix54 {
+    let (r, g, b) = (0.2126 * (1.0 - s), 0.7152 * (1.0 - s), 0.0722 * (1.0 - s))
+    mixing([r + s, g, b, r, g + s, b, r, g, b + s], 0.0)
+}
+fn browned(k: f32) -> Matrix54 {
+    let all = [0.393f32, 0.769, 0.189, 0.349, 0.686, 0.168, 0.272, 0.534, 0.131]
+    let rows = [0.0f32; 9]
+    for i in 0..3u64 { for j in 0..3u64 { rows[i * 3 + j] = (if i == j { 1.0 - k } else { 0.0 }) + all[i * 3 + j] * k } }
+    mixing(rows, 0.0)
+}
+fn turned(degrees: f32) -> Matrix54 {
+    let a = degrees * std.f32.PI / 180.0
+    let (c, s) = (a.cos(), a.sin())
+    mixing([
+        0.213 + c * 0.787 - s * 0.213, 0.715 - c * 0.715 - s * 0.715, 0.072 - c * 0.072 + s * 0.928,
+        0.213 - c * 0.213 + s * 0.143, 0.715 + c * 0.285 + s * 0.140, 0.072 - c * 0.072 - s * 0.283,
+        0.213 - c * 0.213 - s * 0.787, 0.715 - c * 0.715 + s * 0.715, 0.072 + c * 0.928 + s * 0.072,
+    ], 0.0)
+}
+
+/// A filter of facet 203: of the colors, a blur, and a shadow of what is drawn (`drop`, `x`, `y`, `soft`), and a blend.
+pub struct Filter {
+    pub blur: f32 = 0.0, pub brightness: f32 = 1.0, pub contrast: f32 = 1.0, pub saturate: f32 = 1.0,
+    pub gray: f32 = 0.0, pub sepia: f32 = 0.0, pub invert: f32 = 0.0, pub hue: f32 = 0.0,
+    pub x: f32 = 0.0, pub y: f32 = 0.0, pub soft: f32 = 0.0,
+    pub drop: host.win.draw.read.Color = host.win.draw.read.NO_COLOR,
+    pub blend: u32 = 0,
+}
+pub fn Filter.drops(f: Filter) -> bool { (f.drop.light | f.drop.dark) != 0 }
+pub fn Filter.colors(f: Filter) -> bool { f.brightness != 1.0 || f.contrast != 1.0 || f.saturate != 1.0 || f.gray > 0.0 || f.sepia > 0.0 || f.invert > 0.0 || f.hue != 0.0 }
+pub fn Filter.any(f: Filter) -> bool { f.blur > 0.0 || f.colors() || f.drops() || f.blend != 0 }
+/// How far past the node what it draws may reach through it.
+pub fn Filter.reach(f: Filter) -> f32 {
+    let most = if f.blur > 0.0 { 3.0 * f.blur + 1.0 } else { 0.0 }
+    if f.drops() { most += f.x.abs().max(f.y.abs()) + f.soft * 1.5 + 1.0 }
+    most
+}
+/// The colors one after the other, for `CLSID_D2D1ColorMatrix` with its output clamped: nothing is cut off before the
+/// last.
+pub fn Filter.matrix(f: Filter) -> Matrix54 {
+    let all = evenly(1.0, 0.0)
+    if f.brightness != 1.0 { all = then(all, evenly(f.brightness, 0.0)) }
+    if f.saturate != 1.0 || f.gray > 0.0 { all = then(all, saturated(f.saturate * (1.0 - f.gray.min(1.0)))) }
+    if f.contrast != 1.0 { all = then(all, evenly(f.contrast, 0.5 - 0.5 * f.contrast)) }
+    if f.sepia > 0.0 { all = then(all, browned(f.sepia.min(1.0))) }
+    if f.invert > 0.0 { all = then(all, evenly(1.0 - 2.0 * f.invert.min(1.0), f.invert.min(1.0))) }
+    if f.hue != 0.0 { all = then(all, turned(f.hue)) }
+    all
+}
+/// The standard deviation of the blur, in pixels, for a node whose transform makes things `larger`.
+pub fn Filter.deviation(f: Filter, larger: f32) -> f32 { (f.blur * larger).min(250.0) }
+/// The shadow: its standard deviation, and how far it is moved by the transform `at` of the node.
+pub fn Filter.shadow(f: Filter, at: host.win.draw.matrix.Matrix) -> (f32, host.win.draw.matrix.Point) {
+    ((f.soft / 2.0 * host.win.draw.matrix.stretch(at)).max(0.0).min(250.0), host.win.draw.matrix.Point { x: f.x * at.m11 + f.y * at.m21, y: f.x * at.m12 + f.y * at.m22 })
+}
+/// Facet 203; none when it is gone or does nothing.
+pub fn read_filter(b: [u8], has: bool) -> Option<Filter> {
+    if !has { return .None }
+    let r = host.win.draw.read.Reader { at: 0 }
+    let f = Filter {}
+    f.blur = r.f32(b); f.brightness = r.f32(b); f.contrast = r.f32(b); f.saturate = r.f32(b)
+    f.gray = r.f32(b); f.sepia = r.f32(b); f.invert = r.f32(b); f.hue = r.f32(b)
+    f.x = r.f32(b); f.y = r.f32(b); f.soft = r.f32(b).max(0.0)
+    f.drop = r.color(b)
+    f.blend = r.u32(b)
+    if f.blend > 27 || (f.blend > 15 && f.blend < 26) { f.blend = 0 }
+    if f.any() { .Some(f) } else { .None }
+}
+
+// ---- Materials
+
+/// What lies behind a node, facet 204: a material, how soft, its tone (0 as the app, 1 light, 2 dark), flags (1: the
+/// system's own, behind the window), glass (1, or 2 for the clear kind) and a tint.
+@derive(Copy) pub struct Backdrop { pub material: u32, pub blur: f32, pub tone: u32, pub flags: u32, pub glass: u32, pub tint: host.win.draw.read.Color }
+pub fn read_backdrop(b: [u8]) -> Backdrop {
+    let r = host.win.draw.read.Reader { at: 0 }
+    let material = r.u32(b)
+    let blur = r.f32(b)
+    let (tone, flags, glass) = (r.u32(b), r.u32(b), r.u32(b))
+    Backdrop { material, blur, tone, flags, glass, tint: r.color(b) }
+}
+/// How soft it makes what is behind, in points: glass always does.
+pub fn Backdrop.softness(b: Backdrop) -> f32 { b.blur.max(if b.glass != 0 { 6.0 } else { 0.0 }).min(30.0) }
+/// How much of what is behind it needs to be read around it, or none (-1) when it reads nothing itself.
+pub fn Backdrop.reads(b: Backdrop) -> f32 { if b.flags & 1 == 0 { 2.0 * b.softness() } else { -1.0 } }
+pub fn Backdrop.strength(b: Backdrop) -> f32 { (b.blur / 30.0).max(0.0).min(1.0) }
+/// Whether it draws anything at all.
+pub fn Backdrop.shows(b: Backdrop) -> bool { b.strength() > 0.0 || b.glass != 0 }
+/// Whether it is dark, for an app that is now dark or not.
+pub fn Backdrop.night(b: Backdrop, dark: bool) -> bool { if b.tone == 0 { dark } else { b.tone == 2 } }
+/// The color of its body before its alpha: dark at night and for a panel over all, else light. High contrast has the
+/// system's own instead.
+pub fn Backdrop.body(b: Backdrop, night: bool) -> host.win.draw.gradient.Rgba {
+    let v: f32 = if night || b.material == 13 { 0.173 } else { 0.988 }
+    host.win.draw.gradient.Rgba { r: v, g: v, b: v, a: 1.0 }
+}
+/// How much of its own color a material has over what is behind it.
+pub fn body_of(material: u32) -> f32 {
+    if material == 0 || material == 14 { 0.45 }                                        // ultra thin, full screen
+    else if material == 1 { 0.58 }
+    else if material == 2 || material == 7 || material == 8 || material == 13 { 0.72 }  // regular, menus, popovers, a panel over all
+    else if material == 3 || material == 11 || material == 15 { 0.86 }                 // thick, sheets, tooltips
+    else if material >= 4 && material <= 10 { 0.8 }
+    else { 0.94 }                                                                      // the backgrounds of windows
+}
+/// The alpha of the body: over what was read behind (`behind`), or alone; opaque where nothing shows through.
+pub fn Backdrop.body_alpha(b: Backdrop, behind: bool, sees: bool) -> f32 {
+    let strength = b.strength()
+    if behind { return if b.glass == 2 { 0.08 } else if b.glass == 1 { 0.4 } else { body_of(b.material) * strength } }
+    if b.glass == 0 && strength < 1.0 && sees { body_of(b.material) * strength } else { 1.0 }
+}
+/// The blur of what is behind, a standard deviation in pixels for a node whose transform makes things `larger`, and how
+/// much livelier its colors become through it.
+pub fn Backdrop.blur_of(b: Backdrop, larger: f32) -> (f32, f32) {
+    let soft = b.softness() * larger.max(0.01)
+    (if b.glass == 2 { soft / 4.0 } else { soft }, 1.0 + 0.4 * b.strength())
+}
+/// The tint of glass, with less of its alpha.
+pub fn tinted(c: host.win.draw.gradient.Rgba) -> host.win.draw.gradient.Rgba { c.faded(0.6) }
+/// The bright edge of glass, brightest where the light falls on it: from the top down, a line 1 point wide half a point in.
+pub fn rim(night: bool) -> Vec<host.win.draw.gradient.Stop> {
+    let light: f32 = if night { 0.35 } else { 0.8 }
+    let white = host.win.draw.gradient.Rgba { r: 1.0, g: 1.0, b: 1.0, a: light }
+    [host.win.draw.gradient.Stop { color: white, at: 0.0 }, host.win.draw.gradient.Stop { color: white.faded(0.15), at: 0.5 }, host.win.draw.gradient.Stop { color: white.faded(0.5), at: 1.0 }]
+}
