@@ -68,11 +68,11 @@ Every `.cpp` in `host/win/*/` is compiled into the app. A file names the librari
 | `host/win/host.h` | the contract: nodes, drawing, input, registering, threads, the app |
 | `host/win/core/main.cpp` | `wWinMain`, the message loop, timers, `post`, the frame clock, the app's name and folders, the log |
 | `host/win/core/loop.cpp` | the conversation with Blood: events in, operations out; slots; what the parts registered |
-| `host/win/core/node.cpp`, `color.cpp`, `draw.cpp` | boxes, their looks and hit testing; colors; devices and drawing the tree |
+| `host/win/core/node.cpp`, `color.blood`, `draw.cpp` | boxes, their looks and hit testing; colors; devices and drawing the tree |
 | `host/win/core/paint.cpp` | what a window shows: which part is drawn again, and the sheets around visuals of other devices |
 | `host/win/core/window.cpp` | windows, their title bar, places, full screen, screens, the environment |
 | `host/win/core/pointer.cpp`, `focus.cpp`, `scroll.cpp` | the mouse; focus, keys and shortcuts; scroll views |
-| `host/win/core/app.cpp`, `work.cpp`, `script.blood` | appearance, languages, the app's life; `Cmds.work`; `VEIN_SCRIPT` and its verbs (`flat_script.cpp` keeps those that parts add with `onVerb`) |
+| `host/win/core/app.cpp`, `work.blood`, `script.blood` | appearance, languages, the app's life; `Cmds.work`; `VEIN_SCRIPT` and its verbs (`flat_script.cpp` keeps those that parts add with `onVerb`) |
 | `host/win/core/monitor.blood`, `crash.cpp` | the performance monitor and its panel; what is left of an app that crashed |
 | `host/win/core/core.h` | what these files share. Other folders use `host.h` alone |
 | `host/win/text/` | `layout.h`: setting a text in its room, measuring and drawing it; text nodes; fonts. `edit.h`: letters, selection, undo and keys of a text that is edited, without a look, done in `edit.blood` with `editor.blood` and `bounds.blood`; `sheet.h`: such a text as it is set, a paragraph at a time; `input.h`: input methods, whose store is `input.blood`; `field.h`: fields and areas, their menu; `select.h`: selecting text nobody types in, which `select.blood` does; `spell.h`: misspelled words |
@@ -91,7 +91,7 @@ Every `.cpp` in `host/win/*/` is compiled into the app. A file names the librari
 | `host/win/rich/` | The rich text editor, in Blood: `story.blood`, its text, read paragraph by paragraph and set only where it changed, and where everything in it is; `story_win.blood` and `draw_win.blood`, setting it with DirectWrite and drawing it; `editor.blood`, `hands.blood`, `reads.blood`, `board.blood`, what the document says and hears, keys and the pointer, assistive technology, copying, pasting and RTF, none of which knows Windows; `node.blood` with `node_talk.blood`, `node_hands.blood`, `node_reads.blood` and `board_win.blood`, the same asked of Windows. `blood.h`: what it needs of parts that are C++ still |
 | `host/win/touch/` | `finger.cpp`: what a finger or a pen is for; `slide.cpp`: scroll views under it; `roll.blood`: what scrolls itself; `zoom.blood`, `swipe.cpp`, `lift.cpp`, `refresh.blood`: two fingers, and what a list does with one; `blood.h`, `flat.cpp`: what their Blood uses of the C++ beside it. Nothing for other parts: what they need is in `host.h` |
 | `host/win/core/dev.cpp` | only with `--dev`: the line to the Mac of `vein dev`, taking new code, and the bar that shows errors |
-| `host/win/update/` | `trust.blood`: whose signature a program has, which `update.h` asks; `update.cpp`: feeds, downloads and installing; `swap.h`: putting a new version in the place of the old; `setup.cpp`: installing and removing; `words.h`: what the uninstaller says. The installer is Blood: `tools/windows/installer.blood`, a program of its own, with `installer.blood`, what it decides, `swap.blood` and `swap_win.blood`, the same as `swap.h`, and `words.blood` |
+| `host/win/update/` | In Blood: `update_win.blood`: feeds, downloads and installing, with `fetch.blood` and `archive.blood`, what they decide; `trust.blood`: whose signature a program has; `swap_win.blood` with `swap.blood`: putting a new version in the place of the old; `setup_win.blood` with `setup.blood`: installing and removing; `words.blood`: what they say. The installer is a program of its own, `tools/windows/installer.blood`, with `installer.blood`, what it decides |
 | `host/win/access/` | `access.h`: how a node describes itself to screen readers; `tree.cpp`: which elements there are; `provider.cpp`, `range.cpp`: UI Automation's questions about them and their text; `notice.cpp`: what is told without a question |
 
 ## How it starts and ends
@@ -816,9 +816,10 @@ them, and what an update has to pass, is in [windows-build.md](windows-build.md)
 - **After a trap** Blood's functions answer 0 and keep a code for the thread. The core asks for it after each call and ends the
   app with it (`endTrapped`).
 - **An uninstaller has to know what is written.** Who writes something more for the app into the registry, or a file outside of its data folder, takes
-  it away in `forgetApp` in `update/setup.cpp`.
+  it away in `forget` in `update/setup.blood`, and in `carry_out` of `setup_win.blood` when it is of a new kind.
 - **The installer** has the bridge in it and the files of `update/` that `INSTALLER` in `bin/vein` names. They must not need anything else of the
-  host. `swap_win.blood` is one of them; the app takes it too, in place of `swap.h`, when its update and removal are Blood.
+  host. `swap_win.blood`, the exchange of two versions, is one of them, and the same for the app's updates. What the app alone does with Windows
+  is in `setup_win.blood` and `update_win.blood`.
 - `hooks().instead` runs before OLE, windows and the single copy. Arguments that begin with `--vein-` are the host's.
 
 What differs from the Mac, or is left out:
