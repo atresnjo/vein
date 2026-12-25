@@ -1,0 +1,819 @@
+/// A map: `map` of native/media.blood. Windows has none for programs, so this one draws the square pictures map servers have
+/// for each zoom, 256 points a side in Mercator's projection, and what lies on them. They come from OpenStreetMap, whose rules
+/// for that are https://operations.osmfoundation.org/policies/tiles/: who made the map is told on it, what was loaded is kept,
+/// and nothing is loaded that nobody looks at. An app with a server of its own names it in resources/maps.txt, a line each:
+///
+///     standard=https://tiles.example.com/{z}/{x}/{y}.png
+///     standard.by=© Example
+///     standard.link=https://example.com/about
+///     standard.most=18
+///
+/// The kinds are standard, muted, satellite and hybrid, each also with `.dark` behind (`standard.dark=…`). Satellite pictures
+/// are free nowhere: without a line of their own the standard map shows. North is always up.
+namespace host.win.media.use.map
+
+const M_USER: u32 = 1
+const M_FOLLOW: u32 = 2
+const M_ZOOM: u32 = 4
+const M_SCROLL: u32 = 8
+const M_SCALE: u32 = 128
+const M_FREE: u32 = M_ZOOM | M_SCROLL
+
+/// How long a picture is at zoom 0, in points, and the meters around the equator.
+const SIDE: f64 = 256.0
+const AROUND: f64 = 40075016.686
+const PI: f64 = std.f64.PI
+/// The closest zoom.
+const MOST: f64 = 20.0
+
+/// As C++ clamps: what is no number stays so.
+fn clamp(x: f64, least: f64, most: f64) -> f64 { if x < least { least } else if most < x { most } else { x } }
+
+@derive(Copy) pub struct Point { pub x: f32 = 0.0, pub y: f32 = 0.0 }
+@derive(Copy) pub struct Size { pub w: f32 = 0.0, pub h: f32 = 0.0 }
+@derive(Copy) pub struct Box { pub x: f32 = 0.0, pub y: f32 = 0.0, pub w: f32 = 0.0, pub h: f32 = 0.0 }
+pub fn Box.contains(b: Box, p: Point) -> bool { p.x >= b.x && p.y >= b.y && p.x < b.x + b.w && p.y < b.y + b.h }
+pub fn Box.meets(a: Box, b: Box) -> bool { a.x < b.x + b.w && b.x < a.x + a.w && a.y < b.y + b.h && b.y < a.y + a.h }
+
+// Places
+
+/// A place as shares of the world, from the top left.
+@derive(Copy) pub struct Spot { pub x: f64 = 0.5, pub y: f64 = 0.5 }
+pub fn Spot.at(lat: f64, lon: f64) -> Spot {
+    let s = std.f64.sin(clamp(lat, -85.05112878, 85.05112878) * PI / 180.0)
+    Spot { x: lon / 360.0 + 0.5, y: 0.5 - std.f64.ln((1.0 + s) / (1.0 - s)) / (4.0 * PI) }
+}
+pub fn lat_of(y: f64) -> f64 { std.f64.atan(std.f64.sinh(PI * (1.0 - 2.0 * y))) * 180.0 / PI }
+pub fn lon_of(x: f64) -> f64 { (x - x.floor()) * 360.0 - 180.0 }
+
+// Where the pictures come from
+
+/// The lines of maps.txt: what stands before the first "=" and what after it.
+pub fn lines(text: str) -> Vec<(str, str)> {
+    let all: Vec<(str, str)> = []
+    for line in text.replace("\r", "\n").split("\n") {
+        if line.starts_with("#") { continue }
+        let .Some(eq) = line.find_byte_from(0, { b => b == '=' }) else { continue }
+        all.push((line[0..eq].clone(), line[eq + 1..line.len()].clone()))
+    }
+    all
+}
+/// The first one counts.
+fn value(all: [(str, str)], key: str) -> str {
+    for one in all { if one.0 == key { return one.1.clone() } }
+    ""
+}
+/// The number a text begins with, 0 for none.
+fn number(s: str) -> i64 {
+    let i: u64 = 0
+    while i < s.len() && (s.byte(i) == ' ' || (s.byte(i) >= 9 && s.byte(i) <= 13)) { i += 1 }
+    let less = i < s.len() && s.byte(i) == '-'
+    if less || (i < s.len() && s.byte(i) == '+') { i += 1 }
+    let n: i64 = 0
+    while i < s.len() && s.byte(i) >= '0' && s.byte(i) <= '9' {
+        n = std.num.min(n * 10 + (s.byte(i) - '0').to_i64(), 1000000)
+        i += 1
+    }
+    if less { -n } else { n }
+}
+
+/// `address` has a {z}, {x} and {y} in it; `by` and `link` tell who made the map; `most` is the closest zoom there are pictures
+/// for; `dark`: it is a dark map already, `own`: the app named it for this kind.
+pub struct Server { pub address: str, pub by: str, pub link: str, pub most: i32 = 19, pub dark: bool = false, pub own: bool = false }
+
+/// What to load for a kind now. A satellite map that is not `own` shows the standard one.
+pub fn Server.of(all: [(str, str)], kind: u32, dark: bool) -> Server {
+    let name = match kind { 0 => "standard", 1 => "muted", 2 => "satellite", _ => "hybrid" }
+    for night in [true, false] {
+        if night && !dark { continue }
+        let key = if night { "$name.dark" } else { name.clone() }
+        let address = value(all, key)
+        if address.is_empty() { continue }
+        let most = number(value(all, "$key.most"))
+        return Server {
+            address, by: value(all, "$key.by"), link: value(all, "$key.link")
+            most: if most > 0 { std.num.min(most, 22).to_i32() } else { 19 }
+            dark: night || kind >= 2 // a picture from above looks the same at night
+            own: true
+        }
+    }
+    if kind != 0 { return Server { own: false, ..Server.of(all, 0, dark) } }
+    Server { address: "https://tile.openstreetmap.org/{z}/{x}/{y}.png", by: "© OpenStreetMap contributors", link: "https://www.openstreetmap.org/copyright" }
+}
+
+/// How a picture is changed to fit the look of the app; both can be.
+const DARKER: u32 = 1
+const PALER: u32 = 2
+pub fn Server.look(s: Server, kind: u32, night: bool) -> u32 {
+    (if night && !s.dark { DARKER } else { 0 }) | (if kind == 1 && !s.own { PALER } else { 0 })
+}
+/// The color behind the pictures.
+pub fn Server.behind(s: Server, kind: u32, night: bool) -> u32 {
+    if night && !s.dark { 0x1C1F24 } else if kind >= 2 && s.own { 0x10141A } else { 0xE8EAED }
+}
+
+/// Changes the pixels of a picture, blue, green, red and alpha each, to a look.
+pub fn recolor(mut pixels: [u8], look: u32) {
+    if look == 0 { return }
+    let n = pixels.len() / 4 * 4
+    let i: u64 = 0
+    while i + 16 <= n {
+        std.simd.u32x4.store(recolored(std.simd.u32x4.load(pixels, i), look), mut pixels, i)
+        i += 16
+    }
+    if i == n { return }
+    let rest = [0u8; 16]
+    for k in i..n { rest[k - i] = pixels[k] }
+    let last = recolored(std.simd.u32x4.load(rest, 0), look)
+    std.simd.u32x4.store(last, mut rest, 0)
+    for k in i..n { pixels[k] = rest[k - i] }
+}
+/// Four pixels at once, the same color of all four beside each other.
+@inline fn recolored(four: simd<u32, 4>, look: u32) -> simd<u32, 4> {
+    let low = std.simd.u32x4.splat(255)
+    let b = std.simd.u32x4.to_f32(four & low)
+    let g = std.simd.u32x4.to_f32((four >> std.simd.u32x4.splat(8)) & low)
+    let r = std.simd.u32x4.to_f32((four >> std.simd.u32x4.splat(16)) & low)
+    let white = each(255.0)
+    if look & DARKER != 0 {
+        // Light for dark, with the hues as they were
+        let (x, y, z) = (white - r, white - g, white - b)
+        r = each(-0.574) * x + each(1.43) * y + each(0.144) * z
+        g = each(0.426) * x + each(0.43) * y + each(0.144) * z
+        b = each(0.426) * x + each(1.43) * y - each(0.856) * z
+        r = each(18.0) + r * each(0.85)
+        g = each(18.0) + g * each(0.85)
+        b = each(20.0) + b * each(0.85)
+    }
+    if look & PALER != 0 {
+        let gray = each(0.213) * r + each(0.715) * g + each(0.072) * b
+        r = gray + (r - gray) * each(0.3)
+        g = gray + (g - gray) * each(0.3)
+        b = gray + (b - gray) * each(0.3)
+        if look & DARKER == 0 {
+            r = white - (white - r) * each(0.8)
+            g = white - (white - g) * each(0.8)
+            b = white - (white - b) * each(0.8)
+        }
+    }
+    (four & std.simd.u32x4.splat(0xFF000000)) | whole(b) | (whole(g) << std.simd.u32x4.splat(8)) | (whole(r) << std.simd.u32x4.splat(16))
+}
+@inline fn each(n: f32) -> simd<f32, 4> { std.simd.f32x4.splat(n) }
+@inline fn whole(v: simd<f32, 4>) -> simd<u32, 4> { std.simd.f32x4.to_u32(std.simd.f32x4.clamp(v, 0.0, 255.0) + each(0.5)) }
+
+// The pictures, which all maps share
+
+/// One picture: of which server and in which look, the zoom, and its place there from the top left.
+@derive(Copy, Eq, Ord, Hash) pub struct Place { pub server: u32 = 0, pub look: u32 = 0, pub z: u32 = 0, pub x: u32 = 0, pub y: u32 = 0 }
+
+/// Where to load it from.
+pub fn Place.address(p: Place, of: str) -> str {
+    let all = of.clone()
+    for (what, n) in [("{z}", p.z), ("{x}", p.x), ("{y}", p.y)] {
+        if std.text.find_sub_in(all, 0, all.len(), what) is .Some(i) { all = "${all[0..i]}$n${all[i + 3..all.len()]}" }
+    }
+    all
+}
+/// The file it is kept in, in the folder of the cache.
+pub fn Place.file(p: Place, of: str) -> str { "maps\\${std.hash.fnv1a(of)}\\${p.z}\\${p.x}\\${p.y}" }
+/// Whether a file nobody wrote for two months goes. Both times are Windows' own, in tenths of a microsecond.
+pub fn stale(now: i64, written: i64) -> bool { now.wrapping_sub(written) > 60 * 86400 * 10000000 }
+
+pub enum Has<P> { Nothing, Coming, Picture { one: P } }
+/// `used`, `again`: when it was last drawn, and from when it may be loaded once more after it `failed`, in ms.
+pub struct Tile<P> { pub has: Has<P>, pub used: f64 = 0.0, pub again: f64 = 0.0, pub failed: u32 = 0 }
+/// `servers` are the addresses a `Place` counts.
+pub struct Store<P> { pub tiles: std.Map<Place, Tile<P>>, pub servers: Vec<str> }
+pub fn Store.new<P>() -> Store<P> { Store { tiles: std.Map.new(), servers: [] } }
+
+/// How a `Place` names the server with this address.
+pub fn Store.server<P>(mut s: Store<P>, address: str) -> u32 {
+    for i in 0..s.servers.len() { if s.servers[i] == address { return i.to_u32() } }
+    s.servers.push(address.clone())
+    (s.servers.len() - 1).to_u32()
+}
+
+/// What there is of it now.
+pub fn Store.at<P>(mut s: Store<P>, p: Place, ms: f64) -> Option<view P> from { s } {
+    let .Some(i) = s.tiles.index_of_opt(p) else { return .None }
+    let all = s.tiles.values_view_mut()
+    if all[i].has is .Picture { .. } { all[i].used = ms }
+    s.tiles.values_view()[i].picture()
+}
+fn Tile.picture<P>(t: Tile<P>) -> Option<view P> from { t } { if t.has is .Picture { one } { .Some(one) } else { .None } }
+
+/// What to do now: loads to give up, the ones to begin, and in how many ms to look again.
+pub struct Plan { pub stop: Vec<Place>, pub load: Vec<Place>, pub again: Option<u32> }
+
+/// Loads what the maps want, `all`, the first ones first and a few at a time, and gives up what nobody wants any longer.
+pub fn Store.pump<P>(mut s: Store<P>, all: [Place], ms: f64) -> Plan {
+    let needed: Set<Place> = Set.new()
+    for p in all { let _ = needed.insert(p) }
+    let plan = Plan { stop: [], load: [], again: .None }
+    let running: u64 = 0
+    for i in 0..s.tiles.len() {
+        if !(s.tiles.values_view()[i].has is .Coming) { continue }
+        let p = s.tiles.keys_view()[i]
+        if needed.contains(p) { running += 1; continue }
+        let all = s.tiles.values_view_mut()
+        all[i].has = .Nothing
+        plan.stop.push(p)
+    }
+    let next = std.f64.INFINITY
+    for p in all {
+        let i = s.tiles.ensure(p, Tile { has: .Nothing })
+        if !(s.tiles.values_view()[i].has is .Nothing) { continue }
+        let again = s.tiles.values_view()[i].again
+        if again > ms { next = next.min(again); continue }
+        if running == 6 { continue }
+        running += 1
+        let now = s.tiles.values_view_mut()
+        now[i].has = .Coming
+        plan.load.push(p)
+    }
+    if next.is_finite() { plan.again = .Some((next - ms).to_u32() + 1) }
+    // Two hundred that nobody shows are kept in memory.
+    let idle: Vec<(f64, Place)> = []
+    s.tiles.for_each { p, t => if !(t.has is .Coming) && !needed.contains(p) { idle.push((t.used, p)) } }
+    if idle.len() > 200 {
+        idle.sort()
+        for one in idle[0..idle.len() - 200] { let _ = s.tiles.remove(one.1) }
+    }
+    plan
+}
+
+/// A load of `pump` ended, with none when it failed: the more often, the longer until the next.
+pub fn Store.came<P>(mut s: Store<P>, p: Place, move picture: Option<P>, ms: f64) {
+    let .Some(i) = s.tiles.index_of_opt(p) else { return }
+    let failed = s.tiles.values_view()[i].failed
+    let all = s.tiles.values_view_mut()
+    all[i] = match move picture {
+        .Some(one) => Tile { has: .Picture { one }, used: ms }
+        .None => Tile { has: .Nothing, again: ms + 5000.0 * std.f64.exp2(std.num.min(failed, 6).to_f64()), failed: failed + 1 }
+    }
+}
+
+// The view
+
+/// What is in the middle, and the zoom.
+@derive(Copy) pub struct View { pub c: Spot = Spot {}, pub z: f64 = 1.0 }
+/// How long the whole world is at a zoom, in points.
+fn world(z: f64) -> f64 { SIDE * std.f64.exp2(z) }
+
+/// What pictures a map draws: `most` is their closest zoom.
+@derive(Copy) pub struct Source { pub server: u32 = 0, pub look: u32 = 0, pub most: i32 = 19 }
+pub struct Pin { pub id: u32, pub at: Spot, pub title: str = "", pub detail: str = "" }
+
+/// A map and how it moves. Whoever changes it draws it again.
+pub struct Chart {
+    /// As the app said it: the center and the spans in degrees.
+    pub area: [f64; 4] = [0.0, 0.0, 0.0, 0.0]
+    pub flags: u32 = M_FREE
+    pub size: Size = Size {}
+    pub scale: f32 = 1.0
+    /// None until it is known what the app shows.
+    pub source: Option<Source> = .None
+    /// As they are drawn, the ones in front last, and the `id` of the chosen one, 0 for none.
+    pub pins: Vec<Pin> = []
+    pub picked: u32 = 0
+    /// Where the user is, and the meters around it that it can be off.
+    pub me: Option<Spot> = .None
+    pub unsure: f64 = 0.0
+    /// It shows other pictures than it did: time for `Store.pump`.
+    pub dirty: bool = true
+    pub at: View = View {}
+    /// A flight, while `flying`.
+    pub from: View = View {}
+    pub to: View = View {}
+    pub flying: bool = false
+    /// Whether the user moved it since the app heard of it last, whether it follows them, whether `area` waits for a size.
+    pub user: bool = false
+    pub follows: bool = false
+    pub pending: bool = false
+    /// Whether the time of a `Settle` runs. It is off once the user moves the map again.
+    pub settling: bool = false
+    /// The hand on it, and whether that moved or stopped it.
+    pub held: bool = false
+    pub dragged: bool = false
+    pub grip: Point = Point {}
+    pub last: Point = Point {}
+    pub last_ms: f64 = 0.0
+    /// The speed in points a second, of the hand and of its own.
+    pub hand_x: f64 = 0.0
+    pub hand_y: f64 = 0.0
+    pub vx: f64 = 0.0
+    pub vy: f64 = 0.0
+    /// Where a zoom on its way about `grip` ends, -1 for none.
+    pub goal: f64 = -1.0
+}
+
+/// What to do after something happened to a map.
+@derive(Copy, Eq) pub enum Then {
+    /// It was nothing for the map.
+    Pass
+    Nothing
+    /// `tick` before each frame until that says something else.
+    Run
+    /// As `Run`, with a flight that starts now.
+    Fly
+    /// Tell the app `settled` in so many ms, instead of the time said before.
+    Settle(u32)
+    /// It was a click: `tap`.
+    Tap
+    /// The app hears that this pin is chosen, 0 for none.
+    Pick(u32)
+    /// Open the page of who made the map.
+    Link
+}
+
+fn Chart.least(m: Chart) -> f64 { std.f64.log2(m.size.h.max(1.0).to_f64() / SIDE).max(0.0) }
+fn Chart.has_size(m: Chart) -> bool { m.size.w > 0.0 && m.size.h > 0.0 }
+
+/// `v` without zooming too far or showing what is above or below the world. `x` is from 0 to 1 again.
+pub fn Chart.kept(m: Chart, v: View) -> View {
+    let least = m.least()
+    let z = clamp(v.z, least, least.max(MOST))
+    let half = m.size.h.to_f64() / world(z) / 2.0
+    View { c: Spot { x: v.c.x - v.c.x.floor(), y: if half >= 0.5 { 0.5 } else { clamp(v.c.y, half, 1.0 - half) } }, z }
+}
+/// The place with all of the region in sight. Without spans the zoom is `z`.
+pub fn Chart.fit(m: Chart, area: [f64; 4], z: f64) -> View {
+    let (lat, lon, tall, wide) = (area[0], area[1], area[2], area[3])
+    let v = View { c: Spot.at(lat, lon), z }
+    if tall > 0.0 && wide > 0.0 {
+        let top = Spot.at(lat + tall / 2.0, 0.0).y
+        let bottom = Spot.at(lat - tall / 2.0, 0.0).y
+        v.c.y = (top + bottom) / 2.0
+        // Spans near 0 are infinitely close, which `kept` keeps in bounds.
+        let across = m.size.w.to_f64() / (SIDE * wide.min(360.0) / 360.0)
+        v.z = std.f64.log2(across.min(m.size.h.to_f64() / (SIDE * (bottom - top).max(0.000000001))))
+    }
+    m.kept(v)
+}
+pub fn Chart.to_view(m: Chart, s: Spot) -> Point {
+    let all = world(m.at.z)
+    let dx = s.x - m.at.c.x
+    dx -= dx.round() // the short way round
+    Point { x: (dx * all + (m.size.w / 2.0).to_f64()).to_f32(), y: ((s.y - m.at.c.y) * all + (m.size.h / 2.0).to_f64()).to_f32() }
+}
+pub fn Chart.to_world(m: Chart, p: Point) -> Spot {
+    let all = world(m.at.z)
+    Spot { x: m.at.c.x + (p.x - m.size.w / 2.0).to_f64() / all, y: m.at.c.y + (p.y - m.size.h / 2.0).to_f64() / all }
+}
+/// The view at zoom `z` that has `s` at `p`.
+fn Chart.about(m: Chart, s: Spot, p: Point, z: f64) -> View {
+    let all = world(z)
+    View { c: Spot { x: s.x - (p.x - m.size.w / 2.0).to_f64() / all, y: s.y - (p.y - m.size.h / 2.0).to_f64() / all }, z }
+}
+
+/// It is drawn at another size, on its way to one too: what is in the middle stays there.
+pub fn Chart.sized(mut m: Chart, size: Size) {
+    let first = !m.has_size()
+    m.size = size
+    if size.w <= 0.0 || size.h <= 0.0 { return }
+    if first {
+        m.at = if m.pending { m.fit(m.area, 11.0) } else { m.kept(View { c: Spot.at(25.0, 0.0), z: 0.0 }) }
+        m.pending = false
+    } else { m.at = m.kept(m.at) }
+    if m.flying { m.to = m.kept(m.to) }
+    m.dirty = true
+}
+
+fn Chart.put(mut m: Chart, to: View) {
+    m.at = m.kept(to)
+    m.dirty = true
+}
+fn Chart.stop(mut m: Chart) {
+    m.flying = false
+    m.goal = -1.0
+    m.vx = 0.0
+    m.vy = 0.0
+}
+fn Chart.by_user(mut m: Chart) {
+    m.follows = false
+    m.user = true
+    m.settling = false
+}
+fn Chart.settle(mut m: Chart, ms: u32) -> Then {
+    m.settling = true
+    .Settle(ms)
+}
+
+/// `calm` here and below: the user wants no motion.
+fn Chart.go(mut m: Chart, to: View, animated: bool, calm: bool) -> Then {
+    let v = m.kept(to)
+    m.stop()
+    // The short way round the world, too.
+    v.c.x += (m.at.c.x - v.c.x).round()
+    let away = std.f64.hypot(v.c.x - m.at.c.x, v.c.y - m.at.c.y) * world(m.at.z.min(v.z)) > (4.0 * m.size.w.max(m.size.h)).to_f64()
+    if !animated || away || calm || m.size.w <= 0.0 { m.put(v); return .Nothing }
+    m.from = m.at
+    m.to = v
+    m.flying = true
+    m.dirty = true
+    .Fly
+}
+
+/// What the app says. A region that is as it was is left alone: the user may have moved the map since.
+pub fn Chart.told(mut m: Chart, area: [f64; 4], flags: u32, picked: u32, calm: bool) -> Then {
+    m.flags = flags
+    m.picked = picked
+    m.follows = flags & M_FOLLOW != 0
+    if flags & (M_USER | M_FOLLOW) == 0 { m.me = .None }
+    let then: Then = .Nothing
+    if m.follows && !m.held && m.size.w > 0.0 && m.me is .Some(s) { then = m.go(View { c: s, z: m.at.z }, true, calm) }
+    let (finite, same, had, has) = (true, true, false, false)
+    for i in 0..4u64 {
+        finite = finite && area[i].is_finite()
+        same = same && area[i].to_bits() == m.area[i].to_bits()
+        had = had || m.area[i] != 0.0
+        has = has || area[i] != 0.0
+    }
+    if finite && !same {
+        m.area = area
+        if has {
+            m.user = false
+            if m.has_size() { then = m.go(m.fit(area, m.at.z), had, calm) } else { m.pending = true }
+        }
+    }
+    then
+}
+
+/// The user was found, within so many meters.
+pub fn Chart.found(mut m: Chart, lat: f64, lon: f64, unsure: f64, calm: bool) -> Then {
+    m.me = .Some(Spot.at(lat, lon))
+    m.unsure = unsure
+    if !m.follows || m.held || m.size.w <= 0.0 { return .Nothing }
+    m.go(m.fit([lat, lon, 0.0, 0.0], m.at.z.max(15.0)), true, calm)
+}
+/// What is further south stands in front.
+pub fn Chart.pinned(mut m: Chart, move pins: Vec<Pin>) {
+    m.pins = pins
+    m.pins.sort_by { a, b => a.at.y.cmp(b.at.y) }
+}
+
+/// After the time of a `Settle`: what the app hears once the user moved the map and all is still, the center and the spans in
+/// degrees.
+pub fn Chart.settled(mut m: Chart) -> Option<[f64; 4]> {
+    let due = m.settling
+    m.settling = false
+    if !due || !m.user || m.held || m.flying || m.goal >= 0.0 || m.vx != 0.0 || m.vy != 0.0 { return .None }
+    m.user = false
+    let all = world(m.at.z)
+    let half = m.size.h.to_f64() / all / 2.0
+    .Some([lat_of(m.at.c.y), lon_of(m.at.c.x), lat_of(m.at.c.y - half) - lat_of(m.at.c.y + half), (m.size.w.to_f64() / all * 360.0).min(360.0)])
+}
+
+/// `by` zooms closer, with what is at `p` staying there.
+fn Chart.zoom(mut m: Chart, p: Point, by: f64, smooth: bool, calm: bool) -> Then {
+    m.by_user()
+    if m.flying { m.flying = false; m.goal = -1.0 }
+    let least = m.least()
+    m.goal = clamp((if m.goal >= 0.0 { m.goal } else { m.at.z }) + by, least, least.max(MOST))
+    m.grip = p
+    if smooth && !calm { return .Run }
+    m.put(m.about(m.to_world(p), p, m.goal))
+    m.goal = -1.0
+    m.settle(300)
+}
+
+/// The seconds between two frames, as `tick` takes them: a long wait counts as a tenth.
+pub fn seconds(from: f64, to: f64) -> f64 { clamp((to - from) / 1000.0, 0.0, 0.1) }
+
+/// Goes on with what is on its way. `way` is the share a flight went by its curve, none once that is over.
+pub fn Chart.tick(mut m: Chart, secs: f64, way: Option<f64>) -> Then {
+    if m.flying {
+        let .Some(t) = way else {
+            m.flying = false
+            m.put(m.to)
+            return if m.user { m.settle(0) } else { .Nothing }
+        }
+        let dz = m.to.z - m.from.z
+        // So that the place that stays where it is does so all the way.
+        let u = if dz.abs() < 0.01 { t } else { (1.0 - std.f64.exp2(-dz * t)) / (1.0 - std.f64.exp2(-dz)) }
+        let (a, b) = (m.from.c, m.to.c)
+        m.at = View { c: Spot { x: a.x + (b.x - a.x) * u, y: a.y + (b.y - a.y) * u }, z: m.from.z + dz * t }
+        return .Run
+    }
+    if m.goal >= 0.0 {
+        let rest = m.goal - m.at.z
+        let ends = rest.abs() < 0.005
+        m.put(m.about(m.to_world(m.grip), m.grip, if ends { m.goal } else { m.at.z + rest * (1.0 - std.f64.exp(-secs * 14.0)) }))
+        if !ends { return .Run }
+        m.goal = -1.0
+        return m.settle(150)
+    }
+    if m.vx == 0.0 && m.vy == 0.0 { return .Nothing }
+    let (all, slows) = (world(m.at.z), std.f64.exp(-secs * 4.5))
+    let v = m.at
+    v.c.x -= m.vx * secs / all
+    v.c.y -= m.vy * secs / all
+    m.put(v)
+    m.vx *= slows
+    m.vy *= slows
+    if !(std.f64.hypot(m.vx, m.vy) < 12.0) { return .Run }
+    m.vx = 0.0
+    m.vy = 0.0
+    m.settle(0)
+}
+
+// What it draws
+
+/// The zoom of the pictures for where it is, or is going.
+pub fn Chart.level(m: Chart, most: i32) -> i32 {
+    let z = (if m.flying { m.to.z } else { m.at.z }) + std.f64.log2(m.scale.to_f64()) * 0.5 + 0.3
+    std.num.clamp(z.floor().to_i32(), 0, most)
+}
+
+/// What it needs to show where it is, or where it is going, the middle first.
+pub fn Chart.wanted(m: Chart) -> Vec<Place> {
+    let .Some(of) = m.source else { return [] }
+    if !m.has_size() { return [] }
+    let v = if m.flying { m.to } else { m.at }
+    let z = m.level(of.most)
+    let n = 1i64 << z.to_i64()
+    let all = world(v.z)
+    let (mx, my) = (v.c.x * n.to_f64(), v.c.y * n.to_f64())
+    let w = m.size.w.to_f64() / all * n.to_f64() / 2.0
+    let h = m.size.h.to_f64() / all * n.to_f64() / 2.0
+    let far: Vec<(f64, Place)> = []
+    for y in std.num.max((my - h).floor().to_i64(), 0)..=std.num.min((my + h).floor().to_i64(), n - 1) {
+        for x in (mx - w).floor().to_i64()..=(mx + w).floor().to_i64() {
+            let away = std.f64.hypot(x.to_f64() + 0.5 - mx, y.to_f64() + 0.5 - my)
+            // Around the world it goes on from the start.
+            far.push((away, Place { server: of.server, look: of.look, z: z.to_u32(), x: (x & (n - 1)).to_u32(), y: y.to_u32() }))
+        }
+    }
+    far.sort()
+    [one.1 for one in far]
+}
+
+/// The edges of a picture in the map.
+@derive(Copy) pub struct Edges { pub left: f32, pub top: f32, pub right: f32, pub bottom: f32 }
+/// Which part of a picture shows: of `parts` by `parts`, the one at `x` and `y`.
+@derive(Copy) pub struct Part { pub parts: u32 = 1, pub x: u32 = 0, pub y: u32 = 0 }
+pub fn Part.of(p: Part, w: u32, h: u32) -> Edges {
+    let (a, b) = (w.to_f32() / p.parts.to_f32(), h.to_f32() / p.parts.to_f32())
+    let (x, y) = (p.x.to_f32() * a, p.y.to_f32() * b)
+    Edges { left: x, top: y, right: x + a, bottom: y + b }
+}
+
+/// Says each picture there is, where it goes and which part of it, in the order to draw them.
+pub fn Chart.pictures<P>(m: Chart, mut s: Store<P>, ms: f64, put: (view P, Edges, Part) -> ()) {
+    let .Some(of) = m.source else { return }
+    let all = world(m.at.z)
+    // On its way from far off there would be very many of the ones it goes to: coarser ones do until it is near.
+    let z = m.level(of.most).to_i64()
+    let covers = (m.size.w * m.size.h).to_f64()
+    while z > 0 {
+        let side = all / (1i64 << z).to_f64()
+        if !(covers / (side * side) > 300.0) { break }
+        z -= 1
+    }
+    let n = 1i64 << z
+    let left = m.at.c.x * all - (m.size.w / 2.0).to_f64()
+    let top = m.at.c.y * all - (m.size.h / 2.0).to_f64()
+    let side = all / n.to_f64()
+    let scale = m.scale.to_f64()
+    for y in std.num.max((top / side).floor().to_i64(), 0)..=std.num.min(((top + m.size.h.to_f64()) / side).floor().to_i64(), n - 1) {
+        for x in (left / side).floor().to_i64()..=((left + m.size.w.to_f64()) / side).floor().to_i64() {
+            let to = Edges {
+                left: even(x.to_f64() * side - left, scale), top: even(y.to_f64() * side - top, scale)
+                right: even((x + 1).to_f64() * side - left, scale), bottom: even((y + 1).to_f64() * side - top, scale)
+            }
+            let p = Place { server: of.server, look: of.look, z: z.to_u32(), x: (x & (n - 1)).to_u32(), y: y.to_u32() }
+            if s.at(p, ms) is .Some(one) { put(one, to, Part {}); continue }
+            // Until it is there: a part of a coarser one, and finer ones on that.
+            for up in 1..=std.num.min(p.z, 6) {
+                if s.at(Place { z: p.z - up, x: p.x >> up, y: p.y >> up, ..p }, ms) is .Some(one) {
+                    let parts = 1u32 << up
+                    put(one, to, Part { parts, x: p.x & (parts - 1), y: p.y & (parts - 1) })
+                    break
+                }
+            }
+            let mx = even((x.to_f64() + 0.5) * side - left, scale)
+            let my = even((y.to_f64() + 0.5) * side - top, scale)
+            for i in 0..4u32 {
+                if s.at(Place { z: p.z + 1, x: p.x * 2 + (i & 1), y: p.y * 2 + (i >> 1), ..p }, ms) is .Some(one) {
+                    let (east, south) = (i & 1 != 0, i > 1)
+                    put(one, Edges { left: if east { mx } else { to.left }, top: if south { my } else { to.top }, right: if east { to.right } else { mx }, bottom: if south { to.bottom } else { my } }, Part {})
+                }
+            }
+        }
+    }
+}
+/// Edges lie on whole pixels, so that nothing shines through between two.
+fn even(v: f64, scale: f64) -> f32 { ((v * scale).round() / scale).to_f32() }
+
+/// How far around the user's place they can be, in points.
+pub fn Chart.around(m: Chart, s: Spot) -> f32 {
+    (m.unsure / (AROUND * std.f64.cos(lat_of(s.y) * PI / 180.0)) * world(m.at.z)).to_f32()
+}
+pub fn Chart.sees(m: Chart, b: Box) -> bool { !(b.x > m.size.w || b.x + b.w < 0.0 || b.y > m.size.h || b.y + b.h < 0.0) }
+
+fn Chart.is_picked(m: Chart, p: Pin) -> bool { m.picked != 0 && p.id == m.picked }
+/// The chosen pin, which stands in front of all.
+pub fn Chart.chosen(m: Chart) -> Option<u64> {
+    for i in 0..m.pins.len() { if m.is_picked(m.pins[i]) { return .Some(i) } }
+    .None
+}
+/// A round head on a point, larger when it is chosen.
+pub fn Chart.box_of(m: Chart, p: Pin) -> Box {
+    let q = m.to_view(p.at)
+    let r: f32 = if m.is_picked(p) { 19.0 } else { 13.0 }
+    Box { x: q.x - r, y: q.y - r * 2.45, w: r * 2.0, h: r * 2.45 }
+}
+/// The pin at `p`, the one in front.
+pub fn Chart.pin_at(m: Chart, p: Point) -> Option<u64> {
+    let top = m.chosen()
+    if top is .Some(i) && m.box_of(m.pins[i]).contains(p) { return top }
+    let i = m.pins.len()
+    while i > 0 {
+        i -= 1
+        let b = m.box_of(m.pins[i])
+        if (Box { x: b.x - 3.0, y: b.y - 3.0, w: b.w + 6.0, h: b.h + 6.0 }).contains(p) { return .Some(i) }
+    }
+    .None
+}
+/// Where the name of a pin goes, none when it is out of sight or would lie on others: those in `taken`, which it joins. The
+/// pins in front come first.
+pub fn Chart.name_box(m: Chart, p: Pin, name: Size, mut taken: Vec<Box>) -> Option<Box> {
+    let q = m.to_view(p.at)
+    let b = Box { x: (q.x - name.w / 2.0).round(), y: (q.y + 2.0).round(), w: name.w, h: name.h }
+    if !m.sees(b) { return .None }
+    for other in taken { if other.meets(b) { return .None } }
+    taken.push(b)
+    .Some(b)
+}
+/// The words of a chosen pin, over it, and in sight as long as the pin is.
+pub fn Chart.callout(m: Chart, pin: Box, title: Size, detail: Size) -> Box {
+    let w = title.w.max(detail.w) + 24.0
+    let h = title.h + detail.h + 16.0
+    let least = pin.x.min(4.0)
+    let most = (m.size.w - 4.0 - w).max(pin.x + pin.w - w).max(least)
+    let (above, below) = (pin.y - h - 6.0, pin.y + pin.h + 6.0)
+    Box {
+        x: clamp((pin.x + pin.w / 2.0 - w / 2.0).to_f64(), least.to_f64(), most.to_f64()).to_f32().round()
+        y: (if above < 4.0 && below + h < m.size.h { below } else { above }).round()
+        w, h
+    }
+}
+/// Who made the map, at the bottom right, around words this large.
+pub fn Chart.by_box(m: Chart, words: Size) -> Box {
+    Box { x: m.size.w - words.w - 10.0, y: m.size.h - words.h - 2.0, w: words.w + 10.0, h: words.h + 2.0 }
+}
+
+/// The words over the scale and how long it is, in points.
+pub fn Chart.ruler(m: Chart, miles: bool) -> (str, f32) {
+    let meters = AROUND * std.f64.cos(lat_of(m.at.c.y) * PI / 180.0) / world(m.at.z) // in a point
+    let far: f64 = if miles { 1609.344 } else { 1000.0 }
+    let (unit, name) = if meters * 100.0 >= far { (far, if miles { "mi" } else { "km" }) } else if miles { (0.3048f64, "ft") } else { (1.0f64, "m") }
+    let (n, words) = rounded(meters * 100.0 / unit)
+    ("$words $name", (n * unit / meters).to_f32())
+}
+/// The longest of 1, 2, 5, 10, 20 … that fits in `room`, as a number and as C writes it with %g.
+fn rounded(room: f64) -> (f64, str) {
+    let all = room.max(0.000001)
+    let ten: f64 = 1.0
+    let zeros: i64 = 0
+    while zeros < 300 && all >= ten * 10.0 { ten *= 10.0; zeros += 1 }
+    let less: f64 = 1.0
+    while all < ten { less *= 10.0; ten = 1.0 / less; zeros -= 1 }
+    let first: u64 = if all / ten >= 5.0 { 5 } else if all / ten >= 2.0 { 2 } else { 1 }
+    let words = "$first"
+    if zeros > 5 { words = if zeros < 10 { "${first}e+0$zeros" } else { "${first}e+$zeros" } }
+    else if zeros < -4 { words = "${first}e-0${-zeros}" }
+    else if zeros < 0 {
+        words = "0."
+        for _ in 1..-zeros { words.push("0") }
+        words.push("$first")
+    } else { for _ in 0..zeros { words.push("0") } }
+    (first.to_f64() * ten, words)
+}
+
+// What the user does
+
+/// The left button, a finger or a pen goes down. A hand on the map stops it.
+pub fn Chart.down(mut m: Chart, p: Point, ms: f64) -> Then {
+    m.held = true
+    m.dragged = false
+    m.grip = p
+    m.last = p
+    m.last_ms = ms
+    if m.vx != 0.0 || m.vy != 0.0 || m.goal >= 0.0 || (m.flying && m.user) {
+        m.stop()
+        m.dragged = true
+        m.dirty = true
+    }
+    .Nothing
+}
+pub fn Chart.moved(mut m: Chart, p: Point, ms: f64) -> Then {
+    if !m.held { return .Pass }
+    if m.flags & M_SCROLL == 0 || (!m.dragged && std.f32.hypot(p.x - m.grip.x, p.y - m.grip.y) < 4.0) { return .Nothing }
+    if !m.dragged { m.dragged = true; m.last = p }
+    m.by_user()
+    m.flying = false
+    let secs = ((ms - m.last_ms) / 1000.0).max(0.001)
+    let (dx, dy) = ((p.x - m.last.x).to_f64(), (p.y - m.last.y).to_f64())
+    // The speed it leaves the hand with, of the last twentieth of a second
+    let share = (secs * 20.0).min(1.0)
+    m.hand_x += (dx / secs - m.hand_x) * share
+    m.hand_y += (dy / secs - m.hand_y) * share
+    m.last = p
+    m.last_ms = ms
+    let (v, all) = (m.at, world(m.at.z))
+    v.c.x -= dx / all
+    v.c.y -= dy / all
+    m.put(v)
+    .Nothing
+}
+/// The hand goes, or is `lost` to something else.
+pub fn Chart.up(mut m: Chart, ms: f64, lost: bool, calm: bool) -> Then {
+    if !m.held { return .Pass }
+    m.held = false
+    let (x, y) = (m.hand_x, m.hand_y)
+    m.hand_x = 0.0
+    m.hand_y = 0.0
+    if !m.dragged { return if lost { .Nothing } else { .Tap } }
+    if lost || !(ms - m.last_ms < 60.0) || !(std.f64.hypot(x, y) > 80.0) || calm { return m.settle(0) }
+    m.vx = x
+    m.vy = y
+    .Run
+}
+/// `by` are the words that tell who made the map, none without any.
+pub fn Chart.tap(mut m: Chart, p: Point, clicks: u32, by: Option<Size>, calm: bool) -> Then {
+    if by is .Some(words) && m.by_box(words).contains(p) { return .Link }
+    let on = m.pin_at(p)
+    if clicks == 2 && m.flags & M_ZOOM != 0 && on.is_none() { return m.zoom(p, 1.0, true, calm) }
+    m.choose(if on is .Some(i) { m.pins[i].id } else { 0 })
+}
+pub fn Chart.choose(mut m: Chart, id: u32) -> Then {
+    if id == m.picked { return .Nothing }
+    m.picked = id
+    .Pick(id)
+}
+/// `turn` is 120 for a notch, which is half of a zoom; a touchpad sends small parts of one, and those need no smoothing.
+pub fn Chart.wheel(mut m: Chart, p: Point, turn: i32, calm: bool) -> Then {
+    if m.flags & M_ZOOM == 0 || turn == 0 { return .Pass }
+    m.zoom(p, turn.to_f64() / 240.0, turn >= 60 || turn <= -60, calm)
+}
+
+/// Two fingers are on it, with `p` between them. `pinched` hears each move and how many times further apart they are.
+pub fn Chart.pinch(mut m: Chart, p: Point) -> Then {
+    m.by_user()
+    m.stop()
+    m.last = p
+    .Nothing
+}
+pub fn Chart.pinched(mut m: Chart, p: Point, wider: f32) -> Then {
+    m.by_user()
+    m.stop()
+    if wider > 0.0 {
+        // What was between the fingers stays there.
+        let s = m.to_world(if m.flags & M_SCROLL != 0 { m.last } else { p })
+        let z = m.kept(View { c: m.at.c, z: m.at.z + std.f64.log2(wider.to_f64()) }).z
+        m.last = p
+        m.put(m.about(s, p, z))
+    }
+    .Nothing
+}
+pub fn Chart.pinch_ends(mut m: Chart) -> Then {
+    m.by_user()
+    m.stop()
+    m.settle(0)
+}
+
+/// Bits of `mods`, and Windows' numbers of keys.
+const SHIFT: u32 = 1
+const CTRL: u32 = 2
+const ALT: u32 = 4
+const WIN: u32 = 8
+const ESCAPE: u32 = 0x1B
+const LEFT: u32 = 0x25
+const UP: u32 = 0x26
+const RIGHT: u32 = 0x27
+const DOWN: u32 = 0x28
+const ADD: u32 = 0x6B
+const SUBTRACT: u32 = 0x6D
+const PLUS: u32 = 0xBB
+const MINUS: u32 = 0xBD
+
+/// A key goes down.
+pub fn Chart.key(mut m: Chart, key: u32, mods: u32, calm: bool) -> Then {
+    if mods & (CTRL | ALT | WIN) != 0 { return .Pass }
+    if key == ESCAPE { return if m.picked != 0 { m.choose(0) } else { .Pass } }
+    let (closer, away) = (key == PLUS || key == ADD, key == MINUS || key == SUBTRACT)
+    if closer || away {
+        if m.flags & M_ZOOM == 0 { return .Pass }
+        return m.zoom(Point { x: m.size.w / 2.0, y: m.size.h / 2.0 }, if closer { 1.0 } else { -1.0 }, true, calm)
+    }
+    if key < LEFT || key > DOWN || m.flags & M_SCROLL == 0 { return .Pass }
+    let step: f32 = if mods & SHIFT != 0 { 1.0 } else { 0.25 }
+    let by = if key == LEFT || key == UP { -step } else { step }
+    let v = if m.flying { m.to } else { m.at }
+    let all = world(v.z)
+    if key == LEFT || key == RIGHT { v.c.x += (by * m.size.w).to_f64() / all } else { v.c.y += (by * m.size.h).to_f64() / all }
+    m.by_user()
+    let then = m.go(v, true, calm)
+    if then == .Fly { then } else { m.settle(300) }
+}
