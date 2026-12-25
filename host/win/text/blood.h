@@ -2,3 +2,4 @@
 #pragma once
 #include "blood_fonts.h"
 #include "blood_edit.h"
+#include "blood_input.h"
