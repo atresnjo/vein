@@ -17,7 +17,10 @@ const PRESS: objc.Side<objc.Strong> = objc.side("ios.box.press")
 /// The border of a view that is no box.
 const EDGED: objc.Side<host.Color> = objc.side("ios.box.edged")
 
-@derive(Copy) struct Box { slot: u32, paint: host.Paint }
+/// `plain`: of exactly this class, so that nothing asks UIKit for its color or overrides how it is set, and an own color
+/// goes to its layer as it is. `viewed`: UIKit keeps its color now. `look`: 1 for a light and 2 for a dark one, 0 until
+/// it is asked. `states`: it has a look in `LOOKS`.
+@derive(Copy) struct Box { slot: u32, paint: host.Paint, look: u32, plain: bool, viewed: bool, states: bool }
 pub const BOX: objc.Kind<Box> = objc.kind("VeinBox")
 
 /// `mods`, `clicks`: the keys held and the taps in a row when the touch began. `generation`: counts the touches, for the
@@ -29,6 +32,7 @@ fn ensure(v: Option<objc.Id>) needs { host.ios.All, std.Unsafe } {
     if !(LOOKS.find(v) is .None) { return }
     let mine: Option<host.Paint> = if BOX.has(v) { .Some(BOX.state(v).paint) } else { .None }
     LOOKS.edit(v, { mut s => s.scale = 1.0; s.paint.opacity = 1.0; if mine is .Some(p) { s.paint = p } })
+    if !(mine is .None) { BOX.edit(v, { mut b => b.states = true }) }
 }
 fn pressable(v: Option<objc.Id>) -> bool needs { host.ios.All, std.Unsafe } { !(PRESS.find(v) is .None) }
 fn foreground(of: Option<objc.Id>) -> Option<objc.Id> needs { host.ios.All, std.Unsafe } {
@@ -278,31 +282,72 @@ pub fn leaf_paint(v: Option<objc.Id>, p: host.Paint) needs { host.ios.All, std.U
 
 fn made(it: Option<objc.Id>, r: objc.Rect) -> Option<objc.Id> needs { host.ios.All, std.Unsafe } {
     let me = ios.UIKit.super_init_with_frame(it, BOX.cls(), r)
-    if !(me is .None) { BOX.edit(me, { mut s => s.paint.opacity = 1.0 }) }
+    if !(me is .None) {
+        BOX.edit(me, { mut s => s.paint.opacity = 1.0 })
+        edge_to(me, ios.UIKit.layer_(me), host.Color { light: 0, dark: 0 }) // a layer's is black, and would show on the way to another
+    }
     me
 }
-pub fn set_paint(me: Option<objc.Id>, p: host.Paint) needs { host.ios.All, std.Unsafe } {
-    BOX.edit(me, { mut s => s.paint = p })
-    let (l, shadow) = (ios.UIKit.layer_(me), p.flags & host.F_SHADOW != 0)
-    apple.QuartzCore.set_corner_radius(l, p.radius.to_f64())
-    apple.QuartzCore.set_corner_curve(l, apple.kCACornerCurveContinuous())
-    ios.UIKit.set_clips_to_bounds(me, p.radius > 0.0 && !shadow)
-    apple.QuartzCore.set_shadow_opacity(l, if shadow { 0.12 } else { 0.0 })
-    apple.QuartzCore.set_shadow_radius(l, 12.0)
-    apple.QuartzCore.set_shadow_offset(l, objc.Size { w: 0.0, h: 4.0 })
-    paint(me, p)
-    if LOOKS.find(me) is .None { fill(me) }
+/// A box for a node of its own.
+pub fn fresh(slot: u32) -> Option<objc.Id> needs { host.ios.All, std.Unsafe } {
+    let b = BOX.make()
+    BOX.edit(b, { mut s => s.slot = slot; s.plain = true })
+    b
 }
-fn fill(me: Option<objc.Id>) needs { host.ios.All, std.Unsafe } {
-    let p = BOX.state(me).paint
-    ios.UIKit.set_alpha(me, p.opacity.to_f64())
-    ios.UIKit.set_background_color(me, host.shared.text.resolve(p.bg))
-    apple.QuartzCore.set_border_width(ios.UIKit.layer_(me), p.border_width.to_f64())
-    edge_color(me, p.border)
+pub fn is_plain(v: Option<objc.Id>) -> bool needs { host.ios.All, std.Unsafe } { objc.Rt.object_getClass(v) == BOX.find() && BOX.state(v).plain }
+
+/// Sets what differs from what it shows, so that its layer sends no more than that to be drawn.
+pub fn set_paint(me: Option<objc.Id>, p: host.Paint) needs { host.ios.All, std.Unsafe } {
+    let b = BOX.state(me)
+    BOX.edit(me, { mut s => s.paint = p })
+    let was = b.paint
+    let (l, shadow, had) = (ios.UIKit.layer_(me), p.flags & host.F_SHADOW != 0, was.flags & host.F_SHADOW != 0)
+    if p.radius != was.radius {
+        apple.QuartzCore.set_corner_radius(l, p.radius.to_f64())
+        if was.radius == 0.0 { apple.QuartzCore.set_corner_curve(l, apple.kCACornerCurveContinuous()) }
+    }
+    let clips = p.radius > 0.0 && !shadow
+    if clips != (was.radius > 0.0 && !had) { ios.UIKit.set_clips_to_bounds(me, clips) }
+    if shadow != had {
+        apple.QuartzCore.set_shadow_opacity(l, if shadow { 0.12 } else { 0.0 })
+        apple.QuartzCore.set_shadow_radius(l, 12.0)
+        apple.QuartzCore.set_shadow_offset(l, objc.Size { w: 0.0, h: 4.0 })
+    }
+    if b.states || host.shared.box.has(p.hover) || p.flags & (host.F_TAP | host.F_DOUBLE | host.F_DRAG) != 0 { paint(me, p); return }
+    if p.opacity != was.opacity { ios.UIKit.set_alpha(me, p.opacity.to_f64()) }
+    if p.bg != was.bg { fill(me, l, p.bg) }
+    if p.border_width != was.border_width { apple.QuartzCore.set_border_width(l, p.border_width.to_f64()) }
+    if p.border != was.border { edge_to(me, l, p.border) }
+}
+/// Whether a color is the app's own, and not one of the system's by number or a mix of them.
+fn own(c: host.Color) -> bool { (c.light | c.dark) >> 24 != 0 }
+fn dark(me: Option<objc.Id>) -> bool needs { host.ios.All, std.Unsafe } {
+    let look = BOX.state(me).look
+    if look == 0 { look = look_of(me); BOX.edit(me, { mut s => s.look = look }) }
+    look == 2
+}
+fn look_of(me: Option<objc.Id>) -> u32 needs { host.ios.All, std.Unsafe } { if ios.UIKit.user_interface_style(ios.UIKit.trait_collection(me)) == ios.UIUserInterfaceStyleDark { 2 } else { 1 } }
+fn fill(me: Option<objc.Id>, l: Option<objc.Id>, c: host.Color) needs { host.ios.All, std.Unsafe } {
+    let b = BOX.state(me)
+    if !b.plain || !own(c) && host.shared.box.has(c) {
+        BOX.edit(me, { mut s => s.viewed = true })
+        ios.UIKit.set_background_color(me, host.shared.text.resolve(c))
+        return
+    }
+    if b.viewed { BOX.edit(me, { mut s => s.viewed = false }); ios.UIKit.set_background_color(me, .None) }
+    apple.QuartzCore.set_background_color(l, if own(c) { host.shared.text.ink(c, dark(me)) } else { .None })
+}
+fn edge_to(me: Option<objc.Id>, l: Option<objc.Id>, c: host.Color) needs { host.ios.All, std.Unsafe } {
+    if own(c) { apple.QuartzCore.set_border_color(l, host.shared.text.ink(c, dark(me))) } else if host.shared.box.has(c) { edge_color(me, c) } else { apple.QuartzCore.set_border_color(l, host.shared.text.ink(c, false)) }
 }
 fn traits_changed(me: Option<objc.Id>, was: Option<objc.Id>) needs { host.ios.All, std.Unsafe } {
     ios.UIKit.super_trait_collection_did_change(me, BOX.cls(), was)
-    if LOOKS.find(me) is .None { fill(me) } else { update(me, false) }
+    let (look, b, l) = (look_of(me), BOX.state(me), ios.UIKit.layer_(me))
+    if look != b.look { BOX.edit(me, { mut s => s.look = look }) }
+    if b.states { update(me, false); return }
+    let other = look != b.look
+    if !b.viewed && own(b.paint.bg) && other { fill(me, l, b.paint.bg) }
+    if host.shared.box.has(b.paint.border) && (other || !own(b.paint.border)) { edge_to(me, l, b.paint.border) }
 }
 fn hit(me: Option<objc.Id>, p: objc.Point, e: Option<objc.Id>) -> Option<objc.Id> needs { host.ios.All, std.Unsafe } {
     if ios.UIKit.is_hidden(me) || !ios.UIKit.is_user_interaction_enabled(me) || ios.UIKit.alpha(me) < 0.01 || !host.shared.decor.reaches(me, p) { return .None }
