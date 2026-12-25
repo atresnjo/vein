@@ -70,7 +70,7 @@ extern "C" uint64_t VeinPicSource(const uint8_t *record, uint64_t length, uint32
 /// What `put_src` of vein/image.blood wrote.
 inline Source readSource(Reader &r) {
     Source s;
-    const uint64_t n = VeinPicSource(r.at, uint64_t(r.end - r.at), &s.kind, &s.key);
+    const uint64_t n = std::min(VeinPicSource(r.at, uint64_t(r.end - r.at), &s.kind, &s.key), uint64_t(r.end - r.at));
     s.record.assign(reinterpret_cast<const char *>(r.at), size_t(n));
     r.at += n;
     return s;

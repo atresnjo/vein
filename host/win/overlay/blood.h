@@ -1,4 +1,4 @@
-// What menus, overlays and sheets in Blood have of the parts that are C++ still, and what they ask of who opens them.
+// What menus ask of who opens them.
 #pragma once
 #include "../blood.h"
 
@@ -11,24 +11,4 @@ MIDL_INTERFACE("6b1f0a52-3c1e-4d0c-9a51-7d1be5a10201") MenuCalls : public IUnkno
     /// The menu is gone, with a choice or without. It comes too when nothing opened.
     virtual void STDMETHODCALLTYPE closed() = 0;
 };
-
-#pragma clang diagnostic push
-#pragma clang diagnostic ignored "-Wreturn-type-c-linkage"
-extern "C" {
-
-// ---- Menus
-
-/// One line of text that is set, for the caller to release, and what it takes. The unit at `mark` is underlined, -1 for none.
-IUnknown *VeinOverLine(const char *text, uint64_t length, float size, uint32_t weight, float width, int mark, plain::Size *takes);
-void VeinOverLineDraw(IUnknown *line, Draw *d, plain::Point at, uint32_t argb);
-/// Opens one of the files opened last.
-void VeinOverOpened(const char *path, uint64_t length);
-
-// ---- Overlays and sheets
-
-/// Puts `n` right below `above`, which is in the same node.
-void VeinOverPutBelow(Node *n, Node *above);
-
-}
-#pragma clang diagnostic pop
 }

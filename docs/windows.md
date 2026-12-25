@@ -66,7 +66,7 @@ Every `.cpp` in `host/win/*/` is compiled into the app. A file names the librari
 | Folder | What is there |
 |---|---|
 | `host/win/host.h` | the contract: nodes, drawing, input, registering, threads, the app |
-| `host/win/core/main.cpp` | `wWinMain`, the message loop, timers, `post`, the frame clock, the app's name and folders, the log |
+| `host/win/core/main.blood`, `time.blood` | `wWinMain`, the start and the end, the log, the message loop, the app's name and folders, the environment; `post`, timers and the frame clock (`flat_main.cpp` has host.h's functions for them, a line or two each) |
 | `host/win/core/loop.cpp` | the conversation with Blood: events in, operations out; slots; what the parts registered |
 | `host/win/core/node.blood`, `color.blood`, `draw.blood` | boxes, their looks and hit testing; colors; devices and drawing the tree (`flat_node.cpp` and `flat_draw.cpp` have the methods of `Node` and host.h's functions for them, a line each) |
 | `host/win/core/paint.blood` | what a window shows: which part is drawn again, and the sheets around visuals of other devices (`Painter` of `core.h` holds a window's; `flat_paint.cpp` has what it asks of the C++, and `Node`'s destructor) |
@@ -75,36 +75,36 @@ Every `.cpp` in `host/win/*/` is compiled into the app. A file names the librari
 | `host/win/core/app.blood`, `work.blood`, `script.blood` | appearance, languages, the app's life (`flat_app.cpp` has host.h's functions for languages, a line each); `Cmds.work`; `VEIN_SCRIPT` and its verbs (`flat_script.cpp` keeps those that parts add with `onVerb`) |
 | `host/win/core/monitor.blood`, `crash.cpp` | the performance monitor and its panel; what is left of an app that crashed |
 | `host/win/core/core.h` | what these files share. Other folders use `host.h` alone |
-| `host/win/text/` | In Blood: `layout.blood` sets, measures and draws every text, with `style.blood` and `cut.blood`; `text.blood` is the text node and what Blood asks while it lays out; `fonts.blood`; `edit.blood` with `editor.blood` and `bounds.blood` has the letters, selection, undo and keys of a text that is edited; `input.blood` is the store of input methods; `field.blood` fields and areas, their paragraphs `sheet.blood`; `select.blood` selecting text nobody types in; `acts.blood` the menu of texts; `spell.blood` misspelled words; `attached.blood` pictures among words. What C++ of other parts still uses: `layout.h` (words, styles and pages, `flat_layout.cpp`), `input.h` (`flat_input.cpp`), `select.h` (`flat_select.cpp`), `field.h` |
-| `host/win/overlay/` | In Blood: `menu.blood`, the host's own menus, for every part that opens one; `overlay.blood`: what floats above a window; `words.blood`: Windows' words for menus and keys. `menu.h` and `words.h` are what C++ has of them |
-| `host/win/system/` | `system.h`: outcomes, file work off the main thread, states and mail, files and their places, one part for each thing that shows; `http.h`: requests, for every part that loads something; `dialogs.h`: the color and font panels, for controls |
+| `host/win/text/` | In Blood: `layout.blood` sets, measures and draws every text, with `style.blood` and `cut.blood`; `text.blood` is the text node and what Blood asks while it lays out; `fonts.blood`; `edit.blood` with `editor.blood` and `bounds.blood` has the letters, selection, undo and keys of a text that is edited; `input.blood` is the store of input methods; `field.blood` fields and areas, their paragraphs `sheet.blood`; `select.blood` selecting text nobody types in; `acts.blood` the menu of texts; `spell.blood` misspelled words; `attached.blood` pictures among words. What C++ of other parts still uses: `layout.h` (words, styles and pages, `flat_layout.cpp`), `input.h` for the loop, `field.h` (a node that is a `text::Acts`) |
+| `host/win/overlay/` | In Blood: `menu.blood`, the host's own menus, for every part that opens one; `overlay.blood`: what floats above a window; `words.blood`: Windows' words for menus and keys |
+| `host/win/system/` | `system.h`: outcomes, file work off the main thread, states and mail, files and their places, one part for each thing that shows; `http_win.blood`: requests, for every part that loads something; `dialogs_panel.blood`: the color and font panels, also for controls |
 | `host/win/picture/` | `picture.h`: pictures by where they come from, pixels to files and back, drawing into a picture, symbols. `loading.blood`: what is in memory and loads that several wait for, decoded on the threads of `workers.blood`; `web.blood`, `web_win.blood`: downloads and what is kept on the disk; `decode.blood` (with `decode_reel.blood` for animations and `decode_pdf.blood` for PDF pages through WinRT), `svg.blood`, `hash.blood`: files to pixels; `pixels.blood`: pixels to files and bitmaps, drawn into; `easel.blood`: drawing off the main thread; `shrink_win.blood`, with `shrink.blood` for what it decides without Windows: the services `picture.shrink`, `picture.kind` and `picture`; `held.blood`: pictures by their source held and drawn, for the Blood of other parts; `image_node.blood`: the component `image`, with `image.blood` for what it decides without Windows; `symbol.blood`: symbols |
 | `host/win/draw/` | `art.blood`: shapes, pens, gradients, recordings of what a node draws, words; `trace.blood`: paths; `canvas.blood`, `glyph.blood`: canvases; `looks.blood`, `looks_win.blood`: what decorates a box; `filter.blood`, `filter_win.blood`: filters and backdrops; `hlsl.blood`, `shader.blood`: the apps' shaders, with `shader_logic.blood`; `effect.blood`: shaders over nodes, windows, and what comes and goes, with `effect_logic.blood`; `plot.blood`, `plot_marks.blood`: charts; `shade.blood`: the fields of color pickers |
-| `host/win/desktop/` | `desktop.h`: the app among others: one copy, the taskbar, the notification area, the registry, icons |
-| `host/win/drop/` | `board.blood`: the clipboard and what a drag carries; `formats.blood`: how each format is written; `drop.blood`: drops; `carry.blood`: dragging out; `clipboard.h` and `drag.h` for the C++ that uses them |
+| `host/win/desktop/` | In Blood: the app among others: `app.blood` one copy and quitting, `taskbar.blood`, `status.blood` the notification area, `registry.blood`, `icon.blood`, `hotkey.blood`; `flat.cpp` keeps only the decoding of a picture file for `icon.blood` |
+| `host/win/drop/` | `board.blood`: the clipboard and what a drag carries; `formats.blood`: how each format is written; `drop.blood`: drops; `carry.blood`: dragging out |
 | `host/win/media/` | `media.blood`: media views by their key, addresses, what the user allows, pictures loaded in the background; `sound.blood`: short sounds and the voice; `mobile.blood`: "not supported"; `use/`: web, video, map, camera, recorder, dictation, the place |
 | `host/win/motion/` | `clock.blood`: curves, springs, a number on its way; `motion.blood`: the motion of a node, with `moves.blood`, values on their way; `drive.blood`: what a clock, a scroll view or a drag moves, scroll views by their id and the drags that are followed; `blood.h`, `flat.cpp`: what that Blood uses of the C++ beside it |
 | `host/win/controls/` | In Blood: `look.blood` and `paint.blood`, Windows 11's look (colors, shapes, words, glyphs), for every part that draws one; `control.blood`: what all controls do alike; `button.blood`, `menus.blood`: buttons, and menus at a control; `flyout.blood`: a panel beside a control; `entry.blood`: a line that is typed in, inside a control |
 | `host/win/nav/` | In Blood: `room.blood`, what pages, tabs and columns share; `stack.blood`, `tabs.blood`, `split.blood`, `toolbar.blood` |
 | `host/win/term/` | `launch.blood`, `launch_win.blood`: what is started and how, in a job that ends with the app; `process_win.blood`: the threads of programs, with `process_run.blood`, which says what each does next, and `process_pipe.blood`; `term.blood`: what the terminal shows and does, with `rows.blood`, `keys.blood` and `compose.blood`, all without a call to Windows; `term_win.blood`: its node; `rows_win.blood`: how its rows are drawn |
-| `host/win/code/` | The code editor, in Blood. Without Windows: `mirror.blood`, the text; `laid.blood`, the letters of a row; `sheet.blood`, rows and places; `ink.blood`, what is drawn; `code.blood`, keys, the pointer and what is told; `typing.blood`, input methods; `words.blood`, assistive technology; `diff.blood`, selecting in a diff view. With it: `code_win.blood`, the node, and `laid_win`, `ink_win`, `words_win` and `diff_win` for the others. `kept.blood`: what a node remembers when it has lists. `flat.cpp`: what the C++ around it gives to Blood |
-| `host/win/rich/` | The rich text editor, in Blood: `story.blood`, its text, read paragraph by paragraph and set only where it changed, and where everything in it is; `story_win.blood` and `draw_win.blood`, setting it with DirectWrite and drawing it; `editor.blood`, `hands.blood`, `reads.blood`, `board.blood`, what the document says and hears, keys and the pointer, assistive technology, copying, pasting and RTF, none of which knows Windows; `node.blood` with `node_talk.blood`, `node_hands.blood`, `node_reads.blood` and `board_win.blood`, the same asked of Windows. `blood.h`: what it needs of parts that are C++ still |
+| `host/win/code/` | The code editor, in Blood. Without Windows: `mirror.blood`, the text; `laid.blood`, the letters of a row; `sheet.blood`, rows and places; `ink.blood`, what is drawn; `code.blood`, keys, the pointer and what is told; `typing.blood`, input methods; `words.blood`, assistive technology; `diff.blood`, selecting in a diff view. With it: `code_win.blood`, the node, and `laid_win`, `ink_win`, `words_win` and `diff_win` for the others. `kept.blood`: what a node remembers when it has lists |
+| `host/win/rich/` | The rich text editor, in Blood: `story.blood`, its text, read paragraph by paragraph and set only where it changed, and where everything in it is; `story_win.blood` and `draw_win.blood`, setting it with DirectWrite and drawing it; `editor.blood`, `hands.blood`, `reads.blood`, `board.blood`, what the document says and hears, keys and the pointer, assistive technology, copying, pasting and RTF, none of which knows Windows; `node.blood` with `node_talk.blood`, `node_hands.blood`, `node_reads.blood` and `board_win.blood`, the same asked of Windows |
 | `host/win/touch/` | In Blood: `finger.blood`: what a finger or a pen is for, with `gesture.blood`, what it decides without Windows; `slide.blood`: scroll views under it; `roll.blood`: what scrolls itself; `zoom.blood`, `swipe.blood`, `lift.blood`, `refresh.blood`: two fingers, and what a list does with one. Nothing for other parts: what they need is in `host.h` |
-| `host/win/core/dev.cpp` | only with `--dev`: the line to the Mac of `vein dev`, taking new code, and the bar that shows errors |
+| `host/win/core/use/` | only with `--dev`, which names the part `dev`: `dev.blood`, taking new code, rounds that may trap and the bar that shows errors; `dev_link.blood`, the program that fetches what the Mac built and starts it as the app; `dev_line.blood`, their connection, with `dev_order.blood`, what goes over it, without Windows. `dev.cpp` puts it between loop.cpp and the app |
 | `host/win/update/` | In Blood: `update_win.blood`: feeds, downloads and installing, with `fetch.blood` and `archive.blood`, what they decide; `trust.blood`: whose signature a program has; `swap_win.blood` with `swap.blood`: putting a new version in the place of the old; `setup_win.blood` with `setup.blood`: installing and removing; `words.blood`: what they say. The installer is a program of its own, `tools/windows/installer.blood`, with `installer.blood`, what it decides |
 | `host/win/access/` | `access.h`: how a node describes itself to screen readers, and what other parts call; `tree.blood`: which elements there are; `provider.blood`, `range.blood`: UI Automation's questions about them and their text; `notice.blood`: what is told without a question; `roles`, `said`, `changes`, `units`: the rules without Windows |
 
 ## How it starts and ends
 
-1. Before `wWinMain`, each file registers itself in its `VEIN_LOAD { ... }` block. No window or device exists yet: it may
-   only call `onFacet`, `onKind`, `onNative`, `onCall`, `onSource`, `atLaunch`, `atEnd` and set `hooks()`.
+1. `wWinMain` has the host's Blood ready, and each file registers itself: C++ in its `VEIN_LOAD { ... }` block, then Blood in its `load`. No
+   window or device exists yet: a file may only call `onFacet`, `onKind`, `onNative`, `onCall`, `onSource` and what else registers, and set `hooks()`.
 2. `hooks().instead` may do something else with the program and end it: installing and removing (`--vein-install`, `--vein-uninstall`,
-   `--vein-remove`), and the line of `vein dev`. Then OLE, the clock, and what `atLaunch` was given (one that answers `false` ends the app at once: a second instance).
+   `--vein-remove`), and the line of `vein dev`. Then OLE, the clock, and what `host.at_launch` was given (one that answers `false` ends the app at once: a second instance).
 3. The devices, the window class, and the first window, still hidden, so that Blood hears its real size.
 4. `vein_open`, then `EV_START` with the environment. Blood answers with the first tree.
 5. The window shows, already drawn.
 
-`quit()` ends without asking: views hear it (`life`), windows hide and keep their places, `atEnd` runs, and the process
+`quit()` ends without asking: views hear it (`life`), windows hide and keep their places, what `host.at_end` was given runs, and the process
 goes while threads may still run. Closing the last window asks `hooks().mayQuit` first, and `hooks().keepsRunning` whether
 the app goes on without one. A trap in Blood is logged, shown when nobody reads the log, and ends the process.
 
@@ -266,9 +266,9 @@ example of what exactly happens.
 | 6 | Overlays, menus, sheets, tooltips | `overlay/*`, `desktop/menu.blood` | overlays, menus, sheets, dates |
 | 7 | Clipboard, drag and drop | `drop/*` | system, desktop, lists, pointer |
 | 8 | Touch, pen and list gestures | `touch/*` | pointer, lists, direction |
-| 9 | Files and dialogs | `system/files*`, `system/dialogs*`, `system/watch.cpp` | system, places, desktop |
-| 10 | Network | `system/http_win.blood`, `socket.cpp`, `tcp_win.blood`, `network.blood` | system, translations |
-| 11 | The app on the desktop | `desktop/*`, `system/settings.cpp`, `settings_hello.blood`, `notices*.blood`, `device.blood`, `cookies.blood` | desktop, system |
+| 9 | Files and dialogs | `system/files*`, `system/dialogs*`, `system/watch*.blood` | system, places, desktop |
+| 10 | Network | `system/http_win.blood`, `socket_win.blood`, `tcp_win.blood`, `network.blood` | system, translations |
+| 11 | The app on the desktop | `desktop/*`, `system/settings_win.blood`, `settings_hello.blood`, `notices*.blood`, `device.blood`, `cookies.blood` | desktop, system |
 | 12 | Web, video, sound, recording | `media/*`, `media/use/*` | media, mobile, system |
 | 13 | Controls with the system's look | `controls/*` | controls, pickers |
 | 14 | Navigation with the system's look | `nav/*` | navigation, layouts |
@@ -276,7 +276,7 @@ example of what exactly happens.
 | 16 | Rich text editor | `rich/*` | rich text |
 | 17 | Code editor and differences | `code/*` | code editor, code, diff |
 | 18 | Programs and the terminal | `term/*` | terminal |
-| 19 | Development, packaging, updates | `bin/vein`, `tools/windows/*`, `core/dev.cpp`, `update/*` | desktop |
+| 19 | Development, packaging, updates | `bin/vein`, `tools/windows/*`, `core/use/*`, `update/*` | desktop |
 
 ### 1. The core's rest
 
@@ -309,11 +309,12 @@ What other parts build on, all in `host/win/text/`:
   After `type` and `replace` the caller tells the app itself; keys and the clipboard call `edited` and `moved`. It is Blood
   (`edit.blood`): what the class reads (`value`, `caret`) is a copy, told when each call ends; `edited`, `moved` and `pasteOther`
   come after that and may call the editor again. Caret and word stops are ICU's, as in the rest of Windows.
-- **Input methods**: the same node has a `text::Typed` and a `text::Typing` for it (`input.h`; the text store is `input.blood`, which
-  asks the text as a `TypedTextCalls`: a node in Blood can be one and call `input.made` itself). `focus`, `changed`, `placed` and
-  `finish` say what happened; an input method answers with `type`. Plain typing comes as `WM_CHAR` to `Node::message`.
+- **Input methods**: the same node's object is a `TypedTextCalls` too (`blood_input.h`), and has a text store from `input.made`
+  (`input.blood`), which it lets go of with `close` in its `last`. `focus`, `changed`, `placed` and `finish` say what happened; an input
+  method answers with `type_`. The methods get no node, so the object keeps a `host.Ref` to it, and they do nothing once that is
+  gone. Plain typing comes as `WM_CHAR` to `Node::message`.
   `types()` answers true, so that letters go to the node and not to the shortcuts around it.
-- **Edit menus**: a node that is a `text::Acts` (`field.h`); `text::actMenu` opens the menu of a text. What is selected in texts
+- **Edit menus**: a node whose object is an `ActsCalls`; `acts.menu` opens the menu of a text, `acts.open` one with entries of its own. What is selected in texts
   is Blood (`select.blood`, with the rules in `across.blood`), and hears Ctrl+C, Ctrl+Insert and Ctrl+A itself.
 - **Text that is only read** (17): a text (`text.blood`) takes part in the selection of its view; select.blood asks it by `selectable`, `place_at` and the others there.
 - **Setting words**: `text/layout.h` and `layout.blood`; facet 10 is kept by `text.blood` for any node (`styleOf` in C++), and tells fields and areas.
@@ -432,11 +433,11 @@ context menu of `F_MENU`, `bar.blood` the menu bar and the reading of described 
 - **Material.** A panel has Windows' own acrylic, corners (8 or 4 points) and shadow. Within a window it is what lies below, blurred
   and tinted. Both are a plain color without transparency effects. On its way out a panel has that color as well, since Windows' does
   not fade. `carries_material` in a panel gives the plain color.
-- **Menus.** Drawn by the host after Windows 11: Windows' own menus are light in a dark app. `menu::open(items, where)` returns at
-  once. A control opens one with `Where{node->window(), menu::anchorOf(*node)}`, with side `ON` over what is chosen now. An icon in the
-  notification area has no window: leave `over` out, and give its rectangle. `menu::read` turns what `desktop.Menu` wrote into items. A
-  menu gets every press and key until it closes; the press that closes it does nothing else. `menu::isOpen()` is for who
-  looks at messages before.
+- **Menus.** Drawn by the host after Windows 11: Windows' own menus are light in a dark app. `menu.open(items, at, who)` returns at
+  once. A control opens one with `controls.menus.open`, with side `.On` over what is chosen now; others give a `Where` with `anchor_of(node)`. An
+  icon in the notification area has no window: leave `over` out, and give its rectangle. `overlay.entries.items` turns what `desktop.Menu`
+  wrote into items. A menu gets every press and key until it closes; the press that closes it does nothing else. `is_open()` is for
+  who looks at messages before.
 - **The menu bar** shows for as long as Alt or F10 asks for it, over the top of the window; Alt with a letter opens a menu. Its shortcuts work
   all the time, after a `View.command` with the same keys. Exit, Undo to Select all and Paste as plain text show their keys, but
   what has the focus hears them itself. `Recents` is what Windows keeps for the app; without files it cannot be opened.
@@ -510,8 +511,10 @@ while it is open; those that hold up the window come one after the other. In a s
 
 What other parts need to know:
 
-- **`host.win.system.dialogs.ask(state, { over, s => … })`** is for a dialog of a part's own: it waits for its turn in the line of
-  dialogs. `system/dialogs.h` opens the color panel and the font panel for the C++ of part 13's `color` and `font` controls.
+- **Files and their places** are `system/files.blood`: `file_of`, `read`, `write`, `make_folder` and `disk`; `sys::readFile`, `writeFile` and
+  `makeFolder` of `system.h` for the C++ that is left. A path that leads out of the app's folders names no file.
+- **`host.win.system.dialogs.ask(request, state, { over, s => … })`** is for a dialog of a part's own: it waits for its turn in the line of
+  dialogs. `system/dialogs_panel.blood` opens the color panel and the font panel for part 13's `color` and `font` controls too.
 - **`sys::owner`** is the window a dialog goes over: never a panel, and NULL when none is on the screen.
 - **`sys::claim`** is for a source that shows something there is only one of, such as a panel: when Blood describes it anew, it stays.
 - **Folders** are watched with all in them, by `ReadDirectoryChangesExW`. Git's own files are told apart from the others, as on the Mac.
@@ -533,10 +536,10 @@ What differs from the Mac, or is left out:
 
 Mac: `host/shared/system/http.blood`, `socket.blood`, `tcp.blood`, `network.blood`.
 
-Written, and tried as [State](#state) says: `system/http_win.blood`, `socket.cpp`, `tcp_win.blood`, `network.blood`. Certificates are checked as Windows
+Written, and tried as [State](#state) says: `system/http_win.blood`, `socket_win.blood`, `tcp_win.blood`, `network.blood`. Certificates are checked as Windows
 does it by itself, and no option here changes that. Other parts load with `fetch` of `system/http_win.blood`,
 and the C++ that is left with `sys::fetch` of `system/http.h`: it has the app's one session with its cookies and the user's proxies, follows
-redirects, and saves into a file. `sys::offline` is in `system/network.h`.
+redirects, and saves into a file. Whether Windows knows of no way out is `offline` of `system/network.blood`.
 
 What differs from the Mac, or is left out:
 
@@ -783,8 +786,8 @@ What differs from the Mac, or is left out:
 What other parts need to know:
 
 - `Node::focuses` answers false for a press that leaves the focus where it is (a fold in the margin of the editor).
-- `text::selectOtherwise` is for a part that selects over texts by itself: Copy, Select All, `text::acting` and the menu of a text ask it
-  first. `text::clearSelection` also ends the drag of a press that is still held, and `text::pressesText` says whether there is one.
+- The diff view selects over texts by itself, so Copy, Select All and the menu of a text ask it first (`mine`, `can` and `act` of
+  `diff_win.blood`). `VeinSelectClear` also ends the drag of a press that is still held, and `presses` of `select.blood` says whether there is one.
 
 ### 18. Programs and the terminal
 

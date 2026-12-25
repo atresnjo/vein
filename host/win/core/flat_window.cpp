@@ -58,8 +58,6 @@ void VeinNodePutBefore(Node *n, Node *before) {
 void VeinHandlingBegin() { new (handling) Handling; }
 void VeinHandlingEnd() { std::launder(reinterpret_cast<Handling *>(handling))->~Handling(); }
 void VeinWhenIdle(void (*f)(IUnknown *), IUnknown *data) { whenIdle([f, data = Com<IUnknown>(data)] { f(data.Get()); }); }
-void VeinMaybeQuit() { maybeQuit(); }
-void VeinQuitNow() { quitNow(); }
 uint64_t VeinNowMs() { return nowMs(); }
 int32_t VeinZoneMinutes() { return zoneMinutes(); }
 bool VeinObjectHeard() { return bool(hooks().object); }

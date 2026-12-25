@@ -93,7 +93,7 @@ fn between(n: i32, low: i32, high: i32) -> i32 { if n < low { low } else if n > 
 // ---- One dialog after the other
 
 /// One that waits for its turn: the code that its thread begins with, and the state that goes along.
-@derive(Copy) struct Waiting { code: u64, box: u64 }
+@derive(Copy) struct Waiting { code: u64, box: u64, request: u32 }
 /// Those that wait, and whether one shows. The UI thread's.
 @derive(Copy) struct Asking { waiting: win.List<Waiting>, showing: bool }
 const ASKING: win.Fixed<Asking> = win.fixed("host.win.system.dialogs.asking")
@@ -101,10 +101,11 @@ const ASKING: win.Fixed<Asking> = win.fixed("host.win.system.dialogs.asking")
 const OVER: win.Fixed<win.HWND> = win.fixed("host.win.system.dialogs.over")
 
 /// Runs `show` on a thread of its own with a COM apartment, so that the app goes on while the dialog waits. Dialogs that hold up the
-/// window come one after the other. `over` is the window it opens over, none when none is on the screen. On the UI thread.
-@inline pub fn ask<T: std.Copy>(move state: T, show: (win.HWND, T) -> ()) needs { host.win.All, std.Unsafe } {
+/// window come one after the other. `over` is the window it opens over, none when none is on the screen. When Windows gives no
+/// thread, `request` is answered as cancelled and the next one has its turn. On the UI thread.
+@inline pub fn ask<T: std.Copy>(request: u32, move state: T, show: (win.HWND, T) -> ()) needs { host.win.All, std.Unsafe } {
     let code = win.Code.LPTHREAD_START_ROUTINE({ box => { let com = begun(); show(OVER.get(), win.unboxed<T>(win.IUnknown { raw: box })); win.let_loose(box); ended(com) } })
-    wait(Waiting { code, box: win.boxed(move state).give() })
+    wait(Waiting { code, box: win.boxed(move state).give(), request })
 }
 fn wait(w: Waiting) needs { host.win.All, std.Unsafe } {
     ASKING.edit({ mut a => a.waiting.push(w) })
@@ -112,16 +113,24 @@ fn wait(w: Waiting) needs { host.win.All, std.Unsafe } {
     host.soon({ => next() })
 }
 fn next() needs { host.win.All, std.Unsafe } {
-    let a = ASKING.get()
-    if a.showing || a.waiting.len() == 0 { return }
-    let w = a.waiting.get(0)
-    a.waiting.remove(0)
-    ASKING.edit({ mut a => a.showing = true })
-    OVER.set(host.win.system.common.owner())
-    let t = win.CreateThread(0, 0, w.code, w.box, win.STACK_SIZE_PARAM_IS_A_RESERVATION, 0)
-    if t.raw == 0 { win.halt("no thread for a dialog: ${win.last()}") }
-    let _ = win.SetThreadDescription(t, win.w("vein.apart"))
-    let _ = win.CloseHandle(t)
+    loop {
+        let a = ASKING.get()
+        if a.showing || a.waiting.len() == 0 { return }
+        let w = a.waiting.get(0)
+        a.waiting.remove(0)
+        OVER.set(host.win.system.common.owner())
+        let t = win.CreateThread(0, 0, w.code, w.box, win.STACK_SIZE_PARAM_IS_A_RESERVATION, 0)
+        if t.raw != 0 {
+            ASKING.edit({ mut a => a.showing = true })
+            let _ = win.SetThreadDescription(t, win.w("vein.apart"))
+            let _ = win.CloseHandle(t)
+            return
+        }
+        // Without a thread the dialog is not shown: it answers as cancelled, and the next one has its turn.
+        host.log("no thread for a dialog: ${win.last()}")
+        win.let_loose(w.box)
+        host.reply(w.request, host.win.system.outcome.Outcome.Cancelled.code(), [])
+    }
 }
 /// On the dialog's thread, before and after it.
 fn begun() -> i32 needs { host.win.All, std.Unsafe } { win.CoInitializeEx(0, win.COINIT_APARTMENTTHREADED | win.COINIT_DISABLE_OLE1DDE) }
@@ -241,7 +250,7 @@ fn where_now(k: host.win.system.dialogs_kept.Kept) -> str needs { host.win.All, 
         d: [b[8], b[9], b[10], b[11], b[12], b[13], b[14], b[15]],
     } }
     let h = win.OpenFileById(volume, mut d, 0, SHARED, 0, win.FILE_FLAG_BACKUP_SEMANTICS)
-    let now = if h.raw != 0 && h != win.INVALID_HANDLE_VALUE { host.C.VeinRealPathOf(h).rest() } else { "" }
+    let now = if h.raw != 0 && h != win.INVALID_HANDLE_VALUE { host.win.system.files.real_of(h) } else { "" }
     close(h)
     close(volume)
     if host.win.system.dialogs_kept.thrown_away(now) { "" } else { now }
@@ -256,7 +265,7 @@ fn give(request: u32, paths: [str], keep: bool) needs { host.win.All, std.Unsafe
 }
 fn given(g: Given) needs { host.win.All, std.Unsafe } {
     let all = kept()
-    if host.win.system.dialogs_kept.keep(mut all, host.win.system.dialogs_kept.read(g.marks.bytes()[..])) { store(all[..]) }
+    if host.win.system.dialogs_kept.keep(mut all, host.win.system.dialogs_kept.read(g.marks.bytes()[..]), { a, b => alike(a, b) }) { store(all[..]) }
     host.reply(g.request, host.win.system.outcome.Outcome.Done.code(), g.names.bytes()[..])
 }
 
@@ -417,15 +426,17 @@ fn pick_place(over: win.HWND, p: Picking) -> (i32, str) needs { host.win.All, st
     (if path.is_empty() { win.hresult(NOT_FOUND) } else { win.S_OK }, path)
 }
 
-fn real_path(path: str) -> str needs { host.win.All, std.Unsafe } { host.C.VeinRealPath(host.of(path)).rest() }
 
 @derive(Copy) struct Saving { request: u32, keep: bool, source: win.Text, to: win.Text, bytes: win.Text }
+/// Whether two paths name the same file: every letter without its case, as the file system compares names. Any thread.
+fn alike(a: str, b: str) -> bool needs { host.win.All, std.Unsafe } { win.CompareStringOrdinal(win.w(a), -1, win.w(b), -1, 1) == win.CSTR_EQUAL.to_i32() }
+
 /// After the file work that came before.
 fn saved(s: Saving) needs { host.win.All, std.Unsafe } {
     let (source, to) = (s.source.get(), s.to.get())
     let e = 0u32
     if source.is_empty() { if !host.win.system.files.write(to, s.bytes.bytes()[..]) { e = win.Rt.GetLastError() } }
-    else if !host.win.system.dialogs_kept.same(real_path(source), real_path(to)) { e = host.C.VeinPlaceFile(host.of(source), host.of(to), true) }
+    else if !alike(host.win.system.files.real_path(source), host.win.system.files.real_path(to)) { e = host.win.system.files.place_file(source, to, true) }
     if e != 0 { failed(s.request, e) } else { give(s.request, [to], s.keep) }
 }
 
@@ -452,13 +463,13 @@ fn pick_asked(request: u32, args: host.Reader) needs { host.win.All, std.Unsafe 
     let spoken = host.C.VeinLanguages()
     let tags = spoken.strs()
     let button = folder_words(if tags.is_empty() { "" } else { tags[0].clone() })
-    ask(Picking { request, what: PICK, pick: p, look, types: win.kept(host.win.system.kinds.patterns(types[..])), button: win.kept(button),
+    ask(request, Picking { request, what: PICK, pick: p, look, types: win.kept(host.win.system.kinds.patterns(types[..])), button: win.kept(button),
         name: win.kept(""), source: win.kept(""), bytes: win.kept("") }, { over, p => picked(over, p) })
 }
 fn folder_asked(request: u32) needs { host.win.All, std.Unsafe } {
     if host.C.VeinScripted() { host.reply(request, 1, []); return }
     let none = win.kept("")
-    ask(Picking { request, what: FOLDER_ONLY, pick: FOLDER, look: Look { start: none, message: none, button: none }, types: none, button: none,
+    ask(request, Picking { request, what: FOLDER_ONLY, pick: FOLDER, look: Look { start: none, message: none, button: none }, types: none, button: none,
         name: none, source: none, bytes: none }, { over, p => picked(over, p) })
 }
 fn save_asked(request: u32, args: host.Reader) needs { host.win.All, std.Unsafe } {
@@ -472,7 +483,7 @@ fn save_asked(request: u32, args: host.Reader) needs { host.win.All, std.Unsafe 
     if host.C.VeinScripted() { host.reply(request, host.win.system.outcome.Outcome.Cancelled.code(), []); return }
     let bytes = r.data()
     let none = win.kept("")
-    ask(Picking { request, what: SAVE, pick: Pick { files: true, folders: false, many: false, keep }, look, types: none, button: none,
+    ask(request, Picking { request, what: SAVE, pick: Pick { files: true, folders: false, many: false, keep }, look, types: none, button: none,
         name: win.kept(name), source: win.kept(source), bytes: win.kept_bytes(bytes[..]) }, { over, p => picked(over, p) })
 }
 
@@ -482,7 +493,7 @@ fn reopen_asked(request: u32, args: host.Reader) needs { host.win.All, std.Unsaf
     let r = args
     let path = r.str()
     let all = kept()
-    let .Some(i) = host.win.system.dialogs_kept.find(all[..], path) else { host.reply(request, host.win.system.outcome.Outcome.Nothing.code(), []); return }
+    let .Some(i) = host.win.system.dialogs_kept.find(all[..], path, { a, b => alike(a, b) }) else { host.reply(request, host.win.system.outcome.Outcome.Nothing.code(), []); return }
     let was = win.kept_bytes(host.win.system.dialogs_kept.written(all[i..i + 1])[..])
     host.win.system.files.disk(Reopening { request, path: win.kept(path), was }, { o => reopening(o) })
 }
@@ -498,13 +509,13 @@ fn found(f: Found) needs { host.win.All, std.Unsafe } {
     let was = host.win.system.dialogs_kept.read(f.was.bytes()[..])
     let fresh = host.win.system.dialogs_kept.read(f.fresh.bytes()[..])
     let name = fresh[0].path.clone()
-    if host.win.system.dialogs_kept.found_again(mut all, f.path.get(), was[0], fresh[0].clone()) { store(all[..]) }
+    if host.win.system.dialogs_kept.found_again(mut all, f.path.get(), was[0], fresh[0].clone(), { a, b => alike(a, b) }) { store(all[..]) }
     host.reply(f.request, host.win.system.outcome.Outcome.Done.code(), listed([name])[..])
 }
 fn release_asked(args: host.Reader) needs { host.win.All, std.Unsafe } {
     let r = args
     let all = kept()
-    if host.win.system.dialogs_kept.forget(mut all, r.str()) { store(all[..]) }
+    if host.win.system.dialogs_kept.forget(mut all, r.str(), { a, b => alike(a, b) }) { store(all[..]) }
 }
 
 // ---- What a share sheet belongs to: dialogs_share.blood opens it
