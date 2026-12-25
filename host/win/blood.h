@@ -384,17 +384,10 @@ bool VeinTell(const char *service, uint64_t length, const uint8_t *args, uint64_
 void VeinFocusNext(Node *from, bool forward);
 void VeinCancelPress();
 void VeinPressTaken();
-bool VeinAskMenu(Node *under);
 POINT VeinPointerAt();
 void VeinCursorChanged(Node *n);
-Node *VeinUnderFinger(Window *w, plain::Point p);
-void VeinHandDown(Window *w, plain::Point p, Node *under, uint32_t hand, uint32_t button, bool waits);
-void VeinHandMoved(Window *w, plain::Point p, bool up);
-void VeinHandDrags();
-bool VeinHandSelects();
 void VeinPenHovers(Window *w, plain::Point p);
 uint32_t VeinDragWays(Node *n, plain::Point at);
-bool VeinHearsHold(const Node *n);
 
 // ---- Scrolling
 
