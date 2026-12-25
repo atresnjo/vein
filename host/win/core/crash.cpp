@@ -2,20 +2,34 @@
 // with where it happened. Names of functions come from the app's .pdb when it lies beside the app or in the folder above.
 //
 // A thread that waits from the start on does the work: the one that crashed may have no stack left, or hold a lock.
-#include "core.h"
-#include "../system/system.h"
+//
+// This file stays C++, while the rest of the host is Blood. Code of Blood's needs a stack, sound memory and its runtime, and after
+// a crash any of these may be what broke: the report would be lost just when it matters most. For the same reason nothing here
+// calls the rest of the host. It includes crash.h and what comes with Windows and C++, never core.h or host.h, and what it has to
+// know of the app it is told at the start.
+#include "crash.h"
+#include <windows.h>
+#include <algorithm>
 #include <csignal>
+#include <cstdarg>
+#include <cstdio>
 #include <cstdlib>
+#include <cwchar>
 #include <exception>
+#include <string>
+#include <string_view>
+#include <utility>
+#include <vector>
 #include <dbghelp.h>
 #pragma comment(lib, "user32.lib")
 
-namespace vein {
+namespace {
 
 static const DWORD TRAP = 0xE056454E; // a code of our own, for what is no exception of Windows
 static struct {
     HANDLE wanted = nullptr, done = nullptr;
     std::wstring folder, stem; // of the files
+    std::wstring name;         // the app's
     std::string about;         // the app and the system, written down while all is well
     // Of the crash
     volatile LONG taken = 0;
@@ -24,8 +38,38 @@ static struct {
     const char *why = nullptr;
 } crash;
 
+std::wstring wide(std::string_view s) {
+    std::wstring w(s.size(), 0); // never more units than bytes
+    w.resize(size_t(s.empty() ? 0 : MultiByteToWideChar(CP_UTF8, 0, s.data(), int(s.size()), w.data(), int(w.size()))));
+    return w;
+}
+std::string narrow(std::wstring_view w) {
+    std::string s(w.size() * 3, 0);
+    s.resize(size_t(w.empty() ? 0 : WideCharToMultiByte(CP_UTF8, 0, w.data(), int(w.size()), s.data(), int(s.size()), nullptr, nullptr)));
+    return s;
+}
+bool given(const wchar_t *variable) { return GetEnvironmentVariableW(variable, nullptr, 0) > 1; } // one is the end of an empty one
+/// By `vein run` or `vein dev`, or by a script: nobody waits for a window then.
+bool watched() { static const bool yes = given(L"VEIN_RUN") || given(L"VEIN_SCRIPT"); return yes; }
+/// To where the log goes.
+void say(const std::string &line) {
+    OutputDebugStringW(wide(line).c_str());
+    HANDLE h = GetStdHandle(STD_ERROR_HANDLE);
+    if ((!h || h == INVALID_HANDLE_VALUE) && given(L"VEIN_RUN")) {
+        AttachConsole(ATTACH_PARENT_PROCESS); // it fails where the log did so before
+        h = CreateFileW(L"CONOUT$", GENERIC_WRITE, FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, 0, nullptr);
+    }
+    DWORD n;
+    if (h && h != INVALID_HANDLE_VALUE) WriteFile(h, line.data(), DWORD(line.size()), &n, nullptr);
+}
+/// With those around it.
+void makeFolder(const std::wstring &path) {
+    for (size_t at = path.find(L'\\'); at != path.npos; at = path.find(L'\\', at + 1)) CreateDirectoryW(path.substr(0, at).c_str(), nullptr);
+    CreateDirectoryW(path.c_str(), nullptr);
+}
+
 /// From the system's folder alone, and only once it is needed.
-namespace { struct Help {
+struct Help {
     HMODULE lib = LoadLibraryExW(L"dbghelp.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
     template <class T> T *find(const char *name) const { return lib ? reinterpret_cast<T *>(reinterpret_cast<void *>(GetProcAddress(lib, name))) : nullptr; }
     decltype(MiniDumpWriteDump) *dump = find<decltype(MiniDumpWriteDump)>("MiniDumpWriteDump");
@@ -36,7 +80,7 @@ namespace { struct Help {
     decltype(SymGetModuleBase64) *base = find<decltype(SymGetModuleBase64)>("SymGetModuleBase64");
     decltype(SymFromAddrW) *name = find<decltype(SymFromAddrW)>("SymFromAddrW");
     decltype(SymGetLineFromAddrW64) *line = find<decltype(SymGetLineFromAddrW64)>("SymGetLineFromAddrW64");
-}; }
+};
 
 static std::string text(const char *format, ...) {
     char s[1024];
@@ -119,7 +163,7 @@ static void write() {
     const Help h;
     SYSTEMTIME t;
     GetLocalTime(&t);
-    sys::makeFolder(crash.folder);
+    makeFolder(crash.folder);
     const std::wstring name = crash.stem + wide(text("-%04d%02d%02d-%02d%02d%02d", t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond)), path = crash.folder + L"\\" + name;
     // The dump first: it needs nothing of what may be broken.
     bool dumped = false;
@@ -161,7 +205,7 @@ static void write() {
     }
     if (dumped) s += "\nThe dump beside this file opens in WinDbg and Visual Studio. It has the parts of the memory the threads were using.\n";
     keep(path + L".txt", s);
-    sayPlainly("vein: crashed; what is known is in " + narrow(path) + ".txt\n" + s);
+    say("vein: crashed; what is known is in " + narrow(path) + ".txt\n" + s);
 }
 static DWORD WINAPI waiting(void *) {
     SetThreadDescription(GetCurrentThread(), L"vein.crash");
@@ -182,11 +226,12 @@ static void hand(EXCEPTION_POINTERS *at, const char *why) {
 }
 static LONG WINAPI unhandled(EXCEPTION_POINTERS *at) {
     hand(at, nullptr);
-    // Nobody waits for a window of the system's before a script or a terminal.
-    if (developing() || scripted()) TerminateProcess(GetCurrentProcess(), at->ExceptionRecord->ExceptionCode);
+    // A window of the system's would be in the way there.
+    if (watched()) TerminateProcess(GetCurrentProcess(), at->ExceptionRecord->ExceptionCode);
     return EXCEPTION_CONTINUE_SEARCH;
 }
-void reportCrash(const char *why) {
+/// The app is about to end by itself, for this reason.
+static void report(const char *why) {
     if (!crash.wanted) return;
     static CONTEXT context;
     static EXCEPTION_RECORD record;
@@ -202,7 +247,7 @@ void reportCrash(const char *why) {
     hand(&at, why);
 }
 [[noreturn]] static void ended(const char *why) {
-    reportCrash(why);
+    report(why);
     TerminateProcess(GetCurrentProcess(), 3);
     for (;;) Sleep(INFINITE);
 }
@@ -222,9 +267,32 @@ static void tidy() {
         DeleteFileW((path + L".dmp").c_str());
     }
 }
-void startCrashReports() {
-    crash.folder = cacheFolder() + L"\\crashes";
-    crash.stem = wide(app().name);
+/// Without a console nobody would know why it went.
+[[noreturn]] static void stop(const std::string &line) {
+    say(line);
+    report(line.c_str());
+    if (!watched()) {
+        std::wstring name = crash.name;
+        if (name.empty()) { // before `VeinCrashReports`
+            wchar_t path[MAX_PATH] = {};
+            GetModuleFileNameW(nullptr, path, MAX_PATH);
+            const wchar_t *file = wcsrchr(path, L'\\');
+            name = file ? file + 1 : path;
+        }
+        MessageBoxW(nullptr, wide(line).c_str(), name.c_str(), MB_ICONERROR | MB_SETFOREGROUND);
+    }
+    TerminateProcess(GetCurrentProcess(), 3);
+    for (;;) Sleep(INFINITE);
+}
+}
+
+void VeinHalt(const uint8_t *text, uint64_t length) { stop("vein: " + std::string(reinterpret_cast<const char *>(text), size_t(length)) + "\n"); }
+void VeinTrapped(const char *message) { stop("vein: the host trapped: " + std::string(message ? message : "") + "\n"); }
+
+void VeinCrashReports(const char *folder, uint64_t folderLength, const char *name, uint64_t nameLength, const char *about, uint64_t aboutLength) {
+    crash.folder = wide({folder, size_t(folderLength)});
+    crash.stem = crash.name = wide({name, size_t(nameLength)});
+    watched(); // found out while all is well
     for (wchar_t &c : crash.stem) if (c < 32 || wcschr(L"<>:\"/\\|?*", c)) c = L'_';
     OSVERSIONINFOW v{sizeof v};
     if (HMODULE nt = GetModuleHandleW(L"ntdll.dll"))
@@ -234,7 +302,7 @@ void startCrashReports() {
 #else
     const char *machine = "x64";
 #endif
-    crash.about = text("App:     %s (%s) %s, build %s, %s\nWindows: %lu.%lu.%lu\n", app().name.c_str(), app().id.c_str(), app().version.c_str(), app().build.c_str(), machine, v.dwMajorVersion, v.dwMinorVersion, v.dwBuildNumber);
+    crash.about = "App:     " + std::string(about, size_t(aboutLength)) + text(", %s\nWindows: %lu.%lu.%lu\n", machine, v.dwMajorVersion, v.dwMinorVersion, v.dwBuildNumber);
     crash.wanted = CreateEventW(nullptr, TRUE, FALSE, nullptr);
     crash.done = CreateEventW(nullptr, TRUE, FALSE, nullptr);
     HANDLE thread = crash.wanted && crash.done ? CreateThread(nullptr, 1 << 20, waiting, nullptr, STACK_SIZE_PARAM_IS_A_RESERVATION, nullptr) : nullptr;
@@ -249,9 +317,13 @@ void startCrashReports() {
     _set_invalid_parameter_handler([](const wchar_t *, const wchar_t *, const wchar_t *, unsigned, uintptr_t) { ended("the C library was given an argument it does not take"); });
     signal(SIGABRT, [](int) { ended("abort"); });
     tidy();
-    if (auto last = sys::readFile(crash.folder + L"\\unseen")) {
-        DeleteFileW((crash.folder + L"\\unseen").c_str());
-        log("the app crashed the last time; see %s\\%s", narrow(crash.folder).c_str(), last->c_str());
-    }
-}
+    const std::wstring unseen = crash.folder + L"\\unseen";
+    HANDLE f = CreateFileW(unseen.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, 0, nullptr);
+    if (f == INVALID_HANDLE_VALUE) return;
+    char last[1024];
+    DWORD n = 0;
+    ReadFile(f, last, sizeof last, &n, nullptr);
+    CloseHandle(f);
+    DeleteFileW(unseen.c_str());
+    say("vein: the app crashed the last time; see " + narrow(crash.folder) + "\\" + std::string(last, n) + "\n");
 }
