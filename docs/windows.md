@@ -77,8 +77,8 @@ Every `.cpp` in `host/win/*/` is compiled into the app. A file names the librari
 | `host/win/core/core.h` | what these files share. Other folders use `host.h` alone |
 | `host/win/text/` | `layout.h`: setting a text in its room, measuring and drawing it, done in `layout.blood` with `style.blood` and `cut.blood`; text nodes; fonts. `edit.h`: letters, selection, undo and keys of a text that is edited, without a look, done in `edit.blood` with `editor.blood` and `bounds.blood`; `input.h`: input methods, whose store is `input.blood`; `field.h`: what other parts ask of a text that is typed in, the menu of texts; fields and areas themselves are `field.blood`, their paragraphs `sheet.blood` with the pages `flat_fonts.cpp` keeps; `select.h`: selecting text nobody types in, which `select.blood` does; `spell.h`: misspelled words |
 | `host/win/overlay/` | In Blood: `menu.blood`, the host's own menus, for every part that opens one; `overlay.blood`: what floats above a window; `words.blood`: Windows' words for menus and keys. `menu.h`, `overlay.h` and `words.h` are what C++ has of them |
-| `host/win/system/` | `system.h`: outcomes, file work off the main thread, states and mail, files and their places, one part for each thing that shows; `http.h`: requests, for every part that loads something; `dialogs.h`: the color and font panels, sharing and printing, for controls and menus |
-| `host/win/picture/` | `picture.h`: pictures by where they come from, pixels to files and back, drawing into a picture, symbols. `web.cpp`, `load.cpp`: downloads and what is kept; `decode.cpp`, `svg*.cpp`, `hash.blood`: files to pixels; `image.cpp`: the component; `symbol*.cpp`: symbols |
+| `host/win/system/` | `system.h`: outcomes, file work off the main thread, states and mail, files and their places, one part for each thing that shows; `http.h`: requests, for every part that loads something; `dialogs.h`: the color and font panels and sharing, for controls and menus |
+| `host/win/picture/` | `picture.h`: pictures by where they come from, pixels to files and back, drawing into a picture, symbols. `web.cpp`, `load.cpp`: downloads and what is kept; `decode.cpp`, `svg.blood`, `hash.blood`: files to pixels; `pixels.blood`: pixels to files and bitmaps, drawn into; `easel.blood`: drawing off the main thread; `held.blood`: pictures by their source held and drawn, for the Blood of other parts; `image.cpp`: the component; `symbol.blood`: symbols |
 | `host/win/draw/` | `art.blood`: shapes, pens, gradients, recordings of what a node draws, words, with `draw.h` for C++; `trace.blood`: paths; `canvas.blood`, `glyph.blood`: canvases; `looks.h`: what decorates a box; `filter.cpp`: filters and backdrops; `hlsl.h`, `shader.h`: the apps' shaders; `effect.h`: shaders over nodes, windows, and what comes and goes; `plot.blood`, `plot_marks.blood`: charts; `shade.blood`: the fields of color pickers |
 | `host/win/desktop/` | `desktop.h`: the app among others: one copy, the taskbar, the notification area, the registry, icons |
 | `host/win/drop/` | `clipboard.h`: the clipboard and what a drag carries, in every format; `drag.h`: drops, and dragging out |
@@ -267,7 +267,7 @@ example of what exactly happens.
 | 7 | Clipboard, drag and drop | `drop/*` | system, desktop, lists, pointer |
 | 8 | Touch, pen and list gestures | `touch/*` | pointer, lists, direction |
 | 9 | Files and dialogs | `system/files*`, `system/dialogs*`, `system/watch.cpp` | system, places, desktop |
-| 10 | Network | `system/http.cpp`, `socket.cpp`, `tcp.cpp`, `network.blood` | system, translations |
+| 10 | Network | `system/http_win.blood`, `socket.cpp`, `tcp_win.blood`, `network.blood` | system, translations |
 | 11 | The app on the desktop | `desktop/*`, `system/settings.cpp`, `settings_hello.blood`, `notices*.blood`, `device.blood`, `cookies.blood` | desktop, system |
 | 12 | Web, video, sound, recording | `media/*`, `media/use/*` | media, mobile, system |
 | 13 | Controls with the system's look | `controls/*` | controls, pickers |
@@ -346,11 +346,12 @@ What other parts build on, all in `picture/picture.h`:
 - **Files and pixels**: `pics::decoded`, `png`, `jpeg`; `pics::drawn` draws anything into pixels. **The alpha of drag images**: pixels are
   premultiplied everywhere but in the `HBITMAP` of `pics::bitmapOf`, since `IDragSourceHelper` multiplies by itself.
 - **Symbols**: `pics::drawSymbol`, and `hasSymbol`. `size` is that of the letters beside it; the symbol's square is 1.3 times as large
-  (`symbolSize`). Pass `mirrored` for right to left: only those that point along the text turn around.
+  (`symbolSize`). Pass `mirrored` for right to left: only those that point along the text turn around. Blood calls
+  `host.win.picture.symbol.draw` and `host.win.picture.symbol_shapes.has` itself.
 - What an `image` says to a screen reader is `pics::label(node)`.
 
-**Symbols** have SF Symbols' names. `symbol_names.cpp` has about 1300 of them: a sign of Segoe Fluent Icons, or a path of Fluent UI
-System Icons (`symbol_paths.cpp`) where Segoe has none, or where a filled one and its outline would not match. Names it does not have
+**Symbols** have SF Symbols' names. `symbol_names.blood` has about 1300 of them: a sign of Segoe Fluent Icons, or a path of Fluent UI
+System Icons (`symbol_paths.blood`) where Segoe has none, or where a filled one and its outline would not match. Names it does not have
 are put together: `NAME.circle.fill`, `NAME.square`, `NAME.slash`, `NAME.badge.plus`, `12.circle`. For the rest the nearest name stands in
 (`car.side.air` shows a car), or a dashed square, and the log says so once. To add one, write a row; for a new path, the `d` of the
 icon's 24-point file times 50. `wifi`, `speaker.wave.*` and `cellularbars` take a value; other symbols ignore it.
@@ -502,7 +503,8 @@ while it is open; those that hold up the window come one after the other. In a s
 
 What other parts need to know:
 
-- **`system/dialogs.h`** opens the color panel, the font panel and the share sheet, prints, and has `ask` for a dialog of a part's own.
+- **`system/dialogs.h`** opens the color panel, the font panel and the share sheet, and has `ask` for a dialog of a part's own; from Blood
+  `host.win.system.dialogs.ask(state, { over, s => … })`.
   Part 13's `color`, `font` and `share` controls go through it.
 - **`sys::owner`** is the window a dialog goes over: never a panel, and NULL when none is on the screen.
 - **`sys::claim`** is for a source that shows something there is only one of, such as a panel: when Blood describes it anew, it stays.
@@ -525,9 +527,10 @@ What differs from the Mac, or is left out:
 
 Mac: `host/shared/system/http.blood`, `socket.blood`, `tcp.blood`, `network.blood`.
 
-Written, and tried as [State](#state) says: `system/http.cpp`, `socket.cpp`, `tcp.cpp`, `network.blood`. Certificates are checked as Windows
-does it by itself, and no option here changes that. Other parts load with `sys::fetch` of `system/http.h`: it has the app's one
-session with its cookies and the user's proxies, follows redirects, and saves into a file. `sys::offline` is in `system/network.h`.
+Written, and tried as [State](#state) says: `system/http_win.blood`, `socket.cpp`, `tcp_win.blood`, `network.blood`. Certificates are checked as Windows
+does it by itself, and no option here changes that. Other parts load with `fetch` of `system/http_win.blood`,
+and the C++ that is left with `sys::fetch` of `system/http.h`: it has the app's one session with its cookies and the user's proxies, follows
+redirects, and saves into a file. `sys::offline` is in `system/network.h`.
 
 What differs from the Mac, or is left out:
 

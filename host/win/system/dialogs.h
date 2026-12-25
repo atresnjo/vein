@@ -11,8 +11,6 @@ namespace vein::sys {
 /// Runs `show` on a thread of its own with a COM apartment, so that the app goes on while the dialog waits. Dialogs that hold
 /// up the window come one after the other. `over` is the window it opens over, NULL when none is on the screen. On the UI thread.
 void ask(std::function<void(HWND over)> show);
-/// Whether the words run from right to left, for a dialog's layout.
-bool mirrored();
 
 /// The extensions, without a dot, of types given as extensions or by Apple's names. It leaves out those it does not know, and
 /// is empty when any file will do or none is left.
@@ -25,7 +23,4 @@ void closeColors();
 /// The font panel, in the same way. A size of 0 says that the user closed it.
 void openFonts(const std::string &family, float size, std::function<void(const std::string &family, float size)> to);
 void closeFonts();
-
-/// Prints a file, or the window the user is in for an empty path, after asking how. Answers `request`.
-void print(uint32_t request, const std::string &path);
 }

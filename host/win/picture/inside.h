@@ -13,26 +13,43 @@ namespace vein::pics {
 const uint32_t LONGEST = 4096; // no side of a decoded picture is longer
 const uint32_t MOST_FRAMES = 400;
 
-// ---- pixels.cpp
+// ---- pixels.blood
 
+extern "C" {
+IWICImagingFactory *VeinCodecs();
+IStream *VeinStreamOf(const char *bytes, uint64_t length); // the caller releases it
+Pixels *VeinRead(IWICBitmapSource *from);
+Pixels *VeinScaled(const uint8_t *bits, uint64_t size, uint32_t w, uint32_t h, uint32_t toW, uint32_t toH);
+void VeinUpright(const uint8_t *bits, uint64_t size, uint32_t w, uint32_t h, uint32_t orientation, uint8_t *to, uint64_t toSize);
+void VeinSoften(uint8_t *bits, uint64_t size, uint32_t w, uint32_t h, float sigma);
+bool VeinOpaque(const uint8_t *bits, uint64_t size);
+}
 /// Windows' codecs, for any thread that has COM.
-IWICImagingFactory *codecs();
+inline IWICImagingFactory *codecs() { return VeinCodecs(); }
 /// The bytes of a file as a stream; they have to stay for as long as it is there.
-Com<IStream> streamOf(std::string_view bytes);
+inline Com<IStream> streamOf(std::string_view bytes) { Com<IStream> s; s.Attach(VeinStreamOf(bytes.data(), bytes.size())); return s; }
 /// What a source has, as pixels; null when it is damaged or there is no memory.
-std::shared_ptr<Pixels> read(IWICBitmapSource *from);
-std::shared_ptr<Pixels> scaled(const Pixels &p, uint32_t w, uint32_t h);
+inline std::shared_ptr<Pixels> read(IWICBitmapSource *from) { return std::shared_ptr<Pixels>(VeinRead(from)); }
+inline std::shared_ptr<Pixels> scaled(const Pixels &p, uint32_t w, uint32_t h) { return std::shared_ptr<Pixels>(VeinScaled(p.bits.get(), bitsSize(p), p.w, p.h, w, h)); }
 /// Turned as EXIF's orientation 1 to 8 says.
-std::shared_ptr<Pixels> upright(std::shared_ptr<Pixels> p, uint32_t orientation);
+inline std::shared_ptr<Pixels> upright(std::shared_ptr<Pixels> p, uint32_t o) {
+    if (!p || o < 2 || o > 8) return p;
+    auto out = std::make_shared<Pixels>(o >= 5 ? p->h : p->w, o >= 5 ? p->w : p->h);
+    if (!out->bits || !p->bits) return nullptr;
+    VeinUpright(p->bits.get(), p->size(), p->w, p->h, o, out->bits.get(), out->size());
+    return out;
+}
 /// Blurred in place; what lies past the edge is like the edge.
-void soften(Pixels &p, float sigma);
-bool opaque(const Pixels &p);
+inline void soften(Pixels &p, float sigma) { if (p.bits) VeinSoften(p.bits.get(), p.size(), p.w, p.h, sigma); }
+inline bool opaque(const Pixels &p) { return VeinOpaque(p.bits.get(), bitsSize(p)); }
 /// A file of it. `hr` says why there is none.
 enum Format : uint32_t { PNG, JPEG, HEIC, JPEG_OR_PNG };
-std::string encoded(const Pixels &p, Format format, float quality, HRESULT *hr = nullptr);
-
-/// Drops the bitmaps of pictures that were not drawn for a while.
-void sweep();
+inline std::string encoded(const Pixels &p, Format format, float quality, HRESULT *hr = nullptr) {
+    std::string file;
+    const HRESULT why = VeinEncoded(p.bits.get(), bitsSize(p), p.w, p.h, format, quality, out(file));
+    if (FAILED(why) && hr) *hr = why;
+    return file;
+}
 
 // ---- decode.cpp
 
@@ -99,22 +116,33 @@ extern std::function<void(const std::string &site)> siteChanged;
 /// The placeholder for a hash, on the main thread, at once when it is kept.
 void hashed(const std::string &thumb, const std::string &blur, std::function<void(PicRef)> got);
 
-// ---- easel.cpp
+// ---- easel.blood
 
+extern "C" {
+void VeinEaselTake();
+void VeinEaselGive();
+/// Its parts, which it keeps; null when there are none.
+ID2D1DeviceContext *VeinEaselParts(ID2D1Factory1 **factory, ID2D1Device **device);
+Pixels *VeinEaselDraws(uint32_t w, uint32_t h, const void *draw);
+}
 /// A Direct2D device in software, with a factory of its own: drawing on it neither waits for the screen's nor holds it up.
 /// One thread at a time has it.
 class Easel {
 public:
-    Easel();
-    ~Easel();
+    Easel() { VeinEaselTake(); dc = VeinEaselParts(&factory, &device); }
+    ~Easel() { VeinEaselGive(); }
+    Easel(const Easel &) = delete;
+    Easel &operator=(const Easel &) = delete;
     explicit operator bool() const { return dc != nullptr; }
     ID2D1Factory1 *factory = nullptr;
     ID2D1Device *device = nullptr;
     ID2D1DeviceContext *dc = nullptr;
     /// Draws into a picture of `w` by `h` pixels at 96 DPI.
-    std::shared_ptr<Pixels> paint(uint32_t w, uint32_t h, const std::function<void()> &draw);
-private:
-    std::unique_lock<std::mutex> turn;
+    std::shared_ptr<Pixels> paint(uint32_t w, uint32_t h, const std::function<void()> &draw) {
+        std::shared_ptr<Pixels> p(VeinEaselDraws(w, h, &draw));
+        dc = VeinEaselParts(&factory, &device);
+        return p;
+    }
 };
 
 // ---- svg.blood
