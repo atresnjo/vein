@@ -175,7 +175,6 @@ ActsCalls *VeinAnyActs() { static ActsOf all; return &all; }
 static std::string access::About::*const TEXTS[] = {&access::About::name, &access::About::value, &access::About::hint, &access::About::more, &access::About::test, &access::About::keys};
 void VeinAboutSay(access::About *a, uint32_t what, const char *text, uint64_t length) { if (what < std::size(TEXTS)) (a->*TEXTS[what]).assign(text, length); }
 plain::Reader VeinAboutText(const access::About *a, uint32_t what) { return what < std::size(TEXTS) ? lend(a->*TEXTS[what]) : plain::Reader{}; }
-access::About *VeinAboutNew() { static access::About a; a = {}; return &a; }
 
 access::Words *VeinWordsMake(WordsCalls *calls) { return new BloodWords(calls); }
 // Whoever has them now may still ask: to show a place may be what took the node away.

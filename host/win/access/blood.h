@@ -29,8 +29,7 @@ plain::Reader VeinAccessSlice(access::Words *w, uint32_t at, uint32_t length);
 plain::Reader VeinAccessRects(access::Words *w, uint32_t at, uint32_t length);
 /// How words look at a place and how far that goes. The family comes back, in UTF-16 units.
 plain::Reader VeinAccessType(access::Words *w, uint32_t at, AccessType *seen);
-/// An `About` of its own to ask a node with, for as long as what it says may ask another one: `VeinAboutNew` has one for
-/// all. `VeinAccessAboutFree` lets it go.
+/// An `About` to ask a node with, one for each time, for what a node says may ask another one. `VeinAccessAboutFree` lets it go.
 access::About *VeinAccessAboutMake();
 void VeinAccessAboutFree(access::About *a);
 }

@@ -221,8 +221,6 @@ ActsCalls *VeinAnyActs();
 /// Texts of an `About`.
 void VeinAboutSay(access::About *a, uint32_t what, const char *text, uint64_t length);
 plain::Reader VeinAboutText(const access::About *a, uint32_t what);
-/// An `About` to ask with, until the next call.
-access::About *VeinAboutNew();
 /// The words of an object made in Blood, which it holds until `VeinWordsFree`; and any words by the same interface, which keeps
 /// nothing alive.
 access::Words *VeinWordsMake(WordsCalls *calls);
