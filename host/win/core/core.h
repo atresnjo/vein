@@ -272,9 +272,8 @@ bool focusShows();
 void clicked();
 void releaseKeys();
 
-// ---- scroll.cpp
+// ---- scroll.blood, through flat_scroll.cpp
 
-Node *makeScroll();
 /// A wheel at `scroll`; true when it, or one around it, moved or could have.
 bool wheel(Node *scroll, Point delta, bool precise);
 /// Keys that scroll the view the focus is in: true when one did.

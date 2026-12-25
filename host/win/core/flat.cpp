@@ -301,33 +301,6 @@ void VeinPenHovers(Window *w, plain::Point p) { penHovers(w, p); }
 uint32_t VeinDragWays(Node *n, plain::Point at) { return dragWays(*n, at); }
 bool VeinHearsHold(const Node *n) { return hearsHold(*n); }
 
-// ---- Scrolling
-
-bool VeinIsScroll(const Node *n) { return isScroll(n); }
-Node *VeinScrollAround(Node *n) { return scrollAround(n); }
-plain::Scrolled VeinScrolled(Node *scroll) { const Scrolled s = scrolled(scroll); return {plain::of(s.at), plain::of(s.content), plain::of(s.view), {s.inset[0], s.inset[1], s.inset[2], s.inset[3]}, s.zoom}; }
-plain::Point VeinScrolledAlong(Node *scroll) { return plain::of(scrolledAlong(scroll)); }
-uint32_t VeinScrollWays(Node *scroll) { const auto [x, y] = scrollWays(scroll); return (x ? 1 : 0) | (y ? 2 : 0); }
-Node *const *VeinInReadingOrder(Node *n, uint32_t *count) {
-    static std::vector<Node *> all;
-    all = inReadingOrder(n);
-    *count = uint32_t(all.size());
-    return all.data();
-}
-void VeinScrollTo(Node *scroll, plain::Point to, bool animated) { scrollTo(scroll, to, animated); }
-plain::Scrolls VeinScrolls(Node *scroll) { const Scrolls s = scrolls(scroll); return {s.flags, s.dismiss, s.slows, s.snaps}; }
-void VeinScrollHold(Node *scroll, void (*lost)(IUnknown *), IUnknown *data) { scrollHold(scroll, held<void>(lost, data)); }
-void VeinScrollPlace(Node *scroll, plain::Point to) { scrollPlace(scroll, to); }
-void VeinScrollFree(Node *scroll) { scrollFree(scroll); }
-plain::Point VeinScrollRest(Node *scroll, plain::Point to, plain::Point from) { return plain::of(scrollRest(scroll, to, from)); }
-void VeinScrollRoom(Node *scroll, float top) { scrollRoom(scroll, top); }
-void VeinScrollZoom(Node *scroll, const Zoomed *z, plain::Point of, plain::Point in) { scrollZoom(scroll, z, of, in); }
-void VeinScrollZoomEnd(Node *scroll) { scrollZoom(scroll, nullptr, {}, {}); }
-bool VeinIsSticky(const Node *n) { return isSticky(*n); }
-void VeinScrollIntoView(Node *n) { scrollIntoView(n); }
-void VeinShowPart(Node *n, const Rect *part) { showPart(n, *part); }
-bool VeinScrollBy(Node *n, plain::Point by) { return scrollBy(n, by); }
-
 // ---- Registering
 
 void VeinOnFacet(uint32_t id, void (*f)(uint32_t, Node *, plain::Reader)) { onFacet(id, [f](uint32_t slot, Node *n, Reader bytes) { f(slot, n, plain::of(bytes)); }); }

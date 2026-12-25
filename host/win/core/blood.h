@@ -52,5 +52,16 @@ plain::Reader VeinOutlineOf(Window *w);
 plain::Reader VeinClipboard();
 /// The clipboard holds these bytes and nothing else: `how` 0 as text, 1 as HTML, 2 as the type `kind`. False when another app has it.
 bool VeinSetClipboard(uint32_t how, const char *kind, uint64_t kindLength, const uint8_t *bytes, uint64_t size);
+
+// ---- scroll.blood
+
+/// Looks again at what is under a pointer that rests, after things moved.
+void VeinRepick();
+/// What is asked for is what lies under a finger: thin bars do not count.
+bool VeinForFingers();
+/// Whether the pointer meets `n` at `p`, in its own points, its slop included.
+bool VeinNodeInside(Node *n, plain::Point p);
+/// Calls `f(data)`: a callback `void (*)(IUnknown *)` that C++ handed over with its state, kept as a number.
+void VeinRunHeld(uint64_t f, IUnknown *data);
 }
 }
