@@ -19,16 +19,6 @@ void ended(uint64_t id, int32_t status, const std::string &body) {
 }
 }
 
-extern "C" plain::Reader VeinMediaRead(const char *path, uint64_t n, bool *there) {
-    auto bytes = sys::readFile(wide({path, n}));
-    *there = bytes.has_value();
-    return lend(bytes ? std::move(*bytes) : std::string());
-}
-extern "C" bool VeinMediaWrite(const char *path, uint64_t n, const uint8_t *bytes, uint64_t size) {
-    return sys::writeFile(wide({path, n}), {reinterpret_cast<const char *>(bytes), size});
-}
-extern "C" void VeinMediaDisk(void (*f)(uint64_t), uint64_t data) { sys::disk().run([=] { f(data); }); }
-
 extern "C" uint64_t VeinMediaFetch(const char *address, uint64_t n, const char *accept, uint64_t size, void (*end)(int32_t, plain::Reader, IUnknown *), IUnknown *data) {
     static uint64_t last = 0;
     const uint64_t id = ++last;
