@@ -88,7 +88,7 @@ Every `.cpp` in `host/win/*/` is compiled into the app. A file names the librari
 | `host/win/nav/` | `nav.h`: what pages, tabs and columns share, and the changes of pages another part draws; `stack.cpp`, `tabs.cpp`, `split.cpp`, `toolbar.cpp` |
 | `host/win/term/` | `launch.blood`, `launch_win.blood`: what is started and how, in a job that ends with the app; `process_win.blood`: the threads of programs, with `process_run.blood`, which says what each does next, and `process_pipe.blood`; `term.blood`: what the terminal shows and does, with `rows.blood`, `keys.blood` and `compose.blood`, all without a call to Windows; `term_win.blood`: its node; `rows_win.blood`: how its rows are drawn |
 | `host/win/code/` | The code editor: `sheet.h`, its text, rows and places; `laid.cpp`, the letters of a row; `ink.cpp`, drawing; `code.cpp`, the node. `diff.blood`: selecting in a diff view, and `diff_win.blood`, the views and the pointer of it; `laid_win.blood`: fonts and letters with DirectWrite |
-| `host/win/rich/` | The rich text editor: `story.h`, its text, read paragraph by paragraph and set only where it changed, and where everything in it is; `draw.cpp`, drawing it; `editor.cpp`, the node and its conversation with the document; `hands.cpp`, keys, the pointer, the menu; `board.cpp`, copying, pasting, RTF; `reads.cpp`, assistive technology |
+| `host/win/rich/` | The rich text editor, in Blood: `story.blood`, its text, read paragraph by paragraph and set only where it changed, and where everything in it is; `story_win.blood` and `draw_win.blood`, setting it with DirectWrite and drawing it; `editor.blood`, `hands.blood`, `reads.blood`, `board.blood`, what the document says and hears, keys and the pointer, assistive technology, copying, pasting and RTF, none of which knows Windows; `node.blood` with `node_talk.blood`, `node_hands.blood`, `node_reads.blood` and `board_win.blood`, the same asked of Windows. `blood.h`: what it needs of parts that are C++ still |
 | `host/win/touch/` | `finger.cpp`: what a finger or a pen is for; `slide.cpp`: scroll views under it; `roll.cpp`: what scrolls itself; `zoom.cpp`, `swipe.cpp`, `lift.cpp`, `refresh.cpp`: two fingers, and what a list does with one. Nothing for other parts: what they need is in `host.h` |
 | `host/win/core/dev.cpp` | only with `--dev`: the line to the Mac of `vein dev`, taking new code, and the bar that shows errors |
 | `host/win/update/` | `update.h`: whose signature a program has; `update.cpp`: feeds, downloads and installing; `swap.h`: putting a new version in the place of the old, for the app and its installer; `setup.cpp`: installing and removing; `words.h`: the installer's words |
@@ -722,7 +722,7 @@ a table). Written, and tried as [State](#state) says.
 
 The document is Blood's. Letters typed within a paragraph go in at once and are told with a number; until the document has counted it, what
 it says of the text is not looked at. What goes over the end of a paragraph, a picture, a table or a rule is asked of the document as a key
-or an edit, and shows with its answer. Each paragraph is a `text::Page` of its own, and one that stayed as it was is not set again.
+or an edit, and shows with its answer. Each paragraph has a layout of its own, and one that stayed as it was is not set again.
 
 HTML that is pasted goes to the document as it came, which takes text, marks and links out of it, as on the Mac: nothing in it is run or
 loaded here. RTF is read by a small reader of our own, and only when there is no HTML: letters, marks, paragraphs and web links.
@@ -741,8 +741,8 @@ What other parts need to know:
 
 - A node that keeps views of Blood's among its own content gives them a node of its own as `inside()`, and moves them there itself:
   `rich_node` takes only its size from Blood. A press on one is not the editor's, which asks `under` whether it was meant.
-- What a node tells Blood from `press` or `focus` has to wait until the core is done with it, for the app may take the node away: `RichEditor::say`
-  posts it then, and keeps the order of all that is told.
+- What a node tells Blood from `press` or `focus` has to wait until the core is done with it, for the app may take the node away: `say` in
+  `node_talk.blood` posts it then, and keeps the order of all that is told.
 
 ### 17. Code editor and differences
 
