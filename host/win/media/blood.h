@@ -38,6 +38,22 @@ plain::Reader VeinNameOf(Node *n);
 uint64_t VeinMapHere(void (*f)(double lat, double lon, double unsure, IUnknown *data), IUnknown *data);
 /// Nothing comes any more, and `data` is let go of.
 void VeinMapHereEnd(uint64_t watch);
+/// `QueryDisplayConfig` for the screens that are on. Its last argument has to be null then, which win/api cannot give it.
+int32_t VeinScreensOn(uint32_t *paths, void *path, uint32_t *modes, void *mode);
+
+// ---- What use/camera.blood needs of WinRT. The bodies are in use/camera_scan.cpp, which only an app with the camera has. For a thread that
+// may wait and has COM; `hr` is how it went.
+
+/// The cameras that are on: of each its id, its `Panel` and whether it is the usual one.
+plain::Reader VeinCameras(int32_t *hr);
+/// Windows' scanner that looks through this camera, for `VeinScannerClose`; 0 when there is none.
+uint64_t VeinScannerFind(const char *camera, uint64_t length, int32_t *hr);
+/// Windows' numbers for the kinds of codes: those of `CODES` in camera.blood, UPC-A, and then all that this scanner knows.
+plain::Reader VeinScannerKinds(uint64_t scanner, int32_t *hr);
+/// Looks for these kinds. `read` is told of each code each time it is read, on threads of Windows', several at once: its kind and its
+/// bytes. S_FALSE when the scanner is not to be had.
+int32_t VeinScannerStart(uint64_t scanner, const uint32_t *kinds, uint64_t count, void (*read)(uint32_t kind, plain::Reader label, IUnknown *data), IUnknown *data);
+void VeinScannerClose(uint64_t scanner);
 }
 #pragma clang diagnostic pop
 }

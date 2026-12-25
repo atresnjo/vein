@@ -108,10 +108,6 @@ std::wstring link(std::string_view s) {
     if (s.empty()) return {};
     return schemeOf(s).empty() ? linkOf(sys::fileOf(s)) : wide(s);
 }
-std::wstring temp(std::wstring_view extension) {
-    std::wstring folder = sys::filled([](wchar_t *room, DWORD size) { return GetTempPathW(size, room); });
-    return folder + sys::uniqueName() + L"." + std::wstring(extension);
-}
 
 // ---- What the user allows
 
