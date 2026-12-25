@@ -134,16 +134,6 @@ Stop claim(const char *name, std::function<void()> gone);
 /// Events that wait for a view to listen, at most 16: the one that launched the app comes before there is a view.
 void onMail(const char *name);
 void mail(const char *name, std::string body);
-/// The documents opened last, the newest first, as the app keeps them. For the main thread. files_recent.blood
-extern "C" void VeinRecentFiles(std::string *list);
-extern "C" void VeinForgetRecentFiles();
-inline std::vector<std::string> recentFiles() {
-    std::string list;
-    VeinRecentFiles(&list);
-    Reader r{reinterpret_cast<const uint8_t *>(list.data()), reinterpret_cast<const uint8_t *>(list.data()) + list.size()};
-    return takeList(r);
-}
-inline void forgetRecentFiles() { VeinForgetRecentFiles(); }
 
 // ---- Files. files.cpp
 

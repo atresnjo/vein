@@ -21,10 +21,8 @@ extern "C" {
 /// One line of text that is set, for the caller to release, and what it takes. The unit at `mark` is underlined, -1 for none.
 IUnknown *VeinOverLine(const char *text, uint64_t length, float size, uint32_t weight, float width, int mark, plain::Size *takes);
 void VeinOverLineDraw(IUnknown *line, Draw *d, plain::Point at, uint32_t argb);
-/// The files opened last, a list; opens one of them; forgets them.
-plain::Reader VeinOverRecentFiles();
+/// Opens one of the files opened last.
 void VeinOverOpened(const char *path, uint64_t length);
-void VeinOverForgetRecentFiles();
 
 // ---- Overlays and sheets
 
