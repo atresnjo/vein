@@ -75,7 +75,7 @@ Every `.cpp` in `host/win/*/` is compiled into the app. A file names the librari
 | `host/win/core/app.blood`, `work.blood`, `script.blood` | appearance, languages, the app's life (`flat_app.cpp` has host.h's functions for languages, a line each); `Cmds.work`; `VEIN_SCRIPT` and its verbs |
 | `host/win/core/monitor.blood`, `crash.cpp` | the performance monitor and its panel; what is left of an app that crashed |
 | `host/win/core/core.h` | what these files share. Other folders use `host.h` alone |
-| `host/win/text/` | In Blood: `layout.blood` sets, measures and draws every text, with `style.blood` and `cut.blood`; `text.blood` is the text node and what Blood asks while it lays out; `fonts.blood`; `edit.blood` with `editor.blood` and `bounds.blood` has the letters, selection, undo and keys of a text that is edited; `input.blood` is the store of input methods; `field.blood` fields and areas, their paragraphs `sheet.blood`; `select.blood` selecting text nobody types in; `acts.blood` the menu of texts; `spell.blood` misspelled words; `attached.blood` pictures among words. What C++ of other parts still uses: `field.h` (a node that is a `text::Acts`) |
+| `host/win/text/` | In Blood: `layout.blood` sets, measures and draws every text, with `style.blood` and `cut.blood`; `text.blood` is the text node and what Blood asks while it lays out; `fonts.blood`; `edit.blood` with `editor.blood` and `bounds.blood` has the letters, selection, undo and keys of a text that is edited; `input.blood` is the store of input methods; `field.blood` fields and areas, their paragraphs `sheet.blood`; `select.blood` selecting text nobody types in; `acts.blood` the menu of texts; `spell.blood` misspelled words; `attached.blood` pictures among words. `field.h` has only the order of an Edit menu's acts, for `ActsCalls` |
 | `host/win/overlay/` | In Blood: `menu.blood`, the host's own menus, for every part that opens one; `overlay.blood`: what floats above a window; `words.blood`: Windows' words for menus and keys |
 | `host/win/system/` | In Blood: `common.blood`: the ear, queues of work off the main thread, mail, what Windows says of the program and of errors; `files.blood`: files and their places; `http_win.blood`: requests, for every part that loads something; `dialogs_panel.blood`: the color and font panels, also for controls. |
 | `host/win/picture/` | In Blood: `pic.blood`: a decoded picture, its frames as `bits.blood` objects (pixels in memory of their own), and their bitmaps on the device. `loading.blood`: what is in memory and loads that several wait for, decoded on the threads of `workers.blood`; `web.blood`, `web_win.blood`: downloads and what is kept on the disk; `decode.blood` (with `decode_reel.blood` for animations and `decode_pdf.blood` for PDF pages through WinRT), `svg.blood`, `hash.blood`: files to pictures; `pixels.blood`: codecs, pixels to files, turned and softened; `easel.blood`: drawing off the main thread; `shrink_win.blood`, with `shrink.blood` for what it decides without Windows: the services `picture.shrink`, `picture.kind` and `picture`; `held.blood`: pictures by their source held and drawn, for the Blood of other parts; `image_node.blood`: the component `image`, with `image.blood` for what it decides without Windows; `symbol.blood`: symbols. |
@@ -712,7 +712,8 @@ meets. Changes are found by comparing the elements with what they were, a moment
 listens. With a modal overlay (`hooks().stage`) only what lies above it is there. The buttons of the title bar are Windows' to list,
 by the style of the window; a maximized window with a backdrop is without that style, and lists them itself (`listsCaption`).
 
-**What the other parts do.** A node that draws a control or words of its own has `SpeaksCalls` beside its `NodeCalls` (`host/win/blood.h`):
+**What the other parts do.** A node that draws a control or words of its own has an object with `host.SpeaksCalls` beside its `NodeCalls`,
+which access/speakers.blood finds:
 
 - `axAbout` says its role, name, value and states; what Blood says of the node counts before that. `axPress`, `axSet`, `axStep`,
   `axSelect` and `axExpand` do what the user asks for. All are asked again each time, so nothing has to be kept up to date.
@@ -809,7 +810,7 @@ events 6700 to 6708 and its keys as [the Blood side](windows-blood.md) says.
   without waiting, by `process_pipe.blood`.
 - **A thread waits for one program**, runs Blood, and knows nothing of the main thread but its orders: `Run` (`process_run.blood`) hears what happened and
   says what to do, without a call to Windows, so it is tested on a Mac.
-- **The terminal's selection is Blood's**, for it goes into lines the host does not have. So it is a `text::Acts`, for menus, and no
+- **The terminal's selection is Blood's**, for it goes into lines the host does not have. So it has `ActsCalls`, for menus, and no
   text of `text.blood`'s: it does not join the selection of the texts around it, on the Mac neither.
 - **Its cells are whole pixels wide**, so the same size may have another number of columns on a screen of another scale.
 - **Files dropped on it** are pasted as paths, unless the app takes files there itself (`wants_files` of `drop/drop.blood`).
