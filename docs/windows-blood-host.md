@@ -671,20 +671,6 @@ gives it a store for its state, `focus`, `changed`, `placed`, `finish` and `rene
 does not hold the object, and the methods get no node: the object keeps a `host.Ref` to it. `shown` answers with `input.show`, and
 `type_` reads the parts of a step with `input.clauses`. `host/win/controls/entry.blood` is the smallest of these.
 
-### `text::set` and other functions
-
-The function in the header is one line that calls the export. A struct with texts and lists goes in as a plain twin that points into it:
-
-```cpp
-struct SpanGiven { uint32_t at, length; float size; const char *family; uint64_t familyLength; };
-struct WordsGiven { const wchar_t *text; uint64_t units; const SpanGiven *spans; uint64_t count; float size; };
-struct PageSeen { float width, height, shrunk; bool cut; };
-extern "C" IUnknown *VeinTextSet(const WordsGiven *w, float width, float height, PageSeen *seen); // the caller releases it
-```
-
-What it gives back is a class with methods, so `Page` stays as a thin class: a `Com<IUnknown>`, the fields others read, filled from `PageSeen`, and
-a line for each method. Blood that sets a text calls the Blood function and never makes a `Page`.
-
 ## How `Node` and `host.h` go
 
 `Node`, `Window`, `Decor` and `Extra` stay C++ until nobody derives from them. Their functions need not wait for that.
