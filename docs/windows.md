@@ -70,7 +70,7 @@ Every `.cpp` in `host/win/*/` is compiled into the app. A file names the librari
 | `host/win/core/loop.cpp` | the conversation with Blood: events in, operations out; slots; what the parts registered |
 | `host/win/core/node.blood`, `color.blood`, `draw.blood` | boxes, their looks and hit testing; colors; devices and drawing the tree (`flat_node.cpp` and `flat_draw.cpp` have the methods of `Node` and host.h's functions for them, a line each) |
 | `host/win/core/paint.blood` | what a window shows: which part is drawn again, and the sheets around visuals of other devices (`Painter` of `core.h` holds a window's; `flat_paint.cpp` has what it asks of the C++, and `Node`'s destructor) |
-| `host/win/core/window.cpp` | windows, their title bar, places, full screen, screens, the environment |
+| `host/win/core/window.blood` | windows, their title bar, places, full screen, panels, screens, the environment (`flat_window.cpp` has host.h's functions for windows and what Blood reads of a `Win`, a line each) |
 | `host/win/core/pointer.blood`, `focus.blood`, `keys.blood`, `scroll.blood` | the mouse, fingers and pens; focus and Tab; keys and shortcuts; scroll views and their bars (`flat_pointer.cpp`, `flat_focus.cpp` and `flat_scroll.cpp` have host.h's functions for them, a line each) |
 | `host/win/core/app.blood`, `work.blood`, `script.blood` | appearance, languages, the app's life (`flat_app.cpp` has host.h's functions for languages, a line each); `Cmds.work`; `VEIN_SCRIPT` and its verbs (`flat_script.cpp` keeps those that parts add with `onVerb`) |
 | `host/win/core/monitor.blood`, `crash.cpp` | the performance monitor and its panel; what is left of an app that crashed |
