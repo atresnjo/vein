@@ -62,16 +62,12 @@ void styleTo(Bytes &b, const Style &s);
 std::wstring unitsOf(std::string_view b);
 
 extern "C" {
-// host/win/text/layout.blood. Words and styles go as `bytesOf` writes them and come as `wordsOf` and `styleFrom` read them.
-void VeinTextStyle(const uint8_t *bytes, uint64_t length, OutText *style);
-void VeinTextRead(const VeinText *t, const uint8_t *style, uint64_t styleLength, OutText *words);
+// host/win/text/layout.blood. Words go as `bytesOf` writes them and come as `wordsOf` reads them.
 /// These two put UTF-16 units in `out`, as bytes.
 void VeinTextCased(const wchar_t *text, uint64_t units, const uint8_t *style, uint64_t styleLength, OutText *out);
 void VeinTextCopied(const uint8_t *words, uint64_t length, uint32_t from, uint32_t to, OutText *out);
 uint32_t VeinTextCopiedLength(const uint8_t *words, uint64_t length, uint32_t at);
 bool VeinTextRunsBack(const wchar_t *text, uint64_t units);
-/// text.blood: the bytes of facet 10 of a node, none without.
-void VeinTextTypeOf(const Node *n, OutText *out);
 /// A page, for the caller to release. `seen` gets its layout, which the caller releases too, and what the cut did.
 IUnknown *VeinTextSet(const uint8_t *words, uint64_t length, float width, float height, OutText *seen);
 uint64_t VeinPageUsed(IUnknown *page);
@@ -93,27 +89,6 @@ void VeinPageCaret(IUnknown *page, uint32_t at, bool upper, plain::Rect *out);
 void VeinPageChosen(IUnknown *page, uint32_t from, uint32_t to, uint32_t light, uint32_t dark, bool on, bool active, OutRects *out);
 }
 
-inline Style readStyle(Reader r) {
-    std::string b;
-    VeinTextStyle(r.at, r.has() && r.end > r.at ? uint64_t(r.end - r.at) : 0, out(b));
-    Reader back{reinterpret_cast<const uint8_t *>(b.data()), reinterpret_cast<const uint8_t *>(b.data()) + b.size()};
-    return styleFrom(back);
-}
-/// How a node sets its words: its facet 10, which text.blood keeps for any node.
-inline Style styleOf(const Node *n) {
-    std::string b;
-    if (n) VeinTextTypeOf(n, out(b));
-    auto *p = reinterpret_cast<const uint8_t *>(b.data());
-    return readStyle(Reader{p, p + b.size()});
-}
-inline Words read(const VeinText &t, const Style &style) {
-    Bytes s;
-    styleTo(s, style);
-    std::string b;
-    VeinTextRead(&t, reinterpret_cast<const uint8_t *>(s.b.data()), s.b.size(), out(b));
-    Reader r{reinterpret_cast<const uint8_t *>(b.data()), reinterpret_cast<const uint8_t *>(b.data()) + b.size()};
-    return wordsOf(r);
-}
 /// The letters as the style shows them: capitals, small ones, or a capital in front of each word.
 inline std::wstring cased(std::wstring s, const Style &style) {
     if (!style.letters || s.empty()) return s;
