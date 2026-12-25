@@ -24,7 +24,6 @@ Pixels *VeinRead(IWICBitmapSource *from);
 Pixels *VeinScaled(const uint8_t *bits, uint64_t size, uint32_t w, uint32_t h, uint32_t toW, uint32_t toH);
 void VeinUpright(const uint8_t *bits, uint64_t size, uint32_t w, uint32_t h, uint32_t orientation, uint8_t *to, uint64_t toSize);
 void VeinSoften(uint8_t *bits, uint64_t size, uint32_t w, uint32_t h, float sigma);
-bool VeinOpaque(const uint8_t *bits, uint64_t size);
 }
 /// Windows' codecs, for any thread that has COM.
 inline IWICImagingFactory *codecs() { return VeinCodecs(); }
@@ -43,15 +42,6 @@ inline std::shared_ptr<Pixels> upright(std::shared_ptr<Pixels> p, uint32_t o) {
 }
 /// Blurred in place; what lies past the edge is like the edge.
 inline void soften(Pixels &p, float sigma) { if (p.bits) VeinSoften(p.bits.get(), p.size(), p.w, p.h, sigma); }
-inline bool opaque(const Pixels &p) { return VeinOpaque(p.bits.get(), bitsSize(p)); }
-/// A file of it. `hr` says why there is none.
-enum Format : uint32_t { PNG, JPEG, HEIC, JPEG_OR_PNG };
-inline std::string encoded(const Pixels &p, Format format, float quality, HRESULT *hr = nullptr) {
-    std::string file;
-    const HRESULT why = VeinEncoded(p.bits.get(), bitsSize(p), p.w, p.h, format, quality, out(file));
-    if (FAILED(why) && hr) *hr = why;
-    return file;
-}
 
 // ---- decode.blood
 
@@ -117,17 +107,6 @@ inline PixelsRef fromHash(uint64_t size, const std::string &bits) {
 inline PixelsRef thumbHash(std::string_view base64) { std::string b; const uint64_t n = VeinThumbHash(base64.data(), base64.size(), out(b)); return fromHash(n, b); }
 inline PixelsRef blurHash(std::string_view hash) { std::string b; const uint64_t n = VeinBlurHash(hash.data(), hash.size(), out(b)); return fromHash(n, b); }
 inline std::string unbase64(std::string_view text) { std::string b; VeinUnbase64(text.data(), text.size(), out(b)); return b; }
-
-// ---- workers.blood
-
-/// Runs `work` on a worker with COM, the urgent ones first.
-extern "C" void VeinPicWork(bool urgent, DWORD (WINAPI *code)(void *box), void *box);
-inline DWORD WINAPI runWork(void *box) {
-    const std::unique_ptr<std::function<void()>> f(static_cast<std::function<void()> *>(box));
-    try { (*f)(); } catch (...) {}
-    return 0;
-}
-inline void work(bool urgent, std::function<void()> what) { VeinPicWork(urgent, runWork, new std::function<void()>(std::move(what))); }
 
 // ---- easel.blood
 
