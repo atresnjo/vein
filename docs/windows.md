@@ -400,16 +400,19 @@ One tick before each frame asks every motion where it is and writes `Node::drawn
 `hooks().look`. Unlike on the Mac, what leaves is the node itself and not a picture of it. Pictures are only for the cross-fades:
 Reduce Motion, and a text whose color changes.
 
-What other parts need to know, all in `motion/motion.h`:
+What a node keeps for it lies in one piece of memory of its own (`Moves`), and each frame goes only through the nodes that move, so a frame
+allocates nothing; a node at rest costs a look into its decorations when it is drawn.
+
+What other parts need to know, in `motion/motion.blood` and, for what is C++ still, `motion/motion.h`:
 
 - **Draw by `drawn`, not by `frame`**, and a node's motion needs nothing else. Do not set `way`, `rests` or `drawn` of a node yourself.
-- **Overlays**: a kind that overrides `leaves` calls `leaveWithin`, and `release` when it is done; `exitLeft` says how long its shadow and
-  backdrop have. `onBackdrop` is told the share of the backdrop a drag leaves (412). Until that is set, 412 does nothing.
+- **Overlays**: a kind that overrides `leaves` calls `leave_within`, which releases the node when its exit is over; `exit_left` says how long
+  its shadow and backdrop have. `driven` of overlay.blood is told the share of the backdrop a drag leaves (412).
 - **Numbers of a part's own**, such as a thumb or an indicator: `Number`, with `spring`, `curve`, `comes` or `goes`, inside a `frames` tick. It does
   not look at Reduce Motion: `set` it then.
 - **Effects** that let a node come and go through a shader say so with `onPasses`, and its presence stays out of the way.
-- **Touch and pen** come through the core's press, so `motion::pointer` hears of them as of the mouse, also while a scroll view has the finger.
-- **Shapes that grow with a frame**: `frameWay` is the motion it travels with.
+- **Touch and pen** come through the core's press, so the drags that are followed hear of them as of the mouse, also while a scroll view has the finger.
+- **Shapes that grow with a frame**: `frame_way` is the motion it travels with.
 
 ### 6. Overlays, menus, sheets, tooltips
 
