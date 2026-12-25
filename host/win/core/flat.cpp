@@ -176,10 +176,6 @@ void VeinNotYet(const char *what, uint64_t length) { notYet(view(what, length));
 
 // ---- Colors and devices
 
-bool VeinDark() { return dark(); }
-bool VeinContrast() { return contrast(); }
-uint32_t VeinContrastColor(int which) { return contrastColor(which); }
-bool VeinTranslucent() { return translucent(); }
 uint32_t VeinArgb(VeinColor c) { return argb(c); }
 uint32_t VeinArgbIn(VeinColor c, bool dark) { return argb(c, dark); }
 D2D1_COLOR_F VeinColorNow(VeinColor c) { return color(c); }
