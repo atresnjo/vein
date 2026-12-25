@@ -267,8 +267,8 @@ example of what exactly happens.
 | 7 | Clipboard, drag and drop | `drop/*` | system, desktop, lists, pointer |
 | 8 | Touch, pen and list gestures | `touch/*` | pointer, lists, direction |
 | 9 | Files and dialogs | `system/files*`, `system/dialogs*`, `system/watch.cpp` | system, places, desktop |
-| 10 | Network | `system/http.cpp`, `socket.cpp`, `tcp.cpp`, `network.cpp` | system, translations |
-| 11 | The app on the desktop | `desktop/*`, `system/settings*`, `notices.cpp`, `device.blood`, `cookies.blood` | desktop, system |
+| 10 | Network | `system/http.cpp`, `socket.cpp`, `tcp.cpp`, `network.blood` | system, translations |
+| 11 | The app on the desktop | `desktop/*`, `system/settings.cpp`, `settings_hello.blood`, `notices.cpp`, `device.blood`, `cookies.blood` | desktop, system |
 | 12 | Web, video, sound, recording | `media/*`, `media/use/*` | media, mobile, system |
 | 13 | Controls with the system's look | `controls/*` | controls, pickers |
 | 14 | Navigation with the system's look | `nav/*` | navigation, layouts |
@@ -525,7 +525,7 @@ What differs from the Mac, or is left out:
 
 Mac: `host/shared/system/http.blood`, `socket.blood`, `tcp.blood`, `network.blood`.
 
-Written, and tried as [State](#state) says: `system/http.cpp`, `socket.cpp`, `tcp.cpp`, `network.cpp`. Certificates are checked as Windows
+Written, and tried as [State](#state) says: `system/http.cpp`, `socket.cpp`, `tcp.cpp`, `network.blood`. Certificates are checked as Windows
 does it by itself, and no option here changes that. Other parts load with `sys::fetch` of `system/http.h`: it has the app's one
 session with its cookies and the user's proxies, follows redirects, and saves into a file. `sys::offline` is in `system/network.h`.
 

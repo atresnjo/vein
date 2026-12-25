@@ -1,5 +1,5 @@
 /// How the computer reaches the network, as the state `network` tells it: what Windows says of the connection it uses
-/// becomes a kind of link and whether it costs. Windows is asked in `system/network.cpp`.
+/// becomes a kind of link and whether it costs. Windows is asked off the main thread, as it may take its time to answer.
 namespace host.win.system.network
 
 // The kinds of link, as `Link` of system/socket.blood has them.
@@ -41,3 +41,154 @@ pub fn way(p: Profile) -> Way {
 pub fn nowhere() -> Way { Way { link: NO_WAY, expensive: false, constrained: false } }
 /// Windows knows that there is no way out.
 pub fn Way.offline(w: Way) -> bool { w.link == NO_WAY }
+
+// ---- What Windows says
+
+/// On the main thread. `turn` numbers the looks: two may be on their way at once, and the one that began first end last.
+@derive(Copy) struct Net { begun: bool, known: bool, turn: u64, newest: u64, link: u32, expensive: bool, constrained: bool }
+const NET: win.Fixed<Net> = win.fixed("host.win.system.network.net")
+/// Those who listen, by slot, with what they were told last, and the calls that wait for the first answer.
+@derive(Copy) struct Heard { all: win.Table<win.Text>, asked: win.List<u32> }
+const HEARD: win.Fixed<Heard> = win.fixed("host.win.system.network.heard")
+@derive(Copy) struct Seen { turn: u64, way: Way }
+
+fn begin() needs { host.win.All, std.Unsafe } {
+    if NET.get().begun { return }
+    NET.edit({ mut n => n.begun = true })
+    host.win.media.media.aside(0u32, { _ =>
+        // The threads of the pool come and go: what listens stays only while something holds their apartment.
+        let held = win.CO_MTA_USAGE_COOKIE { raw: 0 }
+        let _ = win.CoIncrementMTAUsage(mut held)
+        listen() catch { win.Failed { code } => { host.log("the network does not tell of changes: ${said(code)}") } }
+        host.soon({ => look() })
+    })
+}
+fn listen() needs { host.win.All, std.Unsafe } fails { win.Failed } {
+    let all: win.Own<win.INetworkInformationStatics> = win.factory(win.RuntimeClass_Windows_Networking_Connectivity_NetworkInformation)?
+    defer all.release()
+    let turns = win.INetworkStatusChangedEventHandler.of(0u32, { _, sender => host.soon({ => look() }) })
+    defer turns.release()
+    let token = win.EventRegistrationToken {}
+    win.check(all.it().add_NetworkStatusChanged(turns.it(), mut token))?
+}
+fn said(code: i32) -> str needs { host.win.All, std.Unsafe } { host.win.media.media.said(code) }
+
+/// Asks Windows anew.
+fn look() needs { host.win.All, std.Unsafe } {
+    let turn = NET.edit({ mut n => n.turn += 1; n.turn })
+    host.win.media.media.aside(turn, { turn =>
+        let way = found() catch { win.Failed { code } => {
+            host.log("the network cannot be asked: ${said(code)}")
+            Way { link: UNKNOWN, expensive: false, constrained: false }
+        } }
+        host.later(Seen { turn, way }, { s => saw(s) })
+    })
+}
+fn saw(s: Seen) needs { host.win.All, std.Unsafe } {
+    if s.turn < NET.get().newest { return }
+    NET.edit({ mut n => n.newest = s.turn; n.known = true; n.link = s.way.link; n.expensive = s.way.expensive; n.constrained = s.way.constrained })
+    let d = body()
+    let asked = HEARD.get().asked
+    HEARD.edit({ mut h => h.asked = win.List.new() })
+    for i in 0..asked.len() { host.reply(asked.get(i), 0, d[..]) }
+    for slot in HEARD.get().all.keys() { tell(slot, d[..]) }
+}
+
+fn reaches(p: win.IConnectionProfile) -> bool needs { host.win.All, std.Unsafe } fails { win.Failed } {
+    if p.raw == 0 { return false }
+    let level = win.NetworkConnectivityLevel_None
+    win.check(p.GetNetworkConnectivityLevel(mut level))?
+    level != win.NetworkConnectivityLevel_None
+}
+fn found() -> Way needs { host.win.All, std.Unsafe } fails { win.Failed } {
+    let all: win.Own<win.INetworkInformationStatics> = win.factory(win.RuntimeClass_Windows_Networking_Connectivity_NetworkInformation)?
+    defer all.release()
+    let first = win.none<win.IConnectionProfile>()
+    defer first.release()
+    win.check(all.it().GetInternetConnectionProfile(mut first))?
+    if reaches(first.it())? { return way(profile(first.it())?) }
+    // A network without the internet is a way too: the server may be on it.
+    let others = win.none<win.IVectorView_ConnectionProfile>()
+    defer others.release()
+    win.check(all.it().GetConnectionProfiles(mut others))?
+    let size: u32 = 0
+    win.check(others.it().get_Size(mut size))?
+    for i in 0u32..size {
+        let one = win.none<win.IConnectionProfile>()
+        defer one.release()
+        win.check(others.it().GetAt(i, mut one))?
+        if reaches(one.it())? { return way(profile(one.it())?) }
+    }
+    nowhere()
+}
+fn profile(p: win.IConnectionProfile) -> Profile needs { host.win.All, std.Unsafe } fails { win.Failed } {
+    let more: win.Own<win.IConnectionProfile2> = win.query(p)
+    defer more.release()
+    let (wwan, wlan): (u8, u8) = (0, 0)
+    win.check(more.it().get_IsWwanConnectionProfile(mut wwan))?
+    win.check(more.it().get_IsWlanConnectionProfile(mut wlan))?
+    let iana: u32 = 0
+    if wwan == 0 && wlan == 0 {
+        let adapter = win.none<win.INetworkAdapter>()
+        defer adapter.release()
+        win.check(p.get_NetworkAdapter(mut adapter))?
+        if !adapter.empty() { win.check(adapter.it().get_IanaInterfaceType(mut iana))? }
+    }
+    let cost = win.none<win.IConnectionCost>()
+    defer cost.release()
+    win.check(p.GetConnectionCost(mut cost))?
+    Profile { wwan: wwan != 0, wlan: wlan != 0, iana, cost: if cost.empty() { .None } else { .Some(cost_of(cost.it())?) } }
+}
+fn cost_of(c: win.IConnectionCost) -> Cost needs { host.win.All, std.Unsafe } fails { win.Failed } {
+    let more: win.Own<win.IConnectionCost2> = win.query(c)
+    defer more.release()
+    let (kind, roaming, restricted, near, over): (u32, u8, u8, u8, u8) = (0, 0, 0, 0, 0)
+    win.check(c.get_NetworkCostType(mut kind))?
+    win.check(c.get_Roaming(mut roaming))?
+    win.check(more.it().get_BackgroundDataUsageRestricted(mut restricted))?
+    win.check(c.get_ApproachingDataLimit(mut near))?
+    win.check(c.get_OverDataLimit(mut over))?
+    Cost { kind, roaming: roaming != 0, background_restricted: restricted != 0, approaching_limit: near != 0, over_limit: over != 0 }
+}
+
+// ---- The state `network`, and what the rest of the network asks
+
+fn body() -> Vec<u8> needs { host.win.All, std.Unsafe } {
+    let (n, b) = (NET.get(), host.bytes())
+    b.u32(n.link); b.u32(if n.expensive { 1 } else { 0 }); b.u32(if n.constrained { 1 } else { 0 })
+    b.u32(0) // what the user allows over the cellular network, which only an iPhone tells
+    b.all
+}
+/// Tells one who listens, unless it knows already.
+fn tell(slot: u64, d: [u8]) needs { host.win.All, std.Unsafe } {
+    let .Some(last) = HEARD.get().all.get(slot) else { return }
+    if last.bytes()[..] == d { return }
+    let kept = win.kept_bytes(d)
+    HEARD.edit({ mut h => h.all.set(slot, kept) })
+    host.emit(slot.to_u32(), 0, 0.0, d)
+}
+/// Windows knows that there is no way out. It looks from the first time it is asked, so ask when something starts, and again when
+/// that failed.
+pub fn offline() -> bool needs { host.win.All, std.Unsafe } {
+    begin()
+    let n = NET.get()
+    n.known && n.link == NO_WAY
+}
+@export("VeinOffline") pub fn c_offline() -> bool { provide { std.Unsafe } { provide { host.win.All } { offline() } } }
+
+fn call(request: u32) needs { host.win.All, std.Unsafe } {
+    begin()
+    if NET.get().known { host.reply(request, 0, body()[..]) } else { HEARD.edit({ mut h => h.asked.push(request) }) }
+}
+fn start(slot: u32) -> u64 needs { host.win.All, std.Unsafe } {
+    begin()
+    HEARD.edit({ mut h => h.all.set(slot.to_u64(), win.kept("")) })
+    if NET.get().known { tell(slot.to_u64(), body()[..]) }
+    slot.to_u64()
+}
+fn stop(slot: u64) needs { host.win.All, std.Unsafe } { HEARD.get().all.remove(slot) }
+
+pub fn load() needs { host.win.All, std.Unsafe } {
+    host.on_call("network", { request, move args => call(request) })
+    host.on_source("network", { slot, move args => start(slot) }, { slot => stop(slot) })
+}
