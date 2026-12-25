@@ -625,7 +625,7 @@ fn letters(n: host.Node) -> u32 needs { host.win.All, std.Unsafe } {
 `host.C.VeinSpeaks(n)` tells whether it says anything. For `axAbout`, begin with `host.says()` and `host.C.VeinAboutNew()`, and read a text with
 `host.C.VeinAboutText(texts, host.ABOUT_NAME).rest()`. Words made in Blood are an object with `host.WordsCalls`, `win.like(t, host.C.VeinPlainWords())`; `axWords`
 answers `host.C.VeinWordsMake(calls)`, which is kept in the state and given to `VeinWordsFree` in `gone`: it holds the object, and the two would
-never go. The methods of `WordsCalls` get no node, so the object keeps a `host.Ref` to it.
+never go. They are freed after what runs now, for whoever has them may still ask. The methods of `WordsCalls` get no node, so the object keeps a `host.Ref` to it.
 
 ### `text::Typed`
 
