@@ -649,14 +649,22 @@ sub plan_made { my $r = shift; for my $x (@{named_methods($r)}) { next unless $x
 sub write_made {
   my $r = shift; my $n = $r->{name};
   my $slots = $tables{$n} or return; my %at; for my $i (0 .. $#$slots) { $at{$slots->[$i]} //= $i }
-  my $t = "pub extern service ${n}_on {\n    fn last(t: $n, f: ($n) -> ()) = \"vein_last\";\n";
+  # Every function of the host has a place for each service it may need, and Blood has room for about 120. So all methods are in
+  # one, and `X_on.m` hands its function on to `X_m` there.
+  my $t = "/// How an object made in Blood gets the methods of `$n`.\npub struct ${n}_on {}\n";
+  my $on = sub {
+    my ($as, $ret, $code, @in) = @_;
+    my $f = '(' . join(', ', $n, @in) . ") -> $ret"; my $i = 0;
+    my $a = join ', ', 'me', map { (/^(move |mut )/ ? $1 : '') . 'a' . $i++ } @in;
+    $text{slots}{$n} .= "    fn ${n}_$as(t: $n, f: $f) = \"$code\";\n";
+    $t .= "\@inline pub fn ${n}_on.$as(t: $n, f: $f) needs { Slots } { Slots.${n}_$as(t, { $a => f($a) }) }\n";
+  };
+  $on->('last', '()', 'vein_last');
   for my $x (sort { ($at{$a->{key}} // 0) <=> ($at{$b->{key}} // 0) } @{named_methods($r)}) {
     my $i = $at{$x->{key}} // next;
-    if (!$x->{plan}) { $t .= "    fn $x->{as}(t: $n, f: ($n, u32) -> u64) = \"vein_slot_$i\";\n" if $x->{m}{name} =~ /^~/; next }
-    my $ret = $x->{out} ? 'u64' : $x->{plan}{ret} || '()';
-    $t .= "    fn $x->{as}(t: $n, f: (" . join(', ', $n, $x->{out} // (), @{$x->{in}}) . ") -> $ret) = \"vein_slot_$i\";\n";
+    if (!$x->{plan}) { $on->($x->{as}, 'u64', "vein_slot_$i", 'u32') if $x->{m}{name} =~ /^~/; next }
+    $on->($x->{as}, $x->{out} ? 'u64' : $x->{plan}{ret} || '()', "vein_slot_$i", $x->{out} // (), @{$x->{in}});
   }
-  $t .= "}\n";
   # What hears one of WinRT's events, or that an operation is over: one function and its state.
   my ($hears) = grep { $_->{m}{name} eq 'Invoke' } @{named_methods($r)};
   if ($hears && winrt($r) && !grep { $_->{name} eq 'IInspectable' } chain($r)) {
@@ -944,7 +952,8 @@ my $host = kept('host', $host_from, sub {
     . "\n/// The host's C++ functions.\npub extern service C {\n" . all_of('dll') . "}\n" . all_of('functions')
     . (%ops ? "pub extern service Host {\n" . join('', map { $ops{$_} } sort keys %ops) . "}\n" : '')
     . "\n// Values.\n" . all_of('constants')
-    . "pub bundle Api = { " . join(', ', 'C', %ops ? 'Host' : (), map { "${_}_on" } sort keys %made) . " }\n");
+    . (%made ? "/// The methods of objects made in Blood, by the place each has.\npub extern service Slots {\n" . all_of('slots') . "}\n" : '')
+    . "pub bundle Api = { " . join(', ', 'C', %ops ? 'Host' : (), %made ? 'Slots' : ()) . " }\n");
   { file => $made_files{'host/win/api.blood'}, needs => [sort keys %from_win] }
 });
 $made_files{'host/win/api.blood'} = $host->{file}; my @host_needs = @{$host->{needs}};
@@ -978,12 +987,11 @@ result('win/api/structs.blood', "namespace win\n$head\n" . join('', map { two($_
 result('win/api/constants.blood', "namespace win\n$head\n" . all_of('constants'));
 result('win/api/interfaces.blood', "namespace win\n$head\n" . all_of('iids') . all_of('interfaces')
   . "/// Calls by address. One op for all that have the same types in C.\npub extern service Com {\n" . join('', map { $ops{$_} } sort keys %ops) . "}\n");
-result('win/api/made.blood', "namespace win\n$head// What an object made in Blood has to have, and the callbacks.\n\n" . all_of('made') . "pub extern service Code {\n" . all_of('code') . "}\n" . all_of('outs'));
+result('win/api/made.blood', "namespace win\n$head// What an object made in Blood has to have, and the callbacks.\n\n" . all_of('made') . "/// By the place each has.\npub extern service Slots {\n" . all_of('slots') . "}\npub extern service Code {\n" . all_of('code') . "}\n" . all_of('outs'));
 my $found = grep { $_->{dll} } @{$list{win}{want}};
 result('win/api/functions.blood', "namespace win\n$head\npub extern service Dll {\n" . all_of('dll') . "}\n" . all_of('functions')
   . ($found ? "/// A function that not every Windows has, 0 for none. It is looked for once.\npriv fn found(f: win.Fixed<u64>, dll: str, name: std.ffi.CStr) -> u64 needs { Rt, std.Unsafe } {\n    let at = f.get()\n    if at > 1 { return at }\n    if at == 1 { return 0 }\n    let library = Rt.LoadLibraryExW(w(dll).units[..], 0, 0x800)\n    at = if library == 0 { 0 } else { Rt.GetProcAddress(library, name) }\n    f.set(if at == 0 { 1 } else { at })\n    at\n}\n" : ''));
-result('win/api/all.blood', "namespace win\n$head\n/// What the generated calls need.\npub bundle Calls = { Rt, Dll, Com }\n/// What code of the host needs to use this package.\npub bundle Kit = { Rt, Basis, Dll, Com, Code"
-  . join('', map { ", ${_}_on" } sort keys %made) . " }\n");
+result('win/api/all.blood', "namespace win\n$head\n/// What the generated calls need.\npub bundle Calls = { Rt, Dll, Com }\n/// What code of the host needs to use this package.\npub bundle Kit = { Rt, Basis, Dll, Com, Code, Slots }\n");
 \%made_files
 });
 put_file($_, $files->{$_}) for keys %$files;
