@@ -4,20 +4,22 @@
 
 namespace vein {
 extern "C" {
-bool VeinMakeFolder(const char *path, uint64_t length);
-/// Where a path of `files.blood` is, as `temp:` and a name.
+/// Where a path of `files.blood` is, as `temp:` and a name: `file_of` of files.blood, for the Blood of other parts.
 plain::Reader VeinFileOf(const char *path, uint64_t length);
 /// A name nothing else has.
 plain::Reader VeinUniqueName();
 
-// Shared by the files that moved: what files.cpp keeps in C++ for now, the words of an error, and the queue of file work.
+// Shared by the files that moved: the words of an error, and the queue of file work.
 /// What Windows says of an error, as a failed reply says it.
 plain::Reader VeinFailureWords(uint32_t error);
-/// All of a file; `there` false when it could not be read.
-plain::Reader VeinReadFile(const char *path, uint64_t length, bool *there);
-bool VeinWriteFile(const char *path, uint64_t length, const char *bytes, uint64_t size);
 /// `f` off the UI thread, after the file work that came before.
 void VeinDisk(void (*f)(uint64_t data), uint64_t data);
+
+// files.blood has these, for the Blood of other parts that calls them so.
+/// A folder and those it lies in; on false `GetLastError` says why.
+bool VeinMakeFolder(const char *path, uint64_t length);
+/// Beside its place first, so that there is never half a file; on false `GetLastError` says why.
+bool VeinWriteFile(const char *path, uint64_t length, const char *bytes, uint64_t size);
 /// Moves a file over what is there, and tries again while something else has it open. The error, or 0.
 uint32_t VeinMoveOver(const char *from, uint64_t fromLength, const char *to, uint64_t toLength);
 

@@ -1,5 +1,5 @@
 // What the files of this folder share: outcomes, more fields, words, the queue of file work, states and mail. common.cpp
-// has them, files.cpp files and their places.
+// has them, files.blood files and their places.
 #pragma once
 #include <winsock2.h>
 #include <ws2tcpip.h>
@@ -135,31 +135,95 @@ Stop claim(const char *name, std::function<void()> gone);
 void onMail(const char *name);
 void mail(const char *name, std::string body);
 
-// ---- Files. files.cpp
+// ---- Files. files.blood has them; what only looks at the text is here.
+
+}
+struct OutText; // a std::string, as ../blood.h has it
+struct OutWide; // a std::wstring
+extern "C" {
+// A text goes in as UTF-8. Those that answer a number answer what went wrong, or 0.
+void VeinFilesOf(const char *path, uint64_t length, OutWide *out);
+uint32_t VeinFilesMade(const char *path, uint64_t length);
+uint32_t VeinFilesRead(const char *path, uint64_t length, OutText *out);
+uint32_t VeinFilesSaved(const char *path, uint64_t length, const uint8_t *bytes, uint64_t size);
+uint32_t VeinMoveOver(const char *from, uint64_t fromLength, const char *to, uint64_t toLength);
+uint32_t VeinFilesPlaced(const char *from, uint64_t fromLength, const char *to, uint64_t toLength, bool copy);
+bool VeinFilesIsFolder(const char *path, uint64_t length);
+void VeinFilesRealPath(const char *path, uint64_t length, OutWide *out);
+void VeinFilesRealPathOf(HANDLE open, OutWide *out);
+}
+namespace sys {
+
+/// True for 0; else `GetLastError` says what went wrong.
+inline bool told(DWORD error) { if (error) SetLastError(error); return !error; }
 
 /// The file a path of files.blood names; empty when it leads out of its place.
-std::wstring fileOf(std::string_view path);
+inline std::wstring fileOf(std::string_view path) { std::wstring s; VeinFilesOf(path.data(), path.size(), reinterpret_cast<OutWide *>(&s)); return s; }
 /// With `\\?\` before it when it is too long without.
-std::wstring longPath(const std::wstring &path);
-bool isWhole(std::wstring_view path);
-bool makeFolder(const std::wstring &path);
-std::wstring folderOf(const std::wstring &path);
-std::wstring nameOf(const std::wstring &path);
-std::optional<std::string> readFile(const std::wstring &path);
-/// Beside its place first, so that there is never half a file.
-bool writeFile(const std::wstring &path, std::string_view bytes);
-/// Moves over what is there, and tries again while something else has the file open.
-bool moveOver(const std::wstring &from, const std::wstring &to);
+inline std::wstring longPath(const std::wstring &p) {
+    if (p.size() < MAX_PATH - 12 || p.rfind(L"\\\\?\\", 0) == 0) return p;
+    return p.rfind(L"\\\\", 0) == 0 ? L"\\\\?\\UNC" + p.substr(1) : L"\\\\?\\" + p;
+}
+/// A path that names its drive or server.
+inline bool isWhole(std::wstring_view p) {
+    auto slash = [](wchar_t c) { return c == L'\\' || c == L'/'; };
+    return p.size() > 2 && ((p[1] == L':' && slash(p[2])) || (slash(p[0]) && slash(p[1])));
+}
+/// The folder it lies in, empty when it names none; `C:\` keeps its stroke.
+inline std::wstring folderOf(const std::wstring &p) {
+    size_t cut = p.find_last_of(L"\\/");
+    if (cut == p.npos) return {};
+    return p.substr(0, cut == 2 && p[1] == L':' ? 3 : cut);
+}
+inline std::wstring nameOf(const std::wstring &p) { size_t cut = p.find_last_of(L"\\/"); return cut == p.npos ? p : p.substr(cut + 1); }
 /// Something in a folder.
-std::wstring under(const std::wstring &folder, std::wstring_view name);
-bool isFolder(const std::wstring &path);
-/// `path` is `folder` or lies in it.
-bool isInside(const std::wstring &path, const std::wstring &folder);
+inline std::wstring under(const std::wstring &folder, std::wstring_view name) {
+    std::wstring s = folder;
+    if (!s.empty() && s.back() != L'\\') s += L'\\';
+    return s.append(name);
+}
+/// `path` is `folder` or lies in it, without regard to case as Windows compares names.
+inline bool isInside(const std::wstring &path, const std::wstring &folder) {
+    if (folder.empty() || path.size() < folder.size()) return false;
+    if (CompareStringOrdinal(path.data(), int(folder.size()), folder.data(), int(folder.size()), TRUE) != CSTR_EQUAL) return false;
+    return path.size() == folder.size() || folder.back() == L'\\' || path[folder.size()] == L'\\';
+}
+/// A folder, and those it lies in.
+inline bool makeFolder(const std::wstring &path) {
+    if (path.empty()) return false;
+    const std::string p = narrow(path);
+    return told(VeinFilesMade(p.data(), p.size()));
+}
+inline std::optional<std::string> readFile(const std::wstring &path) {
+    const std::string p = narrow(path);
+    std::string all;
+    if (!told(VeinFilesRead(p.data(), p.size(), reinterpret_cast<OutText *>(&all)))) return std::nullopt;
+    return all;
+}
+/// Beside its place first, so that there is never half a file.
+inline bool writeFile(const std::wstring &path, std::string_view bytes) {
+    const std::string p = narrow(path);
+    return told(VeinFilesSaved(p.data(), p.size(), reinterpret_cast<const uint8_t *>(bytes.data()), bytes.size()));
+}
+/// Moves over what is there, and tries again while something else has the file open.
+inline bool moveOver(const std::wstring &from, const std::wstring &to) {
+    const std::string a = narrow(from), b = narrow(to);
+    return told(VeinMoveOver(a.data(), a.size(), b.data(), b.size()));
+}
+inline bool isFolder(const std::wstring &path) { const std::string p = narrow(path); return VeinFilesIsFolder(p.data(), p.size()); }
 /// Where a file or folder really is, with links followed; `path` itself when there is nothing.
-std::wstring realPath(const std::wstring &path);
-std::wstring realPath(HANDLE open);
+inline std::wstring realPath(const std::wstring &path) {
+    const std::string p = narrow(path);
+    std::wstring s;
+    VeinFilesRealPath(p.data(), p.size(), reinterpret_cast<OutWide *>(&s));
+    return s;
+}
+inline std::wstring realPath(HANDLE open) { std::wstring s; VeinFilesRealPathOf(open, reinterpret_cast<OutWide *>(&s)); return s; }
 /// Moves or copies a file or a folder, in place of what is there. What went wrong, or 0.
-DWORD placeFile(const std::wstring &from, const std::wstring &to, bool copy);
+inline DWORD placeFile(const std::wstring &from, const std::wstring &to, bool copy) {
+    const std::string a = narrow(from), b = narrow(to);
+    return VeinFilesPlaced(a.data(), a.size(), b.data(), b.size(), copy);
+}
 
 /// What a file of the app's own keeps by name, beside the settings. settings.cpp
 Pairs keptPairs(const wchar_t *file);
