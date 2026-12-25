@@ -64,7 +64,7 @@ Settings, as variables of the environment or as launch arguments of the form `NA
 
 | | |
 |---|---|
-| `VEIN_BENCH` | tests, separated by commas; all five when empty |
+| `VEIN_BENCH` | tests, separated by commas; all five when empty. `scroll` is one more, of Vein alone: see below. `grid:6000` is one size of a test |
 | `VEIN_BENCH_RUNS` | runs of each test, 5 when empty |
 | `VEIN_BENCH_ROUND` | the number of the first run in the results, for runs that take turns with other apps |
 | `VEIN_BENCH_EXIT` | `1` ends the app when it is done |
@@ -80,6 +80,10 @@ Each finished test prints one line on the standard output, `VEINBENCH {…}`, an
 `xcrun devicectl device copy from --device $PHONE --domain-type appDataContainer --domain-identifier io.github.atresnjo.vein.compare --source "Library/Application Support/io.github.atresnjo.vein.compare/compare.jsonl" --destination .`).
 `VEINBENCH done` is the last line.
 
+`VEIN_BENCH=scroll` asks what it costs later that Vein makes the texts and boxes of a scroll view when they come near
+what shows: it scrolls through 1,000 new rows without a list at 9,000 points a second, once past rows nobody saw and
+once again, and jumps to the end and to row 500 of new rows.
+
 The lines have the form of Blood Native's `results/*.jsonl`, with `"subject":"vein"`:
 
 - a timed update: `["select", {"shown": 0.7, "view": 0.02, "later": 0}]`. `shown` is the number in the table, in
@@ -87,7 +91,8 @@ The lines have the form of Blood Native's `results/*.jsonl`, with `"subject":"ve
   the end that was timed, and before the next step. It should be 0.
 - a flood: `["fps 2000 cells", {"seconds", "ticks", "fresh", "mounts", "main", "process"}]`, as in upstream's results:
   `fresh / seconds` is the frame rate. `main` and `process` are the seconds of processor time of the main thread and of
-  all threads.
+  all threads. Vein's have two more: `worst`, the milliseconds of the longest frame, from the refresh until the run loop
+  was done with it, and `missed`, how many refreshes came late or not at all, counted at 60 a second.
 - `views`: all views in the app's windows after the first create.
 - `before` and `after`: the heat (`ProcessInfo.thermalState`), Low Power Mode, and whether the app was in front.
 - `lost`: steps that came before the update before them had ended. It should be 0.
