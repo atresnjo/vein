@@ -26,13 +26,14 @@ windows_arch() { # arm64 | x64
   windows_link="$windows_link /delayload:mfplat.dll /delayload:mfreadwrite.dll /delayload:mf.dll delayimp.lib"
 }
 
-# IR OBJECTS [shared | host]: compiles what `blood build --emit-ir` left in IR and names the objects in OBJECTS/list. Objects
+# IR OBJECTS [shared | host [FLAGS]]: compiles what `blood build --emit-ir` left in IR and names the objects in OBJECTS/list. Objects
 # are kept by what is in them, so only code that changed is compiled again. With `shared` the code can also go into a .dll beside
 # a program that has it (tools/windows/shared.pl); such a .dll has the object named in OBJECTS/own for the one in OBJECTS/rt.
-# With `host` it can stand beside other Blood in one program (tools/windows/host.pl).
+# With `host` it can stand beside other Blood in one program (tools/windows/host.pl). FLAGS go to the compiler after Blood's own.
 windows_blood() {
   how=$(sed -n 's/^cflags: //p' "$1/MANIFEST.txt")
   [ -n "$how" ] || { echo "vein: Blood left no code in $1" >&2; return 1; }
+  how="$how${4:+ $4}"
   key=$(printf %s "$how $(windows_llvm clang)${3:+ $(shasum < "tools/windows/$3.pl")}" | shasum | cut -c1-12)
   mkdir -p "$2/$key"; : > "$2/stale"; : > "$2/list.new"; : > "$2/own"
   sed -n 's/^\([0-9]*-[^ ]*\.ll\) [0-9]* \([0-9a-f]\{64\}\)$/\1 \2/p' "$1/MANIFEST.txt" | while read -r ll sum; do

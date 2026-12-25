@@ -114,7 +114,7 @@ windows_host() {
   touch "$kept/began"
   stage "$kept" win "$USES"
   host_code "$kept" --emit cdylib --emit-ir --target "$wtriple" -o ir 9>&- || return 1
-  windows_blood "$kept/ir" "$kept/obj" host 9>&- || return 1
+  windows_blood "$kept/ir" "$kept/obj" host "$whole" 9>&- || return 1
   mv "$kept/began" "$kept/blood"
 }
 
@@ -154,6 +154,10 @@ build_windows() {
   # `vein dev` is a part of the host that --dev names: host/win/core/use/dev.blood and dev_*.blood.
   [ -z "$mode" ] || USES="$USES dev"
   kept="$objs/blood$(printf %s "$USES" | tr -s ' ' '\n' | sort | sed '/./s/^/-/' | tr -d '\n')"; mkdir -p "$kept"
+  # Blood gives the compiler a small function only where it is called, not where one that went in there calls it: `n.kind()`
+  # would be calls to read one word. So the linker puts the host's files together, but only functions this small (10), or the
+  # program grows by a sixth, and all keep their names, or a crash report would name another. Not for `vein dev`, which links often.
+  whole=""; [ -n "$mode" ] || whole=-flto=thin
   windows_host & host_job=$!
   windows_code || exit 1
 
@@ -176,7 +180,7 @@ build_windows() {
     mkdir -p "$out/linked"; new="$out/linked/$NAME.exe"
     if [ -n "$mode" ]; then windows_exports >> "$out/link"; fi
     # 4217: with --dev the program, too, asks for the runtime's variables as if they were another's.
-    "$linker" $windows_link /ignore:4217 /subsystem:windows /debug "/pdb:$out/$NAME.pdb" "/pdbaltpath:%_PDB%" "/out:$new" "/implib:$out/app.lib" "@$out/link" "$out/app.res" $windows_libs $(cat win/api/libs 2>/dev/null) || die "the app did not link"
+    "$linker" $windows_link /ignore:4217 ${whole:+/opt:lldlto=3 /mllvm:-import-instr-limit=10 /mllvm:-enable-lto-internalization=false /opt:lldltojobs=${VEIN_JOBS:-8} "/lldltocache:$kept/link"} /subsystem:windows /debug "/pdb:$out/$NAME.pdb" "/pdbaltpath:%_PDB%" "/out:$new" "/implib:$out/app.lib" "@$out/link" "$out/app.res" $windows_libs $(cat win/api/libs 2>/dev/null) || die "the app did not link"
     mv "$new" "$exe"
   fi
   folder fonts
