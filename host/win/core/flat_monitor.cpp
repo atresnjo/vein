@@ -8,7 +8,6 @@
 using namespace vein;
 
 extern "C" {
-uint64_t VeinNodeCount() { return nodeCount(); }
 uint64_t VeinFootprint() {
     PROCESS_MEMORY_COUNTERS_EX2 m{};
     m.cb = sizeof m;

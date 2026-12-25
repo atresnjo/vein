@@ -23,55 +23,13 @@ std::string variable(const char *name);
 void wakeFrames();
 bool quitting();
 
-// ---- loop.cpp
-
-/// The app's Blood as the core calls it. `vein dev` puts itself in between (dev.cpp); every other build has it as it is.
-struct Code {
-    uint64_t (*open)();
-    /// Both answer ~0 when the app cannot go on: `endTrapped` says why.
-    uint64_t (*send)(uint64_t app, const uint8_t *events, uint64_t length);
-    uint64_t (*take)(uint64_t app, uint8_t *out, uint64_t length);
-    /// The code that knows a job which is asked for now, and that code at work with one, on any thread: what it made, or
-    /// ~0 for nothing.
-    uint64_t (*now)();
-    uint64_t (*work)(uint64_t code, const uint8_t *said, uint64_t length);
-    /// Events are heard again after a trap, so what they name has to stay.
-    bool kept;
-};
-extern Code code;
-[[noreturn]] void endTrapped();
-
-/// Opens the app and tells it where it is; a window is there already.
-void startLoop();
-bool started();
-void put(uint32_t slot, Node *n);
-/// How many nodes there are.
-size_t nodeCount();
-/// A message of a window, or something posted, is being handled for as long as this lives. Nodes that left are destroyed only
-/// when none is: what told Blood of a press may be such a node itself, and is still at work.
-struct Handling { Handling(); ~Handling(); };
-/// The same for something else that a message may still be at work with, a window.
-void whenIdle(std::function<void()> f);
-/// A node without a slot is no longer one that a `Ref` finds.
-void forgotten(const Node &n);
-extern "C" {
-bool VeinDrawing();
-}
-/// A window is being drawn: what Blood hears waits until it is done. draw.blood counts them.
-inline bool drawing() { return VeinDrawing(); }
-/// Milliseconds since 1970, or VEIN_NOW_MS.
-uint64_t nowMs();
-int32_t zoneMinutes();
-
 // ---- script.blood
 
 }
 extern "C" {
-void VeinScriptStart(const uint8_t *path, uint64_t length);
 void VeinScriptFrame();
 }
 namespace vein {
-inline void startScript(const std::string &path) { VeinScriptStart(reinterpret_cast<const uint8_t *>(path.data()), path.size()); }
 inline void frameShown() { VeinScriptFrame(); }
 
 // ---- node.blood: the methods of `Node` and host.h's functions for nodes are in flat_node.cpp
@@ -100,8 +58,7 @@ void VeinPaintMoved(IUnknown *p);
 void VeinPaintDrop(IUnknown *p);
 /// Lent, as `Window::layer` is.
 IDCompositionVisual *VeinPaintAbove(IUnknown *p);
-/// `n` leaves for good: the window that has its visual lets go of that. And `n` is destroyed: no window knows it from here on.
-void VeinPaintGone(vein::Node *n);
+/// `n` is destroyed: no window knows it from here on.
 void VeinPaintEnds(vein::Node *n);
 }
 namespace vein {
@@ -133,8 +90,6 @@ public:
 private:
     Com<IUnknown> code;
 };
-/// `n` leaves for good: what its window keeps of a visual of its goes now, not when it is destroyed.
-inline void paintGone(Node &n) { if (n.last.known) VeinPaintGone(&n); }
 
 // ---- monitor.blood
 
@@ -180,9 +135,6 @@ inline void windowGone(Node &n) { VeinWindowNodeGone(&n); }
 
 extern "C" {
 bool VeinKeyMessage(Window *w, uint32_t message, WPARAM wp, LPARAM lp, LRESULT *result);
-void VeinFocusGone(Node *n, bool left);
-void VeinFocusCommitted();
-void VeinFocusLeaves(Node *n);
 void VeinSetFocus(Window *w, Node *n, uint32_t how);
 void VeinWindowKeyboard(Window *w, bool on);
 bool VeinTakesRows(Node *n, Window *w);
@@ -190,11 +142,6 @@ void VeinClicked();
 }
 /// A message of the keyboard; true when it was one that is used.
 inline bool keyMessage(Win &w, UINT msg, WPARAM wp, LPARAM lp, LRESULT &result);
-/// `n` hides, or with `left` leaves for good.
-inline void focusGone(Node &n, bool left = false) { VeinFocusGone(&n, left); }
-inline void focusCommitted() { VeinFocusCommitted(); }
-/// `n`, or what it is in, is on its way out: the keyboard goes to where a trap for Tab took it from now, not when that is over.
-inline void focusLeaves(Node &n) { VeinFocusLeaves(&n); }
 /// Gives the keyboard to `n`; null for none.
 inline void setFocus(Win &w, Node *n, Focused how);
 /// The window got or lost the keyboard.
@@ -210,9 +157,6 @@ inline void clicked() { VeinClicked(); }
 bool wheel(Node *scroll, Point delta, bool precise);
 /// Keys that scroll the view the focus is in: true when one did.
 bool scrollKey(Win &w, UINT vk, uint32_t mods);
-void scrollCommitted();
-/// Shows the line at `y` of a scroll view's content, with some room around it.
-void reveal(Node *scroll, float y);
 /// A press that moves content by hand let go.
 void scrollLetGo(Node *scroll);
 
@@ -242,7 +186,6 @@ void VeinLifeChanged(bool active);
 void VeinLifeLooks();
 void VeinLifeQuitting();
 void VeinStartApp();
-void VeinExtentsCommitted();
 bool VeinRunsRightToLeft();
 void VeinTellTexts();
 }
@@ -253,7 +196,6 @@ inline void lifeLooks() { VeinLifeLooks(); }
 inline void lifeQuitting() { VeinLifeQuitting(); }
 /// The ear hears the power and the user's languages from here on.
 inline void startApp() { VeinStartApp(); }
-inline void extentsCommitted() { VeinExtentsCommitted(); }
 inline bool runsRightToLeft() { return VeinRunsRightToLeft(); }
 /// Has Blood read the app's own texts, resources\\locales.bin.
 inline void tellTexts() { VeinTellTexts(); }
@@ -349,8 +291,6 @@ extern "C" {
 bool VeinPointerMessage(Window *w, uint32_t msg, WPARAM wp, LPARAM lp, LRESULT *result);
 void VeinCancelPointer(Window *w);
 void VeinCancelPressIn(Window *w);
-void VeinRepick();
-void VeinPointerGone(Node *n);
 bool VeinDragsWindow(Window *w, float x, float y);
 bool VeinPointerActs(Node *n);
 }
@@ -360,9 +300,6 @@ inline bool pointerMessage(Win &w, UINT msg, WPARAM wp, LPARAM lp, LRESULT &resu
 inline void cancelPointer(Win *w) { VeinCancelPointer(w); }
 /// Ends the press `w` holds, if there is one.
 inline void cancelPressIn(Win &w) { VeinCancelPressIn(&w); }
-/// Looks again at what is under a pointer that rests, after things moved.
-inline void repick() { VeinRepick(); }
-inline void pointerGone(Node &n) { VeinPointerGone(&n); }
 /// At `p` nothing takes a press, and the window moves with it.
 inline bool dragsWindow(Win &w, Point p) { return VeinDragsWindow(&w, p.x, p.y); }
 /// Whether a press acts on it: it is there to be met at all.

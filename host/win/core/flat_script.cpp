@@ -1,30 +1,14 @@
-// What script.blood asks of C++, a line each, and the verbs that parts register. Those stay here: `onVerb` is called from
-// `VEIN_LOAD`, before the host's Blood is loaded.
+// What script.blood asks of C++, a line each.
 #include "core.h"
 #include "blood.h"
 
 namespace vein {
-
-using Verb = std::function<void(const std::vector<std::string> &)>;
-static auto &verbs() { static auto &all = *new std::unordered_map<std::string, Verb>; return all; }
-void onVerb(std::string_view name, Verb fn) { verbs()[std::string(name)] = std::move(fn); }
 
 static plain::Reader lent(Bytes &b) { return lend(std::move(b.b)); }
 
 extern "C" {
 
 bool VeinWindowShows(const Window *w) { Win *one = w ? winOf(w->hwnd()) : nullptr; return one && one->visible; }
-
-bool VeinScriptVerb(const uint8_t *words, uint64_t length) {
-    Reader r{words, words + length};
-    std::vector<std::string> all;
-    for (uint32_t n = r.u32(); n && r.at < r.end; n--) all.emplace_back(r.str());
-    auto v = all.empty() ? verbs().end() : verbs().find(all[0]);
-    if (v == verbs().end()) return false;
-    const Verb fn = v->second; // a verb may register another
-    fn(all);
-    return true;
-}
 
 plain::Reader VeinWordsType(access::Words *w, uint32_t at) {
     access::Type y;

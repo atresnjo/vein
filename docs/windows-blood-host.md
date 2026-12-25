@@ -44,6 +44,12 @@ new one. [blood-host.md](blood-host.md) tells the same of the Mac and iOS; what 
   function is for what. `VeinBoard…`, `VeinHeld…`, `VeinCarryText`, `VeinDropTakes`, `VeinDropFilesWanted`, `VeinKeepPicture`,
   `VeinRichCopy`, `VeinMediaCarried`, `VeinClipboard` and `VeinSetClipboard` are not in `host.C` any more. `TakesCalls` is in
   `drop/blood.h` and has a fourth method, `carried`, in place of the function that `VeinCarryText` got: whoever has `TakesCalls` gives it.
+- **The conversation with the app is Blood**: `host.win.core.loop` has `event`, `at`, `put_away`, `tell`, `environment_changed`, `start`, `use_code`
+  and the rest of what `loop.cpp` was. `host.at`, `host.emit`, `host.reply`, `host.on_facet` and the others are as they were. The hooks for
+  `exec`, `pickFolder`, `copy`, `watch`, `round`, `coming` and `settled` are its own now, only as `VeinHook…`: `hooks()` has them no more.
+  A message is handled between `host.win.core.loop.handling(true)` and `handling(false)`; `vein dev` comes in between with `VeinUseCode`.
+- **A `VEIN_LOAD` runs when the host's Blood is ready**, right before the first `load`, no longer before `wWinMain`. Nothing before that may
+  touch the tree, the registry, `hooks()` or a timer.
 - `win.Two64`, for a field that lies where Blood cannot put it: `hwndParent: win.two64(w.raw)`, and `x.hwndParent.whole()`.
 
 - **The start, the loop and time are Blood**: `core/main.blood` and `core/time.blood`. `host.win.core.main.variable("NAME")` reads the environment and
@@ -709,7 +715,7 @@ computer. `blood.h` has the interface that nodes of other parts give, from which
    An export gives itself what it needs, in these two steps.
 3. The header stays while C++ includes it, and its functions become one line each: `inline void watch(Node *n) { VeinDropWatch(n); }`, with
    the exports declared above them. The last C++ file that includes it takes it along.
-4. Delete `X.cpp`. A `load` in the Blood file runs in place of `VEIN_LOAD`.
+4. Delete `X.cpp`. A `load` in the Blood file takes the place of `VEIN_LOAD`; both run when the host's Blood starts.
 5. `bin/vein host`, both builds, and use the part in the Gallery. Never two builds at once in one clone: they take each other's files away.
 
 ## The parts

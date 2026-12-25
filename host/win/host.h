@@ -417,8 +417,6 @@ private:
 inline Ref::Ref(const Node *n) : slot(n ? n->slot : 0), id(n ? n->id : 0) {}
 /// What is in a slot, or null.
 Node *at(uint32_t slot);
-/// The end of a node that answered `leaves`: it hears `gone` with all that is in it and is destroyed, once nothing uses it.
-void release(Node &n);
 /// What `n` with all that is in it draws, in its own points from 0, 0 on, without its place, transform and opacity.
 /// A recording: it can be drawn at any scale, for as long as the bitmaps in it live and `gfx().generation` stays the same.
 /// Null when it could not be made. Visuals of other devices are not in it.
@@ -432,9 +430,6 @@ Matrix drawnAt(const Node &n);
 bool rightToLeft(const Node *n = nullptr);
 /// Puts a node the host made itself, or one that floats, in another one. One without a slot stays above those with one.
 void putIn(Node *n, Node *to);
-/// Gives a node the host made itself a slot, for one that lies among those with one and not above them. Its events still go
-/// nowhere. A `Ref`, a press, the focus and the pointer find those without a slot too, once they are in the tree.
-void seat(Node *n);
 /// Takes a node the host made itself out of the tree, with what is in it, and destroys it once nothing uses it.
 void putAway(Node *n);
 /// Whether `n` is `around` or in it, going on from what floats to where it is described.
@@ -678,15 +673,6 @@ struct Hooks {
     /// Before anything of the app starts: true when this run of the program is for something else, which it then did, such
     /// as putting the app on this computer.
     Asked<> instead;
-    std::function<void(uint32_t request, const std::vector<std::string> &args, std::string_view input)> exec; // 20
-    std::function<void(uint32_t request)> pickFolder;                  // 25
-    std::function<void(std::string_view text)> copy;                   // 26
-    std::function<void(const std::vector<std::string> &paths)> watch;  // 32
-    /// Told of each round while the performance monitor runs: the events, how long Blood and applying took in
-    /// nanoseconds, and how many bytes of operations that was.
-    Told<std::string_view, uint64_t, uint64_t, uint64_t> round;
-    /// The operations of a batch, before any is applied.
-    Told<std::string_view> coming;
     /// Asked before the last window's close ends the app, and before Windows shuts down: false keeps it.
     std::function<bool()> mayQuit;
     /// Whether the app goes on without a window (it lives in the notification area).
@@ -723,8 +709,6 @@ struct Hooks {
     std::function<LRESULT(Window &, WPARAM w, LPARAM l)> object;
     /// Another node of the window has the focus, or the window got or lost the keyboard.
     Told<Window &> focused;
-    /// Blood has answered all events and what it asked for is in: for who looks at the tree as a whole.
-    Told<> settled;
     /// The roots of what is open on a node, in the order it opened, for Tab to go into after the node.
     std::function<std::vector<Node *>(Node &anchor)> plates;
     /// The app was asked for the context menu of `n`, by the pointer or with a key, and described it if it has one.
