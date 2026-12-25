@@ -37,7 +37,8 @@ public class VeinField extends EditText {
     /** `OP_PAINT`, by way of `Vein.paint`. */
     void paint(int bg, int hover, int border, float borderPx, float radiusPx, int flags) { entry.paint(bg, hover, border, borderPx, radiusPx, flags); }
 
-    @Override public boolean onCheckIsTextEditor() { return !entry.readOnly() && super.onCheckIsTextEditor(); }
+    // TextView asks while it is made, before `entry` is there.
+    @Override public boolean onCheckIsTextEditor() { return (entry == null || !entry.readOnly()) && super.onCheckIsTextEditor(); }
     @Override public InputConnection onCreateInputConnection(EditorInfo info) {
         if (entry.readOnly()) return null;
         return entry.connect(super.onCreateInputConnection(info), info);
