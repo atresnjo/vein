@@ -37,6 +37,10 @@ plain::Reader VeinUnsealed(const uint8_t *bytes, uint64_t size);
 plain::Reader VeinKeptPairs(const char *file, uint64_t length);
 void VeinKeepPairs(const char *file, uint64_t length, const uint8_t *pairs, uint64_t size);
 
+// dialogs: dialogs.blood
+/// `sys::ask`: `show` runs on a thread of its own with a COM apartment, once no other dialog is open. On the UI thread.
+void VeinAsk(void (*show)(HWND over, IUnknown *data), IUnknown *data);
+
 // desktop
 /// The window nobody sees, which hears what Windows tells every window and what is sent to this app: `sys::ear`.
 HWND VeinEar();

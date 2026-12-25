@@ -2,6 +2,7 @@
 #include "blood.h"
 #include "system.h"
 #include "http.h"
+#include "dialogs.h"
 #include <map>
 
 namespace vein {
@@ -137,6 +138,9 @@ extern "C" void VeinKeepPairs(const char *file, uint64_t n, const uint8_t *pairs
     Reader r{pairs, pairs + size};
     sys::keepPairs(wide({file, n}).c_str(), sys::takePairs(r));
 }
+
+// dialogs: dialogs.blood
+extern "C" void VeinAsk(void (*show)(HWND, IUnknown *), IUnknown *data) { sys::ask([show, its = Com<IUnknown>(data)](HWND over) { show(over, its.Get()); }); }
 
 // desktop
 extern "C" HWND VeinEar() { return sys::ear(); }

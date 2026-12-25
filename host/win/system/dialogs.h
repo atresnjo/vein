@@ -11,8 +11,6 @@ namespace vein::sys {
 /// Runs `show` on a thread of its own with a COM apartment, so that the app goes on while the dialog waits. Dialogs that hold
 /// up the window come one after the other. `over` is the window it opens over, NULL when none is on the screen. On the UI thread.
 void ask(std::function<void(HWND over)> show);
-/// Whether the words run from right to left, for a dialog's layout.
-bool mirrored();
 
 /// The extensions, without a dot, of types given as extensions or by Apple's names. It leaves out those it does not know, and
 /// is empty when any file will do or none is left.
