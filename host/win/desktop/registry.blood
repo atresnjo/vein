@@ -1,0 +1,145 @@
+/// What Windows keeps in the registry of an app, under the user's own key: which links and files it opens, and whether it
+/// starts at login. Here are the keys and the plans; reading and writing them is the host's.
+namespace host.win.desktop.registry
+
+/// Under `HKEY_CURRENT_USER`.
+pub const CLASSES: str = "Software\\Classes\\"
+pub const RUN: str = "Software\\Microsoft\\Windows\\CurrentVersion\\Run"
+/// Where the settings of Windows mark the apps the user turned off at login. Only the user turns them on again.
+pub const APPROVED: str = "Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\StartupApproved\\Run"
+/// The value of the app's type of files that lists its extensions, as they were written last.
+pub const TYPES: str = "VeinTypes"
+
+pub fn scheme_key(scheme: str) -> str { "$CLASSES$scheme" }
+/// The app's own type of files, which it is offered for.
+pub fn type_name(id: str) -> str { "$id.file" }
+pub fn type_key(id: str) -> str { "$CLASSES${type_name(id)}" }
+/// Where an extension lists the types that may open it.
+pub fn offers_key(extension: str) -> str { "$CLASSES.$extension\\OpenWithProgids" }
+/// Where the notices find the app's name and icon.
+pub fn id_key(id: str) -> str { "${CLASSES}AppUserModelId\\$id" }
+pub fn command_key(key: str) -> str { "$key\\shell\\open\\command" }
+pub fn icon_key(key: str) -> str { "$key\\DefaultIcon" }
+
+/// How the app opens a link or a file.
+pub fn opens_with(program: str) -> str { "\"$program\" \"%1\"" }
+pub fn icon_of(program: str) -> str { "\"$program\",0" }
+
+/// Whether the app may take a scheme: not one of the browser's, which are the user's to give away, nor one letter, which is
+/// a drive.
+pub fn is_scheme(s: str) -> bool {
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if !((c >= 97 && c <= 122) || (c >= 65 && c <= 90) || (c >= 48 && c <= 57) || c == 43 || c == 45 || c == 46) { return false }
+    }
+    for not_ours in ["http", "https", "file", "mailto", "ftp"] { if std.text.eq_ignore_ascii_case(s, not_ours) { return false } }
+    s.len() > 1 && std.text.ascii_lower(s.byte(0)) >= 97 && std.text.ascii_lower(s.byte(0)) <= 122
+}
+
+// The plan for links and files
+
+/// One change. `name` .None is the key's default value. A key or value that is gone already is no error for `Drop`, but it
+/// is for `DropTree`.
+pub enum Op {
+    Put { key: str, name: Option<str>, value: str }
+    Drop { key: str, name: str }
+    DropTree { key: str }
+}
+/// Changes that stop at the first that fails. Only when none did, each of `then` follows, whatever became of the others.
+/// An error of any of them is reported, the last one when there are several.
+pub struct Chain { pub steps: Vec<Op>, pub then: Vec<Op> }
+/// What `regOpens` does. `notify`: tell Explorer the associations changed.
+pub struct Plan { pub chains: Vec<Chain>, pub notify: bool }
+
+/// The app as the registry has it: `files` are the extensions of its document types, without a dot.
+pub struct Opens { pub name: str, pub id: str, pub program: str, pub schemes: Vec<str>, pub files: Vec<str> }
+/// What is there now. `schemes`: the command of each of the app's schemes, in their order (only those `is_scheme` takes are
+/// read); `types`: the value `TYPES` of its type, "" when there is none; `command`: that type's command.
+pub struct Seen { pub schemes: Vec<Option<str>>, pub types: str, pub command: Option<str> }
+
+fn put(move key: str, move name: Option<str>, move value: str) -> Op { .Put { key, name, value } }
+/// `key` is opened by the program, with its icon.
+fn opened(mut steps: Vec<Op>, key: str, program: str) {
+    steps.push(put(icon_key(key), .None, icon_of(program)))
+    steps.push(put(command_key(key), .None, opens_with(program)))
+}
+
+/// The pieces of `TYPES` as it was written, also empty ones between two spaces.
+pub fn pieces(types: str) -> Vec<str> {
+    let all = std.text.split(types, " ")
+    if types.is_empty() || types.ends_with(" ") { let _ = all.pop() catch { NotFound => "" } }
+    all
+}
+
+/// The changes, only where something changed. The app is offered for its types of files, and its jump list may have such
+/// files; what opens them stays the user's choice. A packaged app has none of this.
+pub fn plan(o: Opens, seen: Seen) -> Plan {
+    let p = Plan { chains: [], notify: false }
+    let command = opens_with(o.program)
+    for i in 0..o.schemes.len() {
+        let scheme = o.schemes[i]
+        let had: Option<str> = seen.schemes.get_cloned(i) ?? .None
+        if !is_scheme(scheme) || had == .Some(command.clone()) { continue }
+        let key = scheme_key(scheme)
+        let steps: Vec<Op> = [put(key.clone(), .None, "URL:${o.name}"), put(key.clone(), .Some("URL Protocol"), "")]
+        opened(mut steps, key, o.program)
+        p.chains.push(Chain { steps, then: [] })
+    }
+
+    let (key, type) = (type_key(o.id), type_name(o.id))
+    let now = std.text.join(o.files.clone(), " ")
+    if now == seen.types && (o.files.is_empty() || seen.command == .Some(command)) { return p }
+    for was in pieces(seen.types) {
+        if !o.files.contains(was) { p.chains.push(Chain { steps: [.Drop { key: offers_key(was), name: type.clone() }], then: [] }) }
+    }
+    if o.files.is_empty() { p.chains.push(Chain { steps: [.DropTree { key }], then: [] }) }
+    else {
+        let steps: Vec<Op> = [put(key.clone(), .None, o.name.clone()), put(key.clone(), .Some("AppUserModelID"), o.id.clone())]
+        opened(mut steps, key.clone(), o.program)
+        let then: Vec<Op> = []
+        for one in o.files { then.push(put(offers_key(one), .Some(type.clone()), "")) }
+        then.push(put(key, .Some(TYPES), now))
+        p.chains.push(Chain { steps, then })
+    }
+    p.notify = true
+    p
+}
+
+/// What is logged when a change failed, before the reason.
+pub const FAILED: str = "Windows does not learn which links and files are the app's: "
+
+// Starting at login
+
+/// The program a command starts: what is in quotes at its start, else up to the first space. Whether that is this program
+/// is told apart without case, as `CompareStringOrdinal` does.
+pub fn program_in(command: str) -> str {
+    let at = loop (i: u64 = 0) { if i < command.len() && command.byte(i) == 32 { continue(i + 1) } else { break i } }
+    let rest: view str = command[at..command.len()]
+    if rest.starts_with("\"") {
+        let inner: view str = rest[1..rest.len()]
+        let end = inner.find("\"") catch { NotFound => inner.len() }
+        return inner[0..end].clone()
+    }
+    let end = rest.find(" ") catch { NotFound => rest.len() }
+    rest[0..end].clone()
+}
+
+/// As `login_of` of desktop/app.blood reads it: 0 off, 1 on, 2 turned off by the user. `ours`: the app's value in `RUN`
+/// starts this program; `mark`: its binary value in `APPROVED`.
+pub fn login_state(ours: bool, mark: [u8]) -> u32 { if !ours { 0 } else if mark.len() > 0 && mark[0] & 1 != 0 { 2 } else { 1 } }
+
+/// Windows reads no more of a command at login, in UTF-16 units.
+pub const LONGEST_RUN: u64 = 260
+pub const TOO_LONG: str = "the path of the app is too long to start it at login"
+pub const PACKAGED: str = "a packaged app says in its package that it starts at login"
+
+/// A change of the app's value in `RUN`, by its id.
+pub enum Login { Nothing, Put(str), Drop, TooLong }
+/// What `login set` changes. `now` is the value there, `ours` whether it starts this program. One that starts another copy
+/// of it stays.
+pub fn login_change(on: bool, program: str, now: Option<str>, ours: bool) -> Login {
+    let command = "\"$program\""
+    if !on { return if now.is_some() && ours { .Drop } else { .Nothing } }
+    if host.win.desktop.taskbar.units(command) > LONGEST_RUN { return .TooLong }
+    if now == .Some(command.clone()) { .Nothing } else { .Put(command) }
+}
