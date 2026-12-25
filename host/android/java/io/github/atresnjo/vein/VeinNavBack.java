@@ -57,7 +57,12 @@ final class VeinNavBack {
         View s = surface();
         VeinNav.Owner w = owner(s);
         if (w != null) return w;
-        return s;
+        if (s != null) return s;
+        return VeinFieldKeys.escaper(); // last: a node of the app that takes Escape
+    }
+    /** What `front` answers when a node of the app takes the back gesture as Escape. */
+    private static boolean escapes(Object f) {
+        return f instanceof View && !(f instanceof VeinNavOverlay) && !(f instanceof VeinNav.Owner) && !(f instanceof VeinSheet) && !(f instanceof VeinNavWindow);
     }
     /** Does what the back gesture does; true when something took it. */
     static boolean take() {
@@ -66,6 +71,7 @@ final class VeinNavBack {
         if (f instanceof VeinNav.Owner) return ((VeinNav.Owner) f).back(true);
         if (f instanceof VeinSheet) { ((VeinSheet) f).tryClose(VeinNav.GONE_ESCAPE); return true; }
         if (f instanceof VeinNavWindow) { ((VeinNavWindow) f).askClose(); return true; }
+        if (escapes(f)) { VeinFieldKeys.escape((View) f); return true; }
         return false;
     }
     /** Escape on a hardware keyboard: overlays, then the sheet or window on top. */

@@ -123,6 +123,28 @@ final class VeinFieldKeys {
             all.put(v, m);
         }
         slots.put(v, slot);
+        VeinNavBack.update(); // a node that takes Escape takes the back gesture too, when nothing else does
+    }
+    /** The node in sight that takes Escape, the innermost; null for none. Android's back is its Escape, last of all. */
+    static View escaper() {
+        View best = null;
+        int deepest = -1;
+        for (java.util.Map.Entry<View, HashMap<String, String>> e : downs.entrySet()) {
+            View v = e.getKey();
+            if (v == null || !e.getValue().containsKey("esc") || v.getWindowToken() == null || !v.isShown()) continue;
+            int d = 0;
+            for (android.view.ViewParent p = v.getParent(); p != null; p = p.getParent()) d++;
+            if (d > deepest) { deepest = d; best = v; }
+        }
+        return best;
+    }
+    /** Escape for `v`, as a key would give it, and let go. */
+    static void escape(View v) {
+        HashMap<String, String> m = downs.get(v);
+        if (m == null || !m.containsKey("esc")) return;
+        emit(v, ON_KEY, m.get("esc"));
+        HashMap<String, String> u = ups.get(v);
+        if (u != null && u.containsKey("esc")) emit(v, ON_KEY_UP, u.get("esc"));
     }
     /** `ctrl+alt+shift+cmd+key`, whatever order and words it was written in. */
     static String canonical(String chord) {
