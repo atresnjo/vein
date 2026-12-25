@@ -5,6 +5,7 @@
 #include "../overlay/words.h"
 #include "../text/input.h"
 #include "../text/layout.h"
+#include "../text/select.h"
 
 using namespace vein;
 
@@ -149,5 +150,29 @@ plain::Reader VeinFontFamily(const char *families, uint64_t length, bool mono, f
     return lend(narrow(name));
 }
 void VeinPaintEmoji(IDWriteTextLayout *layout, const wchar_t *text, uint64_t units) { text::paintEmoji(layout, {text, size_t(units)}); }
+
+// ---- What the diff view alone asks for
+
+bool VeinSelectable(Node *n) { auto *t = dynamic_cast<text::Selectable *>(n); return t && t->selectable(); }
+uint32_t VeinSelectableLength(Node *n) { auto *t = dynamic_cast<text::Selectable *>(n); return t ? uint32_t(t->said().text.size()) : 0; }
+uint32_t VeinSelectablePlace(Node *n, plain::Point p) { auto *t = dynamic_cast<text::Selectable *>(n); bool upper = false; return t ? t->placeAt(p, &upper) : 0; }
+bool VeinPressesText() { return text::pressesText(); }
+void VeinClearSelection() { text::clearSelection(); }
+void VeinSelectOtherwise(bool (*mine)(Window *, Node *), bool (*can)(Node *, uint32_t), void (*act)(Node *, uint32_t)) {
+    struct Other final : text::Acts {
+        bool (*may)(Node *, uint32_t);
+        void (*does)(Node *, uint32_t);
+        Ref text;
+        bool can(text::Act a) override { return may(text.get(), uint32_t(a)); }
+        void act(text::Act a) override { does(text.get(), uint32_t(a)); }
+    };
+    static Other other;
+    other.may = can;
+    other.does = act;
+    text::selectOtherwise([mine](Window &w, Node *n) -> text::Acts * {
+        other.text = n ? Ref(n) : Ref();
+        return mine(&w, n) ? &other : nullptr;
+    });
+}
 }
 #pragma clang diagnostic pop
