@@ -375,7 +375,7 @@ What other parts build on:
   and `drawSaid` are a line of words. A new look of a box goes in `Looks`: one decoration for all of them, so that they keep their order.
 - **Formulas** draw letters by their names in the font, STIX Two Math. Windows does not have it: the app brings it in its `fonts` folder.
 
-**Shaders** are written in Metal's language. `hlsl.cpp` makes HLSL of them, word by word, and `d3dcompiler_47.dll`, which is part of Windows,
+**Shaders** are written in Metal's language. `hlsl.blood` makes HLSL of them, word by word, and `d3dcompiler_47.dll`, which is part of Windows,
 compiles that on another thread the first time. Lines keep their numbers, so what the log says about a shader is about the app's own source.
 Each one is an effect of Direct2D. Not translated: templates, `auto`, textures and samplers of its own, and pointers other than to its
 numbers. One that does not compile draws nothing, and what it lies over shows as it is.
