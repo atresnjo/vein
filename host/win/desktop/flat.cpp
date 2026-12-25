@@ -17,5 +17,10 @@ extern "C" void VeinToFront() { desk::toFront(); }
 extern "C" bool VeinShows() { return desk::shows(); }
 extern "C" void VeinOpenedAgain() { desk::openedAgain(); }
 extern "C" bool VeinIconToFile(int32_t side, const char *path, uint64_t n) { return desk::iconToFile(side, wide({path, n})); }
+// updates and the installation
+extern "C" bool VeinPackaged() { return desk::packaged(); }
+extern "C" bool VeinStartNext() { return desk::startNext(); }
+extern "C" void VeinRegOpens() { desk::regOpens(); }
+extern "C" HICON VeinIconOfApp(int32_t side) { return desk::iconOfApp(side); }
 
 }

@@ -852,6 +852,7 @@ sub probe {
     if ($t->{k} eq 'handle') { $x = sprintf '%u', $x; my $h = handle($t->{b}); $text{constants}{$n} = "pub const $n: $h = $h { raw: $x }\n"; next }
     my $as = $value_as{$n} // ($t->{number} ? 'u64' : $t->{hr} || $t->{enum} ? $t->{b} : $x < 0 ? $x < -2147483648 ? 'i64' : 'i32' : $x < 4294967296 ? 'u32' : 'u64');
     $x = $x - 4294967296 if $as eq 'i32' && $x > 2147483647;
+    $x = sprintf '%u', $x if $as eq 'u64' && $x < 0;
     $x = $x + 4294967296 if $as eq 'u32' && $x < 0;
     $text{constants}{$n} = "pub const " . nm($n) . ": $as = $x\n";
   }
