@@ -144,3 +144,149 @@ pub fn login_change(on: bool, program: str, now: Option<str>, ours: bool) -> Log
     if host.win.desktop.taskbar.units(command) > LONGEST_RUN { return .TooLong }
     if now == .Some(command.clone()) { .Nothing } else { .Put(command) }
 }
+
+// ---- With Windows
+
+fn named(name: Option<str>) -> win.Wide { if name is .Some(n) { win.w(n) } else { win.no_text() } }
+
+/// One reading of a value into `room` bytes: what Windows answered, the size it said and what it wrote.
+fn got(key: str, name: Option<str>, flags: u32, room: u32) -> (u32, u32, Vec<u8>) needs { host.win.All, std.Unsafe } {
+    let size = win.cell(room)
+    defer size.release()
+    if room == 0 {
+        let e = win.RegGetValueW(win.HKEY_CURRENT_USER, win.w(key), named(name), flags, 0, 0, size.at())
+        return (win.unsigned(e), size.get(), [])
+    }
+    let data = win.cells(Vec.filled(room.to_u64(), 0u8)[..])
+    defer data.release()
+    let e = win.unsigned(win.RegGetValueW(win.HKEY_CURRENT_USER, win.w(key), named(name), flags, 0, data.at(), size.at()))
+    let n = std.num.min(size.get(), room)
+    (e, size.get(), if e == 0 { win.bytes_at(data.at(), n.to_u64()) } else { [] })
+}
+
+/// A text under the user's key; `name` .None is the key's default value.
+pub fn text(key: str, name: Option<str>) -> Option<str> needs { host.win.All, std.Unsafe } {
+    // It may grow between asking for its size and reading it.
+    let room: u32 = 0
+    for _ in 0..4 {
+        let (e, size, data) = got(key, name, win.RRF_RT_REG_SZ, room)
+        if e != 0 && e != win.ERROR_MORE_DATA { return .None }
+        if e == 0 && room > 0 {
+            let units: Vec<u16> = []
+            for i in 0..data.len() / 2 { units.push(data[i * 2].to_u16() | data[i * 2 + 1].to_u16() << 8) }
+            return .Some(win.words(units[..]))
+        }
+        room = (size / 2 + 1) * 2
+    }
+    .None
+}
+/// A binary value, empty when there is none.
+pub fn bytes(key: str, name: Option<str>) -> Vec<u8> needs { host.win.All, std.Unsafe } {
+    let room: u32 = 0
+    for _ in 0..4 {
+        let (e, size, data) = got(key, name, win.RRF_RT_REG_BINARY, room)
+        if e != 0 && e != win.ERROR_MORE_DATA { return [] }
+        if e == 0 && room > 0 { return data }
+        if size == 0 { return [] }
+        room = size
+    }
+    []
+}
+/// Makes the key when it is missing. 0 or an error.
+pub fn put_text(key: str, name: Option<str>, value: str) -> u32 needs { host.win.All, std.Unsafe } {
+    let v = win.w(value)
+    let size = ((v.len() + 1) * 2).to_u32()
+    win.unsigned(v.lent({ at => win.RegSetKeyValueW(win.HKEY_CURRENT_USER, win.w(key), named(name), win.REG_SZ, at, size) }))
+}
+/// One that is gone already is no error.
+pub fn drop(key: str, name: Option<str>) -> u32 needs { host.win.All, std.Unsafe } {
+    let e = win.unsigned(win.RegDeleteKeyValueW(win.HKEY_CURRENT_USER, win.w(key), named(name)))
+    if e == win.ERROR_FILE_NOT_FOUND || e == win.ERROR_PATH_NOT_FOUND { 0 } else { e }
+}
+
+fn done(op: Op) -> u32 needs { host.win.All, std.Unsafe } {
+    match op {
+        .Put { key, name, value } => put_text(key, name, value)
+        .Drop { key, name } => drop(key, .Some(name.clone()))
+        .DropTree { key } => win.unsigned(win.RegDeleteTreeW(win.HKEY_CURRENT_USER, win.w(key)))
+    }
+}
+
+/// Tells Windows how to open the app's links and files, when that changed. Off the main thread.
+pub fn opens() needs { host.win.All, std.Unsafe } {
+    if host.C.VeinPackaged() { return }
+    // What C++ lends is read before the next is asked for: there is room for one.
+    let list = host.C.VeinAppList(host.APP_SCHEMES)
+    let schemes = list.strs()
+    list = host.C.VeinAppList(host.APP_FILES)
+    let files = list.strs()
+    let o = Opens { name: host.app_name(), id: host.app_id(), program: host.win.desktop.common.program(), schemes,
+        files: host.win.system.kinds.extensions_of(files[..]) }
+    let had: Vec<Option<str>> = []
+    for s in o.schemes { had.push(if is_scheme(s) { text(command_key(scheme_key(s)), .None) } else { .None }) }
+    let seen = Seen { schemes: had, types: text(type_key(o.id), .Some(TYPES)) ?? "", command: text(command_key(type_key(o.id)), .None) }
+    let p = plan(o, seen)
+    let error: u32 = 0
+    for c in p.chains {
+        let fine = true
+        for op in c.steps { let e = done(op); if e != 0 { error = e; fine = false; break } }
+        if !fine { continue }
+        for op in c.then { let e = done(op); if e != 0 { error = e } }
+    }
+    if p.notify { win.SHChangeNotify(win.SHCNE_ASSOCCHANGED.to_i32(), win.SHCNF_IDLIST, 0, 0) }
+    if error != 0 { host.log("$FAILED${host.win.desktop.common.failure(error).words}") }
+}
+
+// ---- Starting at login
+
+fn starts_us(command: Option<str>, program: str) -> bool needs { host.win.All, std.Unsafe } {
+    let .Some(c) = command else { return false }
+    let (a, b) = (win.w(program_in(c)), win.w(program))
+    win.CompareStringOrdinal(a, a.len().to_i32(), b, b.len().to_i32(), 1) == win.CSTR_EQUAL.to_i32()
+}
+fn login(request: u32) needs { host.win.All, std.Unsafe } {
+    if host.C.VeinPackaged() { host.reply(request, host.win.system.outcome.Outcome.Unsupported.code(), host.of(PACKAGED)); return }
+    let id = host.app_id()
+    let ours = starts_us(text(RUN, .Some(id.clone())), host.win.desktop.common.program())
+    let b = host.bytes()
+    let mark = bytes(APPROVED, .Some(id))
+    b.u32(login_state(ours, mark[..]))
+    host.reply(request, host.win.system.outcome.Outcome.Done.code(), b.all())
+}
+fn set_login(request: u32, on: bool) needs { host.win.All, std.Unsafe } {
+    if host.C.VeinPackaged() || host.C.VeinScripted() { login(request); return }
+    let (id, program) = (host.app_id(), host.win.desktop.common.program())
+    let now = text(RUN, .Some(id.clone()))
+    let ours = starts_us(now, program)
+    let e = match login_change(on, program, now, ours) {
+        .Nothing => 0u32
+        .Put(command) => put_text(RUN, .Some(id.clone()), command)
+        .Drop => drop(RUN, .Some(id))
+        .TooLong => { host.reply(request, host.win.system.outcome.Outcome.Failed.code(), host.of(TOO_LONG)); return }
+    }
+    if e == 0 { login(request); return }
+    let f = host.win.desktop.common.failure(e)
+    host.reply(request, f.outcome.code(), host.of(f.words))
+}
+
+pub fn load() needs { host.win.All, std.Unsafe } {
+    host.on_call("login get", { request, move _ => login(request) })
+    host.on_call("login set", { request, move args => set_login(request, args.flag()) })
+    host.on_call("login settings", { _, move _ => settings() })
+}
+fn settings() needs { host.win.All } { let _ = host.C.VeinOpenOutside(host.of("ms-settings:startupapps")) }
+
+// What C++ elsewhere uses, by its texts in UTF-16, null for a key's default value
+
+fn wide_at(at: u64) -> Option<str> needs { host.win.All, std.Unsafe } { if at == 0 { .None } else { .Some(win.text(at)) } }
+
+@export("VeinRegText") pub fn c_reg_text(key: u64, name: u64) -> u64 {
+    provide { std.Unsafe } { provide { host.win.All } { if text(win.text(key), wide_at(name)) is .Some(t) { win.given(t) } else { 0 } } }
+}
+@export("VeinRegPut") pub fn c_reg_put(key: u64, name: u64, value: u64) -> u32 {
+    provide { std.Unsafe } { provide { host.win.All } { put_text(win.text(key), wide_at(name), win.text(value)) } }
+}
+@export("VeinRegDrop") pub fn c_reg_drop(key: u64, name: u64) -> u32 {
+    provide { std.Unsafe } { provide { host.win.All } { drop(win.text(key), wide_at(name)) } }
+}
+@export("VeinRegOpens") pub fn c_reg_opens() { provide { std.Unsafe } { provide { host.win.All } { opens() } } }
