@@ -1,10 +1,10 @@
-// What the Blood of motion/ uses of what is still C++ here, and what C++ elsewhere gives `onDragged`.
+// What the Blood of motion/ uses of what is still C++, and who follows a drag.
 #pragma once
 #include "../blood.h"
 
 namespace vein {
 
-/// Who follows a drag (`motion::onDragged`): how far the pointer is from where the drag began, then `released`.
+/// Who follows a drag (`follow` of drive.blood): how far the pointer is from where the drag began, then `released`.
 MIDL_INTERFACE("6b1f0a52-3c1e-4d0c-9a51-7d1be5a10a02") DraggedCalls : public IUnknown {
     virtual void STDMETHODCALLTYPE dragged(float by, bool released) = 0;
 };
@@ -19,7 +19,5 @@ uint64_t VeinScrollId(const Node *n);
 void VeinMotionDraws(Node *n, uint64_t key, bool on);
 /// Whether this is drawn for the first of the sheets of the window that the node is in.
 bool VeinMotionFirstSheet(const Draw *d, const Node *n);
-/// Whether the node comes and goes through a shader now, and so without its presence.
-bool VeinMotionPasses(Node *n);
 }
 }

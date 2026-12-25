@@ -76,14 +76,14 @@ Every `.cpp` in `host/win/*/` is compiled into the app. A file names the librari
 | `host/win/core/monitor.blood`, `crash.cpp` | the performance monitor and its panel; what is left of an app that crashed |
 | `host/win/core/core.h` | what these files share. Other folders use `host.h` alone |
 | `host/win/text/` | `layout.h`: setting a text in its room, measuring and drawing it; text nodes; fonts. `edit.h`: letters, selection, undo and keys of a text that is edited, without a look, done in `edit.blood` with `editor.blood` and `bounds.blood`; `sheet.h`: such a text as it is set, a paragraph at a time; `input.h`: input methods, whose store is `input.blood`; `field.h`: fields and areas, their menu; `select.h`: selecting text nobody types in, which `select.blood` does; `spell.h`: misspelled words |
-| `host/win/overlay/` | In Blood: `menu.blood`, the host's own menus, for every part that opens one; `overlay.blood`: what floats above a window; `words.blood`: Windows' words for menus and keys. `menu.h`, `overlay.h` and `words.h` are what C++ has of them |
+| `host/win/overlay/` | In Blood: `menu.blood`, the host's own menus, for every part that opens one; `overlay.blood`: what floats above a window; `words.blood`: Windows' words for menus and keys. `menu.h` and `words.h` are what C++ has of them |
 | `host/win/system/` | `system.h`: outcomes, file work off the main thread, states and mail, files and their places, one part for each thing that shows; `http.h`: requests, for every part that loads something; `dialogs.h`: the color and font panels, sharing and printing, for controls and menus |
 | `host/win/picture/` | `picture.h`: pictures by where they come from, pixels to files and back, drawing into a picture, symbols. `web.cpp`, `load.cpp`: downloads and what is kept; `decode.cpp`, `svg*.cpp`, `hash.blood`: files to pixels; `image.cpp`: the component; `symbol*.cpp`: symbols |
-| `host/win/draw/` | `art.blood`: shapes, pens, gradients, recordings of what a node draws, words, with `draw.h` for C++; `trace.blood`: paths; `canvas.blood`, `glyph.blood`: canvases; `looks.blood`, `looks_win.blood`: what decorates a box; `filter.blood`, `filter_win.blood`: filters and backdrops; `hlsl.h`, `shader.h`: the apps' shaders; `effect.h`: shaders over nodes, windows, and what comes and goes; `plot.blood`, `plot_marks.blood`: charts; `shade.blood`: the fields of color pickers |
+| `host/win/draw/` | `art.blood`: shapes, pens, gradients, recordings of what a node draws, words; `trace.blood`: paths; `canvas.blood`, `glyph.blood`: canvases; `looks.blood`, `looks_win.blood`: what decorates a box; `filter.blood`, `filter_win.blood`: filters and backdrops; `hlsl.blood`, `shader.blood`: the apps' shaders, with `shader_logic.blood`; `effect.blood`: shaders over nodes, windows, and what comes and goes, with `effect_logic.blood`; `plot.blood`, `plot_marks.blood`: charts; `shade.blood`: the fields of color pickers |
 | `host/win/desktop/` | `desktop.h`: the app among others: one copy, the taskbar, the notification area, the registry, icons |
 | `host/win/drop/` | `board.blood`: the clipboard and what a drag carries; `formats.blood`: how each format is written; `drop.blood`: drops; `carry.blood`: dragging out; `clipboard.h` and `drag.h` for the C++ that uses them |
 | `host/win/media/` | `media.blood`: media views by their key, addresses, what the user allows, pictures loaded in the background; `sound.blood`: short sounds and the voice; `mobile.blood`: "not supported"; `use/`: web, video, map, camera, recorder, dictation, the place |
-| `host/win/motion/` | `motion.h`: curves, springs, a number on its way (`clock.blood`), scroll views by their id, drags that are followed, for the C++ of other parts; `motion.blood`: the motion of a node, with `moves.blood`, values on their way; `drive.blood`: what a clock, a scroll view or a drag moves, scroll views by their id and the drags that are followed; `blood.h`, `flat.cpp`: what that Blood uses of the C++ beside it |
+| `host/win/motion/` | `clock.blood`: curves, springs, a number on its way; `motion.blood`: the motion of a node, with `moves.blood`, values on their way; `drive.blood`: what a clock, a scroll view or a drag moves, scroll views by their id and the drags that are followed; `blood.h`, `flat.cpp`: what that Blood uses of the C++ beside it |
 | `host/win/controls/` | In Blood: `look.blood` and `paint.blood`, Windows 11's look (colors, shapes, words, glyphs), for every part that draws one; `control.blood`: what all controls do alike; `button.blood`, `menus.blood`: buttons, and menus at a control; `flyout.blood`: a panel beside a control; `entry.blood`: a line that is typed in, inside a control |
 | `host/win/nav/` | In Blood: `room.blood`, what pages, tabs and columns share; `stack.blood`, `tabs.blood`, `split.blood`, `toolbar.blood` |
 | `host/win/term/` | `launch.blood`, `launch_win.blood`: what is started and how, in a job that ends with the app; `process_win.blood`: the threads of programs, with `process_run.blood`, which says what each does next, and `process_pipe.blood`; `term.blood`: what the terminal shows and does, with `rows.blood`, `keys.blood` and `compose.blood`, all without a call to Windows; `term_win.blood`: its node; `rows_win.blood`: how its rows are drawn |
@@ -371,8 +371,8 @@ Written, and tried as [State](#state) says: `K_CANVAS` with 208; facets 200, 201
 
 What other parts build on:
 
-- **Pages that pass through a shader** (14), in `draw/effect.h`: ask `art::passes(page)` before you move a page. When it says yes, leave
-  your motion out and call `passThrough`; `endPassage` ends one early. Overlays do it by themselves.
+- **Pages that pass through a shader** (14), in `draw/effect.blood`: ask `passes(page)` before you move a page. When it says yes, leave
+  your motion out and call `pass`; `end` ends one early. Overlays do it by themselves.
 - **What a decoration draws with** (`draw/art.blood`): `take` and `Taking.end` take what a node draws from its `push` to its `pop`; `record`
   and `recorded` take any other drawing; `below` reads what lies under it; a `Trace` is a path, `shape` makes it one of Direct2D's, with `style`
   for its pen and `brush` for a gradient; `say` and `Said.draw` are a line of words. A new look of a box goes in `Looks` of
@@ -404,14 +404,14 @@ Reduce Motion, and a text whose color changes.
 What a node keeps for it lies in one piece of memory of its own (`Moves`), and each frame goes only through the nodes that move, so a frame
 allocates nothing; a node at rest costs a look into its decorations when it is drawn.
 
-What other parts need to know, in `motion/motion.blood` and, for what is C++ still, `motion/motion.h`:
+What other parts need to know, in `motion/motion.blood`, `motion/drive.blood` and `motion/clock.blood`:
 
 - **Draw by `drawn`, not by `frame`**, and a node's motion needs nothing else. Do not set `way`, `rests` or `drawn` of a node yourself.
 - **Overlays**: a kind that overrides `leaves` calls `leave_within`, which releases the node when its exit is over; `exit_left` says how long
   its shadow and backdrop have. `driven` of overlay.blood is told the share of the backdrop a drag leaves (412).
 - **Numbers of a part's own**, such as a thumb or an indicator: `Number`, with `spring`, `curve`, `comes` or `goes`, inside a `frames` tick. It does
   not look at Reduce Motion: `set` it then.
-- **Effects** that let a node come and go through a shader say so with `onPasses`, and its presence stays out of the way.
+- **Effects** that let a node come and go through a shader say so with `takes` of `draw/effect.blood`, and its presence stays out of the way.
 - **Touch and pen** come through the core's press, so the drags that are followed hear of them as of the mouse, also while a scroll view has the finger.
 - **Shapes that grow with a frame**: `frame_way` is the motion it travels with.
 
@@ -674,7 +674,7 @@ events 3500 to 3506 and 5600.
 - **Pages.** The top one shows, the others are `hidden`. One that Blood takes away stays by `Node::leaves` until it is out of sight and is
   released then; also when a push or a pop comes in between, for that ends the one that runs first. `Move.Default` is Windows' own: the page
   rises a little and fades in. With Reduce Motion pages fade. A page with `page_through` goes through its shader instead
-  (`art::passThrough`). Back go the mouse's button, the key of a keyboard, a swipe to the right on a touchpad or the screen, and Escape
+  (`pass` of `draw/effect.blood`). Back go the mouse's button, the key of a keyboard, a swipe to the right on a touchpad or the screen, and Escape
   and Alt+Left, which Blood hears itself while the focus is in the stack.
 - **Tabs** are a row along the top, with those there is no room for in a menu. The arrows, Home and End choose, and Ctrl+Tab and
   Ctrl+Page Down from anywhere in them.
