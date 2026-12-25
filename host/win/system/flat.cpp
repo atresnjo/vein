@@ -105,7 +105,6 @@ extern "C" HWND VeinEar() { return sys::ear(); }
 extern "C" void VeinOnEar(uint32_t message, bool (*f)(WPARAM, LPARAM, LRESULT *)) {
     sys::onMessage(message, [f](WPARAM a, LPARAM b) -> std::optional<LRESULT> { LRESULT r = 0; if (f(a, b, &r)) return r; return std::nullopt; });
 }
-extern "C" uint32_t VeinOwnMessage() { return sys::ownMessage(); }
 extern "C" void VeinDiskFinish() { sys::disk().finish(); }
 
 // settings_win.blood
