@@ -1,0 +1,455 @@
+/// The arithmetic of a scroll view on Windows: its ends, its stops, zooming, the bars, the wheel, the keys and the glide
+/// between two places. Points are those of the view, from the top left of the content as it shows at its scale; `x` is
+/// counted from the left also when the view runs from the right, and `along` turns it into what Blood counts.
+namespace host.win.core.scroll
+
+/// How it scrolls: facet 12.
+pub const PAGING: u32 = 1
+pub const ONE_STOP: u32 = 2
+pub const STIFF: u32 = 4
+/// No bars.
+pub const BARE: u32 = 8
+pub const LOCKED: u32 = 16
+
+/// How long a glide takes.
+pub const GLIDE_MS: f64 = 200.0
+/// A key's line, in the view's points.
+pub const LINE: f32 = 40.0
+/// A page leaves some of what was seen.
+pub const PAGE: f32 = 0.875
+/// The bars show this long after the last move, and are looked at again after `FADE_MS`.
+pub const SHOWN_MS: f64 = 850.0
+pub const FADE_MS: u32 = 900
+/// A scroll comes to rest this long after the last wheel event, and is then taken to its stop.
+pub const REST_PRECISE_MS: u32 = 120
+pub const REST_NOTCHED_MS: u32 = 220
+
+@derive(Copy, Eq) pub struct Point { x: f32 = 0.0, y: f32 = 0.0 }
+@derive(Copy, Eq) pub struct Size { w: f32 = 0.0, h: f32 = 0.0 }
+@derive(Copy, Eq) pub struct Rect { x: f32 = 0.0, y: f32 = 0.0, w: f32 = 0.0, h: f32 = 0.0 }
+@derive(Copy, Eq) pub struct Inset { left: f32 = 0.0, top: f32 = 0.0, right: f32 = 0.0, bottom: f32 = 0.0 }
+/// The content at a scale. Smaller than the view it is in the middle when it `centers`, counted as `wide` when that is
+/// not 0; else at its start.
+@derive(Copy, Eq) pub struct Zoomed { scale: f32 = 1.0, wide: f32 = 0.0, centers: bool = false }
+
+pub fn Rect.contains(r: Rect, p: Point) -> bool { p.x >= r.x && p.y >= r.y && p.x < r.x + r.w && p.y < r.y + r.h }
+
+/// What decides where a scroll view may go.
+@derive(Copy) pub struct Scroll {
+    /// What shows of the content.
+    view: Size = Size {},
+    /// The content's size as Blood says it.
+    asked: Size = Size {},
+    inset: Inset = Inset {},
+    /// Room over the content, beside the inset, for what shows there.
+    room: f32 = 0.0,
+    zoom: Zoomed = Zoomed {},
+    zooms: bool = false,
+    rtl: bool = false,
+    flags: u32 = 0,
+    snap: f32 = 0.0,
+    /// Where a stop is in the view: 0 the start, 1 the middle, 2 the end.
+    align: u32 = 0
+}
+
+/// `x` within `lo` and `hi`, as `std::clamp` has it.
+fn within(x: f32, lo: f32, hi: f32) -> f32 { if x < lo { lo } else if hi < x { hi } else { x } }
+fn pt(x: f32, y: f32) -> Point { Point { x, y } }
+
+/// The content as it is at its scale: when it zooms, it does not grow to fill the view.
+pub fn Scroll.own(s: Scroll) -> Size {
+    let w = if s.zoom.centers && s.zoom.wide > 0.0 { s.zoom.wide } else { s.asked.w }
+    Size { w: w * s.zoom.scale, h: s.asked.h * s.zoom.scale }
+}
+/// What it scrolls over: the content, at least as big as the view.
+pub fn Scroll.whole(s: Scroll) -> Size {
+    if s.zooms {
+        let o = s.own()
+        return Size { w: o.w.max(s.view.w), h: o.h.max(s.view.h) }
+    }
+    Size { w: if s.asked.w > s.view.w + 0.5 { s.asked.w } else { s.view.w }, h: s.asked.h.max(s.view.h) }
+}
+/// The least it can be scrolled to: the inset, and the room on top.
+pub fn Scroll.least(s: Scroll) -> Point { pt(-s.inset.left, -s.inset.top - s.room) }
+pub fn Scroll.most(s: Scroll) -> Point {
+    let w = s.whole()
+    pt((w.w - s.view.w + s.inset.right).max(-s.inset.left), (w.h - s.view.h + s.inset.bottom).max(-s.inset.top))
+}
+/// `p` within its ends.
+pub fn Scroll.held(s: Scroll, p: Point) -> Point {
+    let (a, b) = (s.least(), s.most())
+    pt(within(p.x, a.x, b.x), within(p.y, a.y, b.y))
+}
+/// x as Blood counts it, from the side it starts from. It is its own inverse.
+pub fn Scroll.along(s: Scroll, x: f32) -> f32 { if s.rtl { s.whole().w - s.view.w - x } else { x } }
+/// Which ways it scrolls: x, y.
+pub fn Scroll.ways(s: Scroll) -> (bool, bool) {
+    let (a, b) = (s.least(), s.most())
+    (b.x > a.x + 0.5, b.y > a.y + 0.5)
+}
+/// The insets as Blood is told of them: the room on top is part of the top one.
+pub fn Scroll.seen_inset(s: Scroll) -> Inset { Inset { top: s.inset.top + s.room, ..s.inset } }
+
+/// Where the content starts in `whole`, while it zooms.
+pub fn Scroll.lead(s: Scroll) -> Point {
+    if !s.zooms { return Point {} }
+    let (w, o) = (s.whole(), s.own())
+    let (dx, dy) = (w.w - o.w, w.h - o.h)
+    let p = if s.zoom.centers { pt(dx / 2.0, dy / 2.0) } else { pt(if s.rtl { dx } else { 0.0 }, 0.0) }
+    // Run from the right, what Blood counts beyond the content's own width is to the left of it.
+    if s.zoom.centers && s.zoom.wide > 0.0 && s.rtl { p.x -= (s.asked.w - s.zoom.wide) * s.zoom.scale }
+    p
+}
+/// The content's frame in the view when it is scrolled to `at`. While it zooms the frame is in the content's own
+/// points and drawn at `zoom.scale`.
+pub fn Scroll.content(s: Scroll, at: Point) -> Rect {
+    let w = if s.zooms { s.asked } else { s.whole() }
+    let l = s.lead()
+    Rect { x: l.x - at.x, y: l.y - at.y, w: w.w, h: w.h }
+}
+
+/// `at.x` after the view or its content changed size from `was` to `s`: from the right it keeps what is past the
+/// right edge, and the first frame shows the start.
+pub fn Scroll.kept_x(s: Scroll, was: Scroll, x: f32, first: bool) -> f32 {
+    if !s.rtl { return x }
+    let right = was.whole().w - was.view.w - x
+    if first { s.whole().w - s.view.w } else { s.whole().w - s.view.w - right }
+}
+
+// ---- Stops
+
+/// The distance between stops, 0 when it rests anywhere.
+pub fn Scroll.step(s: Scroll, across: bool) -> f32 {
+    if s.zooms { 0.0 } else if s.flags & PAGING != 0 && s.snap <= 0.0 { if across { s.view.w } else { s.view.h } } else { s.snap }
+}
+/// Whether it has stops.
+pub fn Scroll.snaps(s: Scroll) -> bool { s.step(false) > 0.0 || s.step(true) > 0.0 }
+/// The stop nearest `p`; with one stop at a time, no further than the next one from `start`.
+pub fn Scroll.stop_near(s: Scroll, p: f32, start: f32, across: bool) -> f32 {
+    let step = s.step(across)
+    let all = if across { s.view.w } else { s.view.h }
+    let lead = if s.align == 1 { (all - step) / 2.0 } else if s.align == 2 { all - step } else { 0.0 }
+    if step <= 0.0 { return p }
+    let n = ((p + lead) / step).round()
+    if s.flags & ONE_STOP != 0 {
+        let was = ((start + lead) / step).round()
+        n = within(n, was - 1.0, was + 1.0)
+    }
+    n * step - lead
+}
+/// Where it rests when it would stop at `p`, having begun at `start`: within its ends, at a stop if it has some.
+pub fn Scroll.rest(s: Scroll, p: Point, start: Point) -> Point {
+    let (x, y) = s.ways()
+    s.held(pt(if x { s.stop_near(p.x, start.x, true) } else { p.x }, if y { s.stop_near(p.y, start.y, false) } else { p.y }))
+}
+
+// ---- Zoom
+
+/// Where it is scrolled to so that the content's point `of`, in its own points, shows at `p` in the view. `s` has the
+/// new zoom. Held by a hand, it may be past its ends.
+pub fn Scroll.zoomed_at(s: Scroll, of: Point, p: Point, held: bool) -> Point {
+    let l = s.lead()
+    let to = pt(of.x * s.zoom.scale + l.x - p.x, of.y * s.zoom.scale + l.y - p.y)
+    if held { to } else { s.held(to) }
+}
+
+// ---- Gliding
+
+/// A glide on its way from `from` to `to`, begun at `began` ms. `edge` 1 goes to the end, which may move on the way.
+@derive(Copy, Eq) pub struct Glide { from: Point = Point {}, to: Point = Point {}, began: f64 = 0.0, edge: i32 = 0, on: bool = false }
+
+/// What to do to glide to a place.
+@derive(Copy, Eq) pub enum Aim {
+    /// Stop and go there at once.
+    Jump(Point),
+    /// It is headed there already.
+    Same,
+    /// Stop: it is there.
+    Stop,
+    /// Glide this way. Frames are asked for if the glide before was not on.
+    Go(Glide)
+}
+
+/// How a glide from `at` to `p` begins at `now`, when the glide it is on is `g`. A hand that holds it lets go before.
+pub fn Scroll.aim(s: Scroll, g: Glide, at: Point, p: Point, edge: i32, now: f64, reduce: bool) -> Aim {
+    let to = s.held(p)
+    if reduce { return .Jump(to) }
+    if g.on && g.to == to { return .Same }
+    if to == at { return .Stop }
+    .Go(Glide { from: at, to, began: now, edge, on: true })
+}
+
+/// Eases out: fast first, slow at the end.
+pub fn ease(t: f32) -> f32 { 1.0 - (1.0 - t).pow(3.0) }
+
+/// A frame of a glide at `ms`: the glide, its goal moved to the end if it follows it, and where it is now. The glide's
+/// `on` is false once it is there.
+pub fn Scroll.tick(s: Scroll, g: Glide, ms: f64) -> (Glide, Point) {
+    let n = g
+    if n.edge > 0 {
+        let (e, w) = (s.most(), s.whole())
+        if w.w > s.view.w + 0.5 && w.h <= s.view.h + 0.5 { n.to.x = e.x } else { n.to.y = e.y }
+    }
+    let t = within(((ms - n.began) / GLIDE_MS).to_f32(), 0.0, 1.0)
+    let k = ease(t)
+    let p = s.held(pt(n.from.x + (n.to.x - n.from.x) * k, n.from.y + (n.to.y - n.from.y) * k))
+    if t >= 1.0 { n.on = false; n.edge = 0 }
+    (n, p)
+}
+/// Everything below what shows moved by `d`: rows before it were measured anew.
+pub fn Glide.shifted(g: Glide, d: Point) -> Glide {
+    Glide { from: pt(g.from.x + d.x, g.from.y + d.y), to: pt(g.to.x + d.x, g.to.y + d.y), ..g }
+}
+
+// ---- Moves Blood asks for: the call "scroll"
+
+/// What a move asked for does.
+@derive(Copy, Eq) pub enum Move {
+    /// Glide there; `edge` 1 follows the end.
+    Glide { to: Point, edge: i32 },
+    /// Stop and go there at once.
+    Go(Point),
+    /// Shift where it is and where it heads by this, and say so: it is on its way or held.
+    Shift(Point),
+    Nothing
+}
+
+/// The call "scroll": `what` 0 moves by (`x`, `y`), counted from where it starts; 1 goes to (`x`, `y`); 2 to the
+/// bottom; 3 to the end sideways; 4 changes where a glide heads. `heading` is where a glide goes, if it is on one.
+pub fn Scroll.asked_to(s: Scroll, at: Point, heading: Option<Point>, held: bool, what: u32, x: f32, y: f32, animated: bool) -> Move {
+    let way: f32 = if s.rtl { -1.0 } else { 1.0 }
+    let placed = pt(s.along(x), y)
+    match what {
+        0 => {
+            if animated { let p = heading ?? at; return .Glide { to: pt(p.x + way * x, p.y + y), edge: 0 } }
+            if !(heading is .None) || held { return .Shift(pt(way * x, y)) }
+            .Go(pt(at.x + way * x, at.y + y))
+        },
+        1 => if animated { .Glide { to: placed, edge: 0 } } else { .Go(placed) },
+        2 => if animated { .Glide { to: pt(at.x, s.most().y), edge: 1 } } else { .Go(pt(at.x, s.most().y)) },
+        3 => {
+            let to = pt(if s.rtl { s.least().x } else { s.most().x }, at.y)
+            if animated { .Glide { to, edge: 0 } } else { .Go(to) }
+        },
+        4 => if heading is .None { .Nothing } else { .Glide { to: placed, edge: 0 } },
+        _ => .Nothing,
+    }
+}
+
+/// Where it goes to show the line at `y` of its content with 40 points around it, from where it is or heads; none
+/// when it shows already.
+pub fn Scroll.reveal(s: Scroll, y: f32, from: f32) -> Option<f32> {
+    if y - 40.0 < from { .Some(y - 40.0) } else if y + 40.0 > from + s.view.h { .Some(y + 40.0 - s.view.h) } else { .None }
+}
+/// Where it goes to show `r`, a part in the view's points, with 8 points around it if it fits.
+pub fn Scroll.shows(s: Scroll, at: Point, r: Rect) -> Point {
+    let room: f32 = 8.0
+    let to = at
+    if r.w < s.view.w {
+        if r.x < room { to.x += r.x - room } else if r.x + r.w > s.view.w - room { to.x += r.x + r.w - s.view.w + room }
+    }
+    if r.h < s.view.h {
+        if r.y < room { to.y += r.y - room } else if r.y + r.h > s.view.h - room { to.y += r.y + r.h - s.view.h + room }
+    }
+    s.held(to)
+}
+
+// ---- The wheel
+
+/// Whether a wheel moved by `d` goes this way: it goes along the axis it moves most.
+pub fn Scroll.takes_wheel(s: Scroll, d: Point) -> bool {
+    if s.flags & LOCKED != 0 { return false }
+    let (x, y) = s.ways()
+    if d.x.abs() > d.y.abs() { x } else { y }
+}
+/// Where the wheel takes it. A notched wheel adds to where it heads already, so that quick notches add up; a touchpad
+/// moves it at once from where it is.
+pub fn Scroll.wheeled(s: Scroll, at: Point, heading: Option<Point>, d: Point, precise: bool) -> Point {
+    let (x, y) = s.ways()
+    let base = if precise { at } else { heading ?? at }
+    pt(if x { base.x - d.x } else { base.x }, if y { base.y - d.y } else { base.y })
+}
+pub fn rest_after(precise: bool) -> u32 { if precise { REST_PRECISE_MS } else { REST_NOTCHED_MS } }
+
+// ---- Keys
+
+/// A key that scrolls.
+@derive(Copy, Eq) pub enum Key { Up, Down, Left, Right, PageUp, PageDown, Space, Home, End }
+/// How far a key goes.
+@derive(Copy, Eq) pub enum Much { Line, Page, Edge }
+/// What a key does: which way, how far, whether sideways.
+@derive(Copy, Eq) pub struct Press { way: i32, much: Much, across: bool }
+
+/// What a key with these modifiers does, if it scrolls. Shift turns only the space bar; Ctrl goes only with Home and End;
+/// Alt and the Windows key never scroll.
+pub fn pressed(k: Key, shift: bool, ctrl: bool, alt: bool, win: bool) -> Option<Press> {
+    if alt || win { return .None }
+    let p = match k {
+        .Up => Press { way: -1, much: .Line, across: false },
+        .Down => Press { way: 1, much: .Line, across: false },
+        .Left => Press { way: -1, much: .Line, across: true },
+        .Right => Press { way: 1, much: .Line, across: true },
+        .PageUp => Press { way: -1, much: .Page, across: false },
+        .PageDown => Press { way: 1, much: .Page, across: false },
+        .Space => Press { way: if shift { -1 } else { 1 }, much: .Page, across: false },
+        .Home => Press { way: -1, much: .Edge, across: false },
+        .End => Press { way: 1, much: .Edge, across: false },
+    }
+    if shift && !(k is .Space) { return .None }
+    if ctrl && !(p.much is .Edge) { return .None }
+    .Some(p)
+}
+/// Whether a key moves this one: a list that runs sideways goes through its pages and to its ends with the same keys.
+pub fn Scroll.takes_key(s: Scroll, p: Press) -> bool {
+    if s.flags & LOCKED != 0 { return false }
+    let (x, y) = s.ways()
+    if p.across { x } else if p.much is .Line { y } else { x || y }
+}
+
+/// Where a key takes it.
+@derive(Copy, Eq) pub struct Keyed {
+    to: Point,
+    /// For the glide: 1 to the end, -1 to the start, 0 a step.
+    edge: i32,
+    /// Home and End tell Blood which end they go to (event 3105): true for the end it runs to.
+    end: Option<bool>
+}
+/// Where a key takes it from `from`: where it is, or where it heads while it glides.
+pub fn Scroll.keyed(s: Scroll, from: Point, p: Press) -> Keyed {
+    let (x, y) = s.ways()
+    let across = p.across || (!y && x)
+    let to = from
+    if p.much is .Edge {
+        let a = if p.way > 0 { if across { s.most().x } else { s.most().y } } else if across { s.least().x } else { s.least().y }
+        if across { to.x = a } else { to.y = a }
+        return Keyed { to, edge: p.way, end: .Some(if across && s.rtl { p.way < 0 } else { p.way > 0 }) }
+    }
+    let d = if p.much is .Line { LINE } else { PAGE * (if across { s.view.w } else { s.view.h }) }
+    let by = p.way.to_f32() * d
+    if across { to.x += by } else { to.y += by }
+    Keyed { to, edge: 0, end: .None }
+}
+
+// ---- The bars
+
+/// A bar: where it can be pressed, and its thumb.
+@derive(Copy, Eq) pub struct Bar { track: Rect, thumb: Rect }
+/// The bars: 1 the one below, 2 the one at the side.
+pub const BELOW: u32 = 1
+pub const SIDE: u32 = 2
+const WIDE: f32 = 12.0
+const SHORTEST: f32 = 24.0
+
+/// Bar `which` when it is scrolled to `at`, if it has one.
+pub fn Scroll.bar(s: Scroll, at: Point, which: u32) -> Option<Bar> {
+    if s.flags & BARE != 0 { return .None }
+    let (x, y) = s.ways()
+    let below = which == BELOW
+    if !(if below { x } else { y }) { return .None }
+    let w = s.whole()
+    let (lo, hi) = (s.least(), s.most())
+    let length = (if below { s.view.w } else { s.view.h }) - (if x && y { WIDE } else { 0.0 })
+    let all = if below { w.w + s.inset.left + s.inset.right } else { w.h + s.inset.top + s.inset.bottom }
+    if length < SHORTEST { return .None }
+    let shown = if below { s.view.w } else { s.view.h }
+    let span = (length * shown / all).max(SHORTEST)
+    let room = if below { hi.x - lo.x } else { hi.y - lo.y }
+    let a = (length - span) * within((if below { at.x - lo.x } else { at.y - lo.y }) / room, 0.0, 1.0)
+    if below {
+        let top = s.view.h - WIDE
+        return .Some(Bar { track: Rect { x: 0.0, y: top, w: length, h: WIDE }, thumb: Rect { x: a, y: top, w: span, h: WIDE } })
+    }
+    let side = if s.rtl { 0.0 } else { s.view.w - WIDE }
+    .Some(Bar { track: Rect { x: side, y: 0.0, w: WIDE, h: length }, thumb: Rect { x: side, y: a, w: WIDE, h: span } })
+}
+/// The bar whose track has `p`, 0 for none.
+pub fn Scroll.bar_at(s: Scroll, at: Point, p: Point) -> u32 {
+    for i in [BELOW, SIDE] {
+        if s.bar(at, i) is .Some(b) { if b.track.contains(p) { return i } }
+    }
+    0
+}
+/// Whether the bars show: under the pointer, dragged, or moved a moment ago.
+pub fn showing(over: bool, dragged: bool, seen: f64, now: f64) -> bool { over || dragged || now - seen < SHOWN_MS }
+
+/// What a press on a bar's track does.
+@derive(Copy, Eq) pub enum OnBar {
+    /// The thumb is held this far from its start.
+    Grab(f32),
+    /// A page that way: glide there.
+    Page(Point)
+}
+/// A press at `p` on bar `which`.
+pub fn Scroll.press_bar(s: Scroll, at: Point, which: u32, p: Point) -> Option<OnBar> {
+    let .Some(b) = s.bar(at, which) else { return .None }
+    if !b.track.contains(p) { return .None }
+    let below = which == BELOW
+    let here = if below { p.x } else { p.y }
+    let (a, span) = if below { (b.thumb.x, b.thumb.w) } else { (b.thumb.y, b.thumb.h) }
+    if here >= a && here < a + span { return .Some(.Grab(here - a)) }
+    let d = (if here < a { -PAGE } else { PAGE }) * (if below { s.view.w } else { s.view.h })
+    .Some(.Page(if below { pt(at.x + d, at.y) } else { pt(at.x, at.y + d) }))
+}
+/// Where dragging the thumb of bar `which` to `p`, held `grabbed` from its start, takes it.
+pub fn Scroll.drag_bar(s: Scroll, at: Point, which: u32, p: Point, grabbed: f32) -> Option<Point> {
+    let .Some(b) = s.bar(at, which) else { return .None }
+    let below = which == BELOW
+    let room = if below { b.track.w - b.thumb.w } else { b.track.h - b.thumb.h }
+    let a = (if below { p.x } else { p.y }) - grabbed
+    let share = if room > 0.0 { within(a / room, 0.0, 1.0) } else { 0.0 }
+    let (lo, hi) = (s.least(), s.most())
+    .Some(if below { pt(lo.x + share * (hi.x - lo.x), at.y) } else { pt(at.x, lo.y + share * (hi.y - lo.y)) })
+}
+/// The thumb as it is drawn, a rounded rect with corners of half its thickness: thin, and thicker under the pointer.
+pub fn Scroll.drawn_thumb(s: Scroll, thumb: Rect, which: u32, big: bool) -> Rect {
+    let thick: f32 = if big { 6.0 } else { 2.0 }
+    let r = thumb
+    if which == BELOW { return Rect { x: r.x + 2.0, y: r.y + r.h - thick - 3.0, w: r.w - 4.0, h: thick } }
+    Rect { x: if s.rtl { r.x + 3.0 } else { r.x + r.w - thick - 3.0 }, y: r.y + 2.0, w: thick, h: r.h - 4.0 }
+}
+/// The thumb's colour as 0xRRGGBB and its opacity.
+pub fn thumb_color(dark: bool) -> (u32, f32) { if dark { (0xFFFFFF, 0.54) } else { (0, 0.45) } }
+
+// ---- Order and headers
+
+/// The order children with these frames are read in: by row, then along it; by column first in a list that runs only
+/// sideways. Places count to half a point, so that a row of a grid is not taken apart by its rounding.
+pub fn reading_order(frames: [Rect], rtl: bool, sideways: bool) -> Vec<u64> {
+    let keys: Vec<(i64, i64, u64)> = []
+    for i in 0..frames.len() {
+        let f = frames[i]
+        let along = ((if rtl { -f.x - f.w } else { f.x }) * 2.0).round().to_i64()
+        let down = (f.y * 2.0).round().to_i64()
+        keys.push(if sideways { (along, down, i) } else { (down, along, i) })
+    }
+    keys.sort_by { a, b => if a.0 != b.0 { a.0.cmp(b.0) } else if a.1 != b.1 { a.1.cmp(b.1) } else { a.2.cmp(b.2) } }
+    let out: Vec<u64> = []
+    for k in keys { out.push(k.2) }
+    out
+}
+
+/// A header that sticks: its frame in the content, and whether the list runs sideways.
+@derive(Copy, Eq) pub struct Head { frame: Rect, side: bool }
+/// How far each header is moved to stay at the start of what shows, between its own place and the next header's, in
+/// the order given. `content_w` is the width of the content's frame.
+pub fn Scroll.pins(s: Scroll, at: Point, heads: [Head], content_w: f32) -> Vec<Point> {
+    let starts: Vec<(f32, u64)> = []
+    for i in 0..heads.len() {
+        let h = heads[i]
+        let start = if h.side { if s.rtl { content_w - h.frame.x - h.frame.w } else { h.frame.x } } else { h.frame.y }
+        starts.push((start, i))
+    }
+    starts.sort_by { a, b => if a.0 < b.0 { .Less } else if a.0 > b.0 { .Greater } else { a.1.cmp(b.1) } }
+    let out: Vec<Point> = []
+    for _ in 0..heads.len() { out.push(Point {}) }
+    for j in 0..starts.len() {
+        let (own, i) = starts[j]
+        let h = heads[i]
+        let size = if h.side { h.frame.w } else { h.frame.h }
+        let next: f32 = if j + 1 < starts.len() { starts[j + 1].0 } else { 1e30 }
+        let top = (if h.side { s.along(at.x) } else { at.y }) / s.zoom.scale
+        let by = own.max(top.min(next - size)) - own
+        out[i] = (if h.side { pt(if s.rtl { -by } else { by }, 0.0) } else { pt(0.0, by) })
+    }
+    out
+}
