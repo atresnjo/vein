@@ -1165,6 +1165,8 @@ final class VeinGestureScroll extends VeinScroll {
     }
 
     /** The one row that is open or being swiped: `tx` is how far it is moved from the side the list starts. */
+    /** The row whose actions show closes at once: how far it moved aside is in pixels. */
+    static void closeRow() { Swipe.close(false); }
     private static final class Swipe {
         static VeinGestureScroll in;
         static View row;

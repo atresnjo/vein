@@ -8,6 +8,7 @@ import android.graphics.Insets;
 import android.os.Build;
 import android.os.Bundle;
 import android.view.View;
+import android.view.ViewGroup;
 import android.view.Window;
 import android.view.WindowInsets;
 import android.view.WindowInsetsController;
@@ -107,7 +108,25 @@ public class VeinActivity extends Activity {
             c.getLayoutDirection() == View.LAYOUT_DIRECTION_RTL ? 1 : 0, zone, Build.VERSION.SDK_INT, Vein.density };
         if (java.util.Arrays.equals(now, last)) return;
         last = now;
+        if (laidAt != Vein.density) { if (laidAt != 0) resized(getWindow().getDecorView()); laidAt = Vein.density; }
         Vein.room(now);
+    }
+    /** The density the views are laid out in, of whichever activity: the next one takes them over. */
+    private static float laidAt;
+    /**
+     * The user chose another display size: a point has other pixels. The host sends every length again after this, and
+     * each view is laid out and drawn again, also one whose frame comes to the same pixels.
+     */
+    private static void resized(View top) {
+        VeinGestureScroll.closeRow();
+        again(top);
+        top.requestLayout();
+        VeinNav.changed();
+    }
+    private static void again(View v) {
+        v.forceLayout();
+        v.invalidate();
+        if (v instanceof ViewGroup) for (int i = 0; i < ((ViewGroup) v).getChildCount(); i++) again(((ViewGroup) v).getChildAt(i));
     }
 
     @Override public void onConfigurationChanged(Configuration c) {

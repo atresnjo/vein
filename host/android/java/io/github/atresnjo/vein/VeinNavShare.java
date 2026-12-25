@@ -20,19 +20,17 @@ final class VeinNavShare extends TextView {
     final int slot;
     private String text = "", url = "";
     private final RippleDrawable ripple;
+    private final GradientDrawable mask = new GradientDrawable();
 
     VeinNavShare(Context c, int slot) {
         super(c);
         this.slot = slot;
         setGravity(Gravity.CENTER);
-        setTextSize(14);
         setSingleLine(true);
         setTypeface(Typeface.create(Typeface.DEFAULT, 500, false));
         setOnClickListener(v -> share());
         // Made once: the node's own fill and border (Vein.paint, A3's VeinDrawDecor) take its place, which `set` keeps.
-        GradientDrawable mask = new GradientDrawable();
         mask.setColor(0xFFFFFFFF);
-        mask.setCornerRadius(VeinNav.dp(20));
         ripple = new RippleDrawable(ColorStateList.valueOf(0x1F000000), null, mask);
         setBackground(ripple);
     }
@@ -41,6 +39,8 @@ final class VeinNavShare extends TextView {
     void set(int flags, int tintL, int tintD, String title, String text, String url) {
         this.text = text == null ? "" : text;
         this.url = url == null ? "" : url;
+        setTextSize(14);
+        mask.setCornerRadius(VeinNav.dp(20));
         boolean on = (flags & DISABLED) == 0;
         int tint = VeinNav.color(tintL, tintD, VeinNav.primary());
         ripple.setColor(ColorStateList.valueOf((tint & 0x00FFFFFF) | 0x1F000000));

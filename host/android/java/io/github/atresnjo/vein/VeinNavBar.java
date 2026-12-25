@@ -45,12 +45,12 @@ final class VeinNavBar {
         int inset, bg;
         private String built = null;
         private boolean wasDark;
+        private float madeAt;
 
         Top(Context c, VeinNavStack stack) {
             super(c);
             this.stack = stack;
             big = new TextView(c);
-            big.setTextSize(24);
             big.setSingleLine(true);
             big.setEllipsize(TextUtils.TruncateAt.END);
             big.setGravity(Gravity.CENTER_VERTICAL | Gravity.START);
@@ -59,7 +59,8 @@ final class VeinNavBar {
         }
         private void make() {
             if (tb != null) removeView(tb);
-            wasDark = VeinNav.dark();
+            wasDark = VeinNav.dark(); madeAt = Vein.density;
+            big.setTextSize(24);
             tb = new Toolbar(VeinNav.themed());
             tb.setPopupTheme(VeinNav.popupTheme());
             tb.setContentInsetsRelative(VeinNav.dp(16), 0);
@@ -77,7 +78,7 @@ final class VeinNavBar {
         }
         @Override protected void onConfigurationChanged(android.content.res.Configuration c) {
             super.onConfigurationChanged(c);
-            if (VeinNav.dark() != wasDark) { make(); stack.barChanged(); }
+            if (VeinNav.dark() != wasDark || Vein.density != madeAt) { make(); stack.barChanged(); }
         }
         @Override public boolean onTouchEvent(android.view.MotionEvent e) { return true; } // what is under the bar is not pressed through it
 
@@ -282,7 +283,7 @@ final class VeinNavBar {
         @Override public boolean onTouchEvent(android.view.MotionEvent e) { return true; }
         void show(ArrayList<VeinNavItem> items, int tint, int bottom) {
             setPadding(VeinNav.dp(4), 0, VeinNav.dp(4), bottom);
-            StringBuilder key = new StringBuilder().append(tint).append(';').append(VeinNav.dark());
+            StringBuilder key = new StringBuilder().append(tint).append(';').append(VeinNav.dark()).append(Vein.density).append(';');
             for (VeinNavItem i : items) key.append(i.slot).append(',').append(i.kind).append(',').append(i.flags).append(',').append(i.title).append(',').append(i.value).append(',').append(i.badge).append(';');
             if (key.toString().equals(built)) return;
             built = key.toString();

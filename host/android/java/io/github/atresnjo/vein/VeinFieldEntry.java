@@ -106,10 +106,12 @@ final class VeinFieldEntry implements VeinFieldConnection.Listener {
 
     /** `OP_TEXT`: the value, the placeholder, and the look of the text. */
     void set(byte[] text, byte[] placeholder, float size, int weight, int mono, int fgL, int fgD, int align, int lines, boolean dark, float density, float scale) {
+        boolean resized = look.density != density;
         look.size = size; look.weight = weight; look.mono = mono != 0; look.fgL = fgL; look.fgD = fgD;
         look.align = align; look.lines = lines; look.dark = dark; look.density = density; look.textScale = scale;
         hint = VeinTextSet.decode(placeholder).s;
         restyle();
+        if (resized) traits(); // the caret and the room around the text
         give(VeinTextSet.decode(text).s);
     }
     /** Facet 10. */

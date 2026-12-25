@@ -18,7 +18,7 @@ final class VeinNavWindow extends ViewGroup implements Vein.Holder, VeinNavLayer
     private Toolbar bar;
     private String title = "";
     private int cw, ch, toldW = -1, toldH = -1;
-    private float enter;
+    private float enter, toldD, barD;
     private boolean entered, leaving, wasDark;
 
     private VeinNavWindow(Context c, int slot) {
@@ -37,7 +37,7 @@ final class VeinNavWindow extends ViewGroup implements Vein.Holder, VeinNavLayer
     }
     private void makeBar() {
         if (bar != null) removeView(bar);
-        wasDark = VeinNav.dark();
+        wasDark = VeinNav.dark(); barD = Vein.density;
         bar = new Toolbar(VeinNav.themed());
         bar.setPopupTheme(VeinNav.popupTheme());
         bar.setTitle(title);
@@ -59,7 +59,7 @@ final class VeinNavWindow extends ViewGroup implements Vein.Holder, VeinNavLayer
 
     @Override protected void onConfigurationChanged(android.content.res.Configuration c) {
         super.onConfigurationChanged(c);
-        if (VeinNav.dark() != wasDark) { makeBar(); lay(); invalidate(); }
+        if (VeinNav.dark() != wasDark || Vein.density != barD) { makeBar(); lay(); invalidate(); }
     }
     @Override protected void onMeasure(int w, int h) { setMeasuredDimension(MeasureSpec.getSize(w), MeasureSpec.getSize(h)); }
     @Override protected void onLayout(boolean changed, int l, int t, int r, int b) { lay(); }
@@ -71,9 +71,9 @@ final class VeinNavWindow extends ViewGroup implements Vein.Holder, VeinNavLayer
         VeinNav.place(bar, s[0], s[1], W - s[2], top);
         VeinNav.place(content, s[0], top, s[0] + cw, top + ch);
         int roomW = W - s[0] - s[2], roomH = Math.max(0, H - top - s[3]);
-        if (roomW != toldW || roomH != toldH) {
-            toldW = roomW; toldH = roomH;
-            float d = Vein.density;
+        float d = Vein.density;
+        if (roomW != toldW || roomH != toldH || d != toldD) {
+            toldW = roomW; toldH = roomH; toldD = d;
             VeinNav.emitLater(this, VeinNav.ON_WINDOW, 0, VeinNav.floats(roomW / d, roomH / d));
         }
         if (!entered) {

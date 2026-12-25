@@ -337,7 +337,19 @@ A part that has something to rest registers a `VeinLife.Life` with `VeinLife.on`
 - The root view fills the window, **edge to edge**: the app draws under the status bar, the navigation bar and the cutout,
   and is told the safe area, as on an iPhone. The safe area is the system bars and the cutout, and at the bottom the
   keyboard when it is higher (`WindowInsets.Type.ime()`, `adjustResize`). The bars' icons follow light and dark.
-- `room` sends pixels; `host/android/env.blood` writes the environment's bytes in points, with platform 4.
+- `room` sends pixels; `host/android/env.blood` writes the environment's bytes in points, with platform 4, and last the
+  density, which only this host tells.
+- **Another display size** while the app runs is another density: the activity stays (`density` is in `configChanges`),
+  and what was turned into pixels is stale also where its points are the same. `vein/runtime.blood` then forgets what it
+  measured and says every length again: frames, fills, texts, sizes of content, the arguments of components, and the
+  facets of `has_length` in `vein/diff.blood`; scroll views and zooms are put back to their place in points. It creates
+  nothing, and does not repeat the facets that ask for something once. **A new facet whose handler multiplies by the
+  density belongs in `has_length`**; one that Java keeps in points and multiplies when it draws does not.
+  Before that `VeinActivity.resized` has every view laid out and drawn again and closes the row whose actions show;
+  motion sends its poses again and filters are made again (`host.android.env.read`). A part that keeps pixels of its own
+  makes them again in `onConfigurationChanged`, or when it is set in another density: the bars, a map, a field's caret
+  and room, the rich text editor, which asks for all its words again, the code editor and the terminal. A page, a sheet
+  and a window tell their size again.
 - Android's children clip by default; Vein's do not, as on Apple (`setClipChildren(false)`). A box clips with facet 206,
   and at its rounded corners unless it casts a shadow (`setClipToOutline`).
 
@@ -519,7 +531,7 @@ What Android has no counterpart for, and what A5 does instead:
 
 ## Rotation, and when Android ends the process
 
-- The activity keeps its views through turns, size changes, the look, the font scale and the language: its manifest
+- The activity keeps its views through turns, size changes, the display size, the look, the font scale and the language: its manifest
   names them in `configChanges`. It only tells Blood the new room, and the app lays itself out again.
 - Should Android make another activity all the same (a second launch after the first one ended, with the process still
   there), the new one takes the views over: they are made on a `MutableContextWrapper` that follows the activity.
@@ -1412,6 +1424,8 @@ Found and not changed, because the change would be large, or the fault is doubtf
   itself calling Java. Read, and no fault: motion puts what it knows away before each call that can scroll, but for a
   node's own step, which reads the drive again after the call.
 - **A view a part fails to make** (an exception, logged) leaves its children to be put on the root.
+- **How far a finger moves before it scrolls** stays as it was in a scroll view, a sheet and the code editor made before the
+  display size changed: they read it once, and the difference is a few pixels.
 - **Emptying the web cache** (`image.clear`) waits for the requests that use it; until the last is over, others do
   without it.
 - **Smaller leftovers when a second activity takes over**: A1's selection may leave its pre-draw listener on the old
@@ -1437,7 +1451,8 @@ settle it:
 6. **TalkBack** over a page of each part, in English and one other language.
 7. **The background**: a page, a recording, a followed place, a video with and without leave to go on, the floating
    window closed, and what each does on return.
-8. **Looks**: dark mode and the app's own look while a bar, a dialog or the keyboard is open; font scale; the user's
-   colors; a second activity after the first one ended.
+8. **Looks**: dark mode and the app's own look while a bar, a dialog or the keyboard is open; font scale; the display
+   size changed in the settings and back, with a scrolled list, a sheet, a field and an editor open; the user's colors; a
+   second activity after the first one ended.
 9. **Memory** over a long session of pages coming and going (the leaks fixed here were found by reading only).
 10. Then each part's own list above.

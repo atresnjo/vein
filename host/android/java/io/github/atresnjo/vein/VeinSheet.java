@@ -47,6 +47,7 @@ final class VeinSheet extends ViewGroup implements Vein.Holder, VeinNavLayer.Lea
     private Runnable left;
     private ValueAnimator moving, coming;
     private int toldW = -1, toldH = -1;
+    private float toldD;
     private final Paint scrim = new Paint();
 
     private VeinSheet(Context c, int slot) {
@@ -130,9 +131,9 @@ final class VeinSheet extends ViewGroup implements Vein.Holder, VeinNavLayer.Lea
         roomX = edge ? safe[0] : 0;
         int roomW = edge ? W - safe[0] - safe[2] : panelW;
         int roomH = cover ? H - safe[1] - safe[3] : full - safe[3];
-        if (own && (roomW != toldW || roomH != toldH) && roomW > 0) {
-            toldW = roomW; toldH = roomH;
-            float d = Vein.density;
+        float d = Vein.density;
+        if (own && (roomW != toldW || roomH != toldH || d != toldD) && roomW > 0) {
+            toldW = roomW; toldH = roomH; toldD = d;
             VeinNav.emitLater(this, VeinNav.ON_SHEET_SIZE, 0, VeinNav.floats(roomW / d, roomH / d));
         }
         int panelH = form ? Math.round(Math.min(full, height(selected))) : full;

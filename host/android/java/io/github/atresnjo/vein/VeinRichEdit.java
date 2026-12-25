@@ -60,6 +60,8 @@ public class VeinRichEdit extends VeinBox {
     // What the document wants
     int flags, keyboard, capitals;
     private float padL, padT, padR, padB;
+    /** The density the words are set in; 0 before there are any. */
+    private float setIn;
     private VeinRich.Pair caret = new VeinRich.Pair(), selection = new VeinRich.Pair(), hintColor = new VeinRich.Pair();
     String hint = "";
     private String label, chords = "";
@@ -163,7 +165,9 @@ public class VeinRichEdit extends VeinBox {
         VeinRich.Pair car = r.color(), sel = r.color(), hc = r.color();
         String hint = r.str(), label = r.str(), chords = r.str();
         boolean room = l != padL || t != padT || rr != padR || b != padB || !car.same(caret) || !sel.same(selection) || !hc.same(hintColor);
-        boolean fresh = !had || f != flags || kb != keyboard || cap != capitals || room || !hint.equals(this.hint) || !label.equals(this.label);
+        // Its words hold their sizes in pixels: in another density all of them are asked for again.
+        boolean resized = setIn != 0 && setIn != VeinRich.density();
+        boolean fresh = !had || resized || f != flags || kb != keyboard || cap != capitals || room || !hint.equals(this.hint) || !label.equals(this.label);
         flags = f; keyboard = kb; capitals = cap; padL = l; padT = t; padR = rr; padB = b; caret = car; selection = sel; hintColor = hc;
         this.hint = hint; this.label = label;
         if (!chords.equals(this.chords)) { this.chords = chords; chordList = chords.isEmpty() ? new String[0] : chords.split(","); }
@@ -184,7 +188,7 @@ public class VeinRichEdit extends VeinBox {
             flush();
             if (sent != was) return;
         }
-        if (base != 0 && (sum != this.sum || Integer.compareUnsigned(this.rev, base) < 0)) { emit(ON_NEED, 0, null); return; }
+        if (base != 0 && (resized || sum != this.sum || Integer.compareUnsigned(this.rev, base) < 0)) { emit(ON_NEED, 0, null); return; }
         typing = VeinRichEditStyle.run(r, null, null, null);
         int stretches = r.u32();
         // Told from a revision older than the one shown: the old lengths of the stretches are not this text's.
@@ -204,6 +208,7 @@ public class VeinRichEdit extends VeinBox {
                 if (!patch(r, from, left, more, count)) { if (base != 0) emit(ON_NEED, 0, null); return; }
             }
             this.rev = rev; this.sum = sum;
+            if (base == 0) setIn = VeinRich.density();
             VeinAccess.changed(text);
             // A long text is not sent again with every frame until something is typed.
             if (base == 0 && storage().length() > 200) emit(ON_NEED, rev, null);

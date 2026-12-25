@@ -24,7 +24,7 @@ public final class VeinControlForm extends VeinBox implements VeinControlLook {
         super(c, slot);
         this.mode = mode;
         VeinControl.looks(this);
-        if (mode == SECTION) { radiusPx = VeinControl.dp(16); clip(true); }
+        if (mode == SECTION) clip(true);
     }
     public static View make(int mode, int slot) { return new VeinControlForm(Vein.context, mode, slot); }
     /** Its fill in both looks, and how far in the lines begin, in points. */
@@ -32,12 +32,12 @@ public final class VeinControlForm extends VeinBox implements VeinControlLook {
 
     @Override public void look() {
         line.setColor(VeinControl.alpha(VeinControl.label(VeinControl.themed()), 0.12f));
-        super.paint(bg != 0 ? bg : VeinControl.pick(light, dark), hover, border, borderPx, radiusPx, flags);
+        super.paint(bg != 0 ? bg : VeinControl.pick(light, dark), hover, border, borderPx, radiusPx > 0 || mode == FORM ? radiusPx : VeinControl.dp(16), flags);
         invalidate();
     }
     @Override void paint(int bg, int hover, int border, float borderPx, float radiusPx, int flags) {
         this.bg = bg; this.hover = hover; this.border = border; this.borderPx = borderPx; this.flags = flags;
-        if (mode == FORM || radiusPx > 0) this.radiusPx = radiusPx;
+        this.radiusPx = radiusPx;
         look();
     }
 

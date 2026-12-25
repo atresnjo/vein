@@ -78,4 +78,5 @@ final class VeinNavToolbar extends ViewGroup implements Vein.Holder {
         }
     }
     @Override protected void onAttachedToWindow() { super.onAttachedToWindow(); dirty(this); }
+    @Override protected void onConfigurationChanged(android.content.res.Configuration c) { super.onConfigurationChanged(c); dirty(this); }
 }

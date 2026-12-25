@@ -15,9 +15,10 @@ abstract class VeinNavRoom extends ViewGroup implements Vein.Holder {
     int index, flags;
     /** Blood took it away. */
     boolean gone;
-    /** The safe area it told, in pixels from its edges, and the size. */
+    /** The safe area it told, in pixels from its edges, the size, and the density they were in. */
     final int[] safe = new int[4];
     private int toldW = -1, toldH = -1;
+    private float toldD;
     private final int[] toldSafe = {-1, -1, -1, -1};
 
     VeinNavRoom(Context c, int slot) {
@@ -46,10 +47,10 @@ abstract class VeinNavRoom extends ViewGroup implements Vein.Holder {
         int[] s = VeinNav.safeOf(this);
         int[] more = owner == null ? new int[4] : owner.covers(this);
         for (int i = 0; i < 4; i++) safe[i] = Math.max(s[i], more[i]);
-        if (w == toldW && h == toldH && java.util.Arrays.equals(safe, toldSafe)) return false;
-        toldW = w; toldH = h;
-        System.arraycopy(safe, 0, toldSafe, 0, 4);
         float d = Vein.density;
+        if (w == toldW && h == toldH && d == toldD && java.util.Arrays.equals(safe, toldSafe)) return false;
+        toldW = w; toldH = h; toldD = d;
+        System.arraycopy(safe, 0, toldSafe, 0, 4);
         VeinNav.emit(this, VeinNav.ON_NAV_SIZE, 0, VeinNav.floats(w / d, h / d, safe[0] / d, safe[1] / d, safe[2] / d, safe[3] / d));
         return true;
     }

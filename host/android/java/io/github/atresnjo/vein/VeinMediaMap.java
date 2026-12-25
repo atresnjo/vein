@@ -560,6 +560,17 @@ final class VeinMediaMap extends VeinMedia.Box implements VeinAccessParts.Parts,
 
     @Override protected void onSizeChanged(int nw, int nh, int ow, int oh) {
         super.onSizeChanged(nw, nh, ow, oh);
+        room(nw, nh);
+    }
+    /** Another display size leaves the map as large in pixels, but not in points. */
+    @Override protected void onConfigurationChanged(android.content.res.Configuration c) {
+        super.onConfigurationChanged(c);
+        if (density == VeinMedia.density()) return;
+        letters = 0;
+        room(getWidth(), getHeight());
+        invalidate();
+    }
+    private void room(int nw, int nh) {
         density = VeinMedia.density();
         boolean first = w <= 0 || h <= 0;
         w = nw / density;
