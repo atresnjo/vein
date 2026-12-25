@@ -3,7 +3,6 @@
 #include "core.h"
 #include "blood.h"
 #include "../drop/clipboard.h"
-#include "../system/system.h"
 
 namespace vein {
 
@@ -22,12 +21,6 @@ Window *VeinMainWindow() { return mainWindow(); }
 bool VeinWindowShows(const Window *w) { Win *one = w ? winOf(w->hwnd()) : nullptr; return one && one->visible; }
 void VeinForgetClicks() { forgetClicks(); }
 plain::Reader VeinWindowPicture(Window *w) { Win *one = w ? winOf(w->hwnd()) : nullptr; return lend(one ? picture(*one) : std::string()); }
-
-plain::Reader VeinReadFile(const char *path, uint64_t length) {
-    auto bytes = sys::readFile(wide(view(path, length)));
-    return bytes ? lend(std::move(*bytes)) : plain::Reader{};
-}
-bool VeinWriteFile(const char *path, uint64_t length, const uint8_t *bytes, uint64_t size) { return sys::writeFile(wide(view(path, length)), view(bytes, size)); }
 
 bool VeinScriptVerb(const uint8_t *words, uint64_t length) {
     Reader r{words, words + length};

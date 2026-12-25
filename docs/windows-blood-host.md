@@ -38,6 +38,7 @@ new one. [blood-host.md](blood-host.md) tells the same of the Mac and iOS; what 
 | `win/api/list` | the names that are generated |
 | `tools/windows/bind` | writes `win/api` and `host/win/api.blood` from Microsoft's headers and the host's own |
 | `host/win/**/*.blood` | the host's own code, namespace by its path: `host/win/drop/drop.blood` is `host.win.drop.drop` |
+| `host/win/<part>/use/NAME.blood`, `NAME_….blood` | the same, only in apps that name `NAME` in `USES`; what is C++ of it still is `NAME_….cpp` beside |
 | `host/win/blood.blood` | what is the same for all of it: `host.win.All`, `host.later`, `host.work` |
 | `host/win/api.blood` | the host's C++ as Blood sees it: `host.C`, structs. **Generated** from `host/win/host.h` and each `blood.h` |
 | `host/win/blood.h`, `host/win/<part>/blood.h` | what Blood uses of the C++: functions named `Vein…`, written in a `flat.cpp` beside. Each part has its own |
@@ -664,7 +665,7 @@ Blood already keeps its header with thin functions. The order in the last column
 | Part | Folders of `host/win` | Lines | Best after |
 |---|---|---|---|
 | Files, network, dialogs | `system` | 6,100 | |
-| Desktop, updates, the installer | `desktop`, `update`, `tools/windows/installer.cpp` | 2,200 | `system` |
+| Desktop, updates | `desktop`, `update`; the installer is Blood | 2,000 | `system` |
 | Pictures and symbols | `picture` | 6,800 | |
 | Decorations, plots, effects | `draw` | 4,300 | |
 | Animation | `motion` | 1,400 | |

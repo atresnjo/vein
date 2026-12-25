@@ -82,7 +82,7 @@ Launch readLaunch() {
     const std::string task = narrow(TASK);
     for (int i = 1; all && i < n; i++) {
         const std::wstring one = all[i];
-        // How Windows starts it for a notice, see system/notices.cpp.
+        // How Windows starts it for a notice, see system/notices_win.blood.
         if (one == L"-ToastActivated" || one == L"-Embedding") continue;
         const std::string s = narrow(one);
         if (s.starts_with(task)) { l.task = s.substr(task.size()); continue; }

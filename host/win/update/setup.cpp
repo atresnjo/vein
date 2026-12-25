@@ -1,5 +1,5 @@
 // What makes the app an installed one: its entry in the Start menu and among the apps of Windows' settings, and its removal.
-// The installer (tools/windows/installer.cpp) puts the files in place and starts the program with --vein-install; the settings
+// The installer (tools/windows/installer.blood) puts the files in place and starts the program with --vein-install; the settings
 // start it with --vein-uninstall. All of it is the user's own, so nobody has to be an administrator.
 #include "update.h"
 #include "swap.h"

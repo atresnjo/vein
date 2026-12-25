@@ -218,23 +218,6 @@ static float tabs(const std::string &families, float size) {
     }
     return i->second;
 }
-void paintEmoji(IDWriteTextLayout *l, std::wstring_view s) {
-    // U+FE0F asks for the picture where the font has a plain sign of the same character, and for all that is joined to it.
-    auto before = [&](size_t i) { return i >= 2 && IS_LOW_SURROGATE(s[i - 1]) && IS_HIGH_SURROGATE(s[i - 2]) ? i - 2 : i ? i - 1 : 0; };
-    auto after = [&](size_t i) { return i + 1 < s.size() && IS_HIGH_SURROGATE(s[i]) && IS_LOW_SURROGATE(s[i + 1]) ? i + 2 : std::min(i + 1, s.size()); };
-    for (size_t i = s.find(0xFE0F); l && i != s.npos;) {
-        size_t from = before(i), to = i + 1;
-        while (from && s[from - 1] == 0x200D) { from = before(from - 1); if (from && s[from] == 0xFE0F) from = before(from); }
-        while (to < s.size()) {
-            const bool tone = s[to] == 0xD83C && to + 1 < s.size() && s[to + 1] >= 0xDFFB && s[to + 1] <= 0xDFFF;
-            if (s[to] == 0x20E3 || s[to] == 0xFE0F) to++; else if (tone) to += 2; else if (s[to] == 0x200D && to + 1 < s.size()) to = after(to + 1); else break;
-        }
-        const DWRITE_TEXT_RANGE r{UINT32(from), UINT32(to - from)};
-        l->SetFontCollection(nullptr, r);
-        l->SetFontFamilyName(L"Segoe UI Emoji", r);
-        i = s.find(0xFE0F, to);
-    }
-}
 static Com<IDWriteTextLayout> lay(const Words &w, float width, float k) {
     const Style &y = w.style;
     const bool mono = w.mono || y.flags & T_MONO, one = w.lines == 1;

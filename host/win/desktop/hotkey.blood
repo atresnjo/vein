@@ -77,36 +77,83 @@ pub fn registered(mods: u32, vk: u32) -> Option<u32> {
 /// The ids an app may register shortcuts by run from 1 to 0xBFFF.
 pub const LAST_ID: u32 = 0xBFFF
 
-@derive(Copy) struct Hot { slot: u32, vk: u32, held: bool }
-/// The shortcuts registered, by their ids, and which are held down.
-pub struct Hots { all: Map<u32, Hot> = Map.new(), last: u32 = 0 }
+/// The id for a new one: the next after `last` that is not `taken`.
+pub fn next_id(last: u32, taken: [u32]) -> u32 {
+    loop (id: u32 = last % LAST_ID + 1) { if has(taken, id) { continue(id % LAST_ID + 1) } else { break id } }
+}
+fn has(all: [u32], one: u32) -> bool { for x in all { if x == one { return true } }; false }
 
-/// The id for a new one: the next after the last that is free.
-pub fn Hots.next(mut h: Hots) -> u32 {
-    let id = loop (id: u32 = h.last % LAST_ID + 1) { if h.all.contains(id) { continue(id % LAST_ID + 1) } else { break id } }
-    h.last = id
-    id
-}
-/// One was registered for the listener at `slot`.
-pub fn Hots.add(mut h: Hots, id: u32, slot: u32, vk: u32) { h.all.insert(id, Hot { slot, vk, held: false }) }
-/// It went. True when its key was held, and the looking stops.
-pub fn Hots.remove(mut h: Hots, id: u32) -> bool { if h.all.remove(id) is .Some(hot) { hot.held } else { false } }
+/// A shortcut that is registered: the slot of its listener, its key, and whether the key is held down.
+@derive(Copy, Eq) pub struct Hot { pub slot: u32, pub vk: u32, pub held: bool }
 /// Windows says it was pressed: the slot to tell, once, and the looking at its key begins.
-pub fn Hots.pressed(mut h: Hots, id: u32) -> Option<u32> {
-    let .Some(hot) = h.all.lookup(id) else { return .None }
-    if hot.held { return .None }
-    h.all.insert(id, Hot { held: true, ..hot })
-    .Some(hot.slot)
-}
-/// The key to look at for one that is held.
-pub fn Hots.watched(h: Hots, id: u32) -> Option<u32> {
-    let .Some(hot) = h.all.lookup(id) else { return .None }
-    if hot.held { .Some(hot.vk) } else { .None }
+pub fn Hot.pressed(mut h: Hot) -> Option<u32> {
+    if h.held { return .None }
+    h.held = true
+    .Some(h.slot)
 }
 /// What the look at its key found. When it is up: the slot to tell, and the looking stops.
-pub fn Hots.looked(mut h: Hots, id: u32, down: bool) -> Option<u32> {
-    let .Some(hot) = h.all.lookup(id) else { return .None }
-    if down || !hot.held { return .None }
-    h.all.insert(id, Hot { held: false, ..hot })
-    .Some(hot.slot)
+pub fn Hot.looked(mut h: Hot, down: bool) -> Option<u32> {
+    if down || !h.held { return .None }
+    h.held = false
+    .Some(h.slot)
+}
+
+// ---- With Windows
+
+/// One that is registered, and the timer that looks at its key while it is held.
+@derive(Copy) struct Held { hot: Hot, timer: u64 }
+@derive(Copy) struct Hots { all: win.Table<Held>, last: u32 }
+const HOTS: win.Fixed<Hots> = win.fixed("host.win.desktop.hotkey.hots")
+
+pub fn load() needs { host.win.All, std.Unsafe } {
+    host.on_source("hotkey", { slot, move args => listen(slot, args) }, { id => stop(id) })
+    host.C.VeinOnEar(win.WM_HOTKEY, { id, _, mut _ => heard(id) })
+}
+
+/// The id it is registered by, or 0 when it is not.
+fn listen(slot: u32, args: host.Reader) -> u32 needs { host.win.All, std.Unsafe } {
+    if host.C.VeinScripted() { return 0 }
+    let r = args
+    let k = host.C.VeinKeyFor(host.of(r.str()))
+    let (vk, mods) = (k.vk(), registered(k.mods(), k.vk()))
+    let id = HOTS.edit({ mut s => taken_next(mut s) })
+    let fine = if mods is .Some(m) { win.RegisterHotKey(host.C.VeinEar(), id.to_i32(), m, vk) != 0 } else { false }
+    if !fine { host.emit(slot, ON_HOTKEY, TAKEN, []); return 0 }
+    HOTS.edit({ mut s => s.all.set(id.to_u64(), Held { hot: Hot { slot, vk, held: false }, timer: 0 }) })
+    id
+}
+fn taken_next(mut s: Hots) -> u32 needs { host.win.All, std.Unsafe } {
+    let taken: Vec<u32> = []
+    for k in s.all.keys() { taken.push(k.to_u32()) }
+    s.last = next_id(s.last, taken[..])
+    s.last
+}
+fn stop(id: u32) needs { host.win.All, std.Unsafe } {
+    if id == 0 { return }
+    let _ = win.UnregisterHotKey(host.C.VeinEar(), id.to_i32())
+    let all = HOTS.get().all
+    let .Some(h) = all.get(id.to_u64()) else { return }
+    host.cancel(h.timer)
+    all.remove(id.to_u64())
+}
+
+/// Windows tells of the press alone: the key is looked at until it is up.
+fn heard(id: u64) -> bool needs { host.win.All, std.Unsafe } {
+    let all = HOTS.get().all
+    let .Some(h) = all.get(id) else { return true }
+    let hot = h.hot
+    let .Some(slot) = hot.pressed() else { return true }
+    let timer = host.every(LOOK_MS.to_f64() / 1000.0, id, { mut id => look(id) })
+    all.set(id, Held { hot, timer })
+    host.emit(slot, ON_HOTKEY, PRESSED, [])
+    true
+}
+fn look(id: u64) needs { host.win.All, std.Unsafe } {
+    let all = HOTS.get().all
+    let .Some(h) = all.get(id) else { return }
+    let hot = h.hot
+    let .Some(slot) = hot.looked(win.GetAsyncKeyState(hot.vk.to_i32()) < 0) else { return }
+    host.cancel(h.timer)
+    all.set(id, Held { hot, timer: 0 })
+    host.emit(slot, ON_HOTKEY, RELEASED, [])
 }

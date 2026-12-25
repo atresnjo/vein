@@ -31,9 +31,6 @@ bool VeinWindowShows(const Window *w);
 void VeinForgetClicks();
 /// What a window shows, as a PNG, without the visuals of other devices.
 plain::Reader VeinWindowPicture(Window *w);
-/// A file's bytes, with `at` 0 when it cannot be read; and writing one whole.
-plain::Reader VeinReadFile(const char *path, uint64_t length);
-bool VeinWriteFile(const char *path, uint64_t length, const uint8_t *bytes, uint64_t size);
 /// Does the verb of a script that was registered with `onVerb` or `host.on_verb`; false when none has that name. `words` is a
 /// list, the verb first.
 bool VeinScriptVerb(const uint8_t *words, uint64_t length);

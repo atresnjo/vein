@@ -12,133 +12,542 @@ const W_DECIDE: u32 = 32
 const W_SAVE: u32 = 64
 const W_ASK: u32 = 128
 
-/// As media.blood reads them. The last three are why it was cancelled: the app did, nobody answered, downloads were turned off.
-const DOWN_OFFERED: u32 = 0
-const DOWN_STARTED: u32 = 1
-const DOWN_FINISHED: u32 = 2
-const DOWN_FAILED: u32 = 3
-const DOWN_CANCELLED: u32 = 4
-const DOWN_LATE: u32 = 5
-const DOWN_OFF: u32 = 6
-
-/// Where a page is said to be that was written by the app and has a folder for its pictures and styles: WebView2 lets no
-/// page be at a `file:` address that is not the file's own text. Only this view answers for it.
-const FOLDER: str = "https://vein-files.invalid/"
 const BRIDGE: str = "window.vein={postMessage:function(t){window.chrome.webview.postMessage(String(t))}};"
 
-// Addresses
+// ---- WebView2 itself: one for the app
 
-fn without_fragment(url: str) -> view str { url[..url.find("#") ?? url.len()] }
+/// What waits for something of WebView2's, or hears of it: the view, and which of its pages that is for, as what an earlier one says is
+/// late. The rest is for the one that asked: `other` tells two of a kind apart.
+@derive(Copy) struct Ear { view: host.Ref, which: u32, other: bool, number: u32, text: win.Text }
+fn Ear.node(e: Ear) -> host.Node needs { host.win.All, std.Unsafe } {
+    let n = e.view.get()
+    if n.empty() || state(n).which != e.which { host.NONE } else { n }
+}
+fn ear(n: host.Node) -> Ear needs { host.win.All, std.Unsafe } { Ear { view: n.keep(), which: state(n).which, other: false, number: 0, text: win.kept("") } }
 
-/// As browsers count: `https://a.b` is `https://a.b/`.
-fn same_document(a: str, b: str) -> bool { plain(a) == plain(b) }
+/// The events of a page, all of them in one object, and the answers to calls, one object for each.
+const HEARS: win.Kind<Ear> = win.kind("host.win.media.use.web.hears")
+const ANSWERS: win.Kind<Ear> = win.kind("host.win.media.use.web.answers")
+fn answers<I: win.Interface>(e: Ear) -> win.Own<I> needs { host.win.All, std.Unsafe } {
+    let o: win.Own<I> = ANSWERS.make()
+    ANSWERS.edit(o.it(), { mut s => s = e })
+    o
+}
+fn heard<I: win.Interface>(me: I) -> host.Node needs { host.win.All, std.Unsafe } { HEARS.state(me).node() }
 
-fn plain(url: str) -> str {
-    let s = without_fragment(url)
-    let at = s.find("://") catch { NotFound {} => return s.to_owned() }
-    let path = s.skip_bytes(at + 3, { c => c != '/' && c != '?' })
-    let server = std.text.ascii_lower_str(s[..path].clone())
-    if path == s.len() { "$server/" } else { "$server${s[path..]}" }
+@derive(Copy) struct Browser { made: win.Strong<win.ICoreWebView2Environment>, waiting: win.List<Ear> }
+const BROWSER: win.Fixed<Browser> = win.fixed("host.win.media.use.web.browser")
+const NO_BROWSER: win.ICoreWebView2Environment = win.ICoreWebView2Environment { raw: 0 }
+
+/// Tells `begun` once there is a browser, or why there is none; at once when there is one already.
+fn browse(e: Ear) needs { host.win.All, std.Unsafe } {
+    let b = BROWSER.get()
+    if !b.made.empty() { begun(e, win.S_OK, b.made.get()); return }
+    BROWSER.edit({ mut b => b.waiting.push(e) })
+    if BROWSER.get().waiting.len() > 1 { return }
+    let then: win.Own<win.ICoreWebView2CreateCoreWebView2EnvironmentCompletedHandler> = answers(e)
+    defer then.release()
+    let hr = win.CreateCoreWebView2EnvironmentWithOptions(win.no_text(), win.w("${host.data_folder()}\\WebView2"), win.ICoreWebView2EnvironmentOptions { raw: 0 }, then.it())
+    if hr < 0 { host.later(hr, { hr => none_came(hr) }) }
+}
+fn none_came(hr: i32) needs { host.win.All, std.Unsafe } { let _ = came(hr, NO_BROWSER) }
+fn came(hr: i32, e: win.ICoreWebView2Environment) -> i32 needs { host.win.All, std.Unsafe } {
+    let all = listed(BROWSER.get().waiting)
+    BROWSER.edit({ mut b => b.made = win.strong(if hr >= 0 { e } else { NO_BROWSER }); b.waiting = win.List.new() })
+    for one in all { begun(one, hr, e) }
+    win.S_OK
+}
+/// The folder WebView2 would save files in, which stays empty: a name in it is never taken, so it is the server's own.
+fn empty_folder() -> str needs { host.win.All, std.Unsafe } {
+    let folder = "${host.cache_folder()}\\downloads"
+    if win.first("host.win.media.use.web.downloads") { let _ = host.C.VeinMakeFolder(host.of(folder)) }
+    folder
 }
 
-/// The address as the app knows it: `folder` is the `file:` address of what `FOLDER` stands for, "" for none.
-fn shown_as(uri: str, folder: str, html: str) -> str {
-    if uri.starts_with(FOLDER) && !folder.is_empty() { return "$folder${uri[FOLDER.len()..]}" }
-    // The address WebView2 makes up for a text it is given.
-    if uri.starts_with("data:text/html;charset=utf-8;base64,") && !html.is_empty() { return "about:blank" }
-    uri.clone()
+/// A page. It stays open for as long as the view or a download has the object.
+@derive(Copy) struct Page { composition: win.Strong<win.ICoreWebView2CompositionController>, controller: win.Strong<win.ICoreWebView2Controller>, web: win.Strong<win.ICoreWebView2> }
+const PAGE: win.Kind<Page> = win.kind("host.win.media.use.web.page")
+/// The parts of a view's page. Without one they are none, and calls of them do nothing.
+fn Web.its(s: Web) -> Page needs { host.win.All, std.Unsafe } { if s.page.empty() { win.get_at<Page>(0) } else { PAGE.state(s.page.get()) } }
+
+/// What a getter of WebView2 gives as text: `words({ mut to => a.get_Uri(mut to) })`.
+@inline fn words(get: (mut u64) -> i32) -> str needs { host.win.All, std.Unsafe } {
+    let at: u64 = 0
+    if get(mut at) < 0 { "" } else { win.taken(at) }
 }
-
-/// The file below its folder that an address at `FOLDER` asks for; "" for none. It may still lead out of the folder.
-fn file_at(uri: str) -> str {
-    if !uri.starts_with(FOLDER) { return "" }
-    let rest = uri[FOLDER.len()..]
-    let name = ""
-    std.enc.push_percent_decode_lossy(mut name, rest[..rest.find("?") ?? rest.len()])
-    name = name.replace("/", "\\")
-    name[..name.find("\0") ?? name.len()].clone()
+fn listed<T: std.Copy>(l: win.List<T>) -> Vec<T> needs { host.win.All, std.Unsafe } {
+    let all: Vec<T> = Vec.new()
+    for i in 0..l.len() { all.push(l.get(i)) }
+    all
 }
+fn yes(on: bool) -> i32 { if on { 1 } else { 0 } }
+fn Web.has(s: Web, flag: u32) -> i32 { yes(s.flags & flag != 0) }
 
-const TYPES: [(str, str); 27] = [
-    (".html", "text/html; charset=utf-8"), (".htm", "text/html; charset=utf-8"), (".css", "text/css"), (".js", "text/javascript")
-    (".mjs", "text/javascript"), (".json", "application/json"), (".svg", "image/svg+xml"), (".png", "image/png")
-    (".jpg", "image/jpeg"), (".jpeg", "image/jpeg"), (".gif", "image/gif"), (".webp", "image/webp"), (".avif", "image/avif")
-    (".ico", "image/x-icon"), (".woff", "font/woff"), (".woff2", "font/woff2"), (".ttf", "font/ttf"), (".otf", "font/otf")
-    (".wasm", "application/wasm"), (".mp4", "video/mp4"), (".webm", "video/webm"), (".mp3", "audio/mpeg"), (".m4a", "audio/mp4")
-    (".wav", "audio/wav"), (".pdf", "application/pdf"), (".txt", "text/plain; charset=utf-8"), (".xml", "text/xml")
-]
+// ---- The view
 
-/// What a file is, by its ending.
-fn type_of(file: str) -> str {
-    let end = file[file.rfind(".") ?? file.len()..]
-    for t in TYPES { if std.text.eq_ignore_ascii_case(t.0, end) { return t.1.clone() } }
-    "application/octet-stream"
+const NEW: u32 = 0
+const MAKING: u32 = 1
+const OPEN: u32 = 2
+const DEAD: u32 = 3
+
+/// What the app wants of a page that may not be there yet, with the numbers it says it by; `LOAD` is this view's own.
+@derive(Copy) struct Step { what: u32, request: u32, text: win.Text, lines: win.Text }
+const LOAD: u32 = 0
+const AGAIN: u32 = 3
+const BACK: u32 = 4
+const FORWARD: u32 = 5
+const STOP: u32 = 6
+const RUN: u32 = 7
+const POST: u32 = 8
+const VISIT: u32 = 10
+
+@derive(Copy) struct Web {
+    // What the app said
+    key: win.Text, url: win.Text, html: win.Text, agent: win.Text, before: win.Text, after: win.Text, flags: u32, given: bool
+
+    life: u32, which: u32
+    made: win.Strong<win.ICoreWebView2Environment>, page: win.Strong<win.IUnknown>
+    queue: win.List<Step>
+    /// Scripts on their way into the page, and the number of the last one of the app's.
+    adding: u32, scripting: u32
+    bridged: bool, before_id: win.Text, usual_agent: win.Text
+    /// Whether the requests for pages are heard, and those at `FOLDER`.
+    hears_pages: bool, hears_folder: bool
+
+    // Where it is, and where it goes
+    /// What this view asked for, until it begins, and an address the app has allowed, until it begins.
+    own: host.win.media.use.web_going.Trip, passes: bool, pass: win.Text
+    current: u64, title: win.Text, at_now: win.Text, told: win.Text, progress: f32, loading: bool, stopped: bool
+    /// When a page last became a download.
+    brought_file: f64
+    asked: host.win.media.use.web_going.Asked, held: win.List<host.win.media.use.web_going.Held>
+    /// The address `html` is said to be at, and what `FOLDER` stands for.
+    html_at: win.Text, folder: win.Text
+    /// Scripts nobody has answered yet.
+    asking: win.List<u32>
+
+    // How it shows
+    outer: win.Strong<win.IDCompositionVisual>, inner: win.Strong<win.IDCompositionVisual>, fading: win.Strong<win.IDCompositionEffectGroup>, visuals_of: u32
+    place: host.Placement, known: bool, visible: bool, shown_dark: bool, bounds: win.RECT, raster: f32, inside: win.HWND
+    cursor: win.HCURSOR, keyboard: bool, dragged: win.Strong<win.IDataObject>
 }
+const WEB: win.Kind<Web> = win.kind("host.win.media.use.web")
+/// All there are.
+const ALL: win.Fixed<win.List<host.Ref>> = win.fixed("host.win.media.use.web.all")
 
-/// How a page the app wrote itself is shown: as a text without an address, at the address it is said to be at, or at
-/// `FOLDER`.
-@derive(Copy, Eq) enum Written { Text, Web, Folder }
+fn state(n: host.Node) -> Web needs { host.win.All, std.Unsafe } { WEB.state(n.calls()) }
 
-/// WebView2 takes no text longer than two megabytes. `scheme` is that of the address the app gave.
-fn written(scheme: str, size: u64) -> Written {
-    if scheme == "http" || scheme == "https" { .Web } else if scheme == "file" || size >= 1_500_000 { .Folder } else { .Text }
+fn fails(n: host.Node, why: str) needs { host.win.All, std.Unsafe } { n.emit_text(host.win.media.media.ON_MEDIA_FAIL, 0.0, why) }
+@derive(Copy) struct Word { view: host.Ref, text: win.Text }
+fn failed(w: Word) needs { host.win.All, std.Unsafe } { let n = w.view.get(); if !n.empty() { fails(n, w.text.get()) } }
+
+/// Takes a step now, or once the page is there and has its scripts.
+fn when_open(n: host.Node, step: Step) needs { host.win.All, std.Unsafe } {
+    let box = win.boxed(step)
+    defer box.release()
+    let s = state(n)
+    if s.life == OPEN && s.adding == 0 && s.queue.len() == 0 { take(n, step) } else { WEB.edit(n.calls(), { mut s => s.queue.push(step) }) }
 }
-
-/// What `FOLDER` stands for, and the page's own address there.
-@derive(Eq) struct Stands { folder: str, at: str }
-
-/// For a page said to be at `file`, whose `file:` address is `link`; "" for no file.
-fn stands(file: str, is_folder: bool, link: str) -> Stands {
-    let folder: view str = if is_folder { file } else { file[..file.len() - last_part(file).len()] }
-    Stands {
-        folder: folder[..folder.rskip_bytes(folder.len(), { c => c == '\\' })].clone()
-        at: if is_folder { FOLDER.clone() } else { "$FOLDER${link[link.rskip_bytes(link.len(), { c => c != '/' })..]}" }
+fn flush(view: host.Ref) needs { host.win.All, std.Unsafe } { while next(view.get()) { } }
+fn next(n: host.Node) -> bool needs { host.win.All, std.Unsafe } {
+    if n.empty() { return false }
+    let s = state(n)
+    if s.life != OPEN || s.adding != 0 || s.queue.len() == 0 { return false }
+    let step = win.boxed(s.queue.get(0))
+    defer step.release()
+    s.queue.remove(0)
+    take(n, win.unboxed<Step>(step.it()))
+    true
+}
+fn take(n: host.Node, step: Step) needs { host.win.All, std.Unsafe } {
+    let web = state(n).its().web.get()
+    match step.what {
+        LOAD => host.win.media.use.web_going.set_page(n)
+        AGAIN => { let _ = web.Reload() }
+        BACK => { let _ = web.GoBack() }
+        FORWARD => { let _ = web.GoForward() }
+        STOP => if web.raw != 0 {
+            WEB.edit(n.calls(), { mut s => s.stopped = true })
+            host.win.media.use.web_going.answer_asked(n, false)
+            let _ = web.Stop()
+        }
+        RUN => run(n, step.request, step.text.get())
+        POST => { let _ = web.ExecuteScript(win.w(step.text.get()), NO_ANSWER) }
+        _ => host.win.media.use.web_going.visit(n, step.text.get(), step.lines.get())
     }
 }
+const NO_ANSWER: win.ICoreWebView2ExecuteScriptCompletedHandler = win.ICoreWebView2ExecuteScriptCompletedHandler { raw: 0 }
 
-fn last_part(path: str) -> view str { path[path.rskip_bytes(path.len(), { c => c != '/' && c != '\\' })..] }
+// Making it
 
-/// The lines of a request for the headers the app gave, without those that are none or would bring others along.
-fn header_lines(headers: [str]) -> str {
-    let lines = ""
-    for h in headers {
-        let colon = h.find(":") catch { NotFound {} => continue }
-        if h.contains("\r") || h.contains("\n") { continue }
-        lines.push("${bare(h[..colon])}: ${bare(h[colon + 1..])}\r\n")
+fn args(n: host.Node, all: host.Reader) needs { host.win.All, std.Unsafe } {
+    let r = all
+    let (key, url, html, flags, agent, before, after) = (r.str(), r.str(), r.str(), r.u32(), win.kept(r.str()), r.str(), win.kept(r.str()))
+    let s = state(n)
+    host.win.media.media.keep(n, key, s.key.get())
+    let had = if s.given { s.flags } else { flags }
+    let other = !s.given || url != s.url.get() || html != s.html.get()
+    let fresh = before != s.before.get()
+    let (key, before) = (win.kept(key), win.kept(before))
+    WEB.edit(n.calls(), { mut s => s.key = key; s.flags = flags; s.agent = agent; s.after = after; s.before = before; s.given = true })
+    if !s.given { let me = n.keep(); ALL.edit({ mut all => all.push(me) }) }
+    if had & (W_SAVE | W_ASK) != 0 && flags & (W_SAVE | W_ASK) == 0 { host.win.media.use.web_files.cancel_all(n, host.win.media.use.web_files.DOWN_OFF) }
+    if s.life == OPEN { if fresh { scripts(n) }; settle(n) }
+    if other {
+        let (url, html) = (win.kept(url), win.kept(html))
+        WEB.edit(n.calls(), { mut s => s.url = url; s.html = html })
+        when_open(n, win.get_at<Step>(0))
     }
-    lines
+    if s.life != NEW { return }
+    WEB.edit(n.calls(), { mut s => s.life = MAKING })
+    // It has its window by then.
+    host.after_commit(n.keep(), { view => begin(view) })
+    host.C.VeinDropTakes(n, WEB.as(n.calls()))
 }
-fn bare(s: str) -> str { s.trim_bytes({ c => c == ' ' || c == '\t' }) }
-
-/// The number of the history's entry with this address that is nearest to where the page is, from what
-/// `Page.getNavigationHistory` answers.
-fn history_entry(answer: str, uri: str) -> Option<i32> {
-    let o = std.json.Value.parse(answer) catch { std.json.Bad { .. } => return .None }
-    let .Some(now) = number(o, "currentIndex") else { return .None }
-    let .Some(all) = o.get_view("entries") else { return .None }
-    let found: Option<i32> = .None
-    let best = std.i64.MAX
-    for i in 0..all.len() {
-        // What is not as it should be ends the search with what it has.
-        let .Some(one) = all.at_view(i) else { break }
-        if !one.is_object() { break }
-        let far = i.to_i64() - now.to_i64()
-        if far == 0 { continue }
-        let .Some(url) = one.get_view("url") else { break }
-        let .Some(url) = url.as_str_view() else { break }
-        if far < 0 { far = -far }
-        if url != uri || far >= best { continue }
-        let .Some(id) = number(one, "id") else { break }
-        best = far
-        found = .Some(id)
+fn begin(view: host.Ref) needs { host.win.All, std.Unsafe } { let n = view.get(); if !n.empty() { start(n) } }
+fn start(n: host.Node) needs { host.win.All, std.Unsafe } {
+    WEB.edit(n.calls(), { mut s => s.life = MAKING; s.which += 1 })
+    browse(ear(n))
+}
+fn begun(e: Ear, hr: i32, made: win.ICoreWebView2Environment) needs { host.win.All, std.Unsafe } {
+    let n = e.node()
+    if n.empty() { return }
+    if hr >= 0 { make(n, made); return }
+    WEB.edit(n.calls(), { mut s => s.life = DEAD })
+    fails(n, if hr == win.hresult(win.ERROR_FILE_NOT_FOUND) { "web pages need Microsoft's WebView2 Runtime, which is not installed" } else { "no web pages: ${host.win.media.media.said(hr)}" })
+}
+fn make(n: host.Node, made: win.ICoreWebView2Environment) needs { host.win.All, std.Unsafe } {
+    let w = n.window()
+    if w.empty() { w = host.front() }
+    let inside = if w.empty() { win.HWND { raw: 0 } } else { w.hwnd() }
+    WEB.edit(n.calls(), { mut s => s.made = win.strong(made); s.inside = inside })
+    let then: win.Own<win.ICoreWebView2CreateCoreWebView2CompositionControllerCompletedHandler> = answers(ear(n))
+    defer then.release()
+    let hr = if state(n).flags & W_INCOGNITO != 0 { make_private(made, inside, then.it()) } else {
+        let able: win.Own<win.ICoreWebView2Environment3> = win.query(made)
+        defer able.release()
+        if able.empty() { win.E_NOINTERFACE } else { able.it().CreateCoreWebView2CompositionController(inside, then.it()) }
     }
-    if found is .Some(id) && id < 0 { .None } else { found }
+    if hr < 0 { no_page(n, hr) }
 }
-fn number(o: std.json.Value, name: str) -> Option<i32> {
-    let .Some(v) = o.get_view(name) else { return .None }
-    let .Some(n) = v.as_f64() else { return .None }
-    .Some(n.to_i32_sat())
+/// One that cannot be private does not open instead.
+fn make_private(made: win.ICoreWebView2Environment, inside: win.HWND, then: win.ICoreWebView2CreateCoreWebView2CompositionControllerCompletedHandler) -> i32 needs { host.win.All, std.Unsafe } {
+    let able: win.Own<win.ICoreWebView2Environment10> = win.query(made)
+    defer able.release()
+    if able.empty() { return win.E_NOINTERFACE }
+    let how = win.none<win.ICoreWebView2ControllerOptions>()
+    defer how.release()
+    let hr = able.it().CreateCoreWebView2ControllerOptions(mut how)
+    if hr >= 0 { hr = how.it().put_IsInPrivateModeEnabled(1) }
+    if hr >= 0 { hr = able.it().CreateCoreWebView2CompositionControllerWithOptions(inside, how.it(), then) }
+    hr
 }
+fn no_page(n: host.Node, hr: i32) needs { host.win.All, std.Unsafe } {
+    WEB.edit(n.calls(), { mut s => s.life = DEAD })
+    fails(n, "no web page: ${host.win.media.media.said(hr)}")
+}
+fn opened(n: host.Node, hr: i32, c: win.ICoreWebView2CompositionController) -> i32 needs { host.win.All, std.Unsafe } {
+    if n.empty() { return win.S_OK }
+    if hr < 0 || c.raw == 0 { no_page(n, hr); return win.S_OK }
+    let page: win.Own<win.IUnknown> = PAGE.make()
+    defer page.release()
+    let controller: win.Own<win.ICoreWebView2Controller> = win.query(c)
+    defer controller.release()
+    let web = win.none<win.ICoreWebView2>()
+    defer web.release()
+    let hr = if controller.empty() { win.E_NOINTERFACE } else { controller.it().get_CoreWebView2(mut web) }
+    PAGE.edit(page.it(), { mut p => p.composition = win.strong(c); p.controller = win.strong(controller.it()); p.web = win.strong(web.it()) })
+    if hr < 0 { no_page(n, hr); return win.S_OK }
+    WEB.edit(n.calls(), { mut s =>
+        s.page = win.strong(page.it()); s.life = OPEN; s.visuals_of = 0; s.raster = 0.0; s.bounds = win.RECT {}; s.visible = false
+        s.hears_pages = false; s.hears_folder = false; s.bridged = false; s.before_id = win.kept(""); s.adding = 0
+    })
+    let third: win.Own<win.ICoreWebView2Controller3> = win.query(controller.it())
+    defer third.release()
+    let _ = third.it().put_ShouldDetectMonitorScaleChanges(0) // `put` says it
+    let _ = controller.it().put_IsVisible(0)
+    let usual = win.kept(usual_agent(web.it()))
+    WEB.edit(n.calls(), { mut s => s.usual_agent = usual })
+    settle(n)
+    colors(n)
+    listen(n)
+    host.win.media.use.web_input.listen(n)
+    scripts(n)
+    n.redraw()
+    if state(n).known { put(n) }
+    let (w, view) = (n.window(), n.keep())
+    if !w.empty() && w.focused() == n && w.active() { host.win.media.use.web_input.focus(n, true, host.TOLD) }
+    flush(view)
+    win.S_OK
+}
+fn usual_agent(web: win.ICoreWebView2) -> str needs { host.win.All, std.Unsafe } {
+    let on = win.none<win.ICoreWebView2Settings>()
+    defer on.release()
+    let _ = web.get_Settings(mut on)
+    let two: win.Own<win.ICoreWebView2Settings2> = win.query(on.it())
+    defer two.release()
+    words({ mut to => two.it().get_UserAgent(mut to) })
+}
+/// What can change while a page shows. An older WebView2 lacks some of it.
+fn settle(n: host.Node) needs { host.win.All, std.Unsafe } {
+    let s = state(n)
+    let on = win.none<win.ICoreWebView2Settings>()
+    defer on.release()
+    let _ = s.its().web.get().get_Settings(mut on)
+    let _ = on.it().put_IsScriptEnabled(s.has(W_SCRIPTS))
+    let _ = on.it().put_IsStatusBarEnabled(0)
+    let _ = on.it().put_AreDevToolsEnabled(yes(host.C.VeinDeveloping()))
+    let _ = on.it().put_IsZoomControlEnabled(s.has(W_ZOOM))
+    let _ = on.it().put_IsBuiltInErrorPageEnabled(0)
+    let _ = on.it().put_AreHostObjectsAllowed(0)
+    let two: win.Own<win.ICoreWebView2Settings2> = win.query(on.it())
+    defer two.release()
+    let _ = two.it().put_UserAgent(win.w(if s.agent.empty() { s.usual_agent.get() } else { s.agent.get() }))
+    let three: win.Own<win.ICoreWebView2Settings3> = win.query(on.it())
+    defer three.release()
+    let _ = three.it().put_AreBrowserAcceleratorKeysEnabled(0) // Ctrl+F and F5 are the app's
+    let four: win.Own<win.ICoreWebView2Settings4> = win.query(on.it())
+    defer four.release()
+    let _ = four.it().put_IsPasswordAutosaveEnabled(0)
+    let _ = four.it().put_IsGeneralAutofillEnabled(0)
+    let five: win.Own<win.ICoreWebView2Settings5> = win.query(on.it())
+    defer five.release()
+    let _ = five.it().put_IsPinchZoomEnabled(s.has(W_ZOOM))
+    let six: win.Own<win.ICoreWebView2Settings6> = win.query(on.it())
+    defer six.release()
+    let _ = six.it().put_IsSwipeNavigationEnabled(s.has(W_SWIPES))
+}
+/// Pages that know the dark show it when the app does.
+fn colors(n: host.Node) needs { host.win.All, std.Unsafe } {
+    let dark = host.C.VeinDark()
+    WEB.edit(n.calls(), { mut s => s.shown_dark = dark })
+    let able: win.Own<win.ICoreWebView2_13> = win.query(state(n).its().web.get())
+    defer able.release()
+    let profile = win.none<win.ICoreWebView2Profile>()
+    defer profile.release()
+    if able.it().get_Profile(mut profile) < 0 { return }
+    let _ = profile.it().put_PreferredColorScheme(if dark { win.COREWEBVIEW2_PREFERRED_COLOR_SCHEME_DARK } else { win.COREWEBVIEW2_PREFERRED_COLOR_SCHEME_LIGHT })
+    let _ = profile.it().put_DefaultDownloadFolderPath(win.w(empty_folder()))
+}
+fn recolor(view: host.Ref) needs { host.win.All, std.Unsafe } { let n = view.get(); if !n.empty() { colors(n) } }
+fn draw(me: host.NodeCalls, n: host.Node) needs { host.win.All, std.Unsafe } {
+    if WEB.state(me).shown_dark != host.C.VeinDark() { host.later(n.keep(), { view => recolor(view) }) }
+}
+
+/// The bridge in every frame, and the app's own script in the page itself. The one for after it loaded runs in `written_down`.
+fn scripts(n: host.Node) needs { host.win.All, std.Unsafe } {
+    let s = state(n)
+    let (id, before) = (s.before_id.get(), s.before.get())
+    WEB.edit(n.calls(), { mut s => s.scripting += 1; s.before_id = win.kept("") })
+    if !s.bridged { WEB.edit(n.calls(), { mut s => s.bridged = true }); add_script(n, BRIDGE, false) }
+    if !id.is_empty() { let _ = s.its().web.get().RemoveScriptToExecuteOnDocumentCreated(win.w(id)) }
+    if !before.is_empty() { add_script(n, "if(window===window.top){\n$before\n}", true) }
+}
+/// Puts a script into the page: the bridge, or with `apps` the app's own.
+fn add_script(n: host.Node, text: str, apps: bool) needs { host.win.All, std.Unsafe } {
+    WEB.edit(n.calls(), { mut s => s.adding += 1 })
+    let e = ear(n)
+    e.other = apps
+    e.number = state(n).scripting
+    let then: win.Own<win.ICoreWebView2AddScriptToExecuteOnDocumentCreatedCompletedHandler> = answers(e)
+    defer then.release()
+    if state(n).its().web.get().AddScriptToExecuteOnDocumentCreated(win.w(text), then.it()) < 0 { WEB.edit(n.calls(), { mut s => s.adding -= 1 }) }
+}
+fn added(e: Ear, id: str) -> i32 needs { host.win.All, std.Unsafe } {
+    let n = e.node()
+    if n.empty() { return win.S_OK }
+    WEB.edit(n.calls(), { mut s => s.adding -= 1 })
+    if e.other && !id.is_empty() {
+        let s = state(n)
+        // Another one took its place meanwhile.
+        if e.number != s.scripting { let _ = s.its().web.get().RemoveScriptToExecuteOnDocumentCreated(win.w(id)) }
+        else { let got = win.kept(id); WEB.edit(n.calls(), { mut s => s.before_id = got }) }
+    }
+    flush(e.view)
+    win.S_OK
+}
+
+/// The page goes; what is still written goes on until it has stopped.
+fn close(n: host.Node) needs { host.win.All, std.Unsafe } {
+    let page = win.own(state(n).page.get())
+    defer page.release()
+    WEB.edit(n.calls(), { mut s =>
+        s.which += 1; s.held = win.List.new(); s.adding = 0; s.loading = false; s.keyboard = false; s.cursor = win.HCURSOR { raw: 0 }
+        s.dragged = win.strong(win.IDataObject { raw: 0 }); s.page = win.strong(win.IUnknown { raw: 0 })
+        s.outer = win.strong(NO_VISUAL); s.inner = win.strong(NO_VISUAL)
+    })
+    if page.empty() { return }
+    let its = PAGE.state(page.it())
+    let _ = its.controller.get().put_IsVisible(0)
+    let _ = its.composition.get().put_RootVisualTarget(win.IUnknown { raw: 0 })
+    // Never from within one of its own events.
+    host.later(win.strong(page.it()), { _ => () })
+}
+fn closed(page: win.IUnknown) needs { host.win.All, std.Unsafe } { let _ = PAGE.state(page).controller.get().Close() }
+fn gone(n: host.Node) needs { host.win.All, std.Unsafe } {
+    host.win.media.use.web_going.answer_asked(n, false)
+    host.win.media.use.web_files.cancel_all(n, host.win.media.use.web_files.DOWN_OFF)
+    let (s, w) = (state(n), n.window())
+    let h = if w.empty() { win.HWND { raw: 0 } } else { w.hwnd() }
+    close(n)
+    WEB.edit(n.calls(), { mut s => s.life = DEAD; s.queue = win.List.new() })
+    if s.keyboard && h.raw != 0 && win.GetForegroundWindow() == win.GetAncestor(h, win.GA_ROOT) { let _ = win.SetFocus(h) }
+    host.win.media.media.lose(n, s.key.get())
+    let me = n.id()
+    if ALL.get().find({ one => one.id == me }) is .Some(i) { ALL.get().remove(i) }
+    for request in unanswered(n) { host.reply(request, host.win.media.media.CANCELLED, []) }
+}
+/// The scripts that wait for an answer, which is the caller's to give now.
+fn unanswered(n: host.Node) -> Vec<u32> needs { host.win.All, std.Unsafe } {
+    let all = listed(state(n).asking)
+    WEB.edit(n.calls(), { mut s => s.asking = win.List.new() })
+    all
+}
+
+// What it says
+
+fn listen(n: host.Node) needs { host.win.All, std.Unsafe } {
+    let web = state(n).its().web.get()
+    let t = win.EventRegistrationToken {}
+    let (e, frames) = (ear(n), ear(n))
+    frames.other = true
+    let all: win.Own<win.ICoreWebView2NavigationStartingEventHandler> = HEARS.make()
+    defer all.release()
+    let in_frames: win.Own<win.ICoreWebView2NavigationStartingEventHandler> = HEARS.make()
+    defer in_frames.release()
+    let me = all.it()
+    HEARS.edit(me, { mut s => s = e })
+    HEARS.edit(in_frames.it(), { mut s => s = frames })
+    let _ = web.add_NavigationStarting(me, mut t)
+    let _ = web.add_FrameNavigationStarting(in_frames.it(), mut t)
+    let _ = web.add_NavigationCompleted(HEARS.as(me), mut t)
+    let _ = web.add_ContentLoading(HEARS.as(me), mut t)
+    let _ = web.add_SourceChanged(HEARS.as(me), mut t)
+    let _ = web.add_HistoryChanged(HEARS.as(me), mut t)
+    let _ = web.add_DocumentTitleChanged(HEARS.as(me), mut t)
+    let _ = web.add_WebMessageReceived(HEARS.as(me), mut t)
+    let _ = web.add_WebResourceRequested(HEARS.as(me), mut t)
+    let _ = web.add_NewWindowRequested(HEARS.as(me), mut t)
+    let _ = web.add_ProcessFailed(HEARS.as(me), mut t)
+    let two: win.Own<win.ICoreWebView2_2> = win.query(web)
+    defer two.release()
+    let _ = two.it().add_DOMContentLoaded(HEARS.as(me), mut t)
+    let four: win.Own<win.ICoreWebView2_4> = win.query(web)
+    defer four.release()
+    let _ = four.it().add_FrameCreated(HEARS.as(me), mut t)
+    let _ = four.it().add_DownloadStarting(HEARS.as(me), mut t)
+}
+/// What a frame says comes from itself, and so does the news of one in it: `me` hears them too.
+fn framed(n: host.Node, a: win.ICoreWebView2FrameCreatedEventArgs, me: win.ICoreWebView2FrameWebMessageReceivedEventHandler) -> i32 needs { host.win.All, std.Unsafe } {
+    if n.empty() { return win.S_OK }
+    let t = win.EventRegistrationToken {}
+    let frame = win.none<win.ICoreWebView2Frame>()
+    defer frame.release()
+    let _ = a.get_Frame(mut frame)
+    let says: win.Own<win.ICoreWebView2Frame2> = win.query(frame.it())
+    defer says.release()
+    let _ = says.it().add_WebMessageReceived(me, mut t)
+    let holds: win.Own<win.ICoreWebView2Frame7> = win.query(frame.it())
+    defer holds.release()
+    let _ = holds.it().add_FrameCreated(HEARS.as(me), mut t)
+    win.S_OK
+}
+fn said(n: host.Node, a: win.ICoreWebView2WebMessageReceivedEventArgs) -> i32 needs { host.win.All, std.Unsafe } {
+    if n.empty() { return win.S_OK }
+    let at: u64 = 0
+    if a.TryGetWebMessageAsString(mut at) < 0 && a.get_WebMessageAsJson(mut at) < 0 { return win.S_OK }
+    n.emit_text(host.win.media.media.ON_WEB_MESSAGE, 0.0, win.taken(at))
+    win.S_OK
+}
+fn content_loading(n: host.Node, a: win.ICoreWebView2ContentLoadingEventArgs) -> i32 needs { host.win.All, std.Unsafe } {
+    if n.empty() { return win.S_OK }
+    let id: u64 = 0
+    let _ = a.get_NavigationId(mut id)
+    // It was to wait for an answer, and came by a way that nobody could stop it on.
+    if state(n).held.find({ h => h.id == id }) is .Some(_) {
+        let _ = state(n).its().web.get().Stop()
+        host.win.media.use.web_going.navigate(n, "about:blank")
+        return win.S_OK
+    }
+    come_to(n, 0.5)
+}
+/// Its elements are there, not yet its pictures.
+fn written_down(n: host.Node) -> i32 needs { host.win.All, std.Unsafe } {
+    if n.empty() { return win.S_OK }
+    let s = state(n)
+    if !s.after.empty() { let _ = s.its().web.get().ExecuteScript(win.w(s.after.get()), NO_ANSWER) }
+    come_to(n, 0.8)
+}
+fn come_to(n: host.Node, progress: f32) -> i32 needs { host.win.All, std.Unsafe } {
+    WEB.edit(n.calls(), { mut s => if s.progress < progress { s.progress = progress } })
+    changed(n)
+}
+fn changed(n: host.Node) -> i32 needs { host.win.All, std.Unsafe } { if !n.empty() { tell_state(n) }; win.S_OK }
+fn retitled(n: host.Node) -> i32 needs { host.win.All, std.Unsafe } {
+    let view = n.keep()
+    let _ = changed(n)
+    let n = view.get()
+    if !n.empty() { host.C.VeinCtlChanged(n) }
+    win.S_OK
+}
+/// A page's new window opens here.
+fn new_window(n: host.Node, a: win.ICoreWebView2NewWindowRequestedEventArgs) -> i32 needs { host.win.All, std.Unsafe } {
+    let _ = a.put_Handled(1)
+    if n.empty() { return win.S_OK }
+    let to = words({ mut to => a.get_Uri(mut to) })
+    if !to.is_empty() && to != "about:blank" { host.later(Word { view: n.keep(), text: win.kept(to) }, { w => move_on(w) }) }
+    win.S_OK
+}
+fn move_on(w: Word) needs { host.win.All, std.Unsafe } {
+    let n = w.view.get()
+    if !n.empty() { let _ = state(n).its().web.get().Navigate(win.w(w.text.get())) }
+}
+fn ended_process(n: host.Node, a: win.ICoreWebView2ProcessFailedEventArgs) -> i32 needs { host.win.All, std.Unsafe } {
+    let kind: u32 = 0
+    if n.empty() || a.get_ProcessFailedKind(mut kind) < 0 { return win.S_OK }
+    let whole = kind == win.COREWEBVIEW2_PROCESS_FAILED_KIND_BROWSER_PROCESS_EXITED
+    // The others start again by themselves.
+    if !whole && kind != win.COREWEBVIEW2_PROCESS_FAILED_KIND_RENDER_PROCESS_EXITED { return win.S_OK }
+    WEB.edit(n.calls(), { mut s => s.loading = false })
+    let view = n.keep()
+    if whole {
+        // Nothing of it can be used again.
+        BROWSER.edit({ mut b => b.made = win.strong(NO_BROWSER) })
+        host.win.media.use.web_going.answer_asked(n, false)
+        let lost = unanswered(n)
+        close(n)
+        WEB.edit(n.calls(), { mut s => s.life = DEAD })
+        n.redraw()
+        for request in lost { host.reply(request, host.win.media.media.FAILED, host.of("the page's process ended")) }
+    }
+    let n = view.get()
+    if !n.empty() { n.emit(host.win.media.media.ON_WEB_GONE, 0.0, []) }
+    win.S_OK
+}
+
+/// The app hears where the page is, unless that is what it heard last. This comes last in a function.
+fn tell_state(n: host.Node) needs { host.win.All, std.Unsafe } {
+    let s = state(n)
+    if s.page.empty() { return }
+    let web = s.its().web.get()
+    let (back, forward) = (0i32, 0i32)
+    let _ = web.get_CanGoBack(mut back)
+    let _ = web.get_CanGoForward(mut forward)
+    let title = words({ mut to => web.get_DocumentTitle(mut to) })
+    let at = host.win.media.use.web_going.shown(n, words({ mut to => web.get_Source(mut to) }))
+    let b = host.bytes()
+    b.u32((if s.loading { 1u32 } else { 0 }) | (if back != 0 { 2 } else { 0 }) | (if forward != 0 { 4 } else { 0 }))
+    b.str(at)
+    b.str(title)
+    let all = b.all().to_vec()
+    b.f32(s.progress)
+    let same = s.told.bytes() == b.all().to_vec()
+    let (title, at, told) = (win.kept(title), win.kept(at), win.kept_bytes(b.all()))
+    WEB.edit(n.calls(), { mut s => s.title = title; s.at_now = at; s.told = told })
+    if !same { n.emit(host.win.media.media.ON_WEB_STATE, s.progress, all[..]) }
+}
+
+// What the app asks
 
 /// Text as JavaScript writes it, which is JSON too.
 fn quoted(s: str) -> str {
@@ -157,204 +566,219 @@ fn quoted(s: str) -> str {
     all
 }
 
-// Going somewhere
-
-/// COREWEBVIEW2_NAVIGATION_KIND
-const GOES_RELOAD: u32 = 0
-const GOES_HISTORY: u32 = 1
-const GOES_NEW: u32 = 2
-
-/// The page is about to go to an address.
-@derive(Copy) struct Start {
-    flags: u32, kind: u32, redirected: bool
-    /// The user did it, on the page.
-    user: bool
-    /// This view asked for it, and it has not begun yet.
-    own: bool
-    /// The app has allowed this address.
-    passes: bool
-    /// Something goes along with it, a form's: it has a `Content-Type`.
-    sends: bool
-}
-/// It begins, it waits at its request, or it is cancelled and goes once that is allowed. `how` is as ON_WEB_ASK has it: 1 for
-/// the page itself, not a frame in it, 2 for what the user chose there.
-@derive(Copy, Eq) enum Goes { Begin, Hold { how: u32 }, Ask { how: u32 } }
-
-/// With `W_DECIDE` the app is asked first. What is sent along with a form would be lost by cancelling, so such a one goes on
-/// and waits at its request.
-fn Start.goes(s: Start, uri: str) -> Goes {
-    if s.flags & W_DECIDE == 0 || s.passes { return .Begin }
-    // Where a server leads to is not what was asked for.
-    let mine = s.own && !s.redirected
-    let how: u32 = if s.kind == GOES_NEW && s.user && !mine { 3 } else { 1 }
-    if s.sends && !mine && uri.starts_with("http") { .Hold(how) } else { .Ask(how) }
-}
-/// Whether a frame that goes somewhere waits at its request, and `how`. What comes from no server, the page has made itself.
-fn frame_holds(flags: u32, user: bool, uri: str) -> Option<u32> {
-    if flags & W_DECIDE == 0 || !uri.starts_with("http") { .None } else { .Some(if user { 2 } else { 0 }) }
-}
-
-/// COREWEBVIEW2_WEB_ERROR_STATUS
-const WRONG_UNKNOWN: u32 = 0
-const WRONG_ABORTED: u32 = 9
-const WRONG_CANCELLED: u32 = 14
-const WRONG: [str; 19] = [
-    "the page could not be loaded", "the certificate is for another server", "the certificate has expired"
-    "the certificate of this computer has errors", "the certificate was revoked", "the certificate is not valid"
-    "the server cannot be reached", "the server took too long", "the server's answer is not valid"
-    "the connection was broken off", "the connection was reset", "there is no internet connection"
-    "the server cannot be connected to", "there is no server with this name", "", "the server led to a place that is none"
-    "the page could not be loaded", "the server wants to know who asks", "the proxy wants to know who asks"
-]
-/// None for what is no failure: the page went elsewhere before it was there.
-fn wrong(status: u32) -> Option<str> {
-    if status == WRONG_CANCELLED { .None } else { .Some(WRONG[if status.to_u64() < WRONG.len() { status.to_u64() } else { 0 }].clone()) }
-}
-
-/// How going somewhere ended.
-@derive(Eq) enum Ended { Loaded, Failed { why: str }, Elsewhere
-    /// Broken off, or the page became a file, which may be known only later.
-    Broken
-}
-fn ended(good: bool, status: u32, http: i32) -> Ended {
-    // The page a server sends to say that there is none is one too.
-    if good || (status == WRONG_UNKNOWN && http >= 400) { return .Loaded }
-    if status == WRONG_ABORTED { return .Broken }
-    if wrong(status) is .Some(why) { .Failed(why) } else { .Elsewhere }
-}
-
-// Files
-
-/// COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON
-const STOPPED_SHORT: u32 = 10
-const STOPPED_CHANGED: u32 = 11
-const STOPPED_NO_RANGE: u32 = 18
-const STOPPED_PAUSED: u32 = 28
-const STOPPED: [str; 30] = [
-    "the download was interrupted", "the file could not be written", "access to the file was denied", "the disk is full"
-    "the file's name is too long", "the file is too large", "the file was found to be harmful", "the file is in use"
-    "a rule of this computer blocks the file", "the file failed a security check", "the file was too short"
-    "the file is not what the server promised", "the network failed", "the server took too long"
-    "the internet connection was lost", "the server is down", "the request was not valid", "the server failed"
-    "the server cannot go on with the file", "the server sent something else", "the server wants to know who asks"
-    "the server's certificate is not good", "the server refused", "the server gave an answer nobody expected"
-    "the file has another length than the server said", "the server led to another one", "the download was cancelled"
-    "the app is ending", "the download was paused", "the browser process ended"
-]
-fn why_stopped(reason: u32) -> str { STOPPED[if reason.to_u64() < STOPPED.len() { reason.to_u64() } else { 0 }].clone() }
-
-/// Whether a download is cancelled at once: WebView2 goes on by itself after some, so nobody could tell when it is over.
-fn given_up(reason: u32) -> bool {
-    reason == STOPPED_NO_RANGE || reason == STOPPED_CHANGED || reason == STOPPED_SHORT || reason == STOPPED_PAUSED
-}
-
-const DEVICES: [str; 6] = ["CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$"]
-const PORTS: [str; 13] = ["0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "¹", "²", "³"]
-
-/// A device of Windows, which no file may be called, whatever its ending: `con`, `COM1.txt`.
-fn is_device(name: str) -> bool {
-    let stem = name[..name.find(".") ?? name.len()]
-    stem = stem[..stem.rskip_bytes(stem.len(), { c => c == ' ' })]
-    for d in DEVICES { if std.text.eq_ignore_ascii_case(stem, d) { return true } }
-    if stem.len() < 4 || !stem.is_char_boundary(3) { return false }
-    if !std.text.eq_ignore_ascii_case(stem[..3], "COM") && !std.text.eq_ignore_ascii_case(stem[..3], "LPT") { return false }
-    for p in PORTS { if stem[3..] == p { return true } }
-    false
-}
-
-/// The most bytes of a name, and of the ending that is kept when it is cut.
-const NAME: u64 = 200
-const ENDING: u64 = 100
-
-/// The last part of a name a server gave, without what could lead elsewhere, hide it or turn its letters around.
-fn safe_name(from: str) -> str {
-    let s = ""
-    for c in last_part(from).chars() { if stays(c) { s.push_scalar(c) } }
-    s = trimmed(s).to_owned()
-    if s.len() > NAME {
-        let dot = s.rfind(".") ?? s.len()
-        if s.len() - dot > ENDING { dot = s.len() }
-        let end = s[dot..]
-        s = "${trimmed(s[..s.floor_char_boundary(std.num.min(dot, NAME - end.len()))])}$end"
-    }
-    if is_device(s) { s = "_$s" }
-    if s.is_empty() { "download" } else { s }
-}
-
-/// Whether a character may be in a name: no control character, no mark for the direction of text, none Windows forbids.
-fn stays(c: u32) -> bool {
-    match c {
-        '<' | '>' | ':' | '"' | '|' | '?' | '*' => false
-        0x061c | 0x200e | 0x200f => false
-        _ => c >= ' ' && !(c >= 0x7f && c < 0xa0) && !(c >= 0x202a && c <= 0x202e) && !(c >= 0x2066 && c <= 0x206f)
-    }
-}
-
-/// Without dots and spaces at both ends.
-fn trimmed(s: str) -> view str {
-    let from = s.len()
-    let to: u64 = 0
-    let at: u64 = 0
-    while at < s.len() {
-        let d = std.text.decode_char(s, at)
-        if d.c != '.' && !is_space(d.c) {
-            if from == s.len() { from = at }
-            to = at + d.len
+fn act(n: host.Node, op: u32, all: host.Reader, request: u32) needs { host.win.All, std.Unsafe } {
+    let (r, s) = (all, state(n))
+    let step = win.get_at<Step>(0)
+    step.what = op
+    match op {
+        AGAIN => if s.life == DEAD { when_open(n, win.get_at<Step>(0)); start(n) } else { when_open(n, step) }
+        BACK | FORWARD | STOP => when_open(n, step)
+        RUN => {
+            let script = r.str()
+            if s.life == DEAD { host.reply(request, host.win.media.media.FAILED, host.of("the page is gone")); return }
+            if request != 0 { WEB.edit(n.calls(), { mut s => s.asking.push(request) }) }
+            step.request = request
+            step.text = win.kept(script)
+            when_open(n, step)
+            return
         }
-        at += d.len
+        POST => {
+            step.text = win.kept("window.dispatchEvent(new MessageEvent('message',{data:${quoted(r.str())}}))")
+            when_open(n, step)
+        }
+        9 => host.win.media.use.web_going.answer_asked(n, r.flag())
+        VISIT => {
+            step.text = win.kept(r.str())
+            step.lines = win.kept(host.win.media.use.web_going.header_lines(r.strs()[..]))
+            when_open(n, step)
+        }
+        12 => {
+            let (id, path, over) = (r.str(), r.str(), r.flag())
+            if host.win.media.use.web_files.save_to(n, id, path, over) is .Some(bad) { host.reply(request, bad.status, host.of(bad.why)); return }
+        }
+        13 => host.win.media.use.web_files.drop(n, r.str())
+        _ => ()
     }
-    if from < to { s[from..to] } else { "" }
+    host.reply(request, host.win.media.media.DONE, [])
 }
-
-/// What `iswspace` counts.
-fn is_space(c: u32) -> bool {
-    (c >= 9 && c <= 13) || c == ' ' || c == 0x85 || c == 0xa0 || c == 0x1680 || (c >= 0x2000 && c <= 0x200a) || c == 0x2028 || c == 0x2029
-        || c == 0x202f || c == 0x205f || c == 0x3000
+/// Answers a script, once.
+fn done(n: host.Node, request: u32, status: i32, text: str) needs { host.win.All, std.Unsafe } {
+    let all = state(n).asking
+    let .Some(i) = all.find({ one => one == request }) else { return }
+    all.remove(i)
+    host.reply(request, status, host.of(text))
 }
-
-// The pointer and the keyboard
-
-/// Phases of the pointer, as host.h has them.
-const P_DOWN: u32 = 1
-const P_MOVE: u32 = 2
-const P_UP: u32 = 4
-const P_CANCEL: u32 = 8
-const P_HOVER: u32 = 16
-const P_LEAVE: u32 = 64
-
-/// COREWEBVIEW2_MOUSE_EVENT_KIND, which has the numbers of Windows' messages. Each button has three: down, up, clicked twice.
-const MOUSE_MOVE: u32 = 0x200
-const MOUSE_LEFT: u32 = 0x201
-const MOUSE_LEAVE: u32 = 0x2a3
-
-/// What the page is told of the pointer; none for a wheel, which has two ways.
-fn mouse_kind(button: u32, phase: u32, clicks: u32) -> Option<u32> {
-    let down = MOUSE_LEFT + 3 * std.num.min(button, 2)
-    match phase {
-        P_DOWN => .Some(if clicks > 0 && clicks % 2 == 0 { down + 2 } else { down })
-        P_UP | P_CANCEL => .Some(down + 1)
-        P_MOVE | P_HOVER => .Some(MOUSE_MOVE)
-        P_LEAVE => .Some(MOUSE_LEAVE)
-        _ => .None
+fn no_answer(n: host.Node, request: u32, hr: i32) needs { host.win.All, std.Unsafe } { done(n, request, host.win.media.media.FAILED, host.win.media.media.said(hr)) }
+/// What a script answered, as JSON.
+fn run(n: host.Node, request: u32, script: str) needs { host.win.All, std.Unsafe } {
+    let s = state(n)
+    if s.page.empty() { done(n, request, host.win.media.media.FAILED, "the page is gone"); return }
+    let e = ear(n)
+    e.number = request
+    let able: win.Own<win.ICoreWebView2_21> = win.query(s.its().web.get())
+    defer able.release()
+    let hr = if !able.empty() {
+        let then: win.Own<win.ICoreWebView2ExecuteScriptWithResultCompletedHandler> = answers(e)
+        defer then.release()
+        able.it().ExecuteScriptWithResult(win.w(script), then.it())
+    } else {
+        // An older WebView2 does not tell a script that failed from one that answers nothing.
+        let then: win.Own<win.ICoreWebView2ExecuteScriptCompletedHandler> = answers(e)
+        defer then.release()
+        s.its().web.get().ExecuteScript(win.w(script), then.it())
     }
+    if hr < 0 { no_answer(n, request, hr) }
+}
+fn ran(e: Ear, hr: i32, r: win.ICoreWebView2ExecuteScriptResult) -> i32 needs { host.win.All, std.Unsafe } {
+    let n = e.node()
+    if n.empty() { return win.S_OK }
+    let good = 0i32
+    if hr < 0 || r.raw == 0 || r.get_Succeeded(mut good) < 0 { no_answer(n, e.number, if hr < 0 { hr } else { win.E_FAIL }); return win.S_OK }
+    if good != 0 {
+        let json = words({ mut to => r.get_ResultAsJson(mut to) })
+        done(n, e.number, host.win.media.media.DONE, if json.is_empty() { "null" } else { json })
+        return win.S_OK
+    }
+    let x = win.none<win.ICoreWebView2ScriptException>()
+    defer x.release()
+    let _ = r.get_Exception(mut x)
+    let why = words({ mut to => x.it().get_Message(mut to) })
+    if why.is_empty() { why = words({ mut to => x.it().get_Name(mut to) }) }
+    done(n, e.number, host.win.media.media.FAILED, if why.is_empty() { "the script failed" } else { why })
+    win.S_OK
+}
+fn ran_plainly(e: Ear, hr: i32, json: str) -> i32 needs { host.win.All, std.Unsafe } {
+    let n = e.node()
+    if n.empty() { return win.S_OK }
+    if hr < 0 { no_answer(n, e.number, hr) } else { done(n, e.number, host.win.media.media.DONE, if json.is_empty() { "null" } else { json }) }
+    win.S_OK
 }
 
-/// A way in pixels, in the finer units of a device: `device` and `display` are how long a side of it is in both.
-fn fine(way: i32, device: i32, display: i32) -> i32 {
-    let k: f32 = if display > 0 { device.to_f32() / display.to_f32() } else { 1.0 }
-    (way.to_f32() * k).to_i32_sat()
+// How it shows
+
+const NO_VISUAL: win.IDCompositionVisual = win.IDCompositionVisual { raw: 0 }
+
+fn visual(me: host.NodeCalls, n: host.Node) -> win.IDCompositionVisual needs { host.win.All, std.Unsafe } {
+    let (s, g) = (WEB.state(me), host.gfx())
+    if s.page.empty() { return NO_VISUAL }
+    if !s.outer.empty() && s.visuals_of == g.generation { return s.outer.get() }
+    WEB.edit(me, { mut s => s.outer = win.strong(NO_VISUAL); s.inner = win.strong(NO_VISUAL) })
+    let (outer, inner, fading) = (win.none<win.IDCompositionVisual>(), win.none<win.IDCompositionVisual>(), win.none<win.IDCompositionEffectGroup>())
+    defer outer.release()
+    defer inner.release()
+    defer fading.release()
+    if g.dcomp.CreateVisual(mut outer) < 0 || g.dcomp.CreateVisual(mut inner) < 0 || g.dcomp.CreateEffectGroup(mut fading) < 0
+        || outer.it().AddVisual(inner.it(), 1, NO_VISUAL) < 0 || s.its().composition.get().put_RootVisualTarget(win.IUnknown { raw: inner.it().raw }) < 0 { return NO_VISUAL }
+    let _ = outer.it().SetEffect(win.IDCompositionEffect { raw: fading.it().raw })
+    WEB.edit(me, { mut s => s.outer = win.strong(outer.it()); s.inner = win.strong(inner.it()); s.fading = win.strong(fading.it()); s.visuals_of = g.generation })
+    // Where the view stands is told once, and these may be others than those that heard it.
+    let w = n.window()
+    if !w.empty() && s.known { put_visuals(WEB.state(me), w.scale()) }
+    outer.it()
+}
+fn put_visuals(s: Web, dots: f32) needs { host.win.All, std.Unsafe } {
+    if s.outer.empty() { return }
+    let m = s.place.at
+    m.m11 /= dots; m.m12 /= dots; m.m21 /= dots; m.m22 /= dots
+    let _ = s.inner.get().SetTransform(m)
+    let _ = s.outer.get().SetClip(s.place.clip)
+    let _ = s.fading.get().SetOpacity(s.place.opacity)
+}
+fn placed(n: host.Node, p: host.Placement) needs { host.win.All, std.Unsafe } {
+    WEB.edit(n.calls(), { mut s => s.place = p; s.known = true })
+    put(n)
+}
+/// The page works in pixels: it is as large as the view is without a transform, and that turns and moves it.
+fn put(n: host.Node) needs { host.win.All, std.Unsafe } {
+    let (s, w) = (state(n), n.window())
+    if s.page.empty() { return }
+    let page = s.its().controller.get()
+    if !s.place.shown || w.empty() {
+        WEB.edit(n.calls(), { mut s => s.visible = false })
+        if s.visible { let _ = page.put_IsVisible(0) }
+        return
+    }
+    let (h, dots, p) = (w.hwnd(), w.scale(), s.place)
+    let (x, y) = (p.at.dx.round().to_f64(), p.at.dy.round().to_f64())
+    let r = win.RECT { left: x.to_i32_sat(), top: y.to_i32_sat(), right: (x + (p.bounds.w * dots).round().to_f64()).to_i32_sat(), bottom: (y + (p.bounds.h * dots).round().to_f64()).to_i32_sat() }
+    WEB.edit(n.calls(), { mut s => s.inside = h; s.raster = dots; s.bounds = r; s.visible = true })
+    if h != s.inside { let _ = page.put_ParentWindow(h) }
+    put_visuals(s, dots)
+    if s.raster != dots {
+        let able: win.Own<win.ICoreWebView2Controller3> = win.query(page)
+        defer able.release()
+        let _ = able.it().put_RasterizationScale(dots.to_f64())
+    }
+    if r != s.bounds { let _ = page.put_Bounds(r) }
+    if !s.visible { let _ = page.put_IsVisible(1) }
+}
+fn about(me: host.SpeaksCalls, part: u32, mut says: host.Says, texts: host.About) needs { host.win.All, std.Unsafe } {
+    if part != 0 { return }
+    says.role = host.R_DOCUMENT
+    texts.say(host.ABOUT_NAME, WEB.state(me).title.get())
 }
 
-const M_CTRL: u32 = 2
-const M_ALT: u32 = 4
-const KEY_ESCAPE: u32 = 0x1b
-const KEY_F1: u32 = 0x70
-const KEY_F24: u32 = 0x87
+pub fn load() needs { host.win.All, std.Unsafe } {
+    PAGE.begin()
+    let p: win.IUnknown = PAGE.face()
+    win.Basis.last(p.raw, { me => closed(win.IUnknown { raw: me }) })
+    PAGE.done()
 
-/// Whether a key is the page's alone, and no shortcut of the app hears of it.
-fn page_keeps(key: u32, mods: u32, right_alt: bool) -> bool {
-    // What the page needs itself to edit a text, and what writes a letter with the right Alt key.
-    if mods == M_CTRL && (key == 'A' || key == 'C' || key == 'V' || key == 'X' || key == 'Y' || key == 'Z') { return true }
-    if right_alt && mods & M_CTRL != 0 { return true }
-    mods & (M_CTRL | M_ALT) == 0 && !(key >= KEY_F1 && key <= KEY_F24) && key != KEY_ESCAPE
+    HEARS.begin()
+    win.ICoreWebView2NavigationStartingEventHandler_on.Invoke(HEARS.face(), { me, _, a => host.win.media.use.web_going.starts(HEARS.state(me), a) })
+    win.ICoreWebView2NavigationCompletedEventHandler_on.Invoke(HEARS.face(), { me, _, a => host.win.media.use.web_going.completed(heard(me), a) })
+    win.ICoreWebView2ContentLoadingEventHandler_on.Invoke(HEARS.face(), { me, _, a => content_loading(heard(me), a) })
+    win.ICoreWebView2SourceChangedEventHandler_on.Invoke(HEARS.face(), { me, _, _ => changed(heard(me)) })
+    win.ICoreWebView2HistoryChangedEventHandler_on.Invoke(HEARS.face(), { me, _, _ => changed(heard(me)) })
+    win.ICoreWebView2DocumentTitleChangedEventHandler_on.Invoke(HEARS.face(), { me, _, _ => retitled(heard(me)) })
+    win.ICoreWebView2WebMessageReceivedEventHandler_on.Invoke(HEARS.face(), { me, _, a => said(heard(me), a) })
+    win.ICoreWebView2FrameWebMessageReceivedEventHandler_on.Invoke(HEARS.face(), { me, _, a => said(heard(me), a) })
+    win.ICoreWebView2WebResourceRequestedEventHandler_on.Invoke(HEARS.face(), { me, _, a => host.win.media.use.web_going.requested(heard(me), a) })
+    win.ICoreWebView2NewWindowRequestedEventHandler_on.Invoke(HEARS.face(), { me, _, a => new_window(heard(me), a) })
+    win.ICoreWebView2ProcessFailedEventHandler_on.Invoke(HEARS.face(), { me, _, a => ended_process(heard(me), a) })
+    win.ICoreWebView2DOMContentLoadedEventHandler_on.Invoke(HEARS.face(), { me, _, _ => written_down(heard(me)) })
+    win.ICoreWebView2FrameCreatedEventHandler_on.Invoke(HEARS.face(), { me, _, a => framed(heard(me), a, HEARS.as(me)) })
+    win.ICoreWebView2FrameChildFrameCreatedEventHandler_on.Invoke(HEARS.face(), { me, _, a => framed(heard(me), a, HEARS.as(me)) })
+    win.ICoreWebView2DownloadStartingEventHandler_on.Invoke(HEARS.face(), { me, _, a => host.win.media.use.web_files.starting(heard(me), a) })
+    HEARS.done()
+
+    ANSWERS.begin()
+    win.ICoreWebView2CreateCoreWebView2EnvironmentCompletedHandler_on.Invoke(ANSWERS.face(), { _, hr, e => came(hr, e) })
+    win.ICoreWebView2CreateCoreWebView2CompositionControllerCompletedHandler_on.Invoke(ANSWERS.face(), { me, hr, c => opened(ANSWERS.state(me).node(), hr, c) })
+    win.ICoreWebView2AddScriptToExecuteOnDocumentCreatedCompletedHandler_on.Invoke(ANSWERS.face(), { me, _, id => added(ANSWERS.state(me), win.text(id)) })
+    win.ICoreWebView2CallDevToolsProtocolMethodCompletedHandler_on.Invoke(ANSWERS.face(), { me, hr, json => host.win.media.use.web_going.historied(ANSWERS.state(me), hr, win.text(json)) })
+    win.ICoreWebView2ExecuteScriptWithResultCompletedHandler_on.Invoke(ANSWERS.face(), { me, hr, r => ran(ANSWERS.state(me), hr, r) })
+    win.ICoreWebView2ExecuteScriptCompletedHandler_on.Invoke(ANSWERS.face(), { me, hr, json => ran_plainly(ANSWERS.state(me), hr, win.text(json)) })
+    ANSWERS.done()
+
+    WEB.begin()
+    let t: host.NodeCalls = WEB.face()
+    host.NodeCalls_on.args(t, { _, n, move r => args(n, r) })
+    host.NodeCalls_on.gone(t, { _, n => gone(n) })
+    host.NodeCalls_on.draw(t, { me, n, _ => draw(me, n) })
+    host.NodeCalls_on.visual(t, { me, n => visual(me, n) })
+    host.NodeCalls_on.placed(t, { _, n, p => placed(n, p) })
+    host.NodeCalls_on.hits(t, { me, n, move p => hits(me, n, p) })
+    host.NodeCalls_on.press(t, { _, n, p => host.win.media.use.web_input.press(n, p) })
+    host.NodeCalls_on.rolls(t, { _, _ => 3 }) // a finger WebView2 did not take
+    host.NodeCalls_on.systemCursor(t, { me, _, move _p => WEB.state(me).cursor })
+    host.NodeCalls_on.focusable(t, { _, _ => true })
+    host.NodeCalls_on.types(t, { _, _ => true })
+    host.NodeCalls_on.focus(t, { _, n, on, how => host.win.media.use.web_input.focus(n, on, how) })
+    win.like(t, host.plain())
+    let d: host.DoerCalls = WEB.face()
+    host.DoerCalls_on.act(d, { _, n, op, move r, request => act(n, op, r, request) })
+    let s: host.SpeaksCalls = WEB.face()
+    host.SpeaksCalls_on.axAbout(s, { me, _, part, mut says, texts => about(me, part, mut says, texts) })
+    win.like(s, host.C.VeinPlainSpeaks())
+    let drops: host.TakesCalls = WEB.face()
+    host.TakesCalls_on.over(drops, { _, n, move at, what, allowed, mods, _ => host.win.media.use.web_input.over(n, at, what, allowed, mods) })
+    host.TakesCalls_on.left(drops, { _, n => host.win.media.use.web_input.left(n) })
+    host.TakesCalls_on.dropped(drops, { _, n, move at, _, allowed, mods, _ => host.win.media.use.web_input.dropped(n, at, allowed, mods) })
+    WEB.done()
+    host.on_sized("web", { => host.made(WEB) }, { move _args, room => host.Size { w: room, h: 320.0 } })
+}
+fn hits(me: host.NodeCalls, n: host.Node, p: host.Point) -> bool needs { host.win.All, std.Unsafe } {
+    let r = n.frame()
+    (!WEB.state(me).page.empty() && p.x >= 0.0 && p.y >= 0.0 && p.x < r.w && p.y < r.h) || host.plain().hits(n, p)
 }
