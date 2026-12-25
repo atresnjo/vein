@@ -1,24 +1,14 @@
 #include "system.h"
-#include <bcrypt.h>
-#include <winhttp.h>
 #include <algorithm>
 #pragma comment(lib, "user32.lib")
 #pragma comment(lib, "ole32.lib")
 #pragma comment(lib, "advapi32.lib")
 #pragma comment(lib, "shell32.lib")
-#pragma comment(lib, "bcrypt.lib")
 
 namespace vein {
 
 namespace sys {
 
-const std::wstring &program() {
-    static const auto &path = *new std::wstring(filled([](wchar_t *room, DWORD size) {
-        DWORD n = GetModuleFileNameW(nullptr, room, size);
-        return n < size ? n : size * 2;
-    }));
-    return path;
-}
 const std::wstring &programFolder() { static const auto &path = *new std::wstring(folderOf(program())); return path; }
 
 // ---- Fields and words
@@ -49,13 +39,6 @@ std::string joined(const std::vector<std::string> &all, std::string_view between
     for (auto &one : all) { if (&one != &all.front()) s += between; s += one; }
     return s;
 }
-std::wstring uniqueName() {
-    uint8_t random[16];
-    BCryptGenRandom(nullptr, random, sizeof random, BCRYPT_USE_SYSTEM_PREFERRED_RNG);
-    std::wstring s;
-    for (uint8_t b : random) { s += L"0123456789abcdef"[b >> 4]; s += L"0123456789abcdef"[b & 15]; }
-    return s;
-}
 std::wstring filled(const std::function<DWORD(wchar_t *, DWORD)> &fill) {
     std::wstring s(MAX_PATH, 0);
     for (;;) {
@@ -67,31 +50,6 @@ std::wstring filled(const std::function<DWORD(wchar_t *, DWORD)> &fill) {
 
 // ---- Outcomes
 
-static int32_t outcome(DWORD e) {
-    switch (e) {
-        case ERROR_SUCCESS: return DONE;
-        case ERROR_FILE_NOT_FOUND: case ERROR_PATH_NOT_FOUND: case ERROR_INVALID_DRIVE: case ERROR_NOT_FOUND: case ERROR_NO_ASSOCIATION: return NOTHING;
-        case ERROR_CANCELLED: case ERROR_OPERATION_ABORTED: case ERROR_WINHTTP_OPERATION_CANCELLED: return CANCELLED;
-        case ERROR_ACCESS_DENIED: case ERROR_WRITE_PROTECT: case ERROR_PRIVILEGE_NOT_HELD: case ERROR_ELEVATION_REQUIRED: return DENIED;
-        case ERROR_NOT_SUPPORTED: case ERROR_CALL_NOT_IMPLEMENTED: return UNSUPPORTED;
-        case WSAENETDOWN: case WSAENETUNREACH: case ERROR_NETWORK_UNREACHABLE: return OFFLINE;
-        case ERROR_WINHTTP_TIMEOUT: case WSAETIMEDOUT: case ERROR_TIMEOUT: case ERROR_SEM_TIMEOUT: return TIMED_OUT;
-    }
-    return FAILED;
-}
-Failure failure(DWORD e) {
-    if (FAILED(HRESULT(e)) && HRESULT_FACILITY(e) == FACILITY_WIN32) e = HRESULT_CODE(e);
-    Failure f{outcome(e), {}};
-    if (!e) return f;
-    wchar_t *words = nullptr;
-    HMODULE http = e >= WINHTTP_ERROR_BASE && e <= WINHTTP_ERROR_LAST ? GetModuleHandleW(L"winhttp.dll") : nullptr;
-    DWORD n = FormatMessageW(FORMAT_MESSAGE_ALLOCATE_BUFFER | FORMAT_MESSAGE_IGNORE_INSERTS | (http ? FORMAT_MESSAGE_FROM_HMODULE : FORMAT_MESSAGE_FROM_SYSTEM),
-                             http, e, 0, reinterpret_cast<wchar_t *>(&words), 0, nullptr);
-    while (n && words[n - 1] <= ' ') n--;
-    f.words = n ? narrow({words, n}) : "Windows error " + std::to_string(e);
-    LocalFree(words);
-    return f;
-}
 void answer(uint32_t request, int32_t status, std::string body) {
     if (onMain()) reply(request, status, body);
     else post([=, body = std::move(body)] { reply(request, status, body); });
@@ -218,24 +176,6 @@ Stop claim(const char *name, std::function<void()> gone) {
     return [name = std::string(name), turn, gone = std::move(gone)] { afterCommit([=] { if (turns[name] == turn) gone(); }); };
 }
 
-namespace { struct Box { std::deque<std::string> waiting; std::set<uint32_t> listeners; }; }
-static auto &boxes() { static auto &all = *new std::map<std::string, Box>; return all; }
-void onMail(const char *name) {
-    Box &box = boxes()[name];
-    onSource(name, [&box](uint32_t slot, Reader) -> Stop {
-        box.listeners.insert(slot);
-        for (auto &d : std::exchange(box.waiting, {})) emit(slot, 0, 0, d);
-        return [&box, slot] { box.listeners.erase(slot); };
-    });
-}
-void mail(const char *name, std::string body) {
-    Box &box = boxes()[name];
-    if (!box.listeners.empty()) { auto all = box.listeners; for (uint32_t slot : all) emit(slot, 0, 0, body); return; }
-    if (box.waiting.size() == 16) box.waiting.pop_front();
-    box.waiting.push_back(std::move(body));
-}
-
-HWND owner() { Window *w = front(); return w && IsWindowVisible(w->hwnd()) ? w->hwnd() : nullptr; }
 
 }
 }
