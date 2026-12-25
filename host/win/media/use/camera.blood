@@ -1,0 +1,160 @@
+/// The camera's picture, photos from it and codes it sees: native/media.blood's `camera`, and `allow.camera`.
+namespace host.win.media.use.camera
+
+/// What a camera that Windows does not open is told with; other errors in Windows' own words.
+pub fn why(error: u32) -> Option<str> {
+    if error == ACCESS_DENIED { return .Some("the camera is not allowed") }
+    if error == INVALIDATED { return .Some("the camera went away") }
+    if error == LOCKED || error == PREEMPTED { return .Some("another app has the camera") }
+    .None
+}
+const ACCESS_DENIED: u32 = 0x8007_0005
+const INVALIDATED: u32 = 0xC00D_3EA2
+const PREEMPTED: u32 = 0xC00D_3EA3
+const LOCKED: u32 = 0xC00D_4E24
+
+/// How close the picture is: 1 to 16 times.
+pub fn zoomed(wanted: f32) -> f32 { if std.f32.is_finite(wanted) { std.f32.clamp(wanted, 1.0, 16.0) } else { 1.0 } }
+
+/// The height the picture has by itself.
+pub fn height(w: f32) -> f32 { std.f32.round(w * 4.0 / 3.0) }
+
+// ---- Which camera, and which way up
+
+/// Where a camera sits, as `Windows.Devices.Enumeration.Panel` counts.
+pub const UNKNOWN: i32 = 0
+pub const FRONT: i32 = 1
+pub const BACK: i32 = 2
+
+/// How well a camera fits; of equals the first is taken. One that does not say where it is counts before one that looks
+/// the other way.
+pub fn worth(panel: i32, front: bool, standard: bool) -> i32 {
+    let side: i32 = if panel == (if front { FRONT } else { BACK }) { 4 } else if panel == UNKNOWN { 2 } else { 0 }
+    if standard { side + 1 } else { side }
+}
+
+/// Whether a screen is a part of the computer, by its `DISPLAYCONFIG_VIDEO_OUTPUT_TECHNOLOGY`.
+pub fn inside(technology: u32) -> bool {
+    technology == INTERNAL || technology == LVDS || technology == DISPLAYPORT_EMBEDDED || technology == UDI_EMBEDDED
+}
+const LVDS: u32 = 6
+const DISPLAYPORT_EMBEDDED: u32 = 11
+const UDI_EMBEDDED: u32 = 13
+const INTERNAL: u32 = 0x8000_0000
+
+/// How far a screen is turned, in quarters clockwise, by its `DISPLAYCONFIG_ROTATION`: 1 is not at all.
+pub fn turned(rotation: u32) -> u32 { if rotation == 0 || rotation > 0x7FFF_FFFF { 0 } else { (rotation - 1) % 4 } }
+
+/// How often the picture has to be turned clockwise to stand upright on a `screen` turned that far, for a camera that is
+/// `built` in. A mirror turns the other way round.
+pub fn quarters(built: bool, back: bool, mirrored: bool, screen: u32) -> u32 {
+    if !built { 0 } else if back || mirrored { (4 - screen % 4) % 4 } else { screen % 4 }
+}
+
+/// What a video format is worth: the largest picture of up to 1920 by 1080 that moves well. `.None` is too large. The rate
+/// is `n / d` pictures a second.
+pub fn format(w: u32, h: u32, n: u32, d: u32) -> Option<f64> {
+    // 1200: many cameras are 16 to 10.
+    if std.num.max(w, h) > 1920 || std.num.min(w, h) > 1200 { return .None }
+    let rate = if d == 0 { 0.0 } else { n.to_f64() / d.to_f64() }
+    .Some((w * h).to_f64() * (if rate >= 24.0 { 1.0 } else { 0.1 }) + std.f64.min(rate, 30.0))
+}
+
+// ---- The picture
+
+/// The rows of a picture of 4 bytes a pixel, the top one first and without a gap. `from` begins at the lowest address; from
+/// row to row it is `stride` bytes, and the bottom row comes first when that is negative. `.None` when it is not all there.
+pub fn rows(from: [u8], w: u32, h: u32, stride: i32) -> Option<std.bytes.Bytes> {
+    let (row, count) = (w.to_u64() * 4, h.to_u64())
+    let step = stride.to_i64().abs().to_u64()
+    if row == 0 || count == 0 || step < row || from.len() < step * count { return .None }
+    let all = std.bytes.Bytes.with_capacity(row * count)
+    if stride > 0 && step == row { all.push_bytes(from[0..row * count]); return .Some(all) }
+    for y in 0..count {
+        let at = (if stride > 0 { y } else { count - 1 - y }) * step
+        all.push_bytes(from[at..at + row])
+    }
+    .Some(all)
+}
+
+@derive(Copy, Eq) pub struct Clip { pub x: u32, pub y: u32, pub w: u32, pub h: u32 }
+
+/// What of a picture shows with this zoom, before it is turned.
+pub fn clip(w: u32, h: u32, zoom: f32) -> Clip requires zoom >= 1.0 {
+    let (across, down) = (part(w, zoom), part(h, zoom))
+    Clip { x: (w - across) / 2, y: (h - down) / 2, w: across, h: down }
+}
+priv fn part(n: u32, zoom: f32) -> u32 { std.num.min(n, std.num.max(1, (n.to_f32() / zoom).to_u32())) }
+
+/// Where the picture is drawn: the six numbers of a matrix as Direct2D has them (11, 12, 21, 22, dx, dy), before the node's
+/// own, and what of the node it fills.
+pub struct Drawn { pub matrix: [f32; 6], pub seen: host.win.media.media.Box }
+
+/// A picture of `w` by `h`, turned by `q` quarters, in a box. Who looks into a camera at the screen expects a mirror. With
+/// `fit` 1 the picture fills the box, with 0 all of it shows.
+pub fn drawn(w: f32, h: f32, box_w: f32, box_h: f32, fit: u32, zoom: f32, q: u32, mirrored: bool) -> Drawn {
+    let upright = if q % 2 == 1 { (h, w) } else { (w, h) }
+    let to = host.win.media.media.fitted(upright.0, upright.1, box_w, box_h, fit)
+    let down = to.w / upright.0 * zoom
+    let across = if mirrored { -down } else { down }
+    let (cos, sin): (f32, f32) = match q % 4 { 0 => (1.0, 0.0), 1 => (0.0, 1.0), 2 => (-1.0, 0.0), _ => (0.0, -1.0) }
+    let (a, b, c, d) = (across * cos, across * sin, -down * sin, down * cos)
+    let (x, y) = (w / 2.0, h / 2.0)
+    Drawn {
+        matrix: [a, b, c, d, box_w / 2.0 - x * a - y * c, box_h / 2.0 - x * b - y * d],
+        seen: if fit == 0 { to } else { host.win.media.media.Box { x: 0.0, y: 0.0, w: box_w, h: box_h } },
+    }
+}
+
+// ---- Codes
+
+/// The kinds of codes, each at the place of its bit.
+pub const CODES: [str; 11] = ["qr", "ean13", "ean8", "upce", "code128", "code39", "code93", "pdf417", "aztec", "datamatrix", "itf14"]
+const EAN13: u64 = 1
+
+/// What Windows calls the kinds, which it says at run time: those of `CODES`, and UPC-A.
+pub struct Kinds { pub codes: [u32; 11], pub upca: u32 }
+
+/// What a scanner is set to look for, and which of `CODES` it cannot read.
+pub struct Wanted { pub kinds: Vec<u32>, pub missing: Vec<u64> }
+/// The kinds in the bits of `codes`, of those a scanner knows.
+pub fn Kinds.wanted(k: Kinds, codes: u32, known: Vec<u32>) -> Wanted {
+    let all = Wanted { kinds: [], missing: [] }
+    for i in 0..CODES.len() {
+        if (codes >> i.to_u32()) & 1 == 0 { continue }
+        if known.contains(k.codes[i]) { all.kinds.push(k.codes[i]) } else { all.missing.push(i) }
+        // A UPC-A is an EAN-13 that begins with 0.
+        if i == EAN13 && known.contains(k.upca) { all.kinds.push(k.upca) }
+    }
+    all
+}
+
+/// A code: its place in `CODES`, and what it says.
+@derive(Eq) pub struct Code { pub kind: u64, pub text: str }
+/// `.None` for a kind nobody asks for and for one without words.
+pub fn Kinds.code(k: Kinds, kind: u32, text: str) -> Option<Code> {
+    if kind == k.upca { return .Some(Code { kind: EAN13, text: "0$text" }) }
+    if text.is_empty() { return .None }
+    for i in 0..CODES.len() { if k.codes[i] == kind { return .Some(Code { kind: i, text: text.clone() }) } }
+    .None
+}
+
+/// What a code says: UTF-8, or the older letters most readers take the rest for.
+pub fn text_of(label: [u8]) -> str {
+    try { std.bytes.to_str(label)? } catch { std.Malformed { .. } => {
+        let all = std.text.with_capacity(label.len() * 2)
+        for b in label { all.push_scalar(b.to_u32()) }
+        all
+    } }
+}
+
+/// The codes in sight. One counts once for as long as it is there: until it was not read for two seconds.
+pub struct Seen { priv all: Vec<Sight> = [] }
+struct Sight { code: Code, last: f64 }
+/// Whether a code that was read at `ms` is new.
+pub fn Seen.heard(mut s: Seen, move code: Code, ms: f64) -> bool {
+    s.all.retain { one => ms - one.last <= 2000.0 }
+    for one in mut s.all { if one.code == code { one.last = ms; return false } }
+    s.all.push(Sight { code, last: ms })
+    true
+}
