@@ -1,4 +1,4 @@
-// What the Blood here uses of texts, pictures and symbols, which are C++ still.
+// What the Blood here uses of texts, pictures, symbols, motion and nodes, which are C++ still.
 #pragma once
 #include "../blood.h"
 
@@ -16,6 +16,17 @@ void VeinArtSymbol(Draw *d, ID2D1DeviceContext *dc, const char *name, uint64_t l
 IUnknown *VeinArtPictures(Node *n);
 /// Draws a picture stretched into `to`. `source` is what `put_src` of vein/image.blood writes. Without `pictures` it waits for it.
 void VeinArtPicture(Draw *d, ID2D1DeviceContext *dc, const char *source, uint64_t length, plain::Rect to, IUnknown *pictures);
+
+/// What is drawn with `d` goes into `dc` from here on. `picture`: into a picture, not into the window.
+void VeinArtInto(Draw *d, ID2D1DeviceContext *dc, bool picture);
+/// The node begins on the sheet that `d` is for, or `d` is for all of them: what lies under and behind it is drawn there alone.
+bool VeinArtBegins(const Draw *d, const Node *n);
+/// The node was drawn in the window already.
+bool VeinArtKnown(const Node *n);
+/// `motion::frameWay`: `way` is a `Way` of motion/clock.blood.
+bool VeinArtFrameWay(Node *n, void *way);
+/// The shader of a node's fill draws: shader.cpp.
+void VeinArtShading(Draw *d, Node *n);
 }
 #pragma clang diagnostic pop
 }

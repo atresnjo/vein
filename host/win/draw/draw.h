@@ -17,8 +17,6 @@ ID2D1DeviceContext *VeinArtRecord(float scale, const D2D1_MATRIX_3X2_F *at);
 ID2D1CommandList *VeinArtRecorded(ID2D1DeviceContext *with);
 ID2D1Bitmap1 *VeinArtBelow(Draw *d, plain::Rect part, plain::Point *corner);
 void VeinArtBlend(ID2D1DeviceContext *dc, ID2D1Image *image, uint32_t mode);
-/// `stops` are five floats each: red, green, blue, alpha, and where it lies from 0 to 1.
-ID2D1Brush *VeinArtLinear(ID2D1DeviceContext *dc, const float *stops, uint64_t count, plain::Point from, plain::Point to);
 /// A gradient of vein/facet.blood, as `put_gradient` writes it: a brush that fills a box of that size from 0, 0, and whether nothing
 /// shows through its colors.
 ID2D1Brush *VeinArtRamp(ID2D1DeviceContext *dc, const char *bytes, uint64_t length, plain::Size box, float scale);
@@ -134,13 +132,6 @@ inline void blendIn(ID2D1DeviceContext *dc, ID2D1Image *image, uint32_t mode) { 
 
 // ---- Gradients
 
-struct Stop { D2D1_COLOR_F color; float at; };
-static_assert(sizeof(Stop) == 5 * sizeof(float));
-inline Com<ID2D1Brush> linear(ID2D1DeviceContext *dc, const std::vector<Stop> &stops, Point from, Point to) {
-    Com<ID2D1Brush> b;
-    b.Attach(VeinArtLinear(dc, reinterpret_cast<const float *>(stops.data()), stops.size(), plain::of(from), plain::of(to)));
-    return b;
-}
 /// A gradient of vein/facet.blood, as `put_gradient` writes it.
 struct Ramp {
     std::string bytes;

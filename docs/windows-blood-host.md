@@ -25,13 +25,21 @@ new one. [blood-host.md](blood-host.md) tells the same of the Mac and iOS; what 
 - Two states of the same name (`win.kind`, `win.fixed`, `host.side`) are refused by the build. A lock may have the name of what it guards.
 - `LINE.edit(…)` and `LINE.in_box(…)` change what several threads share. `load` runs before `VeinHookInstead` is asked.
 - `host.apart` is Blood now and ends the host when Windows has no thread for it, as `host.thread` does. `VeinApart` is gone.
-- **Updates and the installation are Blood.** `VeinFetch` gets a file for Blood until `http.cpp` moved; `desktop/registry_win.blood` reads and
+- **Updates and the installation are Blood.** `desktop/registry_win.blood` reads and
   writes the user's registry; `VeinPackaged`, `VeinStartNext`, `VeinRegOpens` and `VeinIconOfApp` are what they take of `desktop`.
+- **Requests are Blood.** `host.win.system.http_win.fetch(ask, state, { s, e => … })` gets something from the web and tells it on the UI thread;
+  `answer(e.fetch)` is the head, `drop` ends it. `VeinFetch` is gone.
+- **Alerts and printing are Blood.** A dialog of a part's own goes through `host.win.system.dialogs.ask(state, { over, s => … })`: on a thread of
+  its own, one after the other.
 - **WinRT** is there: `win.factory`, `win.activated`, `win.wait`, and `….of(state, { … })` for events and ends. See "WinRT" below.
 - `host.thread` for a loop on a thread of its own; `VeinAppTrap`, `VeinAppTrapMessage` and `VeinAppThreadLeave` for who runs code of the app's.
 - **Memory that is free goes back to Windows when the outermost callback of a thread is over**, no longer after each one that Windows
   calls from inside a call of yours. A loop that runs for long and waits calls `win.give_back()` before the wait: see "Threads".
 - When the build says no more than "the request is invalid", `bin/vein` tells now what that has meant so far, and names the longest functions.
+- **The clipboard and dragging out are Blood**: `host.win.drop.board` and `host.win.drop.carry`; docs/windows.md, section 7, tells which
+  function is for what. `VeinBoard…`, `VeinHeld…`, `VeinCarryText`, `VeinDropTakes`, `VeinDropFilesWanted`, `VeinKeepPicture`,
+  `VeinRichCopy`, `VeinMediaCarried`, `VeinClipboard` and `VeinSetClipboard` are not in `host.C` any more. `TakesCalls` is in
+  `drop/blood.h` and has a fourth method, `carried`, in place of the function that `VeinCarryText` got: whoever has `TakesCalls` gives it.
 - `win.Two64`, for a field that lies where Blood cannot put it: `hwndParent: win.two64(w.raw)`, and `x.hwndParent.whole()`.
 
 ## What is where
@@ -125,7 +133,7 @@ It goes through one small function in the part's `blood.h` and `flat.cpp`:
 - **A function that no header declares**, as `RtlGetVersion`: a function that looks it up with `GetProcAddress` and calls it.
 - **A C++ function that takes a `std::function`**: its view takes a plain function with an `IUnknown *data` last, and `data` itself.
   `held<void>(f, data)` in `core/flat.cpp`, or a lambda with a `Com<IUnknown>` of `data`, makes the `std::function` of them and keeps the state for
-  as long as that lives. `VeinAfter` and `VeinFetch` are written so. In Blood `data` is `win.boxed(state)`, released after the call, and the
+  as long as that lives. `VeinAfter` is written so. In Blood `data` is `win.boxed(state)`, released after the call, and the
   function begins with `win.unboxed<T>(box)`.
 - **A helper of yours that takes a closure and hands it to C** is `@inline`. Without that it passes `bin/vein host`, and the build for Windows refuses it.
 
@@ -235,13 +243,13 @@ fn enter(me: win.IDropTarget, data: win.IDataObject, at: win.POINTL, effect: win
 
 - `load` runs once at the start of the app, before there is a window. A file with a `load` needs to be named nowhere.
 - Mark the interface in the list with `+` to get its `…_on`. `QueryInterface`, `AddRef` and `Release` are there by themselves.
-  There may be as many as you like: their methods are all in one `extern service`. A service of its own is another matter: Blood has room
-  for about 120 in a bundle, and with more `blood build` says only `the request is invalid`, while `blood check` is content.
+  There may be as many as you like: their methods are all in one `extern service`.
 - **Several interfaces:** `let u: win.ITfInputScope = KIND.face()` and its methods. The object answers for each, and for what each
   inherits from. The first is its identity. `KIND.as<win.ITfInputScope>(me)` is the same object by another of them.
 - **The closures capture nothing.** They are C functions; what they need is in the state. The build refuses one that captures.
 - **Not too many in one function.** `bin/vein host` accepts it, but Blood ends the build with "the request is invalid", and `bin/vein` names
   the longest ones then. From about 48 on it may happen: register them in several functions, as `load` of rich/node.blood does.
+  Every service in the bundle of that function counts too, so what you add there of your own should be few services, not one for each thing.
 - A struct by value is `move` in the closure, and the compiler says so.
 - `done` ends the app when a method is missing. `win.rest(t)` before it lets the others answer `E_NOTIMPL`.
 - `win.IDropTarget_on.last(t, { me => … })` is for what has to happen when the object ends. What its state holds is let go by itself.
@@ -280,7 +288,8 @@ safely to where it is used. The closures capture nothing.
   thread ends, also for one that used both, and for one that Windows made.
 - **Free memory** goes back to Windows when the outermost callback of a thread is over, not after one that Windows calls from inside a
   call of yours. A loop on a thread is inside its first callback for as long as it runs, so it says itself when: `win.give_back()` before a
-  wait that may take long, as `work` of text/spell.blood does. Not for each round, for what is given back has to be got again.
+  wait that may take long, as `work` of text/spell.blood does. Not while there is more to do, for what is
+  given back has to be got again: `labor` of picture/workers.blood asks first whether it would have to wait.
 - **The app's Blood** is reached by the C names it exports (`vein_open`, `vein_send`, `vein_take`), in an `extern service`. What it has of
   its runtime has the same names as the host's own, so those are `host.C.VeinAppTrap()`, `VeinAppTrapMessage()` and `VeinAppThreadLeave()`: a trap
   in the app's code is not one of the host's, and the call answers 0. Ask on the same thread, right after the call. The last one gives
@@ -623,7 +632,7 @@ fn letters(n: host.Node) -> u32 needs { host.win.All, std.Unsafe } {
 `host.C.VeinSpeaks(n)` tells whether it says anything. For `axAbout`, begin with `host.says()` and `host.C.VeinAboutNew()`, and read a text with
 `host.C.VeinAboutText(texts, host.ABOUT_NAME).rest()`. Words made in Blood are an object with `host.WordsCalls`, `win.like(t, host.C.VeinPlainWords())`; `axWords`
 answers `host.C.VeinWordsMake(calls)`, which is kept in the state and given to `VeinWordsFree` in `gone`: it holds the object, and the two would
-never go. The methods of `WordsCalls` get no node, so the object keeps a `host.Ref` to it.
+never go. They are freed after what runs now, for whoever has them may still ask. The methods of `WordsCalls` get no node, so the object keeps a `host.Ref` to it.
 
 ### `text::Typed`
 
@@ -670,7 +679,8 @@ So never keep the offset of a field, or a `Node *` as something else than a `hos
 ## One file moves
 
 `host/win/drop` shows it whole: `drop.blood` is a window procedure and an object that Windows calls, `promised.blood` reads what other apps
-give and works on a thread of its own, `blood.h` and `flat.cpp` are what it uses of the C++, `drag.h` what is left for the C++ that uses it.
+give and works on a thread of its own, `board.blood` is the clipboard, `formats.blood` what of it needs no Windows and has tests on any
+computer. `blood.h` has the interface that C++ gives too, `drag.h` and `clipboard.h` are what is left for the C++ that uses them.
 
 1. Create `X.blood` beside `X.cpp`, with the same functions. Everything of the C++ host it calls is in `host.C` or a method of
    `host.Node`; add what is missing to the part's `blood.h`, and its body to `flat.cpp` beside it. Structs that cross by value are
@@ -697,7 +707,6 @@ Blood already keeps its header with thin functions. The order in the last column
 | Animation | `motion` | 1,400 | |
 | Text, input methods | `text` | 4,800 | |
 | Accessibility | `access` | 2,800 | `text` for what it reads of it |
-| The clipboard, dragging out | `drop`, without the drops, which are Blood | 900 | |
 | Controls | `controls` | 4,800 | `text`, `overlay` |
 | Menus, sheets, popovers | `overlay` | 2,200 | |
 | Navigation, toolbars | `nav` | 1,600 | `controls`, `overlay` |

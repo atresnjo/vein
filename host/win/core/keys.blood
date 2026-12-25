@@ -1,6 +1,7 @@
-/// Keys on Windows without asking Windows: chords as `View.keys` writes them, the names of keys by their virtual-key
-/// code, the ways a pressed key can be written, and what a key message says. What the keyboard layout types comes in
-/// a `Typed` that the caller fills.
+/// Keys on Windows. First without asking Windows: chords as `View.keys` writes them, the names of keys by their virtual-key
+/// code, the ways a pressed key can be written, and what a key message says; what the keyboard layout types comes in a
+/// `Typed` that the caller fills. Then the same with the keyboard as it is, the app's commands and their shortcuts, what
+/// nodes hear (facets 4 and 400), and the key messages of a window.
 namespace host.win.core.keys
 
 /// Modifier bits, as host.h has them: Shift, Ctrl (Command on the Mac), Alt, the Windows key.
@@ -268,7 +269,7 @@ pub fn asks_menu(vk: u32, m: u32) -> bool { vk == VK_APPS || (vk == VK_F10 && m 
 pub fn let_go(was: bool, now: bool) -> bool { was && !now }
 
 /// The UTF-16 units of WM_CHAR, put together: a high surrogate waits for its low one.
-pub struct Units { priv high: u32 = 0 }
+@derive(Copy) pub struct Units { priv high: u32 = 0 }
 
 /// The character that a unit completes, or None. Control characters and DEL are no text; a low surrogate without a
 /// high one is dropped.
@@ -283,3 +284,453 @@ pub fn Units.take(mut u: Units, c: u32) -> Option<u32> {
     if c < 32 || c == 0x7F { return .None }
     .Some(c)
 }
+
+/// What ToUnicodeEx answered, as the units the key types: as many as it says, or the one character of a dead key.
+pub fn typed_units(out: [u16], n: i32) -> Vec<u16> {
+    let all: Vec<u16> = []
+    let count: u64 = if n > 0 { n.to_u64() } else if n < 0 { 1 } else { 0 }
+    for i in 0..count { if i < out.len() { all.push(out[i]) } }
+    all
+}
+
+/// The messages that only text cares for, which go to what has the focus as they are: the input method's, another
+/// language of the keyboard, a dead key, and a character sent by itself.
+pub fn for_text(message: u32) -> bool {
+    (message >= 0x010D && message <= 0x010F) || (message >= 0x0281 && message <= 0x0291) || message == 0x0051 || message == 0x0103 || message == 0x0109
+}
+
+// ---- Keys on Windows: what the keyboard types, shortcuts, and the key messages
+
+/// A command node: its menu, title and shortcut as the app wrote it. `node` is where it is.
+@derive(Copy) struct Cmd { node: host.Ref, menu: win.Text, title: win.Text, chord: win.Text, off: bool }
+const COMMAND: win.Kind<Cmd> = win.kind("host.win.core.keys.command")
+/// The command nodes, in the order they were made.
+@derive(Copy) struct Commands { all: win.List<u64> }
+const COMMANDS: win.Fixed<Commands> = win.fixed("host.win.core.keys.commands")
+/// Facets 4 and 400: the chords a node hears as they are pressed and let go, as the app wrote them, and whether it takes
+/// typed text.
+@derive(Copy) struct Listens { down: win.Text, up: win.Text, text: bool }
+const LISTENS: host.Side<Listens> = host.side("host.win.core.keys.listens")
+/// One way a key that is down can be written, as it was when it went down.
+@derive(Copy) struct Way { vk: u32, mods: u32, key: win.Text }
+/// The keys that are down; a box held down by Space or Return (`held_vk` 0 for none); whether Ctrl or Alt is held; that the
+/// character of a key that was used is not typed; and the UTF-16 units of WM_CHAR.
+@derive(Copy) struct Keyboard { downs: win.List<Way>, held_vk: u32, held: host.Ref, modifiers: bool, swallow: bool, units: Units }
+const KEYBOARD: win.Fixed<Keyboard> = win.fixed("host.win.core.keys.keyboard")
+
+pub fn load() needs { host.win.All, std.Unsafe } {
+    COMMAND.begin()
+    let t: host.NodeCalls = COMMAND.face()
+    host.NodeCalls_on.setText(t, { me, _, text => worded(me, text) })
+    host.NodeCalls_on.setValue(t, { me, _, _, off => turned(me, off) })
+    host.NodeCalls_on.last(t, { me => forgot(me) })
+    win.like(t, host.plain())
+    COMMAND.done()
+    host.on_kind(host.K_COMMAND, { slot, _ => made(slot) })
+    host.on_facet(4, { _, n, move bytes => heard(n, bytes) })
+    host.on_facet(400, { _, n, move bytes => heard_up(n, bytes) })
+}
+
+/// What the key types with Shift and the right Alt key or without, as the keyboard is now.
+fn typed(vk: u32, scan: u32, shift: bool, altgr: bool) -> Vec<u16> needs { host.win.All } {
+    let down = Vec.filled(256, 0u8)
+    if shift { down[VK_SHIFT.to_u64()] = 0x80 }
+    if altgr { down[VK_CONTROL.to_u64()] = 0x80; down[VK_MENU.to_u64()] = 0x80 }
+    let out = Vec.filled(8, 0u16)
+    // Bit 2: the keyboard's own state, a dead key's for one, stays as it is.
+    let n = win.ToUnicodeEx(vk, scan, down[..], mut out, 8, 4, win.GetKeyboardLayout(0))
+    typed_units(out[..], n)
+}
+fn text_of(units: [u16]) -> str { std.utf16.utf16_to_utf8_lossy(units) }
+/// Lowered as Windows lowers letters of every script.
+fn lowered_units(units: [u16]) -> str needs { host.win.All } {
+    let all: Vec<u16> = []
+    for u in units { all.push(u) }
+    let n = all.len().to_u32()
+    if n > 0 { let _ = win.CharLowerBuffW(mut all, n) }
+    text_of(all[..])
+}
+/// What `parse` leaves to Windows: a key of one letter of another script, lowered.
+fn lowered(move c: Chord) -> Chord needs { host.win.All } {
+    if !single(c.key) || c.key.byte(0) < 0x80 { return c }
+    let key = lowered_units(std.utf16.utf8_to_utf16(c.key)[..])
+    Chord { mods: c.mods, key, written: c.written.clone() }
+}
+fn all_lowered(move all: Vec<Chord>) -> Vec<Chord> needs { host.win.All } {
+    let out: Vec<Chord> = []
+    for c in move all { out.push(lowered(move c)) }
+    out
+}
+/// `parse_all` as Windows reads it.
+pub fn chords(s: str) -> Vec<Chord> needs { host.win.All } { all_lowered(move parse_all(s)) }
+/// What the keyboard as it is now types with a key.
+fn typed_now(vk: u32, scan: u32, m: u32) -> Typed needs { host.win.All } {
+    let plain = typed(vk, scan, false, false)
+    let shifted = typed(vk, scan, true, false)
+    let altgr = (m & (CTRL | ALT)) == (CTRL | ALT) && !typed(vk, scan, m & SHIFT != 0, true).is_empty()
+    Typed {
+        plain: text_of(plain[..]), low: lowered_units(plain[..]),
+        shifted: text_of(shifted[..]), shifted_low: lowered_units(shifted[..]),
+        alpha: plain.len() > 0 && win.IsCharAlphaW(plain[0]) != 0, altgr
+    }
+}
+/// The ways a pressed key can be written on this keyboard: "shift+1" and "!".
+pub fn ways_now(vk: u32, scan: u32, m: u32) -> Vec<Chord> needs { host.win.All } {
+    if !name(vk).is_empty() { return ways(vk, m, Typed {}) }
+    ways(vk, m, typed_now(vk, scan, m))
+}
+/// Whether the key writes a character, by itself or with the right Alt key.
+pub fn writes_now(vk: u32, scan: u32, m: u32) -> bool needs { host.win.All } {
+    let both = CTRL | ALT
+    if m & WIN != 0 || ((m & both) != 0 && (m & both) != both) { return false }
+    writes(m, text_of(typed(vk, scan, m & SHIFT != 0, (m & both) != 0)[..]))
+}
+/// The modifiers held, the Windows key among them.
+fn all_mods() -> u32 needs { host.win.All } {
+    let w = down(win.GetKeyState(win.VK_LWIN.to_i32())) || down(win.GetKeyState(win.VK_RWIN.to_i32()))
+    host.C.VeinMods() | (if w { WIN } else { 0 })
+}
+
+/// The key a chord is typed with on this keyboard, as host.h's `keyFor` has it: `vk` is 0 when there is none.
+pub struct KeyFor { pub vk: u32, pub scan: u32, pub mods: u32, pub chord: str }
+pub fn key_for(chord: str) -> KeyFor needs { host.win.All } {
+    let c = lowered(move parse(chord))
+    let (vk, mods) = (named_vk(c.key), c.mods)
+    let w = std.utf16.utf8_to_utf16(c.key)
+    if vk == 0 && w.len() == 1 {
+        match scanned(win.VkKeyScanW(w[0])) {
+            .Some((v, shift)) => { vk = v; if shift { mods = mods | SHIFT } },
+            .None => {},
+        }
+    }
+    // On a keyboard of another script the key at the letter's place.
+    if vk == 0 && w.len() == 1 { vk = place_vk(c.key) }
+    let scan = win.MapVirtualKeyW(vk, win.MAPVK_VK_TO_VSC)
+    KeyFor { vk, scan, mods, chord: written(ways_now(vk, scan, mods)[..]) }
+}
+
+// ---- Commands: shortcuts of the app that no view has to have the focus for
+
+fn made(slot: u32) -> host.Node needs { host.win.All, std.Unsafe } {
+    let n = host.made(COMMAND)
+    let me = n.calls()
+    let at = host.Ref { slot, id: n.id() }
+    COMMAND.edit(me, { mut c => c.node = at })
+    COMMANDS.edit({ mut s => s.all.push(me.raw) })
+    n
+}
+/// Its menu, a line feed and its shortcut in the data, and its title.
+fn worded(me: host.NodeCalls, t: host.Text) needs { host.win.All, std.Unsafe } {
+    let c = command(std.text.from_utf8_lossy(win.bytes_at(t.data, t.dataLen.to_u64())[..]))
+    let chord = match c.chord { .Some(k) => win.kept(k.written), .None => win.kept("") }
+    let (menu, title) = (win.kept(c.menu), win.kept(std.text.from_utf8_lossy(win.bytes_at(t.text, t.textLen.to_u64())[..])))
+    COMMAND.edit(me, { mut s => s.menu = menu; s.title = title; s.chord = chord })
+}
+fn turned(me: host.NodeCalls, off: bool) needs { host.win.All, std.Unsafe } { COMMAND.edit(me, { mut s => s.off = off }) }
+fn forgot(me: host.NodeCalls) needs { host.win.All, std.Unsafe } {
+    let all = COMMANDS.get().all
+    let raw = me.raw
+    if all.find({ c => c == raw }) is .Some(i) { all.remove(i) }
+}
+/// The command nodes that are there, in the order they were made.
+fn commands() -> Vec<host.NodeCalls> needs { host.win.All, std.Unsafe } {
+    let all = COMMANDS.get().all
+    let out: Vec<host.NodeCalls> = []
+    for i in 0..all.len() { out.push(host.NodeCalls { raw: all.get(i) }) }
+    out
+}
+/// Each command: its slot, menu, title, shortcut and whether it is off, how many first.
+fn shortcuts() -> host.Bytes needs { host.win.All, std.Unsafe } {
+    let live: Vec<(u32, Cmd)> = []
+    for me in commands() {
+        let c = COMMAND.state(me)
+        let n = c.node.get()
+        if !n.empty() { live.push((n.slot(), c)) }
+    }
+    let b = host.bytes()
+    b.u32(live.len().to_u32())
+    for one in live {
+        let (slot, c) = one
+        b.u32(slot)
+        b.str(c.menu.get())
+        b.str(c.title.get())
+        b.str(c.chord.get())
+        b.u32(if c.off { 1 } else { 0 })
+    }
+    b
+}
+/// A command whose chord the key is, in the round that is for it, is tapped.
+fn run_command(ways: [Chord], modified: bool) -> bool needs { host.win.All, std.Unsafe } {
+    for me in commands() {
+        let c = COMMAND.state(me)
+        if c.off || c.chord.empty() { continue }
+        let n = c.node.get()
+        if n.empty() { continue }
+        let wanted = [lowered(move parse(c.chord.get()))]
+        if !command_matches(wanted[..], ways, modified) { continue }
+        host.event(host.EV_TAP, n.slot(), 0.0, 0.0, [])
+        return true
+    }
+    false
+}
+
+// ---- What hears keys
+
+fn heard(n: host.Node, bytes: host.Reader) needs { host.win.All, std.Unsafe } {
+    if n.empty() { return }
+    let r = bytes
+    let said = r.str()
+    let text = hears(said).text
+    let down = win.kept(said)
+    LISTENS.edit(n, { mut l => l.down = down; l.text = text })
+}
+fn heard_up(n: host.Node, bytes: host.Reader) needs { host.win.All, std.Unsafe } {
+    if n.empty() { return }
+    let r = bytes
+    let up = win.kept(r.str())
+    LISTENS.edit(n, { mut l => l.up = up })
+}
+/// A node that hears one of the ways of a key as it is pressed hears it, event 2 with the chord as it wrote it.
+fn hears_key(n: host.Node, ways: [Chord]) -> bool needs { host.win.All, std.Unsafe } {
+    if n.empty() { return false }
+    let .Some(l) = LISTENS.find(n) else { return false }
+    let heard = hears(l.down.get())
+    let wanted = all_lowered(move heard.down)
+    let .Some(i) = match_of(wanted[..], ways) else { return false }
+    n.emit_text(2, 0.0, wanted[i].written)
+    true
+}
+/// The node around `n`, `n` included, that takes typed text.
+fn text_around(n: host.Node) -> host.Node needs { host.win.All, std.Unsafe } {
+    let at = n
+    while !at.empty() {
+        if LISTENS.find(at) is .Some(l) { if l.text { return at } }
+        at = at.outward()
+    }
+    host.NONE
+}
+/// What has the focus, then what is around it, hears a key. True when one used it.
+fn to_focus(w: host.Window, k: host.Key, ways: [Chord]) -> bool needs { host.win.All, std.Unsafe } {
+    let f = w.focused()
+    if f.empty() { return host.C.VeinAskSelected(w, k) || hears_key(w.root(), ways) }
+    let start = f
+    if host.its().focusable(f) {
+        // Text being edited: only what it asks for itself comes before its own keys.
+        if hears_key(f, ways) { return true }
+        if host.its().key(f, k) { return true }
+        if host.its().types(f) && writes_now(k.vk(), k.scan(), k.mods()) { return false }
+        start = f.outward()
+    }
+    if host.C.VeinAskSelected(w, k) { return true }
+    let n = start
+    while !n.empty() {
+        if hears_key(n, ways) { return true }
+        n = n.outward()
+    }
+    false
+}
+/// Asks the app for the context menu around `n`.
+fn menu_by_key(n: host.Node) -> bool needs { host.win.All, std.Unsafe } {
+    let at = n
+    while !at.empty() {
+        if (at.paint().flags & host.F_MENU) != 0 {
+            let asked = at.keep()
+            host.event(host.EV_MENU, at.slot(), 0.0, 0.0, [])
+            let still = asked.get()
+            if !still.empty() { host.C.VeinToldMenu(still, true) }
+            return true
+        }
+        at = at.outward()
+    }
+    false
+}
+
+/// The box that Space or Return holds down lets go, without a tap.
+pub fn let_go_press() needs { host.win.All, std.Unsafe } {
+    let k = KEYBOARD.get()
+    if k.held_vk == 0 { return }
+    host.win.core.focus.put_state(k.held.get(), host.S_PRESSED, false)
+    KEYBOARD.edit({ mut k => k.held_vk = 0; k.held = host.Ref { slot: 0, id: 0 } })
+}
+/// `n` leaves with the focus: a box it held down is forgotten as it is.
+pub fn forget_press(n: host.Node) needs { host.win.All, std.Unsafe } {
+    let id = n.id()
+    if KEYBOARD.get().held.id == id { KEYBOARD.edit({ mut k => k.held_vk = 0; k.held = host.Ref { slot: 0, id: 0 } }) }
+}
+/// The window lost the keyboard: no key is down any more.
+pub fn release() needs { host.win.All, std.Unsafe } {
+    KEYBOARD.edit({ mut k => k.downs = win.List.new() })
+    let_go_press()
+    let was = KEYBOARD.get().modifiers
+    KEYBOARD.edit({ mut k => k.modifiers = false })
+    if was { host.event(host.EV_CHANGE, 0, 4.0, 0.0, []) }
+}
+fn check_modifiers() needs { host.win.All, std.Unsafe } {
+    let now = down(win.GetKeyState(win.VK_CONTROL.to_i32())) || down(win.GetKeyState(win.VK_MENU.to_i32()))
+    let was = KEYBOARD.get().modifiers
+    KEYBOARD.edit({ mut k => k.modifiers = now })
+    if let_go(was, now) { host.event(host.EV_CHANGE, 0, 4.0, 0.0, []) }
+}
+/// The ways of a key as it went down, which it is let go with.
+fn keep_ways(vk: u32, ways: [Chord]) needs { host.win.All, std.Unsafe } {
+    let kept: Vec<Way> = []
+    for c in ways { kept.push(Way { vk, mods: c.mods, key: win.kept(c.key) }) }
+    let downs = KEYBOARD.get().downs
+    let i = downs.len()
+    while i > 0 {
+        i -= 1
+        if downs.get(i).vk == vk { downs.remove(i) }
+    }
+    for one in kept { KEYBOARD.edit({ mut k => k.downs.push(one) }) }
+}
+fn taken_ways(vk: u32) -> Vec<Chord> needs { host.win.All, std.Unsafe } {
+    let downs = KEYBOARD.get().downs
+    let ways: Vec<Chord> = []
+    let i: u64 = 0
+    while i < downs.len() {
+        let d = downs.get(i)
+        if d.vk != vk { i += 1; continue }
+        ways.push(Chord { mods: d.mods, key: d.key.get(), written: "" })
+        downs.remove(i)
+    }
+    ways
+}
+/// Whether anything used the key.
+fn key_down(w: host.Window, vk: u32, scan: u32, repeat: bool) -> bool needs { host.win.All, std.Unsafe } {
+    let m = all_mods()
+    let ways = ways_now(vk, scan, m)
+    if !repeat { keep_ways(vk, ways[..]) }
+    let k = host.C.VeinKeyNew(vk, scan, true, repeat, m, host.of(written(ways[..])))
+    let used = key_down_with(w, k, ways[..])
+    host.C.VeinKeyFree(k)
+    used
+}
+fn key_down_with(w: host.Window, k: host.Key, ways: [Chord]) -> bool needs { host.win.All, std.Unsafe } {
+    let (vk, scan, m, repeat) = (k.vk(), k.scan(), k.mods(), k.repeat())
+    if host.C.VeinAskKey(w, k) { return true }
+    if run_command(ways, true) { return true }
+    if to_focus(w, k, ways) { return true }
+    let f = w.focused()
+    if !f.empty() && host.its().types(f) && writes_now(vk, scan, m) { return false }
+    if tab(vk, m) is .Some(forward) { return host.win.core.focus.move_focus(w, f, forward) }
+    let typing = !f.empty() && types(!text_around(f).empty(), m)
+    if !f.empty() && presses(vk, m, typing) && (f.paint().flags & host.F_PRESS) != 0 {
+        if repeat || KEYBOARD.get().held_vk != 0 { return true }
+        host.win.core.focus.keys_used()
+        host.win.core.focus.put_state(f, host.S_FOCUSED | host.S_PRESSED, true)
+        let held = f.keep()
+        KEYBOARD.edit({ mut s => s.held_vk = vk; s.held = held })
+        return true
+    }
+    if asks_menu(vk, m) { return menu_by_key(f) }
+    if host.C.VeinAskUnused(w, k) { return true }
+    if run_command(ways, false) { return true }
+    if typing && vk == VK_SPACE { return false }
+    if !f.empty() && host.its().focusable(f) { return false }
+    host.win.core.scroll.key(w, vk, m)
+}
+fn key_up(w: host.Window, vk: u32, scan: u32) -> bool needs { host.win.All, std.Unsafe } {
+    let ways = taken_ways(vk)
+    let s = KEYBOARD.get()
+    if s.held_vk == vk {
+        KEYBOARD.edit({ mut k => k.held_vk = 0; k.held = host.Ref { slot: 0, id: 0 } })
+        let n = s.held.get()
+        if !n.empty() {
+            host.win.core.focus.put_state(n, host.S_PRESSED, false)
+            if (n.paint().flags & host.F_PRESS) != 0 { host.event(host.EV_TAP, n.slot(), 0.0, 0.0, []) }
+        }
+        return true
+    }
+    let f = w.focused()
+    if !f.empty() && host.its().focusable(f) {
+        let k = host.C.VeinKeyNew(vk, scan, false, false, all_mods(), host.of(written(ways[..])))
+        let used = host.its().key(f, k)
+        host.C.VeinKeyFree(k)
+        if used { return true }
+    }
+    if ways.is_empty() { return false }
+    let n = f
+    while !n.empty() {
+        if LISTENS.find(n) is .Some(l) {
+            let wanted = chords(l.up.get())
+            if match_of(wanted[..], ways[..]) is .Some(i) { n.emit_text(5000, 0.0, wanted[i].written); return true }
+        }
+        n = n.outward()
+    }
+    false
+}
+fn character(w: host.Window, m: u32, wp: u64, lp: i64) -> bool needs { host.win.All, std.Unsafe } {
+    let f = w.focused()
+    let ignored: i64 = 0
+    if !f.empty() && host.its().message(f, m, wp, lp, mut ignored) { return true }
+    let unit = (wp & 0xFFFF).to_u32()
+    let c = KEYBOARD.edit({ mut k => k.units.take(unit) })
+    let .Some(scalar) = c else { return true }
+    let n = text_around(f)
+    if !n.empty() { n.emit_text(2, 0.0, "text:${std.text.from_scalar(scalar)}") }
+    true
+}
+/// That the character of the key that went down last is not typed, once.
+fn swallowed() -> bool needs { host.win.All, std.Unsafe } {
+    let was = KEYBOARD.get().swallow
+    KEYBOARD.edit({ mut k => k.swallow = false })
+    was
+}
+/// A message of the keyboard: true when it was used, with `result` its answer.
+fn key_message(w: host.Window, m: u32, wp: u64, lp: i64, result: u64) -> bool needs { host.win.All, std.Unsafe } {
+    win.set_at<i64>(result, 0)
+    let scan = scan_of((lp & 0xFFFF_FFFF).to_u64())
+    let vk = (wp & 0xFFFF_FFFF).to_u32()
+    if m == win.WM_KEYDOWN || m == win.WM_SYSKEYDOWN {
+        check_modifiers()
+        KEYBOARD.edit({ mut k => k.swallow = false })
+        if passed(vk) { return false }
+        let used = key_down(w, vk, scan, repeats((lp & 0xFFFF_FFFF).to_u64()))
+        // Its character is in the queue already.
+        KEYBOARD.edit({ mut k => k.swallow = used })
+        return used
+    }
+    if m == win.WM_KEYUP || m == win.WM_SYSKEYUP {
+        let used = key_up(w, vk, scan)
+        check_modifiers()
+        return used
+    }
+    if m == win.WM_CHAR { return swallowed() || character(w, m, wp, lp) }
+    // The bell for a letter with no menu, else.
+    if m == win.WM_SYSCHAR { return swallowed() || wp != 32 }
+    // The input method, and what else only text cares for.
+    if !for_text(m) { return false }
+    let f = w.focused()
+    if f.empty() { return false }
+    let answer: i64 = 0
+    let used = host.its().message(f, m, wp, lp, mut answer)
+    win.set_at<i64>(result, answer)
+    used
+}
+
+// ---- What C++ calls
+
+fn chord_of(at: u64, length: u64) -> str needs { host.win.All } { std.text.from_utf8_lossy(win.bytes_at(at, length)[..]) }
+fn key_to_focus(w: host.Window, k: host.Key) -> bool needs { host.win.All, std.Unsafe } { to_focus(w, k, ways_now(k.vk(), k.scan(), k.mods())[..]) }
+fn chord_to_focus(w: host.Window, chord: str) -> bool needs { host.win.All, std.Unsafe } {
+    let f = key_for(chord)
+    if f.vk == 0 { return false }
+    let k = host.C.VeinKeyNew(f.vk, f.scan, true, false, f.mods, host.of(f.chord))
+    let used = key_to_focus(w, k)
+    host.C.VeinKeyFree(k)
+    used
+}
+
+@export("VeinKeyIs") pub fn c_is(k: host.Key, chord: u64, length: u64) -> bool {
+    provide { std.Unsafe } { provide { host.win.All } { !(match_of(chords(chord_of(chord, length))[..], ways_now(k.vk(), k.scan(), k.mods())[..]) is .None) } }
+}
+@export("VeinKeyFor") pub fn c_for(chord: u64, length: u64) -> host.Key {
+    provide { std.Unsafe } { provide { host.win.All } { let f = key_for(chord_of(chord, length)); host.C.VeinKey(f.vk, f.scan, true, false, f.mods, host.of(f.chord)) } }
+}
+@export("VeinKeyToFocus") pub fn c_to_focus(w: host.Window, k: host.Key) -> bool { provide { std.Unsafe } { provide { host.win.All } { key_to_focus(w, k) } } }
+@export("VeinKeyTo") pub fn c_to(w: host.Window, vk: u32, scan: u32, down: bool, repeat: bool) -> bool {
+    provide { std.Unsafe } { provide { host.win.All } { if down { key_down(w, vk, scan, repeat) } else { key_up(w, vk, scan) } } }
+}
+@export("VeinChordToFocus") pub fn c_chord(w: host.Window, chord: u64, length: u64) -> bool { provide { std.Unsafe } { provide { host.win.All } { chord_to_focus(w, chord_of(chord, length)) } } }
+@export("VeinShortcutsSaid") pub fn c_shortcuts(out: host.OutText) { provide { std.Unsafe } { provide { host.win.All } { host.C.VeinPutText(out, shortcuts().all()) } } }
+@export("VeinKeyMessage") pub fn c_message(w: host.Window, m: u32, wp: u64, lp: i64, result: u64) -> bool { provide { std.Unsafe } { provide { host.win.All } { key_message(w, m, wp, lp, result) } } }
