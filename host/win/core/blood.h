@@ -61,5 +61,10 @@ uint64_t VeinCodeNow();
 uint64_t VeinCodeWork(uint64_t code, const uint8_t *said, uint64_t length);
 /// Events are heard again after a trap, so what they name has to stay.
 bool VeinCodeKept();
+
+// ---- color.blood
+
+/// What the app chose to wear: 0 as the system, 1 light, 2 dark.
+uint32_t VeinChosenDark();
 }
 }
