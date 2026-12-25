@@ -44,7 +44,17 @@ new one. [blood-host.md](blood-host.md) tells the same of the Mac and iOS; what 
   function is for what. `VeinBoard…`, `VeinHeld…`, `VeinCarryText`, `VeinDropTakes`, `VeinDropFilesWanted`, `VeinKeepPicture`,
   `VeinRichCopy`, `VeinMediaCarried`, `VeinClipboard` and `VeinSetClipboard` are not in `host.C` any more. `TakesCalls` is in
   `drop/blood.h` and has a fourth method, `carried`, in place of the function that `VeinCarryText` got: whoever has `TakesCalls` gives it.
+- **The conversation with the app is Blood**: `host.win.core.loop` has `event`, `at`, `put_away`, `tell`, `environment_changed`, `start`, `use_code`
+  and the rest of what `loop.cpp` was. `host.at`, `host.emit`, `host.reply`, `host.on_facet` and the others are as they were. The hooks for
+  `exec`, `pickFolder`, `copy`, `watch`, `round`, `coming` and `settled` are its own now, only as `VeinHook…`: `hooks()` has them no more.
+  A message is handled between `host.win.core.loop.handling(true)` and `handling(false)`; `vein dev` comes in between with `VeinUseCode`.
+- **A `VEIN_LOAD` runs when the host's Blood is ready**, right before the first `load`, no longer before `wWinMain`. Nothing before that may
+  touch the tree, the registry, `hooks()` or a timer.
 - `win.Two64`, for a field that lies where Blood cannot put it: `hwndParent: win.two64(w.raw)`, and `x.hwndParent.whole()`.
+
+- **The start, the loop and time are Blood**: `core/main.blood` and `core/time.blood`. `host.win.core.main.variable("NAME")` reads the environment and
+  `host.file` finds a path, in place of `VeinVariable` and `VeinFile`; `VeinPost`, `VeinAfter`, `VeinFrames` and the like are exports of theirs.
+- **What only `vein dev` has** is the part `dev`, in `core/use`: `--dev` names it as an app names one in `USES`.
 
 ## What is where
 
@@ -136,7 +146,7 @@ A GUID that a header makes of braces, as softpub.h does `WINTRUST_ACTION_GENERIC
 - **A function that no header declares**, as `RtlGetVersion`: a function that looks it up with `GetProcAddress` and calls it.
 - **A C++ function that takes a `std::function`**: its view takes a plain function with an `IUnknown *data` last, and `data` itself.
   `held<void>(f, data)` in `core/flat.cpp`, or a lambda with a `Com<IUnknown>` of `data`, makes the `std::function` of them and keeps the state for
-  as long as that lives. `VeinAfter` is written so. In Blood `data` is `win.boxed(state)`, released after the call, and the
+  as long as that lives. `VeinAfterCommit` is written so. In Blood `data` is `win.boxed(state)`, released after the call, and the
   function begins with `win.unboxed<T>(box)`.
 - **A helper of yours that takes a closure and hands it to C** is `@inline`. Without that it passes `bin/vein host`, and the build for Windows refuses it.
 
@@ -705,7 +715,7 @@ computer. `blood.h` has the interface that nodes of other parts give, from which
    An export gives itself what it needs, in these two steps.
 3. The header stays while C++ includes it, and its functions become one line each: `inline void watch(Node *n) { VeinDropWatch(n); }`, with
    the exports declared above them. The last C++ file that includes it takes it along.
-4. Delete `X.cpp`. A `load` in the Blood file runs in place of `VEIN_LOAD`.
+4. Delete `X.cpp`. A `load` in the Blood file takes the place of `VEIN_LOAD`; both run when the host's Blood starts.
 5. `bin/vein host`, both builds, and use the part in the Gallery. Never two builds at once in one clone: they take each other's files away.
 
 ## The parts
