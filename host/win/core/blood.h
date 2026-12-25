@@ -6,10 +6,24 @@
 namespace vein {
 extern "C" {
 
+// ---- main.blood and time.blood
+
+/// What the parts of C++ that `run` starts are, in their order.
+void VeinStartCrashReports();
+bool VeinBegins();
+void VeinStartDevices();
+void VeinStartWindows();
+void VeinOpenMain();
+void VeinStartLoop();
+void VeinShowMain();
+void VeinCloseAll();
+void VeinEnds();
+/// A message is being handled from true to false: `Handling` of core.h.
+void VeinHandling(bool begins);
+bool VeinDrawWindows();
+
 // ---- monitor.blood
 
-/// Of the environment, UTF-8; empty when there is none.
-plain::Reader VeinVariable(const char *name, uint64_t length);
 /// How many nodes there are.
 uint64_t VeinNodeCount();
 /// For the performance monitor: what the Task Manager shows as the app's memory, and the screen's refreshes a second, 0

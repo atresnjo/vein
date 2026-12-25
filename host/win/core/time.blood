@@ -1,0 +1,238 @@
+/// What waits for the UI thread: what any thread posts, timers, and the frame clock. One window that nobody sees hears of all
+/// three, as a window's messages come through also while the user drags one, or a menu is open.
+namespace host.win.core.time
+
+/// The messages of that window: something was posted, and a frame is due.
+const RUN: u32 = win.WM_APP + 1
+const FRAME: u32 = win.WM_APP + 2
+
+/// Milliseconds on a clock that only goes forward.
+pub fn now() -> f64 needs { host.win.All, std.Unsafe } {
+    let (each, t) = (win.LARGE_INTEGER {}, win.LARGE_INTEGER {})
+    let _ = win.QueryPerformanceFrequency(mut each)
+    let _ = win.QueryPerformanceCounter(mut t)
+    t.QuadPart.to_f64() * (1000.0 / each.QuadPart.to_f64())
+}
+
+// ---- What is posted
+
+/// A function of C's and what it gets.
+@derive(Copy) struct Job { f: u64, data: u64 }
+/// The jobs that wait, and the window that hears of them once it is there. Several threads use it: inside `LINE.with`.
+@derive(Copy) struct Posted { ear: u64, jobs: win.List<Job> }
+const POSTED: win.Fixed<Posted> = win.fixed("host.win.core.time.posted")
+const LINE: win.Lock = win.lock("host.win.core.time.line")
+
+/// Runs `f(data)` on the UI thread, from any thread.
+fn post(f: u64, data: u64) needs { host.win.All, std.Unsafe } { let _ = told(LINE.with({ => queued(Job { f, data }) }), RUN) }
+/// The window to tell, 0 for none: it was told of the one before, or is not there yet.
+fn queued(j: Job) -> u64 needs { host.win.All, std.Unsafe } {
+    POSTED.edit({ mut s => s.jobs.push(j); if s.jobs.len() == 1 { s.ear } else { 0 } })
+}
+fn told(ear: u64, what: u32) -> bool needs { host.win.All } { ear != 0 && win.PostMessageW(win.HWND { raw: ear }, what, 0, 0) != 0 }
+/// The first job, out of the line, and the window to tell that there are more.
+fn next() -> Option<(Job, u64)> needs { host.win.All, std.Unsafe } {
+    let s = POSTED.get()
+    if s.jobs.len() == 0 { return .None }
+    let j = s.jobs.get(0)
+    s.jobs.remove(0)
+    .Some((j, if s.jobs.len() > 0 { s.ear } else { 0 }))
+}
+fn waiting() -> u64 needs { host.win.All, std.Unsafe } { POSTED.get().jobs.len() }
+fn run_posted() needs { host.win.All, std.Unsafe } {
+    // Those there are now. What they post in turn waits for the next time.
+    let n = LINE.with({ => waiting() })
+    while n > 0 && !host.win.core.main.quitting() {
+        n -= 1
+        let .Some((j, ear)) = LINE.with({ => next() }) else { return }
+        // One that waits for the user, a dialog or a drag, runs a loop of its own: the others go on in there.
+        let _ = told(ear, RUN)
+        win.Rt.run(j.f, j.data)
+    }
+}
+
+/// Runs `f(data)` on a thread of Windows' pool, or here when it has none.
+fn work(f: u64, data: u64) needs { host.win.All, std.Unsafe } {
+    let box = win.boxed(Job { f, data }).give()
+    if win.Rt.TrySubmitThreadpoolCallback({ _, box => worked_off(box) }, box, 0) == 0 { worked_off(box) }
+}
+fn worked_off(box: u64) needs { host.win.All, std.Unsafe } {
+    let j = win.unboxed<Job>(win.IUnknown { raw: box })
+    win.let_loose(box)
+    win.Rt.run(j.f, j.data)
+}
+
+// ---- Timers, on the UI thread alone
+
+/// What a timer calls, with the object that holds its state, and whether it comes again.
+@derive(Copy) struct Call { f: u64, data: win.Strong<win.IUnknown>, again: bool }
+/// When each is due (timers.blood), and what it calls, by its number.
+@derive(Copy) struct Rings { due: host.win.code.kept.Kept<fn(host.win.core.timers.Timers) -> ()>, calls: win.Table<Call> }
+const RINGS: win.Fixed<Rings> = win.fixed("host.win.core.time.rings")
+
+fn due() -> host.win.code.kept.Kept<fn(host.win.core.timers.Timers) -> ()> needs { host.win.All, std.Unsafe } {
+    let k = RINGS.get().due
+    if !k.empty() { return k }
+    let made = host.win.code.kept.of(host.win.core.timers.Timers {})
+    RINGS.edit({ mut r => r.due = made })
+    made
+}
+fn add(ms: u32, again: bool, f: u64, data: win.IUnknown) -> u64 needs { host.win.All, std.Unsafe } {
+    let t = now()
+    let id = due().edit({ mut q => if again { q.every(t, ms) } else { q.after(t, ms) } })
+    RINGS.edit({ mut r => r.calls.set(id, Call { f, data: win.strong(data), again }) })
+    arm()
+    id
+}
+/// Has the system's one timer ring for the first that is due.
+fn arm() needs { host.win.All, std.Unsafe } {
+    let ear = win.HWND { raw: LINE.with({ => POSTED.get().ear }) }
+    if ear.raw == 0 { return }
+    let t = now()
+    if due().read({ q => q.delay(t) }) is .Some(ms) { let _ = win.SetTimer(ear, 1, ms, 0) } else { let _ = win.KillTimer(ear, 1) }
+}
+fn cancel(id: u64) needs { host.win.All, std.Unsafe } {
+    if id == 0 { return }
+    due().edit({ mut q => q.cancel(id) })
+    RINGS.get().calls.remove(id)
+}
+fn ring() needs { host.win.All, std.Unsafe } {
+    // Those due when it rang: one that starts itself anew waits for the next time.
+    let until = now() + 0.5
+    let newest = due().read({ q => q.last })
+    while !host.win.core.main.quitting() {
+        let .Some(id) = due().edit({ mut q => q.take(until, newest) }) else { break }
+        rung(id)
+    }
+    arm()
+}
+fn rung(id: u64) needs { host.win.All, std.Unsafe } {
+    let calls = RINGS.get().calls
+    let .Some(c) = calls.get(id) else { return }
+    // It may cancel itself.
+    let data = win.own(c.data.get())
+    defer data.release()
+    if !c.again { calls.remove(id) }
+    win.Rt.run(c.f, data.it().raw)
+}
+
+// ---- The frame clock: a thread waits for the compositor and tells the UI thread, once at a time, while something moves
+
+/// What is called before each frame, until it answers false.
+@derive(Copy) struct Tick { id: u64, f: u64, data: win.Strong<win.IUnknown> }
+/// They, and the number of the last one. On the UI thread.
+@derive(Copy) struct Ticks { all: win.List<Tick>, last: u64 }
+const TICKS: win.Fixed<Ticks> = win.fixed("host.win.core.time.ticks")
+/// The event that wakes the thread, whether it is `awake`, whether a frame it asked for is `out` still, and whether a window asked
+/// for one since the last. Both threads use it: inside `BEAT.with`.
+@derive(Copy) struct Beat { ear: u64, wanted: u64, awake: bool, out: bool, any: bool }
+const NEXT: win.Fixed<Beat> = win.fixed("host.win.core.time.beat")
+const BEAT: win.Lock = win.lock("host.win.core.time.beat")
+
+fn beat() needs { host.win.All, std.Unsafe } {
+    let wanted = win.HANDLE { raw: BEAT.with({ => NEXT.get().wanted }) }
+    loop {
+        if win.WaitForSingleObject(wanted, win.INFINITE) != win.WAIT_OBJECT_0 { break }
+        let first = true
+        while BEAT.with({ => NEXT.get().awake }) {
+            // The first after a rest comes at once.
+            if !first {
+                let t = now()
+                // It returns at once when there is no compositor, or no screen that is on.
+                if win.DwmFlush() < 0 || now() - t < 0.5 { win.Sleep(10) }
+            }
+            first = false
+            let ear = BEAT.with({ => asks() })
+            if ear != 0 && !told(ear, FRAME) { let _ = BEAT.edit(NEXT, { mut b => b.out = false }) }
+        }
+    }
+}
+/// The window to ask for a frame, 0 when none is wanted or the last one is not drawn yet.
+fn asks() -> u64 needs { host.win.All, std.Unsafe } {
+    NEXT.edit({ mut b =>
+        if !b.awake || b.out { 0 } else { b.out = true; b.ear }
+    })
+}
+/// The event to set, 0 when the thread is awake or not there yet.
+fn roused() -> u64 needs { host.win.All, std.Unsafe } {
+    NEXT.edit({ mut b =>
+        b.any = true
+        if b.wanted == 0 || b.awake { 0 } else { b.awake = true; b.wanted }
+    })
+}
+/// The frame clock draws what asked for it.
+pub fn wake() needs { host.win.All, std.Unsafe } {
+    let wanted = BEAT.with({ => roused() })
+    if wanted != 0 { let _ = win.SetEvent(win.HANDLE { raw: wanted }) }
+}
+fn frames(f: u64, data: win.IUnknown) -> u64 needs { host.win.All, std.Unsafe } {
+    let id = TICKS.edit({ mut s => s.last += 1; s.all.push(Tick { id: s.last, f, data: win.strong(data) }); s.last })
+    wake()
+    id
+}
+fn stop_frames(id: u64) needs { host.win.All, std.Unsafe } {
+    let all = TICKS.get().all
+    if all.find({ t => t.id == id }) is .Some(i) { all.remove(i) }
+}
+fn frame() needs { host.win.All, std.Unsafe } {
+    let t = now()
+    let _ = BEAT.edit(NEXT, { mut b => b.any = false })
+    let turn: Vec<u64> = Vec.new()
+    let all = TICKS.get().all
+    for i in 0..all.len() { turn.push(all.get(i).id) }
+    for id in turn { ticked(id, t) }
+    let _ = host.C.VeinDrawWindows()
+    let none = TICKS.get().all.len() == 0
+    let _ = BEAT.edit(NEXT, { mut b => b.out = false; if none && !b.any { b.awake = false } })
+}
+fn ticked(id: u64, t: f64) needs { host.win.All, std.Unsafe } {
+    let all = TICKS.get().all
+    let .Some(i) = all.find({ x => x.id == id }) else { return }
+    let x = all.get(i)
+    let data = win.own(x.data.get())
+    defer data.release()
+    if !win.Rt.tick(x.f, t, data.it().raw) { stop_frames(id) }
+}
+
+// ---- The window that hears
+
+fn hear(w: win.HWND, message: u32, a: u64, b: i64) -> i64 needs { host.win.All, std.Unsafe } {
+    if message != RUN && message != FRAME && message != win.WM_TIMER { return win.DefWindowProcW(w, message, a, b) }
+    let mine = host.win.core.monitor.begin(true)
+    defer worked(mine)
+    host.C.VeinHandling(true)
+    defer host.C.VeinHandling(false)
+    if message == RUN { run_posted() } else if message == win.WM_TIMER { ring() } else if !host.win.core.main.quitting() { frame() }
+    0
+}
+/// The main thread is done with what `monitor.begin` answered `mine` for.
+pub fn worked(mine: bool) needs { host.win.All, std.Unsafe } { if mine { host.win.core.monitor.end() } }
+
+/// Has everything run that was posted and asked for until now, from the loop on.
+pub fn start() needs { host.win.All, std.Unsafe } {
+    let me = win.HINSTANCE { raw: win.GetModuleHandleW(win.no_text()).raw }
+    let name = win.wide("VeinCore")
+    defer name.release()
+    let c = win.WNDCLASSEXW { cbSize: win.size_WNDCLASSEXW, lpfnWndProc: win.Code.WNDPROC({ w, message, a, b => hear(w, message, a, b) }), hInstance: me, lpszClassName: name.at() }
+    let _ = win.RegisterClassExW(c)
+    let ear = win.CreateWindowExW(0, win.w("VeinCore"), win.w(""), 0, 0, 0, 0, 0, win.HWND_MESSAGE, win.HMENU { raw: 0 }, me, 0)
+    if ear.raw == 0 { win.halt("no window to hear with: ${win.Rt.GetLastError()}") }
+    let more = LINE.with({ => heard_by(ear.raw) })
+    let wanted = win.CreateEventW(0, 0, 0, win.no_text())
+    let _ = BEAT.edit(NEXT, { mut b => b.ear = ear.raw; b.wanted = wanted.raw })
+    host.thread("vein.frames", 256 << 10, 0u64, { _ => beat() })
+    if more { let _ = told(ear.raw, RUN) }
+    arm()
+}
+/// Whether something waits already.
+fn heard_by(ear: u64) -> bool needs { host.win.All, std.Unsafe } { POSTED.edit({ mut s => s.ear = ear; s.jobs.len() > 0 }) }
+
+@export("VeinNow") pub fn c_now() -> f64 { provide { std.Unsafe } { provide { host.win.All } { now() } } }
+@export("VeinPost") pub fn c_post(f: u64, data: u64) { provide { std.Unsafe } { provide { host.win.All } { post(f, data) } } }
+@export("VeinWork") pub fn c_work(f: u64, data: u64) { provide { std.Unsafe } { provide { host.win.All } { work(f, data) } } }
+@export("VeinAfter") pub fn c_after(ms: u32, f: u64, data: u64) -> u64 { provide { std.Unsafe } { provide { host.win.All } { add(ms, false, f, win.IUnknown { raw: data }) } } }
+@export("VeinEvery") pub fn c_every(ms: u32, f: u64, data: u64) -> u64 { provide { std.Unsafe } { provide { host.win.All } { add(ms, true, f, win.IUnknown { raw: data }) } } }
+@export("VeinCancel") pub fn c_cancel(timer: u64) { provide { std.Unsafe } { provide { host.win.All } { cancel(timer) } } }
+@export("VeinFrames") pub fn c_frames(f: u64, data: u64) -> u64 { provide { std.Unsafe } { provide { host.win.All } { frames(f, win.IUnknown { raw: data }) } } }
+@export("VeinStopFrames") pub fn c_stop_frames(ticket: u64) { provide { std.Unsafe } { provide { host.win.All } { stop_frames(ticket) } } }
+@export("VeinWakeFrames") pub fn c_wake() { provide { std.Unsafe } { provide { host.win.All } { wake() } } }
