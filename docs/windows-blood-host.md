@@ -26,7 +26,7 @@ new one. [blood-host.md](blood-host.md) tells the same of the Mac and iOS; what 
 - `LINE.edit(…)` and `LINE.in_box(…)` change what several threads share. `load` runs before `VeinHookInstead` is asked.
 - `host.apart` is Blood now and ends the host when Windows has no thread for it, as `host.thread` does. `VeinApart` is gone.
 - **Updates and the installation are Blood.** `desktop/registry.blood` reads and
-  writes the user's registry; `VeinPackaged`, `VeinStartNext`, `VeinRegOpens` and `VeinIconOfApp` are what they take of `desktop`.
+  writes the user's registry; `host.win.desktop.app.packaged` and `start_next`, `registry.opens` and `icon.of_app` are what they take of `desktop`.
 - **Requests are Blood.** `host.win.system.http_win.fetch(ask, state, { s, e => … })` gets something from the web and tells it on the UI thread;
   `answer(e.fetch)` is the head, `drop` ends it. `VeinFetch` is gone.
 - **Alerts and printing are Blood.** A dialog of a part's own goes through `host.win.system.dialogs.ask(state, { over, s => … })`: on a thread of
