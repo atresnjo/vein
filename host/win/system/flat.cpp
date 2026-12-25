@@ -60,23 +60,6 @@ static void put(Bytes &b, const Pairs &all) {
     for (auto &[name, value] : all) { b.str(name); b.str(value); }
 }
 static const uint8_t *at(const Bytes &b) { return reinterpret_cast<const uint8_t *>(b.b.data()); }
-DWORD addHeaders(HINTERNET request, const Pairs &headers) { Bytes b; put(b, headers); return VeinWebAddHeaders(request, at(b), b.b.size()); }
-Pairs tidyHeaders(const Pairs &headers, const Address &to) {
-    Bytes b;
-    put(b, headers);
-    std::string all;
-    VeinWebTidy(at(b), b.b.size(), to.user.data(), to.user.size(), out(all));
-    Reader r = readerOf(all);
-    return takePairs(r);
-}
-Pairs withCookies(const Pairs &headers, const Address &to) {
-    Bytes b;
-    put(b, headers);
-    std::string all;
-    VeinWithCookies(at(b), b.b.size(), to.host.data(), to.host.size(), to.path.data(), to.path.size(), to.secure, out(all));
-    Reader r = readerOf(all);
-    return takePairs(r);
-}
 
 /// Those on their way. The main thread's.
 static auto &fetches() { static auto &all = *new std::map<uint64_t, std::shared_ptr<Fetch>>; return all; }
