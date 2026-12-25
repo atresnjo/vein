@@ -1,4 +1,5 @@
-// Alerts: the system's task dialog, and one of our own when there is something to type, which that one cannot have.
+// The alert with a field, which the system's task dialog cannot have: dialogs_alert.blood shows the others and asks for this
+// one. It stays C++ until Blood can hand Windows a DLGTEMPLATE with what follows it.
 #include "dialogs.h"
 #include <commctrl.h>
 #include <windowsx.h>
@@ -28,39 +29,6 @@ std::wstring plainly(const std::wstring &s) {
     std::wstring all;
     for (wchar_t c : s) { all += c; if (c == L'&') all += c; }
     return all;
-}
-
-// ---- The system's
-
-HRESULT CALLBACK opened(HWND h, UINT what, WPARAM, LPARAM, LONG_PTR) {
-    if (what == TDN_CREATED) SetForegroundWindow(h);
-    return S_OK;
-}
-Answer showTask(HWND over, const Alert &a) {
-    std::vector<std::wstring> titles;
-    std::vector<TASKDIALOG_BUTTON> buttons;
-    for (auto &b : a.buttons) titles.push_back(plainly(b));
-    for (size_t i = 0; i < titles.size(); i++) buttons.push_back({idOf(a, int(i)), titles[i].c_str()});
-    TASKDIALOGCONFIG c{};
-    c.cbSize = sizeof c;
-    c.hwndParent = over;
-    c.dwFlags = TDF_SIZE_TO_CONTENT | (a.cancel >= 0 ? TDF_ALLOW_DIALOG_CANCELLATION : 0) | (over && !(a.flags & ALONE) ? TDF_POSITION_RELATIVE_TO_WINDOW : 0) | (a.mirrored ? TDF_RTL_LAYOUT : 0);
-    c.pszWindowTitle = a.app.c_str();
-    c.pszMainIcon = a.tone == 2 ? TD_ERROR_ICON : a.tone == 1 ? TD_WARNING_ICON : nullptr;
-    c.pszMainInstruction = a.title.empty() ? nullptr : a.title.c_str();
-    c.pszContent = a.about.empty() ? nullptr : a.about.c_str();
-    c.cButtons = UINT(buttons.size());
-    c.pButtons = buttons.data();
-    c.nDefaultButton = idOf(a, 0);
-    c.pszVerificationText = a.check.empty() ? nullptr : a.check.c_str();
-    c.pfCallback = opened;
-    int pressed = 0;
-    BOOL checked = FALSE;
-    Answer said;
-    if (HRESULT hr = TaskDialogIndirect(&c, &pressed, nullptr, &checked); FAILED(hr)) { log("an alert did not open: 0x%08lx", hr); return said; }
-    said.button = buttonOf(a, pressed);
-    said.checked = checked;
-    return said;
 }
 
 // ---- With a field
@@ -205,32 +173,25 @@ private:
 };
 }
 
-VEIN_LOAD {
-    onCall("alert", [](uint32_t request, Reader r) {
-        Alert a;
-        a.app = wide(app().name);
-        a.title = wide(r.str());
-        a.about = wide(r.str());
-        for (auto &b : takeList(r)) a.buttons.push_back(wide(b));
-        if (a.buttons.empty()) a.buttons.push_back(L"OK");
-        a.tone = r.u32();
-        const uint32_t cancel = r.u32();
-        r.u32(); // The one that destroys something: Windows' dialogs show it as the others.
-        a.flags = r.u32();
-        a.text = wide(r.str());
-        a.hint = wide(r.str());
-        a.check = wide(r.str());
-        a.cancel = cancel && cancel <= a.buttons.size() ? int(cancel) - 1 : a.buttons.size() == 1 ? 0 : -1;
-        a.mirrored = mirrored();
-        if (scripted()) { reply(request, 1); return; }
-        ask([request, a](HWND over) {
-            Answer said = a.flags & FIELD ? Asks(over, a).run() : showTask(over, a);
-            Bytes b;
-            b.u32(uint32_t(std::max(said.button, 0)));
-            b.u32(said.checked);
-            b.str(narrow(said.text));
-            answer(request, said.button >= 0 ? 0 : 1, std::move(b.b));
-        });
-    });
+extern "C" plain::Reader VeinAlertTyped(HWND over, const char *title, uint64_t titleLength, const char *about, uint64_t aboutLength, const char *buttons,
+                                        uint64_t buttonsLength, uint32_t tone, uint32_t flags, int32_t cancel, const char *text, uint64_t textLength,
+                                        const char *hint, uint64_t hintLength, const char *check, uint64_t checkLength, int32_t *button, bool *checked) {
+    Alert a;
+    a.app = wide(app().name);
+    a.title = wide({title, titleLength});
+    a.about = wide({about, aboutLength});
+    Reader r{reinterpret_cast<const uint8_t *>(buttons), reinterpret_cast<const uint8_t *>(buttons) + buttonsLength};
+    for (auto &b : takeList(r)) a.buttons.push_back(wide(b));
+    a.tone = tone;
+    a.flags = flags;
+    a.cancel = cancel;
+    a.text = wide({text, textLength});
+    a.hint = wide({hint, hintLength});
+    a.check = wide({check, checkLength});
+    a.mirrored = mirrored();
+    Answer said = Asks(over, a).run();
+    *button = said.button;
+    *checked = said.checked;
+    return lend(narrow(said.text));
 }
 }

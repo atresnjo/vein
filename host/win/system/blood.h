@@ -52,6 +52,13 @@ uint32_t VeinPlaceFile(const char *from, uint64_t length, const char *to, uint64
 /// is held until then.
 void VeinShareSheet(HWND over, const char *text, uint64_t textLength, const char *link, uint64_t linkLength, const char *title, uint64_t titleLength,
                const char *files, uint64_t filesLength, void (*end)(int32_t status, const char *words, uint64_t length, IUnknown *data), IUnknown *data);
+
+// dialogs_alert: the alert with a field stays C++ in dialogs_alert.cpp until Blood can hand Windows a DLGTEMPLATE with what follows it.
+/// Shows it on this thread, which has a COM apartment. `buttons` is a list; `cancel` the one Escape presses, -1 for none. What was
+/// typed comes back, the button pressed (-1 for none) and the box in `button` and `checked`.
+plain::Reader VeinAlertTyped(HWND over, const char *title, uint64_t titleLength, const char *about, uint64_t aboutLength, const char *buttons,
+                             uint64_t buttonsLength, uint32_t tone, uint32_t flags, int32_t cancel, const char *text, uint64_t textLength,
+                             const char *hint, uint64_t hintLength, const char *check, uint64_t checkLength, int32_t *button, bool *checked);
 }
 
 /// A dialog that waits for its turn: `show` runs on a thread of its own with a COM apartment, with the window it opens over or NULL.
