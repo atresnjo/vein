@@ -35,7 +35,7 @@ tools/windows/cc -c host/win/text/fonts.cpp -o /tmp/fonts.obj      # an object
 - **Libraries are named in the file that needs them**, so there is no list to edit:
   `#pragma comment(lib, "dwrite.lib")`. Files that use C++/WinRT name `windowsapp.lib`.
 - `mf.dll`, `mfplat.dll` and `mfreadwrite.dll`, which some editions of Windows lack, are loaded when something in them is
-  called first. Ask `media::ready()` (`host/win/media/media.h`) before.
+  called first. Ask `ready()` of `host/win/media/media.blood` before.
 - The C++ library goes into the `.exe`; the C library comes with Windows. Nothing has to be installed beside an app.
 - The Mac's disk does not tell `Windows.h` from `windows.h`. Write names in small letters all the same.
 - `x64` code runs on ARM64 Windows as well, but ask for the architecture at compile time with `_M_ARM64` and `_M_X64`,
