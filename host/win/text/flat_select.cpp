@@ -1,5 +1,5 @@
 // What select.blood asks of C++ (blood_select.h), and what C++ keeps of the selection that Blood cannot hold: who selects
-// otherwise, which select.h is told as a `std::function`.
+// otherwise, which select.h is told as a `std::function`. And the menu of a text over acts.blood, at the end.
 #include "select.h"
 #include "blood_select.h"
 #include "../overlay/menu.h"
@@ -87,5 +87,47 @@ void VeinSelectMenu(Window *over, POINT at, const uint8_t *items, uint64_t lengt
     where.anchor = {at.x, at.y, at.x, at.y};
     menu::open(std::move(all), std::move(where));
 }
+}
+}
+
+// ---- field.h over acts.blood: the menu of a text opens here, as a field's own entries in front of it have C++ functions
+
+namespace vein::text {
+std::vector<menu::Item> actItems(Node &n, Acts &) {
+    std::string all;
+    VeinActsItems(&n, out(all));
+    Reader r{reinterpret_cast<const uint8_t *>(all.data()), reinterpret_cast<const uint8_t *>(all.data() + all.size())};
+    std::vector<menu::Item> items;
+    for (uint32_t left = r.u32(); left-- && r.at < r.end;) {
+        const bool line = r.flag();
+        const std::string title(r.str()), chord(r.str());
+        const bool off = r.flag();
+        const Act act = Act(r.u32());
+        if (line) { items.push_back(menu::line()); continue; }
+        items.push_back(menu::item(title, chord, [me = Ref(&n), act] { if (auto *a = dynamic_cast<Acts *>(me.get())) a->act(act); }));
+        items.back().off = off;
+    }
+    return items;
+}
+void actMenu(Node &n, Acts &a, Point at, bool byKey, std::vector<menu::Item> before) {
+    Window *w = n.window();
+    if (!w) return;
+    if (!before.empty()) before.push_back(menu::line());
+    for (menu::Item &i : actItems(n, a)) before.push_back(std::move(i));
+    const Matrix m = n.toWindow();
+    const POINT p = w->screen({at.x * m._11 + at.y * m._21 + m._31, at.x * m._12 + at.y * m._22 + m._32});
+    menu::Where where;
+    where.over = w;
+    where.anchor = {p.x, p.y, p.x, p.y};
+    where.byKey = byKey;
+    menu::open(std::move(before), std::move(where));
+}
+std::vector<std::string> pastedFiles() {
+    std::string all;
+    VeinActsPasted(out(all));
+    Reader r{reinterpret_cast<const uint8_t *>(all.data()), reinterpret_cast<const uint8_t *>(all.data() + all.size())};
+    std::vector<std::string> paths;
+    for (uint32_t left = r.u32(); left-- && r.at < r.end;) paths.emplace_back(r.str());
+    return paths;
 }
 }
