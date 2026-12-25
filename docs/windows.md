@@ -266,7 +266,7 @@ example of what exactly happens.
 | 6 | Overlays, menus, sheets, tooltips | `overlay/*`, `desktop/menu.blood` | overlays, menus, sheets, dates |
 | 7 | Clipboard, drag and drop | `drop/*` | system, desktop, lists, pointer |
 | 8 | Touch, pen and list gestures | `touch/*` | pointer, lists, direction |
-| 9 | Files and dialogs | `system/files*`, `system/dialogs*`, `system/watch.cpp` | system, places, desktop |
+| 9 | Files and dialogs | `system/files*`, `system/dialogs*`, `system/watch*.blood` | system, places, desktop |
 | 10 | Network | `system/http_win.blood`, `socket.cpp`, `tcp_win.blood`, `network.blood` | system, translations |
 | 11 | The app on the desktop | `desktop/*`, `system/settings_win.blood`, `settings_hello.blood`, `notices*.blood`, `device.blood`, `cookies.blood` | desktop, system |
 | 12 | Web, video, sound, recording | `media/*`, `media/use/*` | media, mobile, system |
