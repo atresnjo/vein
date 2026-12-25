@@ -153,9 +153,6 @@ void VeinPaintEmoji(IDWriteTextLayout *layout, const wchar_t *text, uint64_t uni
 
 // ---- What the diff view alone asks for
 
-bool VeinSelectable(Node *n) { auto *t = dynamic_cast<text::Selectable *>(n); return t && t->selectable(); }
-uint32_t VeinSelectableLength(Node *n) { auto *t = dynamic_cast<text::Selectable *>(n); return t ? uint32_t(t->said().text.size()) : 0; }
-uint32_t VeinSelectablePlace(Node *n, plain::Point p) { auto *t = dynamic_cast<text::Selectable *>(n); bool upper = false; return t ? t->placeAt(p, &upper) : 0; }
 bool VeinPressesText() { return text::pressesText(); }
 void VeinClearSelection() { text::clearSelection(); }
 void VeinSelectOtherwise(bool (*mine)(Window *, Node *), bool (*can)(Node *, uint32_t), void (*act)(Node *, uint32_t)) {

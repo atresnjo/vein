@@ -24,10 +24,6 @@ struct Style {
     bool given = false;
 };
 enum { T_ITALIC = 1, T_TABULAR = 2, T_OLD_DIGITS = 4, T_SMALL_CAPS = 8, T_JUSTIFY = 16, T_SELECTABLE = 32, T_RUNS = 64, T_MONO = 128, T_RISE = 256, T_PICTURE = 512, T_RULED = 1024, T_VIEW = 2048 };
-/// What a node keeps of facet 10, as it came: for text, and for kinds that set words of their own with it.
-struct Type : Extra { std::string bytes; };
-/// A node that is one of these hears that its facet 10 or 616 changed.
-struct Restyled { virtual void restyled() = 0; protected: ~Restyled() = default; };
 
 /// A stretch of a text that differs from the rest. Places are UTF-16 units in the text as it is set.
 struct Span {
@@ -75,6 +71,8 @@ void VeinTextCased(const wchar_t *text, uint64_t units, const uint8_t *style, ui
 void VeinTextCopied(const uint8_t *words, uint64_t length, uint32_t from, uint32_t to, OutText *out);
 uint32_t VeinTextCopiedLength(const uint8_t *words, uint64_t length, uint32_t at);
 bool VeinTextRunsBack(const wchar_t *text, uint64_t units);
+/// text.blood: the bytes of facet 10 of a node, none without.
+void VeinTextTypeOf(const Node *n, OutText *out);
 /// A page, for the caller to release. `seen` gets its layout, which the caller releases too, and what the cut did.
 IUnknown *VeinTextSet(const uint8_t *words, uint64_t length, float width, float height, OutText *seen);
 uint64_t VeinPageUsed(IUnknown *page);
@@ -102,11 +100,12 @@ inline Style readStyle(Reader r) {
     Reader back{reinterpret_cast<const uint8_t *>(b.data()), reinterpret_cast<const uint8_t *>(b.data()) + b.size()};
     return styleFrom(back);
 }
+/// How a node sets its words: its facet 10, which text.blood keeps for any node.
 inline Style styleOf(const Node *n) {
-    auto *t = n ? n->get<Type>() : nullptr;
-    if (!t) return {};
-    auto *p = reinterpret_cast<const uint8_t *>(t->bytes.data());
-    return readStyle(Reader{p, p + t->bytes.size()});
+    std::string b;
+    if (n) VeinTextTypeOf(n, out(b));
+    auto *p = reinterpret_cast<const uint8_t *>(b.data());
+    return readStyle(Reader{p, p + b.size()});
 }
 inline Words read(const VeinText &t, const Style &style) {
     Bytes s;
@@ -220,14 +219,10 @@ inline constexpr VeinColor SELECTED{9, 9}, ON_SELECTED{10, 10};
 
 // Fonts: fonts.blood.
 extern "C" {
-void VeinTextSetFamily(const char *families, uint64_t length);
 /// Puts the family's name in `name`, and gives the collection it is in, which the caller releases; null for the system's.
 IDWriteFontCollection *VeinTextFamily(const char *families, uint64_t length, bool mono, float size, OutWide *name);
 void VeinTextPaintEmoji(IDWriteTextLayout *layout, const wchar_t *text, uint64_t units);
-void VeinTextAddFont(const uint8_t *file, uint64_t size, OutText *family);
 }
-/// The families that text without its own is set in; "" is the system's.
-inline void setFamily(std::string_view families) { VeinTextSetFamily(families.data(), families.size()); }
 /// The first of `families` there is, and the collection it is in (null for the system's).
 inline std::pair<std::wstring, Com<IDWriteFontCollection>> family(std::string_view families, bool mono, float size) {
     std::pair<std::wstring, Com<IDWriteFontCollection>> f;
@@ -236,6 +231,4 @@ inline std::pair<std::wstring, Com<IDWriteFontCollection>> family(std::string_vi
 }
 /// Gives every emoji of `s` that is asked for as a picture the font with the pictures.
 inline void paintEmoji(IDWriteTextLayout *l, std::wstring_view s) { if (s.find(wchar_t(0xFE0F)) != s.npos) VeinTextPaintEmoji(l, s.data(), s.size()); }
-/// Adds a font from its file's bytes; its family, or "" when it is none.
-inline std::string addFont(std::string_view file) { std::string family; VeinTextAddFont(reinterpret_cast<const uint8_t *>(file.data()), file.size(), out(family)); return family; }
 }

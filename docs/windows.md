@@ -54,7 +54,7 @@ Windows' emulation, and all its pages open. `bin/vein check gallery --windows` p
 tools/windows/setup                       # once per Mac: clang, lld and the Windows SDK
 bin/vein build gallery --windows          # build/gallery-windows-arm64/Gallery
 bin/vein build gallery --windows --x64    # build/gallery-windows-x64/Gallery
-tools/windows/cc -Ihost/win -fsyntax-only host/win/text/text.cpp    # one file; with --x64 for the other
+tools/windows/cc -Ihost/win -fsyntax-only host/win/text/flat_layout.cpp    # one file; with --x64 for the other
 ```
 
 Every `.cpp` in `host/win/*/` is compiled into the app. A file names the libraries it needs
@@ -182,7 +182,7 @@ objects stay good. `brush(color)` is one shared brush: set, used at once, never 
   the new size. `Node::local`, `toWindow` and `Window::screen` turn one kind of point into another.
 - **Colors.** `argb(c)` and `color(c)` resolve a `VeinColor` for how the app shows now: light or dark, a system color, a mix. A
   part that keeps a resolved one compares it in `draw`.
-- **Blood lays out on the main thread and asks the host while it does**: for text the functions in `text/text.cpp`, for a
+- **Blood lays out on the main thread and asks the host while it does**: for text the functions in `text/text.blood`, for a
   component the `size` given to `onNative`. What is measured is what is drawn: both go through `text::set`.
 - **Threads.** All of `host.h` is for the main thread unless it says otherwise. Work elsewhere comes back with `post(fn)`.
   A thread that ran Blood calls `blood_thread_leave` at its end.
@@ -315,8 +315,8 @@ What other parts build on, all in `host/win/text/`:
   `types()` answers true, so that letters go to the node and not to the shortcuts around it.
 - **Edit menus**: a node that is a `text::Acts` (`field.h`); `text::actMenu` opens the menu of a text. What is selected in texts
   is Blood (`select.blood`, with the rules in `across.blood`), and hears Ctrl+C, Ctrl+Insert and Ctrl+A itself.
-- **Text that is only read** (17): a node that is a `text::Selectable` (`select.h`) takes part in the selection of its view.
-- **Setting words**: `text/layout.h`; a node that uses facet 10 for words of its own is a `text::Restyled` to hear of it.
+- **Text that is only read** (17): a text (`text.blood`) takes part in the selection of its view; select.blood asks it by `selectable`, `place_at` and the others there.
+- **Setting words**: `text/layout.h` and `layout.blood`; facet 10 is kept by `text.blood` for any node (`styleOf` in C++), and tells fields and areas.
 
 The selection in texts needs no focus: it hears its keys through `hooks().selected`, after the node with the focus and before the
 shortcuts around that. A press on something that does nothing takes it away; a press on a button leaves it. A view among the words hears by
@@ -702,7 +702,7 @@ by the style of the window; a maximized window with a backdrop is without that s
   `axSelect` and `axExpand` do what the user asks for. All are asked again each time, so nothing has to be kept up to date.
 - Tabs, segments, days, links and menu items that are no nodes are *parts*, by numbers of their own: `axPieces`, `axPlace`.
 - What is edited, selected or read by letters, words and lines gives an `access::Words` from `axWords`: fields, editors, the
-  terminal. Without it a field has a name but no text. `text/text.cpp` is an example.
+  terminal. Without it a field has a name but no text. `text/text.blood` is an example.
 - It says what changes without Blood: `changed`, `wordsChanged`, `selectionChanged`, `focusMoved`; and `highlighted` for the item of
   a menu that gets its keys through `hooks().key`, as the keyboard stays elsewhere then.
 - `access::asked()` is true while something is done for assistive technology: a menu opens at its node then, not at the pointer.
@@ -794,7 +794,7 @@ events 6700 to 6708 and its keys as [the Blood side](windows-blood.md) says.
 - **A thread waits for one program**, runs Blood, and knows nothing of the main thread but its orders: `Run` (`process_run.blood`) hears what happened and
   says what to do, without a call to Windows, so it is tested on a Mac.
 - **The terminal's selection is Blood's**, for it goes into lines the host does not have. So it is a `text::Acts`, for menus, and no
-  `text::Selectable`: it does not join the selection of the texts around it, on the Mac neither.
+  text of `text.blood`'s: it does not join the selection of the texts around it, on the Mac neither.
 - **Its cells are whole pixels wide**, so the same size may have another number of columns on a screen of another scale.
 - **Files dropped on it** are pasted as paths, unless the app takes files there itself (`drag::wantsFiles`).
 
