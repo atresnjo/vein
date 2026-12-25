@@ -12,17 +12,6 @@ bool VeinPointerOnBar(Window *w, float y) { const Win &v = static_cast<const Win
 
 namespace vein {
 uint32_t mods() { return VeinMods(); }
-void cancelPress() { VeinCancelPress(); }
-void pressTaken() { VeinPressTaken(); }
-bool askMenu(Node *under) { return VeinAskMenu(under); }
 POINT pointerAt() { return VeinPointerAt(); }
 void cursorChanged(Node *n) { VeinCursorChanged(n); }
-Node *underFinger(Window &w, Point p) { return VeinUnderFinger(&w, plain::of(p)); }
-void handDown(Window &w, Point p, Node *under, uint32_t hand, uint32_t button, bool waits) { VeinHandDown(&w, plain::of(p), under, hand, button, waits); }
-void handMoved(Window &w, Point p, bool up) { VeinHandMoved(&w, plain::of(p), up); }
-void handDrags() { VeinHandDrags(); }
-bool handSelects() { return VeinHandSelects(); }
-void penHovers(Window *w, Point p) { VeinPenHovers(w, plain::of(p)); }
-uint32_t dragWays(Node &n, Point at) { return VeinDragWays(&n, plain::of(at)); }
-bool hearsHold(const Node &n) { return VeinHearsHold(&n); }
 }
