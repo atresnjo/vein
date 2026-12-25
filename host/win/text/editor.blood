@@ -1,0 +1,523 @@
+/// Text that is typed in: the letters, the selection, undo, and what keys and the pointer do to them, as Windows has
+/// it. Without a window or a layout: who shows the text answers where things are through `Shows`, so that a field, an
+/// area, rich text and a code editor can each show it their own way. Places are UTF-16 units, as input methods and UI
+/// Automation count them, and the text is held as those units so that a place needs no counting.
+namespace host.win.text.editor
+
+/// A point and a box in the points of who shows the text, y down.
+@derive(Copy) pub struct Point { pub x: f32, pub y: f32 }
+@derive(Copy) pub struct Rect { pub x: f32, pub y: f32, pub w: f32, pub h: f32 }
+/// A line as who shows the text has it: the last place on it included, its break not.
+@derive(Copy, Eq) pub struct Line { pub from: u32, pub to: u32 }
+
+/// A key that went down or up, as the host has it (`Key` of host.h): the virtual-key code, the scan code, the
+/// modifiers (`M_*`) and the chord as `View.keys` writes one.
+pub struct Key { pub vk: u32, pub scan: u32 = 0, pub down: bool = true, pub repeat: bool = false, pub mods: u32 = 0, pub chord: str = "" }
+pub const M_SHIFT: u32 = 1
+pub const M_CTRL: u32 = 2
+pub const M_ALT: u32 = 4
+pub const M_WIN: u32 = 8
+
+// The virtual keys it handles.
+priv const VK_BACK: u32 = 0x08
+priv const VK_PRIOR: u32 = 0x21
+priv const VK_NEXT: u32 = 0x22
+priv const VK_END: u32 = 0x23
+priv const VK_HOME: u32 = 0x24
+priv const VK_LEFT: u32 = 0x25
+priv const VK_UP: u32 = 0x26
+priv const VK_RIGHT: u32 = 0x27
+priv const VK_DOWN: u32 = 0x28
+priv const VK_INSERT: u32 = 0x2D
+priv const VK_DELETE: u32 = 0x2E
+
+/// What who shows the text knows: where things are, the clipboard, and what it is told. Each hook gets the editor as
+/// it is then.
+pub trait Shows {
+    /// The place nearest to a point, and whether that is the end of the line the point is on (`upper`).
+    fn place_at(mut s: Self, e: Editor, p: Point) -> (u32, bool)
+    /// The caret's box at a place: x, the top, 0, the height.
+    fn caret_at(mut s: Self, e: Editor, at: u32, upper: bool) -> Rect
+    fn line_at(mut s: Self, e: Editor, at: u32, upper: bool) -> Line
+    /// Whether the line runs from the right, where Left goes on instead of back.
+    fn runs_back(mut _s: Self, _e: Editor, _at: u32) -> bool { false }
+    /// How much of the text shows, for Page Up and Page Down.
+    fn shows(mut _s: Self, _e: Editor) -> f32 { 0.0 }
+    /// The user changed the text (what is selected may have moved too), or only the selection.
+    fn edited(mut _s: Self, _e: Editor) {}
+    fn moved(mut _s: Self, _e: Editor) {}
+    /// Puts text on the clipboard: whether it went.
+    fn to_clipboard(mut s: Self, text: [u16]) -> bool
+    /// The text on the clipboard, if it has some.
+    fn from_clipboard(mut s: Self) -> Option<Vec<u16>>
+    /// Pasting: true when it took something from the clipboard itself, such as files.
+    fn paste_other(mut _s: Self, _e: Editor) -> bool { false }
+}
+
+/// What turns one text into another: `length` units at `at` become `with`.
+pub struct Change { pub at: u32, pub length: u32, pub with: Vec<u16> }
+
+/// The smallest change from `was` to `now`, given that what follows the caret is likelier to have stayed. Never between
+/// the halves of a character.
+pub fn difference(was: [u16], now: [u16], caret: u32) -> Change {
+    let (a, b) = (was.len(), now.len())
+    let behind = a - std.num.min(caret.to_u64(), a)
+    let (tail, head): (u64, u64) = (0, 0)
+    while tail < behind && tail < b && was[a - 1 - tail] == now[b - 1 - tail] { tail += 1 }
+    while head < a - tail && head < b - tail && was[head] == now[head] { head += 1 }
+    if tail > 0 && host.win.text.bounds.low(was[a - tail]) { tail -= 1 }
+    if head > 0 && host.win.text.bounds.high(was[head - 1]) { head -= 1 }
+    Change { at: head.to_u32(), length: (a - tail - head).to_u32(), with: now[head..b - tail].to_vec() }
+}
+/// Where a place is once the change is made.
+pub fn shifted(at: u32, c: Change) -> u32 {
+    let n = c.with.len().to_u32()
+    if at >= c.at + c.length { at - c.length + n } else { std.num.min(at, c.at + n) }
+}
+
+/// What an edit of the user's was, for joining steps of undo.
+@derive(Copy, Eq) pub enum Kind { Typing, Erasing, Other }
+
+/// A step of undo: `was` at `at` became `now`, and where the selection was before.
+priv struct Step { at: u32, was: Vec<u16>, now: Vec<u16>, anchor: u32, caret: u32, kind: Kind }
+/// Steps of undo kept; past them the oldest tenth goes.
+priv const STEPS: u64 = 1000
+
+/// The text, its selection and its undo.
+pub struct Editor {
+    priv text: Vec<u16> = []
+    priv held: u32 = 0
+    priv tip: u32 = 0
+    priv above: bool = false
+    priv joins: bool = false
+    priv grouped: bool = false
+    /// The x that Up and Down go back to, below 0 for none.
+    priv goal: f32 = -1.0
+    /// What a drag selects by (1 letters, 2 words, 3 paragraphs), and what its press selected.
+    priv unit: u32 = 1
+    priv first: u32 = 0
+    priv last: u32 = 0
+    priv undone: Vec<Step> = []
+    priv redone: Vec<Step> = []
+    /// The text and the selection when a group began.
+    priv before: Vec<u16> = []
+    priv before_anchor: u32 = 0
+    priv before_caret: u32 = 0
+    /// One line: a line break never goes in, and Up and Down are not its own.
+    pub line: bool = false
+    pub read_only: bool = false
+    /// What it holds is neither copied nor told by its words.
+    pub secret: bool = false
+    /// So many characters at most, 0 for any number.
+    pub longest: u32 = 0
+}
+
+/// An empty editor.
+pub fn Editor.new() -> Editor { Editor {} }
+/// The text, as UTF-16 units.
+pub fn Editor.value(e: Editor) -> view Vec<u16> from { e } { e.text }
+/// Where the selection was begun, and where it ends now, the caret.
+pub fn Editor.anchor(e: Editor) -> u32 { e.held }
+pub fn Editor.caret(e: Editor) -> u32 { e.tip }
+/// The selection from its start to its end.
+pub fn Editor.from(e: Editor) -> u32 { std.num.min(e.held, e.tip) }
+pub fn Editor.to(e: Editor) -> u32 { std.num.max(e.held, e.tip) }
+/// Whether something is selected, not only a caret.
+pub fn Editor.selects(e: Editor) -> bool { e.held != e.tip }
+/// The caret stands at the end of a line that breaks there by itself, and not at the start of the next.
+pub fn Editor.upper(e: Editor) -> bool { e.above }
+/// A copy of what is selected.
+pub fn Editor.selected(e: Editor) -> Vec<u16> { e.text.slice(e.from().to_u64(), e.to().to_u64()) }
+/// Whether a group of `begin` is open.
+pub fn Editor.grouping(e: Editor) -> bool { e.grouped }
+/// Whether there is something to undo or to redo; never when read only.
+pub fn Editor.can_undo(e: Editor) -> bool { !e.read_only && !e.undone.is_empty() }
+pub fn Editor.can_redo(e: Editor) -> bool { !e.read_only && !e.redone.is_empty() }
+/// Typing that follows is a step of its own.
+pub fn Editor.seal(mut e: Editor) { e.joins = false }
+
+/// Selects from `anchor` to `caret`; `upper` as `Editor.upper`.
+pub fn Editor.select(mut e: Editor, anchor: u32, caret: u32, upper: bool) {
+    let a = host.win.text.bounds.whole(e.text, anchor)
+    let c = host.win.text.bounds.whole(e.text, caret)
+    if a != e.held || c != e.tip { e.joins = false }
+    e.held = a
+    e.tip = c
+    e.above = upper
+    e.goal = -1.0
+}
+/// Selects all of the text.
+pub fn Editor.select_all(mut e: Editor) { e.select(0, e.text.len().to_u32(), false) }
+
+priv fn Editor.put(mut e: Editor, at: u32, length: u32, with: [u16]) {
+    let (a, b) = (at.to_u64(), (at + length).to_u64())
+    let t: Vec<u16> = Vec.with_capacity(e.text.len() - (b - a) + with.len())
+    for i in 0..a { t.push(e.text[i]) }
+    for c in with { t.push(c) }
+    for i in b..e.text.len() { t.push(e.text[i]) }
+    e.text = t
+    e.above = false
+    e.goal = -1.0
+}
+
+/// Shows another text that is not the user's edit, and moves the selection along. What could be undone is forgotten.
+pub fn Editor.write(mut e: Editor, s: [u16]) {
+    let c = difference(e.text, s, e.to())
+    if c.length == 0 && c.with.is_empty() { return }
+    let (a, b) = (shifted(e.held, c), shifted(e.tip, c))
+    e.put(c.at, c.length, c.with)
+    e.held = host.win.text.bounds.whole(e.text, a)
+    e.tip = host.win.text.bounds.whole(e.text, b)
+    // Undoing past a value the app wrote would only bring it back.
+    e.undone.clear()
+    e.redone.clear()
+    e.joins = false
+}
+
+/// As much of `given` as may stand in place of `from` to `to`: one line for a field, CR and CR LF as LF otherwise, no
+/// NUL, within `longest` (which waits while a group is open).
+pub fn Editor.fitting(e: Editor, given: [u16], from: u32, to: u32) -> Vec<u16> {
+    let s: Vec<u16> = Vec.with_capacity(given.len())
+    let i: u32 = 0
+    while i < given.len() {
+        let n = host.win.text.bounds.break_at(given, i)
+        if n > 0 && (e.line || given[i] == '\r') {
+            s.push(if e.line { ' ' } else { '\n' })
+            i += n
+        } else {
+            if given[i] != 0 { s.push(given[i]) }
+            i += 1
+        }
+    }
+    if e.longest == 0 || e.grouped { return s }
+    let kept = host.win.text.bounds.scalars(e.text) - host.win.text.bounds.scalars(e.text.view_of()[from.to_u64()..to.to_u64()])
+    let room = if e.longest > kept { e.longest - kept } else { 0 }
+    if host.win.text.bounds.scalars(s) <= room { return s }
+    let (stop, used): (u32, u32) = (0, 0)
+    while stop < s.len() {
+        let next = host.win.text.bounds.next(s, stop)
+        used += host.win.text.bounds.scalars(s.view_of()[stop.to_u64()..next.to_u64()])
+        if used > room { break }
+        stop = next
+    }
+    s.truncate(stop.to_u64())
+    s
+}
+
+/// An edit of the user's: `with` for a stretch, as much of it as fits. False when nothing changed.
+pub fn Editor.replace(mut e: Editor, from: u32, to: u32, with: [u16], kind: Kind) -> bool {
+    if e.read_only { return false }
+    let (a, b) = if from > to { (to, from) } else { (from, to) }
+    a = host.win.text.bounds.whole(e.text, a)
+    b = std.num.min(b, e.text.len().to_u32())
+    let s = e.fitting(with, a, b)
+    if a == b && s.is_empty() { return false }
+    if !e.grouped {
+        let was = e.text.view_of()[a.to_u64()..b.to_u64()].to_vec()
+        e.keep(Step { at: a, was, now: s.clone(), anchor: e.held, caret: e.tip, kind })
+    }
+    e.put(a, b - a, s)
+    e.held = a + s.len().to_u32()
+    e.tip = e.held
+    true
+}
+/// Types over what is selected.
+pub fn Editor.type(mut e: Editor, s: [u16]) -> bool { e.replace(e.from(), e.to(), s, .Typing) }
+
+priv fn ends_spaced(s: Vec<u16>) -> bool { s.len() > 0 && host.win.text.bounds.space(s[s.len() - 1]) }
+/// Keeps a step of undo, joined to the last one when it goes on typing or erasing from there.
+priv fn Editor.keep(mut e: Editor, move s: Step) {
+    e.redone.clear()
+    if e.joins && e.undone.try_pop() is .Some(l) {
+        // A word typed after a space is a step of its own.
+        if s.kind == .Typing && l.kind == .Typing && s.was.is_empty() && s.at == l.at + l.now.len().to_u32() && !s.now.is_empty()
+            && host.win.text.bounds.break_at(s.now, 0) == 0 && !(ends_spaced(l.now) && !host.win.text.bounds.space(s.now[0])) {
+            for c in s.now { l.now.push(c) }
+            e.undone.push(l)
+            return
+        }
+        if s.kind == .Erasing && l.kind == .Erasing && s.now.is_empty() {
+            if s.at + s.was.len().to_u32() == l.at {
+                let was = s.was.clone()
+                for c in l.was { was.push(c) }
+                l.at = s.at
+                l.was = was
+                e.undone.push(l)
+                return
+            }
+            if s.at == l.at {
+                for c in s.was { l.was.push(c) }
+                e.undone.push(l)
+                return
+            }
+        }
+        e.undone.push(l)
+    }
+    e.joins = s.kind != .Other
+    e.undone.push(s)
+    if e.undone.len() > STEPS { e.undone.drop_front(STEPS / 10) }
+}
+
+/// All edits between `begin` and `end` are one step of undo, and `longest` waits: what an input method composes.
+pub fn Editor.begin(mut e: Editor) {
+    if e.grouped { return }
+    e.grouped = true
+    e.before = e.text.clone()
+    e.before_anchor = e.held
+    e.before_caret = e.tip
+}
+pub fn Editor.end(mut e: Editor) {
+    if !e.grouped { return }
+    e.grouped = false
+    let c = difference(e.before, e.text, e.before.len().to_u32())
+    if c.length > 0 || !c.with.is_empty() {
+        let was = e.before.view_of()[c.at.to_u64()..(c.at + c.length).to_u64()].to_vec()
+        e.keep(Step { at: c.at, was, now: c.with, anchor: e.before_anchor, caret: e.before_caret, kind: .Other })
+    }
+    e.before.clear()
+    e.joins = false
+}
+
+/// Undoes the last step, or does again the last undone, and tells `edited`.
+pub fn Editor.undo<S: Shows>(mut e: Editor, mut s: S) {
+    if !e.can_undo() || e.grouped { return }
+    let .Some(step) = e.undone.try_pop() else { return }
+    e.put(step.at, step.now.len().to_u32(), step.was)
+    e.held = step.anchor
+    e.tip = step.caret
+    e.redone.push(step)
+    e.joins = false
+    Shows.edited(mut s, e)
+}
+pub fn Editor.redo<S: Shows>(mut e: Editor, mut s: S) {
+    if !e.can_redo() || e.grouped { return }
+    let .Some(step) = e.redone.try_pop() else { return }
+    e.put(step.at, step.was.len().to_u32(), step.now)
+    e.held = step.at + step.now.len().to_u32()
+    e.tip = e.held
+    e.undone.push(step)
+    e.joins = false
+    Shows.edited(mut s, e)
+}
+
+// ---- The clipboard
+
+/// Copies what is selected. A field that hides its letters gives none.
+pub fn Editor.copy_selected<S: Shows>(e: Editor, mut s: S) -> bool { !e.secret && e.selects() && Shows.to_clipboard(mut s, e.selected()) }
+/// Copies what is selected and erases it.
+pub fn Editor.cut<S: Shows>(mut e: Editor, mut s: S) -> bool {
+    if e.read_only || !e.copy_selected(mut s) { return false }
+    e.erase(mut s, e.from(), e.to())
+}
+/// Types what is on the clipboard over what is selected; `paste_other` first.
+pub fn Editor.paste<S: Shows>(mut e: Editor, mut s: S) -> bool {
+    if e.read_only { return false }
+    if Shows.paste_other(mut s, e) { return true }
+    let .Some(t) = Shows.from_clipboard(mut s, ) else { return false }
+    if !e.replace(e.from(), e.to(), t, .Other) { return false }
+    Shows.edited(mut s, e)
+    true
+}
+priv fn Editor.erase<S: Shows>(mut e: Editor, mut s: S, from: u32, to: u32) -> bool {
+    if !e.replace(from, to, [], .Erasing) { return false }
+    Shows.edited(mut s, e)
+    true
+}
+
+// ---- Keys
+
+priv fn Editor.go<S: Shows>(mut e: Editor, mut s: S, to: u32, extend: bool, upper: bool) {
+    if !extend { e.held = to }
+    e.tip = to
+    e.above = upper
+    e.joins = false
+    e.goal = -1.0
+    Shows.moved(mut s, e)
+}
+/// Up and Down by `lines`, or Page Up and Down by `by` points, keeping to the x where it began.
+priv fn Editor.vertical<S: Shows>(mut e: Editor, mut s: S, lines: i32, by: f32, extend: bool) {
+    let size = e.text.len().to_u32()
+    let l = Shows.line_at(mut s, e, e.tip, e.above)
+    let c = Shows.caret_at(mut s, e, e.tip, e.above)
+    let x = if e.goal >= 0.0 { e.goal } else { c.x }
+    let p = Point { x, y: c.y + c.h / 2.0 + by }
+    if lines != 0 {
+        let (at, up) = (0u32, false)
+        if lines > 0 {
+            if l.to >= size {
+                if extend { e.go(mut s, size, true, false) }
+                return
+            }
+            at = l.to + host.win.text.bounds.break_at(e.text, l.to)
+        } else {
+            if l.from == 0 {
+                if extend { e.go(mut s, 0, true, false) }
+                return
+            }
+            let n = host.win.text.bounds.break_before(e.text, l.from)
+            at = l.from - n
+            up = n == 0
+        }
+        let r = Shows.caret_at(mut s, e, at, up)
+        p.y = r.y + r.h / 2.0
+    }
+    let (to, upper) = Shows.place_at(mut s, e, p)
+    e.go(mut s, to, extend, upper)
+    e.goal = x
+}
+
+/// A key that went down. True when it was the text's own; letters come as characters, to `type`.
+pub fn Editor.key<S: Shows>(mut e: Editor, mut s: S, k: Key) -> bool {
+    let (shift, ctrl, alt) = (k.mods & M_SHIFT != 0, k.mods & M_CTRL != 0, k.mods & M_ALT != 0)
+    let size = e.text.len().to_u32()
+    if !k.down || k.mods & M_WIN != 0 || (ctrl && alt) { return false }
+    if alt {
+        if k.vk != VK_BACK { return false }
+        if shift { e.redo(mut s) } else { e.undo(mut s) }
+        return true
+    }
+    let vk = k.vk
+    if vk == VK_LEFT || vk == VK_RIGHT {
+        let on = (vk == VK_RIGHT) != Shows.runs_back(mut s, e, e.tip)
+        if !shift && !ctrl && e.selects() { e.go(mut s, if on { e.to() } else { e.from() }, false, false) }
+        else if ctrl && e.secret { e.go(mut s, if on { size } else { 0 }, shift, false) }
+        else if ctrl { e.go(mut s, if on { host.win.text.bounds.next_word(e.text, e.tip) } else { host.win.text.bounds.prev_word(e.text, e.tip) }, shift, false) }
+        else { e.go(mut s, if on { host.win.text.bounds.next(e.text, e.tip) } else { host.win.text.bounds.prev(e.text, e.tip) }, shift, false) }
+        return true
+    }
+    if vk == VK_HOME {
+        let to = if ctrl { 0 } else { Shows.line_at(mut s, e, e.tip, e.above).from }
+        e.go(mut s, to, shift, false)
+        return true
+    }
+    if vk == VK_END {
+        let to = if ctrl { size } else { Shows.line_at(mut s, e, e.tip, e.above).to }
+        e.go(mut s, to, shift, !ctrl && to < size && host.win.text.bounds.break_at(e.text, to) == 0)
+        return true
+    }
+    if vk == VK_UP || vk == VK_DOWN {
+        if e.line { return false }
+        if !ctrl {
+            e.vertical(mut s, if vk == VK_UP { -1 } else { 1 }, 0.0, shift)
+            return true
+        }
+        let (a, b) = host.win.text.bounds.paragraph(e.text, e.tip)
+        let to = if vk == VK_DOWN { b + host.win.text.bounds.break_at(e.text, b) }
+            else if e.tip > a || a == 0 { a }
+            else { host.win.text.bounds.paragraph(e.text, a - host.win.text.bounds.break_before(e.text, a)).0 }
+        e.go(mut s, to, shift, false)
+        return true
+    }
+    if vk == VK_PRIOR || vk == VK_NEXT {
+        if e.line || ctrl { return false }
+        let page = std.num.max(Shows.shows(mut s, e) - Shows.caret_at(mut s, e, e.tip, e.above).h, 2.0)
+        e.vertical(mut s, 0, if vk == VK_PRIOR { -page } else { page }, shift)
+        return true
+    }
+    if vk == VK_BACK {
+        if e.read_only { return false }
+        if e.selects() { e.erase(mut s, e.from(), e.to()) }
+        else {
+            let from = if !ctrl { host.win.text.bounds.back(e.text, e.tip) } else if e.secret { 0 } else { host.win.text.bounds.prev_word(e.text, e.tip) }
+            e.erase(mut s, from, e.tip)
+        }
+        return true
+    }
+    if vk == VK_DELETE {
+        if e.read_only { return false }
+        if shift && !ctrl { e.cut(mut s) }
+        else if e.selects() { e.erase(mut s, e.from(), e.to()) }
+        else {
+            let to = if !ctrl { host.win.text.bounds.next(e.text, e.tip) } else if e.secret { size } else { host.win.text.bounds.next_word(e.text, e.tip) }
+            e.erase(mut s, e.tip, to)
+        }
+        return true
+    }
+    if vk == VK_INSERT {
+        if ctrl == shift { return false }
+        if ctrl { e.copy_selected(mut s) } else { e.paste(mut s) }
+        return true
+    }
+    if !ctrl { return false }
+    if vk == 'V' {
+        e.paste(mut s)
+        return true
+    }
+    if vk == 'Z' {
+        if shift { e.redo(mut s) } else { e.undo(mut s) }
+        return true
+    }
+    if shift { return false }
+    if vk == 'A' {
+        e.select_all()
+        e.joins = false
+        Shows.moved(mut s, e)
+        return true
+    }
+    if vk == 'C' {
+        e.copy_selected(mut s)
+        return true
+    }
+    if vk == 'X' {
+        e.cut(mut s)
+        return true
+    }
+    if vk == 'Y' {
+        e.redo(mut s)
+        return true
+    }
+    false
+}
+
+// ---- The pointer
+
+/// A press at a point: 1 click sets the caret (with `extend`, Shift, it extends), 2 select a word, 3 the paragraph. A
+/// drag goes on by the same measure.
+pub fn Editor.press<S: Shows>(mut e: Editor, mut s: S, p: Point, clicks: u32, extend: bool) {
+    let (at, up) = Shows.place_at(mut s, e, p)
+    e.joins = false
+    e.goal = -1.0
+    e.unit = if clicks > 0 { (clicks - 1) % 3 + 1 } else { 1 }
+    if e.unit == 1 || extend {
+        if !extend { e.held = at }
+        e.tip = at
+        e.above = up
+        e.unit = 1
+        e.first = e.held
+        e.last = e.held
+    } else {
+        // The letter under the pointer, not the gap nearest to it.
+        if at > 0 && (up || (Shows.caret_at(mut s, e, at, up).x > p.x) != Shows.runs_back(mut s, e, at)) { at = host.win.text.bounds.prev(e.text, at) }
+        let (a, b) = if e.secret || (e.line && e.unit == 3) { (0u32, e.text.len().to_u32()) }
+            else if e.unit == 2 { host.win.text.bounds.word(e.text, at, true) }
+            else { host.win.text.bounds.paragraph(e.text, at) }
+        e.first = a
+        e.last = b
+        if e.unit == 3 && !e.line { e.last += host.win.text.bounds.break_at(e.text, e.last) }
+        e.held = e.first
+        e.tip = e.last
+        e.above = false
+    }
+    Shows.moved(mut s, e)
+}
+/// The pointer moved with the button down.
+pub fn Editor.drag<S: Shows>(mut e: Editor, mut s: S, p: Point) {
+    let (at, up) = Shows.place_at(mut s, e, p)
+    let (a, b) = (e.held, e.tip)
+    if e.unit == 1 {
+        e.tip = at
+        e.above = up
+    } else if !e.secret {
+        let (from, to) = if e.unit == 2 { host.win.text.bounds.word(e.text, at, true) } else { host.win.text.bounds.paragraph(e.text, at) }
+        if e.unit == 3 { to += host.win.text.bounds.break_at(e.text, to) }
+        if at < e.first {
+            e.held = e.last
+            e.tip = from
+        } else {
+            e.held = e.first
+            e.tip = if at > e.last { to } else { e.last }
+        }
+        e.above = false
+    }
+    if e.held != a || e.tip != b { Shows.moved(mut s, e) }
+}
