@@ -1,5 +1,5 @@
-// What drop's board.blood and carry.blood still call of this folder's C++: thin entries over bits.blood, until they call that
-// themselves. flat.cpp has the bodies.
+// What the Blood of other parts still calls of this folder's C++: thin entries over bits.blood for drop's board.blood and carry.blood,
+// until they call bits.blood themselves. flat.cpp has the bodies.
 #pragma once
 #include "../blood.h"
 
