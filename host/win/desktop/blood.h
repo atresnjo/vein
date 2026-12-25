@@ -12,5 +12,9 @@ HICON VeinIconDrawn(int32_t side, void (*draw)(Draw *d, IUnknown *data), IUnknow
 /// A few letters in the middle of `box`, smaller when they do not fit. icon.cpp
 void VeinLettersIn(Draw *d, const char *text, uint64_t length, const Rect *box, float size, const D2D1_COLOR_F *ink);
 
+// registry
+/// It was installed as a package (MSIX). app.cpp
+bool VeinPackaged();
+
 }
 }
