@@ -435,7 +435,6 @@ void VeinWork(void (*f)(uint64_t), uint64_t data) {
     auto *j = new Job{f, data};
     if (!TrySubmitThreadpoolCallback(run, j, nullptr)) run(nullptr, j);
 }
-void VeinApart(void (*f)(uint64_t), uint64_t data) { sys::apart([=] { f(data); }); }
 int32_t VeinAppTrap() { return blood_cdylib_last_trap(); }
 plain::Reader VeinAppTrapMessage() { const char *why = blood_last_trap_msg(); return lend(std::string(why ? why : "")); }
 void VeinAppThreadLeave() { blood_thread_leave(); }
