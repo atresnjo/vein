@@ -184,7 +184,8 @@ public final class Vein {
 
     static void frame(View v, int l, int t, int r, int b) { if (v instanceof Holder) ((Holder) v).frame(l, t, r, b); else VeinBox.place(v, l, t, r, b); }
     static void paint(View v, int bg, int hover, int border, float borderPx, float radiusPx, float alpha, int flags) {
-        if (v instanceof Holder) v = ((Holder) v).inside();
+        // A holder's children get the paint, but for a stack, tabs and columns: their frame is around their bars too.
+        if (v instanceof Holder && !(v instanceof VeinNav.Owner)) v = ((Holder) v).inside();
         if (v instanceof VeinBox) ((VeinBox) v).paint(bg, hover, border, borderPx, radiusPx, flags);
         else if (v instanceof VeinScroll) ((VeinScroll) v).paint(bg, border, borderPx, radiusPx);
         else if (v instanceof VeinText) ((VeinText) v).paint(bg, border, borderPx, radiusPx, flags);
