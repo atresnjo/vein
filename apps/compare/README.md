@@ -68,6 +68,8 @@ Settings, as variables of the environment or as launch arguments of the form `NA
 | `VEIN_BENCH_RUNS` | runs of each test, 5 when empty |
 | `VEIN_BENCH_ROUND` | the number of the first run in the results, for runs that take turns with other apps |
 | `VEIN_BENCH_EXIT` | `1` ends the app when it is done |
+| `VEIN_BENCH_HZ` | `120` floods with an update at each refresh the display can do; the results are named `vein-120` |
+| `VEIN_BENCH_KEYED` | `1` gives the rows of the long list keys, their ids; the results are named `vein-keyed` |
 
 The whole run of all five tests once takes about four minutes on the simulator.
 
@@ -80,12 +82,15 @@ Each finished test prints one line on the standard output, `VEINBENCH {…}`, an
 
 The lines have the form of Blood Native's `results/*.jsonl`, with `"subject":"vein"`:
 
-- a timed update: `["select", {"shown": 0.7, "view": 0.02}]`. `shown` is the number in the table, in milliseconds;
-  `view` is the part of it spent in the app's `view`.
-- a flood: `["fps 2000 cells", {"seconds", "fresh", "fps", "main_ms", "own_ms", "dropped", "hz", "steps", "readings_x10"}]`.
-  `fresh / seconds` is the frame rate, as upstream's `measure.mts` reads it. `main_ms` is the main thread's work for one
-  frame, `own_ms` Vein's part of that, `hz` the display's refresh rate, `steps` the updates made.
-- `lost`: updates left out because the next step came before the run loop was done with them (see below). It should be 0.
+- a timed update: `["select", {"shown": 0.7, "view": 0.02, "later": 0}]`. `shown` is the number in the table, in
+  milliseconds; `view` is the part of it spent in the app's `view`; `later` is how often Vein changed views again after
+  the end that was timed, and before the next step. It should be 0.
+- a flood: `["fps 2000 cells", {"seconds", "ticks", "fresh", "mounts", "main", "process"}]`, as in upstream's results:
+  `fresh / seconds` is the frame rate. `main` and `process` are the seconds of processor time of the main thread and of
+  all threads.
+- `views`: all views in the app's windows after the first create.
+- `before` and `after`: the heat (`ProcessInfo.thermalState`), Low Power Mode, and whether the app was in front.
+- `lost`: steps that came before the update before them had ended. It should be 0.
 
 `node apps/compare/report.mjs vein.log upstream/examples/bench/results/latest.jsonl` prints one table of both: for
 each row the median of the runs' medians, the range of the run medians, and the number of runs; the best is marked
@@ -119,18 +124,19 @@ The same end point in both:
   update is sent (`dispatch` for React, `on` for Blood Native). Fabric's `mountingManager:didMountComponentsWithRootTag:`
   marks the mount. The end is the next time the main run loop is about to sleep: an observer of `kCFRunLoopBeforeWaiting`
   with the last order, which comes after Core Animation's own observer, where UIKit lays out and commits the views.
-- Here (`meter.blood`): the clock starts just before `on` changes the model; Vein then runs `view`, lays the frame out,
-  compares it with the last and applies the changes to the native views, all on the main thread in the same turn. The
-  end is the first `kCFRunLoopBeforeWaiting` after that, with the same observer: the last order, after Core Animation's.
+- Here (`meter.blood`): the clock starts when the event reaches Vein's runtime (`vein_send`). Vein runs `view` once with
+  the event, to find out whom it is for, then `on` changes the model; then it runs `view` again, lays the frame out,
+  compares it with the last and applies the changes to the native views, all on the main thread in the same turn. All of
+  that counts. The end is the first `kCFRunLoopBeforeWaiting` after that, with the same observer: the last order, after
+  Core Animation's.
 
-Frames per second:
+Frames per second, the same in both:
 
-- Upstream: a display link (60 to 120 Hz) counts the refreshes that came after a mount; a new update is sent at most once
-  per `requestAnimationFrame`, and only once the one before was mounted; for 4 seconds (grid) or 3 (counts).
-- Here: Vein's own performance monitor (`system.set_monitor(.Hidden)`), whose display link counts the refreshes in which
-  operations were applied: the same definition. Its rate follows the display (`maximumFramesPerSecond`). Updates follow
-  one another as fast as they can: a run-loop timer of 1 ms starts the next one after Core Animation committed the last.
-  The monitor reports once a second, so a flood lasts one second longer than upstream's and its first reading is left out.
+- One display link that asks for 60 to 120 Hz counts the refreshes that came after new views.
+- Another one, as the system hands it out, asks for the updates, one at each refresh. That is what React Native's
+  `requestAnimationFrame` follows; on an iPhone with a 120 Hz display it runs at 60. So 60 is the most any of them can
+  reach there. With `VEIN_BENCH_HZ=120` Vein gets 120 updates a second instead, which is no comparison with the others.
+- For 4 seconds (grid) or 3 (counts).
 
 ## Where Vein's scenes differ from upstream's
 
@@ -139,16 +145,13 @@ Frames per second:
   set it by itself.
 - **The `×`.** A tappable box with a text, as upstream's `v.button` and React Native's `Pressable` with a `Text` are, not
   a system button (`v.button` in Vein is a `UIButton`).
+- **Rows by their place.** `v.list` keeps the views of a row for the place, and gives them the texts of the row that is
+  there now. In upstream's lists the views go with the row, by its id. `VEIN_BENCH_KEYED=1` gives Vein's rows keys too.
 - **The grid.** Vein's styles have no absolute position. The cells are a grid of `across` equal columns (`v.grid`), each as
   high as it is wide, which puts them on the same places with the same sizes; upstream places each cell absolutely.
 - **The search field's margin** is a facet, `v.margin`, as Vein does it.
 - **Reloading.** Upstream reloads its JavaScript between two jobs. This app stays and resets its model to the start (the
   same seed, no rows) before each job, and waits 300 ms, as upstream does after a reload.
-- **The pause after an update.** Upstream waits for the end and then 100 ms (150 for search). Here the next step comes
-  100 ms (150) plus twice the longest update of the test so far after the update was applied, one second before the
-  first. Vein's timers and blocks on the main queue can be served before the run loop's last observer when they are due,
-  so a shorter pause could start the next step inside the update being timed. An update whose end the next step had to
-  wait for is left out and counted in `lost`.
 - **Taking turns.** Upstream runs its four versions in one app, in an order that changes with every run. This is another
   app: to take turns, run it with `VEIN_BENCH_RUNS=1` and `VEIN_BENCH_ROUND=n` between upstream's runs.
-- **Not measured here:** upstream's `views` count, the start of the app, memory.
+- **Not measured here:** the start of the app, memory.

@@ -8,6 +8,8 @@ const COLORS: [str; 11] = ["red", "yellow", "blue", "green", "pink", "brown", "p
 const NOUNS: [str; 13] = ["table", "chair", "house", "bbq", "desk", "car", "pony", "cookie", "sandwich", "burger", "pizza", "mouse", "keyboard"]
 const PHRASE: str = "small red table"
 const TESTS: str = "long,search,grid,table,counts"
+/// How long the timer waits while the meter starts the steps: after an update, and in a flood.
+const REST: u32 = 3_600_000
 
 pub struct Row { id: u64 = 0, label: str = "" }
 @derive(Copy)
@@ -16,7 +18,7 @@ pub struct Hit { at: u64 = 0, score: i64 = 0 }
 /// What a step of a test does: an update, timed when it has a name; an update that is not waited for; a pause; updates
 /// in every frame for `n` seconds.
 @derive(Copy, Eq)
-pub enum Kind { Op, Set, Wait, Flood }
+pub enum Kind { Op, Set, Wait, Flood, Views }
 pub struct Step { kind: Kind = .Op, name: str = "", code: u32 = 0, n: u64 = 0 }
 pub struct Job { label: str = "", round: u64 = 0 }
 
@@ -47,27 +49,25 @@ pub struct State {
     samples: str = ""
     all: str = ""
     leave: bool = false
-    // A flood, and what the performance monitor read during it.
+    // A flood.
     flooding: bool = false
     flood_code: u32 = 0
     flood_name: str = ""
-    flood_from: u64 = 0
     flood_until: u64 = 0
-    flood_steps: u64 = 0
-    readings: Vec<system.Perf> = []
-    hz: f32 = 0.0
+    flood_seconds: u64 = 0
+    /// Updates at each refresh the display can do, instead of at each a display link gets by itself.
+    fastest: bool = false
+    /// The rows of the long list have keys: a row's views go with the row, not with its place.
+    keyed: bool = false
+    before: str = ""
     /// The timer that starts the next step: a new one for each step, and one that repeats in a flood.
     wait_ms: u32 = 0
-    /// The longest update of the job so far, in microseconds, and the updates left out because the next step came
-    /// before the run loop was done with them.
-    slowest: u64 = 0
-    known: bool = false
+    /// Steps that came before the run loop was done with the update before them. There should be none.
     lost: u64 = 0
-    late: bool = false
     wait_key: u64 = 0
 }
 
-pub enum Msg { Go, Flood, Select(u64), Remove(u64), Perf(system.Monitor, Option<system.Perf>) }
+pub enum Msg { Go, Flood, Select(u64), Remove(u64) }
 
 pub fn init(mut s: State, mut c: vein.Cmds<Msg>) needs { Sys, std.Unsafe } {
     s.meter = meter_start()
@@ -75,6 +75,8 @@ pub fn init(mut s: State, mut c: vein.Cmds<Msg>) needs { Sys, std.Unsafe } {
     let runs = std.num.parse_u64(setting("VEIN_BENCH_RUNS")) catch { _ => 5 }
     let first = std.num.parse_u64(setting("VEIN_BENCH_ROUND")) catch { _ => 0 }
     s.leave = setting("VEIN_BENCH_EXIT") == "1"
+    s.fastest = setting("VEIN_BENCH_HZ") == "120"
+    s.keyed = setting("VEIN_BENCH_KEYED") == "1"
     for t in (if tests == "" { TESTS } else { tests }).split(",") { if plan(t).len() == 0 { say("VEINBENCH no test named $t") } }
     for round in first..first + runs {
         for t in (if tests == "" { TESTS } else { tests }).split(",") { if t.len() > 0 { s.jobs.push(Job { label: t.clone(), round }) } }
@@ -89,7 +91,6 @@ pub fn on(mut s: State, move msg: Msg, mut c: vein.Cmds<Msg>) needs { Sys, std.U
         .Flood => s.flood(mut c)
         .Select(id) => s.selected = id
         .Remove(id) => s.rows.retain { r => r.id != id }
-        .Perf(_, p) => if s.flooding && p is .Some(r) { if now_ns() > s.flood_from + 1_500_000_000 { s.readings.push(r) } }
     }
 }
 
@@ -108,9 +109,10 @@ fn State.begin_job(mut s: State, mut c: vein.Cmds<Msg>) needs { Sys } {
     s.rings = []; s.tick = 0; s.names = []; s.query = ""; s.hits = []; s.found = 0; s.counts = []
     s.steps = plan(label)
     s.at = 0
+    s.before = facts()
     s.gap = if label == "search" { 150 } else { 100 }
     s.samples = ""
-    s.known = false; s.slowest = 0; s.lost = 0; s.late = false
+    s.lost = 0
     s.after(300)
 }
 
@@ -121,10 +123,6 @@ fn State.after(mut s: State, ms: u32) {
     s.wait_key += 1
 }
 
-/// How long after an update the next step starts: Blood Native's pause, and twice the longest update so far, so that
-/// the timer is not due before the run loop is done with this one. A second for the first update of a job.
-fn State.wait_for(s: State) -> u32 { s.gap + (if s.known { (s.slowest * 2 / 1000).to_u32() } else { 1000 }) }
-
 fn State.sample(mut s: State, name: str, body: str) {
     if s.samples.len() > 0 { s.samples.push(",") }
     s.samples.push("[\"$name\",$body]")
@@ -134,76 +132,60 @@ fn State.sample(mut s: State, name: str, body: str) {
 fn State.collect(mut s: State) -> bool needs { std.Unsafe } {
     if s.pending.len() == 0 { return true }
     let (shown, view) = meter_read(s.meter)
-    if shown == 0 { s.late = true; return false }
+    if shown == 0 { return false }
     let name = std.mem.take(mut s.pending)
-    if !s.known || shown > s.slowest { s.slowest = shown; s.known = true }
-    // An update that the next step had to wait for has that step's own round in its time: it is left out, and counted.
-    if s.late { s.lost += 1 } else if name != "-" { s.sample(name, "{\"shown\":${ms(shown)},\"view\":${ms(view)}}") }
-    s.late = false
+    if name != "-" { s.sample(name, "{\"shown\":${ms(shown)},\"view\":${ms(view)},\"later\":${meter_later(s.meter)}}") }
     true
 }
 
 fn State.go(mut s: State, mut c: vein.Cmds<Msg>) needs { Sys, std.Unsafe } {
-    if !s.collect() { s.after(s.wait_for()); return }
+    if !s.collect() { s.lost += 1 }
     if s.at >= s.steps.len() { s.end_job(mut c); return }
     let (kind, code, n) = (s.steps[s.at].kind, s.steps[s.at].code, s.steps[s.at].n)
     let name = s.steps[s.at].name.clone()
     s.at += 1
     match kind {
         .Op => {
-            meter_arm(s.meter, now_ns())
+            meter_arm(s.meter, s.gap)
             s.pending = move name
             if s.pending.len() == 0 { s.pending = "-" }
             s.run(code, n)
-            s.after(s.wait_for())
+            s.wait_ms = REST
         }
         .Set => { s.run(code, n); s.after(1) }
         .Wait => s.after(n.to_u32())
+        .Views => { s.sample("views", "${views()}"); s.after(1) }
         .Flood => {
-            system.set_monitor(mut c, .Hidden)
+            // The first `.Flood` comes from the timer, and the display link sends the others in its name.
             s.flooding = true
             s.flood_code = code
             s.flood_name = move name
-            s.flood_from = now_ns()
-            // One second more than Blood Native floods: the monitor reports once a second, and the first is left out.
-            s.flood_until = s.flood_from + (n + 1) * 1_000_000_000
-            s.flood_steps = 0
-            s.readings = []
+            s.flood_until = 0
+            s.flood_seconds = n
             s.after(1)
         }
     }
 }
 
-/// One update as soon as the last one is on screen: a timer of 1 ms that repeats starts an update in each turn of the
-/// run loop, after Core Animation committed the one before.
-fn State.flood(mut s: State, mut c: vein.Cmds<Msg>) needs { Sys } {
-    let now = now_ns()
-    if now < s.flood_until {
-        s.run(s.flood_code, 0)
-        s.flood_steps += 1
+/// One update at each refresh, for as long as Blood Native floods.
+fn State.flood(mut s: State, mut c: vein.Cmds<Msg>) needs { Sys, std.Unsafe } {
+    if s.flood_until == 0 {
+        s.flood_until = now_ns() + s.flood_seconds * 1_000_000_000
+        s.wait_ms = REST
+        watch(s.meter, s.fastest)
         return
     }
-    system.set_monitor(mut c, .Off)
+    if now_ns() < s.flood_until { s.run(s.flood_code, 0); return }
+    let w = unwatch(s.meter)
     s.flooding = false
-    let seconds = (now - s.flood_from).to_f64() / 1e9
-    let (fps, main, own, dropped) = (0.0f64, 0.0f64, 0.0f64, 0.0f64)
-    let each = ""
-    for r in s.readings {
-        fps += r.fps.to_f64(); main += r.main_ms.to_f64(); own += r.own_ms.to_f64(); dropped += r.dropped.to_f64()
-        s.hz = r.refresh_rate
-        if each.len() > 0 { each.push(",") }
-        each.push("${(r.fps * 10.0).round().to_i64()}")
-    }
-    let k = std.num.max<u64>(s.readings.len(), 1).to_f64()
     let name = std.mem.take(mut s.flood_name)
-    // `fresh / seconds` is what Blood Native's measure.mts reads as frames per second.
-    s.sample(name, "{\"seconds\":${ms((seconds * 1e6).to_u64())},\"fresh\":${ms((fps / k * seconds * 1e6).to_u64())},\"fps\":${ms((fps / k * 1e6).to_u64())},\"main_ms\":${ms((main / k * 1e6).to_u64())},\"own_ms\":${ms((own / k * 1e6).to_u64())},\"dropped\":${ms((dropped / k * 1e6).to_u64())},\"hz\":${ms((s.hz.to_f64() * 1e6).to_u64())},\"steps\":${s.flood_steps},\"readings_x10\":[$each]}")
+    s.sample(name, "{\"seconds\":${w.seconds},\"ticks\":${w.ticks},\"fresh\":${w.fresh},\"mounts\":${w.mounts},\"main\":${w.main},\"process\":${w.process}}")
     s.after(1)
 }
 
 fn State.end_job(mut s: State, mut c: vein.Cmds<Msg>) needs { Sys } {
     let j = s.jobs[s.job].round
-    let line = "{\"subject\":\"vein\",\"label\":\"${s.jobs[s.job].label}\",\"round\":$j,\"gap\":${s.gap},\"dev\":false,\"lost\":${s.lost},\"hz\":${ms((s.hz.to_f64() * 1e6).to_u64())},\"samples\":[${s.samples}]}"
+    let line = "{\"subject\":\"${if s.keyed { "vein-keyed" } else if s.fastest { "vein-120" } else { "vein" }}\",\"label\":\"${s.jobs[s.job].label}\",\"round\":$j,\"gap\":${s.gap},\"dev\":false,\"lost\":${s.lost},\"before\":${s.before},\"after\":${facts()},\"samples\":[${s.samples}]}"
     say("VEINBENCH $line")
     s.all.push(line)
     s.all.push("\n")
@@ -214,9 +196,10 @@ fn State.end_job(mut s: State, mut c: vein.Cmds<Msg>) needs { Sys } {
 
 fn op(name: str, code: u32, n: u64) -> Step { Step { kind: .Op, name: name.clone(), code, n } }
 
-/// The steps of Blood Native's examples/bench/measure.mts, but `views`.
+/// The steps of Blood Native's examples/bench/measure.mts.
 fn list(mut p: Vec<Step>, count: u64) {
     p.push(op("first create", 1, count))
+    p.push(Step { kind: .Views })
     p.push(op("", 7, 0))
     for _ in 0..5 { p.push(op("create", 1, count)); p.push(op("clear", 7, 0)) }
     p.push(op("", 1, count))
@@ -397,7 +380,6 @@ const MATCH: vein.Style = vein.Style { w: .Fill, font: vein.Font { size: 17.0, w
 pub fn view(s: State, mut v: vein.View<Msg>) needs { Sys, std.Unsafe } {
     meter_view(s.meter, false, now_ns())
     v.col("root", PAGE) { mut v =>
-        if s.flooding { system.on_monitor(mut v, { m, p => .Perf(m, p) }) }
         if s.wait_ms > 0 { v.every("step ${s.wait_key}", s.wait_ms, if s.flooding { Msg.Flood } else { Msg.Go }) }
         if s.scene == 0 { table(s, mut v) } else if s.scene == 1 { grid(s, mut v) } else if s.scene == 2 { found(s, mut v) } else { counts(s, mut v) }
     }
@@ -406,7 +388,11 @@ pub fn view(s: State, mut v: vein.View<Msg>) needs { Sys, std.Unsafe } {
 
 fn table(s: State, mut v: vein.View<Msg>) {
     if s.long {
-        v.list("long", s.rows.len(), TALL, PAGE) { mut v, i => line(s.rows[i], s.selected, "row", mut v) }
+        if s.keyed {
+            let _ = v.list_with("long", s.rows.len(), vein.List { estimate: TALL }, PAGE, { i => vein.Item { key: s.rows[i].id, size: TALL } }) { mut v, i => line(s.rows[i], s.selected, "row", mut v) }
+        } else {
+            v.list("long", s.rows.len(), TALL, PAGE) { mut v, i => line(s.rows[i], s.selected, "row", mut v) }
+        }
     } else {
         v.scroll("table", PAGE) { mut v => for r in s.rows { line(r, s.selected, "${r.id}", mut v) } }
     }
@@ -468,5 +454,10 @@ fn counts(s: State, mut v: vein.View<Msg>) {
 @export("vein_open") pub fn vein_open() -> u64 { vein.open<State, Msg>(State {}) }
 @export("vein_take") pub fn vein_take(app: u64, mut out: [u8]) -> u64 { vein.take<State, Msg>(app, mut out) }
 @export("vein_send") pub fn vein_send(app: u64, events: [u8]) -> u64 {
-    provide { std.Unsafe } { provide { Sys, vein.HostText, vein.Measure.Native } { vein.send<State, Msg>(app, events, init, view, on) } }
+    provide { std.Unsafe } { provide { Sys, vein.HostText, vein.Measure.Native } {
+        meter_sent(events)
+        let n = vein.send<State, Msg>(app, events, init, view, on)
+        meter_answered(n)
+        n
+    } }
 }

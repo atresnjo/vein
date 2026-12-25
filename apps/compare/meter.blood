@@ -16,6 +16,20 @@ pub extern service Sys {
     fn CFRunLoopGetMain() -> u64 = "CFRunLoopGetMain";
     fn CFRunLoopObserverCreate(allocator: u64, activities: u64, repeats: bool, order: i64, callout: (u64, u64, u64) -> (), context: u64) -> u64 = "CFRunLoopObserverCreate";
     fn CFRunLoopAddObserver(run_loop: u64, observer: u64, mode: u64) = "CFRunLoopAddObserver";
+    fn objc_getClass(name: std.ffi.CStr) -> u64 = "objc_getClass";
+    fn sel_registerName(name: std.ffi.CStr) -> u64 = "sel_registerName";
+    fn objc_msgSend(o: u64, s: u64, a: u64, b: u64) -> u64 = "objc_msgSend";
+    /// objc_msgSend with the three floats of a CAFrameRateRange.
+    fn send_range(o: u64, s: u64, least: f32, most: f32, best: f32) = "objc_msgSend";
+    /// objc_msgSend with a time in seconds at the end.
+    fn send_later(o: u64, s: u64, a: u64, b: u64, seconds: f64) -> u64 = "objc_msgSend";
+    fn objc_allocateClassPair(above: u64, name: std.ffi.CStr, extra: u64) -> u64 = "objc_allocateClassPair";
+    fn class_addMethod(c: u64, s: u64, imp: (u64, u64, u64) -> (), types: std.ffi.CStr) -> bool = "class_addMethod";
+    fn objc_registerClassPair(c: u64) = "objc_registerClassPair";
+    fn class_createInstance(c: u64, extra: u64) -> u64 = "class_createInstance";
+    fn objc_setAssociatedObject(o: u64, key: u64, value: u64, policy: u64) = "objc_setAssociatedObject";
+    fn objc_getAssociatedObject(o: u64, key: u64) -> u64 = "objc_getAssociatedObject";
+    fn VeinEmit(slot: u32, code: u32, b: f32, body: u64) = "VeinEmit";
     @c_symbol("kCFRunLoopCommonModes") priv fn at_common_modes() -> std.ffi.Ptr<u8>;
 }
 
@@ -29,7 +43,26 @@ const FROM: u64 = 1
 const SHOWN: u64 = 2
 const VIEW_FROM: u64 = 3
 const VIEW_TO: u64 = 4
-const WORDS: u64 = 8
+/// When the events being answered reached Vein; where a timer's event came from; how often Vein changed views after the
+/// end of the update; the CompareTicker.
+const SENT: u64 = 5
+const SLOT: u64 = 6
+const LATER: u64 = 7
+const TICKER: u64 = 8
+// A flood: its two display links, one that counts refreshes and one that asks for updates; whether views changed since
+// the last refresh; refreshes, and those that brought new views; when it began, and the processor time then.
+const COUNTS: u64 = 9
+const DRIVES: u64 = 10
+const CHANGED: u64 = 11
+const TICKS: u64 = 12
+const FRESH: u64 = 13
+const WATCHED: u64 = 14
+const MAIN: u64 = 15
+const ALL: u64 = 16
+const UPDATES: u64 = 17
+const PAUSE: u64 = 18
+const WORDS: u64 = 19
+const LAST_OF_UPDATE: u64 = 4
 
 pub fn now_ns() -> u64 needs { Sys } { Sys.clock_gettime_nsec_np(UPTIME) }
 
@@ -43,19 +76,126 @@ pub fn meter_start() -> u64 needs { Sys, std.Unsafe } {
     let context = Sys.calloc(5, 8)
     set_word(context, 1, m)
     let observer = Sys.CFRunLoopObserverCreate(0, BEFORE_WAITING, true, 9223372036854775807, { _o, _a, info => settled(info) }, context)
-    Sys.CFRunLoopAddObserver(Sys.CFRunLoopGetMain(), observer, std.ffi.Ptr.from_raw<u64>(Sys.at_common_modes().raw()).read())
+    Sys.CFRunLoopAddObserver(Sys.CFRunLoopGetMain(), observer, common_modes())
+    Sys.objc_setAssociatedObject(Sys.CFRunLoopGetMain(), KEY, m, 0)
+    let c = Sys.objc_allocateClassPair(class(c"NSObject"), c"CompareTicker", 0)
+    let _ = Sys.class_addMethod(c, Sys.sel_registerName(c"count:"), { _o, _s, _l => counted() }, c"v@:@")
+    let _ = Sys.class_addMethod(c, Sys.sel_registerName(c"drive:"), { _o, _s, _l => driven() }, c"v@:@")
+    let _ = Sys.class_addMethod(c, Sys.sel_registerName(c"step:"), { _o, _s, _l => step() }, c"v@:@")
+    Sys.objc_registerClassPair(c)
+    set_word(m, TICKER, Sys.class_createInstance(c, 0))
+    let _ = Sys.objc_msgSend(tell(class(c"UIApplication"), c"sharedApplication"), Sys.sel_registerName(c"setIdleTimerDisabled:"), 1, 0)
     m
+}
+fn common_modes() -> u64 needs { Sys, std.Unsafe } { std.ffi.Ptr.from_raw<u64>(Sys.at_common_modes().raw()).read() }
+
+/// The meter's memory, for what has no State at hand; 0 before the start.
+const KEY: u64 = 7381
+fn memory() -> u64 needs { Sys } { Sys.objc_getAssociatedObject(Sys.CFRunLoopGetMain(), KEY) }
+
+/// Events reached Vein: from here an update is timed, as Blood Native's is from the call that hands it the event. Vein runs
+/// `view` once with the event before `on` hears of it, and that counts.
+pub fn meter_sent(events: [u8]) needs { Sys, std.Unsafe } {
+    let m = memory()
+    if m == 0 { return }
+    set_word(m, SENT, now_ns())
+    let at: u64 = 0
+    while at + 20 <= events.len() {
+        if u32_of(events, at) == CUSTOM { set_word(m, SLOT, u32_of(events, at + 4).to_u64()) }
+        at += 20 + (u32_of(events, at + 16).to_u64() + 3) / 4 * 4
+    }
+}
+/// `bytes` of operations are about to change the views.
+pub fn meter_answered(bytes: u64) needs { Sys, std.Unsafe } {
+    let m = memory()
+    if m != 0 && bytes > 0 && word(m, ARMED) == 0 && word(m, SHOWN) != 0 { set_word(m, LATER, word(m, LATER) + 1) }
+}
+/// EV_CUSTOM of vein/event.blood.
+const CUSTOM: u32 = 16
+fn u32_of(b: [u8], at: u64) -> u32 { b[at].to_u32() | (b[at + 1].to_u32() << 8) | (b[at + 2].to_u32() << 16) | (b[at + 3].to_u32() << 24) }
+
+fn class(name: std.ffi.CStr) -> u64 needs { Sys } { Sys.objc_getClass(name) }
+fn tell(o: u64, what: std.ffi.CStr) -> u64 needs { Sys } { Sys.objc_msgSend(o, Sys.sel_registerName(what), 0, 0) }
+
+// ---- Floods, counted as Blood Native's meter does
+
+/// Counts from now on. An update is asked for at each refresh of a display link as the system hands it out, which is what
+/// React Native's requestAnimationFrame follows; with `fastest`, at each refresh the display can do.
+pub fn watch(m: u64, fastest: bool) needs { Sys, std.Unsafe } {
+    for i in [CHANGED, TICKS, FRESH, UPDATES] { set_word(m, i, 0) }
+    set_word(m, WATCHED, now_ns())
+    set_word(m, MAIN, Sys.clock_gettime_nsec_np(THREAD))
+    set_word(m, ALL, Sys.clock_gettime_nsec_np(PROCESS))
+    set_word(m, COUNTS, link(m, c"count:", true))
+    set_word(m, DRIVES, link(m, c"drive:", fastest))
+}
+fn link(m: u64, what: std.ffi.CStr, fastest: bool) -> u64 needs { Sys, std.Unsafe } {
+    let l = Sys.objc_msgSend(class(c"CADisplayLink"), Sys.sel_registerName(c"displayLinkWithTarget:selector:"), word(m, TICKER), Sys.sel_registerName(what))
+    // 60 to 120, best 120: the range Blood Native's meter asks for.
+    if fastest { Sys.send_range(l, Sys.sel_registerName(c"setPreferredFrameRateRange:"), 60.0, 120.0, 120.0) }
+    let _ = Sys.objc_msgSend(l, Sys.sel_registerName(c"addToRunLoop:forMode:"), tell(class(c"NSRunLoop"), c"mainRunLoop"), common_modes())
+    l
+}
+const THREAD: u32 = 16
+const PROCESS: u32 = 12
+fn counted() needs { Sys, std.Unsafe } {
+    let m = memory()
+    set_word(m, TICKS, word(m, TICKS) + 1)
+    if word(m, CHANGED) != 0 { set_word(m, FRESH, word(m, FRESH) + 1) }
+    set_word(m, CHANGED, 0)
+}
+fn driven() needs { Sys, std.Unsafe } {
+    let m = memory()
+    Sys.VeinEmit(word(m, SLOT).to_u32(), 0, 0.0, 0)
+    set_word(m, UPDATES, word(m, UPDATES) + 1)
+    set_word(m, CHANGED, 1)
+}
+pub struct Watched { seconds: f64, ticks: u64, fresh: u64, mounts: u64, main: f64, process: f64 }
+pub fn unwatch(m: u64) -> Watched needs { Sys, std.Unsafe } {
+    for l in [COUNTS, DRIVES] { let _ = tell(word(m, l), c"invalidate") }
+    Watched {
+        seconds: (now_ns() - word(m, WATCHED)).to_f64() / 1e9, ticks: word(m, TICKS), fresh: word(m, FRESH), mounts: word(m, UPDATES),
+        main: (Sys.clock_gettime_nsec_np(THREAD) - word(m, MAIN)).to_f64() / 1e9, process: (Sys.clock_gettime_nsec_np(PROCESS) - word(m, ALL)).to_f64() / 1e9,
+    }
+}
+
+/// The heat and the power mode of the device, as Blood Native's app tells them.
+pub fn facts() -> str needs { Sys } {
+    let p = tell(class(c"NSProcessInfo"), c"processInfo")
+    let low = tell(p, c"isLowPowerModeEnabled") & 1
+    let state = tell(tell(class(c"UIApplication"), c"sharedApplication"), c"applicationState")
+    "{\"thermal\":${tell(p, c"thermalState")},\"lowPower\":${low == 1},\"active\":${state == 0}}"
+}
+
+/// All views in the app's windows.
+pub fn views() -> u64 needs { Sys } {
+    let all = tell(tell(class(c"UIApplication"), c"sharedApplication"), c"windows")
+    let n: u64 = 0
+    for i in 0..tell(all, c"count") { n += inside(Sys.objc_msgSend(all, Sys.sel_registerName(c"objectAtIndex:"), i, 0)) }
+    n
+}
+fn inside(v: u64) -> u64 needs { Sys } {
+    let all = tell(v, c"subviews")
+    let n: u64 = 1
+    for i in 0..tell(all, c"count") { n += inside(Sys.objc_msgSend(all, Sys.sel_registerName(c"objectAtIndex:"), i, 0)) }
+    n
 }
 fn settled(m: u64) needs { Sys, std.Unsafe } {
     if word(m, ARMED) == 0 { return }
     set_word(m, SHOWN, now_ns())
     set_word(m, ARMED, 0)
+    // The next step, so long after this end.
+    let _ = Sys.send_later(word(m, TICKER), Sys.sel_registerName(c"performSelector:withObject:afterDelay:"), Sys.sel_registerName(c"step:"), 0, word(m, PAUSE).to_f64() / 1000.0)
 }
+fn step() needs { Sys, std.Unsafe } { Sys.VeinEmit(word(memory(), SLOT).to_u32(), 0, 0.0, 0) }
 
-/// From now until the run loop is done with the views.
-pub fn meter_arm(m: u64, from: u64) needs { std.Unsafe } {
-    for i in 0..WORDS { set_word(m, i, 0) }
-    set_word(m, FROM, from)
+/// From when the event came that is being answered, until the run loop is done with the views.
+/// The next step comes `pause` milliseconds later, as in Blood Native's app.
+pub fn meter_arm(m: u64, pause: u32) needs { std.Unsafe } {
+    set_word(m, PAUSE, pause.to_u64())
+    for i in 0..LAST_OF_UPDATE + 1 { set_word(m, i, 0) }
+    set_word(m, FROM, word(m, SENT))
+    set_word(m, LATER, 0)
     set_word(m, ARMED, 1)
 }
 /// The time of `view` in the update being measured.
@@ -63,6 +203,8 @@ pub fn meter_view(m: u64, end: bool, t: u64) needs { std.Unsafe } {
     if m == 0 || word(m, ARMED) == 0 { return }
     if end { set_word(m, VIEW_TO, t) } else if word(m, VIEW_FROM) == 0 { set_word(m, VIEW_FROM, t) }
 }
+/// How often Vein changed views again after the end of the last update.
+pub fn meter_later(m: u64) -> u64 needs { std.Unsafe } { word(m, LATER) }
 /// Microseconds: until the end, and of `view`; 0 when the update has not ended.
 pub fn meter_read(m: u64) -> (u64, u64) needs { std.Unsafe } {
     let (from, shown) = (word(m, FROM), word(m, SHOWN))
