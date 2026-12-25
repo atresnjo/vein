@@ -21,18 +21,11 @@ void VeinDisk(void (*f)(uint64_t data), uint64_t data);
 /// Moves a file over what is there, and tries again while something else has it open. The error, or 0.
 uint32_t VeinMoveOver(const char *from, uint64_t fromLength, const char *to, uint64_t toLength);
 
-// updates, until http.cpp is Blood
-/// What the `heard` of VeinFetch is told. FETCH_HEAD: `with` is the status and the text of the header Location, and more comes.
-/// FETCH_PART: `with` is bytes of the body, `got` how many came until now and `all` how many the server said, 0 when it did not.
-/// FETCH_END: the status, Location, and with `whole` the body as data. FETCH_FAILED: the words of the failure. Nothing after these two.
-enum { FETCH_HEAD, FETCH_PART, FETCH_END, FETCH_FAILED };
-/// Gets a file by https, or from this computer: of any other address it answers 0. Redirects are not followed. `headers` is as
-/// `takePairs` reads them, `patience` how many milliseconds the server may be silent. With `whole` the body comes at the end alone,
-/// without it in parts and not compressed. Begins at once and tells `heard` on the UI thread, never from in here. What comes back
-/// is for VeinFetchDrop, or 0 with the reason in `why`, which is lent.
-uint64_t VeinFetch(const char *url, uint64_t length, const uint8_t *headers, uint64_t size, uint32_t patience, bool whole, void (*heard)(uint32_t what, plain::Reader with, uint64_t got, uint64_t all, IUnknown *data), IUnknown *data, plain::Reader *why);
-/// Ends it without another word. One that ended already is none.
-void VeinFetchDrop(uint64_t fetch);
+// http_win.blood, for the C++ that uses http.h
+enum { FETCH_HEAD, FETCH_SENT, FETCH_PART, FETCH_END, FETCH_FAILED };
+/// What the fetch `id` of `sys::fetch` tells, as an `Event` of http_win.blood; at FETCH_HEAD, `with` is the status, the address and the
+/// headers.
+void VeinWebTold(uint64_t id, uint32_t what, plain::Reader with, uint64_t done, uint64_t all);
 
 // network: cookies.blood
 /// Encrypted for this user of this computer, and open again; none when that fails.

@@ -20,43 +20,104 @@ extern "C" bool VeinWriteFile(const char *path, uint64_t n, const char *bytes, u
 extern "C" void VeinDisk(void (*f)(uint64_t), uint64_t data) { sys::disk().run([=] { f(data); }); }
 extern "C" uint32_t VeinMoveOver(const char *from, uint64_t n, const char *to, uint64_t m) { return sys::moveOver(wide({from, n}), wide({to, m})) ? 0 : GetLastError(); }
 
-// updates
-static auto &fetches() { static auto &all = *new std::map<uint64_t, std::shared_ptr<sys::Fetch>>; return all; }
-static plain::Reader readerOf(const std::string &s) { return {reinterpret_cast<const uint8_t *>(s.data()), reinterpret_cast<const uint8_t *>(s.data() + s.size())}; }
-extern "C" uint64_t VeinFetch(const char *url, uint64_t n, const uint8_t *headers, uint64_t size, uint32_t patience, bool whole, void (*heard)(uint32_t, plain::Reader, uint64_t, uint64_t, IUnknown *), IUnknown *data, plain::Reader *why) {
-    const auto to = sys::address({url, n});
-    if (!to || !(to->secure || to->host == "localhost" || to->host == "127.0.0.1")) { *why = lend("not an https address"); return 0; }
-    static uint64_t last;
-    const uint64_t id = ++last;
-    sys::Ask ask;
-    ask.to = *to;
-    ask.patience = patience;
-    ask.follow = false;
-    ask.whole = whole;
-    ask.plain = !whole;
-    Reader h{headers, headers + size};
-    ask.headers = sys::takePairs(h);
-    auto tell = [heard, data = Com<IUnknown>(data)](uint32_t what, const std::string &with, uint64_t got = 0, uint64_t all = 0) { heard(what, readerOf(with), got, all, data.Get()); };
-    auto head = [](const sys::Answer &a) { Bytes b; b.u32(a.status); b.str(a.header("Location")); return b; };
-    sys::Fetch::Ear ear;
-    if (!whole) {
-        ear.head = [=] { if (const auto f = fetches().find(id); f != fetches().end()) tell(FETCH_HEAD, head(f->second->answer()).b); };
-        ear.part = [=](const std::string &bytes, uint64_t got, uint64_t all) { tell(FETCH_PART, bytes, got, all); };
-    }
-    ear.end = [=](const sys::Failure *wrong) {
-        const auto me = fetches().extract(id);
-        if (wrong || !me) { tell(FETCH_FAILED, wrong ? wrong->words : std::string()); return; }
-        Bytes b = head(me.mapped()->answer());
-        b.str(whole ? me.mapped()->body() : std::string());
-        tell(FETCH_END, b.b);
-    };
-    sys::Failure failed;
-    auto f = sys::fetch(std::move(ask), std::move(ear), failed);
-    if (!f) { *why = lend(failed.words); return 0; }
-    fetches()[id] = std::move(f);
-    return id;
+// http.h: http_win.blood
+namespace sys {
+static Reader readerOf(const std::string &s) { return {reinterpret_cast<const uint8_t *>(s.data()), reinterpret_cast<const uint8_t *>(s.data() + s.size())}; }
+static std::optional<Address> addressOf(bool is, const std::string &parts) {
+    if (!is) return std::nullopt;
+    Reader r = readerOf(parts);
+    Address a;
+    a.scheme = r.str(); a.user = r.str(); a.host = r.str(); a.path = r.str(); a.fragment = r.str();
+    a.port = uint16_t(r.u32());
+    a.secure = r.flag();
+    return a;
 }
-extern "C" void VeinFetchDrop(uint64_t fetch) { if (const auto f = fetches().extract(fetch)) f.mapped()->drop(); }
+std::optional<Address> address(std::string_view url, std::string_view plain, std::string_view secure) {
+    std::string parts;
+    return addressOf(VeinWebAddress(url.data(), url.size(), plain.data(), plain.size(), secure.data(), secure.size(), out(parts)), parts);
+}
+std::optional<Address> Address::to(std::string_view link) const {
+    const std::string here = whole();
+    std::string parts;
+    return addressOf(VeinWebLink(here.data(), here.size(), link.data(), link.size(), out(parts)), parts);
+}
+std::string Address::whole() const {
+    std::string s = scheme + "://";
+    if (!user.empty()) s += user + "@";
+    s += host;
+    if (port != (secure ? 443 : 80)) s += ":" + std::to_string(port);
+    s += path;
+    if (!fragment.empty()) s += "#" + fragment;
+    return s;
+}
+std::string_view Answer::header(std::string_view name) const {
+    for (auto &h : headers) if (same(h.first, name)) return h.second;
+    return {};
+}
+static void put(Bytes &b, const Pairs &all) {
+    b.u32(uint32_t(all.size()));
+    for (auto &[name, value] : all) { b.str(name); b.str(value); }
+}
+static const uint8_t *at(const Bytes &b) { return reinterpret_cast<const uint8_t *>(b.b.data()); }
+DWORD addHeaders(HINTERNET request, const Pairs &headers) { Bytes b; put(b, headers); return VeinWebAddHeaders(request, at(b), b.b.size()); }
+Pairs tidyHeaders(const Pairs &headers, const Address &to) {
+    Bytes b;
+    put(b, headers);
+    std::string all;
+    VeinWebTidy(at(b), b.b.size(), to.user.data(), to.user.size(), out(all));
+    Reader r = readerOf(all);
+    return takePairs(r);
+}
+Pairs withCookies(const Pairs &headers, const Address &to) {
+    Bytes b;
+    put(b, headers);
+    std::string all;
+    VeinWithCookies(at(b), b.b.size(), to.host.data(), to.host.size(), to.path.data(), to.path.size(), to.secure, out(all));
+    Reader r = readerOf(all);
+    return takePairs(r);
+}
+
+/// Those on their way. The main thread's.
+static auto &fetches() { static auto &all = *new std::map<uint64_t, std::shared_ptr<Fetch>>; return all; }
+std::shared_ptr<Fetch> fetch(Ask ask, Fetch::Ear ear, Failure &why) {
+    static uint64_t last;
+    Bytes b;
+    b.str(ask.to.whole()); b.u32(ask.patience); b.u32(ask.follow); b.u32(ask.plain);
+    put(b, ask.headers);
+    auto f = std::make_shared<Fetch>();
+    f->id = ++last;
+    f->ear = std::move(ear);
+    f->code.Attach(VeinWebFetch(at(b), b.b.size(), f->id, &why.outcome, out(why.words)));
+    if (!f->code) return nullptr;
+    fetches()[f->id] = f;
+    return f;
+}
+void Fetch::drop() {
+    const auto me = fetches().extract(id); // which may be the last to hold it
+    ear = {};
+    if (code) VeinWebDrop(code.Get());
+}
+}
+extern "C" void VeinWebTold(uint64_t id, uint32_t what, plain::Reader with, uint64_t done, uint64_t all) {
+    const auto it = sys::fetches().find(id);
+    if (it == sys::fetches().end()) return;
+    const auto f = it->second;
+    Reader r = with;
+    if (what == FETCH_HEAD) {
+        f->all.status = r.u32();
+        f->all.url = r.str();
+        f->all.headers = sys::takePairs(r);
+        if (const auto to = f->ear.head) to();
+    } else if (what == FETCH_PART) {
+        if (const auto to = f->ear.part) to({reinterpret_cast<const char *>(with.at), size_t(with.end - with.at)}, done, all);
+    } else if (what == FETCH_END || what == FETCH_FAILED) {
+        sys::fetches().erase(it);
+        const auto to = std::move(f->ear.end);
+        f->ear = {};
+        const sys::Failure why{int32_t(done), std::string(reinterpret_cast<const char *>(with.at), size_t(with.end - with.at))};
+        if (to) to(what == FETCH_END ? nullptr : &why);
+    }
+}
 
 // network: cookies.blood
 static plain::Reader lendSome(const std::optional<std::string> &s) { return s ? lend(*s) : plain::Reader{}; }
