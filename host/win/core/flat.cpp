@@ -16,6 +16,17 @@ LIES(Node, sides, 324); LIES(Node, line, 356); LIES(Node, dash, 360); LIES(Node,
 LIES(Node, cornered, 369); LIES(Node, clip, 372); LIES(Node, hidden, 376); LIES(Node, carries, 377);
 LIES(Node, heeds, 378); LIES(Node, rowsMove, 379); LIES(Node, role, 380); LIES(Node, dir, 384);
 LIES(Node, floats, 388);
+// What holds something of Blood's, or of C++'s that Blood reads: `from`, a list, motion's two matrices, and the core's `last`,
+// which comes after `extras` and `decors` and so moves with the size of a std::vector. host/win/core/node_tests.blood has
+// the same numbers.
+LIES(Node, children, 64); LIES(Node::BloodList, held, 0); LIES(Node::BloodList, raw, 8); LIES(Node, spare, 80);
+static_assert(sizeof(Node::BloodList) == 16, "a list of Blood's is two words");
+LIES(Node, way, 228); LIES(Node, rests, 256); LIES(Node::Way, at, 0); LIES(Node::Way, has, 24);
+static_assert(sizeof(Node::Way) == 28 && alignof(Node::Way) == 4, "Node::Way is not what node.blood reads");
+LIES(Node, last, 440); LIES(Node::Last, all, 0); LIES(Node::Last, own, 16); LIES(Node::Last, from, 32); LIES(Node::Last, to, 33);
+LIES(Node::Last, touched, 34); LIES(Node::Last, known, 35); LIES(Node::Last, paints, 36); LIES(Node::Last, edged, 37);
+static_assert(sizeof(Node::Last) == 40, "Node::Last is not what node.blood reads");
+LIES(Ref, slot, 0); static_assert(sizeof(Ref) == 16, "a Ref is not what node.blood reads");
 LIES(Draw, dc, 0); LIES(Draw, window, 8); LIES(Draw, scale, 16); LIES(Draw, opacity, 20); LIES(Draw, at, 24);
 LIES(Draw, picture, 48); LIES(Draw, paper, 49); LIES(Draw, sheet, 52); LIES(Draw, layers, 56);
 LIES(Key, vk, 0); LIES(Key, scan, 4); LIES(Key, down, 8); LIES(Key, repeat, 9); LIES(Key, mods, 12);
@@ -134,7 +145,6 @@ DecorCalls *VeinPlainDecor() { static PlainDecor all; return &all; }
 void VeinPutText(OutText *o, const char *text, uint64_t length) { reinterpret_cast<std::string *>(o)->assign(text, length); }
 void VeinPutWide(OutWide *o, const char *text, uint64_t length) { *reinterpret_cast<std::wstring *>(o) = wide(view(text, length)); }
 void VeinPutRect(OutRects *o, const Rect *r) { reinterpret_cast<std::vector<Rect> *>(o)->push_back(*r); }
-void VeinPutPiece(OutPieces *o, uint32_t part, Node *node) { reinterpret_cast<std::vector<access::Piece> *>(o)->push_back({part, node}); }
 void VeinPutNode(OutNodes *o, Node *n) { reinterpret_cast<std::vector<Node *> *>(o)->push_back(n); }
 
 // ---- Data that parts keep on a node
@@ -157,12 +167,6 @@ D2D1_COLOR_F VeinColorNow(VeinColor c) { return color(c); }
 
 // ---- Nodes. What a node is and does by itself is node.blood's
 
-Node *VeinNodeFrom(const Node *n) { return n->from.get(); }
-void VeinNodeSetFrom(Node *n, Node *from) { n->from = Ref(from); }
-Node *const *VeinNodeChildren(const Node *n, uint32_t *count) { *count = uint32_t(n->children.size()); return n->children.data(); }
-bool VeinNodeWay(const Node *n, bool rests, Matrix *out) { const auto &m = rests ? n->rests : n->way; if (m) *out = *m; return m.has_value(); }
-void VeinNodeSetWay(Node *n, bool rests, const Matrix *m) { (rests ? n->rests : n->way) = *m; }
-void VeinNodeEndWay(Node *n, bool rests) { (rests ? n->rests : n->way).reset(); }
 void VeinNodeRedraw(Node *n) { n->redraw(); }
 Matrix VeinNodeToWindow(const Node *n) { return n->toWindow(); }
 Matrix VeinPoseMatrix(const Pose *p, plain::Size size) { return poseMatrix(*p, size); }
