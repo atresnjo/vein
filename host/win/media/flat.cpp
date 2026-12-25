@@ -29,6 +29,9 @@ extern "C" plain::Reader VeinMediaRead(const char *path, uint64_t n, bool *there
 extern "C" bool VeinMediaWrite(const char *path, uint64_t n, const uint8_t *bytes, uint64_t size) {
     return sys::writeFile(wide({path, n}), {reinterpret_cast<const char *>(bytes), size});
 }
+extern "C" int32_t VeinScreensOn(uint32_t *paths, void *path, uint32_t *modes, void *mode) {
+    return QueryDisplayConfig(QDC_ONLY_ACTIVE_PATHS, paths, static_cast<DISPLAYCONFIG_PATH_INFO *>(path), modes, static_cast<DISPLAYCONFIG_MODE_INFO *>(mode), nullptr);
+}
 extern "C" void VeinMediaDisk(void (*f)(uint64_t), uint64_t data) { sys::disk().run([=] { f(data); }); }
 
 extern "C" uint64_t VeinMediaFetch(const char *address, uint64_t n, const char *accept, uint64_t size, void (*end)(int32_t, plain::Reader, IUnknown *), IUnknown *data) {

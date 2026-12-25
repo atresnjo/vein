@@ -51,8 +51,6 @@ std::wstring pathOf(std::string_view address);
 std::wstring link(std::string_view address);
 /// The `file:` address of a file.
 std::wstring linkOf(const std::wstring &file);
-/// A new file in the temporary folder.
-std::wstring temp(std::wstring_view extension);
 
 /// Whether the user lets programs like this one use the "webcam", the "microphone" or the "location".
 uint32_t privacy(const wchar_t *what);
