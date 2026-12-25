@@ -77,11 +77,11 @@ Every `.cpp` in `host/win/*/` is compiled into the app. A file names the librari
 | `host/win/core/core.h` | what these files share. Other folders use `host.h` alone |
 | `host/win/text/` | In Blood: `layout.blood` sets, measures and draws every text, with `style.blood` and `cut.blood`; `text.blood` is the text node and what Blood asks while it lays out; `fonts.blood`; `edit.blood` with `editor.blood` and `bounds.blood` has the letters, selection, undo and keys of a text that is edited; `input.blood` is the store of input methods; `field.blood` fields and areas, their paragraphs `sheet.blood`; `select.blood` selecting text nobody types in; `acts.blood` the menu of texts; `spell.blood` misspelled words; `attached.blood` pictures among words. What C++ of other parts still uses: `layout.h` (words, styles and pages, `flat_layout.cpp`), `input.h` for the loop, `field.h` (a node that is a `text::Acts`) |
 | `host/win/overlay/` | In Blood: `menu.blood`, the host's own menus, for every part that opens one; `overlay.blood`: what floats above a window; `words.blood`: Windows' words for menus and keys. `menu.h` and `words.h` are what C++ has of them |
-| `host/win/system/` | `system.h`: outcomes, file work off the main thread, states and mail, files and their places, one part for each thing that shows; `http.h`: requests, for every part that loads something; `dialogs.h`: the color and font panels, for controls |
+| `host/win/system/` | `system.h`: outcomes, file work off the main thread, states and mail, files and their places, one part for each thing that shows; `http_win.blood`: requests, for every part that loads something; `dialogs.h`: the color and font panels, for controls |
 | `host/win/picture/` | `picture.h`: pictures by where they come from, pixels to files and back, drawing into a picture, symbols. `loading.blood`: what is in memory and loads that several wait for, decoded on the threads of `workers.blood`; `web.blood`, `web_win.blood`: downloads and what is kept on the disk; `decode.blood` (with `decode_reel.blood` for animations and `decode_pdf.blood` for PDF pages through WinRT), `svg.blood`, `hash.blood`: files to pixels; `pixels.blood`: pixels to files and bitmaps, drawn into; `easel.blood`: drawing off the main thread; `shrink_win.blood`, with `shrink.blood` for what it decides without Windows: the services `picture.shrink`, `picture.kind` and `picture`; `held.blood`: pictures by their source held and drawn, for the Blood of other parts; `image_node.blood`: the component `image`, with `image.blood` for what it decides without Windows; `symbol.blood`: symbols |
 | `host/win/draw/` | `art.blood`: shapes, pens, gradients, recordings of what a node draws, words; `trace.blood`: paths; `canvas.blood`, `glyph.blood`: canvases; `looks.blood`, `looks_win.blood`: what decorates a box; `filter.blood`, `filter_win.blood`: filters and backdrops; `hlsl.blood`, `shader.blood`: the apps' shaders, with `shader_logic.blood`; `effect.blood`: shaders over nodes, windows, and what comes and goes, with `effect_logic.blood`; `plot.blood`, `plot_marks.blood`: charts; `shade.blood`: the fields of color pickers |
 | `host/win/desktop/` | In Blood: the app among others: `app.blood` one copy and quitting, `taskbar.blood`, `status.blood` the notification area, `registry.blood`, `icon.blood`, `hotkey.blood`; `flat.cpp` keeps only the decoding of a picture file for `icon.blood` |
-| `host/win/drop/` | `board.blood`: the clipboard and what a drag carries; `formats.blood`: how each format is written; `drop.blood`: drops; `carry.blood`: dragging out; `clipboard.h` and `drag.h` for the C++ that uses them |
+| `host/win/drop/` | `board.blood`: the clipboard and what a drag carries; `formats.blood`: how each format is written; `drop.blood`: drops; `carry.blood`: dragging out |
 | `host/win/media/` | `media.blood`: media views by their key, addresses, what the user allows, pictures loaded in the background; `sound.blood`: short sounds and the voice; `mobile.blood`: "not supported"; `use/`: web, video, map, camera, recorder, dictation, the place |
 | `host/win/motion/` | `clock.blood`: curves, springs, a number on its way; `motion.blood`: the motion of a node, with `moves.blood`, values on their way; `drive.blood`: what a clock, a scroll view or a drag moves, scroll views by their id and the drags that are followed; `blood.h`, `flat.cpp`: what that Blood uses of the C++ beside it |
 | `host/win/controls/` | In Blood: `look.blood` and `paint.blood`, Windows 11's look (colors, shapes, words, glyphs), for every part that draws one; `control.blood`: what all controls do alike; `button.blood`, `menus.blood`: buttons, and menus at a control; `flyout.blood`: a panel beside a control; `entry.blood`: a line that is typed in, inside a control |
@@ -266,9 +266,9 @@ example of what exactly happens.
 | 6 | Overlays, menus, sheets, tooltips | `overlay/*`, `desktop/menu.blood` | overlays, menus, sheets, dates |
 | 7 | Clipboard, drag and drop | `drop/*` | system, desktop, lists, pointer |
 | 8 | Touch, pen and list gestures | `touch/*` | pointer, lists, direction |
-| 9 | Files and dialogs | `system/files*`, `system/dialogs*`, `system/watch.cpp` | system, places, desktop |
-| 10 | Network | `system/http_win.blood`, `socket.cpp`, `tcp_win.blood`, `network.blood` | system, translations |
-| 11 | The app on the desktop | `desktop/*`, `system/settings.cpp`, `settings_hello.blood`, `notices*.blood`, `device.blood`, `cookies.blood` | desktop, system |
+| 9 | Files and dialogs | `system/files*`, `system/dialogs*`, `system/watch*.blood` | system, places, desktop |
+| 10 | Network | `system/http_win.blood`, `socket_win.blood`, `tcp_win.blood`, `network.blood` | system, translations |
+| 11 | The app on the desktop | `desktop/*`, `system/settings_win.blood`, `settings_hello.blood`, `notices*.blood`, `device.blood`, `cookies.blood` | desktop, system |
 | 12 | Web, video, sound, recording | `media/*`, `media/use/*` | media, mobile, system |
 | 13 | Controls with the system's look | `controls/*` | controls, pickers |
 | 14 | Navigation with the system's look | `nav/*` | navigation, layouts |
@@ -534,10 +534,10 @@ What differs from the Mac, or is left out:
 
 Mac: `host/shared/system/http.blood`, `socket.blood`, `tcp.blood`, `network.blood`.
 
-Written, and tried as [State](#state) says: `system/http_win.blood`, `socket.cpp`, `tcp_win.blood`, `network.blood`. Certificates are checked as Windows
+Written, and tried as [State](#state) says: `system/http_win.blood`, `socket_win.blood`, `tcp_win.blood`, `network.blood`. Certificates are checked as Windows
 does it by itself, and no option here changes that. Other parts load with `fetch` of `system/http_win.blood`,
 and the C++ that is left with `sys::fetch` of `system/http.h`: it has the app's one session with its cookies and the user's proxies, follows
-redirects, and saves into a file. `sys::offline` is in `system/network.h`.
+redirects, and saves into a file. Whether Windows knows of no way out is `offline` of `system/network.blood`.
 
 What differs from the Mac, or is left out:
 
