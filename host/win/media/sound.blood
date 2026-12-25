@@ -1,5 +1,5 @@
-/// Short sounds and Windows' voice: `sound.*` and `speech.*` of system/sound.blood. Here is what needs nothing of Windows: who
-/// waits for a sound that is being read, which voice speaks a language, and what the voice is told.
+/// Short sounds and Windows' voice: `sound.*` and `speech.*` of system/sound.blood. Sounds are read whole with Media Foundation
+/// and played with XAudio2; the voice is SAPI's.
 namespace host.win.media.sound
 
 // ---- Sounds
@@ -22,6 +22,193 @@ pub fn Reading.got(mut r: Reading, file: str) -> Vec<Waits> { r.waiting.take_or(
 pub fn Reading.stop(mut r: Reading, file: str) {
     r.waiting.for_each_mut { name, mut all => if file.is_empty() || name == file { all.retain { w => !w.play } } }
     r.waiting.retain { _, all => !all.is_empty() }
+}
+
+/// A sound read whole, in the form XAudio2 plays: a `WAVEFORMATEX` with what follows it, and the samples, in memory of its own that
+/// stays where it is while a voice reads it.
+@derive(Copy) struct Clip { format: u64, samples: u64, size: u64 }
+const CLIP: win.Kind<Clip> = win.kind("host.win.media.sound.clip")
+fn freed(clip: win.IUnknown) needs { host.win.All, std.Unsafe } { let c = CLIP.state(clip); win.CoTaskMemFree(c.format); win.Rt.free(c.samples) }
+
+/// Reads a file whole, into `clip`. For a thread that may wait.
+fn read(file: str, clip: win.IUnknown) needs { host.win.All, std.Unsafe } fails { win.Failed } {
+    let reader = win.none<win.IMFSourceReader>()
+    defer reader.release()
+    win.check(win.MFCreateSourceReaderFromURL(win.w(file), win.IMFAttributes { raw: 0 }, mut reader))?
+    let r = reader.it()
+    let _ = r.SetStreamSelection(win.MF_SOURCE_READER_ALL_STREAMS, 0)
+    win.check(r.SetStreamSelection(win.MF_SOURCE_READER_FIRST_AUDIO_STREAM, 1))?
+    let want = win.none<win.IMFMediaType>()
+    defer want.release()
+    win.check(win.MFCreateMediaType(mut want))?
+    let _ = want.it().SetGUID(win.MF_MT_MAJOR_TYPE, win.MFMediaType_Audio)
+    let _ = want.it().SetGUID(win.MF_MT_SUBTYPE, win.MFAudioFormat_Float)
+    win.check(r.SetCurrentMediaType(win.MF_SOURCE_READER_FIRST_AUDIO_STREAM, 0, want.it()))?
+    let got = win.none<win.IMFMediaType>()
+    defer got.release()
+    win.check(r.GetCurrentMediaType(win.MF_SOURCE_READER_FIRST_AUDIO_STREAM, mut got))?
+    let format = 0u64
+    win.check(win.MFCreateWaveFormatExFromMFMediaType(got.it(), mut format, 0, 0))?
+    CLIP.edit(clip, { mut c => c.format = format })
+    let (flags, n) = (win.cell(0u32), win.cell(0u32))
+    defer flags.release()
+    defer n.release()
+    let room: u64 = 0
+    while flags.get() & win.MF_SOURCE_READERF_ENDOFSTREAM == 0 {
+        let s = win.none<win.IMFSample>()
+        defer s.release()
+        win.check(r.ReadSample(win.MF_SOURCE_READER_FIRST_AUDIO_STREAM, 0, 0, flags.at(), 0, mut s))?
+        if flags.get() & win.MF_SOURCE_READERF_ERROR != 0 { fail win.Failed { code: win.E_FAIL } }
+        if s.empty() { continue }
+        let b = win.none<win.IMFMediaBuffer>()
+        defer b.release()
+        let from = 0u64
+        if s.it().ConvertToContiguousBuffer(mut b) < 0 || b.it().Lock(mut from, 0, n.at()) < 0 { continue }
+        let (at, more) = (CLIP.state(clip), n.get().to_u64())
+        if at.size + more > room {
+            room = std.num.max(at.size + more, room * 2)
+            at.samples = win.Rt.realloc(at.samples, room)
+        }
+        let _ = win.Rt.copy(at.samples + at.size, from, more)
+        let _ = b.it().Unlock()
+        CLIP.edit(clip, { mut c => c.samples = at.samples; c.size = at.size + more })
+        if at.size + more > win.XAUDIO2_MAX_BUFFER_BYTES.to_u64() { fail win.Failed { code: win.MF_E_BUFFERTOOSMALL } }
+    }
+    if CLIP.state(clip).size == 0 { fail win.Failed { code: win.MF_E_INVALID_FORMAT } }
+}
+
+/// One play of a clip: what XAudio2 tells that it is over, on its own thread. Letting go of it ends it: its voice waits for what it is
+/// calling, and calls no more.
+@derive(Copy) struct Play { voice: win.IXAudio2SourceVoice, clip: win.Strong<win.IUnknown>, number: u64 }
+const PLAY: win.Kind<Play> = win.kind("host.win.media.sound.play")
+fn quiet(play: win.IUnknown) needs { host.win.All, std.Unsafe } { PLAY.state(play).voice.DestroyVoice() }
+fn ran_out(me: win.IXAudio2VoiceCallback) needs { host.win.All, std.Unsafe } { host.later(PLAY.state(me).number, { number => over(number) }) }
+
+@derive(Copy) struct Playing { file: u64, number: u64, play: win.Strong<win.IUnknown> }
+/// `ear` hears when what it plays on goes: `lost`, and all of it is made again at the next play. Files are known by `win.key`.
+@derive(Copy) struct Sounds {
+    reading: host.win.code.kept.Kept<fn(Reading) -> ()>, read: win.Table<win.Strong<win.IUnknown>>, playing: win.List<Playing>, number: u64,
+    engine: win.Strong<win.IXAudio2>, master: win.IXAudio2MasteringVoice, ear: win.Strong<win.IUnknown>, lost: bool
+}
+const SOUNDS: win.Fixed<Sounds> = win.fixed("host.win.media.sound.sounds")
+const EAR: win.Kind<u64> = win.kind("host.win.media.sound.ear")
+fn broke() needs { host.win.All, std.Unsafe } { host.soon({ => went() }) }
+fn heeds(ear: win.IUnknown) -> win.IXAudio2EngineCallback needs { host.win.All, std.Unsafe } { EAR.as(ear) }
+fn went() needs { host.win.All, std.Unsafe } { SOUNDS.edit({ mut s => s.lost = true }) }
+
+fn output() needs { host.win.All, std.Unsafe } fails { win.Failed } {
+    if SOUNDS.get().lost { close() }
+    if !SOUNDS.get().engine.empty() { return }
+    let engine = win.none<win.IXAudio2>()
+    defer engine.release()
+    win.check(win.XAudio2CreateWithVersionInfo(mut engine, 0, win.XAUDIO2_DEFAULT_PROCESSOR, win.NTDDI_VERSION))?
+    let ear: win.Own<win.IUnknown> = EAR.make()
+    defer ear.release()
+    let _ = engine.it().RegisterForCallbacks(heeds(ear.it()))
+    SOUNDS.edit({ mut s => s.engine = win.strong(engine.it()); s.ear = win.strong(ear.it()) })
+    // Voices are no objects of COM: they are destroyed, not released.
+    let master = win.none<win.IXAudio2MasteringVoice>()
+    let hr = engine.it().CreateMasteringVoice(mut master, win.XAUDIO2_DEFAULT_CHANNELS, win.XAUDIO2_DEFAULT_SAMPLERATE, 0, win.no_text(), 0, win.AudioCategory_GameEffects)
+    let voice = win.IXAudio2MasteringVoice { raw: master.give() }
+    if hr < 0 { close(); fail win.Failed { code: hr } }
+    SOUNDS.edit({ mut s => s.master = voice })
+}
+fn start(file: str, clip: win.Strong<win.IUnknown>, w: Waits) needs { host.win.All, std.Unsafe } {
+    output() catch { win.Failed { code } => { cannot(file, host.win.media.media.said(code)); return } }
+    let key = win.key(file)
+    let all = SOUNDS.get().playing
+    let same: u64 = 0
+    for i in 0..all.len() { if all.get(i).file == key { same += 1 } }
+    if same == 32 { if all.find({ p => p.file == key }) is .Some(i) { all.remove(i) } }
+    let play: win.Own<win.IUnknown> = PLAY.make()
+    defer play.release()
+    let number = SOUNDS.edit({ mut s => s.number += 1; s.number })
+    PLAY.edit(play.it(), { mut p => p.clip = clip; p.number = number })
+    begin(play.it(), CLIP.state(clip.get()), w) catch { win.Failed { code } => { cannot(file, host.win.media.media.said(code)); went(); return } }
+    SOUNDS.edit({ mut s => s.playing.push(Playing { file: key, number, play: win.strong(play.it()) }) })
+}
+fn begin(play: win.IUnknown, c: Clip, w: Waits) needs { host.win.All, std.Unsafe } fails { win.Failed } {
+    let engine = SOUNDS.get().engine.get()
+    let _ = engine.StartEngine()
+    let told: win.IXAudio2VoiceCallback = PLAY.as(play)
+    let hr = 0i32
+    let voice = win.IXAudio2SourceVoice { raw: host.C.VeinMediaVoice(win.IUnknown { raw: engine.raw }, c.format, told.raw, mut hr) }
+    win.check(hr)?
+    PLAY.edit(play, { mut p => p.voice = voice })
+    let _ = voice.SetVolume(std.f32.clamp(w.volume, 0.0, 1.0), 0)
+    let _ = voice.SetFrequencyRatio(std.f32.clamp(w.rate, 0.5, 2.0), 0)
+    win.check(voice.SubmitSourceBuffer(win.XAUDIO2_BUFFER { Flags: win.XAUDIO2_END_OF_STREAM, AudioBytes: c.size.to_u32(), pAudioData: win.two64(c.samples) }, 0))?
+    win.check(voice.Start(0, 0))?
+}
+fn cannot(file: str, why: str) needs { host.win.All, std.Unsafe } { host.log("cannot play $file: $why") }
+
+/// With nothing left to play the engine rests.
+fn rest() needs { host.win.All, std.Unsafe } { let s = SOUNDS.get(); if s.playing.len() == 0 { s.engine.get().StopEngine() } }
+fn over(number: u64) needs { host.win.All, std.Unsafe } {
+    let all = SOUNDS.get().playing
+    if all.find({ p => p.number == number }) is .Some(i) { all.remove(i) }
+    rest()
+}
+fn close() needs { host.win.All, std.Unsafe } {
+    let s = SOUNDS.get()
+    s.playing.clear()
+    s.master.DestroyVoice()
+    if !s.engine.empty() { s.engine.get().UnregisterForCallbacks(heeds(s.ear.get())) }
+    SOUNDS.edit({ mut s =>
+        s.master = win.IXAudio2MasteringVoice { raw: 0 }
+        s.engine = win.strong(win.IXAudio2 { raw: 0 })
+        s.ear = win.strong(win.IUnknown { raw: 0 })
+        s.lost = false
+    })
+}
+
+@derive(Copy) struct Asked { file: win.Text, path: win.Text }
+@derive(Copy) struct Came { file: win.Text, clip: win.Strong<win.IUnknown>, status: i32, why: win.Text }
+
+fn want(file: str, w: Waits) needs { host.win.All, std.Unsafe } {
+    let s = SOUNDS.get()
+    if s.read.get(win.key(file)) is .Some(clip) {
+        if w.play { start(file, clip, w) } else { host.reply(w.request, host.win.media.media.DONE, []) }
+        return
+    }
+    if s.reading.edit({ mut r => r.want(file, w) }) {
+        host.win.media.media.aside(Asked { file: win.kept(file), path: win.kept(host.win.media.media.path_of(file)) }, { a => fetched(a) })
+    }
+}
+fn fetched(a: Asked) needs { host.win.All, std.Unsafe } {
+    let clip: win.Own<win.IUnknown> = CLIP.make()
+    defer clip.release()
+    let (status, why) = tried(a.path.get(), clip.it())
+    let good = status == host.win.media.media.DONE
+    host.later(Came { file: a.file, clip: win.strong(if good { clip.it() } else { win.IUnknown { raw: 0 } }), status, why: win.kept(why) }, { c => came(c) })
+}
+fn tried(path: str, clip: win.IUnknown) -> (i32, str) needs { host.win.All, std.Unsafe } {
+    if path.is_empty() { return (host.win.media.media.DENIED, "outside the app's folders") }
+    if win.GetFileAttributesW(host.win.media.media.at(path)) == win.INVALID_FILE_ATTRIBUTES { return host.win.media.media.failure_now() }
+    if !host.win.media.media.ready() { return (host.win.media.media.UNSUPPORTED, "${host.win.media.media.no_media()}") }
+    read(path, clip) catch { win.Failed { code } => { return (host.win.media.media.FAILED, host.win.media.media.said(code)) } }
+    (host.win.media.media.DONE, "")
+}
+fn came(c: Came) needs { host.win.All, std.Unsafe } {
+    let file = c.file.get()
+    let all = SOUNDS.get().reading.edit({ mut r => r.got(file) })
+    if all.len() == 0 { return }
+    if !c.clip.empty() { SOUNDS.edit({ mut s => s.read.set(win.key(file), c.clip) }) }
+    for w in all {
+        if !w.play { host.reply(w.request, c.status, c.why.bytes()[..]) }
+        else if !c.clip.empty() { start(file, c.clip, w) }
+        else { cannot(file, c.why.get()) }
+    }
+}
+/// "" is all of them.
+fn stop(file: str) needs { host.win.All, std.Unsafe } {
+    let s = SOUNDS.get()
+    s.reading.edit({ mut r => r.stop(file) })
+    let key = win.key(file)
+    let i = s.playing.len()
+    while i > 0 { i -= 1; if file.is_empty() || s.playing.get(i).file == key { s.playing.remove(i) } }
+    if file.is_empty() { SOUNDS.edit({ mut s => s.read = win.Table.new() }) } else { s.read.remove(key) }
+    rest()
 }
 
 // ---- The voice
@@ -92,4 +279,198 @@ pub fn escaped(words: str) -> str {
         else if b >= ' ' || b == '\n' || b == '\t' || b == '\r' { all.push_byte(b) }
     }
     all.to_str() ?? ""
+}
+
+fn text_of(key: win.ISpDataKey, name: win.Wide) -> str needs { host.win.All, std.Unsafe } {
+    let at = 0u64
+    if key.GetStringValue(name, mut at) < 0 { "" } else { win.taken(at) }
+}
+/// Its name, or the language it speaks.
+fn attribute(token: win.ISpObjectToken, name: str) -> str needs { host.win.All, std.Unsafe } {
+    let a = win.none<win.ISpDataKey>()
+    defer a.release()
+    if token.OpenKey(win.w(win.SPTOKENKEY_ATTRIBUTES), mut a) < 0 { "" } else { text_of(a.it(), win.w(name)) }
+}
+/// The newer voices of Windows, which SAPI can speak with too, then its own.
+fn voices() -> Vec<Voice> needs { host.win.All, std.Unsafe } {
+    let all: Vec<Voice> = Vec.new()
+    for better in [true, false] {
+        let place = if better { "HKEY_LOCAL_MACHINE\\SOFTWARE\\Microsoft\\Speech_OneCore\\Voices" } else { win.SPCAT_VOICES }
+        let c = win.none<win.ISpObjectTokenCategory>()
+        defer c.release()
+        if win.CoCreateInstance(win.CLSID_SpObjectTokenCategory, win.IUnknown { raw: 0 }, win.CLSCTX_ALL, mut c) < 0 || c.it().SetId(win.w(place), 0) < 0 { continue }
+        let e = win.none<win.IEnumSpObjectTokens>()
+        defer e.release()
+        if c.it().EnumTokens(win.no_text(), win.no_text(), mut e) < 0 { continue }
+        let next = win.cell(0u64)
+        defer next.release()
+        while e.it().Next(1, next.at(), 0) == win.S_OK {
+            let t: win.Own<win.ISpObjectToken> = win.owned(next.get())
+            defer t.release()
+            let id = 0u64
+            if t.it().GetId(mut id) < 0 { continue }
+            let id = win.taken(id)
+            let name = attribute(t.it(), "Name")
+            if name.is_empty() { name = text_of(win.ISpDataKey { raw: t.it().raw }, win.no_text()) }
+            let _ = add(mut all, Voice { id, name, language: tag(language_number(attribute(t.it(), "Language"))), better })
+        }
+    }
+    all
+}
+/// "de-DE" of a number of Windows', "" for none.
+fn tag(language: u32) -> str needs { host.win.All, std.Unsafe } {
+    if language == 0 { return "" }
+    let room = win.cells([0u16; 85][..])
+    defer room.release()
+    if win.LCIDToLocaleName(language, room.at(), win.LOCALE_NAME_MAX_LENGTH.to_i32(), 0) == 0 { "" } else { win.text(room.at()) }
+}
+/// By its id, or the first that speaks the language. None is the user's own.
+fn voice_named(name: str) -> win.Own<win.ISpObjectToken> needs { host.win.All, std.Unsafe } {
+    if name.is_empty() { return win.none() }
+    if is_id(name) { return voice_by(name) }
+    let all = voices()
+    if voice_for(all[..], name) is .Some(i) { voice_by(all[i].id) } else { win.none() }
+}
+fn voice_by(id: str) -> win.Own<win.ISpObjectToken> needs { host.win.All, std.Unsafe } {
+    let t = win.none<win.ISpObjectToken>()
+    if win.CoCreateInstance(win.CLSID_SpObjectToken, win.IUnknown { raw: 0 }, win.CLSCTX_ALL, mut t) >= 0 && t.it().SetId(win.no_text(), win.w(id), 0) >= 0 { return t }
+    t.release()
+    win.none()
+}
+
+/// Texts are read one after the other, each with its own voice, speed and pitch. The first of `waiting` is being read.
+@derive(Copy) struct Say { words: win.Text, voice: win.Text, rate: f32, pitch: f32, volume: f32, request: u32 }
+@derive(Copy) struct Speaker { voice: win.Strong<win.ISpVoice>, waiting: win.List<Say>, speaking: bool, held: bool, stream: u32 }
+const SPEAKER: win.Fixed<Speaker> = win.fixed("host.win.media.sound.speaker")
+
+fn speaker() needs { host.win.All, std.Unsafe } fails { win.Failed } {
+    if !SPEAKER.get().voice.empty() { return }
+    let v = win.none<win.ISpVoice>()
+    defer v.release()
+    win.check(win.CoCreateInstance(win.CLSID_SpVoice, win.IUnknown { raw: 0 }, win.CLSCTX_ALL, mut v))?
+    let end = interest(win.SPEI_END_INPUT_STREAM)
+    let _ = v.it().SetInterest(end, end)
+    // Told on this thread.
+    let _ = v.it().SetNotifyCallbackFunction(win.Code.SPNOTIFYCALLBACK({ _, _ => heard() }), 0, 0)
+    SPEAKER.edit({ mut s => s.voice = win.strong(v.it()) })
+}
+/// `SPFEI`: one kind of event, with the two bits that SAPI wants in all of them.
+fn interest(event: u32) -> u64 { 1u64 << event | 1u64 << 30 | 1u64 << 33 }
+
+/// Begins with the first of those that wait; those that cannot be spoken are answered.
+fn next() needs { host.win.All, std.Unsafe } {
+    SPEAKER.edit({ mut s => s.speaking = false })
+    loop {
+        let s = SPEAKER.get()
+        if s.voice.empty() || s.speaking || s.waiting.len() == 0 { return }
+        let (v, t) = (s.voice.get(), s.waiting.get(0))
+        let voice = voice_named(t.voice.get())
+        let _ = v.SetVoice(voice.it())
+        voice.release()
+        let _ = v.SetRate(rate_steps(t.rate))
+        let _ = v.SetVolume(percent(t.volume))
+        let stream = win.cell(0u32)
+        let hr = v.Speak(win.w(spoken(t.words.get(), t.pitch)), win.unsigned(win.SPF_ASYNC | win.SPF_IS_XML), stream.at())
+        let number = stream.get()
+        stream.release()
+        if hr >= 0 { SPEAKER.edit({ mut s => s.speaking = true; s.stream = number }); return }
+        s.waiting.remove(0)
+        host.reply(t.request, host.win.media.media.FAILED, host.of(if hr == win.SPERR_NOT_FOUND { "there is nothing to play sound on" } else { host.win.media.media.said(hr) }))
+    }
+}
+fn heard() needs { host.win.All, std.Unsafe } {
+    loop {
+        let s = SPEAKER.get()
+        let (e, n) = ([win.SPEVENT {}], 0u32)
+        if s.voice.empty() || s.voice.get().GetEvents(1, mut e[..], mut n) != win.S_OK || n != 1 { return }
+        // Which event, and what its value is, 16 bits each.
+        let (event, value, at) = (e[0].bits_ & 0xffff, e[0].bits_ >> 16, if e[0].lParam > 0 { e[0].lParam.to_u64() } else { 0 })
+        if value == win.SPET_LPARAM_IS_OBJECT || value == win.SPET_LPARAM_IS_TOKEN { win.let_loose(at) }
+        else if value == win.SPET_LPARAM_IS_POINTER || value == win.SPET_LPARAM_IS_STRING { win.CoTaskMemFree(at) }
+        if event != win.SPEI_END_INPUT_STREAM || !s.speaking || e[0].ulStreamNum != s.stream || s.waiting.len() == 0 { continue }
+        let request = s.waiting.get(0).request
+        s.waiting.remove(0)
+        next()
+        host.reply(request, host.win.media.media.DONE, [])
+    }
+}
+fn say(request: u32, args: host.Reader) needs { host.win.All, std.Unsafe } {
+    let a = args
+    let (words, voice) = (win.kept(a.str()), win.kept(a.str()))
+    let t = Say { words, voice, rate: a.f32(), pitch: a.f32(), volume: a.f32(), request }
+    speaker() catch { win.Failed { code } => { host.win.media.media.answer_text(request, host.win.media.media.UNSUPPORTED, host.win.media.media.said(code)); return } }
+    SPEAKER.edit({ mut s => s.waiting.push(t) })
+    if !SPEAKER.get().speaking { next() }
+}
+fn hush() needs { host.win.All, std.Unsafe } {
+    let s = SPEAKER.get()
+    if s.voice.empty() { return }
+    let all: Vec<u32> = Vec.new()
+    for i in 0..s.waiting.len() { all.push(s.waiting.get(i).request) }
+    s.waiting.clear()
+    SPEAKER.edit({ mut s => s.speaking = false; s.held = false })
+    if s.held { let _ = s.voice.get().Resume() }
+    let _ = s.voice.get().Speak(win.no_text(), win.unsigned(win.SPF_ASYNC | win.SPF_PURGEBEFORESPEAK), 0)
+    for request in all { host.reply(request, host.win.media.media.CANCELLED, []) }
+}
+fn hold(on: bool) needs { host.win.All, std.Unsafe } {
+    let s = SPEAKER.get()
+    if s.voice.empty() || on == s.held || (on && !s.speaking) { return }
+    SPEAKER.edit({ mut s => s.held = on })
+    let _ = if on { s.voice.get().Pause() } else { s.voice.get().Resume() }
+}
+/// The first time takes a moment, so it has a thread.
+fn list_voices(request: u32) needs { host.win.All, std.Unsafe } {
+    let b = host.bytes()
+    for v in voices() { b.u32(if v.better { 1 } else { 0 }); b.str(v.id); b.str(v.name); b.str(v.language) }
+    host.win.media.media.answer(request, host.win.media.media.DONE, b.all())
+}
+
+fn done(request: u32) needs { host.win.All, std.Unsafe } { host.reply(request, host.win.media.media.DONE, []) }
+fn asked_play(request: u32, args: host.Reader) needs { host.win.All, std.Unsafe } {
+    let a = args
+    let file = a.str()
+    want(file, Waits { play: true, volume: a.f32(), rate: a.f32() })
+    done(request)
+}
+fn asked_load(request: u32, args: host.Reader) needs { host.win.All, std.Unsafe } { let a = args; want(a.str(), Waits { play: false, request }) }
+fn asked_stop(request: u32, args: host.Reader) needs { host.win.All, std.Unsafe } { let a = args; stop(a.str()); done(request) }
+fn asked_hush(request: u32) needs { host.win.All, std.Unsafe } { hush(); done(request) }
+fn asked_hold(request: u32, args: host.Reader) needs { host.win.All, std.Unsafe } { let a = args; hold(a.flag()); done(request) }
+fn at_end() needs { host.win.All, std.Unsafe } { close(); SPEAKER.edit({ mut s => s.voice = win.strong(win.ISpVoice { raw: 0 }) }) }
+
+pub fn load() needs { host.win.All, std.Unsafe } {
+    CLIP.begin()
+    let c: win.IUnknown = CLIP.face()
+    win.Basis.last(c.raw, { me => freed(win.IUnknown { raw: me }) })
+    CLIP.done()
+    // The callbacks of XAudio2 are not counted, so the objects have a face that is.
+    PLAY.begin()
+    let u: win.IUnknown = PLAY.face()
+    win.Basis.last(u.raw, { me => quiet(win.IUnknown { raw: me }) })
+    let p: win.IXAudio2VoiceCallback = PLAY.face()
+    win.IXAudio2VoiceCallback_on.OnStreamEnd(p, { me => ran_out(me) })
+    win.IXAudio2VoiceCallback_on.OnVoiceProcessingPassStart(p, { _, _ => () })
+    win.IXAudio2VoiceCallback_on.OnVoiceProcessingPassEnd(p, { _ => () })
+    win.IXAudio2VoiceCallback_on.OnBufferStart(p, { _, _ => () })
+    win.IXAudio2VoiceCallback_on.OnBufferEnd(p, { _, _ => () })
+    win.IXAudio2VoiceCallback_on.OnLoopEnd(p, { _, _ => () })
+    win.IXAudio2VoiceCallback_on.OnVoiceError(p, { _, _, _ => () })
+    PLAY.done()
+    EAR.begin()
+    let _: win.IUnknown = EAR.face()
+    let e: win.IXAudio2EngineCallback = EAR.face()
+    win.IXAudio2EngineCallback_on.OnProcessingPassStart(e, { _ => () })
+    win.IXAudio2EngineCallback_on.OnProcessingPassEnd(e, { _ => () })
+    win.IXAudio2EngineCallback_on.OnCriticalError(e, { _, _ => broke() })
+    EAR.done()
+    SOUNDS.edit({ mut s => s.reading = host.win.code.kept.of(Reading {}) })
+    host.on_call("sound.play", { request, move args => asked_play(request, args) })
+    host.on_call("sound.load", { request, move args => asked_load(request, args) })
+    host.on_call("sound.stop", { request, move args => asked_stop(request, args) })
+    host.on_call("speech.say", { request, move args => say(request, args) })
+    host.on_call("speech.hush", { request, move _ => asked_hush(request) })
+    host.on_call("speech.hold", { request, move args => asked_hold(request, args) })
+    host.on_call("speech.voices", { request, move _ => host.apart(request, { request => list_voices(request) }) })
+    host.at_end({ => at_end() })
 }
