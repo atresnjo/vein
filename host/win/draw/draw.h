@@ -148,8 +148,11 @@ const Said &say(std::string_view words, float size, uint32_t weight, bool mono, 
 void drawSaid(ID2D1DeviceContext *dc, const Said &s, Point at, D2D1_COLOR_F ink);
 
 /// One glyph of a family with its origin at `p`: by its character, which the system's fonts help out with, or by the name it
-/// has in the font. glyph.cpp
-void drawGlyph(ID2D1DeviceContext *dc, std::string_view family, std::string_view name, float size, Point p, D2D1_COLOR_F ink);
+/// has in the font. glyph.blood
+extern "C" void VeinArtGlyph(ID2D1DeviceContext *dc, const char *family, uint64_t familyLength, const char *name, uint64_t nameLength, float size, float x, float y, D2D1_COLOR_F ink);
+inline void drawGlyph(ID2D1DeviceContext *dc, std::string_view family, std::string_view name, float size, Point p, D2D1_COLOR_F ink) {
+    VeinArtGlyph(dc, family.data(), family.size(), name.data(), name.size(), size, p.x, p.y, ink);
+}
 
 // ---- Canvases. canvas.cpp
 
