@@ -1,11 +1,11 @@
-// What the media files in Blood use of system/, which is C++ still, and what C++ and Blood media views do for each other until
-// all of them are Blood.
+// What the media files in Blood use of system/, access/ and drop/ for as long as those are C++.
 #pragma once
 #include "../blood.h"
+#include "../drop/clipboard.h"
 
 namespace vein {
 
-/// The method of `media::Doer`, for a node made in Blood: an object with `NodeCalls` that has this too. It answers `request`, once.
+/// What a media view has beside `NodeCalls` when "media.do" reaches it by its key. It answers `request`, once.
 MIDL_INTERFACE("6b1f0a52-3c1e-4d0c-9a51-7d1be5a10031") DoerCalls : public IUnknown {
     virtual void STDMETHODCALLTYPE act(Node *n, uint32_t op, plain::Reader args, uint32_t request) = 0;
 };
@@ -24,14 +24,16 @@ void VeinMediaDisk(void (*f)(uint64_t data), uint64_t data);
 uint64_t VeinMediaFetch(const char *address, uint64_t length, const char *accept, uint64_t size, void (*end)(int32_t status, plain::Reader body, IUnknown *data), IUnknown *data);
 /// Nothing comes any more.
 void VeinMediaDrop(uint64_t fetch);
-/// `IXAudio2::CreateSourceVoice` for a wave format of any length, at an address; Blood would hand on the first part of it alone.
-/// `told` is an `IXAudio2VoiceCallback`, and what comes back an `IXAudio2SourceVoice` or 0.
-uint64_t VeinMediaVoice(IUnknown *engine, uint64_t format, uint64_t told, int32_t *hr);
-/// `ID2D1DeviceContext::DrawBitmap` without a perspective, which Blood's own always has.
-void VeinMediaDraw(ID2D1DeviceContext *dc, ID2D1Bitmap *bitmap, const D2D1_RECT_F *to, uint32_t interpolation, const D2D1_RECT_F *from);
-/// `menu::isOpen` and `access::nameOf`.
-bool VeinMenuIsOpen();
+/// `access::nameOf`.
 plain::Reader VeinNameOf(Node *n);
+
+/// `sys::realPath`: a path without links in it; the same one when there is no such file.
+plain::Reader VeinMediaRealPath(const char *path, uint64_t length);
+/// `sys::moveOver`.
+bool VeinMediaMoveOver(const char *from, uint64_t length, const char *to, uint64_t size);
+/// What a drag holds, for a web page: a copy with its files, its text and its HTML, which the caller releases; null when there is
+/// no memory for it.
+IDataObject *VeinMediaCarried(board::Held *what);
 }
 #pragma clang diagnostic pop
 }

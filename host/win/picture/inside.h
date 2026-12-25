@@ -123,7 +123,7 @@ void VeinEaselTake();
 void VeinEaselGive();
 /// Its parts, which it keeps; null when there are none.
 ID2D1DeviceContext *VeinEaselParts(ID2D1Factory1 **factory, ID2D1Device **device);
-Pixels *VeinEaselPaint(uint32_t w, uint32_t h, const void *draw);
+Pixels *VeinEaselDraws(uint32_t w, uint32_t h, const void *draw);
 }
 /// A Direct2D device in software, with a factory of its own: drawing on it neither waits for the screen's nor holds it up.
 /// One thread at a time has it.
@@ -139,23 +139,24 @@ public:
     ID2D1DeviceContext *dc = nullptr;
     /// Draws into a picture of `w` by `h` pixels at 96 DPI.
     std::shared_ptr<Pixels> paint(uint32_t w, uint32_t h, const std::function<void()> &draw) {
-        std::shared_ptr<Pixels> p(VeinEaselPaint(w, h, &draw));
+        std::shared_ptr<Pixels> p(VeinEaselDraws(w, h, &draw));
         dc = VeinEaselParts(&factory, &device);
         return p;
     }
 };
 
-// ---- svg.cpp
+// ---- svg.blood
 
-/// An SVG file read into memory.
+/// An SVG file read into memory. It stays on the thread that read it.
 class Svg {
 public:
     /// Null for what is no SVG, or has no size and draws nothing. Any thread.
     static std::unique_ptr<Svg> read(std::string_view xml);
-    virtual ~Svg() = default;
     Size size; // in points
     /// Draws it into a bitmap; null when that fails.
-    virtual std::shared_ptr<Pixels> draw(uint32_t w, uint32_t h) = 0;
+    std::shared_ptr<Pixels> draw(uint32_t w, uint32_t h);
+private:
+    Com<IUnknown> code;
 };
 /// The `d` of a path as a geometry.
 Com<ID2D1PathGeometry> svgPath(ID2D1Factory *factory, std::string_view d);

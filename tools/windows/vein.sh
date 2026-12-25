@@ -158,7 +158,7 @@ build_windows() {
   # The names and lines for the .pdb change nothing in the program.
   flags="$windows_flags -std=c++20 -O2 -gcodeview -gline-tables-only -fdebug-compilation-dir=. -Wall -Ihost -Ihost/win"
   compile "$objs" host "$flags" host/win/*.cpp $(ls host/win/*/*.cpp | grep -v '/core/dev\.cpp$')
-  parts=""; for u in $USES; do parts="$parts host/win/*/use/$u.cpp"; done
+  parts=""; for u in $USES; do parts="$parts host/win/*/use/$u.cpp host/win/*/use/${u}_*.cpp"; done
   compile "$out/use" host "$flags" $parts
   compile "$out/native" "apps/$app" "$flags" "apps/$app"/native/win/*.cpp
   wait $host_job || die "the host's Blood did not compile"
@@ -209,6 +209,15 @@ windows_sign() {
   perl -e 'open my $f, "<:raw", $ARGV[0] or die; local $/; my $d = <$f>; my $pe = unpack "x60V", $d; exit !(unpack("V", substr $d, $pe + 24 + 112 + 32, 4) && unpack("V", substr $d, $pe + 24 + 112 + 36, 4))' "$1" || die "$1 has no signature"
 }
 
+# The installer's Blood as objects, named in $installer/obj/list, the same for every app.
+windows_installer() {
+  installer="build/installer-windows-$arch"; mkdir -p "$installer"
+  exec 9> "$installer/turn"; perl -MFcntl=:flock -e 'open my $turn, ">&=9" or die; flock $turn, LOCK_EX' # packages of several apps make the same
+  stage_installer "$installer"
+  { (cd "$installer" && blood build host --emit cdylib --emit-ir --target "$wtriple" -o ir) >&2 && windows_blood "$installer/ir" "$installer/obj" host; } 9>&- || die "the installer did not compile"
+  exec 9>&-
+}
+
 # An installer with the app in it, or with --zip only the app, as its updates want it.
 package_windows() {
   build_windows >/dev/null
@@ -223,10 +232,10 @@ package_windows() {
     cp "$zip" "$out/setup/app.zip"; rm "$zip"
     { sed "s/VALUE \"FileDescription\", \"\(.*\)\"/VALUE \"FileDescription\", \"\1 Setup\"/; s/VALUE \"OriginalFilename\", .*/VALUE \"OriginalFilename\", \"$(rc "$NAME-$VERSION-$arch" | sed 's/[\/&]/\\&/g').exe\"/" "$out/app.rc"; echo 'APP RCDATA "app.zip"'; } > "$out/setup/setup.rc"
     (cd "$out/setup" && "$rcc" /nologo /fo setup.res setup.rc) || die "the installer's resources did not compile"
-    "$cxx" $windows_flags -std=c++20 -O2 -Wall -Ihost/win -c tools/windows/installer.cpp -o "$out/setup/installer.obj" || die "the installer did not compile"
+    windows_installer
     file="$out/$NAME-$VERSION-$arch.exe"
     # 0x800: what it needs of Windows comes from Windows' folder, never from the one it was downloaded to.
-    "$linker" $windows_link /subsystem:windows /dependentloadflag:0x800 "/out:$file" "$out/setup/installer.obj" "$out/setup/setup.res" $windows_libs || die "the installer did not link"
+    "$linker" $windows_link /subsystem:windows /dependentloadflag:0x800 "/out:$file" "@$installer/obj/list" "$out/setup/setup.res" $windows_libs $(cat win/api/libs) || die "the installer did not link"
     rm "$out/setup/app.zip" "$out/setup/setup.res"
     windows_sign "$file"
   fi
