@@ -13,19 +13,5 @@ plain::Reader VeinPixelsDrawn(int32_t side, void (*draw)(Draw *d, IUnknown *data
 /// The same of a picture in a file, at most `longest` pixels each way; with a width and height of 0 the reason follows.
 plain::Reader VeinPixelsOfFile(const char *path, uint64_t length, uint32_t longest);
 
-// registry
-/// It was installed as a package (MSIX). app.cpp
-bool VeinPackaged();
-
-// notices: system/notices_win.blood
-/// `desk::toFront`, `shows` and `openedAgain` of desktop.h.
-void VeinToFront();
-bool VeinShows();
-void VeinOpenedAgain();
-
-// updates
-/// Starts this program again, to go on when this one ended. app.cpp
-bool VeinStartNext();
-
 }
 }

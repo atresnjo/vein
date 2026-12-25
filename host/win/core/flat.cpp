@@ -363,13 +363,14 @@ void VeinToldClosing(Window *w) { hooks().closing(*w); }
 
 void VeinWork(void (*f)(uint64_t), uint64_t data) {
     struct Job { void (*f)(uint64_t); uint64_t data; };
-    auto run = [](PTP_CALLBACK_INSTANCE, void *p) { const std::unique_ptr<Job> j(static_cast<Job *>(p)); j->f(j->data); };
+    auto run = [](PTP_CALLBACK_INSTANCE i, void *p) {
+        if (i) CallbackMayRunLong(i);
+        const std::unique_ptr<Job> j(static_cast<Job *>(p));
+        j->f(j->data);
+    };
     auto *j = new Job{f, data};
     if (!TrySubmitThreadpoolCallback(run, j, nullptr)) run(nullptr, j);
 }
-int32_t VeinAppTrap() { return blood_cdylib_last_trap(); }
-plain::Reader VeinAppTrapMessage() { const char *why = blood_last_trap_msg(); return lend(std::string(why ? why : "")); }
-void VeinAppThreadLeave() { blood_thread_leave(); }
 double VeinNow() { return now(); }
 Timer VeinAfter(uint32_t ms, void (*f)(IUnknown *), IUnknown *data) { return after(ms, held<void>(f, data)); }
 Timer VeinEvery(uint32_t ms, void (*f)(IUnknown *), IUnknown *data) { return every(ms, held<void>(f, data)); }

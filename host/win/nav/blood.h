@@ -12,13 +12,6 @@ extern "C" {
 /// Has `n` drawn right over `under`, another node in the same one, unless it is above it already. Whether it moved.
 bool VeinNavAbove(Node *n, const Node *under);
 
-// ---- Drawing
-
-/// `art::passes`, `art::passThrough` with one node to leave out, and `art::endPassage`: pages that change through a shader.
-bool VeinNavPasses(Node *page);
-void VeinNavPassThrough(Node *page, Node *at, Node *without, bool back, void (*done)(IUnknown *), IUnknown *data);
-void VeinNavEndPassage(Node *at);
-
 // ---- What is kept
 
 /// The pairs of a file of `sys::keptPairs`, as a list: a name, what it keeps, the next name. The same goes back.
