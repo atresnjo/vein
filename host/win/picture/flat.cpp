@@ -100,10 +100,6 @@ extern "C" const double *VeinPicFacts(IUnknown *pic, PicFacts *out) {
     return q.starts.data();
 }
 
-extern "C" void VeinPicClerk(void (*f)(uint64_t data), uint64_t data) {
-    static auto &clerk = *new sys::Queue; // a queue of its own: what is kept waits for no other file work, nor holds it up
-    clerk.run([f, data] { f(data); });
-}
 extern "C" Draw *VeinPictureDraw(ID2D1DeviceContext *dc, float scale) { return new (std::nothrow) Draw{dc, nullptr, scale, 1, D2D1::Matrix3x2F::Identity(), true}; }
 extern "C" void VeinPictureDrawFree(Draw *d) { delete d; }
 extern "C" void VeinPicturePaint(Draw *d, const void *paint) {
