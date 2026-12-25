@@ -4,6 +4,9 @@
 # There are two passes with the same steps: the host's own headers, which say what they need of Windows', then Windows'. A
 # pass has clang print all it read, looks up the names of the list and what those need, asks clang for the values, the
 # offsets and the tables, and writes.
+#
+# An interface between Blood and Blood is a trait instead: `pub trait FooCalls { … }` in any file of host/win, with `// id GUID` right
+# above it. No header is read for it, and what is written is the same.
 use strict; use warnings; use Cwd "abs_path"; use Digest::SHA "sha1_hex"; use Storable;
 my ($arch, $out, $linked) = @ARGV;
 my $cc = "tools/windows/cc --$arch";
@@ -50,12 +53,23 @@ while (<$f>) {
 }
 close $f;
 
-# What win/*.blood has by hand.
-my (%hand, %by_hand);
-for my $file (glob('win/*.blood'), grep { !/api\.blood$/ } glob 'host/win/*.blood') {
-  my $of = $file =~ /^host/ ? 'host' : 'win';
-  open my $h, '<', $file or die; while (<$h>) { $by_hand{$of}{$1} = 1 if /^(?:\@\S+(?:\(.*?\))? )*pub (?:linear )?(?:struct|const|fn|extern service|service|trait|bundle|enum) (\w+)(?![\w.])/ } close $h;
+# What there is by hand in the namespaces `win` and `host`, and the interfaces that Blood declares.
+my (%by_hand, %hand, %traits); my $traits = '';
+for my $file (glob('win/*.blood'), sort grep { !m{^host/win/api\.blood$} } split /\n/, `find host/win -name '*.blood'`) {
+  my ($of, $in, $id) = ('', undef, undef);
+  open my $h, '<', $file or die; while (<$h>) {
+    if (/^namespace (\S+)/) { $of = $1; next }
+    $by_hand{$of}{$1} = 1 if $of =~ /^(?:win|host)$/ && /^(?:\@\S+(?:\(.*?\))? )*pub (?:linear )?(?:struct|const|fn|extern service|service|trait|bundle|enum) (\w+)(?![\w.])/;
+    if (m{^// id (\S+)$}) { $id = $1 }
+    elsif (/^pub trait (\w+Calls) \{$/) { bad("$file:$.: $1 is declared twice") if $traits{$1}; bad("$file:$.: $1 belongs in the namespace of its file; `host.$1` is what bind makes of it") if $of eq 'host'; $in = $traits{$1} = { at => "$file:$.", id => $id, fn => [] }; $traits .= "$1 " . ($id // '') . "\n" }
+    elsif ($in && /^\}/) { $in = undef }
+    elsif ($in && m{^\s+fn (\w+)\((.*)\)(?: -> (\S+))?\s*(?://.*)?$}) { push @{$in->{fn}}, { name => $1, takes => $2, gives => $3 // '', at => "$file:$." }; $traits .= $_ }
+    elsif ($in && !m{^\s*(?://.*)?$}) { bad("$file:$.: a method of an interface is one line, `fn name(a: u32, move p: host.Point) -> bool`") }
+    $id = undef unless m{^// id };
+  }
+  close $h;
 }
+finish();
 my %reserved = map { $_ => 1 } qw(move mut if match loop fn region recur priv const let test enum struct try provide self Self true false
   namespace break continue return for while else type in is pub trait impl use linear defer errdefer fail fails needs catch layer service extern view me);
 sub nm { my $n = shift; $n =~ s/^_+(?=[a-zA-Z])//; $reserved{$n} ? "${n}_" : $n }
@@ -346,7 +360,7 @@ sub struct_name {
 }
 sub handle { my $n = shift; return of_win($n) if $pass eq 'host'; need('handle', $n) unless $hand{$n}; $n }
 # An object of the host that Blood only passes on.
-my %held;
+my %held; my %tables;
 sub held { my $n = shift->{name} =~ s/^Vein//r; need('handle', $n) unless $hand{$n}; $n }
 sub is_held { my $t = shift; $pass eq 'host' && ($t->{k} eq 'opaque' && $t->{rec} && own($t->{rec}) || ($t->{k} eq 'struct' || $t->{k} eq 'iface') && own($t->{rec}) && ($held{$t->{rec}{name}} || $t->{k} eq 'struct' && !plain($t->{rec}) || $t->{k} eq 'iface' && !com($t->{rec}))) }
 sub iface {
@@ -429,6 +443,43 @@ sub host_plan {
     push @{$c->{p}}, { n => $n, o => $o[$i], in => $o[$i], w => ($how // '') eq 'mut ' ? "mut $n: $b" : "$n: $b", a => ($how // '') . $n };
   }
   $c
+}
+
+# An interface that a trait declares, as `read_dump` and `host_plan` would have made it of a header.
+sub of_trait { # a type as the trait has it, by its name in `host`
+  my ($b, $at) = @_;
+  $b =~ s{(?<![\w.])((?:\w+\.)*)([A-Z]\w*)}{
+    my ($in, $n) = ($1, $2);
+    if ($in eq 'win.') { of_win($n) }
+    elsif ($in ne 'host.') { bad("$at: write `host.$n` or `win.$n`, with the namespace"); $n }
+    else {
+      my ($r) = grep { $_ && own($_) } map { $T->{rec}{$_} } $n, "Vein$n";
+      if ($hand{$n} || $traits{$n}) {} elsif ($r && is_held({ k => 'struct', rec => $r })) { held($r) } elsif ($r && plain($r)) { struct($r) } elsif ($r && polymorphic($r)) { iface($r) }
+      else { bad("$at: there is no host.$n") }
+      $n
+    }
+  }gex;
+  $b
+}
+sub trait_iface {
+  my $n = shift; my $d = $traits{$n};
+  ($d->{id} // '') =~ /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/ or do { bad("$d->{at}: $n needs a line `// id GUID` right above it; `uuidgen` makes one, in small letters"); return };
+  my $r = { kind => 'rec', is => 'struct', name => $n, def => 1, file => $d->{at}, uuid => $d->{id}, fields => [], methods => [], bases => ['IUnknown'], poly => 1, named => [] };
+  $tables{$n} = [qw(QueryInterface AddRef Release)];
+  for my $f (@{$d->{fn}}) {
+    my $ret = of_trait($f->{gives}, $f->{at});
+    my $c = { p => [], pre => [], post => [], what => "$n.$f->{name}", r => { k => 'num', b => $ret eq '' ? 'void' : $ret }, ret => $ret, none => $ret eq '' ? undef : $ret eq 'bool' ? 'false' : $ret =~ /^f/ ? '0.0' : $ret =~ /^[ui]\d/ ? '0' : "$ret { raw: 0 }" };
+    bad("$f->{at}: a struct comes back through a `mut` argument") if $T->{rec}{$ret} && plain($T->{rec}{$ret});
+    my ($deep, @in) = (0, ''); for my $x (split //, $f->{takes}) { $deep++ if $x =~ /[\[(<]/; $deep-- if $x =~ /[\])>]/; if ($x eq ',' && !$deep) { push @in, '' } else { $in[-1] .= $x } }
+    for (grep { /\S/ } @in) {
+      /^\s*(move |mut )?(\w+): (.+?)\s*$/ or do { bad("$f->{at}: what is `$_`?"); next };
+      my ($how, $a, $b) = ($1 // '', $2, of_trait($3, $f->{at}));
+      push @{$c->{p}}, { n => $a, o => "$how$b", in => "$how$b", w => $how eq 'mut ' ? "mut $a: $b" : "$a: $b", a => "$how$a" };
+    }
+    push @{$r->{named}}, { m => { name => $f->{name} }, key => $f->{name}, as => $f->{name}, of => $n, plan => $c };
+    push @{$tables{$n}}, $f->{name};
+  }
+  $T->{rec}{$n} = $r;
 }
 
 # How a call is made: for each parameter the type in the wrapper (`w`), in the op (`o`), and what is passed (`a`).
@@ -598,7 +649,6 @@ sub plan_methods {
     $x->{plan} //= $x->{m}{plan} //= plan("$x->{of}.$x->{m}{name}", $x->{m}{type}, $x->{m}{params}, 1);
   }
 }
-my %tables;
 # What of it has a name: not the part a template shares.
 sub lineage { grep { $_->{name} !~ m{_impl(?:_|$)} } chain(shift) }
 sub com { grep { $_->{name} eq 'IUnknown' } chain(shift) }
@@ -790,7 +840,7 @@ sub enum_values { my $e = shift; for my $c (@{$e->{consts}}) { my $n = $e->{scop
 
 sub probe {
   my @t = ($pass eq 'win' ? '' : includes($pass), "#include <cstddef>\n");
-  my %iface = map { $_->[1] => $_->[2] } grep { $_->[0] eq 'iface' } @order;
+  my %iface = map { $_->[1] => $_->[2] } grep { $_->[0] eq 'iface' && !($pass eq 'host' && $traits{$_->[1]}) } @order;
   push @t, "using namespace vein;\n" if $pass eq 'host';
   push @t, "extern \"C\" {\n";
   for (@values) {
@@ -824,7 +874,7 @@ sub probe {
     } elsif (/^\s*$/) { $in = undef }
   }
   close $h or finish_clang();
-  for my $n (keys %tables) { my ($d) = grep { $_->{m}{name} =~ /^~/ } @{named_methods($iface{$n})}; $_ eq '~' and $_ = $d->{key} // '~' for @{$tables{$n}} }
+  for my $n (grep { $iface{$_} } keys %tables) { my ($d) = grep { $_->{m}{name} =~ /^~/ } @{named_methods($iface{$n})}; $_ eq '~' and $_ = $d->{key} // '~' for @{$tables{$n}} }
   my (%v, %g);
   open $h, '<', "$out/$pass.ll" or die;
   while (<$h>) { if (/^\@v_(\w+) = .*?constant (.*?)(?:, align \d+)?$/) { $v{$1} = $2 } elsif (/^\@z_(\w+) = .*?constant (.*)/) { my ($n, $s) = ($1, $2); my @o = $s =~ /\bi32 (-?\d+)/g; @o = (0) x $1 if !@o && $s =~ /\[(\d+) x/; $offsets{$n} = \@o } elsif (/^\@(\w+) = .*?constant ((?:%|\[).*)/ || /^\@"\?(\w+)\@\@\S+ = .*?constant (.*)/) { $g{$1} = $2 } }
@@ -927,6 +977,7 @@ my $head = "// Written by tools/windows/bind; see win/api/list.\n";
 
 sub host_wants {
   $held{$_->{name}} = 1 for @{$list{host}{want}};
+  trait_iface($_) for sort keys %traits;
   for my $n (sort keys %{$T->{rec}}) {
     next if $n =~ /::/; my $r = $T->{rec}{$n};
     next unless $r->{def} && own($r) && !$r->{in};
@@ -942,7 +993,7 @@ sub plain_type { my $t = shift; return 1 if $t->{k} =~ /^(?:num|handle|ptr|fn)$/
 sub plain_methods { my $r = shift; for my $b (chain($r)) { for my $m (grep { $_->{virtual} } @{$b->{methods}}) { my ($ret, @a) = fn_type($m->{type}); for ($ret, @a) { my $t = ty($_); return 0 if $t->{k} eq 'opaque' || $t->{k} eq 'struct' && own($t->{rec}) && !plain($t->{rec}) } } } 1 }
 
 my $names = join ' ', map { my $p = $_; map { "$p.$_" } sort keys %{$by_hand{$p}} } qw(win host);
-my $host_from = join '', $names, map({ file($_) } sort split /\n/, `find host -name '*.h'`), map { join ' ', $_->{name}, $_->{made}, @{$_->{parts}}, $_->{as} // '' } @{$list{host}{want}};
+my $host_from = join '', $names, $traits, map({ file($_) } sort split /\n/, `find host -name '*.h'`), map { join ' ', $_->{name}, $_->{made}, @{$_->{parts}}, $_->{as} // '' } @{$list{host}{want}};
 my $files = kept('all', join('', $host_from, file('win/api/list'), file($linked) =~ s{^.*\n}{}r, map { file($_) } sort glob 'win/*.blood'), sub {
 
 my $host = kept('host', $host_from, sub {
