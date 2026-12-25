@@ -27,12 +27,6 @@ void ask(std::function<void(HWND)> show) {
     // What is asked for while operations are applied opens over the window they leave.
     post(showNext);
 }
-bool mirrored() {
-    DWORD layout = 0;
-    auto all = languages();
-    if (!all.empty()) GetLocaleInfoEx(wide(all.front()).c_str(), LOCALE_IREADINGLAYOUT | LOCALE_RETURN_NUMBER, reinterpret_cast<LPWSTR>(&layout), sizeof layout / sizeof(wchar_t));
-    return layout == 1;
-}
 
 // ---- What the user gave the app to keep. Windows lets an app open again whatever its user may, so all there is to
 // remember is which file it was, for when it was moved or renamed.

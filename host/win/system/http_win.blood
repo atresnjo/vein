@@ -1,0 +1,815 @@
+/// Requests, on one session of WinHTTP with the user's proxies; the cookies are in `cookies.blood`, and what is decided without Windows
+/// in `http.blood`. Certificates are checked as Windows does it by itself; nothing here changes that.
+namespace host.win.system.http_win
+
+// Addresses
+
+/// `address.address`, with the server's name written in ASCII.
+pub fn address(text: str, plain: str, secure: str) -> Option<host.win.system.address.Address> needs { host.win.All, std.Unsafe } {
+    let .Some(a) = host.win.system.address.address(text, plain, secure) else { return .None }
+    named(a)
+}
+pub fn web(url: str) -> Option<host.win.system.address.Address> needs { host.win.All, std.Unsafe } { address(url, "http", "https") }
+/// Where a link found at `a` leads; nothing when that is not on the web.
+pub fn link(a: host.win.system.address.Address, text: str) -> Option<host.win.system.address.Address> needs { host.win.All, std.Unsafe } {
+    let to = in_ascii(a, text)
+    if to.len() == 0 && text.len() > 0 { return .None }
+    a.to(to)
+}
+fn named(a: host.win.system.address.Address) -> Option<host.win.system.address.Address> needs { host.win.All, std.Unsafe } {
+    if !a.foreign { return .Some(a.clone()) }
+    let units = std.utf16.utf8_to_utf16(a.host)
+    let out = win.cells(Vec.filled(256, 0u16)[..])
+    defer out.release()
+    let n = win.IdnToAscii(0, units[..], units.len().to_i32(), out.at(), 256)
+    if n <= 0 { return .None }
+    let b = a.clone()
+    b.host = win.text_of(out.at(), n.to_u64())
+    b.foreign = false
+    .Some(b)
+}
+/// A link with a server of its own whose name is not ASCII, with that name in ASCII; "" when it has none. Any other as it is.
+fn in_ascii(a: host.win.system.address.Address, text: str) -> str needs { host.win.All, std.Unsafe } {
+    let link = host.win.system.address.trimmed(text)
+    let found = if host.win.system.address.scheme_length(link) > 0 { host.win.system.address.web(link) }
+        else if link.starts_with("//") { host.win.system.address.web("${a.scheme}:$link") }
+        else { return link }
+    let .Some(b) = found else { return link }
+    if !b.foreign { return link }
+    match named(b) { .Some(c) => c.whole(), .None => "" }
+}
+
+// Headers
+
+/// The headers to send for these: each name once, without what would break out of its line, and with who asks, in which language. On the
+/// UI thread.
+pub fn tidy(headers: [host.win.system.http.Header], to: host.win.system.address.Address) -> Vec<host.win.system.http.Header> needs { host.win.All, std.Unsafe } {
+    let who = host.win.system.http.agent(host.app_name(), host.C.VeinAppText(host.APP_VERSION).rest())
+    let all = host.C.VeinLanguages()
+    host.win.system.http.tidy(headers, to, who, host.win.system.http.languages(all.strs()[..]))
+}
+/// How many, then each name and value, as the app sends them and `takePairs` of C++ reads them.
+pub fn pairs(mut r: host.Reader) -> Vec<host.win.system.http.Header> needs { host.win.All, std.Unsafe } {
+    let all: Vec<host.win.system.http.Header> = []
+    let n = r.u32()
+    while n > 0 && r.at < r.end {
+        let name = r.str()
+        all.push(host.win.system.http.Header { name, value: r.str() })
+        n -= 1
+    }
+    all
+}
+pub fn put_pairs(mut b: host.Bytes, all: [host.win.system.http.Header]) {
+    b.u32(all.len().to_u32())
+    for h in all { b.str(h.name); b.str(h.value) }
+}
+fn kept_pairs(all: [host.win.system.http.Header]) -> win.Text needs { host.win.All, std.Unsafe } {
+    let b = host.bytes()
+    put_pairs(mut b, all)
+    win.kept_bytes(b.all())
+}
+fn pairs_of(t: win.Text) -> Vec<host.win.system.http.Header> needs { host.win.All, std.Unsafe } {
+    let b = t.bytes()
+    if b.len() == 0 { return [] }
+    win.lent_bytes(b[..], { at => let r = host.Reader { at, end: at + b.len() }; pairs(mut r) })
+}
+/// Adds them to a request. The error, or 0.
+pub fn add_headers(request: win.HINTERNET, all: [host.win.system.http.Header]) -> u32 needs { host.win.All, std.Unsafe } {
+    for h in all {
+        let line = win.w("${h.name}: ${h.value}")
+        if win.WinHttpAddRequestHeaders(request, line, line.len().to_u32(), win.WINHTTP_ADDREQ_FLAG_ADD | win.WINHTTP_ADDREQ_FLAG_REPLACE) == 0 { return win.GetLastError() }
+    }
+    0
+}
+pub fn status_of(request: win.HINTERNET) -> u32 needs { host.win.All, std.Unsafe } {
+    let status = win.cell(0u32)
+    defer status.release()
+    let size = 4u32
+    let _ = win.WinHttpQueryHeaders(request, win.WINHTTP_QUERY_STATUS_CODE | win.WINHTTP_QUERY_FLAG_NUMBER, win.no_text(), status.at(), mut size, 0)
+    status.get()
+}
+fn headers_of(request: win.HINTERNET) -> Vec<host.win.system.http.Header> needs { host.win.All, std.Unsafe } {
+    let size = 0u32
+    let _ = win.WinHttpQueryHeaders(request, win.WINHTTP_QUERY_RAW_HEADERS_CRLF, win.no_text(), 0, mut size, 0)
+    if size < 2 { return [] }
+    let room = win.Rt.calloc(size.to_u64() / 2 + 1, 2)
+    defer win.Rt.free(room)
+    if win.WinHttpQueryHeaders(request, win.WINHTTP_QUERY_RAW_HEADERS_CRLF, win.no_text(), room, mut size, 0) == 0 { return [] }
+    host.win.system.http.heard(win.text_of(room, size.to_u64() / 2))
+}
+
+// The session
+
+const SESSION: win.Fixed<win.HINTERNET> = win.fixed("host.win.system.http.session")
+const OPENING: win.Lock = win.lock("host.win.system.http.session")
+
+fn choose(h: win.HINTERNET, option: u32, value: u32) needs { host.win.All, std.Unsafe } {
+    let v = win.cell(value)
+    defer v.release()
+    let _ = win.WinHttpSetOption(h, option, v.at(), 4)
+}
+/// Another like the app's one, for what cannot be set once a session is in use. The caller closes it, after what was opened with it.
+pub fn new_session() -> win.HINTERNET needs { host.win.All, std.Unsafe } {
+    let s = win.WinHttpOpen(win.no_text(), win.WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, win.no_text(), win.no_text(), win.WINHTTP_FLAG_ASYNC)
+    if s.raw == 0 { host.log("no requests: WinHTTP does not open: ${win.GetLastError()}"); return s }
+    // How long to wait is counted here, from the last sign of the server.
+    let _ = win.WinHttpSetTimeouts(s, 0, 0, 0, 0)
+    choose(s, win.WINHTTP_OPTION_RECEIVE_RESPONSE_TIMEOUT, 0x7fffffff)
+    choose(s, win.WINHTTP_OPTION_ENABLE_HTTP_PROTOCOL, win.WINHTTP_PROTOCOL_FLAG_HTTP2)
+    choose(s, win.WINHTTP_OPTION_IPV6_FAST_FALLBACK, 1)
+    s
+}
+/// The one session of the app, with the user's proxies. Any thread.
+pub fn session() -> win.HINTERNET needs { host.win.All, std.Unsafe } { OPENING.with({ => opened() }) }
+fn opened() -> win.HINTERNET needs { host.win.All, std.Unsafe } {
+    let s = SESSION.get()
+    if s.raw != 0 { return s }
+    s = new_session()
+    SESSION.set(s)
+    s
+}
+
+/// A request on a connection of its own, or why there is none. Both are closed by who asked, the request first.
+@derive(Copy) pub struct Opened { pub connection: win.HINTERNET, pub request: win.HINTERNET, pub error: u32 }
+pub fn open(server: str, port: u32, path: str, secure: bool, verb: str, on: win.HINTERNET) -> Opened needs { host.win.All, std.Unsafe } {
+    let none = win.HINTERNET { raw: 0 }
+    if on.raw == 0 { return Opened { connection: none, request: none, error: win.ERROR_WINHTTP_CANNOT_CONNECT } }
+    let connection = win.WinHttpConnect(on, win.w(server), port.to_u16(), 0)
+    if connection.raw == 0 { return Opened { connection: none, request: none, error: win.GetLastError() } }
+    let how = win.WINHTTP_FLAG_ESCAPE_DISABLE | win.WINHTTP_FLAG_ESCAPE_DISABLE_QUERY | (if secure { win.WINHTTP_FLAG_SECURE } else { 0 })
+    let request = win.WinHttpOpenRequest(connection, win.w(verb), win.w(path), win.no_text(), win.no_text(), 0, how)
+    if request.raw == 0 {
+        let error = win.GetLastError()
+        let _ = win.WinHttpCloseHandle(connection)
+        return Opened { connection: none, request: none, error }
+    }
+    // Redirections are followed here, which leaves out what was meant for the first server alone. WinHTTP's cookies would end with the app.
+    choose(request, win.WINHTTP_OPTION_DISABLE_FEATURE, win.WINHTTP_DISABLE_REDIRECTS | win.WINHTTP_DISABLE_COOKIES)
+    // A server may ask who we are, and do without. Otherwise the request would fail.
+    if secure { let _ = win.WinHttpSetOption(request, win.WINHTTP_OPTION_CLIENT_CERT_CONTEXT, 0, 0) }
+    Opened { connection, request, error: 0 }
+}
+/// Why a request ended. `secure` are the flags of WINHTTP_CALLBACK_STATUS_SECURE_FAILURE. On the UI thread.
+pub fn failure(error: u32, secure: u32) -> host.win.system.outcome.Failure needs { host.win.All, std.Unsafe } {
+    host.win.system.http.failure(error, host.win.system.files.words(error), secure, host.win.system.network.offline())
+}
+
+// A fetch
+
+pub struct Ask {
+    pub to: host.win.system.address.Address,
+    /// "" is GET, or POST with something to send.
+    pub verb: str = "",
+    pub headers: Vec<host.win.system.http.Header> = [],
+    pub body: Vec<u8> = [],
+    /// A file to send in place of `body`, and one to save the answer of a status 2xx in.
+    pub from: str = "", pub into: str = "",
+    /// Milliseconds the server may stay silent.
+    pub patience: u32 = 60000,
+    /// Goes where a redirect points.
+    pub follow: bool = true,
+    /// The body comes at the end, not in parts.
+    pub whole: bool = false,
+    /// No compression, which may keep the parts of a stream back.
+    pub plain: bool = false,
+}
+pub struct Answer { pub status: u32, pub url: str, pub headers: Vec<host.win.system.http.Header> }
+
+/// The head is there: `answer` tells it. Not with `whole`.
+pub const HEAD: u32 = 0
+/// `done` bytes of `all` were sent.
+pub const SENT: u32 = 1
+/// `with` is what came of the body, nothing when it goes to a file; `done` bytes came until now, of `all`, or 0 when nobody told.
+pub const PART: u32 = 2
+/// It went well. With `whole`, `with` is the body.
+pub const END: u32 = 3
+/// `with` are the words for why it ended, `done` is the status of a reply.
+pub const FAILED: u32 = 4
+/// What a fetch tells, on the UI thread and never from within a call. `with` is there for as long as that lasts.
+@derive(Copy) pub struct Event { pub what: u32, pub fetch: win.IUnknown, pub with: host.Reader, pub done: u64, pub all: u64 }
+
+/// WinHTTP's threads fill it and the UI thread empties it. All of it is read and changed under `turn`, a lock which one thread may take
+/// twice, for WinHTTP may call back from within a call of ours. It ends once, in `finish`: when the last request handle is gone, for until
+/// then WinHTTP may use what lies here.
+@derive(Copy) struct Going {
+    turn: u64,
+    // What is asked, which a redirection changes.
+    to: win.Text, verb: win.Text, headers: win.Text, into: win.Text,
+    body: u64, source: win.HANDLE, to_send: u64, sent: u64,
+    patience: u32, follow: bool, whole: bool, plain: bool,
+    connection: win.HINTERNET, request: win.HINTERNET,
+    dropped: bool,
+    /// Nothing more is asked of the server; `error` says why, 0 when all of it came.
+    over: bool, error: u32, secure: u32,
+    /// To where a redirection points.
+    moving: bool, redirects: u32, resends: u32,
+    /// When the server gave its last sign.
+    last: f64, timer: u64,
+    // The answer.
+    status: u32, url: win.Text, heads: win.Text,
+    /// What is read or sent now; what came and was not told yet, `have` bytes with space for `space`.
+    room: u64, bytes: u64, have: u64, space: u64,
+    got: u64, size: u64,
+    due: bool, held: bool, new_sent: bool, new_part: bool,
+    /// The file that is being filled.
+    half: win.HANDLE, half_path: win.Text,
+    /// Who is told.
+    heard: u64, data: win.Strong<win.IUnknown>,
+}
+const GOING: win.Kind<Going> = win.kind("host.win.system.http.going")
+/// What `heard` gets.
+@derive(Copy) struct Told { data: win.Strong<win.IUnknown>, fetch: win.Strong<win.IUnknown>, event: Event }
+
+/// Sends it, and tells `f` what comes, with `state`. It goes on by itself until it ends, whether or not anyone keeps it. None, and why, when
+/// it cannot begin.
+@inline pub fn fetch<T: std.Copy>(ask: Ask, move state: T, f: (T, Event) -> ()) -> (win.Own<win.IUnknown>, host.win.system.outcome.Failure) needs { host.win.All, std.Unsafe } {
+    let code = win.Code.LPTHREAD_START_ROUTINE({ box => { let t = win.unboxed<Told>(win.IUnknown { raw: box }); f(win.unboxed<T>(t.data.get()), t.event); 0 } })
+    begun(ask, code, win.boxed(move state))
+}
+pub fn begun(ask: Ask, heard: u64, move data: win.Own<win.IUnknown>) -> (win.Own<win.IUnknown>, host.win.system.outcome.Failure) needs { host.win.All, std.Unsafe } {
+    let _ = host.win.system.network.offline() // to know it when this fails
+    let me = made(ask, heard, data.it())
+    data.release()
+    let e = ready(me.it(), ask.from)
+    if e != 0 { me.release(); return (win.none<win.IUnknown>(), host.win.system.outcome.failure(e, host.win.system.files.words(e))) }
+    let last = host.now()
+    change(me.it(), { mut s => s.last = last })
+    watch(me.it(), ask.patience.to_f64())
+    begin(me.it())
+    (me, host.win.system.outcome.Failure { outcome: .Done, words: "" })
+}
+/// Ends as cancelled.
+pub fn cancel(f: win.IUnknown) needs { host.win.All, std.Unsafe } { if f.raw != 0 { alone(f, { => lose(f, win.ERROR_CANCELLED) }) } }
+/// Ends without another word.
+pub fn drop(f: win.IUnknown) needs { host.win.All, std.Unsafe } {
+    if f.raw == 0 { return }
+    change(f, { mut s => s.dropped = true; s.heard = 0; s.data = win.strong(win.IUnknown { raw: 0 }) })
+    cancel(f)
+}
+/// Once there is a head.
+pub fn answer(f: win.IUnknown) -> Answer needs { host.win.All, std.Unsafe } {
+    let s = seen(f)
+    Answer { status: s.status, url: s.url.get(), headers: pairs_of(s.heads) }
+}
+
+pub fn load() needs { host.win.All, std.Unsafe } {
+    GOING.begin()
+    let g: win.IUnknown = GOING.face()
+    win.Basis.last(g.raw, { me => gone(win.IUnknown { raw: me }) })
+    GOING.done()
+    host.on_call("http", { request, move args => http(request, args) })
+    host.on_call("http.cancel", { _, move args => stop(args) })
+    host.on_source("http", { slot, move args => listen(slot, args) }, { l => leave(l) })
+}
+
+fn made(ask: Ask, heard: u64, data: win.IUnknown) -> win.Own<win.IUnknown> needs { host.win.All, std.Unsafe } {
+    let me: win.Own<win.IUnknown> = GOING.make()
+    let headers = tidy(ask.headers[..], ask.to)
+    let sends = ask.body.len() > 0 || ask.from.len() > 0
+    let g = Going {
+        turn: win.Rt.calloc(1, win.size_RTL_CRITICAL_SECTION.to_u64())
+        to: win.kept(ask.to.whole()), verb: win.kept(host.win.system.http.verb(ask.verb, sends)), headers: kept_pairs(headers[..]), into: win.kept(ask.into)
+        body: 0, source: win.HANDLE { raw: 0 }, to_send: ask.body.len(), sent: 0
+        patience: if ask.patience == 0 { host.win.system.http.PATIENCE } else { ask.patience }, follow: ask.follow, whole: ask.whole
+        plain: host.win.system.http.plain(ask.plain, headers[..])
+        connection: win.HINTERNET { raw: 0 }, request: win.HINTERNET { raw: 0 }, dropped: false, over: false, error: 0, secure: 0
+        moving: false, redirects: 0, resends: 0, last: 0.0, timer: 0
+        status: 0, url: win.kept(ask.to.whole()), heads: win.kept("")
+        room: win.Rt.calloc(1, host.win.system.http.PIECE), bytes: 0, have: 0, space: 0, got: 0, size: 0
+        due: false, held: false, new_sent: false, new_part: false, half: win.HANDLE { raw: 0 }, half_path: win.kept("")
+        heard, data: win.strong(data)
+    }
+    if ask.body.len() > 0 && ask.from.len() == 0 {
+        g.body = win.Rt.calloc(1, ask.body.len())
+        win.put_bytes(g.body, ask.body[..])
+    }
+    let _ = win.InitializeCriticalSectionEx(g.turn, 0, 0)
+    GOING.edit(me.it(), { mut s => s = g })
+    me
+}
+/// The error, or 0.
+fn ready(me: win.IUnknown, from: str) -> u32 needs { host.win.All, std.Unsafe } {
+    if !host.win.system.http.is_token(seen(me).verb.get()) { return win.ERROR_WINHTTP_INVALID_HEADER }
+    if from.len() == 0 { return 0 }
+    let f = win.CreateFileW(win.w(host.win.system.files.long(from)), win.GENERIC_READ, win.FILE_SHARE_READ | win.FILE_SHARE_WRITE | win.FILE_SHARE_DELETE, 0, win.OPEN_EXISTING, win.FILE_FLAG_SEQUENTIAL_SCAN, win.HANDLE { raw: 0 })
+    if f == win.INVALID_HANDLE_VALUE { return win.GetLastError() }
+    let size = win.LARGE_INTEGER {}
+    let ok = win.GetFileSizeEx(f, mut size) != 0
+    let e = if ok { 0 } else { win.GetLastError() }
+    change(me, { mut s => s.source = f; s.to_send = if ok { size.QuadPart.to_u64() } else { 0 } })
+    e
+}
+/// Nobody has it any more.
+fn gone(me: win.IUnknown) needs { host.win.All, std.Unsafe } {
+    let s = GOING.state(me)
+    if s.turn == 0 { return }
+    win.DeleteCriticalSection(s.turn)
+    for at in [s.turn, s.body, s.room, s.bytes] { win.Rt.free(at) }
+    for f in [s.source, s.half] { if f.raw != 0 { let _ = win.CloseHandle(f) } }
+}
+
+// Turns
+
+@inline fn turn<R>(me: win.IUnknown, f: () -> R) -> R needs { host.win.All, std.Unsafe } {
+    let at = GOING.state(me).turn // which never changes
+    win.EnterCriticalSection(at)
+    defer win.LeaveCriticalSection(at)
+    f()
+}
+fn seen(me: win.IUnknown) -> Going needs { host.win.All, std.Unsafe } { turn(me, { => GOING.state(me) }) }
+/// Inside of it nothing is called, for that may come back.
+@inline fn change(me: win.IUnknown, f: (mut Going) -> ()) needs { host.win.All, std.Unsafe } {
+    let at = GOING.state(me).turn
+    win.EnterCriticalSection(at)
+    defer win.LeaveCriticalSection(at)
+    GOING.edit(me, { mut s => f(mut s) })
+}
+/// Closing may call back at once, and wait for nobody: it is done when the turn is over.
+@inline fn alone<R>(me: win.IUnknown, f: () -> R) -> R needs { host.win.All, std.Unsafe } {
+    let (r, old) = turn(me, { => let r = f(); (r, let_loose(me)) })
+    if old.raw != 0 { let _ = win.WinHttpCloseHandle(old) }
+    r
+}
+/// The request, when no more is asked of it.
+fn let_loose(me: win.IUnknown) -> win.HINTERNET needs { host.win.All, std.Unsafe } {
+    let s = GOING.state(me)
+    if !s.over && !s.moving { return win.HINTERNET { raw: 0 } }
+    GOING.edit(me, { mut s => s.request = win.HINTERNET { raw: 0 } })
+    s.request
+}
+/// Under the turn, as all until "WinHTTP's threads".
+fn lose(me: win.IUnknown, e: u32) needs { host.win.All, std.Unsafe } { GOING.edit(me, { mut s => if !s.over { s.over = true; s.error = e } }) }
+
+// Asking
+
+fn begin(me: win.IUnknown) needs { host.win.All, std.Unsafe } {
+    if !alone(me, { => went(me) }) { let_go(me); finish(me) }
+}
+/// Whether WinHTTP has it now, which then says when it is done with the request.
+fn went(me: win.IUnknown) -> bool needs { host.win.All, std.Unsafe } {
+    if GOING.state(me).over { return false }
+    let owned = false
+    let e = go(me, mut owned)
+    if e != 0 { lose(me, e) }
+    owned
+}
+fn go(me: win.IUnknown, mut owned: bool) -> u32 needs { host.win.All, std.Unsafe } {
+    let s = GOING.state(me)
+    let .Some(to) = host.win.system.address.web(s.to.get()) else { return win.ERROR_WINHTTP_INTERNAL_ERROR }
+    let o = open(to.host, to.port, to.path, to.secure, s.verb.get(), session())
+    if o.error != 0 { return o.error }
+    GOING.edit(me, { mut s => s.connection = o.connection; s.request = o.request })
+    let told = win.WINHTTP_CALLBACK_FLAG_ALL_COMPLETIONS | win.WINHTTP_CALLBACK_FLAG_HANDLES | win.WINHTTP_CALLBACK_FLAG_SECURE_FAILURE
+        | win.WINHTTP_CALLBACK_FLAG_RESOLVE_NAME | win.WINHTTP_CALLBACK_FLAG_CONNECT_TO_SERVER
+    let context = win.cell(me.raw)
+    defer context.release()
+    let code = win.Code.WINHTTP_STATUS_CALLBACK({ _, context, what, info, n => told_by_winhttp(context, what, info, n) })
+    if win.WinHttpSetStatusCallback(o.request, code, told, 0) == win.WINHTTP_INVALID_STATUS_CALLBACK
+        || win.WinHttpSetOption(o.request, win.WINHTTP_OPTION_CONTEXT_VALUE, context.at(), 8) == 0 {
+        let e = win.GetLastError()
+        let _ = win.WinHttpSetStatusCallback(o.request, 0, 0, 0)
+        GOING.edit(me, { mut s => s.request = win.HINTERNET { raw: 0 } })
+        let _ = win.WinHttpCloseHandle(o.request)
+        return e
+    }
+    win.held(me.raw) // WinHTTP has it too, from here to HANDLE_CLOSING
+    owned = true
+    if !s.plain { choose(o.request, win.WINHTTP_OPTION_DECOMPRESSION, win.WINHTTP_DECOMPRESSION_FLAG_ALL) }
+    let e = add_headers(o.request, host.win.system.cookies.with(pairs_of(s.headers)[..], to)[..])
+    if e != 0 { return e }
+    if s.to_send > 0xffffffff {
+        let length = win.w("Content-Length: ${s.to_send}")
+        if win.WinHttpAddRequestHeaders(o.request, length, length.len().to_u32(), win.WINHTTP_ADDREQ_FLAG_ADD) == 0 { return win.GetLastError() }
+    }
+    send(me)
+}
+fn send(me: win.IUnknown) -> u32 needs { host.win.All, std.Unsafe } {
+    GOING.edit(me, { mut s => s.sent = 0 })
+    let s = GOING.state(me)
+    if s.source.raw != 0 && win.SetFilePointerEx(s.source, win.LARGE_INTEGER {}, 0, win.FILE_BEGIN) == 0 { return win.GetLastError() }
+    let length = if s.to_send > 0xffffffff { win.WINHTTP_IGNORE_REQUEST_TOTAL_LENGTH } else { s.to_send.to_u32() }
+    if win.WinHttpSendRequest(s.request, win.no_text(), 0, 0, 0, length, me.raw) != 0 { 0 } else { win.GetLastError() }
+}
+fn write(me: win.IUnknown) -> u32 needs { host.win.All, std.Unsafe } {
+    let s = GOING.state(me)
+    if s.sent >= s.to_send { return if win.WinHttpReceiveResponse(s.request, 0) != 0 { 0 } else { win.GetLastError() } }
+    let n = std.num.min(host.win.system.http.PIECE, s.to_send - s.sent).to_u32()
+    let from = s.body + s.sent
+    if s.source.raw != 0 {
+        let read = win.cell(0u32)
+        defer read.release()
+        if win.ReadFile(s.source, s.room, n, read.at(), 0) == 0 { return win.GetLastError() }
+        n = read.get()
+        if n == 0 { return win.ERROR_HANDLE_EOF } // it became shorter
+        from = s.room
+    }
+    if win.WinHttpWriteData(s.request, from, n, 0) != 0 { 0 } else { win.GetLastError() }
+}
+fn next(me: win.IUnknown) -> u32 needs { host.win.All, std.Unsafe } { if win.WinHttpQueryDataAvailable(GOING.state(me).request, 0) != 0 { 0 } else { win.GetLastError() } }
+
+/// The head came.
+fn answered(me: win.IUnknown) -> u32 needs { host.win.All, std.Unsafe } {
+    let s = GOING.state(me)
+    let (status, headers) = (status_of(s.request), headers_of(s.request))
+    let (url, verb) = (s.to.get(), s.verb.get())
+    let .Some(from) = host.win.system.address.web(url) else { return win.ERROR_WINHTTP_INTERNAL_ERROR }
+    host.win.system.cookies.take(s.request, from)
+    if s.follow {
+        let to = in_ascii(from, host.win.system.http.header(headers[..], "Location"))
+        if host.win.system.http.redirect(from, verb, pairs_of(s.headers)[..], status, to) is .Some(hop) { return onward(me, hop) }
+    }
+    let size = host.win.system.http.length(verb, status, headers[..])
+    let (at, heads) = (win.kept(url), kept_pairs(headers[..]))
+    GOING.edit(me, { mut s => s.status = status; s.url = at; s.heads = heads; s.size = size })
+    if !s.into.empty() && status >= 200 && status < 300 {
+        let e = open_half(me, s.into.get())
+        if e != 0 { return e }
+    }
+    if !s.whole { host.later(win.strong(me), { f => tell(f.get(), HEAD, host.Reader { at: 0, end: 0 }, 0, 0) }) }
+    next(me)
+}
+fn onward(me: win.IUnknown, hop: host.win.system.http.Hop) -> u32 needs { host.win.All, std.Unsafe } {
+    let (to, verb, headers) = (win.kept(hop.to.whole()), win.kept(hop.verb), kept_pairs(hop.headers[..]))
+    let old = GOING.edit(me, { mut s =>
+        s.to = to; s.verb = verb; s.headers = headers
+        s.secure = 0
+        s.redirects += 1
+        s.moving = s.redirects <= host.win.system.http.REDIRECTS
+        let was = win.HANDLE { raw: 0 }
+        if hop.empty { was = s.source; s.source = win.HANDLE { raw: 0 }; s.to_send = 0 }
+        was
+    })
+    if old.raw != 0 { let _ = win.CloseHandle(old) }
+    if GOING.state(me).moving { 0 } else { win.ERROR_WINHTTP_REDIRECT_FAILED }
+}
+
+fn open_half(me: win.IUnknown, into: str) -> u32 needs { host.win.All, std.Unsafe } {
+    if !host.win.system.files.make_folder(host.win.system.files.folder_of(into)) { return win.GetLastError() }
+    let path = "$into.${host.C.VeinUniqueName().rest()[0..8]}.part"
+    let f = win.CreateFileW(win.w(host.win.system.files.long(path)), win.GENERIC_WRITE | win.DELETE, 0, 0, win.CREATE_NEW, win.FILE_ATTRIBUTE_NORMAL, win.HANDLE { raw: 0 })
+    if f == win.INVALID_HANDLE_VALUE { return win.GetLastError() }
+    let at = win.kept(path)
+    GOING.edit(me, { mut s => s.half = f; s.half_path = at })
+    passing(f, true)
+    0
+}
+/// A file that is passing goes with the app, however that ends.
+fn passing(f: win.HANDLE, on: bool) needs { host.win.All, std.Unsafe } {
+    let how = win.cell(win.FILE_DISPOSITION_INFO { DeleteFileW: if on { 1 } else { 0 } })
+    defer how.release()
+    let _ = win.SetFileInformationByHandle(f, win.FileDispositionInfo, how.at(), win.size_FILE_DISPOSITION_INFO)
+}
+/// `n` bytes of the body are in `room`.
+fn came(me: win.IUnknown, n: u32) -> u32 needs { host.win.All, std.Unsafe } {
+    let s = GOING.edit(me, { mut s => s.got += n.to_u64(); s.new_part = true; s })
+    if s.half.raw != 0 {
+        let done = win.cell(0u32)
+        defer done.release()
+        let at = 0u32
+        while at < n {
+            if win.WriteFile(s.half, s.room + at.to_u64(), n - at, done.at(), 0) == 0 { return win.GetLastError() }
+            at += done.get()
+        }
+    } else {
+        let have = s.have + n.to_u64()
+        if have > s.space {
+            let space = std.num.max(have, s.space * 2)
+            let bytes = win.Rt.realloc(s.bytes, space)
+            if bytes == 0 { return win.ERROR_NOT_ENOUGH_MEMORY }
+            GOING.edit(me, { mut s => s.bytes = bytes; s.space = space })
+        }
+        let _ = win.Rt.copy(GOING.state(me).bytes + s.have, s.room, n.to_u64())
+        GOING.edit(me, { mut s => s.have = have; s.held = !s.whole && have > host.win.system.http.FULL })
+    }
+    soon(me)
+    if GOING.state(me).held { 0 } else { next(me) }
+}
+fn complete(me: win.IUnknown) -> u32 needs { host.win.All, std.Unsafe } {
+    let s = GOING.state(me)
+    if host.win.system.http.broke_off(s.got, s.size, s.plain) { return win.ERROR_WINHTTP_CONNECTION_ERROR }
+    GOING.edit(me, { mut s => s.over = true })
+    0
+}
+/// Gathers what comes within a frame, and mere numbers within a tenth of a second.
+fn soon(me: win.IUnknown) needs { host.win.All, std.Unsafe } {
+    let s = GOING.state(me)
+    if s.due || s.whole { return }
+    GOING.edit(me, { mut s => s.due = true })
+    host.later(Pause { fetch: win.strong(me), ms: host.win.system.http.gathering(s.half.raw != 0, s.new_part) }, { p => pause(p) })
+}
+@derive(Copy) struct Pause { fetch: win.Strong<win.IUnknown>, ms: u32 }
+fn pause(p: Pause) needs { host.win.All, std.Unsafe } { let _ = host.after(p.ms.to_f64() / 1000.0, p.fetch, { f => flush(f.get()) }) }
+
+// WinHTTP's threads
+
+fn told_by_winhttp(context: u64, what: u32, info: u64, n: u32) needs { host.win.All, std.Unsafe } {
+    if context == 0 { return }
+    let me = win.IUnknown { raw: context }
+    if what == win.WINHTTP_CALLBACK_STATUS_HANDLE_CLOSING { closed(me); win.let_loose(context); return }
+    let mine = win.own(me)
+    defer mine.release()
+    alone(me, { => hear(me, what, info, n) })
+}
+fn hear(me: win.IUnknown, what: u32, info: u64, n: u32) needs { host.win.All, std.Unsafe } {
+    let (s, now) = (GOING.state(me), host.now())
+    if s.request.raw == 0 || s.over || s.moving { return }
+    GOING.edit(me, { mut s => s.last = now })
+    let number = if info != 0 && n >= 4 { win.nth<u32>(info, 0) } else { 0u32 }
+    let e = 0u32
+    if what == win.WINHTTP_CALLBACK_STATUS_SENDREQUEST_COMPLETE { e = write(me) }
+    else if what == win.WINHTTP_CALLBACK_STATUS_WRITE_COMPLETE {
+        GOING.edit(me, { mut s => s.sent += number.to_u64(); s.new_sent = true })
+        soon(me)
+        e = write(me)
+    }
+    else if what == win.WINHTTP_CALLBACK_STATUS_HEADERS_AVAILABLE { e = answered(me) }
+    // What is there is asked for first: reading more than that waits until it came.
+    else if what == win.WINHTTP_CALLBACK_STATUS_DATA_AVAILABLE {
+        e = if number == 0 { complete(me) }
+            else if win.WinHttpReadData(s.request, s.room, std.num.min(number, host.win.system.http.PIECE.to_u32()), 0) != 0 { 0 } else { win.GetLastError() }
+    }
+    else if what == win.WINHTTP_CALLBACK_STATUS_READ_COMPLETE { e = if n > 0 { came(me, n) } else { complete(me) } }
+    else if what == win.WINHTTP_CALLBACK_STATUS_SECURE_FAILURE { GOING.edit(me, { mut s => s.secure = s.secure | number }) }
+    else if what == win.WINHTTP_CALLBACK_STATUS_REQUEST_ERROR {
+        e = if info != 0 { win.nth<win.WINHTTP_ASYNC_RESULT>(info, 0).dwError } else { win.ERROR_WINHTTP_INTERNAL_ERROR }
+        // It has to prove who it is to the server or a proxy, and says all of it once more.
+        if e == win.ERROR_WINHTTP_RESEND_REQUEST {
+            GOING.edit(me, { mut s => s.resends += 1 })
+            if s.resends < host.win.system.http.RESENDS { e = send(me) }
+        }
+    }
+    if e != 0 { lose(me, e) }
+}
+/// Closes the connection.
+fn let_go(me: win.IUnknown) needs { host.win.All, std.Unsafe } {
+    let was = turn(me, { => GOING.edit(me, { mut s => let c = s.connection; s.connection = win.HINTERNET { raw: 0 }; c }) })
+    if was.raw != 0 { let _ = win.WinHttpCloseHandle(was) }
+}
+/// WinHTTP is done with the request.
+fn closed(me: win.IUnknown) needs { host.win.All, std.Unsafe } {
+    let_go(me)
+    let on = turn(me, { => GOING.edit(me, { mut s =>
+        let on = !s.over && s.moving
+        s.moving = false
+        if !on && !s.over { s.over = true; s.error = win.ERROR_WINHTTP_OPERATION_CANCELLED } // unless it is over, which is why it was closed
+        on
+    }) })
+    if on { host.work(win.strong(me), { f => begin(f.get()) }) } else { finish(me) }
+}
+fn finish(me: win.IUnknown) needs { host.win.All, std.Unsafe } {
+    if seen(me).half.raw != 0 { host.work(win.strong(me), { f => settle(f.get()) }) } else { host.later(win.strong(me), { f => end(f.get()) }) }
+}
+/// Puts the file in its place, or away.
+fn settle(me: win.IUnknown) needs { host.win.All, std.Unsafe } {
+    let s = seen(me)
+    let (part, into) = (s.half_path.get(), s.into.get())
+    change(me, { mut s => s.half = win.HANDLE { raw: 0 } })
+    let e = s.error
+    if e == 0 && !s.dropped {
+        passing(s.half, false)
+        if win.FlushFileBuffers(s.half) == 0 { e = win.GetLastError() }
+        let _ = win.CloseHandle(s.half)
+        if e == 0 { e = host.C.VeinMoveOver(host.of(part), host.of(into)) }
+        change(me, { mut s => s.error = e })
+    } else { let _ = win.CloseHandle(s.half) }
+    if e != 0 || s.dropped { let _ = win.DeleteFileW(win.w(host.win.system.files.long(part))) }
+    host.later(win.strong(me), { f => end(f.get()) })
+}
+
+// The UI thread
+
+fn tell(me: win.IUnknown, what: u32, with: host.Reader, done: u64, all: u64) needs { host.win.All, std.Unsafe } {
+    let s = seen(me)
+    if s.heard == 0 { return }
+    let told = win.boxed(Told { data: s.data, fetch: win.strong(me), event: Event { what, fetch: me, with, done, all } })
+    defer told.release()
+    win.Rt.run(s.heard, told.it().raw)
+}
+/// What these tell may end in `drop`.
+fn flush(me: win.IUnknown) needs { host.win.All, std.Unsafe } {
+    let now = host.now()
+    let s = alone(me, { => emptied(me, now) })
+    if s.new_sent { tell(me, SENT, host.Reader { at: 0, end: 0 }, s.sent, s.to_send) }
+    if s.new_part { tell(me, PART, host.Reader { at: s.bytes, end: s.bytes + s.have }, s.got, s.size) }
+    win.Rt.free(s.bytes)
+}
+/// What there was, with the bytes, which are the caller's.
+fn emptied(me: win.IUnknown, now: f64) -> Going needs { host.win.All, std.Unsafe } {
+    let s = GOING.state(me)
+    GOING.edit(me, { mut s =>
+        s.due = false; s.new_sent = false; s.new_part = false
+        s.bytes = 0; s.have = 0; s.space = 0
+        if s.held { s.held = false; s.last = now }
+    })
+    if s.held && s.request.raw != 0 && !s.over {
+        let e = next(me)
+        if e != 0 { lose(me, e) }
+    }
+    s
+}
+fn end(me: win.IUnknown) needs { host.win.All, std.Unsafe } {
+    let s = seen(me)
+    host.cancel(s.timer)
+    if !s.whole { flush(me) }
+    if s.error == 0 { tell(me, END, host.Reader { at: s.bytes, end: s.bytes + (if s.whole { s.have } else { 0 }) }, 0, 0) }
+    else {
+        let why = failure(s.error, s.secure)
+        let words = std.bytes.of_str(why.words)
+        win.lent_bytes(words[..], { at => tell(me, FAILED, host.Reader { at, end: at + words.len() }, why.outcome.code().to_u64(), 0) })
+    }
+    change(me, { mut s => s.heard = 0; s.timer = 0; s.data = win.strong(win.IUnknown { raw: 0 }) })
+}
+fn watch(me: win.IUnknown, ms: f64) needs { host.win.All, std.Unsafe } {
+    let timer = host.after(std.num.max(ms, 1.0) / 1000.0, win.strong(me), { f => check(f.get()) })
+    change(me, { mut s => s.timer = timer })
+}
+fn check(me: win.IUnknown) needs { host.win.All, std.Unsafe } {
+    let s = seen(me)
+    if s.over { return }
+    alone(me, { => silent(me) })
+    s = seen(me)
+    if !s.over { watch(me, s.last + s.patience.to_f64() - host.now()) }
+}
+fn silent(me: win.IUnknown) needs { host.win.All, std.Unsafe } {
+    let s = GOING.state(me)
+    if s.over { return }
+    let (last, left) = host.win.system.http.silence(s.last, host.now(), s.patience, s.held)
+    GOING.edit(me, { mut s => s.last = last })
+    if left <= 0.0 { lose(me, win.ERROR_WINHTTP_TIMEOUT) }
+}
+
+// What the app asks
+
+const ON_HEAD: u32 = 3200
+const ON_SENT: u32 = 3201
+const ON_PART: u32 = 3202
+const ON_DONE: u32 = 3203
+const ON_LOST: u32 = 3204
+
+/// Those of `http` that have a name, until they end. On the UI thread.
+const NAMED: win.Fixed<win.Table<win.Strong<win.IUnknown>>> = win.fixed("host.win.system.http.named")
+@derive(Copy) struct Called { request: u32, name: u64 }
+
+/// What the app's words ask for, or why that cannot be.
+fn asked(mut r: host.Reader) -> Result<Ask, str> needs { host.win.All, std.Unsafe } {
+    let url = r.str()
+    let verb = r.str()
+    let (from, into) = (r.str(), r.str())
+    let patience = r.u32()
+    let follow = r.flag()
+    let headers = pairs(mut r)
+    let body = r.data()
+    let .Some(to) = web(url) else { return .Err("not a web address: $url") }
+    let (source, half) = (place(from), place(into))
+    if from.len() > 0 && source.len() == 0 { return .Err("no such place: $from") }
+    if into.len() > 0 && half.len() == 0 { return .Err("no such place: $into") }
+    .Ok(Ask { to, verb, headers, body, from: source, into: half, patience, follow })
+}
+fn place(path: str) -> str needs { host.win.All, std.Unsafe } { if path.len() == 0 { "" } else { host.win.system.files.file_of(path) } }
+/// The head of the answer, for system/http.blood.
+fn head_of(f: win.IUnknown) -> host.Bytes needs { host.win.All, std.Unsafe } {
+    let a = answer(f)
+    let lines = ""
+    for h in a.headers { lines.push("${h.name}: ${h.value}\n") }
+    let b = host.bytes()
+    b.u32(a.status); b.str(a.url); b.str(lines)
+    b
+}
+
+fn http(request: u32, args: host.Reader) needs { host.win.All, std.Unsafe } {
+    let r = args
+    let key = r.str()
+    cancel_named(key)
+    let failed = host.win.system.outcome.Outcome.Failed.code()
+    match asked(mut r) {
+        .Err(why) => host.reply(request, failed, host.of(why)[..])
+        .Ok(ask) => {
+            ask.whole = true
+            let name = if key.len() > 0 { win.key(key) } else { 0 }
+            let (f, why) = fetch(ask, Called { request, name }, { c, e => replied(c, e) })
+            if f.empty() { host.reply(request, why.outcome.code(), host.of(why.words)[..]) }
+            else if name != 0 { NAMED.edit({ mut all => all.set(name, win.strong(f.it())) }) }
+            f.release()
+        }
+    }
+}
+fn replied(c: Called, e: Event) needs { host.win.All, std.Unsafe } {
+    if c.name != 0 && NAMED.get().get(c.name) is .Some(f) && f.get().raw == e.fetch.raw { NAMED.get().remove(c.name) }
+    if e.what == FAILED { return host.reply(c.request, e.done.to_i32(), e.with.bytes()[..]) }
+    let b = head_of(e.fetch)
+    b.data(e.with.bytes()[..])
+    host.reply(c.request, 0, b.all())
+}
+fn stop(args: host.Reader) needs { host.win.All, std.Unsafe } { let r = args; cancel_named(r.str()) }
+fn cancel_named(key: str) needs { host.win.All, std.Unsafe } {
+    if key.len() == 0 { return }
+    let .Some(f) = NAMED.get().get(win.key(key)) else { return }
+    let mine = win.own(f.get())
+    defer mine.release()
+    NAMED.get().remove(win.key(key))
+    cancel(mine.it())
+}
+
+@derive(Copy) struct Listening { fetch: win.Strong<win.IUnknown> }
+fn listen(slot: u32, args: host.Reader) -> Listening needs { host.win.All, std.Unsafe } {
+    let r = args
+    let none = Listening { fetch: win.strong(win.IUnknown { raw: 0 }) }
+    match asked(mut r) {
+        .Err(why) => { lost(slot, host.win.system.outcome.Outcome.Failed.code(), why); none }
+        .Ok(ask) => {
+            let (f, why) = fetch(ask, slot, { slot, e => said(slot, e) })
+            defer f.release()
+            if f.empty() { lost(slot, why.outcome.code(), why.words) }
+            Listening { fetch: win.strong(f.it()) }
+        }
+    }
+}
+fn leave(l: Listening) needs { host.win.All, std.Unsafe } { drop(l.fetch.get()) }
+fn said(slot: u32, e: Event) needs { host.win.All, std.Unsafe } {
+    let b = host.bytes()
+    if e.what == HEAD {
+        let h = head_of(e.fetch)
+        h.str("")
+        host.emit(slot, ON_HEAD, 0.0, h.all())
+    }
+    else if e.what == SENT { b.u64(e.done); b.u64(e.all); host.emit(slot, ON_SENT, 0.0, b.all()) }
+    else if e.what == PART { b.u64(e.done); b.u64(e.all); b.data(e.with.bytes()[..]); host.emit(slot, ON_PART, 0.0, b.all()) }
+    else if e.what == END { host.emit(slot, ON_DONE, 0.0, []) }
+    else { lost(slot, e.done.to_i32(), e.with.rest()) }
+}
+fn lost(slot: u32, status: i32, words: str) needs { host.win.All, std.Unsafe } {
+    let b = host.bytes()
+    b.u32(status.to_u32()); b.str(words)
+    host.emit(slot, ON_LOST, 0.0, b.all())
+}
+
+// What system/socket.cpp calls through http.h, until it is Blood
+
+/// An address as `Address` of http.h reads it.
+fn put_address(a: Option<host.win.system.address.Address>, out: host.OutText) -> bool needs { host.win.All, std.Unsafe } {
+    let .Some(to) = a else { return false }
+    let b = host.bytes()
+    b.str(to.scheme); b.str(to.user); b.str(to.host); b.str(to.path); b.str(to.fragment)
+    b.u32(to.port); b.u32(if to.secure { 1 } else { 0 })
+    host.C.VeinPutText(out, b.all())
+    true
+}
+fn put_failure(why: host.win.system.outcome.Failure, words: u64) -> i32 needs { host.win.All, std.Unsafe } {
+    host.C.VeinPutText(host.OutText { raw: words }, host.of(why.words)[..])
+    why.outcome.code()
+}
+/// What C++ sends for: the address, how long the server may be silent, whether it goes where a redirect points and does without
+/// compression, and the headers.
+fn sent_for(asked: u64, size: u64, id: u64, outcome: u64, words: u64) -> u64 needs { host.win.All, std.Unsafe } {
+    let r = host.Reader { at: asked, end: asked + size }
+    let url = r.str()
+    let (patience, follow, plain) = (r.u32(), r.flag(), r.flag())
+    let headers = pairs(mut r)
+    let .Some(to) = web(url) else { put_outcome(outcome, put_failure(host.win.system.outcome.Failure { outcome: .Failed, words: "not a web address" }, words)); return 0 }
+    let (f, why) = fetch(Ask { to, headers, patience, follow, plain }, id, { id, e => pass_on(id, e) })
+    if f.empty() { put_outcome(outcome, put_failure(why, words)) }
+    f.give()
+}
+fn put_outcome(at: u64, outcome: i32) needs { std.Unsafe } { std.ffi.MutPtr.from_raw<i32>(at).write(outcome) }
+fn pass_on(id: u64, e: Event) needs { host.win.All, std.Unsafe } {
+    if e.what != HEAD { return host.C.VeinWebTold(id, e.what, e.with, e.done, e.all) }
+    let a = answer(e.fetch)
+    let b = host.bytes()
+    b.u32(a.status); b.str(a.url)
+    put_pairs(mut b, a.headers[..])
+    win.lent_bytes(b.all(), { at => host.C.VeinWebTold(id, HEAD, host.Reader { at, end: at + b.all().len() }, 0, 0) })
+}
+fn text_at(at: u64, n: u64) -> str needs { win.Rt } { std.text.from_utf8_lossy(win.bytes_at(at, n)[..]) }
+
+@export("VeinWebAddress") pub fn c_address(url: u64, n: u64, plain: u64, m: u64, secure: u64, k: u64, out: u64) -> bool {
+    provide { std.Unsafe } { provide { host.win.All } { put_address(address(text_at(url, n), text_at(plain, m), text_at(secure, k)), host.OutText { raw: out }) } }
+}
+@export("VeinWebLink") pub fn c_link(url: u64, n: u64, to: u64, m: u64, out: u64) -> bool {
+    provide { std.Unsafe } { provide { host.win.All } { match web(text_at(url, n)) { .Some(a) => put_address(link(a, text_at(to, m)), host.OutText { raw: out }), .None => false } } }
+}
+@export("VeinWebTidy") pub fn c_tidy(headers: u64, size: u64, user: u64, n: u64, out: u64) {
+    provide { std.Unsafe } { provide { host.win.All } { tidied(headers, size, text_at(user, n), host.OutText { raw: out }) } }
+}
+fn tidied(headers: u64, size: u64, move user: str, out: host.OutText) needs { host.win.All, std.Unsafe } {
+    let r = host.Reader { at: headers, end: headers + size }
+    let b = host.bytes()
+    let to = host.win.system.address.Address { scheme: "", user, host: "", path: "", fragment: "", port: 0, secure: false, foreign: false }
+    put_pairs(mut b, tidy(pairs(mut r)[..], to)[..])
+    host.C.VeinPutText(out, b.all())
+}
+@export("VeinWebAddHeaders") pub fn c_add_headers(request: u64, headers: u64, size: u64) -> u32 {
+    provide { std.Unsafe } { provide { host.win.All } { let r = host.Reader { at: headers, end: headers + size }; add_headers(win.HINTERNET { raw: request }, pairs(mut r)[..]) } }
+}
+@export("VeinWebStatus") pub fn c_status(request: u64) -> u32 { provide { std.Unsafe } { provide { host.win.All } { status_of(win.HINTERNET { raw: request }) } } }
+@export("VeinWebSession") pub fn c_session(another: bool) -> u64 { provide { std.Unsafe } { provide { host.win.All } { (if another { new_session() } else { session() }).raw } } }
+@export("VeinWebOpen") pub fn c_open(server: u64, n: u64, port: u32, path: u64, m: u64, secure: bool, session: u64, connection: u64, request: u64) -> u32 {
+    provide { std.Unsafe } { provide { host.win.All } {
+        let o = open(text_at(server, n), port, text_at(path, m), secure, "GET", win.HINTERNET { raw: session })
+        std.ffi.MutPtr.from_raw<win.HINTERNET>(connection).write(o.connection)
+        std.ffi.MutPtr.from_raw<win.HINTERNET>(request).write(o.request)
+        o.error
+    } }
+}
+@export("VeinWebFailure") pub fn c_failure(error: u32, secure: u32, words: u64) -> i32 { provide { std.Unsafe } { provide { host.win.All } { put_failure(failure(error, secure), words) } } }
+@export("VeinWebFetch") pub fn c_fetch(asked: u64, size: u64, id: u64, outcome: u64, words: u64) -> u64 { provide { std.Unsafe } { provide { host.win.All } { sent_for(asked, size, id, outcome, words) } } }
+@export("VeinWebDrop") pub fn c_drop(fetch: u64) { provide { std.Unsafe } { provide { host.win.All } { drop(win.IUnknown { raw: fetch }) } } }

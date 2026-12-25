@@ -98,7 +98,7 @@ private:
             own = newSession();
             if (own && !WinHttpSetOption(own, WINHTTP_OPTION_TCP_KEEPALIVE, &ask, sizeof ask)) log("a socket cannot ask for a sign of life: %lu", GetLastError());
         }
-        if (DWORD e = openRequest(to, "GET", connection, request, own ? own : webSession())) return e;
+        if (DWORD e = openRequest(to, connection, request, own ? own : webSession())) return e;
         auto holder = std::make_unique<Holder>(Holder{shared_from_this(), false});
         context = reinterpret_cast<DWORD_PTR>(holder.get());
         if (WinHttpSetStatusCallback(request, tell, TOLD, 0) == WINHTTP_INVALID_STATUS_CALLBACK || !WinHttpSetOption(request, WINHTTP_OPTION_CONTEXT_VALUE, &context, sizeof context)) {
