@@ -6,11 +6,8 @@ namespace vein {
 extern "C" {
 
 // icon
-/// The pixels of what `draw` paints into `side` points each way, a pixel a point, on nothing: their width and height, then their
-/// rows, premultiplied blue, green, red and alpha. A width of 0 when nothing was painted. `data` is lent for the call. Until the
-/// next call.
-plain::Reader VeinPixelsDrawn(int32_t side, void (*draw)(Draw *d, IUnknown *data), IUnknown *data);
-/// The same of a picture in a file, at most `longest` pixels each way; with a width and height of 0 the reason follows.
+/// The pixels of a picture in a file, at most `longest` pixels each way: their width and height, then their rows, premultiplied
+/// blue, green, red and alpha. With a width and height of 0 the reason follows. Until the next call. picture/decode.cpp
 plain::Reader VeinPixelsOfFile(const char *path, uint64_t length, uint32_t longest);
 
 }
