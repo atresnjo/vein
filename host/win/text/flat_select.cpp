@@ -82,12 +82,4 @@ void actMenu(Node &n, Acts &a, Point at, bool byKey, std::vector<menu::Item> bef
     where.byKey = byKey;
     menu::open(std::move(before), std::move(where));
 }
-std::vector<std::string> pastedFiles() {
-    std::string all;
-    VeinActsPasted(out(all));
-    Reader r{reinterpret_cast<const uint8_t *>(all.data()), reinterpret_cast<const uint8_t *>(all.data() + all.size())};
-    std::vector<std::string> paths;
-    for (uint32_t left = r.u32(); left-- && r.at < r.end;) paths.emplace_back(r.str());
-    return paths;
-}
 }
