@@ -343,11 +343,12 @@ What other parts build on, all in `picture/picture.h`:
 - **Files and pixels**: `pics::decoded`, `png`, `jpeg`; `pics::drawn` draws anything into pixels. **The alpha of drag images**: pixels are
   premultiplied everywhere but in the `HBITMAP` of `pics::bitmapOf`, since `IDragSourceHelper` multiplies by itself.
 - **Symbols**: `pics::drawSymbol`, and `hasSymbol`. `size` is that of the letters beside it; the symbol's square is 1.3 times as large
-  (`symbolSize`). Pass `mirrored` for right to left: only those that point along the text turn around.
+  (`symbolSize`). Pass `mirrored` for right to left: only those that point along the text turn around. Blood calls
+  `host.win.picture.symbol.draw` and `host.win.picture.symbol_shapes.has` itself.
 - What an `image` says to a screen reader is `pics::label(node)`.
 
-**Symbols** have SF Symbols' names. `symbol_names.cpp` has about 1300 of them: a sign of Segoe Fluent Icons, or a path of Fluent UI
-System Icons (`symbol_paths.cpp`) where Segoe has none, or where a filled one and its outline would not match. Names it does not have
+**Symbols** have SF Symbols' names. `symbol_names.blood` has about 1300 of them: a sign of Segoe Fluent Icons, or a path of Fluent UI
+System Icons (`symbol_paths.blood`) where Segoe has none, or where a filled one and its outline would not match. Names it does not have
 are put together: `NAME.circle.fill`, `NAME.square`, `NAME.slash`, `NAME.badge.plus`, `12.circle`. For the rest the nearest name stands in
 (`car.side.air` shows a car), or a dashed square, and the log says so once. To add one, write a row; for a new path, the `d` of the
 icon's 24-point file times 50. `wifi`, `speaker.wave.*` and `cellularbars` take a value; other symbols ignore it.
