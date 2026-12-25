@@ -82,7 +82,7 @@ Every `.cpp` in `host/win/*/` is compiled into the app. A file names the librari
 | `host/win/draw/` | `draw.h`: paths, pens, gradients, recordings of what a node draws, words; `canvas.cpp`, `pictures.cpp`, `glyph.cpp`: canvases; `looks.h`: what decorates a box; `filter.cpp`: filters and backdrops; `hlsl.h`, `shader.h`: the apps' shaders; `effect.h`: shaders over nodes, windows, and what comes and goes; `plot.cpp`: charts; `shade.blood`: the fields of color pickers |
 | `host/win/desktop/` | `desktop.h`: the app among others: one copy, the taskbar, the notification area, the registry, icons |
 | `host/win/drop/` | `clipboard.h`: the clipboard and what a drag carries, in every format; `drag.h`: drops, and dragging out |
-| `host/win/media/` | `media.blood`: media views by their key, addresses, what the user allows, pictures loaded in the background; `media.h`: what speech and location need of it as long as they are C++; `sound.blood`: short sounds and the voice; `mobile.blood`: "not supported"; `use/`: web, video, map, camera, recorder, dictation, the place |
+| `host/win/media/` | `media.blood`: media views by their key, addresses, what the user allows, pictures loaded in the background; `sound.blood`: short sounds and the voice; `mobile.blood`: "not supported"; `use/`: web, video, map, camera, recorder, dictation, the place |
 | `host/win/motion/` | `motion.h`: curves, springs, a number on its way (`clock.blood`), exits, scroll views by their id, drags that are followed |
 | `host/win/controls/` | In Blood: `look.blood` and `paint.blood`, Windows 11's look (colors, shapes, words, glyphs), for every part that draws one; `control.blood`: what all controls do alike; `button.blood`, `menus.blood`: buttons, and menus at a control; `flyout.blood`: a panel beside a control; `entry.blood`: a line that is typed in, inside a control |
 | `host/win/nav/` | In Blood: `room.blood`, what pages, tabs and columns share; `stack.blood`, `tabs.blood`, `split.blood`, `toolbar.blood` |
@@ -91,7 +91,7 @@ Every `.cpp` in `host/win/*/` is compiled into the app. A file names the librari
 | `host/win/rich/` | The rich text editor, in Blood: `story.blood`, its text, read paragraph by paragraph and set only where it changed, and where everything in it is; `story_win.blood` and `draw_win.blood`, setting it with DirectWrite and drawing it; `editor.blood`, `hands.blood`, `reads.blood`, `board.blood`, what the document says and hears, keys and the pointer, assistive technology, copying, pasting and RTF, none of which knows Windows; `node.blood` with `node_talk.blood`, `node_hands.blood`, `node_reads.blood` and `board_win.blood`, the same asked of Windows. `blood.h`: what it needs of parts that are C++ still |
 | `host/win/touch/` | `finger.cpp`: what a finger or a pen is for; `slide.cpp`: scroll views under it; `roll.blood`: what scrolls itself; `zoom.blood`, `swipe.cpp`, `lift.cpp`, `refresh.blood`: two fingers, and what a list does with one; `blood.h`, `flat.cpp`: what their Blood uses of the C++ beside it. Nothing for other parts: what they need is in `host.h` |
 | `host/win/core/dev.cpp` | only with `--dev`: the line to the Mac of `vein dev`, taking new code, and the bar that shows errors |
-| `host/win/update/` | `update.h`: whose signature a program has; `update.cpp`: feeds, downloads and installing; `swap.h`: putting a new version in the place of the old, for the app and its installer; `setup.cpp`: installing and removing; `words.h`: the installer's words |
+| `host/win/update/` | `trust.blood`: whose signature a program has, which `update.h` asks; `update.cpp`: feeds, downloads and installing; `swap.h`: putting a new version in the place of the old, for the app and its installer; `setup.cpp`: installing and removing; `words.h`: the installer's words |
 | `host/win/access/` | `access.h`: how a node describes itself to screen readers; `tree.cpp`: which elements there are; `provider.cpp`, `range.cpp`: UI Automation's questions about them and their text; `notice.cpp`: what is told without a question |
 
 ## How it starts and ends
@@ -266,9 +266,9 @@ example of what exactly happens.
 | 6 | Overlays, menus, sheets, tooltips | `overlay/*`, `desktop/menu.blood` | overlays, menus, sheets, dates |
 | 7 | Clipboard, drag and drop | `drop/*` | system, desktop, lists, pointer |
 | 8 | Touch, pen and list gestures | `touch/*` | pointer, lists, direction |
-| 9 | Files and dialogs | `system/files*.cpp`, `system/dialogs*`, `system/watch.cpp` | system, places, desktop |
+| 9 | Files and dialogs | `system/files*`, `system/dialogs*`, `system/watch.cpp` | system, places, desktop |
 | 10 | Network | `system/http.cpp`, `socket.cpp`, `tcp.cpp`, `network.cpp` | system, translations |
-| 11 | The app on the desktop | `desktop/*`, `system/settings*`, `notices.cpp`, `device.cpp`, `cookies.cpp` | desktop, system |
+| 11 | The app on the desktop | `desktop/*`, `system/settings*`, `notices.cpp`, `device.cpp`, `cookies.blood` | desktop, system |
 | 12 | Web, video, sound, recording | `media/*`, `media/use/*` | media, mobile, system |
 | 13 | Controls with the system's look | `controls/*` | controls, pickers |
 | 14 | Navigation with the system's look | `nav/*` | navigation, layouts |
@@ -528,7 +528,7 @@ session with its cookies and the user's proxies, follows redirects, and saves in
 
 What differs from the Mac, or is left out:
 
-- **Cookies** are the host's own (`system/cookies.cpp`), as WinHTTP's end with the app. They go along with requests, their redirections and
+- **Cookies** are the host's own (`system/cookies.blood`), as WinHTTP's end with the app. They go along with requests, their redirections and
   WebSockets, before them what the app writes into `Cookie` itself. Those with an end that lies ahead are kept between starts, sealed for the user,
   for 400 days at most. Which domains are public (`co.uk`) is what Windows knows of them. Of two copies that run at once the last
   one to write is kept.

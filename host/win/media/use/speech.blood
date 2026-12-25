@@ -23,10 +23,12 @@ const PAUSE_LIMIT: i32 = 8
 const NETWORK: i32 = 9
 const NO_MICROPHONE: i32 = 10
 
+const REFUSED: str = "speech recognition is not allowed"
+const NO_ACCESS: str = "the microphone is not allowed"
 /// What an error is told with; others in Windows' own words.
 pub fn why(error: u32) -> Option<str> {
-    if error == NOT_ACCEPTED { return .Some("speech recognition is not allowed") }
-    if error == ACCESS_DENIED { return .Some("the microphone is not allowed") }
+    if error == NOT_ACCEPTED { return .Some(REFUSED) }
+    if error == ACCESS_DENIED { return .Some(NO_ACCESS) }
     .None
 }
 /// The user did not turn on online speech recognition.
@@ -45,8 +47,6 @@ pub fn Heard.settle(mut h: Heard, words: str) -> Option<str> {
     h.done = joined(h.done, words)
     h.now(h.done.clone())
 }
-/// All of it, once the session is over.
-pub fn Heard.last(h: Heard) -> Option<str> { if h.done.is_empty() { .None } else { .Some(h.done.clone()) } }
 
 priv fn Heard.now(mut h: Heard, move all: str) -> Option<str> {
     if !h.interim || all == h.told { return .None }
@@ -55,4 +55,222 @@ priv fn Heard.now(mut h: Heard, move all: str) -> Option<str> {
 }
 priv fn joined(before: str, more: str) -> str {
     if before.is_empty() || more.is_empty() { "$before$more" } else { "$before $more" }
+}
+
+// ---- The session
+
+/// The microphone is one, so there is one session at a time; `number` 0 is none. `from` is there once it began. `stops`: it is to end
+/// when what was said until then is understood. For the main thread.
+@derive(Copy) struct Session { number: u64, interim: bool, done: win.Text, told: win.Text, from: win.Strong<win.SpeechRecognition_ISpeechRecognizer>, stops: bool }
+const NOW: win.Fixed<Session> = win.fixed("host.win.media.use.speech.now")
+/// Who listens to a session still, by its number: it may have ended while the app does not know yet.
+const LISTENERS: win.Fixed<win.Table<u32>> = win.fixed("host.win.media.use.speech.listeners")
+const LAST: win.Fixed<u64> = win.fixed("host.win.media.use.speech.last")
+const NOBODY: win.SpeechRecognition_ISpeechRecognizer = win.SpeechRecognition_ISpeechRecognizer { raw: 0 }
+
+fn emit(number: u64, code: u32, body: [u8]) needs { host.win.All, std.Unsafe } { if LISTENERS.get().get(number) is .Some(slot) { host.emit(slot, code, 0.0, body) } }
+fn tell(number: u64, words: str, last: bool) needs { host.win.All, std.Unsafe } {
+    let b = host.bytes()
+    b.u32(if last { 1 } else { 0 }); b.str(words)
+    emit(number, host.win.media.media.ON_HEARD, b.all())
+}
+fn session(number: u64, interim: bool) -> Session needs { host.win.All, std.Unsafe } { Session { number, interim, done: win.kept(""), told: win.kept(""), from: win.strong(NOBODY), stops: false } }
+
+@derive(Copy) struct Start { number: u64, language: win.Text }
+fn listen(slot: u32, args: host.Reader) -> u64 needs { host.win.All, std.Unsafe } {
+    let r = args
+    let (language, interim) = (win.kept(r.str()), r.flag())
+    end("")
+    let number = LAST.edit({ mut n => n += 1; n })
+    LISTENERS.edit({ mut all => all.set(number, slot) })
+    NOW.set(session(number, interim))
+    host.later(Start { number, language }, { s => start(s) })
+    number
+}
+fn start(s: Start) needs { host.win.All, std.Unsafe } {
+    if NOW.get().number != s.number { return }
+    if !host.win.media.media.may(host.win.media.media.privacy("speech")) { end(REFUSED); return }
+    if !host.win.media.media.may(host.win.media.media.privacy("microphone")) { end(NO_ACCESS); return }
+    host.win.media.media.aside(s, { s => open(s) })
+}
+/// The app listens no more, so it is told nothing.
+fn drop(number: u64) needs { host.win.All, std.Unsafe } { LISTENERS.get().remove(number); if NOW.get().number == number { end("") } }
+/// What the app does when it hears of the words may be to listen no more, or to begin another session.
+fn end(why: str) needs { host.win.All, std.Unsafe } {
+    let s = NOW.get()
+    if s.number == 0 { return }
+    let (number, done) = (s.number, s.done.get())
+    let from = win.own(s.from.get())
+    defer from.release()
+    NOW.set(session(0, false))
+    close(from.it())
+    if !from.empty() && !done.is_empty() { tell(number, done, true) }
+    emit(number, host.win.media.media.ON_HEARD_END, host.of(why)[..])
+}
+/// Not here: letting go of one waits until it is quiet.
+fn close(from: win.SpeechRecognition_ISpeechRecognizer) needs { host.win.All, std.Unsafe } { if from.raw != 0 { host.win.media.media.aside(win.strong(from), { from => shut(from.get()) }) } }
+fn shut(from: win.SpeechRecognition_ISpeechRecognizer) needs { host.win.All, std.Unsafe } {
+    let all: win.Own<win.IClosable> = win.query(from)
+    defer all.release()
+    let _ = all.it().Close()
+}
+
+/// Stops listening; what was said until now is still understood, and then Windows says that it is over.
+fn halt() needs { host.win.All, std.Unsafe } {
+    let s = NOW.get()
+    if s.number == 0 { return }
+    NOW.edit({ mut s => s.stops = true })
+    if !s.from.empty() { stop(s.from.get(), s.number) catch { win.Failed { code } => { end(words(code)) } } }
+}
+fn stop(from: win.SpeechRecognition_ISpeechRecognizer, number: u64) needs { host.win.All, std.Unsafe } fails { win.Failed } {
+    let all = continuous(from)?
+    defer all.release()
+    let op = win.none<win.IAsyncAction>()
+    defer op.release()
+    win.check(all.it().StopAsync(mut op))?
+    let then = win.IAsyncActionCompletedHandler.of(number, { number, op, status => stopped(number, op, status) })
+    defer then.release()
+    win.check(op.it().put_Completed(then.it()))?
+}
+fn stopped(number: u64, op: win.IAsyncAction, status: u32) needs { host.win.All, std.Unsafe } {
+    if status != win.AsyncStatus_Error { return }
+    let (info, code): (win.Own<win.IAsyncInfo>, i32) = (win.query(op), win.E_FAIL)
+    defer info.release()
+    let _ = info.it().get_ErrorCode(mut code)
+    end_later(number, host.win.media.media.said(code))
+}
+@derive(Copy) struct Ended { number: u64, why: win.Text }
+fn end_later(number: u64, why: str) needs { host.win.All, std.Unsafe } { host.later(Ended { number, why: win.kept(why) }, { e => if NOW.get().number == e.number { end(e.why.get()) } }) }
+/// Right after the call that failed, on its thread.
+fn words(code: i32) -> str needs { host.win.All, std.Unsafe } {
+    if why(win.unsigned(code)) is .Some(all) { return all }
+    let all = win.reason(code)
+    if all.is_empty() { host.win.media.media.said(code) } else { all }
+}
+
+// ---- Beginning one takes a moment: on a thread that may wait
+
+@derive(Copy) struct Opened { number: u64, from: win.Strong<win.SpeechRecognition_ISpeechRecognizer> }
+fn open(s: Start) needs { host.win.All, std.Unsafe } {
+    let from = recognizer(s.language.get()) catch { win.Failed { code } => { end_later(s.number, words(code)); return } }
+    defer from.release()
+    let status = begin(from.it(), s.number) catch { win.Failed { code } => { end_later(s.number, words(code)); return } }
+    if status == win.SpeechRecognitionResultStatus_Success { host.later(Opened { number: s.number, from: win.strong(from.it()) }, { o => began(o) }); return }
+    end_later(s.number, ended(win.signed(status)).to_owned())
+    shut(from.it())
+}
+fn recognizer(language: str) -> win.Own<win.SpeechRecognition_ISpeechRecognizer> needs { host.win.All, std.Unsafe } fails { win.Failed } {
+    if language.is_empty() { return win.activated(win.RuntimeClass_Windows_Media_SpeechRecognition_SpeechRecognizer)? }
+    let all: win.Own<win.ILanguageFactory> = win.factory(win.RuntimeClass_Windows_Globalization_Language)?
+    defer all.release()
+    let which = win.none<win.ILanguage>()
+    defer which.release()
+    win.check(all.it().CreateLanguage(language, mut which))?
+    let makes: win.Own<win.ISpeechRecognizerFactory> = win.factory(win.RuntimeClass_Windows_Media_SpeechRecognition_SpeechRecognizer)?
+    defer makes.release()
+    let from = win.none<win.SpeechRecognition_ISpeechRecognizer>()
+    errdefer from.release()
+    win.check(makes.it().Create(which.it(), mut from))?
+    from
+}
+fn continuous(from: win.SpeechRecognition_ISpeechRecognizer) -> win.Own<win.ISpeechContinuousRecognitionSession> needs { host.win.All, std.Unsafe } fails { win.Failed } {
+    let more: win.Own<win.ISpeechRecognizer2> = win.query(from)
+    defer more.release()
+    let all = win.none<win.ISpeechContinuousRecognitionSession>()
+    errdefer all.release()
+    win.check(more.it().get_ContinuousRecognitionSession(mut all))?
+    all
+}
+/// It listens when this is `SpeechRecognitionResultStatus_Success`.
+fn begin(from: win.SpeechRecognition_ISpeechRecognizer, number: u64) -> u32 needs { host.win.All, std.Unsafe } fails { win.Failed } {
+    let status = compiled(from)?
+    if status != win.SpeechRecognitionResultStatus_Success { return status }
+    let (more, all): (win.Own<win.ISpeechRecognizer2>, win.Own<win.ISpeechContinuousRecognitionSession>) = (win.query(from), continuous(from)?)
+    defer more.release()
+    defer all.release()
+    let token = win.EventRegistrationToken {}
+    let guesses = win.ITypedEventHandler_SpeechRecognizer_SpeechRecognitionHypothesisGeneratedEventArgs.of(number, { number, _, e => guessed(number, e) })
+    defer guesses.release()
+    win.check(more.it().add_HypothesisGenerated(guesses.it(), mut token))?
+    let results = win.ITypedEventHandler_SpeechContinuousRecognitionSession_SpeechContinuousRecognitionResultGeneratedEventArgs.of(number, { number, _, e => understood(number, e) })
+    defer results.release()
+    win.check(all.it().add_ResultGenerated(results.it(), mut token))?
+    let over = win.ITypedEventHandler_SpeechContinuousRecognitionSession_SpeechContinuousRecognitionCompletedEventArgs.of(number, { number, _, e => completed(number, e) })
+    defer over.release()
+    win.check(all.it().add_Completed(over.it(), mut token))?
+    let op = win.none<win.IAsyncAction>()
+    defer op.release()
+    win.check(all.it().StartAsync(mut op))?
+    win.wait(op.it())?
+    win.check(op.it().GetResults())?
+    status
+}
+/// Any words, as for a letter.
+fn compiled(from: win.SpeechRecognition_ISpeechRecognizer) -> u32 needs { host.win.All, std.Unsafe } fails { win.Failed } {
+    let all: win.Own<win.ISpeechRecognitionTopicConstraintFactory> = win.factory(win.RuntimeClass_Windows_Media_SpeechRecognition_SpeechRecognitionTopicConstraint)?
+    defer all.release()
+    let topic = win.none<win.ISpeechRecognitionTopicConstraint>()
+    defer topic.release()
+    win.check(all.it().Create(win.SpeechRecognitionScenario_Dictation, "dictation", mut topic))?
+    let rule: win.Own<win.ISpeechRecognitionConstraint> = win.query(topic.it())
+    defer rule.release()
+    let rules = win.none<win.IVector_ISpeechRecognitionConstraint>()
+    defer rules.release()
+    win.check(from.get_Constraints(mut rules))?
+    win.check(rules.it().Append(rule.it()))?
+    let op = win.none<win.IAsyncOperation_SpeechRecognitionCompilationResult>()
+    defer op.release()
+    win.check(from.CompileConstraintsAsync(mut op))?
+    win.wait(op.it())?
+    let result = win.none<win.ISpeechRecognitionCompilationResult>()
+    defer result.release()
+    win.check(op.it().GetResults(mut result))?
+    let status = win.SpeechRecognitionResultStatus_Unknown
+    win.check(result.it().get_Status(mut status))?
+    status
+}
+fn began(o: Opened) needs { host.win.All, std.Unsafe } {
+    if NOW.get().number != o.number { close(o.from.get()); return }
+    NOW.edit({ mut s => s.from = o.from })
+    emit(o.number, host.win.media.media.ON_HEARD_START, [])
+    let s = NOW.get()
+    if s.number == o.number && s.stops { halt() }
+}
+
+// ---- What Windows tells, on its threads
+
+@derive(Copy) struct Words { number: u64, stay: bool, text: win.Text }
+fn guessed(number: u64, e: win.ISpeechRecognitionHypothesisGeneratedEventArgs) needs { host.win.All, std.Unsafe } {
+    let guess = win.none<win.ISpeechRecognitionHypothesis>()
+    defer guess.release()
+    let text = ""
+    if e.get_Hypothesis(mut guess) < 0 || guess.it().get_Text(mut text) < 0 { return }
+    host.later(Words { number, stay: false, text: win.kept(text) }, { w => heard(w) })
+}
+fn understood(number: u64, e: win.ISpeechContinuousRecognitionResultGeneratedEventArgs) needs { host.win.All, std.Unsafe } {
+    let result = win.none<win.ISpeechRecognitionResult>()
+    defer result.release()
+    let (sure, text) = (win.SpeechRecognitionConfidence_Rejected, "")
+    if e.get_Result(mut result) < 0 || result.it().get_Confidence(mut sure) < 0 || sure == win.SpeechRecognitionConfidence_Rejected || result.it().get_Text(mut text) < 0 { return }
+    host.later(Words { number, stay: true, text: win.kept(text) }, { w => heard(w) })
+}
+fn completed(number: u64, e: win.ISpeechContinuousRecognitionCompletedEventArgs) needs { host.win.All, std.Unsafe } {
+    let status = win.SpeechRecognitionResultStatus_Unknown
+    let _ = e.get_Status(mut status)
+    end_later(number, ended(win.signed(status)).to_owned())
+}
+fn heard(w: Words) needs { host.win.All, std.Unsafe } {
+    let s = NOW.get()
+    if s.number != w.number { return }
+    let all = Heard { interim: s.interim, done: s.done.get(), told: s.told.get() }
+    let says = if w.stay { all.settle(w.text.get()) } else { all.guess(w.text.get()) }
+    let (done, told) = (win.kept(all.done), win.kept(all.told))
+    NOW.edit({ mut s => s.done = done; s.told = told })
+    if says is .Some(words) { tell(w.number, words, false) }
+}
+
+pub fn load() needs { host.win.All, std.Unsafe } {
+    host.on_call("allow.speech", { request, move args => { let r = args; host.win.media.media.ask_privacy(request, r.flag(), "speech") } })
+    host.on_call("mobile.speech.stop", { request, move _ => halt(); host.reply(request, host.win.media.media.DONE, []) })
+    host.on_source("mobile.speech", { slot, move args => listen(slot, args) }, { number => drop(number) })
 }

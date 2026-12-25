@@ -211,21 +211,16 @@ fn run(eye: win.IUnknown) needs { host.win.All, std.Unsafe } {
     let (id, panel) = choose(e.front) catch { win.Failed { code } => { broke(eye, code); return } }
     if id.is_empty() { fail_with(eye, "there is no camera"); return }
     change(eye, { mut e => e.back = panel == BACK; e.built = panel == BACK || panel == FRONT })
-    let scanner = if e.codes == 0 { 0 } else { scan(e, id) }
-    if !look(eye).stop { open(eye, id, scanner != 0) }
-    if scanner != 0 { host.C.VeinScannerClose(scanner) }
+    let scanner = if e.codes == 0 { Scanner { from: win.none(), claim: win.none() } } else { scan(e, id) }
+    if !look(eye).stop { open(eye, id, !scanner.claim.empty()) }
+    scanner.close()
 }
 /// The camera's id and where it sits; "" when there is none.
 fn choose(front: bool) -> (str, i32) needs { host.win.All, std.Unsafe } fails { win.Failed } {
-    let hr = 0i32
-    let r = host.C.VeinCameras(mut hr)
-    win.check(hr)?
     let (best, sits, most) = ("", UNKNOWN, -1i32)
-    while r.at < r.end {
-        let id = r.str()
-        let panel = win.signed(r.u32())
-        let fits = worth(panel, front, r.flag())
-        if fits > most { best = id; sits = panel; most = fits }
+    for one in host.win.media.use.camera_scan.cameras()? {
+        let fits = worth(one.panel, front, one.standard)
+        if fits > most { best = one.id.clone(); sits = one.panel; most = fits }
     }
     (best, sits)
 }
@@ -378,45 +373,49 @@ fn light(source: win.IMFMediaSource, on: bool) needs { host.win.All, std.Unsafe 
     if torch.it().SetFlags(flag.to_u64()) >= 0 { let _ = torch.it().CommitSettings() }
 }
 
-// ---- Its codes. WinRT's part is in camera_scan.cpp
+// ---- Its codes. WinRT's part is in camera_scan.blood
 
 /// What the scanner's threads share, in a box; `SEEING` locks `seen`.
 @derive(Copy) struct Reading { view: host.Ref, kinds: Kinds, seen: win.List<Sighted> }
 @derive(Copy) struct Sighted { kind: u64, text: win.Text, last: f64 }
 const SEEING: win.Lock = win.lock("host.win.media.use.camera.seeing")
 
-/// Reads codes until it is closed; 0 when Windows has no scanner for this camera.
-fn scan(e: Eye, camera: str) -> u64 needs { host.win.All, std.Unsafe } {
-    let hr = 0i32
-    let scanner = host.C.VeinScannerFind(host.of(camera), mut hr)
-    if scanner != 0 {
-        hr = scans(e, scanner)
-        if hr == win.S_OK { return scanner }
-        host.C.VeinScannerClose(scanner)
-    }
-    if hr < 0 { host.log("no codes from the camera: ${host.win.media.media.said(hr)}") } else { host.not_yet("camera codes where Windows has no scanner for the camera") }
-    0
+/// Windows' scanner, and the hold on it; nothing in either when codes are not read.
+linear struct Scanner { from: win.Own<win.IBarcodeScanner>, claim: win.Own<win.IClaimedBarcodeScanner> }
+fn Scanner.close(move s: Scanner) needs { host.win.All, std.Unsafe } {
+    let Scanner { from, claim } = s
+    host.win.media.use.camera_scan.close(claim)
+    let_go(from)
 }
-/// `S_FALSE` when it cannot do what is asked for.
-fn scans(e: Eye, scanner: u64) -> i32 needs { host.win.All, std.Unsafe } {
-    let hr = 0i32
-    let r = host.C.VeinScannerKinds(scanner, mut hr)
-    if hr < 0 { return hr }
-    let kinds = Kinds { codes: [0u32; 11], upca: 0 }
-    for i in 0..CODES.len() { kinds.codes[i] = r.u32() }
-    kinds.upca = r.u32()
-    let known: Vec<u32> = Vec.new()
-    while r.at < r.end { known.push(r.u32()) }
-    let w = kinds.wanted(e.codes, known)
+fn let_go(move from: win.Own<win.IBarcodeScanner>) needs { host.win.All, std.Unsafe } { if !from.empty() { host.win.media.use.camera_scan.shut(win.IUnknown { raw: from.it().raw }) }; from.release() }
+/// Reads codes until it is closed.
+fn scan(e: Eye, camera: str) -> Scanner needs { host.win.All, std.Unsafe } {
+    claimed(e, camera) catch { win.Failed { code } => { host.log("no codes from the camera: ${host.win.media.media.said(code)}"); Scanner { from: win.none(), claim: win.none() } } }
+}
+fn claimed(e: Eye, camera: str) -> Scanner needs { host.win.All, std.Unsafe } fails { win.Failed } {
+    let from = host.win.media.use.camera_scan.find(camera)?
+    errdefer let_go(from)
+    let claim = scans(e, from.it())?
+    if !claim.empty() { return Scanner { from, claim } }
+    host.not_yet("camera codes where Windows has no scanner for the camera")
+    let_go(from)
+    Scanner { from: win.none(), claim }
+}
+/// Nothing when it cannot do what is asked for.
+fn scans(e: Eye, scanner: win.IBarcodeScanner) -> win.Own<win.IClaimedBarcodeScanner> needs { host.win.All, std.Unsafe } fails { win.Failed } {
+    if scanner.raw == 0 { return win.none() }
+    let kinds = host.win.media.use.camera_scan.kinds()?
+    let w = kinds.wanted(e.codes, host.win.media.use.camera_scan.known(scanner)?)
     for i in w.missing { host.not_yet("camera codes of the kind ${CODES[i]}") }
-    if w.kinds.is_empty() { return win.S_FALSE }
+    if w.kinds.is_empty() { return win.none() }
     let box = win.boxed(Reading { view: e.view, kinds, seen: win.List.new() })
     defer box.release()
-    host.C.VeinScannerStart(scanner, w.kinds[..], { kind, move label, box => scanned(kind, label, box) }, box.it())
+    host.win.media.use.camera_scan.start(scanner, w.kinds, box.it())?
 }
-fn scanned(kind: u32, label: host.Reader, box: win.IUnknown) needs { host.win.All, std.Unsafe } {
+/// On threads of Windows', several at once.
+pub fn scanned(kind: u32, label: [u8], box: win.IUnknown) needs { host.win.All, std.Unsafe } {
     let r = SEEING.with({ => win.unboxed<Reading>(box) })
-    let .Some(code) = r.kinds.code(kind, text_of(label.bytes()[..])) else { return }
+    let .Some(code) = r.kinds.code(kind, text_of(label)) else { return }
     let b = host.bytes()
     b.str(CODES[code.kind]); b.str(code.text)
     if SEEING.with({ => is_new(box, code) }) { host.win.media.media.tell(r.view, host.win.media.media.ON_CAMERA_CODE, 0.0, b.all()) }
