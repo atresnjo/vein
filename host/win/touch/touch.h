@@ -96,13 +96,21 @@ inline void swipeBy(float dx) { VeinSwipeBy(dx); }
 inline void swipeEnd(float speed) { VeinSwipeEnd(speed); }
 inline void swipeClose(bool animated) { VeinSwipeClose(animated); }
 
-// ---- lift.cpp
+// ---- lift.blood
+
+}
+extern "C" {
+vein::Node *VeinLifts(vein::Node *n);
+bool VeinLift(vein::Node *row, vein::plain::Point p, bool finger);
+void VeinLiftEnd(bool drop);
+}
+namespace vein::touch {
 
 /// The row `n` is in, when it can be dragged to another place in its list.
-Node *lifts(Node *n);
+inline Node *lifts(Node *n) { return VeinLifts(n); }
 /// It goes along with the press that is held, and is dropped when that ends.
-bool lift(Node *row, Point p, bool finger);
-void liftEnd(bool drop);
+inline bool lift(Node *row, Point p, bool finger) { return VeinLift(row, plain::of(p), finger); }
+inline void liftEnd(bool drop) { VeinLiftEnd(drop); }
 
 // ---- finger.cpp
 
