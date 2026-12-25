@@ -21,9 +21,9 @@ package on NuGet; they are under the BSD license. Whoever ran `setup` before tha
 ## Compiling C++
 
 ```sh
-tools/windows/cc -fsyntax-only host/win/text/layout.cpp           # is it right? ARM64
-tools/windows/cc --x64 -fsyntax-only host/win/text/layout.cpp     # and for x64
-tools/windows/cc -c host/win/text/layout.cpp -o /tmp/layout.obj     # an object
+tools/windows/cc -fsyntax-only host/win/text/flat_layout.cpp           # is it right? ARM64
+tools/windows/cc --x64 -fsyntax-only host/win/text/flat_layout.cpp     # and for x64
+tools/windows/cc -c host/win/text/flat_layout.cpp -o /tmp/layout.obj     # an object
 ```
 
 `cc` is clang with the flags the build uses, and passes on whatever else you give it:
@@ -62,7 +62,7 @@ Gallery/
   register themselves with a static constructor, as `VEIN_LOAD` does; the linker keeps those.
 - **What the host has to have**: `wWinMain`, and what Blood calls: `vein_host_measure`, `vein_host_measure_words`,
   `vein_host_measure_base`, `vein_host_measure_native`, `vein_host_stand`, `vein_host_place` and `vein_host_font`, as in
-  `host/shared/text.blood` and `plug.blood`. They are in `host/win/text/text.cpp` and `host/win/core/loop.cpp`.
+  `host/shared/text.blood` and `plug.blood`. They are in `host/win/text/text.blood` and `host/win/core/loop.cpp`.
 - **In the `.exe`**: icon 1 (from `icon.png`, 16 to 256 pixels), version information, and a manifest: sharp on every screen
   (`PerMonitorV2`), UTF-8 for the `A` calls and the C library, paths longer than 260 characters, common controls 6. The manifest is
   `tools/windows/app.manifest`; the host needs none of its own.

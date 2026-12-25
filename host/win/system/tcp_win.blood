@@ -1,0 +1,349 @@
+/// TCP connections. Each lives as long as its source. What is decided without Winsock is in `tcp.blood`.
+///
+/// Winsock tells a window of each connection when it can read or write, so all of it but looking up the name happens on the UI thread, and
+/// what was still to be told goes with the window.
+namespace host.win.system.tcp_win
+
+const ON_OPEN: u32 = 6900
+const ON_DATA: u32 = 6901
+const ON_END: u32 = 6902
+const ON_CLOSED: u32 = 6903
+const ON_LOST: u32 = 6904
+const HEARD: u32 = 0x8001 // WM_APP + 1
+
+/// Bytes that wait to be sent, in memory of their own; `sent` of them are gone.
+@derive(Copy) struct Out { request: u32, at: u64, size: u64, sent: u64 }
+/// An address of a name.
+@derive(Copy) struct Place { family: i32, at: win.Text }
+@derive(Copy) struct Tcp {
+    slot: u32, ear: win.HWND, socket: u64,
+    open: bool, over: bool,
+    /// `closing`: the other side is gone, and what it left is still here.
+    held: bool, reading: bool, closing: bool,
+    heard_end: bool, said_end: bool, finished: bool,
+    waiting: win.List<Out>, waits: u64,
+    /// Still to try, the next one last; and those that are tried.
+    places: win.List<Place>, trying: win.List<u64>,
+    /// Of the addresses that failed, the one that says most.
+    error: u32,
+    limit: u64, beside: u64, pause: u64,
+}
+const TCP: win.Kind<Tcp> = win.kind("host.win.system.tcp")
+/// Connections that are open, or opening.
+const OPENED: win.Fixed<u32> = win.fixed("host.win.system.tcp.opened")
+const NAMED: win.Fixed<win.Table<win.Strong<win.IUnknown>>> = win.fixed("host.win.system.tcp.named")
+/// Winsock is there, and the class of the windows.
+const READY: win.Fixed<bool> = win.fixed("host.win.system.tcp.ready")
+/// Where what comes is read to, for all of them.
+const ROOM: win.Fixed<u64> = win.fixed("host.win.system.tcp.room")
+
+@derive(Copy) struct Listening { me: win.Strong<win.IUnknown>, key: u64 }
+
+pub fn load() needs { host.win.All, std.Unsafe } {
+    TCP.begin()
+    let _: win.IUnknown = TCP.face()
+    TCP.done()
+    host.on_source("tcp", { slot, move args => listen(slot, args) }, { l => leave(l) })
+    host.on_call("tcp.send", { request, move args => asked_to_send(request, args) })
+    host.on_call("tcp.end", { _, move args => asked_to_end(args) })
+    host.on_call("tcp.hold", { _, move args => asked_to_hold(args) })
+    host.on_call("tcp.close", { _, move args => asked_to_close(args) })
+}
+
+fn listen(slot: u32, args: host.Reader) -> Listening needs { host.win.All, std.Unsafe } {
+    let r = args
+    let key = win.key(r.str())
+    let address = r.str()
+    let port = r.u32()
+    let me: win.Own<win.IUnknown> = TCP.make()
+    defer me.release()
+    TCP.edit(me.it(), { mut t => t.slot = slot; t.socket = win.INVALID_SOCKET })
+    NAMED.edit({ mut all => all.set(key, win.strong(me.it())) }) // before it starts: what the app sends when it hears of it finds it
+    let l = Listening { me: win.strong(me.it()), key }
+    start(me.it(), host.win.system.tcp.name(address), port)
+    l
+}
+fn leave(l: Listening) needs { host.win.All, std.Unsafe } {
+    stop(l.me.get())
+    if NAMED.get().get(l.key) is .Some(now) && now.get().raw == l.me.get().raw { NAMED.get().remove(l.key) }
+}
+/// The connection the first word names, which the caller releases; none when it is gone.
+fn named(mut r: host.Reader) -> win.Own<win.IUnknown> needs { host.win.All, std.Unsafe } {
+    match NAMED.get().get(win.key(r.str())) { .Some(me) => win.own(me.get()), .None => win.none<win.IUnknown>() }
+}
+fn asked_to_send(request: u32, args: host.Reader) needs { host.win.All, std.Unsafe } {
+    let r = args
+    let me = named(mut r)
+    defer me.release()
+    if me.empty() { return answer(request, .Failed, "there is no such connection") }
+    // The bytes lie behind their length, and are copied once.
+    let size = r.u32().to_u64()
+    let left = if r.at < r.end { r.end - r.at } else { 0 }
+    send(me.it(), request, r.at, std.num.min(size, left))
+}
+fn asked_to_end(args: host.Reader) needs { host.win.All, std.Unsafe } {
+    let r = args
+    let me = named(mut r)
+    defer me.release()
+    if me.empty() { return }
+    let t = TCP.state(me.it())
+    if t.over || t.said_end { return }
+    TCP.edit(me.it(), { mut t => t.said_end = true }) // after what waits
+    drain(me.it())
+}
+fn asked_to_hold(args: host.Reader) needs { host.win.All, std.Unsafe } {
+    let r = args
+    let me = named(mut r)
+    defer me.release()
+    let on = r.flag()
+    if me.empty() { return }
+    TCP.edit(me.it(), { mut t => t.held = on })
+    read(me.it())
+}
+fn asked_to_close(args: host.Reader) needs { host.win.All, std.Unsafe } {
+    let r = args
+    let me = named(mut r)
+    defer me.release()
+    if !me.empty() { close(me.it()) }
+}
+fn answer(request: u32, how: host.win.system.outcome.Outcome, words: str) needs { host.win.All } { host.reply(request, how.code(), host.of(words)[..]) }
+fn failure(error: u32) -> host.win.system.outcome.Failure needs { host.win.All, std.Unsafe } { host.win.system.tcp.failure(error, host.win.system.files.words(error), host.win.system.network.offline()) }
+fn wrong() -> u32 needs { host.win.All, std.Unsafe } { win.unsigned(win.WSAGetLastError()) }
+
+/// Winsock and the class of the windows, once. The error, or 0.
+fn ready() -> u32 needs { host.win.All, std.Unsafe } {
+    if READY.get() { return 0 }
+    let d = win.WSADATA {}
+    let e = win.WSAStartup(0x0202, mut d)
+    if e != 0 { return win.unsigned(e) }
+    let name = win.wide("VeinTcp")
+    defer name.release()
+    let c = win.WNDCLASSEXW { cbSize: win.size_WNDCLASSEXW, lpfnWndProc: win.Code.WNDPROC({ w, m, a, b => heard(w, m, a, b) }), hInstance: win.HINSTANCE { raw: win.GetModuleHandleW(win.no_text()).raw }, lpszClassName: name.at() }
+    if win.RegisterClassExW(c) == 0 { return win.GetLastError() }
+    READY.set(true)
+    0
+}
+fn start(me: win.IUnknown, address: str, port: u32) needs { host.win.All, std.Unsafe } {
+    let open = OPENED.edit({ mut n => n += 1; n })
+    let _ = host.win.system.network.offline() // to know it when this fails
+    let no = host.win.system.tcp.refused(address, port, open)
+    if no.len() > 0 { return lost(me, host.win.system.outcome.Failure { outcome: .Failed, words: no }) }
+    let e = ready()
+    if e != 0 { return lost(me, failure(e)) }
+    let ear = win.CreateWindowExW(0, win.w("VeinTcp"), win.w(""), 0, 0, 0, 0, 0, win.HWND { raw: win.HWND_MESSAGE.raw }, win.HMENU { raw: 0 }, win.HINSTANCE { raw: win.GetModuleHandleW(win.no_text()).raw }, 0)
+    if ear.raw == 0 { return lost(me, failure(win.GetLastError())) }
+    let _ = win.SetWindowLongPtrW(ear, win.GWLP_USERDATA, me.raw.to_i64())
+    let limit = host.after(host.win.system.tcp.PATIENCE.to_f64(), win.strong(me), { t => silent(t.get()) })
+    TCP.edit(me, { mut t => t.ear = ear; t.limit = limit })
+    host.work(Lookup { me: win.strong(me), name: win.kept(address), port }, { l => look(l) })
+}
+fn silent(me: win.IUnknown) needs { host.win.All, std.Unsafe } { lost(me, host.win.system.outcome.Failure { outcome: .TimedOut, words: "the server did not answer" }) }
+
+fn heard(w: win.HWND, message: u32, a: u64, b: i64) -> i64 needs { host.win.All, std.Unsafe } {
+    let raw = win.GetWindowLongPtrW(w, win.GWLP_USERDATA).to_u64()
+    if message != HEARD || raw == 0 { return win.DefWindowProcW(w, message, a, b) }
+    let me = win.own(win.IUnknown { raw })
+    defer me.release()
+    // The event, and its error above it.
+    if !TCP.state(me.it()).over { told(me.it(), a, (b & 0xffff).to_i32(), (b >> 16 & 0xffff).to_u32()) }
+    0
+}
+fn told(me: win.IUnknown, from: u64, what: i32, e: u32) needs { host.win.All, std.Unsafe } {
+    if what == win.FD_CONNECT { return connected(me, from, e) }
+    if from != TCP.state(me).socket { return }
+    if what == win.FD_WRITE { return drain(me) }
+    if what == win.FD_CLOSE { TCP.edit(me, { mut t => t.closing = true }) }
+    // What Winsock posts comes before the user's keys and before drawing: a stream without a pause makes way for them.
+    if win.GetQueueStatus(win.QS_INPUT | win.QS_PAINT | win.QS_TIMER) >> 16 != 0 { read_later(me) } else { read(me) }
+}
+
+// Connecting: address after address, a new one beside those that do not answer soon
+
+@derive(Copy) struct Lookup { me: win.Strong<win.IUnknown>, name: win.Text, port: u32 }
+@derive(Copy) struct Found { me: win.Strong<win.IUnknown>, error: i32, places: win.List<Place> }
+
+/// On a thread of the pool.
+fn look(l: Lookup) needs { host.win.All, std.Unsafe } {
+    let want = win.cell(win.ADDRINFOW { ai_family: win.AF_UNSPEC, ai_socktype: win.SOCK_STREAM, ai_protocol: win.IPPROTO_TCP.to_i32() })
+    defer want.release()
+    let first: u64 = 0
+    let error = win.GetAddrInfoW(win.w(l.name.get()), win.w("${l.port}"), want.at(), mut first)
+    let places: win.List<Place> = win.List.new()
+    let at = if error == 0 { first } else { 0 }
+    while at != 0 {
+        let one = win.nth<win.ADDRINFOW>(at, 0)
+        places.push(Place { family: one.ai_family, at: win.kept_bytes(win.bytes_at(one.ai_addr, one.ai_addrlen)[..]) })
+        at = one.ai_next
+    }
+    host.later(Found { me: l.me, error, places }, { f => resolved(f) })
+    if first != 0 { win.FreeAddrInfoW(first) }
+}
+fn resolved(f: Found) needs { host.win.All, std.Unsafe } {
+    let me = f.me.get()
+    if TCP.state(me).over { return }
+    if f.error != 0 || f.places.len() == 0 {
+        return lost(me, host.win.system.outcome.Failure { outcome: if host.win.system.network.offline() { .Offline } else { .Failed }, words: host.win.system.tcp.unfound(f.error) })
+    }
+    let families: Vec<i32> = []
+    for i in 0..f.places.len() { families.push(f.places.get(i).family) }
+    let order = host.win.system.tcp.order(families[..])
+    let places: win.List<Place> = win.List.new()
+    for i in 0..order.len() { places.push(f.places.get(order[order.len() - 1 - i])) }
+    TCP.edit(me, { mut t => t.places = places })
+    attempt(me)
+}
+fn attempt(me: win.IUnknown) needs { host.win.All, std.Unsafe } {
+    host.cancel(TCP.state(me).beside)
+    TCP.edit(me, { mut t => t.beside = 0 })
+    let t = TCP.state(me)
+    while t.places.len() > 0 {
+        let p = t.places.get(t.places.len() - 1)
+        let address = p.at.bytes()
+        t.places.remove(t.places.len() - 1)
+        let one = win.WSASocketW(p.family, win.SOCK_STREAM, win.IPPROTO_TCP.to_i32(), 0, 0, win.WSA_FLAG_OVERLAPPED | win.WSA_FLAG_NO_HANDLE_INHERIT)
+        if one == win.INVALID_SOCKET { failed(me, wrong()); continue }
+        // How long the other side may leave what was sent unanswered.
+        let _ = win.setsockopt(one, win.IPPROTO_TCP.to_i32(), win.TCP_MAXRT, .Some([host.win.system.tcp.PATIENCE.to_u8(), 0, 0, 0]), 4)
+        let e = connecting(one, t.ear, address[..])
+        if e != 0 { failed(me, e); let _ = win.closesocket(one); continue }
+        TCP.edit(me, { mut t => t.trying.push(one) })
+        if t.places.len() > 0 {
+            let beside = host.after(host.win.system.tcp.STAGGER.to_f64() / 1000.0, win.strong(me), { t => next(t.get()) })
+            TCP.edit(me, { mut t => t.beside = beside })
+        }
+        return
+    }
+    let now = TCP.state(me)
+    if now.trying.len() == 0 { lost(me, failure(now.error)) }
+}
+/// The error, or 0 when it is on its way.
+fn connecting(one: u64, ear: win.HWND, address: [u8]) -> u32 needs { host.win.All, std.Unsafe } {
+    if win.WSAAsyncSelect(one, ear, HEARD, win.FD_CONNECT | win.FD_READ | win.FD_WRITE | win.FD_CLOSE) != 0 { return wrong() }
+    let e = win.lent_bytes(address, { at => if win.connect(one, at, address.len().to_i32()) == 0 { 0u32 } else { wrong() } })
+    if e == win.WSAEWOULDBLOCK { 0 } else { e }
+}
+fn next(me: win.IUnknown) needs { host.win.All, std.Unsafe } { let t = TCP.state(me); if !t.over && !t.open { attempt(me) } }
+fn failed(me: win.IUnknown, e: u32) needs { host.win.All, std.Unsafe } { TCP.edit(me, { mut t => t.error = host.win.system.tcp.telling(t.error, e) }) }
+fn connected(me: win.IUnknown, one: u64, e: u32) needs { host.win.All, std.Unsafe } {
+    let t = TCP.state(me)
+    if t.open { return }
+    let .Some(i) = t.trying.find({ s => s == one }) else { return }
+    t.trying.remove(i)
+    if e != 0 { failed(me, e); let _ = win.closesocket(one); return attempt(me) }
+    for k in 0..t.trying.len() { let _ = win.closesocket(t.trying.get(k)) }
+    host.cancel(t.limit); host.cancel(t.beside)
+    TCP.edit(me, { mut t => t.trying = win.List.new(); t.places = win.List.new(); t.limit = 0; t.beside = 0; t.socket = one; t.open = true })
+    host.emit(t.slot, ON_OPEN, 0.0, [])
+    drain(me)
+    read(me)
+}
+
+// Reading: one piece, and the next once the app has handled it
+
+fn read_later(me: win.IUnknown) needs { host.win.All, std.Unsafe } {
+    host.cancel(TCP.state(me).pause)
+    let pause = host.after(0.001, win.strong(me), { t => read(t.get()) })
+    TCP.edit(me, { mut t => t.pause = pause })
+}
+fn room() -> u64 needs { host.win.All, std.Unsafe } {
+    if ROOM.get() == 0 { ROOM.set(win.Rt.calloc(1, host.win.system.tcp.ONCE)) }
+    ROOM.get()
+}
+fn read(me: win.IUnknown) needs { host.win.All, std.Unsafe } {
+    let t = TCP.state(me)
+    if !t.open || t.over || t.held || t.heard_end || t.reading { return }
+    let n = win.recv(t.socket, room(), host.win.system.tcp.ONCE.to_i32(), 0)
+    if n > 0 {
+        let bytes = win.bytes_at(room(), n.to_u64())
+        TCP.edit(me, { mut t => t.reading = true })
+        host.emit(t.slot, ON_DATA, 0.0, bytes[..])
+        let now = TCP.edit(me, { mut t => t.reading = false; t })
+        // Reading has Winsock tell of more, but of the end it told already.
+        if now.closing && !now.over { read_later(me) }
+    } else if n < 0 {
+        let e = wrong()
+        if e != win.WSAEWOULDBLOCK { lost(me, failure(e)) }
+    } else {
+        TCP.edit(me, { mut t => t.heard_end = true })
+        host.emit(t.slot, ON_END, 0.0, [])
+        done(me)
+    }
+}
+
+// Writing
+
+fn send(me: win.IUnknown, request: u32, bytes: u64, size: u64) needs { host.win.All, std.Unsafe } {
+    let t = TCP.state(me)
+    let no = host.win.system.tcp.unsendable(t.over, t.said_end, size, t.waits)
+    if no.len() > 0 { return answer(request, .Failed, no) }
+    if size == 0 { return answer(request, .Done, "") }
+    let at = win.Rt.calloc(1, size)
+    let _ = win.Rt.copy(at, bytes, size)
+    TCP.edit(me, { mut t => t.waits += size; t.waiting.push(Out { request, at, size, sent: 0 }) })
+    drain(me)
+}
+fn drain(me: win.IUnknown) needs { host.win.All, std.Unsafe } {
+    loop {
+        let t = TCP.state(me)
+        if !t.open || t.over { return }
+        if t.waiting.len() == 0 { break }
+        let one = t.waiting.get(0)
+        let n = win.send(t.socket, one.at + one.sent, (one.size - one.sent).to_i32(), 0)
+        if n < 0 {
+            let e = wrong()
+            if e == win.WSAEWOULDBLOCK { return } // Winsock tells when there is room
+            let why = failure(e)
+            t.waiting.remove(0)
+            win.Rt.free(one.at)
+            answer(one.request, why.outcome, why.words)
+            return lost(me, why)
+        }
+        if one.sent + n.to_u64() < one.size { t.waiting.edit(0, { mut o => o.sent += n.to_u64() }); continue }
+        t.waiting.remove(0)
+        win.Rt.free(one.at)
+        TCP.edit(me, { mut t => t.waits -= one.size })
+        answer(one.request, .Done, "") // which may send more, or close
+    }
+    let t = TCP.state(me)
+    if !t.said_end || t.finished { return }
+    if win.shutdown(t.socket, win.SD_SEND) != 0 { return lost(me, failure(wrong())) }
+    TCP.edit(me, { mut t => t.finished = true })
+    done(me)
+}
+
+// The end
+
+/// Closes once both sides said all they had.
+fn done(me: win.IUnknown) needs { host.win.All, std.Unsafe } { let t = TCP.state(me); if t.heard_end && t.finished { close(me) } }
+fn close(me: win.IUnknown) needs { host.win.All, std.Unsafe } {
+    let t = TCP.state(me)
+    if t.over { return }
+    stop(me)
+    host.emit(t.slot, ON_CLOSED, 0.0, [])
+}
+fn lost(me: win.IUnknown, why: host.win.system.outcome.Failure) needs { host.win.All, std.Unsafe } {
+    let t = TCP.state(me)
+    if t.over { return }
+    stop(me)
+    let b = host.bytes()
+    b.u32(why.outcome.code().to_u32()); b.str(why.words)
+    host.emit(t.slot, ON_LOST, 0.0, b.all())
+}
+/// Without another word but to those who wait to have something sent.
+fn stop(me: win.IUnknown) needs { host.win.All, std.Unsafe } {
+    let t = TCP.state(me)
+    if t.over { return }
+    TCP.edit(me, { mut t => t.over = true; t.waits = 0; t.socket = win.INVALID_SOCKET; t.ear = win.HWND { raw: 0 } })
+    OPENED.edit({ mut n => n -= 1 })
+    for timer in [t.limit, t.beside, t.pause] { host.cancel(timer) }
+    for i in 0..t.trying.len() { let _ = win.closesocket(t.trying.get(i)) }
+    t.trying.clear()
+    if t.socket != win.INVALID_SOCKET { let _ = win.closesocket(t.socket) }
+    if t.ear.raw != 0 { let _ = win.DestroyWindow(t.ear) }
+    while t.waiting.len() > 0 {
+        let one = t.waiting.get(0)
+        t.waiting.remove(0)
+        win.Rt.free(one.at)
+        answer(one.request, .Cancelled, "the connection was closed")
+    }
+}

@@ -1,0 +1,544 @@
+/// What assistive technology hears without asking: what changed with a batch, the focus, live regions and announcements;
+/// and the user's settings for it, as Blood hears them. changes.blood decides what to tell; this raises it. Also what the
+/// rest of the host calls of access/, through access.h, and the `load` of all of it.
+namespace host.win.access
+
+/// Whether assistive technology follows what happens here. Everything here costs nothing while nobody listens.
+pub fn listening() -> bool needs { host.win.All, std.Unsafe } { win.UiaClientsAreListening() != 0 }
+
+// ---- What is kept between batches
+
+/// What each window's elements were last, by the ids of their roots; the texts and the composition to tell of, and their
+/// nodes; the focus told last; what was announced with this batch; the live regions; the sources of `assist`; and what had
+/// the focus in each window, by its handle.
+struct Notes {
+    pictures: Map<u64, Map<Key, Was>> = Map.new()
+    texts: Texts = Texts {}
+    text_nodes: Map<u64, host.Ref> = Map.new()
+    composing: Composing = Composing {}
+    composing_node: host.Ref = host.Ref { slot: 0, id: 0 }
+    told: Told = Told {}
+    announced: Set<str> = Set.new()
+    regions: Vec<host.Ref> = []
+    watchers: Watchers = Watchers {}
+    focused: Map<u64, u64> = Map.new()
+}
+/// `coming`: the elements are compared soon; `pause` how long that waits; `promptly`: the focus and the texts are told after
+/// what runs now; `begun`: the first tree is there, and what it holds is no news.
+@derive(Copy) struct Noticing { kept: host.win.code.kept.Kept<fn(Notes) -> ()>, coming: bool, pause: u32, promptly: bool, begun: bool }
+const NOTICING: win.Fixed<Noticing> = win.fixed("host.win.access.noticing")
+
+/// Nothing in there may call out: copy out what is to be told, and tell it after.
+priv fn notes() -> host.win.code.kept.Kept<fn(Notes) -> ()> needs { host.win.All, std.Unsafe } {
+    let k = NOTICING.get().kept
+    if !k.empty() { return k }
+    let made = host.win.code.kept.of(Notes {})
+    NOTICING.edit({ mut s => s.kept = made })
+    made
+}
+
+/// The provider of an element when it is still in that window; of the window for `Key {}`.
+priv fn live(root: u64, key: Key) -> win.Own<win.IRawElementProviderSimple2> needs { host.win.All, std.Unsafe } {
+    let v = window_of(root)
+    if v.empty() { return win.none() }
+    let a = key.get()
+    if key.id != 0 && (a.empty() || a.node.window() != v) { return win.none() }
+    provider_of(v, a)
+}
+priv fn raise(root: u64, key: Key, event: u32) needs { host.win.All, std.Unsafe } {
+    let p = live(root, key)
+    defer p.release()
+    if !p.empty() { let _ = win.UiaRaiseAutomationEvent(simple(p.it()), event.to_i32()) }
+}
+/// Tells that a property is another now, and lets go of both values.
+priv fn turned(p: win.IRawElementProviderSimple2, id: u32, move was: win.VARIANT, move is: win.VARIANT) needs { host.win.All, std.Unsafe } {
+    let _ = win.UiaRaiseAutomationPropertyChangedEvent(simple(p), id.to_i32(), was, is)
+    cleared(was)
+    cleared(is)
+}
+
+// ---- What changed with a batch
+
+priv fn keys_of(all: Vec<At>) -> Vec<Key> needs { std.Unsafe } {
+    let keys: Vec<Key> = []
+    for a in all { keys.push(key_of(a)) }
+    keys
+}
+priv fn look_key(k: Key) -> Was needs { host.win.All, std.Unsafe } {
+    let a = k.get()
+    if a.empty() { return Was {} }
+    let b = about_at(a)
+    let chosen = in_set(b.role, CHOSEN) && is_chosen(a)
+    // `wordsChanged` tells what is typed.
+    Was.of(b, name_of(a), more_of(a), chosen, words_edit(words_of(a)))
+}
+priv fn inside_key(w: host.Window, k: Key, shows: bool) -> Vec<Key> needs { host.win.All, std.Unsafe } {
+    if k.id == 0 && k.part == 0 { return if shows { keys_of(window_children(w)) } else { [] } }
+    let a = k.get()
+    if a.empty() { [] } else { keys_of(children_of(a)) }
+}
+priv fn holder_key(k: Key) -> Option<Key> needs { host.win.All, std.Unsafe } {
+    let a = k.get()
+    if a.empty() { return .None }
+    let h = around(a, CHOOSING)
+    if h.empty() { .None } else { .Some(key_of(h)) }
+}
+priv fn opened_event(kind: Opening) -> u32 { match kind { .Menu => win.UIA_MenuOpenedEventId, .ToolTip => win.UIA_ToolTipOpenedEventId, .Window => win.UIA_Window_WindowOpenedEventId } }
+priv fn closed_event(kind: Opening) -> u32 { match kind { .Menu => win.UIA_MenuClosedEventId, .ToolTip => win.UIA_ToolTipClosedEventId, .Window => win.UIA_Window_WindowClosedEventId } }
+priv fn property_of(p: Prop) -> u32 {
+    match p {
+        .Name => win.UIA_NamePropertyId, .RangeValue => win.UIA_RangeValueValuePropertyId, .Value => win.UIA_ValueValuePropertyId,
+        .IsSelected => win.UIA_SelectionItemIsSelectedPropertyId, .ToggleState => win.UIA_ToggleToggleStatePropertyId,
+        .ExpandState => win.UIA_ExpandCollapseExpandCollapseStatePropertyId, .IsEnabled => win.UIA_IsEnabledPropertyId,
+        .HelpText => win.UIA_HelpTextPropertyId, .FullDescription => win.UIA_FullDescriptionPropertyId, .ItemStatus => win.UIA_ItemStatusPropertyId,
+        .IsDataValid => win.UIA_IsDataValidForFormPropertyId, .RangeReadOnly => win.UIA_RangeValueIsReadOnlyPropertyId,
+    }
+}
+priv fn variant_of(v: Value) -> win.VARIANT needs { host.win.All, std.Unsafe } {
+    match v { .Flag(on) => v_bool(on), .Int(n) => v_int(n), .Real(n) => v_real(n), .Text(s) => v_text(s) }
+}
+
+/// Compares what the elements of a window are with what they were last, and raises what changed.
+priv fn compare_window(root: u64) needs { host.win.All, std.Unsafe } {
+    let w = window_of(root)
+    let k = notes()
+    if w.empty() || w.root().empty() { k.edit({ mut n => let _ = n.pictures.remove(root) }); return }
+    let taken = k.edit({ mut n => n.pictures.remove(root) })
+    let first = !(taken is .Some(_))
+    let before = taken ?? Map.new()
+    // A panel off the screen holds nothing: its menu closed.
+    let shows = w.open() || !w.panel()
+    let now = picture({ key => look_key(key) }, { key => inside_key(w, key, shows) }, before)
+    // Kept before anything is told: who is told may ask, and what it does may change things again.
+    let kept = now.clone()
+    k.edit({ mut n => n.pictures.insert(root, kept) })
+    // From here on anything may be gone after each call.
+    for e in changes({ key => holder_key(key) }, before, now, first, w.panel()) { tell_change(root, e) }
+}
+priv fn tell_change(root: u64, e: Event) needs { host.win.All, std.Unsafe } {
+    match e {
+        // Each has all that is around it read again.
+        .Structure(at) => {
+            let p = live(root, at)
+            defer p.release()
+            if !p.empty() { let _ = win.UiaRaiseStructureChangedEvent(simple(p.it()), win.StructureChangeType_ChildrenInvalidated, 0, 0) }
+        },
+        .Closed(kind) => raise(root, Key {}, closed_event(kind)),
+        .Opened { at, kind } => raise(root, at, opened_event(kind)),
+        .Role(at) => {
+            let p = live(root, at)
+            defer p.release()
+            if p.empty() { return }
+            let now = win.VARIANT {}
+            let _ = p.it().GetPropertyValue(win.UIA_ControlTypePropertyId.to_i32(), mut now)
+            turned(p.it(), win.UIA_ControlTypePropertyId, win.VARIANT {}, now)
+        },
+        .Property { at, prop, was, is: value } => {
+            let p = live(root, at)
+            defer p.release()
+            if !p.empty() { turned(p.it(), property_of(prop), variant_of(was), variant_of(value)) }
+        },
+        // In a table the focus goes with what is chosen.
+        .Focus => tell_focus(),
+        .Choice { holder, on, off } => {
+            let h = holder.get()
+            if h.empty() { return }
+            for news in choice_news(holder, on[..], off[..], { => chosen_in(h).len() }) {
+                match news {
+                    .Invalidated(at) => raise(root, at, win.UIA_Selection_InvalidatedEventId),
+                    .Selected(at) => raise(root, at, win.UIA_SelectionItem_ElementSelectedEventId),
+                    .Removed(at) => raise(root, at, win.UIA_SelectionItem_ElementRemovedFromSelectionEventId),
+                    .Added(at) => raise(root, at, win.UIA_SelectionItem_ElementAddedToSelectionEventId),
+                }
+            }
+        },
+    }
+}
+
+/// Compares a little later, so that what moves with each frame is not compared with each.
+pub fn notice_soon() needs { host.win.All, std.Unsafe } {
+    let s = NOTICING.get()
+    if s.coming || !listening() { return }
+    NOTICING.edit({ mut s => s.coming = true })
+    let pause = if s.pause == 0 { 60u32 } else { s.pause }
+    let _ = host.after((pause.to_f64() + 0.5) / 1000.0, 0u32, { _ => noticed() })
+}
+priv fn noticed() needs { host.win.All, std.Unsafe } {
+    NOTICING.edit({ mut s => s.coming = false })
+    let k = notes()
+    if !listening() { k.edit({ mut n => n.pictures.clear() }); return }
+    let from = host.now()
+    let roots: Vec<u64> = k.read({ n => n.pictures.keys() })
+    for w in known() {
+        if !w.open() { continue }
+        // Its panels come and go without anybody asking for them first.
+        for one in host.windows() {
+            if !one.root().empty() && one.open() && host.C.VeinHostOf(one) == host.C.VeinHostOf(w) { remember(one); roots.push(one.root().id()) }
+        }
+        roots.push(w.root().id())
+    }
+    roots.sort()
+    let last: u64 = 0
+    for root in roots { if root != last { compare_window(root) }; last = root }
+    // A large tree takes longer to walk, and is walked less often: never more than a fifth of the time.
+    let took = host.now() - from
+    NOTICING.edit({ mut s => s.pause = pause_after(took) })
+}
+
+// ---- The focus and the caret, at once
+
+/// What an input method composes in a node, or the part of it that is being converted; empty when nothing is.
+pub fn composition(n: host.Node, target: bool) -> Span needs { host.win.All, std.Unsafe } {
+    if n.empty() { return Span {} }
+    let id = n.id()
+    notes().read({ s => s.composing.in_node(id, target) })
+}
+priv fn tell_composition() needs { host.win.All, std.Unsafe } {
+    let (node, news) = notes().edit({ mut s => (s.composing_node, std.mem.take(mut s.composing.news)) })
+    for one in news {
+        let n = node.get()
+        let w = if n.empty() { no_window() } else { n.window() }
+        if w.empty() || hidden_in(n) { return }
+        let all = array_of(win.VT_BSTR, 1)
+        let words = bstr_of(one.0[..])
+        if all != 0 && words != 0 {
+            // The array holds the words from here on.
+            win.set_at<u64>(data_of(all), words)
+            let p = provider_of(w, whole(n))
+            let _ = win.UiaRaiseTextEditTextChangedEvent(simple(p.it()), if one.1 { win.TextEditChangeType_CompositionFinalized } else { win.TextEditChangeType_Composition }, all)
+            p.release()
+        } else if words != 0 { win.SysFreeString(words) }
+        if all != 0 { let _ = win.SafeArrayDestroy(all) }
+    }
+}
+priv fn tell_focus() needs { host.win.All, std.Unsafe } {
+    let (w, a) = focus_now()
+    let window = if w.empty() { 0 } else { w.root().id() }
+    let key = key_of(a)
+    // Coming back to the window tells it again.
+    if !notes().edit({ mut s => s.told.tell(key, window) }) { return }
+    let p = provider_of(w, a)
+    defer p.release()
+    let _ = win.UiaRaiseAutomationEvent(simple(p.it()), win.UIA_AutomationFocusChangedEventId.to_i32())
+}
+priv fn tell_texts() needs { host.win.All, std.Unsafe } {
+    let (all, nodes) = notes().edit({ mut s => (std.mem.take(mut s.texts.all), std.mem.take(mut s.text_nodes)) })
+    for one in all {
+        let n = if nodes.get_view(one.0) is .Some(r) { r.get() } else { host.NONE }
+        let w = if n.empty() { no_window() } else { n.window() }
+        if w.empty() || hidden_in(n) { continue }
+        let words = words_of(whole(n))
+        if words.raw == 0 { continue }
+        let c = calls_of(words)
+        let length = c.it().length()
+        let news = text_news(one.1, c.it().edits(), c.it().secret(), length)
+        c.release()
+        let p = provider_of(w, whole(n))
+        if news.changed { let _ = win.UiaRaiseAutomationEvent(simple(p.it()), win.UIA_Text_TextChangedEventId.to_i32()) }
+        if news.value { turned(p.it(), win.UIA_ValueValuePropertyId, win.VARIANT {}, v_units(slice_units(words, 0, length)[..])) }
+        if news.moved { let _ = win.UiaRaiseAutomationEvent(simple(p.it()), win.UIA_Text_TextSelectionChangedEventId.to_i32()) }
+        p.release()
+    }
+}
+priv fn prompt() needs { host.win.All, std.Unsafe } {
+    if NOTICING.get().promptly || !listening() { return }
+    NOTICING.edit({ mut s => s.promptly = true })
+    host.soon({ => prompted() })
+}
+priv fn prompted() needs { host.win.All, std.Unsafe } {
+    NOTICING.edit({ mut s => s.promptly = false })
+    if !listening() { notes().edit({ mut s => s.texts.all.clear(); s.text_nodes.clear(); s.composing.news.clear() }); return }
+    tell_focus()
+    tell_texts()
+    tell_composition()
+}
+priv fn note_text(n: host.Node, what: u32) needs { host.win.All, std.Unsafe } {
+    if n.empty() || !listening() { return }
+    let (id, r) = (n.id(), n.keep())
+    if notes().edit({ mut s => s.text_nodes.insert(id, r); s.texts.add(id, what) }) { prompt() }
+}
+pub fn notice_focus(w: host.Window) needs { host.win.All, std.Unsafe } { prompt() }
+pub fn focus_moved(n: host.Node) needs { host.win.All, std.Unsafe } { prompt() }
+pub fn highlighted(n: host.Node, part: u32) needs { host.win.All, std.Unsafe } { look_at(At { node: n, part }); prompt() }
+pub fn words_changed(n: host.Node) needs { host.win.All, std.Unsafe } {
+    if !n.empty() { follow_words(n) }
+    note_text(n, TYPED_THERE | MOVED_THERE)
+}
+pub fn selection_changed(n: host.Node) needs { host.win.All, std.Unsafe } { note_text(n, MOVED_THERE) }
+/// For the input methods of text/: one composes `words` at `at` of the text with the keyboard, of which it converts `target`;
+/// with `done` they are final.
+pub fn composes(w: host.Window, words: [u16], at: Span, target: Span, done: bool) needs { host.win.All, std.Unsafe } {
+    let n = if w.empty() { host.NONE } else { w.focused() }
+    let t = if n.empty() { host.Words { raw: 0 } } else { words_of(whole(n)) }
+    // A terminal reads what is composed as nothing that is in it yet.
+    let takes = t.raw != 0 && words_edit(t) && !words_secret(t)
+    let (id, r, hears) = (if n.empty() { 0 } else { n.id() }, n.keep(), listening())
+    if notes().edit({ mut s => s.composing_node = r; s.composing.composes(id, takes, words, at, target, done, hears) }) { prompt() }
+}
+/// What `axAbout` or `axPieces` answers is another now, without Blood having said so: a value while it is dragged.
+pub fn changed(n: host.Node) needs { host.win.All, std.Unsafe } {
+    if !listening() { return }
+    let w = if n.empty() { no_window() } else { n.window() }
+    if !w.empty() { remember(w) }
+    notice_soon()
+}
+
+// ---- Read aloud
+
+priv fn processing_of(how: Processing) -> u32 {
+    match how { .ImportantMostRecent => win.NotificationProcessing_ImportantMostRecent, .MostRecent => win.NotificationProcessing_MostRecent, .All => win.NotificationProcessing_All }
+}
+priv fn say(w: host.Window, a: At, text: str, how: Processing, about: str) needs { host.win.All, std.Unsafe } {
+    if text.is_empty() || w.empty() || w.root().empty() || !listening() { return }
+    let (words, activity) = (bstr(text), bstr(about))
+    if words != 0 && activity != 0 {
+        let p = provider_of(w, a)
+        let _ = win.Dll.UiaRaiseNotificationEvent(simple(p.it()), win.NotificationKind_Other, processing_of(how), words, activity)
+        p.release()
+    }
+    win.SysFreeString(words)
+    win.SysFreeString(activity)
+}
+@derive(Copy) struct Announced { text: win.Text, urgent: bool }
+/// Reads words aloud when a screen reader runs; an urgent one interrupts what is being read.
+pub fn announce(text: str, urgent: bool) needs { host.win.All, std.Unsafe } {
+    if text.is_empty() { return }
+    // A live region that shows the same words with this batch does not say them again.
+    let one = text.clone()
+    notes().edit({ mut s => let _ = s.announced.insert(one) })
+    // After the batch: what it is about may bring the window to the front.
+    host.later(Announced { text: win.kept(text), urgent }, { a => announce_now(a) })
+}
+priv fn announce_now(a: Announced) needs { host.win.All, std.Unsafe } {
+    let s = announced(a.text.get(), a.urgent)
+    say(host.front(), At {}, s.text, s.how, s.about)
+}
+
+// ---- Live regions
+
+/// The words of a live region may have changed with this node, as facets 2 and 180 said.
+pub fn follows(n: host.Node) needs { host.win.All, std.Unsafe } {
+    let .Some(h) = said_of(n) else { return }
+    let (id, r) = (n.id(), n.keep())
+    if is_live(Said { live: h.live, role: h.role }) { notes().edit({ mut s => keep_region(mut s.regions, r) }); return }
+    let was = notes().edit({ mut s => drop_region(mut s.regions, id) })
+    if was { let none: win.List<win.Text> = win.List.new(); SAID.edit(n, { mut x => x.heard = false; x.words = none }) }
+}
+priv fn keep_region(mut all: Vec<host.Ref>, r: host.Ref) {
+    let i: u64 = 0
+    while i < all.len() && all[i].id < r.id { i += 1 }
+    if i < all.len() && all[i].id == r.id { all[i] = r; return }
+    all.push(r)
+    all.sort_by({ a, b => a.id.cmp(b.id) })
+}
+priv fn drop_region(mut all: Vec<host.Ref>, id: u64) -> bool {
+    let n = all.len()
+    all.retain({ r => r.id != id })
+    all.len() != n
+}
+priv fn hear(n: host.Node) needs { host.win.All, std.Unsafe } {
+    let w = n.window()
+    if w.empty() || hidden_in(n) { return }
+    let .Some(h) = said_of(n) else { return }
+    let s = Said { live: h.live, role: h.role, label: h.label.get() }
+    let now: Vec<str> = if reads_whole(s) { [read_aloud(n)] } else { words_in(n) }
+    let had: Vec<str> = []
+    for i in 0..h.words.len() { had.push(h.words.get(i).get()) }
+    let heard = Heard { heard: h.heard, words: had }
+    let begun = NOTICING.get().begun
+    let announced_now = notes().read({ x => x.announced.clone() })
+    let said = heard.hear(s, n.id(), now, begun, announced_now)
+    let words: win.List<win.Text> = win.List.new()
+    for one in heard.words { words.push(win.kept(one)) }
+    SAID.edit(n, { mut x => x.heard = true; x.words = words })
+    let .Some(one) = said else { return }
+    say(w, whole(element_of(n)), one.text, one.how, one.about)
+}
+/// Blood has answered all events and what it asked for is in.
+priv fn settled() needs { host.win.All, std.Unsafe } {
+    let all: Vec<host.Ref> = notes().read({ s => s.regions.clone() })
+    let alive: Vec<host.Ref> = []
+    for r in all { if r.get().empty() { let id = r.id; notes().edit({ mut s => let _ = drop_region(mut s.regions, id) }) } else { alive.push(r) } }
+    for r in alive { let n = r.get(); if !n.empty() && SAID.on(n) { hear(n) } }
+    notes().edit({ mut s => s.announced.clear() })
+    NOTICING.edit({ mut s => s.begun = true })
+    if !listening() { return }
+    // What a list highlights moves without the focus.
+    prompt()
+    notice_soon()
+}
+
+// ---- The user's settings
+
+/// Narrator does not set the flag that other screen readers do; it says that it runs in the registry, and nowhere else.
+priv const NARRATOR: str = "Software\\Microsoft\\Narrator\\NoRoam"
+
+priv fn dword(key: str, value: str, otherwise: u32) -> (bool, u32) needs { host.win.All, std.Unsafe } {
+    let data = win.cell(otherwise)
+    let size = win.cell(4u32)
+    let ok = win.RegGetValueW(win.HKEY_CURRENT_USER, win.w(key), win.w(value), win.RRF_RT_REG_DWORD, 0, data.at(), size.at()) == 0
+    let got = data.get()
+    data.release()
+    size.release()
+    (ok, got)
+}
+priv fn reads_aloud() -> bool needs { host.win.All, std.Unsafe } {
+    let on = win.cell(0i32)
+    let _ = win.SystemParametersInfoW(win.SPI_GETSCREENREADER, 0, on.at(), 0)
+    let screen_reader = on.get() != 0
+    on.release()
+    if screen_reader { return true }
+    let (ok, runs) = dword(NARRATOR, "RunningState", 0)
+    ok && runs == 1
+}
+priv fn assist() -> Vec<u8> needs { host.win.All, std.Unsafe } {
+    let contrast = win.cell(win.HIGHCONTRASTW { cbSize: win.size_HIGHCONTRASTW })
+    let _ = win.SystemParametersInfoW(win.SPI_GETHIGHCONTRAST, win.size_HIGHCONTRASTW, contrast.at(), 0)
+    let high = contrast.get().dwFlags & win.HCF_HIGHCONTRASTON != 0
+    contrast.release()
+    let (_, percent) = dword("Software\\Microsoft\\Accessibility", "TextScaleFactor", 100)
+    assist_bytes(reads_aloud(), host.C.VeinReduceMotion(), high, percent)
+}
+priv fn assist_changed() needs { host.win.All, std.Unsafe } {
+    let now = assist()
+    let tell = notes().edit({ mut s => s.watchers.changed(now[..]) })
+    for slot in tell {
+        if notes().read({ s => watched(s.watchers, slot) }) { host.emit(slot, ON_ASSIST, 0.0, now[..]) }
+    }
+}
+priv fn watched(w: Watchers, slot: u32) -> bool { w.all.find_index({ one => one.0 == slot }) is .Some(_) }
+priv fn anyone_watches() -> bool needs { host.win.All, std.Unsafe } { notes().read({ s => !s.watchers.all.is_empty() }) }
+
+/// The key Narrator writes to, the event that rings when it does, and the wait on that, which runs on a thread of the pool.
+@derive(Copy) struct Narrating { key: win.HKEY, rung: win.HANDLE, waits: win.HANDLE }
+const NARRATING: win.Fixed<Narrating> = win.fixed("host.win.access.narrating")
+const NARRATING_LINE: win.Lock = win.lock("host.win.access.narrating")
+
+/// There from Narrator's first start on; until then it is looked for each time the user comes back to the app.
+priv fn watch_narrator() needs { host.win.All, std.Unsafe } {
+    if NARRATING.get().key.raw != 0 { return }
+    let key = win.HKEY { raw: 0 }
+    if win.RegOpenKeyExW(win.HKEY_CURRENT_USER, win.w(NARRATOR), 0, win.KEY_NOTIFY, mut key) != 0 { return }
+    let rung = win.CreateEventW(0, 0, 0, win.no_text())
+    let _ = NARRATING_LINE.edit(NARRATING, { mut s => s.key = key; s.rung = rung })
+    rearm()
+    let waits = win.HANDLE { raw: 0 }
+    let _ = win.RegisterWaitForSingleObject(mut waits, rung, win.Code.WAITORTIMERCALLBACK({ _, _ => rung_heard() }), 0, win.INFINITE, win.WT_EXECUTEDEFAULT)
+    let _ = NARRATING_LINE.edit(NARRATING, { mut s => s.waits = waits })
+}
+priv fn rearm() needs { host.win.All, std.Unsafe } {
+    let s = NARRATING_LINE.with({ => NARRATING.get() })
+    let _ = win.RegNotifyChangeKeyValue(s.key, 0, win.REG_NOTIFY_CHANGE_LAST_SET | win.REG_NOTIFY_THREAD_AGNOSTIC, s.rung, 1)
+}
+/// On a thread of the pool.
+priv fn rung_heard() needs { host.win.All, std.Unsafe } {
+    rearm()
+    host.soon({ => assist_changed() })
+}
+
+// ---- What is asked of it
+
+priv fn focused(w: host.Window) needs { host.win.All, std.Unsafe } {
+    // The keyboard went on: what a screen reader was sent to before is left.
+    let f = w.focused()
+    let (now, h) = (if f.empty() { 0 } else { f.id() }, w.hwnd().raw)
+    let was = notes().edit({ mut s => s.focused.replace(h, now) ?? 0 })
+    if was != now { look_at(At {}) }
+    prompt()
+    if anyone_watches() { watch_narrator(); host.soon({ => assist_changed() }) }
+}
+priv fn announce_call(request: u32, args: host.Reader) needs { host.win.All, std.Unsafe } {
+    let r = args
+    let text = r.str()
+    announce(text, r.flag())
+    host.reply(request, 0, [])
+}
+@derive(Copy) struct Asked { request: u32, id: u64 }
+priv fn focus_call(request: u32, args: host.Reader) needs { host.win.All, std.Unsafe } {
+    let r = args
+    let low = r.u32().to_u64()
+    // Once the frame it came with is there.
+    host.later(Asked { request, id: low | (r.u32().to_u64() << 32) }, { a => focus_asked(a) })
+}
+priv fn focus_asked(a: Asked) needs { host.win.All, std.Unsafe } {
+    let n = tagged(a.id)
+    if !n.empty() {
+        // Itself when the keyboard goes there, else what it is read as.
+        let e = element_of(n)
+        let _ = focus_at(whole(if host.C.VeinCanFocus(n) || e.empty() { n } else { e }))
+    }
+    host.reply(a.request, if n.empty() { 1 } else { 0 }, [])
+}
+priv fn assist_start(slot: u32) -> u32 needs { host.win.All, std.Unsafe } {
+    watch_narrator()
+    // Told after the batch that asks for it.
+    notes().edit({ mut s => s.watchers.watch(slot) })
+    host.soon({ => assist_changed() })
+    slot
+}
+priv fn assist_stop(slot: u32) needs { host.win.All, std.Unsafe } { notes().edit({ mut s => s.watchers.stop(slot) }) }
+priv fn settings_changed() needs { host.win.All, std.Unsafe } { if anyone_watches() { host.soon({ => assist_changed() }) } }
+priv fn launched() -> bool needs { host.win.All, std.Unsafe } {
+    host.C.VeinAccessHearSettings({ => settings_changed() })
+    true
+}
+
+pub fn load() needs { host.win.All, std.Unsafe } {
+    load_provider()
+    load_range()
+    host.on_facet(FACET_ACCESS, { _, n, move r => facet(FACET_ACCESS, n, r) })
+    host.on_facet(FACET_MORE, { _, n, move r => facet(FACET_MORE, n, r) })
+    host.on_facet(FACET_COUNT, { _, n, move r => facet(FACET_COUNT, n, r) })
+    host.on_facet(FACET_AT, { _, n, move r => facet(FACET_AT, n, r) })
+    host.on_facet(FACET_STEPS, { _, n, move r => facet(FACET_STEPS, n, r) })
+    host.on_facet(FACET_ACTIONS, { _, n, move r => facet(FACET_ACTIONS, n, r) })
+    host.on_facet(FACET_TAG, { _, n, move r => facet(FACET_TAG, n, r) })
+    host.on_facet(FACET_LINKS, { _, n, move r => facet(FACET_LINKS, n, r) })
+    host.on_facet(FACET_DESCRIPTION, { _, n, move r => facet(FACET_DESCRIPTION, n, r) })
+    host.on_facet(FACET_TEST, { _, n, move r => facet(FACET_TEST, n, r) })
+    host.C.VeinHookSettled({ => settled() })
+    host.C.VeinHookFocused({ w => focused(w) })
+    // Rows came and went.
+    host.C.VeinHookScrolled({ _ => notice_soon() })
+    host.on_call("announce", { request, move args => announce_call(request, args) })
+    host.on_call("access-focus", { request, move args => focus_call(request, args) })
+    host.on_source("assist", { slot, move args => assist_start(slot) }, { slot => assist_stop(slot) })
+    host.at_launch({ => launched() })
+}
+
+// ---- What the C++ of other parts calls, through access.h
+
+@export("VeinAccessListening") pub fn c_listening() -> bool { provide { std.Unsafe } { provide { host.win.All } { listening() } } }
+@export("VeinAccessChanged") pub fn c_changed(n: host.Node) { provide { std.Unsafe } { provide { host.win.All } { changed(n) } } }
+@export("VeinAccessWordsChanged") pub fn c_words_changed(n: host.Node) { provide { std.Unsafe } { provide { host.win.All } { words_changed(n) } } }
+@export("VeinAccessSelectionChanged") pub fn c_selection_changed(n: host.Node) { provide { std.Unsafe } { provide { host.win.All } { selection_changed(n) } } }
+@export("VeinAccessComposes") pub fn c_composes(w: host.Window, words: u64, units: u64, at: u32, length: u32, target_at: u32, target_length: u32, done: bool) {
+    provide { std.Unsafe } { provide { host.win.All } { composes(w, win.units_at(words, units)[..], Span { at, len: length }, Span { at: target_at, len: target_length }, done) } }
+}
+@export("VeinAccessFocusMoved") pub fn c_focus_moved(n: host.Node) { provide { std.Unsafe } { provide { host.win.All } { focus_moved(n) } } }
+@export("VeinAccessHighlighted") pub fn c_highlighted(n: host.Node, part: u32) { provide { std.Unsafe } { provide { host.win.All } { highlighted(n, part) } } }
+@export("VeinAccessAnnounce") pub fn c_announce(text: u64, length: u64, urgent: bool) {
+    provide { std.Unsafe } { provide { host.win.All } { announce(std.text.from_utf8_lossy(win.bytes_at(text, length)[..]), urgent) } }
+}
+@export("VeinAccessAsked") pub fn c_asked() -> bool { provide { std.Unsafe } { provide { host.win.All } { is_asked() } } }
+@export("VeinAccessNameOf") pub fn c_name_of(n: host.Node, out: host.OutText) { provide { std.Unsafe } { provide { host.win.All } { out.set(name_of(whole(n))) } } }
+@export("VeinAccessAboutOf") pub fn c_about_of(n: host.Node, out: host.About) { provide { std.Unsafe } { provide { host.win.All } { about_into(about_at(whole(n)), out) } } }
+@export("VeinAccessElementOf") pub fn c_element_of(n: host.Node) -> host.Node { provide { std.Unsafe } { provide { host.win.All } { element_of(n) } } }
+@export("VeinAccessOutlineOf") pub fn c_outline_of(w: host.Window, out: host.OutText) { provide { std.Unsafe } { provide { host.win.All } { out.set(outline_of(w)) } } }
+@export("VeinAccessAnswer") pub fn c_answer(w: host.Window, wp: u64, lp: i64) -> i64 { provide { std.Unsafe } { provide { host.win.All } { answer(w, wp, lp) } } }
+
+/// What Blood said of a node and what it says itself, into an `access::About` of C++.
+priv fn about_into(b: About, out: host.About) needs { host.win.All, std.Unsafe } {
+    let s = host.Says {
+        role: b.role, checked: b.checked, expanded: b.expanded, level: b.level, selected: b.selected, disabled: b.disabled, busy: b.busy,
+        invalid: b.invalid, popup: b.popup, presses: b.presses, one: b.one, sets: b.sets, steps: b.steps, min: b.min, max: b.max, now: b.now,
+        step: b.step, row: b.row, col: b.col, rows: b.rows, cols: b.cols
+    }
+    host.C.VeinAccessTake(out, s)
+    out.say(host.ABOUT_NAME, b.name)
+    out.say(host.ABOUT_VALUE, b.value)
+    out.say(host.ABOUT_HINT, b.hint)
+    out.say(host.ABOUT_MORE, b.more)
+    out.say(host.ABOUT_TEST, b.test_id)
+    out.say(host.ABOUT_KEYS, b.keys)
+}
