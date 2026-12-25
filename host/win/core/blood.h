@@ -81,5 +81,39 @@ void VeinWinSetKey(Window *w, bool on);
 /// A key to hand on, until `VeinKeyFree`.
 Key *VeinKeyNew(uint32_t vk, uint32_t scan, bool down, bool repeat, uint32_t mods, const char *chord, uint64_t length);
 void VeinKeyFree(Key *k);
+
+// ---- paint.blood
+
+/// `Node::last`: what a node covered in its window when it was drawn last, with all in it and by itself; the sheets it
+/// begins and ends in; whether it asked to be drawn, was ever marked, draws anything, and has a border or decorations to
+/// draw last.
+struct Covered { Rect all, own; uint32_t from, to; bool touched, known, paints, edged; };
+void VeinCoveredOf(const Node *n, Covered *out);
+void VeinSetCovered(Node *n, const Covered *c);
+/// How a node is drawn now, `around` being the matrix it lies in (`stand` of draw.cpp): false when neither it nor anything in it
+/// is. Its matrix to the window, its own opacity, how far it draws outside; and of how it looks the width of its border and
+/// ring and how opaque its fill is.
+struct Stood { Matrix at; float own, reach, width, ring, fill; };
+bool VeinStandOf(Node *n, const Matrix *around, Stood *out);
+/// Its decorations: how many; how far around it the farthest reads what lies below, -1 for none; whether one draws over
+/// `part` (its own points) last.
+uint32_t VeinDecorCount(const Node *n);
+float VeinDecorsRead(Node *n);
+bool VeinDecorsTop(Node *n, const Rect *part);
+/// What a window of the core's is for its painter: pixels of its client area, how many views see through it, the system's
+/// backdrop behind it and in a view, whether it has buttons of its own and where they are, and whether a node in it asked
+/// for the backdrop.
+struct Painted { SIZE pixels; int32_t seeing; bool glass, viewed, buttons, wantsGlass; Rect strip; };
+void VeinWinPainted(Window *w, Painted *out);
+/// It draws at the next frame; it has the system draw its backdrop.
+void VeinWinWake(Window *w);
+void VeinWinBackdrop(Window *w);
+/// Draws a window's tree into `part` of what `gfx().dc` draws on, at `dots` pixels a point, for `sheet` of it (-1 for all of
+/// it); with the buttons of its title bar over it.
+void VeinPaintTree(Window *w, float dots, int32_t sheet, plain::Rect part, bool buttons);
+/// The device is gone: all of them are made again (`lostDevice` of draw.cpp).
+void VeinLostDevice(HRESULT why);
+/// A window is being drawn from `true` to `false` (`Drawing` of core.h): what Blood hears waits until it is done.
+void VeinDrawingBusy(bool on);
 }
 }
