@@ -28,6 +28,8 @@ MIDL_INTERFACE("6b1f0a52-3c1e-4d0c-9a51-7d1be5a10101") ControlCalls : public IUn
     virtual bool STDMETHODCALLTYPE down(Node *n, const Press *p) = 0;
     virtual void STDMETHODCALLTYPE moved(Node *n, const Press *p) = 0;
     virtual void STDMETHODCALLTYPE up(Node *n, const Press *p, bool cancelled) = 0;
+    /// The user changed the text in its line, for one that is a field. It may be the end of the node.
+    virtual void STDMETHODCALLTYPE typed(Node *n) = 0;
 };
 
 #pragma clang diagnostic push
@@ -40,6 +42,14 @@ extern "C" {
 /// needs. The size is in points before the user's text size.
 IUnknown *VeinCtlPage(const char *text, uint64_t length, const char *family, uint64_t familyLength, float size, uint32_t weight, uint32_t align, uint32_t lines, bool digits, float width, plain::Size *takes);
 void VeinCtlPageDraw(IUnknown *page, Draw *d, plain::Point at, uint32_t argb);
+/// The same with the letters between two places selected.
+void VeinCtlPageChosen(IUnknown *page, Draw *d, plain::Point at, uint32_t argb, uint32_t from, uint32_t to);
+/// For a line that is typed in, in points of the page: how high its first line is, the place nearest to a point, the caret's box at a
+/// place, and the boxes of a stretch, four floats each.
+float VeinCtlPageHigh(IUnknown *page);
+uint32_t VeinCtlPageHit(IUnknown *page, plain::Point p, bool *upper);
+void VeinCtlPageCaret(IUnknown *page, uint32_t at, bool upper, Rect *out);
+plain::Reader VeinCtlPageRects(IUnknown *page, uint32_t at, uint32_t length);
 bool VeinCtlHasSymbol(const char *name, uint64_t length);
 plain::Size VeinCtlSymbolSize(const char *name, uint64_t length, float size, uint32_t weight);
 void VeinCtlDrawSymbol(Draw *d, const char *name, uint64_t length, const Rect *box, float size, uint32_t weight, uint32_t argb, bool mirrored);
@@ -66,44 +76,6 @@ void VeinCtlCloseColors();
 /// The panel of fonts, in the same way. A size of 0 says that the user closed it.
 void VeinCtlOpenFonts(const char *family, uint64_t length, float size, void (*to)(plain::Reader family, float size));
 void VeinCtlCloseFonts();
-
-// ---- A line that is typed in, inside of a control: `controls::Entry`
-
-/// One for a node that keeps it for as long as it is there; the caller releases it. `changed` hears of what the user typed, last of
-/// all, for it may be the end of the node. An act is a `text::Act`.
-IUnknown *VeinCtlEntry(Node *of, void (*changed)(Node *n));
-/// What shows while it is empty.
-void VeinCtlEntryHint(IUnknown *entry, const char *text, uint64_t length);
-void VeinCtlEntryStyle(IUnknown *entry, float size, bool enabled);
-/// An `InputScope`.
-void VeinCtlEntryScope(IUnknown *entry, int scope);
-/// Where its text is, in the node's points.
-void VeinCtlEntryRoom(IUnknown *entry, const Rect *room);
-/// The app's text: what is typed goes back to it when the app, having heard of it, stays with the old one.
-void VeinCtlEntryGive(IUnknown *entry, const char *text, uint64_t length);
-/// Another text without the app, of which `all` is selected.
-void VeinCtlEntryPut(IUnknown *entry, const char *text, uint64_t length, bool all);
-plain::Reader VeinCtlEntrySaid(IUnknown *entry);
-/// The caret is at the start, and nothing is selected.
-bool VeinCtlEntryAtStart(IUnknown *entry);
-bool VeinCtlEntryComposes(IUnknown *entry);
-/// Where the menu opens that a key asks for.
-plain::Point VeinCtlEntryBelow(IUnknown *entry);
-/// Sends the text to the app from a slot, and goes back to the app's text where the app stays with that.
-void VeinCtlEntryTell(IUnknown *entry, uint32_t slot, uint32_t code);
-/// The words and those of the hint are in these colors, 0xAARRGGBB.
-void VeinCtlEntryDraw(IUnknown *entry, Draw *d, uint32_t ink, uint32_t faint);
-void VeinCtlEntryFocus(IUnknown *entry, bool on, uint32_t how);
-bool VeinCtlEntryKey(IUnknown *entry, const Key *k);
-bool VeinCtlEntryMessage(IUnknown *entry, uint32_t message, WPARAM w, LPARAM l, LRESULT *result);
-void VeinCtlEntryDown(IUnknown *entry, const Press *p);
-void VeinCtlEntryMoved(IUnknown *entry, const Press *p);
-bool VeinCtlEntryCan(IUnknown *entry, uint32_t act);
-void VeinCtlEntryAct(IUnknown *entry, uint32_t act);
-/// In place of what is selected, or `placed` at a point.
-bool VeinCtlEntryInsert(IUnknown *entry, const wchar_t *text, uint64_t units, bool placed, plain::Point at);
-/// For `axWords` of the node.
-access::Words *VeinCtlEntryWords(IUnknown *entry);
 }
 #pragma clang diagnostic pop
 }
