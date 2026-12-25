@@ -65,12 +65,12 @@ static std::string written(const char *format, va_list all) {
     std::string s(size_t(std::max(n, 0)) + 1, 0);
     vsnprintf(s.data(), s.size(), format, all);
     s.pop_back();
-    return "vein: " + s + "\n";
+    return s;
 }
 void log(const char *format, ...) {
     va_list all;
     va_start(all, format);
-    sayPlainly(written(format, all));
+    sayPlainly("vein: " + written(format, all) + "\n");
     va_end(all);
 }
 void die(const char *format, ...) {
@@ -78,12 +78,7 @@ void die(const char *format, ...) {
     va_start(all, format);
     std::string s = written(format, all);
     va_end(all);
-    sayPlainly(s);
-    reportCrash(s.c_str());
-    // Without a console nobody would know why it went.
-    if (!developing() && !scripted()) MessageBoxW(nullptr, wide(s).c_str(), wide(app().name).c_str(), MB_ICONERROR | MB_SETFOREGROUND);
-    TerminateProcess(GetCurrentProcess(), 3);
-    std::abort();
+    VeinHalt(reinterpret_cast<const uint8_t *>(s.data()), s.size());
 }
 void notYet(std::string_view what) {
     static auto &said = *new std::set<std::string, std::less<>>;
@@ -359,7 +354,8 @@ static int run() {
     vein_host_load(); // the `load` of each file in Blood: before COM, for they only register
     if (hooks().instead()) return 0;
     SetThreadDescription(GetCurrentThread(), L"vein.main");
-    startCrashReports();
+    const std::string crashes = narrow(cacheFolder() + L"\\crashes"), about = app().name + " (" + app().id + ") " + app().version + ", build " + app().build;
+    VeinCrashReports(crashes.data(), crashes.size(), app().name.data(), app().name.size(), about.data(), about.size());
     if (HRESULT hr = OleInitialize(nullptr); FAILED(hr)) die("no COM: 0x%08lx", hr);
     SetCurrentProcessExplicitAppUserModelID(wide(app().id).c_str());
     startClock();
