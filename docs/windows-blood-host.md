@@ -11,6 +11,18 @@ new one. [blood-host.md](blood-host.md) tells the same of the Mac and iOS; what 
 - `win/api/list` has all that the C++ uses today; its first lines tell how to write a name. Add one on the line of its kind.
 - `win.RECT {}` in place of `win.zero_RECT()`; every field has a default.
 - `win.cell(v)` for a pointer that may be 0. `win.query` takes its type from the variable: `let o: win.Own<win.IStream> = win.query(i)`.
+- **No address of a text or a list any more**, for Blood frees them earlier than one thinks: see "Addresses of texts and lists" below. `t.at()` of
+  a `win.w(…)`, `win.Rt.of_units` and `of_bytes` are refused. What had one may have read freed memory.
+- **Declarations that were wrong.** Direct2D's and some others said that an argument is one struct where Windows takes several of them, or
+  none. Several are a list now: `AddLines`, `AddBeziers`, `CreateGradientStopCollection`, `SetValue` of an effect, `LoadPixelShader`,
+  `WaitForMultipleObjects`, and `DrawTextW`, which takes units: `DrawTextW(units, n, …)` in place of `win.w(…)`. One that may be missing is
+  an address, 0 for none: the rects of `DrawBitmap`, a brush's properties, `InvalidateRect`, `SetFileTime`. For one that is there:
+  `let r = win.cell(rect)`, then `r.at()`. The dashes of `CreateStrokeStyle` are `.None` or `.Some([…])`. The compiler names each place.
+- What Windows writes to after the call, or reads while something lives, is an address too: `WinHttpReadData` and `WinHttpWriteData`,
+  `GetOverlappedResult`, `IWICStream.InitializeFromMemory`. The memory has to be there for as long.
+- Two states of the same name (`win.kind`, `win.fixed`, `host.side`) are refused by the build. A lock may have the name of what it guards.
+- `LINE.edit(…)` and `LINE.in_box(…)` change what several threads share. `load` runs before `VeinHookInstead` is asked.
+- `host.thread` for a loop on a thread of its own; `VeinAppTrap`, `VeinAppTrapMessage` and `VeinAppThreadLeave` for who runs code of the app's.
 - `win.Two64`, for a field that lies where Blood cannot put it: `hwndParent: win.two64(w.raw)`, and `x.hwndParent.whole()`.
 
 ## What is where
@@ -64,6 +76,24 @@ let _ = win.GetClientRect(w, mut r)
 | a callback | its address: `win.Code.WNDPROC({ w, m, a, b => … })` |
 
 Structs are plain Blood structs with C's names (a name that Blood has itself gets a `_`: `type_`). A field that is left out is 0: `win.RECT {}`, `win.WNDCLASSEXW { cbSize: win.size_WNDCLASSEXW, … }`. A `cbSize` is `win.size_X`. Of a `union` the list says which part is there.
+
+### Addresses of texts and lists
+
+**Blood frees a value right after its last use, not at the end of the block.** An address is a number, and no use of what lies there:
+
+```blood
+let t = win.w("Open")
+let at = t.at()          // refused, for here `t` would be freed
+win.Call(at)             // and Windows would read what is there now
+```
+
+- A call that takes a `win.Wide` or a list keeps it for as long as it runs: `win.SetWindowTextW(w, win.w("Open"))`, `d.DrawTextW(units, n, …)`.
+- An address for one call or a few: `win.w("Open").lent({ at => … })`, `win.lent_bytes(bytes, { at => … })`, `win.lent_units(…)`. Nothing is
+  copied. What is inside cannot use `?`: let the block answer the `HRESULT`. A `host.Reader` on bytes of your own is made in there too.
+- An address in a struct, or for what Windows reads later: `let title = win.wide("Open")`, `defer title.release()`, then `title.at()`. The
+  same with `win.cells(list)`, for any type, and `win.cells_of_bytes(bytes)`. The compiler sees to `release`.
+
+### Values that may be none
 
 What a call wants as `u64` because it may be none is an address. `win.cell` makes room for a value that has one:
 
@@ -155,17 +185,8 @@ fn enter(me: win.IDropTarget, data: win.IDataObject, at: win.POINTL, effect: win
 - A method that **returns a struct** gets the place for it as the first argument after `me` and answers that address, on both
   processors: the generated signatures have it so.
 - `KIND.edit` inside an `edit` of the same object ends the app. Do not call Windows in an edit; it may call back.
-- **Declarations that were wrong.** Direct2D's and some others said that an argument is one struct where Windows takes several of them, or
-  none. Several are a list now: `AddLines`, `AddBeziers`, `CreateGradientStopCollection`, `SetValue` of an effect, `LoadPixelShader`,
-  `WaitForMultipleObjects`, and `DrawTextW`, which takes units: `DrawTextW(units, n, …)` in place of `win.w(…)`. One that may be missing is
-  an address, 0 for none: the rects of `DrawBitmap`, a brush's properties, `InvalidateRect`, `SetFileTime`. For one that is there:
-  `let r = win.cell(rect)`, then `r.at()`. The dashes of `CreateStrokeStyle` are `.None` or `.Some([…])`. The compiler names each place.
-- What Windows writes to after the call, or reads while something lives, is an address too: `WinHttpReadData` and `WinHttpWriteData`,
-  `GetOverlappedResult`, `IWICStream.InitializeFromMemory`. The memory has to be there for as long.
-- Two states of the same name (`win.kind`, `win.fixed`, `host.side`) are refused by the build. A lock may have the name of what it guards.
-- `LINE.edit(…)` and `LINE.in_box(…)` change what several threads share. `load` runs before `VeinHookInstead` is asked.
-- `host.thread` for a loop on a thread of its own; `VeinAppTrap`, `VeinAppTrapMessage` and `VeinAppThreadLeave` for who runs code of the app's.
-- Interfaces that are not COM's (`IXAudio2VoiceCallback`) work the same, without `AddRef`: hold the `Own` while they are in use.
+- Interfaces that are not COM's, those of XAudio2, have no `AddRef` and `Release`. `Own.release`, `win.own` and `win.strong` count nothing for
+  them: `DestroyVoice` ends a voice. An object of ours with one of them has `win.IUnknown` as its first face, and is held by that.
 
 ## Callbacks, threads and timers
 
@@ -196,6 +217,7 @@ safely to where it is used. The closures capture nothing.
   its runtime has the same names as the host's own, so those are `host.C.VeinAppTrap()`, `VeinAppTrapMessage()` and `VeinAppThreadLeave()`: a trap
   in the app's code is not one of the host's, and the call answers 0. Ask on the same thread, right after the call. The last one gives
   the thread's memory back before it ends, for one that lies idle. A thread that runs code of the app's has 8 MB of stack.
+- **What takes long** has a thread of its own, `host.apart` or `host.thread`: `host.work` lends one of a pool that others wait for.
 - **A loop on a thread** has a way out, or Blood refuses it: `if win.WaitForSingleObject(s.wanted, win.INFINITE) != 0 { break }`.
 
 ### Callbacks on threads of Windows'
@@ -388,6 +410,7 @@ fn key(me: host.NodeCalls, n: host.Node, k: host.Key) -> bool needs { host.win.A
 - `host.its()` does what *a* node does, whoever made it: `host.its().inside(n)`.
 - `n.has(BELL)` tells whether a node is of this kind, and `BELL.state(n.calls())` is then its state. This is what `dynamic_cast` was.
 - `gone` is called when the node goes. What the state holds is let go by itself.
+- While `make` runs the node has no slot yet, and `n.keep()` refers to nothing. It does from the first `args` on, or after `VeinPutIn`.
 - For a kind of node instead of a component: `host.on_kind(host.K_SWITCH, { slot, parent => host.made(SWITCH) })`.
 
 **What it says of itself**, and what an Edit menu does with it, are further interfaces of the same object, before `done`. C++ then finds
@@ -530,7 +553,8 @@ fn letters(n: host.Node) -> u32 needs { host.win.All, std.Unsafe } {
 
 `host.C.VeinSpeaks(n)` tells whether it says anything. For `axAbout`, begin with `host.says()` and `host.C.VeinAboutNew()`, and read a text with
 `host.C.VeinAboutText(texts, host.ABOUT_NAME).rest()`. Words made in Blood are an object with `host.WordsCalls`, `win.like(t, host.C.VeinPlainWords())`; `axWords`
-answers `host.C.VeinWordsMake(calls)`, which is kept in the state and given to `VeinWordsFree` in `gone`.
+answers `host.C.VeinWordsMake(calls)`, which is kept in the state and given to `VeinWordsFree` in `gone`: it holds the object, and the two would
+never go. The methods of `WordsCalls` get no node, so the object keeps a `host.Ref` to it.
 
 ### `text::Typed`
 
