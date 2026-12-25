@@ -179,16 +179,15 @@ final class VeinTextSet {
         }
     }
     /** Every line this tall, with its letters in the middle, as Apple's hosts set a `line_height`. */
+    /** Every line `px` tall with the text's own letters in the middle, as on Apple; taller where views among the words need it. */
     static final class LineHeight implements LineHeightSpan {
-        final int px;
-        LineHeight(int px) { this.px = px; }
+        final int px, above;
+        LineHeight(int px, Paint.FontMetricsInt own) { this.px = px; above = Math.round((px - own.ascent - own.descent) / 2f); }
         @Override public void chooseHeight(CharSequence text, int start, int end, int spanstartv, int v, Paint.FontMetricsInt fm) {
-            int extra = px - (fm.descent - fm.ascent);
-            if (extra == 0) return;
-            int up = extra / 2;
-            fm.ascent -= up; fm.descent += extra - up;
-            fm.top = Math.min(fm.top, fm.ascent); fm.bottom = Math.max(fm.bottom, fm.descent);
-            if (extra < 0) { fm.top = fm.ascent; fm.bottom = fm.descent; }
+            int up = above, down = px - above;
+            if (text instanceof Spanned) for (Room r : ((Spanned) text).getSpans(start, end, Room.class)) { up = Math.max(up, r.low + r.h); down = Math.max(down, -r.low); }
+            fm.ascent = -up; fm.descent = down;
+            fm.top = fm.ascent; fm.bottom = fm.descent;
         }
     }
     /** A box behind letters, as tall as their font: `VeinText` draws it. */
@@ -364,7 +363,7 @@ final class VeinTextSet {
         int all = Spanned.SPAN_INCLUSIVE_INCLUSIVE;
         float scale = y == null ? 1 : y.scale;
         if (y != null) {
-            if (y.lineHeight > 0) w.text.setSpan(new LineHeight(Math.round(y.lineHeight * scale * l.density)), 0, n, all);
+            if (y.lineHeight > 0) w.text.setSpan(new LineHeight(Math.round(y.lineHeight * scale * l.density), w.paint.getFontMetricsInt()), 0, n, all);
             if (y.under > 0 && y.under < 6) { w.text.setSpan(new Rule(false, y.under, y.ruleL, y.ruleD, y.underW * scale * l.density, y.underGap * scale * l.density), 0, n, all); w.ruled = true; }
             if (y.through > 0 && y.through < 6) { w.text.setSpan(new Rule(true, y.through, y.ruleL, y.ruleD, 0, 0), 0, n, all); w.ruled = true; }
         }
