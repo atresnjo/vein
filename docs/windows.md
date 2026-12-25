@@ -72,7 +72,7 @@ Every `.cpp` in `host/win/*/` is compiled into the app. A file names the librari
 | `host/win/core/paint.blood` | what a window shows: which part is drawn again, and the sheets around visuals of other devices (`Painter` of `core.h` holds a window's; `flat_paint.cpp` has what it asks of the C++, and `Node`'s destructor) |
 | `host/win/core/window.blood` | windows, their title bar, places, full screen, panels, screens, the environment (`flat_window.cpp` has host.h's functions for windows and what Blood reads of a `Win`, a line each) |
 | `host/win/core/pointer.blood`, `focus.blood`, `keys.blood`, `scroll.blood` | the mouse, fingers and pens; focus and Tab; keys and shortcuts; scroll views and their bars (`flat_pointer.cpp`, `flat_focus.cpp` and `flat_scroll.cpp` have host.h's functions for them, a line each) |
-| `host/win/core/app.blood`, `work.blood`, `script.blood` | appearance, languages, the app's life (`flat_app.cpp` has host.h's functions for languages, a line each); `Cmds.work`; `VEIN_SCRIPT` and its verbs (`flat_script.cpp` has what it asks of the C++) |
+| `host/win/core/app.blood`, `work.blood`, `script.blood` | appearance, languages, the app's life (`flat_app.cpp` has host.h's functions for languages, a line each); `Cmds.work`; `VEIN_SCRIPT` and its verbs |
 | `host/win/core/monitor.blood`, `crash.cpp` | the performance monitor and its panel; what is left of an app that crashed |
 | `host/win/core/core.h` | what these files share. Other folders use `host.h` alone |
 | `host/win/text/` | In Blood: `layout.blood` sets, measures and draws every text, with `style.blood` and `cut.blood`; `text.blood` is the text node and what Blood asks while it lays out; `fonts.blood`; `edit.blood` with `editor.blood` and `bounds.blood` has the letters, selection, undo and keys of a text that is edited; `input.blood` is the store of input methods; `field.blood` fields and areas, their paragraphs `sheet.blood`; `select.blood` selecting text nobody types in; `acts.blood` the menu of texts; `spell.blood` misspelled words; `attached.blood` pictures among words. What C++ of other parts still uses: `field.h` (a node that is a `text::Acts`) |
@@ -247,7 +247,7 @@ or stack cookie) leaves nothing here, only in Windows' own error reports.
 
 **Scripts** (`VEIN_SCRIPT`) know the Mac's verbs: `type`, `key`, `focus`, `sel`, `click`, `pull`, `link`, `dark`, `ax`, `runs`, `clip`, `setclip`, `resetstats`,
 `stats`, `scrollbench`, `mark`, `unmark`, `markover`, `commit`, `predict`, and `finger` and `pen` (`finger down 1 100 200`, `finger move 1 100 120`, `finger up 1`: which one, and where in the first window), beside those that name an event. Keys and the mouse come as messages to the window. `cmd` is Ctrl. A field, an
-editor or the terminal is found and read through its `access::Words`. Not here: `do` and `calls`, which name what only a Mac has.
+editor or the terminal is found and read through its `WordsCalls`. Not here: `do` and `calls`, which name what only a Mac has.
 
 For Apple only, and to stay so: facets 150 (but for its flag that Escape asks first), 300, 521 and 523; `keyboard_bar`; notices from a server, the photo library, sensors,
 and what an iPhone's screen can do (`mobile.push*`, `mobile.pick`, `mobile.badge`, `mobile.turn` and others). The Mac answers those with
@@ -717,7 +717,7 @@ by the style of the window; a maximized window with a backdrop is without that s
 - `axAbout` says its role, name, value and states; what Blood says of the node counts before that. `axPress`, `axSet`, `axStep`,
   `axSelect` and `axExpand` do what the user asks for. All are asked again each time, so nothing has to be kept up to date.
 - Tabs, segments, days, links and menu items that are no nodes are *parts*, by numbers of their own: `axPieces`, `axPlace`.
-- What is edited, selected or read by letters, words and lines gives an `access::Words` from `axWords`: fields, editors, the
+- What is edited, selected or read by letters, words and lines gives its `WordsCalls` from `axWords`: fields, editors, the
   terminal. Without it a field has a name but no text. `text/text.blood` is an example.
 - It says what changes without Blood with the functions of `host.win.access`: `changed`, `words_changed`, `selection_changed`, `focus_moved`; and `highlighted` for the item of
   a menu that gets its keys through `hooks().key`, as the keyboard stays elsewhere then.
