@@ -71,7 +71,7 @@ Every `.cpp` in `host/win/*/` is compiled into the app. A file names the librari
 | `host/win/core/node.cpp`, `color.blood`, `draw.cpp` | boxes, their looks and hit testing; colors; devices and drawing the tree |
 | `host/win/core/paint.cpp` | what a window shows: which part is drawn again, and the sheets around visuals of other devices |
 | `host/win/core/window.cpp` | windows, their title bar, places, full screen, screens, the environment |
-| `host/win/core/pointer.cpp`, `focus.cpp`, `scroll.cpp` | the mouse; focus, keys and shortcuts; scroll views |
+| `host/win/core/pointer.cpp`, `focus.cpp`, `scroll.blood` | the mouse; focus, keys and shortcuts; scroll views and their bars (`flat_scroll.cpp` has host.h's functions for them, a line each) |
 | `host/win/core/app.cpp`, `work.blood`, `script.blood` | appearance, languages, the app's life; `Cmds.work`; `VEIN_SCRIPT` and its verbs (`flat_script.cpp` keeps those that parts add with `onVerb`) |
 | `host/win/core/monitor.blood`, `crash.cpp` | the performance monitor and its panel; what is left of an app that crashed |
 | `host/win/core/core.h` | what these files share. Other folders use `host.h` alone |

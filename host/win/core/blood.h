@@ -66,5 +66,16 @@ bool VeinCodeKept();
 
 /// What the app chose to wear: 0 as the system, 1 light, 2 dark.
 uint32_t VeinChosenDark();
+
+// ---- scroll.blood
+
+/// Looks again at what is under a pointer that rests, after things moved.
+void VeinRepick();
+/// What is asked for is what lies under a finger: thin bars do not count.
+bool VeinForFingers();
+/// Whether the pointer meets `n` at `p`, in its own points, its slop included.
+bool VeinNodeInside(Node *n, plain::Point p);
+/// Calls `f(data)`: a callback `void (*)(IUnknown *)` that C++ handed over with its state, kept as a number.
+void VeinRunHeld(uint64_t f, IUnknown *data);
 }
 }
