@@ -15,7 +15,7 @@ extern "C" plain::Reader VeinFailureWords(uint32_t error) { return lend(sys::fai
 extern "C" plain::Reader VeinReadFile(const char *path, uint64_t n, bool *there) {
     auto all = sys::readFile(wide({path, n}));
     *there = all.has_value();
-    return lend(all.value_or(""));
+    return lend(all ? std::move(*all) : std::string());
 }
 extern "C" bool VeinWriteFile(const char *path, uint64_t n, const char *bytes, uint64_t size) { return sys::writeFile(wide({path, n}), {bytes, size}); }
 extern "C" void VeinDisk(void (*f)(uint64_t), uint64_t data) { sys::disk().run([=] { f(data); }); }
