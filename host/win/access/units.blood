@@ -1,0 +1,309 @@
+/// Text as UI Automation reads it, without Windows: where its units begin and end, how the two ends of a range move by
+/// them, finding words in a range, and how a range somebody holds moves along when the text is edited. Places are
+/// UTF-16 units; the COM objects of range.cpp keep two of them and ask these each time.
+namespace host.win.access
+
+/// A stretch of text, in UTF-16 units.
+@derive(Copy, Eq) pub struct Span { pub at: u32 = 0, pub len: u32 = 0 }
+/// Where it ends, as far as a place goes.
+pub fn Span.end(s: Span) -> u32 { std.num.min(s.at.to_u64() + s.len.to_u64(), 0xFFFF_FFFFu64).to_u32() }
+
+/// The two ends of a range, `from` never after `to`.
+@derive(Copy, Eq) pub struct Ends { pub from: u32 = 0, pub to: u32 = 0 }
+
+/// One end of a range: `TextPatternRangeEndpoint`.
+@derive(Copy, Eq) pub enum Endpoint { Start, End }
+
+/// UI Automation's units, in the order of `TextUnit`.
+@derive(Copy, Eq) pub enum Unit { Character, Format, Word, Line, Paragraph, Page, Document }
+
+/// The unit of a `TextUnit`; one Windows does not know is the whole document.
+pub fn unit_of(n: i32) -> Unit {
+    if n == 0 { .Character } else if n == 1 { .Format } else if n == 2 { .Word } else if n == 3 { .Line }
+    else if n == 4 { .Paragraph } else if n == 5 { .Page } else { .Document }
+}
+
+/// What range.cpp asks of an element's `access::Words`.
+pub trait Words {
+    /// How long it is.
+    fn length(w: Self) -> u32
+    /// The text of a range that lies inside, as it is, also when it is a secret.
+    fn slice(w: Self, at: u32, len: u32) -> Vec<u16>
+    /// The line on the screen that a place is on, with the break at its end.
+    fn line(w: Self, at: u32) -> Span
+    /// How far the look at a place goes on: `Words::type`.
+    fn look(w: Self, at: u32) -> Span
+    /// Its letters are never told.
+    fn secret(w: Self) -> bool
+}
+
+/// What stands for each letter of a secret.
+pub const DOT: u16 = 0x25CF
+const NEWLINE: u16 = 0x0A
+/// How much of the text is looked through at once for a line break.
+const STEP: u32 = 1024
+
+/// Text as UI Automation reads it: a secret as dots, the range cut to what is there.
+pub fn text_of<W: Words>(w: W, s: Span) -> Vec<u16> {
+    let length = Words.length(w)
+    let at = std.num.min(s.at, length)
+    let len = std.num.min(s.len, length - at)
+    if Words.secret(w) {
+        let dots: Vec<u16> = []
+        for _ in 0..len { dots.push(DOT) }
+        return dots
+    }
+    if len == 0 { [] } else { Words.slice(w, at, len) }
+}
+
+/// A space between words; a line break is none.
+priv fn is_blank(c: u16) -> bool {
+    if c == NEWLINE { return false }
+    (c >= 0x09 && c <= 0x0D) || c == 0x20 || c == 0x85 || c == 0xA0 || c == 0x1680 || (c >= 0x2000 && c <= 0x200A) || c == 0x2028 || c == 0x2029
+        || c == 0x202F || c == 0x205F || c == 0x3000
+}
+
+priv fn clamped(n: u64, least: u32, most: u32) -> u32 { std.num.clamp(n, least.to_u64(), most.to_u64()).to_u32() }
+
+// Where units begin. `stop(s, i, forward, words)` is the next break of letters (or of words) in `s` after place `i`, or
+// the one before it, as ICU's break iterators find them: `following` and `preceding`, None for `UBRK_DONE`.
+
+/// The place where a letter or a word begins after (or before) `at`, looking at more of the text around it until it
+/// knows. The spaces after a word are a part of it.
+priv fn broken<W: Words>(w: W, words: bool, at: u32, forward: bool, stop: ([u16], u32, bool, bool) -> Option<u32>) -> u32 {
+    let end = Words.length(w)
+    if Words.secret(w) { return if words { if forward { end } else { 0 } } else if forward { at + 1 } else { at - 1 } }
+    loop (around: u64 = 256) {
+        let from = at.to_u64() - std.num.min(at.to_u64(), around)
+        let to = std.num.min((end - at).to_u64(), around) + at.to_u64()
+        let s = Words.slice(w, from.to_u32(), (to - from).to_u32())
+        let size = s.len()
+        let i = loop (i: Option<u32> = .Some(at - from.to_u32())) {
+            let .Some(k) = i else { break i }
+            let next = stop(s.view_of(), k, forward, words)
+            let blank = if next is .Some(n) { words && n > 0 && n.to_u64() < size && is_blank(s[n.to_u64()]) } else { false }
+            if !blank { break next }
+            continue(next)
+        }
+        if i is .Some(k) {
+            if (forward && k.to_u64() < size) || (!forward && k > 0) { return from.to_u32() + k }
+        }
+        if forward && to == end.to_u64() { return end }
+        if !forward && from == 0 { return 0 }
+        continue(around * 4)
+    }
+}
+
+/// The first place a unit begins after `at`; the end when there is none.
+pub fn next_of<W: Words>(w: W, unit: Unit, at: u32, stop: ([u16], u32, bool, bool) -> Option<u32>) -> u32 {
+    let end = Words.length(w)
+    if at >= end { return end }
+    match unit {
+        .Character => broken(w, false, at, true, stop),
+        .Word => broken(w, true, at, true, stop),
+        .Format => clamped(Words.look(w, at).end().to_u64(), at + 1, end),
+        .Line => clamped(Words.line(w, at).end().to_u64(), at + 1, end),
+        .Paragraph => {
+            loop (from: u32 = at) {
+                if from >= end { break end }
+                let s = text_of(w, Span { at: from, len: std.num.min(STEP, end - from) })
+                for i in 0..s.len() { if s[i] == NEWLINE { return from + i.to_u32() + 1 } }
+                continue(std.num.min(from.to_u64() + STEP.to_u64(), end.to_u64()).to_u32())
+            }
+        },
+        .Page | .Document => end,
+    }
+}
+
+/// The last place a unit begins before `at`.
+pub fn previous_of<W: Words>(w: W, unit: Unit, place: u32, stop: ([u16], u32, bool, bool) -> Option<u32>) -> u32 {
+    let at = std.num.min(place, Words.length(w))
+    if at == 0 { return 0 }
+    match unit {
+        .Character => broken(w, false, at, false, stop),
+        .Word => broken(w, true, at, false, stop),
+        .Format => std.num.min(Words.look(w, at - 1).at, at - 1),
+        .Line => {
+            let start = Words.line(w, at).at
+            if start < at { start } else { std.num.min(Words.line(w, at - 1).at, at - 1) }
+        },
+        .Paragraph => {
+            // A line break just before `at` ends the paragraph before.
+            loop (to: u32 = at - 1) {
+                if to == 0 { break 0 }
+                let from = to - std.num.min(to, STEP)
+                let s = text_of(w, Span { at: from, len: to - from })
+                let i = s.len()
+                while i > 0 { i -= 1; if s[i] == NEWLINE { return from + i.to_u32() + 1 } }
+                continue(from)
+            }
+        },
+        .Page | .Document => 0,
+    }
+}
+
+/// Whether there is an empty unit at the very end: after the last line break, an empty line.
+pub fn empty_last<W: Words>(w: W, unit: Unit) -> bool {
+    let end = Words.length(w)
+    if end == 0 || unit == .Document || unit == .Page || unit == .Format { return false }
+    let last = text_of(w, Span { at: end - 1, len: 1 })
+    last.len() == 1 && last[0] == NEWLINE
+}
+
+/// The beginning of the unit `at` is in. Anywhere but after the last line break the end is in the last unit, though
+/// no letter is there.
+pub fn start_of<W: Words>(w: W, unit: Unit, at: u32, stop: ([u16], u32, bool, bool) -> Option<u32>) -> u32 {
+    let end = Words.length(w)
+    if at >= end { return if unit == .Character || empty_last(w, unit) { end } else { previous_of(w, unit, end, stop) } }
+    previous_of(w, unit, next_of(w, unit, at, stop), stop)
+}
+
+// Ranges. Each takes the ends as the COM object keeps them and gives the ends it keeps from then on.
+
+/// Both ends within the text.
+pub fn Ends.within(r: Ends, length: u32) -> Ends {
+    let to = std.num.min(r.to, length)
+    Ends { from: std.num.min(r.from, to), to }
+}
+
+/// Puts one end at `at`; the other goes along when it would be on the wrong side.
+pub fn Ends.put(r: Ends, which: Endpoint, at: u32) -> Ends {
+    match which {
+        .Start => Ends { from: at, to: std.num.max(r.to, at) },
+        .End => Ends { from: std.num.min(r.from, at), to: at },
+    }
+}
+
+/// One end of it.
+pub fn Ends.at(r: Ends, which: Endpoint) -> u32 { match which { .Start => r.from, .End => r.to } }
+
+/// How far one end of a range is after one of another of the same text: `CompareEndpoints`.
+pub fn compare_ends(a: Ends, mine: Endpoint, b: Ends, its: Endpoint) -> i32 {
+    let d = a.at(mine).to_i64() - b.at(its).to_i64()
+    std.num.clamp(d, -2147483648i64, 2147483647i64).to_i32()
+}
+
+/// The whole unit the range begins in: `ExpandToEnclosingUnit`.
+pub fn expand<W: Words>(w: W, unit: Unit, r: Ends, stop: ([u16], u32, bool, bool) -> Option<u32>) -> Ends {
+    let from = start_of(w, unit, r.within(Words.length(w)).from, stop)
+    Ends { from, to: next_of(w, unit, from, stop) }
+}
+
+/// A range after a move, and by how many units it moved.
+@derive(Copy, Eq) pub struct Moved { pub ends: Ends, pub by: i32 }
+
+/// Moves a range by `count` units, forward or back: `Move`. It then covers the unit it is at; an empty one stays a
+/// place. What is read never ends behind the last unit; a mere place can.
+pub fn move_by<W: Words>(w: W, unit: Unit, held: Ends, count: i32, stop: ([u16], u32, bool, bool) -> Option<u32>) -> Moved {
+    let end = Words.length(w)
+    let r = held.within(end)
+    let empty = r.from == r.to
+    let from = if empty { r.from } else { start_of(w, unit, r.from, stop) }
+    let last = empty_last(w, unit)
+    let by: i32 = 0
+    while by < count {
+        let next = next_of(w, unit, from, stop)
+        if next == from || (next == end && !empty && !last) { break }
+        from = next
+        by += 1
+    }
+    while by > count && from > 0 {
+        from = previous_of(w, unit, from, stop)
+        by -= 1
+    }
+    Moved { ends: Ends { from, to: if empty { from } else { next_of(w, unit, from, stop) } }, by }
+}
+
+/// Moves one end by `count` units: `MoveEndpointByUnit`.
+pub fn move_end<W: Words>(w: W, unit: Unit, held: Ends, which: Endpoint, count: i32, stop: ([u16], u32, bool, bool) -> Option<u32>) -> Moved {
+    let end = Words.length(w)
+    let r = held.within(end)
+    let at = r.at(which)
+    let by: i32 = 0
+    while by < count && at < end { at = next_of(w, unit, at, stop); by += 1 }
+    while by > count && at > 0 { at = previous_of(w, unit, at, stop); by -= 1 }
+    Moved { ends: r.put(which, at), by }
+}
+
+/// The text of a range, at most `most` units of it, all for -1: `GetText`. None for a `most` below -1.
+pub fn text_in<W: Words>(w: W, held: Ends, most: i32) -> Option<Vec<u16>> {
+    if most < -1 { return .None }
+    let r = held.within(Words.length(w))
+    let len = if most < 0 { r.to - r.from } else { std.num.min(r.to - r.from, most.to_u32()) }
+    .Some(text_of(w, Span { at: r.from, len }))
+}
+
+/// Where `what` is in a range, the first or the last time: `FindText`. `fold` makes a unit what it is compared as:
+/// its capital for a search in any case, itself else. A secret is never searched; an empty `what` is the caller's error.
+pub fn find<W: Words>(w: W, held: Ends, what: [u16], backward: bool, fold: u16 -> u16) -> Option<Ends> {
+    if Words.secret(w) || what.is_empty() { return .None }
+    let r = held.within(Words.length(w))
+    let s = text_of(w, Span { at: r.from, len: r.to - r.from })
+    if s.len() < what.len() { return .None }
+    let last = s.len() - what.len()
+    for k in 0..=last {
+        let i = if backward { last - k } else { k }
+        let same = for j in 0..what.len() { if fold(s[i + j]) != fold(what[j]) { break false } } else { true }
+        if same { return .Some(Ends { from: r.from + i.to_u32(), to: r.from + (i + what.len()).to_u32() }) }
+    }
+    .None
+}
+
+/// Each stretch of one look in a range, at most 4000, for `FindAttribute` and `GetAttributeValue`. A mere place has
+/// the look of what is there, at the end that of the last letter.
+pub fn stretches<W: Words>(w: W, held: Ends) -> Vec<Span> {
+    let length = Words.length(w)
+    let r = held.within(length)
+    let at = if r.from == r.to && r.from > 0 && r.from == length { r.from - 1 } else { r.from }
+    let end = std.num.max(r.to, at + 1)
+    let all: Vec<Span> = []
+    while all.len() < 4000 && at < end {
+        let next = if at < length { std.num.max(Words.look(w, at).end(), at + 1) } else { end }
+        all.push(Span { at, len: std.num.min(next, end) - at })
+        at = next
+    }
+    all
+}
+
+/// Where the caret stands on its line: `CaretPosition`.
+@derive(Copy, Eq) pub enum CaretPlace { Unknown, EndOfLine, BeginningOfLine }
+
+pub fn caret_place<W: Words>(w: W, caret: u32) -> CaretPlace {
+    let line = Words.line(w, caret)
+    if caret == line.at { return .BeginningOfLine }
+    let next = text_of(w, Span { at: caret, len: 1 })
+    let breaks = next.len() == 1 && next[0] == NEWLINE
+    if caret == line.end() || (caret.to_u64() + 1 == line.end().to_u64() && breaks) { .EndOfLine } else { .Unknown }
+}
+
+/// Which end of the selection the caret is at: `SelectionActiveEnd`.
+@derive(Copy, Eq) pub enum ActiveEnd { None, Start, End }
+
+pub fn active_end(selection: Span, caret: u32) -> ActiveEnd {
+    if selection.len == 0 { .None } else if caret == selection.at { .Start } else { .End }
+}
+
+// Ranges that move along with edits.
+
+/// A longer text is not compared at each key: there the ranges stay where they are.
+pub const FOLLOWED: u32 = 1 << 18
+
+/// Whether the ranges of a text are followed when it changes, as a range is made of it.
+pub fn followed(edits: bool, secret: bool, length: u32) -> bool { edits && !secret && length <= FOLLOWED }
+/// Whether they still are once it changed: else they are let go.
+pub fn still_followed(secret: bool, length: u32) -> bool { !secret && length <= FOLLOWED }
+
+/// The change that turned the text a range was held in (`was`) into `now`, the caret standing at `caret` of `now`:
+/// what follows the caret is likelier to have stayed, so the caret is first taken back into `was` (at the end it is
+/// the old end, elsewhere the same place).
+pub fn change_between(was: [u16], now: [u16], caret: u32) -> host.win.text.editor.Change {
+    let back = host.win.text.editor.Change { at: 0, length: now.len().to_u32(), with: was.to_vec() }
+    host.win.text.editor.difference(was, now, host.win.text.editor.shifted(caret, back))
+}
+
+/// Where a range is once the change is made. What is put at its end is not in it.
+pub fn Ends.moved(r: Ends, c: host.win.text.editor.Change) -> Ends {
+    let end = if c.length == 0 && r.to == c.at { r.to } else { host.win.text.editor.shifted(r.to, c) }
+    let from = host.win.text.editor.shifted(r.from, c)
+    Ends { from, to: std.num.max(from, end) }
+}
