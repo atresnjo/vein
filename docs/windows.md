@@ -350,9 +350,8 @@ What other parts build on, in Blood:
   `made`, `of_bytes`, `at`, `size`, `bytes`; `decoded` a file, `drawn` draws anything, `of_image` draws an image, `png` a file of it.
   Its memory is its own: what there is no memory for is none, and never ends the app. **The alpha of drag images**: pixels are
   premultiplied everywhere but in the `HBITMAP` of `bits.hbitmap`, since `IDragSourceHelper` multiplies by itself.
-- **Symbols**: `pics::drawSymbol` in `picture/picture.h`, and `hasSymbol`. `size` is that of the letters beside it; the symbol's square is
-  1.3 times as large (`symbolSize`). Pass `mirrored` for right to left: only those that point along the text turn around. Blood calls
-  `host.win.picture.symbol.draw` and `host.win.picture.symbol_shapes.has` itself.
+- **Symbols**: `host.win.picture.symbol.draw`, and `symbol.has`. `size` is that of the letters beside it; the symbol's square is
+  1.3 times as large (`symbol.size`). Pass `mirrored` for right to left: only those that point along the text turn around.
 
 **Symbols** have SF Symbols' names. `symbol_names.blood` has about 1300 of them: a sign of Segoe Fluent Icons, or a path of Fluent UI
 System Icons (`symbol_paths.blood`) where Segoe has none, or where a filled one and its outline would not match. Names it does not have
