@@ -13,8 +13,8 @@ HeldPixels *VeinEaselPaint(uint32_t w, uint32_t h, void (*draw)(ID2D1DeviceConte
     pics::Easel e;
     return e ? held(e.paint(w, h, [&] { draw(e.dc, e.device, e.factory, state); })) : nullptr;
 }
-HeldPixels *VeinPixelsRead(const char *base64, uint64_t length) {
-    const std::string bytes = pics::unbase64({base64, size_t(length)});
+HeldPixels *VeinPixelsRead(const uint8_t *file, uint64_t length) {
+    const std::string_view bytes(reinterpret_cast<const char *>(file), size_t(length));
     std::string why;
     const auto head = pics::headOf(bytes, why);
     if (!head || !head->w || !head->h) return nullptr;

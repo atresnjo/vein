@@ -1,0 +1,15 @@
+// The C++ side of blood.h.
+#include "blood.h"
+#include "desktop.h"
+
+namespace vein {
+
+// taskbar
+extern "C" HICON VeinIconDrawn(int32_t side, void (*draw)(Draw *, IUnknown *), IUnknown *data) {
+    return desk::iconDrawn(side, [&](Draw &d) { draw(&d, data); });
+}
+extern "C" void VeinLettersIn(Draw *d, const char *text, uint64_t n, const Rect *box, float size, const D2D1_COLOR_F *ink) {
+    desk::lettersIn(*d, wide({text, n}), *box, size, *ink);
+}
+
+}
