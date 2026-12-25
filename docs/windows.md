@@ -78,17 +78,17 @@ Every `.cpp` in `host/win/*/` is compiled into the app. A file names the librari
 | `host/win/text/` | `layout.h`: setting a text in its room, measuring and drawing it; text nodes; fonts. `edit.h`: letters, selection, undo and keys of a text that is edited, without a look; `sheet.h`: such a text as it is set, a paragraph at a time; `input.h`: input methods; `field.h`: fields and areas, their menu, who Edit > Copy is for; `select.h`: selecting text nobody types in; `spell.h`: misspelled words |
 | `host/win/overlay/` | `menu.h`: the host's own menus, for every part that opens one; `overlay.h`: what floats above a window; `words.h`: Windows' words for menus and keys |
 | `host/win/system/` | `system.h`: outcomes, file work off the main thread, states and mail, files and their places, one part for each thing that shows; `http.h`: requests, for every part that loads something; `dialogs.h`: the color and font panels, sharing and printing, for controls and menus |
-| `host/win/picture/` | `picture.h`: pictures by where they come from, pixels to files and back, drawing into a picture, symbols. `web.cpp`, `load.cpp`: downloads and what is kept; `decode.cpp`, `svg*.cpp`, `hash.cpp`: files to pixels; `image.cpp`: the component; `symbol*.cpp`: symbols |
-| `host/win/draw/` | `draw.h`: paths, pens, gradients, recordings of what a node draws, words; `canvas.cpp`, `pictures.cpp`, `glyph.cpp`: canvases; `looks.h`: what decorates a box; `filter.cpp`: filters and backdrops; `hlsl.h`, `shader.h`: the apps' shaders; `effect.h`: shaders over nodes, windows, and what comes and goes; `plot.cpp`: charts; `shade.cpp`: the fields of color pickers |
+| `host/win/picture/` | `picture.h`: pictures by where they come from, pixels to files and back, drawing into a picture, symbols. `web.cpp`, `load.cpp`: downloads and what is kept; `decode.cpp`, `svg*.cpp`, `hash.blood`: files to pixels; `image.cpp`: the component; `symbol*.cpp`: symbols |
+| `host/win/draw/` | `draw.h`: paths, pens, gradients, recordings of what a node draws, words; `canvas.cpp`, `pictures.cpp`, `glyph.cpp`: canvases; `looks.h`: what decorates a box; `filter.cpp`: filters and backdrops; `hlsl.h`, `shader.h`: the apps' shaders; `effect.h`: shaders over nodes, windows, and what comes and goes; `plot.cpp`: charts; `shade.blood`: the fields of color pickers |
 | `host/win/desktop/` | `desktop.h`: the app among others: one copy, the taskbar, the notification area, the registry, icons |
 | `host/win/drop/` | `clipboard.h`: the clipboard and what a drag carries, in every format; `drag.h`: drops, and dragging out |
 | `host/win/media/` | `media.h`: media views by their key, addresses, what the user allows, pictures loaded in the background; `sound.blood`: short sounds and the voice; `mobile.blood`: "not supported"; `use/`: web, video, map, camera, recorder, dictation, the place |
 | `host/win/motion/` | `motion.h`: curves, springs, a number on its way (`clock.blood`), exits, scroll views by their id, drags that are followed |
 | `host/win/controls/` | `control.h`: Windows 11's look (colors, shapes, words, glyphs) and the control others are made from, for every part that draws one; `button.h`: buttons, and menus at a control; `flyout.h`: a panel beside a control; `entry.h`: a line that is typed in, inside a control; `fields.h`, `segments.h`: the search field and the segments |
 | `host/win/nav/` | `nav.h`: what pages, tabs and columns share, and the changes of pages another part draws; `stack.cpp`, `tabs.cpp`, `split.cpp`, `toolbar.cpp` |
-| `host/win/term/` | `launch.h`: starting programs that end with the app; `process.cpp`: what they write and read; `rows.h`: a terminal's rows and how they are drawn; `term.cpp`: the terminal |
-| `host/win/code/` | The code editor: `sheet.h`, its text, rows and places; `laid.cpp`, the letters of a row; `ink.cpp`, drawing; `code.cpp`, the node. `diff.cpp`: selecting in a diff view |
-| `host/win/rich/` | The rich text editor: `story.h`, its text, read paragraph by paragraph and set only where it changed, and where everything in it is; `draw.cpp`, drawing it; `editor.cpp`, the node and its conversation with the document; `hands.cpp`, keys, the pointer, the menu; `board.cpp`, copying, pasting, RTF; `reads.cpp`, assistive technology |
+| `host/win/term/` | `launch.blood`, `launch_win.blood`: what is started and how, in a job that ends with the app; `process_win.blood`: the threads of programs, with `process_run.blood`, which says what each does next, and `process_pipe.blood`; `term.blood`: what the terminal shows and does, with `rows.blood`, `keys.blood` and `compose.blood`, all without a call to Windows; `term_win.blood`: its node; `rows_win.blood`: how its rows are drawn |
+| `host/win/code/` | The code editor, in Blood. Without Windows: `mirror.blood`, the text; `laid.blood`, the letters of a row; `sheet.blood`, rows and places; `ink.blood`, what is drawn; `code.blood`, keys, the pointer and what is told; `typing.blood`, input methods; `words.blood`, assistive technology; `diff.blood`, selecting in a diff view. With it: `code_win.blood`, the node, and `laid_win`, `ink_win`, `words_win` and `diff_win` for the others. `kept.blood`: what a node remembers when it has lists. `flat.cpp`: what the C++ around it gives to Blood |
+| `host/win/rich/` | The rich text editor, in Blood: `story.blood`, its text, read paragraph by paragraph and set only where it changed, and where everything in it is; `story_win.blood` and `draw_win.blood`, setting it with DirectWrite and drawing it; `editor.blood`, `hands.blood`, `reads.blood`, `board.blood`, what the document says and hears, keys and the pointer, assistive technology, copying, pasting and RTF, none of which knows Windows; `node.blood` with `node_talk.blood`, `node_hands.blood`, `node_reads.blood` and `board_win.blood`, the same asked of Windows. `blood.h`: what it needs of parts that are C++ still |
 | `host/win/touch/` | `finger.cpp`: what a finger or a pen is for; `slide.cpp`: scroll views under it; `roll.blood`: what scrolls itself; `zoom.blood`, `swipe.cpp`, `lift.cpp`, `refresh.blood`: two fingers, and what a list does with one; `blood.h`, `flat.cpp`: what their Blood uses of the C++ beside it. Nothing for other parts: what they need is in `host.h` |
 | `host/win/core/dev.cpp` | only with `--dev`: the line to the Mac of `vein dev`, taking new code, and the bar that shows errors |
 | `host/win/update/` | `update.h`: whose signature a program has; `update.cpp`: feeds, downloads and installing; `swap.h`: putting a new version in the place of the old, for the app and its installer; `setup.cpp`: installing and removing; `words.h`: the installer's words |
@@ -585,7 +585,7 @@ Written, and tried as [State](#state) says. How each is made:
   views share one folder of data, `WebView2` in the app's. With `decide` a page is stopped and asked about before it goes anywhere;
   a form that is sent and pages in frames wait at their request instead, as they could not be sent again.
 - **`video`, `audio`**: Media Foundation's engine, whose pictures are drawn with the rest. Its controls, the floating window and
-  the full screen are drawn in `video.cpp`, the last two in panels.
+  the full screen are drawn in `video_screen.blood`, the last two in panels.
 - **`camera`**: Media Foundation. A photo is a picture of the running video, up to 1920 by 1080. Codes are read by Windows' own scanner
   in software (`PointOfService`), which knows QR, EAN, UPC, Code 128, Code 39 and ITF; the others are logged as missing.
 - **`map`**: Windows has no map for programs, so tiles are drawn here. They come from OpenStreetMap, whose
@@ -722,7 +722,7 @@ a table). Written, and tried as [State](#state) says.
 
 The document is Blood's. Letters typed within a paragraph go in at once and are told with a number; until the document has counted it, what
 it says of the text is not looked at. What goes over the end of a paragraph, a picture, a table or a rule is asked of the document as a key
-or an edit, and shows with its answer. Each paragraph is a `text::Page` of its own, and one that stayed as it was is not set again.
+or an edit, and shows with its answer. Each paragraph has a layout of its own, and one that stayed as it was is not set again.
 
 HTML that is pasted goes to the document as it came, which takes text, marks and links out of it, as on the Mac: nothing in it is run or
 loaded here. RTF is read by a small reader of our own, and only when there is no HTML: letters, marks, paragraphs and web links.
@@ -741,8 +741,8 @@ What other parts need to know:
 
 - A node that keeps views of Blood's among its own content gives them a node of its own as `inside()`, and moves them there itself:
   `rich_node` takes only its size from Blood. A press on one is not the editor's, which asks `under` whether it was meant.
-- What a node tells Blood from `press` or `focus` has to wait until the core is done with it, for the app may take the node away: `RichEditor::say`
-  posts it then, and keeps the order of all that is told.
+- What a node tells Blood from `press` or `focus` has to wait until the core is done with it, for the app may take the node away: `say` in
+  `node_talk.blood` posts it then, and keeps the order of all that is told.
 
 ### 17. Code editor and differences
 
@@ -786,7 +786,10 @@ events 6700 to 6708 and its keys as [the Blood side](windows-blood.md) says.
   the whole app. Only what a service of Windows starts for a program (a scheduled task, an app of the Store) is not in it.
 - **Being asked to end** needs a console on Windows, so a program on pipes gets one nobody sees. Through it come Ctrl+C and Ctrl+Break,
   and its end tells the program to end too. After a quarter of a second the job ends what is left.
-- **`launch.h`** starts any program that way: `launch` with a `Command`, and `open` for pipes that are read and written without waiting.
+- **`launch_win.blood`** starts any program that way: `start` with a `Command`, in a job from `new_job`; `pipe` is for pipes that are read and written
+  without waiting, by `process_pipe.blood`.
+- **A thread waits for one program**, runs Blood, and knows nothing of the main thread but its orders: `Run` (`process_run.blood`) hears what happened and
+  says what to do, without a call to Windows, so it is tested on a Mac.
 - **The terminal's selection is Blood's**, for it goes into lines the host does not have. So it is a `text::Acts`, for menus, and no
   `text::Selectable`: it does not join the selection of the texts around it, on the Mac neither.
 - **Its cells are whole pixels wide**, so the same size may have another number of columns on a screen of another scale.

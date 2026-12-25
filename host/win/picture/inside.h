@@ -2,6 +2,8 @@
 #pragma once
 #include "picture.h"
 #include "../system/system.h"
+#include "../blood.h"
+#include <cstring>
 #include <algorithm>
 #include <cmath>
 #include <unordered_map>
@@ -70,12 +72,23 @@ void stopFetch(uint64_t fetch);
 /// Forgets every download on the disk, then runs `done`.
 void clearDisk(std::function<void()> done);
 
-// ---- hash.cpp
+// ---- hash.blood
 
+// Its pixels into `out`, and its width and height, 0 for none.
+extern "C" uint64_t VeinThumbHash(const char *text, uint64_t length, OutText *out);
+extern "C" uint64_t VeinBlurHash(const char *text, uint64_t length, OutText *out);
+extern "C" void VeinUnbase64(const char *text, uint64_t length, OutText *out);
+inline PixelsRef fromHash(uint64_t size, const std::string &bits) {
+    if (!size) return nullptr;
+    auto p = std::make_shared<Pixels>(uint32_t(size >> 32), uint32_t(size));
+    if (!p->bits || bits.size() != p->size()) return nullptr;
+    std::memcpy(p->bits.get(), bits.data(), bits.size());
+    return p;
+}
 /// The picture of a ThumbHash or BlurHash, null for what is none. Any thread.
-PixelsRef thumbHash(std::string_view base64);
-PixelsRef blurHash(std::string_view hash);
-std::string unbase64(std::string_view text);
+inline PixelsRef thumbHash(std::string_view base64) { std::string b; const uint64_t n = VeinThumbHash(base64.data(), base64.size(), out(b)); return fromHash(n, b); }
+inline PixelsRef blurHash(std::string_view hash) { std::string b; const uint64_t n = VeinBlurHash(hash.data(), hash.size(), out(b)); return fromHash(n, b); }
+inline std::string unbase64(std::string_view text) { std::string b; VeinUnbase64(text.data(), text.size(), out(b)); return b; }
 
 // ---- load.cpp
 

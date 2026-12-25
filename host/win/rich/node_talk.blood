@@ -1,0 +1,303 @@
+/// The editor and the document: what is told, what the document says, and what changes the text. Letters typed within a paragraph go in at
+/// once and are told with a number, and until the document has counted that number, what it says of the text is not looked at.
+namespace host.win.rich.node
+
+// ---- Telling the document
+
+/// While it is hushed, what is told waits until the caller is done with the node: the app may take the editor away for it.
+fn hush(n: host.Node) needs { host.win.All, std.Unsafe } { turn(n, { mut d => d.voice.quiet += 1 }) }
+fn unhush(me: host.Ref) needs { host.win.All, std.Unsafe } { let n = me.get(); if !n.empty() { turn(n, { mut d => d.voice.quiet -= 1 }) } }
+
+@derive(Copy) struct Said { node: host.Ref, code: u32, b: f32, body: win.Text }
+/// The app may take the editor away for it.
+fn say(n: host.Node, code: u32, b: f32, body: [u8]) needs { host.win.All, std.Unsafe } {
+    match turn(n, { mut d => d.voice.when() }) {
+        .Never => {}
+        .Now => n.emit(code, b, body)
+        .Later => host.later(Said { node: n.keep(), code, b, body: win.kept_bytes(body) }, { s => said(s) })
+    }
+}
+fn said(s: Said) needs { host.win.All, std.Unsafe } {
+    let n = s.node.get()
+    if !n.empty() && turn(n, { mut d => d.voice.turn() }) { n.emit(s.code, s.b, s.body.bytes()) }
+}
+/// Tells it once the document knows of all that was typed. False when the app took the editor away for that.
+fn tell(n: host.Node, code: u32, b: f32, what: (mut Doc) -> std.bytes.Bytes) -> bool needs { host.win.All, std.Unsafe } {
+    let me = n.keep()
+    flush(n)
+    if !there(me) { return false }
+    let body = turn(n, what)
+    say(n, code, b, body)
+    there(me)
+}
+fn tell_edit(n: host.Node, at: u32, length: u32, with: [u16], own: bool) needs { host.win.All, std.Unsafe } {
+    let count = EDITS.get()
+    let body = turn(n, { mut d => let c = d.chosen(); d.talk.edit(mut count, at, length, with, if own { .Some(c) } else { .None }) })
+    EDITS.set(count)
+    say(n, host.win.rich.editor.EDIT, 0.0, body)
+}
+fn tell_key(n: host.Node, name: str) -> bool needs { host.win.All, std.Unsafe } { tell(n, host.win.rich.editor.KEY, 0.0, { mut d => d.talk.key(d.chosen(), name) }) }
+fn tell_at(n: host.Node, code: u32, at: u32) -> bool needs { host.win.All, std.Unsafe } { tell(n, code, 0.0, { mut d => d.talk.at(at) }) }
+fn tell_copy(n: host.Node, cut: bool) -> bool needs { host.win.All, std.Unsafe } {
+    tell(n, host.win.rich.editor.COPY, if cut && !read_only(n) { 1.0 } else { 0.0 }, { mut d => d.talk.head_with(d.chosen()) })
+}
+fn tell_selection(n: host.Node) needs { host.win.All, std.Unsafe } {
+    let body = turn(n, { mut d =>
+        let c = d.chosen()
+        let box = d.s.box_in(c.from(), c.to())
+        d.talk.select(c, d.look, box)
+    })
+    say(n, host.win.rich.editor.SELECT, 0.0, body)
+}
+/// What was typed and not told yet.
+fn flush(n: host.Node) needs { host.win.All, std.Unsafe } {
+    match turn(n, { mut d => let c = d.chosen(); d.talk.flush(d.ed.value()[..], c) }) {
+        .Nothing => {}
+        .Same => moved_now(n)
+        .Typed(c) => tell_edit(n, c.at, c.length, c.with, true)
+    }
+}
+/// The selection, where it is another than the document knows of.
+fn moved_now(n: host.Node) needs { host.win.All, std.Unsafe } { if see(n, { d => d.talk.news(d.chosen()) }) { tell_selection(n) } }
+fn moved_soon(n: host.Node) needs { host.win.All, std.Unsafe } {
+    if !turn(n, { mut d => std.mem.replace(mut d.asked, true) }) { host.later(n.keep(), { r => moved_later(r) }) }
+}
+fn moved_later(r: host.Ref) needs { host.win.All, std.Unsafe } {
+    let n = r.get()
+    if n.empty() { return }
+    turn(n, { mut d => d.asked = false })
+    moved_now(n)
+}
+
+// ---- What the document says
+
+fn args(me: host.NodeCalls, n: host.Node, r: host.Reader) needs { host.win.All, std.Unsafe } {
+    if !turn(n, { mut d => std.mem.replace(mut d.dressed, true) }) {
+        RICH.edit(me, { mut r => r.node = n.keep() })
+        host.C.VeinDropTakes(n, RICH.as(me))
+    }
+    set(n, r.bytes())
+}
+fn set(n: host.Node, bytes: [u8]) needs { host.win.All, std.Unsafe } {
+    let me = n.keep()
+    let typing = it(n).typing
+    let r = host.win.term.bytes.reader(bytes)
+    let now = host.win.rich.editor.read(mut r)
+    if now.look.has(host.win.rich.story.READ_ONLY) && !read_only(n) {
+        // What is being composed ends while it may still be typed in: once it may not, the input method's last word would be refused.
+        host.C.VeinTypedFinish(typing.get())
+        if !there(me) { return }
+    }
+    let (t, active) = turn(n, { mut d =>
+        let t = host.win.rich.editor.turned(d.look, d.hint, d.label, now)
+        d.look = now.look
+        d.hint = now.hint.clone()
+        d.label = now.label.clone()
+        d.s.from_right = d.look.has(host.win.rich.story.FROM_RIGHT)
+        d.roll.on = d.look.has(host.win.rich.story.SCROLLS)
+        d.ed.read_only = d.look.has(host.win.rich.story.READ_ONLY)
+        if t.no_grip { d.grips = false }
+        (t, d.active)
+    })
+    if t.renames { host.C.VeinSaysChanged(n) }
+    if t.draws { n.redraw() }
+    if t.clips is .Some(on) { n.set_clip(if on { 1 } else { -1 }) }
+    if t.read_only is .Some(on) { if active { host.C.VeinTypedFocus(typing.get(), !on) } }
+    if t.renews { host.C.VeinTypedRenewed(typing.get()) }
+    if t.read_only is .Some(_) { host.C.VeinCursorChanged(n) }
+    if t.no_grip { show(it(n).grip.get(), false) }
+    if t.checks { check(n) }
+    later(n)
+
+    let answer = turn(n, { mut d => d.talk.hear(now) })
+    if answer == .Keep { turn(n, { mut d => d.talk.held = bytes.to_vec() }); return }
+    if answer == .Flush {
+        let was = see(n, { d => d.talk.sent })
+        flush(n)
+        if !there(me) || see(n, { d => d.talk.sent }) != was { return }
+        answer = see(n, { d => d.talk.fits(now) })
+    }
+    if answer is .Need(b) { say(n, host.win.rich.editor.NEED, b, []); return }
+    if answer != .Go { return }
+
+    let over = it(n).over
+    let took = turn(n, { mut d => d.take(mut r, now, over) })
+    if took.other { retyped(n); host.C.VeinWordsChanged(n) }
+    if took.read { check(n); n.redraw() }
+    if took.need is .Some(b) { say(n, host.win.rich.editor.NEED, b, []); if !there(me) { return } }
+    if took.ends { return }
+    let placed = turn(n, { mut d =>
+        let c = d.talk.places(now, d.s.length())
+        if c is .Some(c) { d.ed.select(c.anchor, c.caret, false); d.talk.told = .Some(d.chosen()) }
+        c is .Some(_)
+    })
+    if placed { stirred(n); if see(n, { d => d.active }) { reveal(n) } }
+}
+/// What came of the text that was said: `read`: some of it was; `other`: the letters are other ones now; `need`: what to ask for; `ends`:
+/// there is nothing to do with the rest.
+struct Took { read: bool = false, other: bool = false, need: Option<f32> = .None, ends: bool = false }
+fn Doc.take(mut d: Doc, mut r: host.win.term.bytes.Reader, now: host.win.rich.editor.Said, over: host.Node) -> Took needs { host.win.All, std.Unsafe } {
+    let (_, run) = host.win.rich.story.read_run(mut r)
+    d.typed = .Some(run)
+    let count = r.u32()
+    match d.talk.reads(now, count) { .Go => {}, .Need(b) => return Took { need: .Some(b), ends: true }, _ => return Took {} }
+    let moves = host.win.rich.story.Moves {}
+    let fits = host.win.rich.editor.take(mut d.s, mut r, count, mut moves, { w, v => host.win.rich.story.turned(w, v) })
+    d.ready(over)
+    let text = d.s.text()
+    let other = text != d.ed.value()
+    if other {
+        // What is typed in is brought in step with the text the document gave.
+        let c = host.win.rich.editor.followed(d.chosen(), moves, text.len().to_u32())
+        d.ed.write(text)
+        d.ed.select(c.anchor, c.caret, false)
+        d.talk.told = .Some(d.chosen())
+    }
+    d.talk.known = text
+    d.talk.dirty = false
+    d.parts_old = true
+    if !fits { return Took { read: true, other, need: if now.base != 0 { .Some(0.0) } else { .None }, ends: true } }
+    Took { read: true, other, need: d.talk.took(now, d.s.length()) }
+}
+
+// ---- What the user types
+
+/// An edit of the user's: done, or asked of the document.
+fn put(n: host.Node, a: u32, b: u32, with: [u16], kind: host.win.text.editor.Kind) needs { host.win.All, std.Unsafe } {
+    let me = n.keep()
+    match see(n, { d => host.win.rich.editor.put(d.s, d.ed.value()[..], d.ed.read_only, a, b, with) }) {
+        .Nothing => return
+        .Write { from, to, with } => { write(n, from, to, with, kind); flush(n) }
+        .Ask { from, to, with } => {
+            flush(n)
+            if !there(me) { return }
+            tell_edit(n, from, to - from, with, false)
+        }
+    }
+    if there(me) { reveal(n) }
+}
+/// An edit within a paragraph, not told yet.
+fn write(n: host.Node, a: u32, b: u32, with: [u16], kind: host.win.text.editor.Kind) needs { host.win.All, std.Unsafe } {
+    let over = it(n).over
+    let done = turn(n, { mut d =>
+        let (from, to) = host.win.rich.editor.stretch(d.ed.value()[..], a, b)
+        let done = d.ed.replace(from, to, with, kind)
+        if done {
+            let new = d.ed.value().slice(from.to_u64(), d.ed.caret().to_u64())
+            d.s.edit(from, to - from, new, d.typed, { w, v => host.win.rich.story.turned(w, v) })
+            d.ready(over)
+            d.talk.dirty = true
+            d.parts_old = true
+        }
+        done
+    })
+    if !done { return }
+    wake(n)
+    n.redraw()
+    place_signs(n)
+    retyped(n)
+    host.C.VeinWordsChanged(n)
+    check(n)
+    later(n)
+}
+/// Only the caret and the selection are other ones.
+fn stirred(n: host.Node) needs { host.win.All, std.Unsafe } {
+    wake(n)
+    n.redraw()
+    place_signs(n)
+    retyped(n)
+    host.C.VeinSelectionChanged(n)
+}
+/// The input method is told of the text as it is, but not of what is only half done.
+fn retyped(n: host.Node) needs { host.win.All, std.Unsafe } { if !see(n, { d => d.clearing }) { host.C.VeinTypedChanged(it(n).typing.get()) } }
+/// What is being composed is final.
+fn finish(n: host.Node) needs { host.win.All, std.Unsafe } { host.C.VeinTypedFinish(it(n).typing.get()) }
+fn select_to(n: host.Node, a: u32, c: u32, upper: bool) needs { host.win.All, std.Unsafe } { turn(n, { mut d => d.ed.select(a, c, upper) }); stirred(n) }
+
+// ---- Input methods
+
+struct Step { at: u32, length: u32, text: Vec<u16>, from: u32, to: u32, composing: bool, start: u32, count: u32, clauses: Vec<host.TypedClause> }
+fn typed(n: host.Node, s: host.TypedStep) needs { host.win.All, std.Unsafe } {
+    let clauses: Vec<host.TypedClause> = []
+    for i in 0..s.clauseCount { clauses.push(win.nth<host.TypedClause>(s.clauses, i)) }
+    let step = Step {
+        at: s.at, length: s.length, text: win.units_at(s.text, s.units), from: s.from, to: s.to, composing: s.composing, start: s.start, count: s.count, clauses
+    }
+    composed(n, mut step)
+}
+fn native(n: host.Node, at: u32, length: u32, with: [u16]) -> bool needs { host.win.All, std.Unsafe } {
+    see(n, { d => host.win.rich.editor.native(d.s, d.ed.value()[..], d.ed.read_only, at, length, with) })
+}
+fn composed(n: host.Node, mut c: Step) needs { host.win.All, std.Unsafe } {
+    let me = n.keep()
+    let (was, words) = (see(n, { d => d.talk.composing }), c.length != 0 || !c.text.is_empty())
+    let step = see(n, { d =>
+        d.talk.step(d.ed.read_only, words, c.composing, { => host.win.rich.editor.native(d.s, d.ed.value()[..], d.ed.read_only, c.at, c.length, c.text) })
+    })
+    match step {
+        .Refuse => { retyped(n); return }
+        .Put => { put(n, c.at, c.at + c.length, c.text, .Other); if there(me) { retyped(n) }; return }
+        .Clear => {
+            turn(n, { mut d => d.ed.select(c.at, c.at + c.length, false); d.clearing = true })
+            if c.length != 0 { if !tell_key(n, "delete") { return } }
+            let (at, length) = turn(n, { mut d => d.clearing = false; host.win.rich.editor.cleared(d.chosen(), c.length) })
+            if !native(n, at, length, c.text) { host.later(me, { r => again(r) }); return }
+            let was = c.at
+            c.from = host.win.rich.editor.shifted(c.from, was, at)
+            c.to = host.win.rich.editor.shifted(c.to, was, at)
+            c.start = host.win.rich.editor.shifted(c.start, was, at)
+            for one in mut c.clauses { one.at = host.win.rich.editor.shifted(one.at, was, at) }
+            c.at = at
+            c.length = length
+        }
+        .Write => {}
+    }
+    if was { host.win.rich.editor.unbroken(mut c.text) }
+    // The input method is in the middle of it.
+    hush(n)
+    defer unhush(me)
+    turn(n, { mut d => d.talk.composing = c.composing })
+    if words { write(n, c.at, c.at + c.length, c.text, .Typing) }
+    turn(n, { mut d =>
+        d.ed.select(c.from, c.to, false)
+        d.from = c.start
+        d.to = c.start + c.count
+        d.clauses = c.clauses.clone()
+    })
+    if was != c.composing { say(n, host.win.rich.editor.COMPOSE, if c.composing { 1.0 } else { 0.0 }, []) }
+    stirred(n)
+    if !c.composing {
+        flush(n)
+        let held = turn(n, { mut d => std.mem.replace(mut d.talk.held, []) })
+        if !held.is_empty() { set(n, held) }
+        moved_now(n)
+    }
+    reveal(n)
+}
+fn again(me: host.Ref) needs { host.win.All, std.Unsafe } {
+    let n = me.get()
+    if n.empty() { return }
+    retyped(n)
+    finish(n)
+}
+fn shown(n: host.Node, text: host.OutWide, mut at: host.TypedAt) needs { host.win.All, std.Unsafe } {
+    let (words, where_) = see(n, { d =>
+        let c = d.chosen()
+        let (a, b) = host.win.rich.editor.shown(d.ed.value()[..], c)
+        (d.ed.value().slice(a.to_u64(), b.to_u64()), host.TypedAt { base: a, from: c.from(), to: c.to(), backwards: c.caret < c.anchor })
+    })
+    at = where_
+    host.C.VeinPutUnits(text, words)
+}
+fn box_of(n: host.Node, from: u32, to: u32, mut out: host.Rect) needs { host.win.All, std.Unsafe } { out = in_window(n, see(n, { d => d.on_view(d.s.box_in(from, to)) })) }
+fn whole(n: host.Node, mut out: host.Rect) needs { host.win.All, std.Unsafe } { out = all_in_window(n) }
+fn place_of(n: host.Node, p: host.Point) -> u32 needs { host.win.All, std.Unsafe } {
+    let q = point(n.local(p))
+    see(n, { d => let (at, _) = d.s.hit_at(d.inside(q)); at })
+}
+fn meant_for(n: host.Node) -> i32 needs { host.win.All, std.Unsafe } {
+    match host.win.rich.hands.scope(see(n, { d => d.look.keyboard })) {
+        .Default => win.IS_DEFAULT, .Email => win.IS_EMAIL_SMTPEMAILADDRESS, .Url => win.IS_URL, .Digits => win.IS_DIGITS, .Number => win.IS_NUMBER
+        .Telephone => win.IS_TELEPHONE_FULLTELEPHONENUMBER, .HalfWidth => win.IS_ALPHANUMERIC_HALFWIDTH
+    }
+}
