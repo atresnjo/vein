@@ -68,7 +68,7 @@ void VeinOverOnBackdrop(void (*f)(Node *, float)) { motion::onBackdrop([f](Node 
 
 namespace vein {
 extern "C" {
-void VeinMenuOpen(plain::Reader items, Window *over, const RECT *anchor, uint32_t side, int on, uint32_t flags, float width, MenuCalls *who);
+void VeinMenuOpen(plain::Reader items, Window *over, RECT anchor, uint32_t side, int on, uint32_t flags, float width, MenuCalls *who);
 void VeinMenuChange(plain::Reader items);
 void VeinMenuClose();
 bool VeinMenuIsOpen();
@@ -179,7 +179,7 @@ void open(std::vector<Item> items, Where at) {
     Bytes b;
     write(b, items, *runs.Get());
     Runs::open = runs.Get();
-    VeinMenuOpen(reader(b), at.over, &at.anchor, at.side, at.on, uint32_t(at.end) | uint32_t(at.rtl) << 1 | uint32_t(at.byKey) << 2, at.width, runs.Get());
+    VeinMenuOpen(reader(b), at.over, at.anchor, at.side, at.on, uint32_t(at.end) | uint32_t(at.rtl) << 1 | uint32_t(at.byKey) << 2, at.width, runs.Get());
 }
 void close() { VeinMenuClose(); }
 bool isOpen() { return VeinMenuIsOpen(); }
