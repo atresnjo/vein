@@ -6,9 +6,6 @@
 #include "../system/system.h"
 #include "../text/layout.h"
 #include <algorithm>
-#include <commctrl.h>
-
-#pragma comment(lib, "comctl32.lib")
 
 using namespace vein;
 
@@ -47,19 +44,6 @@ IUnknown *VeinOverLine(const char *s, uint64_t n, float size, uint32_t weight, f
     return line;
 }
 void VeinOverLineDraw(IUnknown *line, Draw *d, plain::Point at, uint32_t argb) { static_cast<Line *>(line)->page.draw(*d, at, {argb, argb}); }
-void VeinOverAbout(HWND over, const char *s, uint64_t n, const char *app, uint64_t appLength, const char *v, uint64_t vLength) {
-    const std::wstring title = wide({s, n}), name = wide({app, appLength}), version = wide({v, vLength});
-    TASKDIALOGCONFIG c{sizeof c};
-    c.hwndParent = over;
-    c.hInstance = GetModuleHandleW(nullptr);
-    c.dwFlags = TDF_ALLOW_DIALOG_CANCELLATION | TDF_POSITION_RELATIVE_TO_WINDOW | (rightToLeft() ? TDF_RTL_LAYOUT : 0);
-    c.dwCommonButtons = TDCBF_CLOSE_BUTTON;
-    c.pszWindowTitle = title.c_str();
-    c.pszMainIcon = MAKEINTRESOURCEW(1);
-    c.pszMainInstruction = name.c_str();
-    c.pszContent = version.c_str();
-    TaskDialogIndirect(&c, nullptr, nullptr, nullptr);
-}
 plain::Reader VeinOverRecentFiles() { return lend(sys::recentFiles()); }
 void VeinOverOpened(const char *path, uint64_t n) { sys::mail("opened", sys::list({std::string(path, n)}).b); }
 void VeinOverForgetRecentFiles() { sys::forgetRecentFiles(); }

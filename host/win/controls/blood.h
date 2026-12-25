@@ -40,8 +40,6 @@ extern "C" {
 /// needs. The size is in points before the user's text size.
 IUnknown *VeinCtlPage(const char *text, uint64_t length, const char *family, uint64_t familyLength, float size, uint32_t weight, uint32_t align, uint32_t lines, bool digits, float width, plain::Size *takes);
 void VeinCtlPageDraw(IUnknown *page, Draw *d, plain::Point at, uint32_t argb);
-/// The format of Windows' own symbols in a size. Lent, for good.
-IDWriteTextFormat *VeinCtlGlyphs(float size);
 bool VeinCtlHasSymbol(const char *name, uint64_t length);
 plain::Size VeinCtlSymbolSize(const char *name, uint64_t length, float size, uint32_t weight);
 void VeinCtlDrawSymbol(Draw *d, const char *name, uint64_t length, const Rect *box, float size, uint32_t weight, uint32_t argb, bool mirrored);
@@ -49,10 +47,6 @@ void VeinCtlDrawSymbol(Draw *d, const char *name, uint64_t length, const Rect *b
 // ---- Drawing
 
 bool VeinCtlOnPaper();
-/// A brush from one color to another over the 3 points next to an edge, for the caller to release.
-ID2D1LinearGradientBrush *VeinCtlShine(uint32_t strong, uint32_t weak);
-/// A brush through up to 8 colors at even steps, for the caller to place and release. None when it could not be made.
-ID2D1LinearGradientBrush *VeinCtlShades(const uint32_t *colors, uint64_t count);
 
 // ---- What assistive technology hears
 

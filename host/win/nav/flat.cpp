@@ -18,7 +18,6 @@ bool VeinNavAbove(Node *n, const Node *under) {
     return true;
 }
 
-void VeinNavImage(Draw *d, ID2D1Image *image) { d->dc->DrawImage(image); }
 bool VeinNavPasses(Node *page) { return art::passes(*page); }
 void VeinNavPassThrough(Node *page, Node *at, Node *without, bool back, void (*done)(IUnknown *), IUnknown *data) {
     art::passThrough(*page, *at, {without}, back, [done, data = Com<IUnknown>(data)] { done(data.Get()); });
