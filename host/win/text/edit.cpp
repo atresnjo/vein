@@ -80,6 +80,8 @@ uint32_t prev(std::wstring_view s, uint32_t at) {
     return Around(s, at, UBRK_CHARACTER).before(at);
 }
 uint32_t back(std::wstring_view s, uint32_t at) {
+    at = std::min(at, uint32_t(s.size()));
+    if (!at) return 0;
     const uint32_t a = prev(s, at);
     if (breakBefore(s, at)) return a;
     for (uint32_t i = a; i < at; i++) {
