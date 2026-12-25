@@ -1,9 +1,8 @@
-// The C++ side of blood.h, until texts, pictures, motion and nodes are Blood.
+// The C++ side of blood.h, until texts, pictures and nodes are Blood.
 #include "blood.h"
-#include "draw.h"
-#include "../motion/motion.h"
 #include "../picture/picture.h"
 #include "../text/layout.h"
+#include <cmath>
 #include <map>
 
 using namespace vein;
@@ -35,6 +34,8 @@ struct Pictures final : IUnknown {
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wreturn-type-c-linkage"
 extern "C" {
+/// canvas.blood
+void VeinArtCanvas(Draw *d, const char *ops, uint64_t length, plain::Size size, int32_t dark, IUnknown *kept);
 
 IDWriteTextLayout *VeinArtWords(const char *s, uint64_t n, const char *families, uint64_t m, float size, uint32_t weight, bool mono, float most, float *base) {
     text::Words w;
@@ -57,7 +58,7 @@ void VeinArtPicture(Draw *d, ID2D1DeviceContext *dc, const char *source, uint64_
     const pics::Source src = pics::readSource(r);
     if (!src) return;
     const Draw here = through(*d, dc);
-    const float dots = here.scale * art::stretch(here.at);
+    const float dots = here.scale * std::sqrt(std::abs(here.at._11 * here.at._22 - here.at._12 * here.at._21));
     pics::PicRef pic;
     if (pictures) {
         auto *p = static_cast<Pictures *>(pictures);
@@ -69,7 +70,6 @@ void VeinArtPicture(Draw *d, ID2D1DeviceContext *dc, const char *source, uint64_
 void VeinArtInto(Draw *d, ID2D1DeviceContext *dc, bool picture) { d->dc = dc; d->picture = picture; }
 bool VeinArtBegins(const Draw *d, const Node *n) { return d->sheet < 0 || d->sheet == n->last.from; }
 bool VeinArtKnown(const Node *n) { return n->last.known; }
-bool VeinArtFrameWay(Node *n, void *way) { return motion::frameWay(*n, *static_cast<motion::Way *>(way)); }
 }
 #pragma clang diagnostic pop
 
