@@ -288,7 +288,7 @@ static HRESULT pickPlace(HWND over, const Save &s, std::wstring &path) {
     return path.empty() ? HRESULT_FROM_WIN32(ERROR_NOT_FOUND) : S_OK;
 }
 
-// ---- What a share sheet belongs to
+// ---- What a share sheet belongs to: dialogs_share.blood opens it
 
 static std::map<std::string, Ref> anchors;
 
@@ -357,13 +357,15 @@ VEIN_LOAD {
         if (r.has()) anchors[std::string(r.str())] = Ref(n);
     });
     onCall("share", [](uint32_t request, Reader r) {
-        Sharing s;
-        s.text = r.str(); s.link = r.str(); s.title = r.str();
+        Bytes s;
+        for (int i = 0; i < 3; i++) s.str(r.str()); // the text, the link and the title
         const std::string at(r.str());
-        for (auto &f : takeList(r)) if (auto path = fileOf(f); !path.empty()) s.files.push_back(path);
+        std::vector<std::string> files;
+        for (auto &f : takeList(r)) if (auto path = fileOf(f); !path.empty()) files.push_back(narrow(path));
+        s.b += list(files).b;
         HWND over = nullptr;
         if (auto i = anchors.find(at); i != anchors.end()) if (Node *n = i->second.get()) if (Window *w = hostOf(n->window())) over = w->hwnd();
-        share(over, std::move(s), [request](int32_t status, const std::string &words) { reply(request, status, words); });
+        VeinShare(over, request, reinterpret_cast<const uint8_t *>(s.b.data()), s.b.size());
     });
 }
 }
