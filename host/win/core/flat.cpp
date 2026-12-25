@@ -151,28 +151,8 @@ void VeinNodeSetLit(Node *n, VeinColor words, VeinColor on) { auto &l = n->ensur
 
 // ---- The app
 
-plain::Reader VeinAppText(uint32_t which) {
-    switch (which) {
-        case APP_ID: return readerOf(app().id);
-        case APP_NAME: return readerOf(app().name);
-        case APP_VERSION: return readerOf(app().version);
-        case APP_BUILD: return readerOf(app().build);
-        case FOLDER_DATA: return lend(narrow(dataFolder()));
-        case FOLDER_CACHE: return lend(narrow(cacheFolder()));
-        case FOLDER_RESOURCES: return lend(narrow(resourceFolder()));
-    }
-    return {};
-}
-plain::Reader VeinAppList(uint32_t which) { return lend(which == APP_SCHEMES ? app().schemes : which == APP_LANGUAGES ? app().languages : app().files); }
-plain::Size VeinAppSize(bool smallest) { return smallest ? plain::Size{app().minWidth, app().minHeight} : plain::Size{app().width, app().height}; }
-plain::Reader VeinFile(const char *path, uint64_t length) { return lend(narrow(file(view(path, length)))); }
 bool VeinDeveloping() { return developing(); }
 bool VeinScripted() { return scripted(); }
-void VeinAtLaunch(bool (*f)()) { atLaunch(f); }
-void VeinAtEnd(void (*f)()) { atEnd(f); }
-void VeinQuit() { quit(); }
-uint32_t VeinOpenOutside(const char *what, uint64_t length) { return openOutside(wide(view(what, length))); }
-void VeinNotYet(const char *what, uint64_t length) { notYet(view(what, length)); }
 
 // ---- Colors and devices
 
@@ -368,23 +348,11 @@ void VeinToldDrawing(Window *w) { hooks().drawing(*w); }
 void VeinHookClosing(WindowHook f) { hooks().closing = ofWindow(f); }
 void VeinToldClosing(Window *w) { hooks().closing(*w); }
 
-// ---- Time
+// ---- The app's runtime
 
-void VeinWork(void (*f)(uint64_t), uint64_t data) {
-    struct Job { void (*f)(uint64_t); uint64_t data; };
-    auto run = [](PTP_CALLBACK_INSTANCE, void *p) { const std::unique_ptr<Job> j(static_cast<Job *>(p)); j->f(j->data); };
-    auto *j = new Job{f, data};
-    if (!TrySubmitThreadpoolCallback(run, j, nullptr)) run(nullptr, j);
-}
 int32_t VeinAppTrap() { return blood_cdylib_last_trap(); }
 plain::Reader VeinAppTrapMessage() { const char *why = blood_last_trap_msg(); return lend(std::string(why ? why : "")); }
 void VeinAppThreadLeave() { blood_thread_leave(); }
-double VeinNow() { return now(); }
-Timer VeinAfter(uint32_t ms, void (*f)(IUnknown *), IUnknown *data) { return after(ms, held<void>(f, data)); }
-Timer VeinEvery(uint32_t ms, void (*f)(IUnknown *), IUnknown *data) { return every(ms, held<void>(f, data)); }
-void VeinCancel(Timer t) { cancel(t); }
-Ticket VeinFrames(bool (*f)(double, IUnknown *), IUnknown *data) { return frames(held<bool, double>(f, data)); }
-void VeinStopFrames(Ticket t) { stopFrames(t); }
 
 // ---- The environment
 

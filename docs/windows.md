@@ -66,7 +66,8 @@ Every `.cpp` in `host/win/*/` is compiled into the app. A file names the librari
 | Folder | What is there |
 |---|---|
 | `host/win/host.h` | the contract: nodes, drawing, input, registering, threads, the app |
-| `host/win/core/main.cpp` | `wWinMain`, the message loop, timers, `post`, the frame clock, the app's name and folders, the log |
+| `host/win/core/main.blood`, `time.blood` | the start and the end, the message loop, the app's name and folders, the environment; `post`, timers and the frame clock (`flat_main.cpp` has host.h's functions for them, a line or two each) |
+| `host/win/core/main.cpp` | `wWinMain`, which starts the host's Blood; the log and `die`, where a trap of that Blood ends, so they ask nothing of it |
 | `host/win/core/loop.cpp` | the conversation with Blood: events in, operations out; slots; what the parts registered |
 | `host/win/core/node.cpp`, `color.blood`, `draw.cpp` | boxes, their looks and hit testing; colors; devices and drawing the tree |
 | `host/win/core/paint.cpp` | what a window shows: which part is drawn again, and the sheets around visuals of other devices |

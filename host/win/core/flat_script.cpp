@@ -15,7 +15,6 @@ static plain::Reader lent(Bytes &b) { return lend(std::move(b.b)); }
 extern "C" {
 
 void VeinSayPlainly(const char *text, uint64_t length) { sayPlainly(std::string(view(text, length))); }
-bool VeinQuitting() { return quitting(); }
 Window *VeinMainWindow() { return mainWindow(); }
 bool VeinWindowShows(const Window *w) { Win *one = w ? winOf(w->hwnd()) : nullptr; return one && one->visible; }
 plain::Reader VeinWindowPicture(Window *w) { Win *one = w ? winOf(w->hwnd()) : nullptr; return lend(one ? picture(*one) : std::string()); }

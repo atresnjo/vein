@@ -8,5 +8,3 @@ using namespace vein;
 extern "C" void VeinTrapped(const char *message) { die("the host trapped: %s", message); }
 extern "C" void VeinHalt(const uint8_t *text, uint64_t n) { die("%.*s", int(n), reinterpret_cast<const char *>(text)); }
 extern "C" void VeinLog(const uint8_t *text, uint64_t n) { log("%.*s", int(n), reinterpret_cast<const char *>(text)); }
-
-extern "C" void VeinPost(void (*f)(uint64_t), uint64_t data) { post([=] { f(data); }); }
