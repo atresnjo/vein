@@ -39,6 +39,13 @@ struct OutWide;   // a std::wstring
 struct OutRects;  // a std::vector<Rect>
 struct OutPieces; // a std::vector<access::Piece>
 struct OutNodes;  // a std::vector<Node *>
+/// What `WordsCalls` puts its answers into: boxes of access/words.blood.
+struct WordsUnits;
+struct WordsRects;
+struct WordsLooks;
+struct WordsCalls;
+/// A stretch of text, in UTF-16 units.
+struct Range { uint32_t at, length; };
 inline OutText *out(std::string &s) { return reinterpret_cast<OutText *>(&s); }
 inline OutWide *out(std::wstring &s) { return reinterpret_cast<OutWide *>(&s); }
 inline OutRects *out(std::vector<Rect> &s) { return reinterpret_cast<OutRects *>(&s); }
@@ -122,27 +129,36 @@ MIDL_INTERFACE("6b1f0a52-3c1e-4d0c-9a51-7d1be5a10003") SpeaksCalls : public IUnk
     virtual bool STDMETHODCALLTYPE axExpand(Node *n, uint32_t part, bool open) = 0;
     virtual bool STDMETHODCALLTYPE axSet(Node *n, uint32_t part, double value) = 0;
     virtual bool STDMETHODCALLTYPE axStep(Node *n, uint32_t part, int by) = 0;
-    /// As long as the node is there: one of C++, or `VeinWordsMake` of an object made in Blood.
-    virtual access::Words *STDMETHODCALLTYPE axWords(Node *n) = 0;
+    /// The words of the node, lent: as long as the node is there. Who calls them may take them away, so hold them while asking.
+    virtual WordsCalls *STDMETHODCALLTYPE axWords(Node *n) = 0;
 };
 
-/// The methods of `access::Words`.
+/// Text with places in it, which assistive technology and scripts read and edit: what a caret stands in, or what is read line by
+/// line. Places are UTF-16 units from its start, rectangles are in the node's points, lines end with "\n". Made in Blood and asked by
+/// it: access/words.blood has what the outs take and what reads them.
 MIDL_INTERFACE("6b1f0a52-3c1e-4d0c-9a51-7d1be5a10004") WordsCalls : public IUnknown {
     virtual uint32_t STDMETHODCALLTYPE length() = 0;
-    virtual void STDMETHODCALLTYPE slice(uint32_t at, uint32_t length, OutWide *out) = 0;
-    virtual void STDMETHODCALLTYPE rects(uint32_t at, uint32_t length, OutRects *out) = 0;
+    /// The text in a range, which lies inside.
+    virtual void STDMETHODCALLTYPE slice(uint32_t at, uint32_t length, WordsUnits *out) = 0;
+    /// A rectangle for each line of a range, only where it shows.
+    virtual void STDMETHODCALLTYPE rects(uint32_t at, uint32_t length, WordsRects *out) = 0;
+    /// The place nearest to a point.
     virtual uint32_t STDMETHODCALLTYPE at(plain::Point p) = 0;
-    virtual void STDMETHODCALLTYPE line(uint32_t at, access::Range *out) = 0;
-    virtual void STDMETHODCALLTYPE type(uint32_t at, access::Type *type, access::Range *out) = 0;
-    virtual void STDMETHODCALLTYPE seen(access::Range *out) = 0;
+    /// The line on the screen that a place is on, with the break at its end.
+    virtual void STDMETHODCALLTYPE line(uint32_t at, Range *out) = 0;
+    /// How it looks at a place, and how far that goes on.
+    virtual void STDMETHODCALLTYPE type(uint32_t at, WordsLooks *type, Range *out) = 0;
+    /// What shows of it now.
+    virtual void STDMETHODCALLTYPE seen(Range *out) = 0;
     virtual void STDMETHODCALLTYPE show(uint32_t at, uint32_t length) = 0;
     virtual bool STDMETHODCALLTYPE edits() = 0;
     virtual bool STDMETHODCALLTYPE secret() = 0;
     virtual bool STDMETHODCALLTYPE selects() = 0;
-    virtual void STDMETHODCALLTYPE selection(access::Range *out) = 0;
+    virtual void STDMETHODCALLTYPE selection(Range *out) = 0;
     virtual uint32_t STDMETHODCALLTYPE caret() = 0;
     virtual bool STDMETHODCALLTYPE select(uint32_t at, uint32_t length) = 0;
-    virtual void STDMETHODCALLTYPE pieceAt(uint32_t part, Node *node, access::Range *out) = 0;
+    /// Where a piece of the node (a link, a view) stands among the words; empty when it is not one of them.
+    virtual void STDMETHODCALLTYPE pieceAt(uint32_t part, Node *node, Range *out) = 0;
     virtual bool STDMETHODCALLTYPE write(uint32_t at, uint32_t length, const wchar_t *text, uint64_t units) = 0;
 };
 
@@ -206,7 +222,7 @@ Node *VeinNodeMake(NodeCalls *calls);
 /// The methods of a node that Blood made, null for one of C++.
 NodeCalls *VeinNodeCalls(Node *n);
 /// What comes back from here on that is an interface is lent, but for these, which the caller lets go of (`win.owned`): `VeinPicture`,
-/// `VeinShape`, `VeinNodeOutline`, `VeinWordsCalls`.
+/// `VeinShape`, `VeinNodeOutline`.
 
 /// Two objects with every method. The first does what `Node` does, for the methods a node has none of its own for (`win.like`)
 /// and for those that want it as well; the second does what the node does that it is given, whoever made it.
@@ -225,12 +241,7 @@ void VeinAboutSay(access::About *a, uint32_t what, const char *text, uint64_t le
 plain::Reader VeinAboutText(const access::About *a, uint32_t what);
 /// An `About` to ask with, until the next call.
 access::About *VeinAboutNew();
-/// The words of an object made in Blood, which it holds until `VeinWordsFree`; and any words by the same interface, which keeps
-/// nothing alive.
-access::Words *VeinWordsMake(WordsCalls *calls);
-void VeinWordsFree(access::Words *w);
-WordsCalls *VeinWordsCalls(access::Words *w);
-/// For `like`: words that are only read.
+/// For `like`: words that are only read. access/words.blood has it.
 WordsCalls *VeinPlainWords();
 
 void VeinPutText(OutText *o, const char *text, uint64_t length);
