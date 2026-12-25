@@ -404,7 +404,7 @@ sub is_text { my $t = shift; $t->{k} eq 'num' && $t->{b} eq 'u16' }
 # ARM64 passes a struct that is not plain C in other registers, and Blood knows only the plain.
 sub whole { my ($t, $what) = @_; bad("$what: $t->{rec}{name} has default values or functions in C++, so it cannot cross by value; use a plain struct or its address") if $t->{k} eq "struct" && !$t->{rec}{pod} }
 
-# The host's own C++, which was written for this: no pointer to a value is null, and a text is its address and a `uint64_t`.
+# The host's own functions, which are written for this: no pointer to a value is null, and a text is its address and a `uint64_t`.
 sub host_types {
   my ($what, @types) = @_;
   my (@o, $skip);
@@ -999,9 +999,9 @@ my $files = kept('all', join('', $host_from, file('win/api/list'), file($linked)
 my $host = kept('host', $host_from, sub {
   run_pass('host');
   $text{outs} = {};
-  result('host/win/api.blood', "namespace host\n$head\n// Structs of the host's C++.\n" . all_of('handles') . all_of('structs')
-    . "\n// Interfaces of the host's C++.\n" . all_of('iids') . all_of('interfaces') . all_of('made') . all_of('outs')
-    . "\n/// The host's C++ functions.\npub extern service C {\n" . all_of('dll') . "}\n" . all_of('functions')
+  result('host/win/api.blood', "namespace host\n$head\n// Structs of the host.\n" . all_of('handles') . all_of('structs')
+    . "\n// Interfaces of the host.\n" . all_of('iids') . all_of('interfaces') . all_of('made') . all_of('outs')
+    . "\n/// The host's functions with C names.\npub extern service C {\n" . all_of('dll') . "}\n" . all_of('functions')
     . (%ops ? "pub extern service Host {\n" . join('', map { $ops{$_} } sort keys %ops) . "}\n" : '')
     . "\n// Values.\n" . all_of('constants')
     . (%made ? "/// The methods of objects made in Blood, by the place each has.\npub extern service Slots {\n" . all_of('slots') . "}\n" : '')

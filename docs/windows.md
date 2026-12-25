@@ -1,8 +1,9 @@
 # Vein on Windows
 
-`host/win` is the third host beside `host/mac` and `host/ios`: C++20 for Windows 11 on ARM64 and x64, speaking the same
-bytes with Blood. Plain Win32 windows; drawing with Direct3D 11, Direct2D and DirectComposition; text with DirectWrite.
-`host/win/host.h` is the contract every part is written against; this page says how it is meant, and what is different on Windows.
+`host/win` is the third host beside `host/mac` and `host/ios`: in Blood, for Windows 11 on ARM64 and x64, speaking the same
+bytes with the app. One file is C++, `core/crash.cpp`: it runs when Blood no longer can. Plain Win32 windows; drawing with Direct3D 11, Direct2D and DirectComposition; text with DirectWrite.
+`host/win/node.blood` and `blood.blood` are the contract every part is written against, `host.…` in the code. This page says how it is meant, and
+what is different on Windows; [the Windows host in Blood](windows-blood-host.md) says how such code is written.
 
 **It runs in a virtual machine; no real PC has had it yet.** All of its [parts](#parts) are written, and every page of the Gallery
 works in Windows 11 on ARM64. [State](#state) says what was tried there, what is left out, and what only a real PC can show. A
@@ -54,28 +55,31 @@ Windows' emulation, and all its pages open. `bin/vein check gallery --windows` p
 tools/windows/setup                       # once per Mac: clang, lld and the Windows SDK
 bin/vein build gallery --windows          # build/gallery-windows-arm64/Gallery
 bin/vein build gallery --windows --x64    # build/gallery-windows-x64/Gallery
-tools/windows/cc -Ihost/win -fsyntax-only host/win/core/crash.cpp    # one file; with --x64 for the other
 ```
 
-Every `.cpp` in `host/win/*/` is compiled into the app. A file names the libraries it needs
-(`#pragma comment(lib, "d2d1.lib")`), so there is no list to edit. What only some apps use lies in
-`host/win/PART/use/NAME.cpp`, with more of it in `NAME_….cpp`, and is linked when the app names `NAME` in `USES`.
+Every `.blood` file in `host/win` is compiled into the app, and `core/crash.cpp`. The libraries of Windows that they call are named in
+`win/api/libs`. What only some apps use lies in `host/win/PART/use/NAME.blood`, with more of it in `NAME_….blood`, and is there when the
+app names `NAME` in `USES`.
+
+An app may have functions in C or C++ that its own Blood calls: every `.cpp` in `apps/APP/native/win` is compiled and linked with it,
+without any header of the host. [More](windows-build.md#functions-in-c-of-an-app).
 
 ## Folders
 
 | Folder | What is there |
 |---|---|
-| `host/win/host.h` | the contract: nodes, drawing, input, registering, threads, the app |
-| `host/win/core/main.blood`, `time.blood` | `wWinMain`, the start and the end, the log, the message loop, the app's name and folders, the environment; `post`, timers and the frame clock (`flat_main.cpp` has host.h's functions for them, a line or two each) |
-| `host/win/core/loop.blood` | the conversation with the app's Blood: events in, operations out; slots; what the parts registered (`flat_loop.cpp` has host.h's functions for them, a line each) |
-| `host/win/core/node.blood`, `color.blood`, `draw.blood` | boxes, their looks and hit testing; colors; devices and drawing the tree (`flat_node.cpp` and `flat_draw.cpp` have host.h's functions for them, a line each; `flat.cpp` has what a `Node` is in C++ for as long as it is a class) |
+| `host/win/node.blood`, `blood.blood` | the contract: nodes, drawing, input; registering, threads, the app |
+| `host/win/host.h`, `blood.h`, `core/blood.h`, `text/blood.h` | structs, numbers and the functions with C names that parts offer each other. Nothing is compiled from them: `tools/windows/bind` writes `api.blood` from them |
+| `host/win/core/main.blood`, `time.blood` | `wWinMain`, the start and the end, the log, the message loop, the app's name and folders, the environment; `post`, timers and the frame clock |
+| `host/win/core/loop.blood` | the conversation with the app's Blood: events in, operations out; slots; what the parts registered |
+| `host/win/core/node.blood`, `color.blood`, `draw.blood` | boxes, their looks and hit testing; colors; devices and drawing the tree |
 | `host/win/core/paint.blood` | what a window shows: which part is drawn again, and the sheets around visuals of other devices (window.blood has a window's painter made, and holds it) |
-| `host/win/core/window.blood` | windows, their title bar, places, full screen, panels, screens, the environment (`flat_window.cpp` has host.h's functions for windows and what Blood reads of a `Win`, a line each) |
-| `host/win/core/pointer.blood`, `focus.blood`, `keys.blood`, `scroll.blood` | the mouse, fingers and pens; focus and Tab; keys and shortcuts; scroll views and their bars (`flat_pointer.cpp`, `flat_focus.cpp` and `flat_scroll.cpp` have host.h's functions for them, a line each) |
-| `host/win/core/app.blood`, `work.blood`, `script.blood` | appearance, languages, the app's life (`flat_app.cpp` has host.h's functions for languages, a line each); `Cmds.work`; `VEIN_SCRIPT` and its verbs |
+| `host/win/core/window.blood` | windows, their title bar, places, full screen, panels, screens, the environment. A `host.Window` is the address of its state here |
+| `host/win/core/pointer.blood`, `focus.blood`, `keys.blood`, `scroll.blood` | the mouse, fingers and pens; focus and Tab; keys and shortcuts; scroll views and their bars |
+| `host/win/core/app.blood`, `work.blood`, `script.blood` | appearance, languages, the app's life; `Cmds.work`; `VEIN_SCRIPT` and its verbs |
+| `host/win/core/calls.blood`, `hooks.blood` | what the core asks a node, and what decorates one, as traits with their explanation; who listens to what goes on in every window |
 | `host/win/core/monitor.blood`, `crash.cpp` | the performance monitor and its panel; what is left of an app that crashed |
-| `host/win/core/core.h` | what these files share. Other folders use `host.h` alone |
-| `host/win/text/` | In Blood: `layout.blood` sets, measures and draws every text, with `style.blood` and `cut.blood`; `text.blood` is the text node and what Blood asks while it lays out; `fonts.blood`; `edit.blood` with `editor.blood` and `bounds.blood` has the letters, selection, undo and keys of a text that is edited; `input.blood` is the store of input methods; `field.blood` fields and areas, their paragraphs `sheet.blood`; `select.blood` selecting text nobody types in; `acts.blood` the menu of texts; `spell.blood` misspelled words; `attached.blood` pictures among words. `field.h` has only the order of an Edit menu's acts, for `ActsCalls` |
+| `host/win/text/` | In Blood: `layout.blood` sets, measures and draws every text, with `style.blood` and `cut.blood`; `text.blood` is the text node and what Blood asks while it lays out; `fonts.blood`; `edit.blood` with `editor.blood` and `bounds.blood` has the letters, selection, undo and keys of a text that is edited; `input.blood` is the store of input methods; `field.blood` fields and areas, their paragraphs `sheet.blood`; `select.blood` selecting text nobody types in; `acts.blood` the menu of texts; `spell.blood` misspelled words; `attached.blood` pictures among words. |
 | `host/win/overlay/` | In Blood: `menu.blood`, the host's own menus, for every part that opens one; `overlay.blood`: what floats above a window; `words.blood`: Windows' words for menus and keys |
 | `host/win/system/` | In Blood: `common.blood`: the ear, queues of work off the main thread, mail, what Windows says of the program and of errors; `files.blood`: files and their places; `http_win.blood`: requests, for every part that loads something; `dialogs_panel.blood`: the color and font panels, also for controls. |
 | `host/win/picture/` | In Blood: `pic.blood`: a decoded picture, its frames as `bits.blood` objects (pixels in memory of their own), and their bitmaps on the device. `loading.blood`: what is in memory and loads that several wait for, decoded on the threads of `workers.blood`; `web.blood`, `web_win.blood`: downloads and what is kept on the disk; `decode.blood` (with `decode_reel.blood` for animations and `decode_pdf.blood` for PDF pages through WinRT), `svg.blood`, `hash.blood`: files to pictures; `pixels.blood`: codecs, pixels to files, turned and softened; `easel.blood`: drawing off the main thread; `shrink_win.blood`, with `shrink.blood` for what it decides without Windows: the services `picture.shrink`, `picture.kind` and `picture`; `held.blood`: pictures by their source held and drawn, for the Blood of other parts; `image_node.blood`: the component `image`, with `image.blood` for what it decides without Windows; `symbol.blood`: symbols. |
@@ -89,47 +93,50 @@ Every `.cpp` in `host/win/*/` is compiled into the app. A file names the librari
 | `host/win/term/` | `launch.blood`, `launch_win.blood`: what is started and how, in a job that ends with the app; `process_win.blood`: the threads of programs, with `process_run.blood`, which says what each does next, and `process_pipe.blood`; `term.blood`: what the terminal shows and does, with `rows.blood`, `keys.blood` and `compose.blood`, all without a call to Windows; `term_win.blood`: its node; `rows_win.blood`: how its rows are drawn |
 | `host/win/code/` | The code editor, in Blood. Without Windows: `mirror.blood`, the text; `laid.blood`, the letters of a row; `sheet.blood`, rows and places; `ink.blood`, what is drawn; `code.blood`, keys, the pointer and what is told; `typing.blood`, input methods; `words.blood`, assistive technology; `diff.blood`, selecting in a diff view. With it: `code_win.blood`, the node, and `laid_win`, `ink_win`, `words_win` and `diff_win` for the others. `kept.blood`: what a node remembers when it has lists |
 | `host/win/rich/` | The rich text editor, in Blood: `story.blood`, its text, read paragraph by paragraph and set only where it changed, and where everything in it is; `story_win.blood` and `draw_win.blood`, setting it with DirectWrite and drawing it; `editor.blood`, `hands.blood`, `reads.blood`, `board.blood`, what the document says and hears, keys and the pointer, assistive technology, copying, pasting and RTF, none of which knows Windows; `node.blood` with `node_talk.blood`, `node_hands.blood`, `node_reads.blood` and `board_win.blood`, the same asked of Windows |
-| `host/win/touch/` | In Blood: `finger.blood`: what a finger or a pen is for, with `gesture.blood`, what it decides without Windows; `slide.blood`: scroll views under it; `roll.blood`: what scrolls itself; `zoom.blood`, `swipe.blood`, `lift.blood`, `refresh.blood`: two fingers, and what a list does with one. Nothing for other parts: what they need is in `host.h` |
+| `host/win/touch/` | In Blood: `finger.blood`: what a finger or a pen is for, with `gesture.blood`, what it decides without Windows; `slide.blood`: scroll views under it; `roll.blood`: what scrolls itself; `zoom.blood`, `swipe.blood`, `lift.blood`, `refresh.blood`: two fingers, and what a list does with one. Nothing for other parts: what they need is in `node.blood` |
 | `host/win/core/use/` | only with `--dev`, which names the part `dev`: `dev.blood`, taking new code, rounds that may trap and the bar that shows errors; `dev_link.blood`, the program that fetches what the Mac built and starts it as the app; `dev_line.blood`, their connection, with `dev_order.blood`, what goes over it, without Windows. `VeinUseCode` puts it between loop.blood and the app |
 | `host/win/update/` | In Blood: `update_win.blood`: feeds, downloads and installing, with `fetch.blood` and `archive.blood`, what they decide; `trust.blood`: whose signature a program has; `swap_win.blood` with `swap.blood`: putting a new version in the place of the old; `setup_win.blood` with `setup.blood`: installing and removing; `words.blood`: what they say. The installer is a program of its own, `tools/windows/installer.blood`, with `installer.blood`, what it decides |
-| `host/win/access/` | `access.h`: how a node describes itself to screen readers; `tree.blood`: which elements there are; `provider.blood`, `range.blood`: UI Automation's questions about them and their text; `notice.blood`: what is told without a question; `roles`, `said`, `changes`, `units`: the rules without Windows |
+| `host/win/access/` | `speakers.blood`, `words.blood`, `about.blood`: how a node describes itself to screen readers; `tree.blood`: which elements there are; `provider.blood`, `range.blood`: UI Automation's questions about them and their text; `notice.blood`: what is told without a question; `roles`, `said`, `changes`, `units`: the rules without Windows |
 
 ## How it starts and ends
 
-1. `wWinMain` has the host's Blood ready, and each file registers itself: C++ in its `VEIN_LOAD { ... }` block, then Blood in its `load`. No
-   window or device exists yet: a file may only call `onFacet`, `onKind`, `onNative`, `onCall`, `onSource` and what else registers, and set `hooks()`.
-2. `hooks().instead` may do something else with the program and end it: installing and removing (`--vein-install`, `--vein-uninstall`,
+1. `wWinMain` has the host's Blood ready, and each file registers itself in its `load`. No window or device exists yet: a file may only call
+   `host.on_facet`, `on_kind`, `on_native`, `on_call`, `on_source` and what else registers, and the `VeinHook…` functions.
+2. `VeinHookInstead` may do something else with the program and end it: installing and removing (`--vein-install`, `--vein-uninstall`,
    `--vein-remove`), and the line of `vein dev`. Then OLE, the clock, and what `host.at_launch` was given (one that answers `false` ends the app at once: a second instance).
 3. The devices, the window class, and the first window, still hidden, so that Blood hears its real size.
 4. `vein_open`, then `EV_START` with the environment. Blood answers with the first tree.
 5. The window shows, already drawn.
 
 `quit()` ends without asking: views hear it (`life`), windows hide and keep their places, what `host.at_end` was given runs, and the process
-goes while threads may still run. Closing the last window asks `hooks().mayQuit` first, and `hooks().keepsRunning` whether
+goes while threads may still run. Closing the last window asks `VeinHookMayQuit` first, and `VeinHookKeepsRunning` whether
 the app goes on without one. A trap in Blood is logged, shown when nobody reads the log, and ends the process.
 
 ## Registering
 
-- **Facets**: `onFacet(id, fn(slot, node, Reader))`, one handler per id. `bytes.has()` is false when the node lost the
-  facet. It comes before the node's first frame. `node` can be null.
-- **Kinds**: `onKind(K_FIELD, make)` makes the node for a kind; without a maker it is a box.
-- **Components** (`View.native`): `onNative("name", make, size)`. `make` gives a new `Node` subclass, which hears
-  `args(Reader)` with all its arguments each time they change; `size(args, maxW)` is its natural size, asked while Blood lays out.
-- **Services**: `onCall("name", fn(request, args))`, answered once with `reply(request, status, body)` on the main
+- **Facets**: `host.on_facet(id, { slot, n, move bytes => … })`, one handler per id. `bytes.has()` is false when the node lost the
+  facet. It comes before the node's first frame. `n` can be `host.NONE`.
+- **Kinds**: `host.on_kind(host.K_FIELD, { slot, parent => … })` makes the node for a kind; without a maker it is a box.
+- **Components** (`View.native`): `host.on_native("name", make)`, or `on_sized("name", make, size)`. `make` gives a new node with calls of its own, which hears
+  `args` with all its arguments each time they change; `size(args, maxW)` is its natural size, asked while Blood lays out.
+- **Services**: `host.on_call("name", { request, move args => … })`, answered once with `host.reply(request, status, body)` on the main
   thread; a request of 0 wants no answer. A name nobody registered is answered with 127.
-- **Sources**: `onSource("name", fn(slot, args) -> Stop)`, which report with `emit(slot, code, b, body)`.
+- **Sources**: `host.on_source("name", start, stop)`, which report with `host.emit(slot, code, b, body)`. `stop` gets what `start` gave.
 - **Operations that are not about nodes**: `VeinHookExec` (20), `VeinHookPickFolder` (25), `VeinHookCopy` (26) and `VeinHookWatch` (32) of
   `host/win/blood.h`, with one owner each. `VeinHookRound` tells what a round with Blood cost, `VeinHookComing` a batch's operations before they
   are applied, for the effects, and `VeinHookSettled` that Blood answered all events.
-- **What looks into every window**: `hooks()`. `mayQuit`, `keepsRunning`, `message` (every window
-  message first), `key` (every key first), `stage` (what lies on top and keeps Tab to itself), `moving`, `changing` and `look` (a
-  frame, a paint, pose or text about to change; how a node shows), `scrolled`, `pointer` (the left button), `object` (what is in a
-  window, for assistive technology), `instead` (another use of the program, before it is an app), `focused` (another node or window has the focus). A `std::function` has one owner,
-  whom the table under [Parts](#parts) names; the others (`Told`, `Asked`) take a listener more with each `=`.
-- **Verbs of a script**: `onVerb("mark", fn(words))`, for what only a part can do to its own nodes.
+- **What looks into every window**: the other `VeinHook…` functions, whose table is `core/hooks.blood`. `MayQuit`, `KeepsRunning`, `Message` (every
+  window message first), `Key` (every key first), `Stage` (what lies on top and keeps Tab to itself), `Moving`, `Changing` and `Look` (a
+  frame, a paint, pose or text about to change; how a node shows), `Scrolled`, `Pointer` (the left button), `Object` (what is in a
+  window, for assistive technology), `Instead` (another use of the program, before it is an app), `Focused` (another node or window has the
+  focus). `MayQuit`, `KeepsRunning`, `Stage`, `Moving`, `Changing`, `Look`, `Leaves`, `Object` and `Plates` have one owner, whom the table under
+  [Parts](#parts) names; the others take a listener more with each call.
+- **Verbs of a script**: `host.on_verb("mark", { move words => … })`, for what only a part can do to its own nodes.
 
-What nobody registered never fails: `vein: not on Windows yet: <what>` is logged once (`notYet`), and the app goes on. Parts
-call `notYet` for what they leave out of a facet they have.
+All of this is for the files of the host. An app adds what it needs in Blood of its own, and calls [functions in C](windows-build.md#functions-in-c-of-an-app).
+
+What nobody registered never fails: `vein: not on Windows yet: <what>` is logged once (`host.not_yet`), and the app goes on. Parts
+call `host.not_yet` for what they leave out of a facet they have.
 
 ## Nodes and drawing
 
@@ -142,14 +149,14 @@ destroyed with it. `parent` is the node it lies in; a kind that floats (a window
 Each window draws into a swap chain, once per composition while something asked for it, and only what changed.
 **`node->redraw()` says that a node looks different, is somewhere else or has something else in it.** Then what it covered and
 what it covers now is drawn again, by every node that lies there. So a part calls `redraw` on the node that changed, never on
-the window, and three things have to be true: `draw` gives the same picture until `redraw`; `Node::reach` and `Decor::reach` say how
+the window, and three things have to be true: `draw` gives the same picture until `redraw`; `reach` of a node and of what decorates it say how
 far outside of the node is drawn; `Decor::reads` says how far around itself it looks at what lies below it. For each node, in its
 place, with its opacity:
 
 1. `Decor::push` of its decorations;
 2. the shadow of `F_SHADOW`, then `Decor::under`;
 3. the fill, unless a `Decor::fill` drew it, then `Decor::filled`;
-4. `Node::draw`, its content;
+4. `draw`, its content;
 5. the children, clipped when it clips (facet 206, or rounded corners); what sticks to an edge comes last;
 6. `Decor::over`;
 7. the border, unless a `Decor::edge` drew it;
@@ -161,14 +168,14 @@ between is drawn into it, for a filter or a mask to take. So a part draws with `
 `node->outline(inset)` is its shape with its corners, for decorations, clips and hit testing to agree. `drawn` is where it is
 drawn, which differs from `frame` on the way to a new one; `state` has `S_HOVERED`, `S_PRESSED`, `S_FOCUSED` and
 `S_WITHIN`; `fade` is a share of its opacity for what comes and goes; at 0 it takes no press either. Text and symbols ask
-`tint(node, color)` for the color a pressed or hovered box around them gives.
+`tint(node)` of `core/node.blood` for the color a pressed or hovered box around them gives.
 
 What another device draws (a web page, video) is a composition visual: the node returns it from `visual()`, the core puts it in
 the window and calls `placed(Placement)` after each frame that moved it. It covers what is drawn before it. What comes later in
 the tree and lies over it is drawn into another sheet above it, as large as the window, and so is the border of a box around it,
 or a decoration whose `tops` says so. Round corners of the boxes around it are cut by the core.
 
-**Backdrop.** Windows draws Mica or acrylic behind a whole window. A `K_MATERIAL` is a hole through which it shows; `punch(d, node)`
+**Backdrop.** Windows draws Mica or acrylic behind a whole window. A `K_MATERIAL` is a hole through which it shows; `punch(d, node)` of `core/draw.blood`
 makes one for a decoration. Inside a node that is translucent or cut to round corners, or above a video, there is none, and it is
 a plain color.
 
@@ -181,25 +188,25 @@ objects stay good. `brush(color)` is one shared brush: set, used at once, never 
 
 - **Points.** Blood speaks points, y down, from the top left of the parent's inside. `window->scale()` is pixels per point.
   The process is aware of the DPI of each monitor. A window that comes to another one gets a surface of the new DPI, and Blood
-  the new size. `Node::local`, `toWindow` and `Window::screen` turn one kind of point into another.
-- **Colors.** `argb(c)` and `color(c)` resolve a `VeinColor` for how the app shows now: light or dark, a system color, a mix. A
+  the new size. `n.local(p)`, `n.to_window()` and `w.screen(p)` turn one kind of point into another.
+- **Colors.** `host.win.core.color.shown(c)` and `host.color(c)` resolve a color for how the app shows now: light or dark, a system color, a mix. A
   part that keeps a resolved one compares it in `draw`.
 - **Blood lays out on the main thread and asks the host while it does**: for text the functions in `text/text.blood`, for a
-  component the `size` given to `onNative`. What is measured is what is drawn: both go through `text/layout.blood`.
-- **Threads.** All of `host.h` is for the main thread unless it says otherwise. Work elsewhere comes back with `post(fn)`.
+  component the `size` given to `host.on_sized`. What is measured is what is drawn: both go through `text/layout.blood`.
+- **Threads.** All of `host.…` is for the main thread unless it says otherwise. Work elsewhere comes back with `host.post`.
   A thread that ran Blood calls `blood_thread_leave` at its end.
-- **Events and batches.** `event` and `emit` reach Blood at once, or after the batch being applied (`busy()`). `afterCommit`
+- **Events and batches.** `host.event` and `host.emit` reach the app at once, or after the batch being applied (`host.C.VeinBusy()`). `host.after_commit`
   runs when the batch is in: frames are set and children exist. **What waits for the user opens from `post`**, never from an
   event's own call: while a dialog runs its loop inside an event, Blood hears nothing.
 - **Lifetime.** A removed node hears `gone()` after its children, then its extras do, and it is destroyed once no message is
   being handled: what told Blood of a press may be the node that went, and can finish. It is no longer `live()` then, and what it tells is dropped. Across batches, timers and threads keep a `Ref`, never a `Node *`. Stop timers, frame tickets and sources in `gone`.
-- **Leaving.** `Node::leaves` (or `hooks().leaves`) may keep a removed node until `release`: it is drawn as before, `leaving` is
+- **Leaving.** `leaves` (or `VeinHookLeaves`) may keep a removed node until `release`: it is drawn as before, `leaving` is
   set, and it hears `gone` only then. Blood gives its slot to another at once, so it has one of the host's own from then on.
   What is kept by a slot has to go by `node->slot` or a `Ref`, not by a number written down before.
-- **Motion.** `frames(tick)` calls before each composition while it answers true. Respect `reduceMotion()`. `way` stands in for
-  the matrix of the pose while it is drawn, `rests` for the pointer; `poseMatrix` is the matrix of a pose.
-- **Pictures.** `picture(node)` records what a node with all in it draws, for a cross-fade or a drag.
-- **Paper.** `drawForPaper(dc, window)` draws a window for a printer, always light. `Draw::paper` is set then: leave out what only
+- **Motion.** `frames(tick)` calls before each composition while it answers true. Respect `reduce_motion()` of `core/app.blood`. `way` stands in for
+  the matrix of the pose while it is drawn, `rests` for the pointer; `matrix` of `core/pose.blood` is the matrix of a pose.
+- **Pictures.** `picture(node)` of `core/draw.blood` records what a node with all in it draws, for a cross-fade or a drag.
+- **Paper.** `for_paper(dc, window)` there draws a window for a printer, always light. `Draw::paper` is set then: leave out what only
   makes sense on a screen, as the core does with scroll bars, shadows, focus rings and materials.
 
 ## What Blood hears
@@ -255,12 +262,12 @@ and what an iPhone's screen can do (`mobile.push*`, `mobile.pick`, `mobile.badge
 
 ## Parts
 
-All are written. `host.h` and `core/` belong to all of them, and a part keeps to its own files otherwise. For each the Mac's files are the
+All are written. The contract and `core/` belong to all of them, and a part keeps to its own files otherwise. For each the Mac's files are the
 example of what exactly happens.
 
 | | Part | Files | Gallery pages |
 |---|---|---|---|
-| 1 | The core's rest | `core/*`, `host.h`, `core/monitor.blood`, `core/crash.cpp` | all |
+| 1 | The core's rest | `core/*`, `node.blood`, `blood.blood`, the `.h` files | all |
 | 2 | Text input and selection | `text/*` | text, forms, direction, markdown |
 | 3 | Pictures and symbols | `picture/*` | images, places, press, chips |
 | 4 | Painting: canvas, charts, decorations, shaders | `draw/*` | drawing, charts, effects |
@@ -314,14 +321,14 @@ What other parts build on, all in `host/win/text/`:
 - **Input methods**: the same node's object is a `TypedTextCalls` too (`input.blood`), and has a text store from `input.made`
   (`input.blood`), which it lets go of with `close` in its `last`. `focus`, `changed`, `placed` and `finish` say what happened; an input
   method answers with `type_`. The methods get no node, so the object keeps a `host.Ref` to it, and they do nothing once that is
-  gone. Plain typing comes as `WM_CHAR` to `Node::message`.
+  gone. Plain typing comes as `WM_CHAR` to `message`.
   `types()` answers true, so that letters go to the node and not to the shortcuts around it.
 - **Edit menus**: a node whose object is an `ActsCalls`; `acts.menu` opens the menu of a text, `acts.open` one with entries of its own. What is selected in texts
   is Blood (`select.blood`, with the rules in `across.blood`), and hears Ctrl+C, Ctrl+Insert and Ctrl+A itself.
 - **Text that is only read** (17): a text (`text.blood`) takes part in the selection of its view; select.blood asks it by `selectable`, `place_at` and the others there.
 - **Setting words**: `text/layout.blood`; facet 10 is kept by `text.blood` for any node, and tells fields and areas.
 
-The selection in texts needs no focus: it hears its keys through `hooks().selected`, after the node with the focus and before the
+The selection in texts needs no focus: it hears its keys through `VeinHookSelected`, after the node with the focus and before the
 shortcuts around that. A press on something that does nothing takes it away; a press on a button leaves it. A view among the words hears by
 `Lit` that it is selected, so that a formula has the color of the letters around it. Scripts have `mark`,
 `unmark`, `markover`, `commit` and `predict`, which do to the field with the focus what an input method would.
@@ -403,8 +410,8 @@ What differs from the Mac, or is left out:
 
 Mac: `host/shared/motion.blood`, `host/mac/motion.blood`. Written: facets 6, 11, 15, 130, 131 (event 2300), 412, 413, 613 and 614.
 
-One tick before each frame asks every motion where it is and writes `Node::drawn`, `way` and `rests`; colors and opacity are mixed in
-`hooks().look`. Unlike on the Mac, what leaves is the node itself and not a picture of it. Pictures are only for the cross-fades:
+One tick before each frame asks every motion where it is and writes `drawn`, `way` and `rests`; colors and opacity are mixed in
+`VeinHookLook`. Unlike on the Mac, what leaves is the node itself and not a picture of it. Pictures are only for the cross-fades:
 Reduce Motion, and a text whose color changes.
 
 What a node keeps for it lies in one piece of memory of its own (`Moves`), and each frame goes only through the nodes that move, so a frame
@@ -429,11 +436,11 @@ context menu of `F_MENU`, `bar.blood` the menu bar and the reading of described 
 - **Overlays.** Blood's node is the *plate*. It lies in a *box* that the host places, in a layer at the top of the window or, with
   `DETACH`, in a *panel*, and it leaves from there with its own motion. `around(node)` finds it, `top_modal(window)` the
   one that lets nothing under it be used, and `cover` is its backdrop: what an effect that takes the whole overlay along needs.
-  They are placed before each frame of their window (`hooks().drawing`), so nobody has to say that an anchor moved.
-- **Panels** (`openPanel`, `placePanel`, `closePanel` in `host.h`) are windows without a frame. They are in `windows()`, and
-  `panel()` tells them from real ones; `front()` and `hostOf` answer the real one. Presses do not activate them; `focus` of a node in
+  They are placed before each frame of their window (`VeinHookDrawing`), so nobody has to say that an anchor moved.
+- **Panels** (`open_panel`, `place_panel`, `close_panel` in `core/window.blood`) are windows without a frame. They are in `host.windows()`, and
+  `w.panel()` tells them from real ones; `host.front()` and `host_of` answer the real one. Presses do not activate them; `focus` of a node in
   them gives them the keyboard, and the window they belong to goes on looking active. Tab, `outward()` and slides
-  go across them. `hooks().closing` says that a window goes, for what floats over it.
+  go across them. `VeinHookClosing` says that a window goes, for what floats over it.
 - **Material.** A panel has Windows' own acrylic, corners (8 or 4 points) and shadow. Within a window it is what lies below, blurred
   and tinted. Both are a plain color without transparency effects. On its way out a panel has that color as well, since Windows' does
   not fade. `carries_material` in a panel gives the plain color.
@@ -469,7 +476,7 @@ What other parts need to know:
   from an outer `View.drag_files`.
 - Files another app only promises are written into a folder of their own in the temporary one; `Drop` comes once they are there.
 - A window gets its drops with the first node that wants some. Windows of other parts (overlays) need nothing for it but
-  `Node::window()`, `hwnd()` and `root()`.
+  `window`, `hwnd()` and `root()`.
 - **With a finger or a pen** carrying works the same. Windows begins no drag from their messages, so the mouse goes where the finger
   is, presses there and follows it (`SendInput`) until it is lifted.
 
@@ -486,22 +493,22 @@ its barrel button is the right one. Two fingers pinch, turn and zoom; so does th
 
 Scrolling is our own, not DirectManipulation: it needs no second kind of layer, and what sticks, drives and Blood hear each step.
 
-What other parts need to know, all in `host.h`:
+What other parts need to know, all in `node.blood` and `core/calls.blood`:
 
 - **A node that follows a drag itself** (a slider, a map, a color field) answers `drags` with the ways it wants: 1 sideways, 2 up and
   down. With both it hears `P_DOWN` at once. A drag any other way is that of the scroll view around it, and the node hears of the press
-  late, or `P_CANCEL` after it. `Press::hand` tells a finger and a pen from the mouse.
+  late, or `P_CANCEL` after it. `press.hand()` tells a finger and a pen from the mouse.
 - **A node that scrolls by itself** (an editor, a terminal, a list in a control) says so with `rolls`, and gets a finger as `P_WHEEL` with
-  `Press::hand` set, also while it glides after that: each step is shown at once, without smoothing.
+  `press.hand()` set, also while it glides after that: each step is shown at once, without smoothing.
 - **A node that zooms by itself** (a map) answers `pinch`. A view of another library's that wants fingers whole (a web page) takes
-  them in `hooks().hand`, before any of this.
+  them in `VeinHookHand`, before any of this.
 - **A text** is known by `types()` or the text cursor (`cursor` 2). A finger that rests on it presses with two `clicks`, and once lifted,
   without having moved, with the right button, for its menu.
-- `pointerAt()` is where the user pressed last, by finger too. `GetCursorPos` is where the mouse was left.
-- `hooks().message` gets `WM_LBUTTONDOWN`, `WM_MOUSEMOVE` and `WM_LBUTTONUP` for the first finger as well: who answers true to the first gets
+- `pointer_at()` of `core/pointer.blood` is where the user pressed last, by finger too. `GetCursorPos` is where the mouse was left.
+- `VeinHookMessage` gets `WM_LBUTTONDOWN`, `WM_MOUSEMOVE` and `WM_LBUTTONUP` for the first finger as well: who answers true to the first gets
   the others, and nothing below is pressed.
-- `pressTaken()` ends a press for a drag that a part takes over; `askMenu(node)` asks for a context menu.
-- **Scroll views**: `scrollHold` and `scrollPlace` move one past its ends, `scrollRoom` gives it room at the top, `scrollZoom` its scale.
+- `press_taken()` there ends a press for a drag that a part takes over; `ask_menu(node)` asks for a context menu.
+- **Scroll views** (`core/scroll.blood`): `hold` and `place_held` move one past its ends, `room` gives it room at the top, `zoom_to` its scale.
 
 Left out: refreshing with the mouse or a touchpad, for Windows does not say when fingers leave a touchpad; handles at the ends of a
 selection; the pressure and tilt of a pen, which Blood has no events for.
@@ -600,7 +607,7 @@ Mac: `host/shared/media/`, `host/shared/system/sound.blood`, `host/mac/media/`.
 Written, and tried as [State](#state) says. How each is made:
 
 - **`web`**: WebView2, which comes with Windows 11; without it the view says so (3406). A page is a visual of its window
-  (`Node::visual`), and gets the mouse, fingers and pens from here; the keyboard goes to a hidden window of WebView2's. Pages of all
+  (`visual`), and gets the mouse, fingers and pens from here; the keyboard goes to a hidden window of WebView2's. Pages of all
   views share one folder of data, `WebView2` in the app's. With `decide` a page is stopped and asked about before it goes anywhere;
   a form that is sent and pages in frames wait at their request instead, as they could not be sent again.
 - **`video`, `audio`**: Media Foundation's engine, whose pictures are drawn with the rest. Its controls, the floating window and
@@ -628,10 +635,10 @@ Written, and tried as [State](#state) says. How each is made:
 What other parts need to know:
 
 - Editions of Windows without media (N) lack Media Foundation: ask `media::ready()` before calling it, and say `NO_MEDIA`.
-- `keyTo` (`host.h`) is for a view with a window of its own that gets keys: the app's commands hear them first.
+- `key_to` (`core/keys.blood`) is for a view with a window of its own that gets keys: the app's commands hear them first.
 - Fingers and pens on a web page are the page's, from the first touch to the last, so that it can be pinched and hears of touches:
-  `web_input.blood` takes them in `hooks().hand`, before `touch/` does. When WebView2 does not take one, it comes as a wheel (`rolls`).
-- A map drags (`drags`) and is pinched (`Node::pinch`) by itself; of a video only the time does, and all of its floating window.
+  `web_input.blood` takes them in `VeinHookHand`, before `touch/` does. When WebView2 does not take one, it comes as a wheel (`rolls`).
+- A map drags (`drags`) and is pinched (`pinch`) by itself; of a video only the time does, and all of its floating window.
 - The display stays on during a video by itself (`PowerSetRequest`).
 - Whoever ran `tools/windows/setup` before WebView2 was a part of it runs it again.
 
@@ -658,7 +665,7 @@ What other parts build on, all in `host/win/controls/`:
 - **Panels** (`flyout.blood`): one at a time, for what is no menu. The keyboard stays with the control, and its keys go to the panel first.
 - **Typing** (`entry.blood`): a line in a control, with input methods, undo and the clipboard; the control hands its events on.
 
-The core has for it, and for others: `contrast()` and `contrastColor`, `textScale()`, `hooks().unused` (a key that nothing took: Return for the
+The core has for it, and for others: `contrast()` and `contrast_color` (`color.blood`), `text_scale()` (`window.blood`), `VeinHookUnused` (a key that nothing took: Return for the
 main button), and `seat` (a slot for a node of the host's own, so that it lies among Blood's and not above them). In a contrast theme a box
 filled with `FILL` gets a line around it (`core/look.blood`), as these themes have no second shade. Fills that an app mixes itself stay as they are.
 
@@ -680,7 +687,7 @@ events 3500 to 3506 and 5600.
 
 - **Rooms.** Blood lays a page, a tab or a column out at the size of event 3500. In `VeinHookSettled` each `Owner` places its rooms and tells
   those that changed, until nothing does. The safe area is what the window's title bar covers of a page or a column.
-- **Pages.** The top one shows, the others are `hidden`. One that Blood takes away stays by `Node::leaves` until it is out of sight and is
+- **Pages.** The top one shows, the others are `hidden`. One that Blood takes away stays by `leaves` until it is out of sight and is
   released then; also when a push or a pop comes in between, for that ends the one that runs first. `Move.Default` is Windows' own: the page
   rises a little and fades in. With Reduce Motion pages fade. A page with `page_through` goes through its shader instead
   (`pass` of `draw/effect.blood`). Back go the mouse's button, the key of a keyboard, a swipe to the right on a touchpad or the screen, and Escape
@@ -695,7 +702,7 @@ events 3500 to 3506 and 5600.
 
 What other parts build on:
 
-- **`Window::setToolbar`** (core) lays a node of the host's along the top of a window. `titleBar()` counts it in the first window, and `titleButtons()`
+- **`set_toolbar`** (`core/window.blood`) lays a node of the host's along the top of a window. `titleBar()` counts it in the first window, and `titleButtons()`
   is what the window's buttons take of its end. In a view's window Blood's nodes are in a page of their own below it, so `WindowNode::inside()` is not `root()`.
 
 Without a meaning here, as on the Mac: what `Page` says of a bar, `Split.front`, `Tabs.sidebar` and `minimize`, `Item.place`, `alone` and `always`.
@@ -709,7 +716,7 @@ element and how it is called. Facets 2 and 180 to 188 with the patterns their ro
 Selection and its items, Value, RangeValue, Scroll and its items, Grid, Table and their cells, Text. Events 2800 to 2802,
 `access-focus`, `announce`, live regions, the source `assist`, and the script's `ax FILE`, an outline of what a screen reader
 meets. Changes are found by comparing the elements with what they were, a moment after each batch, and only while somebody
-listens. With a modal overlay (`hooks().stage`) only what lies above it is there. The buttons of the title bar are Windows' to list,
+listens. With a modal overlay (`VeinHookStage`) only what lies above it is there. The buttons of the title bar are Windows' to list,
 by the style of the window; a maximized window with a backdrop is without that style, and lists them itself (`listsCaption`).
 
 **What the other parts do.** A node that draws a control or words of its own has an object with `host.SpeaksCalls` beside its `NodeCalls`,
@@ -721,7 +728,7 @@ which access/speakers.blood finds:
 - What is edited, selected or read by letters, words and lines gives its `WordsCalls` from `axWords`: fields, editors, the
   terminal. Without it a field has a name but no text. `text/text.blood` is an example.
 - It says what changes without Blood with the functions of `host.win.access`: `changed`, `words_changed`, `selection_changed`, `focus_moved`; and `highlighted` for the item of
-  a menu that gets its keys through `hooks().key`, as the keyboard stays elsewhere then.
+  a menu that gets its keys through `VeinHookKey`, as the keyboard stays elsewhere then.
 - `host.win.access.is_asked()` is true while something is done for assistive technology: a menu opens at its node then, not at the pointer.
 
 Unlike on the Mac: the actions of facet 184 are buttons in their node, as UI Automation has no list for them; a slider that Blood
@@ -790,7 +797,7 @@ What differs from the Mac, or is left out:
 
 What other parts need to know:
 
-- `Node::focuses` answers false for a press that leaves the focus where it is (a fold in the margin of the editor).
+- `focuses` answers false for a press that leaves the focus where it is (a fold in the margin of the editor).
 - The diff view selects over texts by itself, so Copy, Select All and the menu of a text ask it first (`mine`, `can` and `act` of
   `diff_win.blood`). `VeinSelectClear` also ends the drag of a press that is still held, and `presses` of `select.blood` says whether there is one.
 
@@ -828,16 +835,16 @@ them, and what an update has to pass, is in [windows-build.md](windows-build.md)
 - **The app's Blood is called through `send`, `take` and the others of `loop.blood`**, which `vein dev` exchanges with `VeinUseCode`: never call `vein_send` by name.
   A piece of `Cmds.work` that is on its way ends in the code it began in, so old code is never unloaded.
 - **New code is a `.dll` that shares the program's runtime**: `tools/windows/shared.pl` turns Blood's variables per thread and its runtime into imports. With
-  `--dev` the program exports what begins with `blood` and `vein_`, and the C functions of `native/win`. A new function in the host that Blood calls
+  `--dev` the program exports what begins with `blood` and `vein_`, and the [C functions of the app](windows-build.md#functions-in-c-of-an-app). A new function in the host that Blood calls
   is there by itself when it is named `vein_...`.
 - **After a trap** Blood's functions answer 0 and keep a code for the thread. The core asks for it after each call and ends the
-  app with it (`endTrapped`).
+  app with it (`VeinAppTrap`).
 - **An uninstaller has to know what is written.** Who writes something more for the app into the registry, or a file outside of its data folder, takes
   it away in `forget` in `update/setup.blood`, and in `carry_out` of `setup_win.blood` when it is of a new kind.
 - **The installer** has the bridge in it and the files of `update/` that `INSTALLER` in `bin/vein` names. They must not need anything else of the
   host. `swap_win.blood`, the exchange of two versions, is one of them, and the same for the app's updates. What the app alone does with Windows
   is in `setup_win.blood` and `update_win.blood`.
-- `hooks().instead` runs before OLE, windows and the single copy. Arguments that begin with `--vein-` are the host's.
+- `VeinHookInstead` runs before OLE, windows and the single copy. Arguments that begin with `--vein-` are the host's.
 
 What differs from the Mac, or is left out:
 

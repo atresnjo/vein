@@ -1,7 +1,7 @@
 # Building for Windows on a Mac
 
 Vein apps for Windows 11 are built on the Mac, for ARM64 and x64. Blood turns the app into LLVM code for Windows, and
-clang and lld make that and the C++ in `host/win` into one `.exe`. No Windows machine takes part in a build.
+clang and lld make that, and the host's one file in C++, into one `.exe`. No Windows machine takes part in a build.
 
 What comes out has run in a virtual machine with Windows 11 on ARM64, the x64 build under its emulation. No real PC has had it yet:
 [what is still to try](windows.md#state).
@@ -36,7 +36,7 @@ tools/windows/cc -c host/win/core/crash.cpp -o /tmp/crash.obj     # an object
   `#pragma comment(lib, "dwrite.lib")`. Files that use C++/WinRT name `windowsapp.lib`.
 - `mf.dll`, `mfplat.dll` and `mfreadwrite.dll`, which some editions of Windows lack, are loaded when something in them is
   called first. Ask `ready()` of `host/win/media/media.blood` before.
-- The C++ library goes into the `.exe`; the C library comes with Windows. Nothing has to be installed beside an app.
+- The C++ library goes into the `.exe`, as far as it is used; the C library comes with Windows. Nothing has to be installed beside an app.
 - The Mac's disk does not tell `Windows.h` from `windows.h`. Write names in small letters all the same.
 - `x64` code runs on ARM64 Windows as well, but ask for the architecture at compile time with `_M_ARM64` and `_M_X64`,
   never for one of them only.
@@ -56,10 +56,8 @@ Gallery/
   resources/      locales.bin, fonts/, and what lies in the app's resources folder
 ```
 
-- **The host**: every `.cpp` in `host/win` and one folder below is compiled; for apps that name them in `USES` also
-  `host/win/*/use/NAME.cpp` and `NAME_….cpp`, and the app's own `native/win/*.cpp`. `host` and `host/win` are on the include
-  path. Files
-  register themselves with a static constructor, as `VEIN_LOAD` does; the linker keeps those.
+- **The host**: every `.blood` file in `host/win` and one folder below; for apps that name them in `USES` also
+  `host/win/*/use/NAME.blood` and `NAME_….blood`. Each registers itself in its `load`. `host/win/core/crash.cpp` is the one file in C++.
 - **What the host has to have**: `wWinMain`, and what Blood calls: `vein_host_measure`, `vein_host_measure_words`,
   `vein_host_measure_base`, `vein_host_measure_native`, `vein_host_stand`, `vein_host_place` and `vein_host_font`, as in
   `host/shared/text.blood` and `plug.blood`. They are in `host/win/text/text.blood` and `host/win/core/loop.blood`.
@@ -73,6 +71,36 @@ Gallery/
 - `--dev` leaves Blood's checks and names in, and builds the program as [development](#development) needs it. It lies in
   `build/gallery-windows-arm64-dev/`.
 - An x64 app needs a processor with AVX2, as Blood compiles for those (`-march=x86-64-v3`).
+
+## Functions in C of an app
+
+What an app cannot do in Blood it can do in C or C++: every `.cpp` in `apps/APP/native/win` is compiled with the flags above and linked into the
+app, and its Blood calls what is `extern "C"` there.
+
+```cpp
+// apps/counter/native/win/disk.cpp
+#include <cstdint>
+#include <windows.h>
+extern "C" uint64_t counter_free_space() {
+    ULARGE_INTEGER free{};
+    return GetDiskFreeSpaceExW(L"C:\\", &free, nullptr, nullptr) ? free.QuadPart : 0;
+}
+```
+
+```blood
+extern service Disk {
+    fn free_space() -> u64 = "counter_free_space"
+}
+```
+
+- The app's `package.blood` has to allow the names: `ffi: .Some { value: Ffi { symbols: ["vein_*", "counter_*"] } }`. `Disk` then goes into the
+  `needs` of what calls it, and into the `provide` around `vein.send`.
+- Only plain types cross: numbers, addresses, structs. No C++ exception may leave such a function.
+- **These files see nothing of the host**: no header of it is on the include path, and none is meant for them. They cannot add a native view, a
+  service, a source, a facet or a verb of a script; those are the host's own, in Blood, in `host/win`.
+- A function may be called on any thread that Blood runs on. What Windows calls back on a thread of its own must not run Blood: keep what it said,
+  and have Blood ask for it.
+- `.h` files beside them are found; a change in one compiles all of them again. Libraries are named in the file that needs them.
 
 ## How Blood gets there
 

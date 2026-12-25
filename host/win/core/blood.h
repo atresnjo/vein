@@ -1,5 +1,4 @@
-// What the core's Blood uses of the core's C++ and of the parts it uses, which ../blood.h does not have. The functions are
-// in flat_*.cpp beside it.
+// What the files of the core offer each other, beside what ../blood.h has for all. crash.h is of the host's one file in C++.
 #pragma once
 #include "../blood.h"
 #include "crash.h"
@@ -7,38 +6,16 @@
 namespace vein {
 extern "C" {
 
-// ---- main.blood and time.blood
-
-/// Runs each `VEIN_LOAD`.
-void VeinLoads();
-
-// ---- monitor.blood
-
-/// For the performance monitor: what the Task Manager shows as the app's memory, and the screen's refreshes a second, 0
-/// unknown. C++ until Blood can have the structs: DWM_TIMING_INFO is packed, and PROCESS_MEMORY_COUNTERS_EX2 goes where the
-/// smaller PROCESS_MEMORY_COUNTERS is declared.
-uint64_t VeinFootprint();
-double VeinRefreshes();
-
 // ---- script.blood
 
 /// Writes to where the log goes, without its "vein: ".
 void VeinSayPlainly(const char *text, uint64_t length);
 bool VeinQuitting();
-/// The app's first window, null before it is there.
-Window *VeinMainWindow();
 
 // ---- loop.blood
 
-/// A node without a slot that is destroyed is found no more.
-void VeinNodeForgotten(const Node *n);
 /// `f` with its data, once nothing is under way that may still be at work with what it ends.
 void VeinWhenIdle(void (*f)(IUnknown *data), IUnknown *data);
-/// As those in ../blood.h, for C++: `data` comes last, and stays.
-void VeinOnFacetHeld(uint32_t id, void (*f)(uint32_t slot, Node *n, plain::Reader bytes, void *data), void *data);
-void VeinOnKindHeld(uint32_t kind, Node *(*make)(uint32_t slot, uint32_t parent, void *data), void *data);
-void VeinOnCallHeld(const char *name, uint64_t length, void (*f)(uint32_t request, plain::Reader args, void *data), void *data);
-void VeinOnSourceHeld(const char *name, uint64_t length, IUnknown *(*start)(uint32_t slot, plain::Reader args, void *data), void (*stop)(IUnknown *data), void *data);
 /// Does the verb of a script that was registered with `host.on_verb`; false when none has that name. `words` is a list, the verb first.
 bool VeinScriptVerb(const uint8_t *words, uint64_t length);
 /// `vein dev` puts itself between the host and the app's code, which without it is called as it is. `send` and `take` answer ~0 when the
@@ -53,45 +30,16 @@ uint64_t VeinCodeWork(uint64_t code, const uint8_t *said, uint64_t length);
 /// Events are heard again after a trap, so what they name has to stay.
 bool VeinCodeKept();
 
-// ---- scroll.blood
-
-/// Calls `f(data)`: a callback `void (*)(IUnknown *)` that C++ handed over with its state, kept as a number.
-void VeinRunHeld(uint64_t f, IUnknown *data);
-
-// ---- app.blood
-
-/// Draws every window again, when the app chose to look light or dark; and their title bars follow.
-void VeinRedrawAll();
-void VeinTitleBarsFollow();
-
-// ---- focus.blood and keys.blood
-
-/// A key to hand on, until `VeinKeyFree`.
-Key *VeinKeyNew(uint32_t vk, uint32_t scan, bool down, bool repeat, uint32_t mods, const char *chord, uint64_t length);
-void VeinKeyFree(Key *k);
-
-// ---- window.blood
-
-/// The C++ object that a window of the core's is for as long as `Window` of host.h is a class, `Win` of core.h: it holds the
-/// address of window.blood's state of the window, and hands each method on to window.blood. And its end.
-Window *VeinWinShell(uint64_t state);
-void VeinWinShellFree(Window *w);
-/// `Window::redraw(Node &)`: what `n` covers draws again. The other methods of `Window` are in ../blood.h.
-void VeinWindowRedrawNode(Window *w, Node *n);
-/// Whether anybody answers WM_GETOBJECT. Where nobody does, Windows does.
-bool VeinObjectHeard();
-
 // ---- draw.blood
 
-/// What `Draw` of host.h has, as a plain struct: draw.blood makes one for each node it draws. flat_draw.cpp holds the two
-/// against each other.
+/// What a `Draw` is: draw.blood makes one for each node it draws. `dc` works in points (its DPI is the window's) and its transform puts
+/// 0, 0 at the node's top left; push and pop clips and layers in pairs. A decoration may put a `dc` of its own there from its `push` to
+/// its `pop`, to take what is drawn. `scale` is pixels a point, `opacity` the node's with its ancestors', `at` the node's points to the
+/// window's. `picture`: drawn into a picture, not into the window, and nothing outside of `dc` is moved for it. `paper`: for a printer,
+/// so no scroll bars, shadows, focus or materials. `sheet`: which one of the window this is for, -1 for all of it; `layers`: how many it
+/// is pushed into. The numbers in node.blood say where each lies.
 struct DrawGiven { ID2D1DeviceContext *dc; Window *window; float scale, opacity; D2D1_MATRIX_3X2_F at; bool picture, paper; int32_t sheet, layers; };
 /// How a node looks now (`shown` of node.blood): its colors and border, its opacity and scale, and its ring.
 struct NodeShown { D2D1_COLOR_F bg, border; float width, opacity, scale, ringWidth; VeinColor ringColor; uint32_t ringLine; float ringGap; };
-
-// ---- node.blood
-
-/// Calls `f(n, data)`: a function `bool (*)(Node *, IUnknown *)` that C++ handed over with its data, kept as a number.
-bool VeinRunWanted(uint64_t f, Node *n, IUnknown *data);
 }
 }
