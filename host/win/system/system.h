@@ -28,8 +28,6 @@ int32_t VeinFailure(uint32_t error, std::string *words);
 void VeinNameNobodyHas(std::string *name);
 HWND VeinDialogOwner();
 void VeinMail(const char *name, uint64_t length, const char *body, uint64_t size);
-void VeinMailListen(const char *name, uint64_t length, uint32_t slot);
-void VeinMailLeave(const char *name, uint64_t length, uint32_t slot);
 }
 
 /// The app's .exe, and the folder it lies in.
@@ -121,16 +119,12 @@ private:
 Queue &disk();
 /// Runs `work` on a thread of Windows' pool, in no order.
 void aside(std::function<void()> work);
-/// Runs `work` on a thread with a COM apartment of its own, for what waits for the user or has messages.
-void apart(std::function<void()> work);
 
 /// A window nobody sees, which hears what Windows tells every window, and what is sent to this app.
 HWND ear();
 /// Answers `message` when it reaches the ear. Several may hear one; the last answer counts.
 using Heard = std::function<std::optional<LRESULT>(WPARAM, LPARAM)>;
 void onMessage(UINT message, Heard heard);
-/// A message for the ear that no other file has.
-UINT ownMessage();
 
 // ---- States and mail
 
@@ -150,17 +144,6 @@ private:
     uint64_t next = 0;
 };
 
-/// For a source that shows something while a view describes it: each change of the view stops the source and starts it
-/// anew, so what shows goes only when no newer `claim` of that name came. A source returns it.
-Stop claim(const char *name, std::function<void()> gone);
-
-/// Events that wait for a view to listen, at most 16: the one that launched the app comes before there is a view.
-inline void onMail(const char *name) {
-    onSource(name, [name = std::string(name)](uint32_t slot, Reader) -> Stop {
-        VeinMailListen(name.data(), name.size(), slot);
-        return [name, slot] { VeinMailLeave(name.data(), name.size(), slot); };
-    });
-}
 inline void mail(const char *name, std::string body) { VeinMail(name, strlen(name), body.data(), body.size()); }
 
 // ---- Files. files.blood has them; what only looks at the text is here.
@@ -176,7 +159,6 @@ uint32_t VeinFilesRead(const char *path, uint64_t length, OutText *out);
 uint32_t VeinFilesSaved(const char *path, uint64_t length, const uint8_t *bytes, uint64_t size);
 uint32_t VeinMoveOver(const char *from, uint64_t fromLength, const char *to, uint64_t toLength);
 uint32_t VeinFilesPlaced(const char *from, uint64_t fromLength, const char *to, uint64_t toLength, bool copy);
-bool VeinFilesIsFolder(const char *path, uint64_t length);
 void VeinFilesRealPath(const char *path, uint64_t length, OutWide *out);
 void VeinFilesRealPathOf(HANDLE open, OutWide *out);
 }
@@ -238,7 +220,6 @@ inline bool moveOver(const std::wstring &from, const std::wstring &to) {
     const std::string a = narrow(from), b = narrow(to);
     return told(VeinMoveOver(a.data(), a.size(), b.data(), b.size()));
 }
-inline bool isFolder(const std::wstring &path) { const std::string p = narrow(path); return VeinFilesIsFolder(p.data(), p.size()); }
 /// Where a file or folder really is, with links followed; `path` itself when there is nothing.
 inline std::wstring realPath(const std::wstring &path) {
     const std::string p = narrow(path);
