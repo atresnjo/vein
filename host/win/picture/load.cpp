@@ -6,8 +6,6 @@
 
 namespace vein::pics {
 
-std::function<void(const std::string &)> siteChanged;
-
 // ---- Workers
 
 namespace {
@@ -392,7 +390,7 @@ VEIN_LOAD {
         const std::string site = siteOf(std::string(r.str()));
         if (!site.empty() && setHeaders(site, sys::takePairs(r))) {
             changes++;
-            if (siteChanged) siteChanged(site);
+            VeinImagesSiteChanged(site.data(), site.size());
             auto all = followers();
             for (auto &[id, fn] : all) if (followers().count(id)) fn();
         }

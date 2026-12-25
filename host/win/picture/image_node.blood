@@ -1,0 +1,540 @@
+/// The component `image` (vein/image.blood): it asks for its picture as large as it is shown, keeps the one before until a
+/// sharper one is there, and shows a color or a hash of the picture while there is none. It fades in, plays the frames of
+/// an animation where it is seen, tries a picture of the web again, and tells the app with `ON_IMAGE`. image.blood decides
+/// what needs no Windows; load.cpp loads and keeps the pictures, through picture/blood.h.
+namespace host.win.picture.image_node
+
+/// Where a picture comes from: what `put_src` wrote, which load.cpp reads again, and what tells it from others.
+@derive(Copy) struct Src { bytes: win.Text, url: win.Text, kind: u32, key: u64 }
+/// What tells a source from others: load.cpp's `Source ==`.
+@derive(Copy) struct Id { kind: u32, key: u64 }
+
+fn id(s: Src) -> Id { Id { kind: s.kind, key: s.key } }
+fn same(a: Id, b: Id) -> bool { a.kind == b.kind && a.key == b.key }
+
+@derive(Copy) struct Image {
+    src: Src, fallback: Src,
+    /// Of the picture shown, and of the one being loaded.
+    pic_of: Id, asked_of: Id,
+    fit: u32, retries: u32, attempt: u32, page: u32, tries: u32,
+    focus: host.Point,
+    cut: [f32; 4], blur: f32, fade: f32, scale: f32,
+    inked: host.Color, placeholder: host.Color,
+    thumbhash: win.Text, blurhash: win.Text, error: win.Text, label: win.Text,
+    play: bool, pixelated: bool, tells: bool, failed: bool, queued: bool, listed: bool,
+    /// Pictures of picture/blood.h, and the load under way, which is called off when it goes.
+    pic: win.Strong<win.IUnknown>, hash: win.Strong<win.IUnknown>, loading: win.Strong<win.IUnknown>,
+    pic_for: host.win.picture.fit.Want, asked: host.win.picture.fit.Want,
+    /// Of the frames, in seconds and on the clock; of the fade.
+    played: f64, since: f64, began: f64,
+    next: u64, retry: u64, fading: u64,
+    /// Its own corners for a box, as it was last asked for: the box's size, the four corners, and whether they are continuous.
+    shape: win.Strong<win.ID2D1Geometry>, shaped: [f32; 6], smooth: bool,
+}
+const IMAGE: win.Kind<Image> = win.kind("host.win.picture.image")
+/// All of them, for a site with other headers and for those that move.
+const IMAGES: win.Fixed<win.List<host.Ref>> = win.fixed("host.win.picture.image.all")
+/// The timer that asks those that move whether they are seen.
+const WATCH: win.Fixed<u64> = win.fixed("host.win.picture.image.watch")
+
+pub fn load() needs { host.win.All, std.Unsafe } {
+    IMAGE.begin()
+    let (t, s): (host.NodeCalls, host.SpeaksCalls) = (IMAGE.face(), IMAGE.face())
+    host.NodeCalls_on.args(t, { me, n, move r => set(me, n, r) })
+    host.NodeCalls_on.setFrame(t, { me, n, r, animate => framed(me, n, r, animate) })
+    host.NodeCalls_on.draw(t, { me, n, d => draw(me, n, d) })
+    host.NodeCalls_on.gone(t, { me, n => gone(me, n) })
+    win.like(t, host.plain())
+    host.SpeaksCalls_on.axAbout(s, { me, _, _, mut says, texts => about(me, mut says, texts) })
+    win.like(s, host.C.VeinPlainSpeaks())
+    IMAGE.done()
+    host.on_sized("image", { => host.made(IMAGE) }, { move args, room => natural(args, room) })
+}
+
+/// Its own size from the last 8 bytes of its arguments, which vein/image.blood fills once it knows it.
+fn natural(args: host.Reader, most: f32) -> host.Size needs { host.win.All, std.Unsafe } {
+    if !args.has() || args.end < args.at + 8 { return host.Size {} }
+    let s = host.win.picture.image.natural_size(win.bytes_at(args.end - 8, 8)[..], most)
+    host.Size { w: s.w, h: s.h }
+}
+
+// ---- What the app says
+
+/// A source as `put_src` wrote it. Its bytes are kept only when it is another than `was`: those of kind 4 may be many.
+fn read_src(mut r: host.Reader, was: Src) -> Src needs { host.win.All, std.Unsafe } {
+    let from = r.at
+    let kind = r.u32()
+    let n = r.u32().to_u64()
+    let url = if kind == 1 && r.at != 0 && r.at <= r.end && n <= r.end - r.at { std.text.from_utf8_lossy(win.bytes_at(r.at, n)[..]) } else { "" }
+    if r.at != 0 && r.at <= r.end && n <= r.end - r.at { r.at += (n + 3) & ~3 }
+    let key = r.u64()
+    if kind == was.kind && key == was.key { return was }
+    let bytes = if r.at > from && r.at <= r.end { win.kept_bytes(win.bytes_at(from, r.at - from)[..]) } else { win.kept("") }
+    Src { bytes, url: win.kept(url), kind, key }
+}
+
+fn set(me: host.NodeCalls, n: host.Node, args: host.Reader) needs { host.win.All, std.Unsafe } {
+    let r = args
+    let s = IMAGE.state(me)
+    let to = read_src(mut r, s.src)
+    let instead = read_src(mut r, s.fallback)
+    let fits = r.u32()
+    let x = r.f32()
+    let y = r.f32()
+    let cut: [f32; 4] = [0.0, 0.0, 0.0, 0.0]
+    for i in 0..4u64 { cut[i] = r.f32() }
+    let ink = r.color()
+    let soft = r.f32()
+    let fade = r.f32()
+    let before = r.color()
+    let thumb = r.str()
+    let blurry = r.str()
+    let retries = r.u32()
+    let tried = r.u32()
+    let plays = r.flag()
+    let leaf = r.u32()
+    let coarse = r.flag()
+    let tells = r.flag()
+    let label = r.str()
+    let heard = r.f32() != 0.0
+
+    let again = !same(id(to), id(s.src)) || tried != s.attempt
+    let other = !same(id(instead), id(s.fallback))
+    let redo = again || other || fits != s.fit || soft != s.blur || leaf != s.page
+    let hash = thumb != s.thumbhash.get() || blurry != s.blurhash.get()
+    let (t, b, l) = (win.kept(thumb), win.kept(blurry), win.kept(label))
+    IMAGE.edit(me, { mut k =>
+        k.src = to; k.fallback = instead
+        k.fit = fits; k.focus = host.Point { x, y }; k.blur = soft; k.page = leaf; k.attempt = tried; k.play = plays; k.pixelated = coarse
+        k.cut = cut; k.inked = ink; k.placeholder = before; k.thumbhash = t; k.blurhash = b
+        k.fade = fade; k.retries = retries; k.tells = tells; k.label = l
+    })
+    if !s.listed { listed(me, n) }
+    if again { reset(me) }
+    if hash || again { load_hash(me, n) }
+    roll(me, n)
+    if redo { want_soon(me, n) }
+    n.redraw()
+    if again || heard { return }
+    // The view was described anew and has not heard how it went.
+    let k = IMAGE.state(me)
+    if k.failed { say(me, n, 2.0, win.IUnknown { raw: 0 }, k.error.get()) }
+    else if !k.pic.empty() && same(k.pic_of, id(k.src)) { say(me, n, 1.0, k.pic.get(), "") }
+}
+fn listed(me: host.NodeCalls, n: host.Node) needs { host.win.All, std.Unsafe } {
+    let r = n.keep()
+    IMAGES.edit({ mut all => all.push(r) })
+    IMAGE.edit(me, { mut k => k.listed = true })
+}
+
+fn framed(me: host.NodeCalls, n: host.Node, r: host.Rect, animate: bool) needs { host.win.All, std.Unsafe } {
+    let was = n.frame()
+    host.plain().setFrame(n, r, animate)
+    if r.w != was.w || r.h != was.h { want_soon(me, n) }
+}
+
+fn gone(me: host.NodeCalls, n: host.Node) needs { host.win.All, std.Unsafe } {
+    let s = IMAGE.state(me)
+    host.cancel(s.retry)
+    host.cancel(s.next)
+    host.stop_frames(s.fading)
+    IMAGE.edit(me, { mut k => k.loading = no_object(); k.retry = 0; k.next = 0; k.fading = 0; k.listed = false })
+    let all = IMAGES.get()
+    let i = all.len()
+    while i > 0 {
+        i -= 1
+        let r = all.get(i)
+        if r.id == n.id() || r.get().empty() { all.remove(i) }
+    }
+}
+
+/// The site has other headers: what it had of this picture was loaded, or refused, with those before.
+pub fn site_changed(site: str) needs { host.win.All, std.Unsafe } {
+    let all = IMAGES.get()
+    let refs: Vec<host.Ref> = Vec.new()
+    for i in 0..all.len() { refs.push(all.get(i)) }
+    for r in refs {
+        let n = r.get()
+        if n.empty() || !n.has(IMAGE) { continue }
+        let me = n.calls()
+        let s = IMAGE.state(me)
+        if !of_site(s.src, site) && !of_site(s.fallback, site) { continue }
+        reset(me)
+        load_hash(me, n)
+        want_soon(me, n)
+        n.redraw()
+    }
+}
+fn of_site(s: Src, site: str) -> bool needs { host.win.All, std.Unsafe } { s.kind == 1 && host.C.VeinPicOfSite(s.url.bytes()[..], host.of(site)) }
+
+// ---- What it says of itself
+
+fn about(me: host.SpeaksCalls, mut says: host.Says, texts: host.About) needs { host.win.All, std.Unsafe } {
+    let label = IMAGE.state(me).label.get()
+    if label.is_empty() { return }
+    says.role = host.R_IMAGE
+    texts.say(host.ABOUT_NAME, label)
+}
+
+/// Tells the app that the picture came (1), with its size, or will not (2), and why.
+fn say(me: host.NodeCalls, n: host.Node, what: f32, pic: win.IUnknown, why: str) needs { host.win.All, std.Unsafe } {
+    let s = IMAGE.state(me)
+    if !s.tells { return }
+    let px = host.C.VeinPicPixels(pic)
+    let facts = host.PicFacts {}
+    let _ = host.C.VeinPicFacts(pic, mut facts)
+    n.emit(host.win.picture.image.ON_IMAGE, what, host.win.picture.image.said(s.src.key, px.w, px.h, facts.scale, why)[..])
+}
+
+// ---- Frames
+
+fn moves(s: Image) -> bool needs { host.win.All, std.Unsafe } { !s.pic.empty() && host.C.VeinPicFrames(host.C.VeinPicOf(s.pic.get())) > 1 }
+fn clock(s: Image) -> f64 needs { host.win.All } { host.win.picture.image.clock_at(s.played, s.since, host.now()) }
+
+/// Its window is open, nothing around it is hidden, and some of it is on the screen.
+fn seen(n: host.Node) -> bool needs { host.win.All, std.Unsafe } {
+    let w = n.window()
+    if w.empty() || !w.open() { return false }
+    let p = n
+    while !p.empty() {
+        if p.hidden() { return false }
+        p = p.parent()
+    }
+    let r = host.C.VeinSeenOf(n)
+    r.w > 0.0 && r.h > 0.0
+}
+
+/// Starts and stops the frames: only what is seen moves.
+fn roll(me: host.NodeCalls, n: host.Node) needs { host.win.All, std.Unsafe } {
+    let s = IMAGE.state(me)
+    let on = moves(s) && s.play && !host.C.VeinReduceMotion() && seen(n)
+    let at = clock(s)
+    let now = host.now()
+    host.cancel(s.next)
+    IMAGE.edit(me, { mut k =>
+        if on != (k.since > 0.0) {
+            if on { k.since = now } else { k.played = at; k.since = 0.0 }
+        }
+        k.next = 0
+    })
+    if !on { return }
+    let facts = host.PicFacts {}
+    let starts_at = host.C.VeinPicFacts(s.pic.get(), mut facts)
+    let starts: Vec<f64> = Vec.new()
+    if starts_at != 0 { for i in 0..facts.starts { starts.push(win.nth<f64>(starts_at, i)) } }
+    let .Some(ms) = host.win.picture.image.next_frame_in(starts[..], facts.duration, facts.loops.to_u64(), clock(IMAGE.state(me))) else { return }
+    let t = host.after(host.win.picture.image.seconds_of(ms), n.keep(), { r => ticked(r) })
+    IMAGE.edit(me, { mut k => k.next = t })
+}
+fn ticked(r: host.Ref) needs { host.win.All, std.Unsafe } {
+    let n = r.get()
+    if n.empty() || !n.has(IMAGE) { return }
+    let me = n.calls()
+    IMAGE.edit(me, { mut k => k.next = 0 })
+    n.redraw()
+    roll(me, n)
+}
+fn check(me: host.NodeCalls, n: host.Node) needs { host.win.All, std.Unsafe } {
+    let s = IMAGE.state(me)
+    if (s.play && !host.C.VeinReduceMotion() && seen(n)) != (s.since > 0.0) { roll(me, n) }
+}
+
+/// From now on those that move are asked whether they are seen, until none moves.
+fn watch() needs { host.win.All, std.Unsafe } {
+    if WATCH.get() != 0 { return }
+    let t = host.every(0.3, 0u32, { _ => watched() })
+    WATCH.set(t)
+}
+fn watched() needs { host.win.All, std.Unsafe } {
+    let all = IMAGES.get()
+    let refs: Vec<host.Ref> = Vec.new()
+    for i in 0..all.len() { refs.push(all.get(i)) }
+    let any = false
+    for r in refs {
+        let n = r.get()
+        if n.empty() || !n.has(IMAGE) { continue }
+        let me = n.calls()
+        if !moves(IMAGE.state(me)) { continue }
+        any = true
+        check(me, n)
+    }
+    if !any {
+        host.cancel(WATCH.get())
+        WATCH.set(0)
+    }
+}
+
+// ---- Loading
+
+fn no_object() -> win.Strong<win.IUnknown> { win.strong(win.IUnknown { raw: 0 }) }
+fn no_id() -> Id { Id { kind: 0, key: 0 } }
+
+/// Shows nothing of the source before, and begins anew.
+fn reset(me: host.NodeCalls) needs { host.win.All, std.Unsafe } {
+    host.cancel(IMAGE.state(me).retry)
+    IMAGE.edit(me, { mut k =>
+        k.tries = 0; k.failed = false; k.retry = 0
+        k.loading = no_object()
+        k.asked_of = no_id(); k.pic_of = no_id()
+        k.pic = no_object()
+    })
+    still(me)
+}
+fn still(me: host.NodeCalls) needs { host.win.All, std.Unsafe } {
+    let s = IMAGE.state(me)
+    host.cancel(s.next)
+    host.stop_frames(s.fading)
+    IMAGE.edit(me, { mut k => k.next = 0; k.fading = 0; k.played = 0.0; k.since = 0.0 })
+}
+
+fn want_soon(me: host.NodeCalls, n: host.Node) needs { host.win.All, std.Unsafe } {
+    if IMAGE.state(me).queued { return }
+    IMAGE.edit(me, { mut k => k.queued = true })
+    host.after_commit(n.keep(), { r => wanted_soon(r) })
+}
+fn wanted_soon(r: host.Ref) needs { host.win.All, std.Unsafe } {
+    let n = r.get()
+    if n.empty() || !n.has(IMAGE) { return }
+    let me = n.calls()
+    IMAGE.edit(me, { mut k => k.queued = false })
+    want(me, n)
+}
+/// The screen it is on has another scale.
+fn rescaled(r: host.Ref) needs { host.win.All, std.Unsafe } {
+    let n = r.get()
+    if n.empty() || !n.has(IMAGE) { return }
+    want(n.calls(), n)
+}
+
+/// What a load carries to its end.
+@derive(Copy) struct Asked { node: host.Ref, from: Id, to: host.win.picture.fit.Want }
+
+/// Asks for the picture as large as it is shown, unless what it has or is loading does.
+fn want(me: host.NodeCalls, n: host.Node) needs { host.win.All, std.Unsafe } {
+    let s = IMAGE.state(me)
+    let from = if s.failed && s.fallback.kind != 0 { s.fallback } else { s.src }
+    if from.kind == 0 || (s.failed && s.fallback.kind == 0) { return }
+    let w = n.window()
+    let front = host.front()
+    let scale = if !w.empty() { w.scale() } else if !front.empty() { front.scale() } else { 1.0 }
+    IMAGE.edit(me, { mut k => k.scale = scale })
+    let f = n.frame()
+    let to = host.win.picture.image.want_for(host.win.picture.fit.Size { w: f.w, h: f.h }, scale, s.fit, s.blur, s.page)
+    if to.px.w <= 0.0 && !s.tells { return } // its size comes from Blood: wait for it
+    if !s.loading.empty() && same(id(from), s.asked_of) && host.win.picture.image.does(s.asked, false, to) { return }
+    if !s.pic.empty() && same(id(from), s.pic_of) && host.win.picture.image.does(s.pic_for, whole(s.pic.get()), to) { return }
+    IMAGE.edit(me, { mut k => k.loading = no_object() })
+    let px = host.Size { w: to.px.w, h: to.px.h }
+    let have: win.Own<win.IUnknown> = win.owned(host.C.VeinPicCached(from.bytes.bytes()[..], px, to.fit, to.blur, to.page, to.frames, to.screen).raw)
+    defer have.release()
+    if have.it().raw != 0 { show(me, n, have.it(), id(from), to, false); return }
+    IMAGE.edit(me, { mut k => k.asked = to; k.asked_of = id(from) })
+    let box = win.boxed(Asked { node: n.keep(), from: id(from), to })
+    defer box.release()
+    let urgent = seen(n)
+    let load: win.Own<win.IUnknown> = win.owned(host.C.VeinPicLoad(from.bytes.bytes()[..], px, to.fit, to.blur, to.page, to.frames, to.screen, urgent,
+        { data, pic, move why => got(data, pic, why) }, box.it()).raw)
+    defer load.release()
+    IMAGE.edit(me, { mut k => k.loading = win.strong(load.it()) })
+}
+fn whole(pic: win.IUnknown) -> bool needs { host.win.All, std.Unsafe } {
+    let facts = host.PicFacts {}
+    let _ = host.C.VeinPicFacts(pic, mut facts)
+    facts.whole
+}
+
+/// The end of a load: the picture, or none and why. A picture of the web is asked for again as often as it may.
+fn got(data: win.IUnknown, pic: win.IUnknown, why: host.Reader) needs { host.win.All, std.Unsafe } {
+    let a = win.unboxed<Asked>(data)
+    let n = a.node.get()
+    if n.empty() || !n.has(IMAGE) { return }
+    let me = n.calls()
+    let reason = why.rest()
+    IMAGE.edit(me, { mut k => k.loading = no_object() })
+    if pic.raw != 0 { show(me, n, pic, a.from, a.to, true); return }
+    let s = IMAGE.state(me)
+    if !same(a.from, id(s.src)) { return }
+    if s.src.kind == 1 && s.tries < s.retries {
+        let t = host.after(host.win.picture.image.seconds_of(host.win.picture.image.retry_in(s.tries.to_u64())), n.keep(), { r => retried(r) })
+        IMAGE.edit(me, { mut k => k.retry = t; k.tries += 1 })
+        return
+    }
+    let error = win.kept(reason)
+    IMAGE.edit(me, { mut k => k.failed = true; k.error = error })
+    let r = n.keep()
+    say(me, n, 2.0, win.IUnknown { raw: 0 }, reason)
+    // The app may have taken it away.
+    let still_there = r.get()
+    if still_there.empty() || !still_there.has(IMAGE) { return }
+    if IMAGE.state(still_there.calls()).fallback.kind != 0 { want(still_there.calls(), still_there) }
+}
+fn retried(r: host.Ref) needs { host.win.All, std.Unsafe } {
+    let n = r.get()
+    if n.empty() || !n.has(IMAGE) { return }
+    let me = n.calls()
+    IMAGE.edit(me, { mut k => k.retry = 0 })
+    if !IMAGE.state(me).failed { want(me, n) }
+}
+
+/// Shows a picture of `from`, decoded for `to`; `loaded` when it was not in memory, and fades in then.
+fn show(me: host.NodeCalls, n: host.Node, pic: win.IUnknown, from: Id, to: host.win.picture.fit.Want, loaded: bool) needs { host.win.All, std.Unsafe } {
+    let s = IMAGE.state(me)
+    let fresh = !same(from, s.pic_of)
+    // A sharper one of the same goes on where it is.
+    if fresh || s.pic.empty() || host.C.VeinPicFrames(host.C.VeinPicOf(s.pic.get())) != host.C.VeinPicFrames(host.C.VeinPicOf(pic)) { still(me) }
+    IMAGE.edit(me, { mut k => k.pic = win.strong(pic); k.pic_of = from; k.pic_for = to; k.hash = no_object() })
+    if fresh && loaded && s.fade > 0.0 && !host.C.VeinReduceMotion() {
+        IMAGE.edit(me, { mut k => k.began = host.now() })
+        let ticket = host.frames(n.keep(), { _, mut r => fading(r) })
+        IMAGE.edit(me, { mut k => k.fading = ticket })
+    }
+    roll(me, n)
+    if moves(IMAGE.state(me)) { watch() }
+    n.redraw()
+    if fresh && same(from, id(IMAGE.state(me).src)) { say(me, n, 1.0, IMAGE.state(me).pic.get(), "") }
+}
+fn fading(r: host.Ref) -> bool needs { host.win.All, std.Unsafe } {
+    let n = r.get()
+    if n.empty() || !n.has(IMAGE) { return false }
+    let me = n.calls()
+    n.redraw()
+    let s = IMAGE.state(me)
+    if host.now() - s.began < s.fade.to_f64() * 1000.0 { return true }
+    IMAGE.edit(me, { mut k => k.fading = 0 })
+    false
+}
+
+/// What a placeholder carries to its end: the hashes it is of.
+@derive(Copy) struct Hashing { node: host.Ref, thumb: win.Text, blur: win.Text }
+
+/// The picture of its ThumbHash or BlurHash, while it has none of its source.
+fn load_hash(me: host.NodeCalls, n: host.Node) needs { host.win.All, std.Unsafe } {
+    IMAGE.edit(me, { mut k => k.hash = no_object() })
+    let s = IMAGE.state(me)
+    let (thumb, blur) = (s.thumbhash.get(), s.blurhash.get())
+    if !s.pic.empty() || (thumb.is_empty() && blur.is_empty()) { return }
+    let box = win.boxed(Hashing { node: n.keep(), thumb: s.thumbhash, blur: s.blurhash })
+    defer box.release()
+    host.C.VeinPicHashed(host.of(thumb), host.of(blur), { data, pic => hashed(data, pic) }, box.it())
+}
+fn hashed(data: win.IUnknown, pic: win.IUnknown) needs { host.win.All, std.Unsafe } {
+    let h = win.unboxed<Hashing>(data)
+    let n = h.node.get()
+    if n.empty() || !n.has(IMAGE) || pic.raw == 0 { return }
+    let me = n.calls()
+    let s = IMAGE.state(me)
+    if !s.pic.empty() || h.thumb.get() != s.thumbhash.get() || h.blur.get() != s.blurhash.get() { return }
+    IMAGE.edit(me, { mut k => k.hash = win.strong(pic) })
+    n.redraw()
+}
+
+// ---- Drawing
+
+fn size_of(r: host.Rect) -> host.win.picture.fit.Size { host.win.picture.fit.Size { w: r.w, h: r.h } }
+fn d2d(e: host.win.picture.image.Edges) -> win.D2D1_RECT_F { win.D2D1_RECT_F { left: e.left, top: e.top, right: e.right, bottom: e.bottom } }
+
+fn draw(me: host.NodeCalls, n: host.Node, d: host.Draw) needs { host.win.All, std.Unsafe } {
+    let s = IMAGE.state(me)
+    if !d.picture() && !d.paper() && d.scale() != s.scale {
+        let scale = d.scale()
+        IMAGE.edit(me, { mut k => k.scale = scale })
+        host.later(n.keep(), { r => rescaled(r) })
+    }
+    let box = size_of(n.drawn())
+    if box.w <= 0.0 || box.h <= 0.0 { return }
+    let round = if host.win.picture.image.rounded(s.cut) { shape(me, box) } else { win.ID2D1Geometry { raw: 0 } }
+    let dc = d.dc()
+    if s.pic.empty() {
+        let c = host.color(s.placeholder)
+        if c.a > 0.0 {
+            if round.raw != 0 { dc.FillGeometry(round, host.brush(c), win.ID2D1Brush { raw: 0 }) }
+            else { dc.FillRectangle(win.D2D1_RECT_F { left: 0.0, top: 0.0, right: box.w, bottom: box.h }, host.brush(c)) }
+        }
+        if !s.hash.empty() {
+            let own = host.C.VeinPicPixels(s.hash.get())
+            let to = host.win.picture.fit.placed(host.win.picture.fit.Size { w: own.w, h: own.h }, box, host.win.picture.fit.FILL, host.win.picture.fit.Point { x: 0.5, y: 0.5 })
+            paint_one(d, s.hash.get(), 0, to, box, round, 1.0, false, win.D2D1_COLOR_F {})
+        }
+        return
+    }
+    let shows = if s.fading != 0 { host.win.picture.image.faded(host.now(), s.began, s.fade) } else { 1.0 }
+    if shows <= 0.0 { return }
+    let pic = s.pic.get()
+    let frame = if moves(s) { host.C.VeinPicFrameAt(pic, clock(s)) } else { 0 }
+    let own = host.C.VeinPicPoints(pic)
+    let to = host.win.picture.fit.placed(host.win.picture.fit.Size { w: own.w, h: own.h }, box, s.fit, host.win.picture.fit.Point { x: s.focus.x, y: s.focus.y })
+    paint_one(d, pic, frame, to, box, round, shows, s.pixelated, host.color(s.inked))
+}
+
+/// The shape of its own corners for a box: continuous when all are alike. It keeps the last one.
+fn shape(me: host.NodeCalls, box: host.win.picture.fit.Size) -> win.ID2D1Geometry needs { host.win.All, std.Unsafe } {
+    let s = IMAGE.state(me)
+    let (mine, smooth) = host.win.picture.image.corners(s.cut, box)
+    let key: [f32; 6] = [box.w, box.h, mine[0], mine[1], mine[2], mine[3]]
+    if !s.shape.empty() && s.shaped == key && s.smooth == smooth { return s.shape.get() }
+    let g: win.Own<win.ID2D1Geometry> = win.owned(host.C.VeinShape(host.Rect { x: 0.0, y: 0.0, w: box.w, h: box.h }, host.Corners { of: mine }, smooth).raw)
+    defer g.release()
+    IMAGE.edit(me, { mut k => k.shape = win.strong(g.it()); k.shaped = key; k.smooth = smooth })
+    IMAGE.state(me).shape.get()
+}
+
+/// A frame of a picture placed at `to` in the box, what of it is in the box: inside `round` when it has corners, so much of it
+/// showing, its alpha in `ink` when that is not clear.
+fn paint_one(d: host.Draw, pic: win.IUnknown, frame: u64, to: host.win.picture.fit.Rect, box: host.win.picture.fit.Size, round: win.ID2D1Geometry,
+             opacity: f32, coarse: bool, ink: win.D2D1_COLOR_F) needs { host.win.All, std.Unsafe } {
+    let b = host.win.picture.pixels.bitmap(host.C.VeinPicOf(pic), frame)
+    if b.raw == 0 || to.w <= 0.0 || to.h <= 0.0 { return }
+    let own = win.D2D1_SIZE_F {}
+    b.GetSize(mut own)
+    let .Some(sh) = host.win.picture.image.shown(host.win.picture.fit.Size { w: own.width, h: own.height }, to, box, d.scale(), coarse) else { return }
+    let how = match sh.smooth {
+        .Nearest => win.D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR
+        .Cubic => win.D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC
+        .Linear => win.D2D1_INTERPOLATION_MODE_LINEAR
+    }
+    let dc = d.dc()
+    let bitmap = win.ID2D1Bitmap { raw: b.raw }
+    if round.raw != 0 && sh.covers && ink.a <= 0.0 && filled(dc, bitmap, round, to, sh, how, opacity) { return }
+    let within = d2d(sh.within)
+    if round.raw != 0 {
+        host.C.VeinEnterLayer(d, win.D2D1_LAYER_PARAMETERS1 {
+            contentBounds: within, geometricMask: round, maskAntialiasMode: win.D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+            maskTransform: win.D2D1_MATRIX_3X2_F { m11: 1.0, m22: 1.0 }, opacity: 1.0
+        })
+    }
+    let at = win.cell(within)
+    defer at.release()
+    let part = win.cell(d2d(sh.from))
+    defer part.release()
+    if ink.a > 0.0 {
+        let c = win.D2D1_COLOR_F { r: ink.r, g: ink.g, b: ink.b, a: ink.a * opacity }
+        let was = dc.GetAntialiasMode()
+        dc.SetAntialiasMode(win.D2D1_ANTIALIAS_MODE_ALIASED)
+        dc.FillOpacityMask_2(bitmap, host.brush(c), at.at(), part.at())
+        dc.SetAntialiasMode(was)
+    } else { dc.DrawBitmap_2(bitmap, at.at(), opacity, how, part.at(), 0) }
+    if round.raw != 0 { host.C.VeinLeave(d) }
+}
+/// All of the box inside its corners, with a brush of the bitmap. False when there is no brush.
+fn filled(dc: win.ID2D1DeviceContext, bitmap: win.ID2D1Bitmap, round: win.ID2D1Geometry, to: host.win.picture.fit.Rect, sh: host.win.picture.image.Shown,
+          how: u32, opacity: f32) -> bool needs { host.win.All, std.Unsafe } {
+    let props = win.cell(win.D2D1_BITMAP_BRUSH_PROPERTIES1 { extendModeX: win.D2D1_EXTEND_MODE_CLAMP, extendModeY: win.D2D1_EXTEND_MODE_CLAMP, interpolationMode: how })
+    defer props.release()
+    let place = win.cell(win.D2D1_BRUSH_PROPERTIES { opacity, transform: win.D2D1_MATRIX_3X2_F { m11: 1.0 / sh.x, m12: 0.0, m21: 0.0, m22: 1.0 / sh.y, dx: to.x, dy: to.y } })
+    defer place.release()
+    let fill = win.none<win.ID2D1BitmapBrush1>()
+    let hr = dc.CreateBitmapBrush_2(bitmap, props.at(), place.at(), mut fill)
+    defer fill.release()
+    if hr < 0 { return false }
+    dc.FillGeometry(round, win.ID2D1Brush { raw: fill.it().raw }, win.ID2D1Brush { raw: 0 })
+    true
+}
+
+// ---- For the C++ that is left
+
+@export("VeinImageLabel") pub fn c_label(n: host.Node, out: host.OutText) {
+    provide { std.Unsafe } { provide { host.win.All } { if n.has(IMAGE) { out.set(IMAGE.state(n.calls()).label.get()) } } }
+}
+@export("VeinImagesSiteChanged") pub fn c_site_changed(site: u64, length: u64) {
+    provide { std.Unsafe } { provide { host.win.All } { site_changed(std.text.from_utf8_lossy(win.bytes_at(site, length)[..])) } }
+}

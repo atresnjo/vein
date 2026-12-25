@@ -111,8 +111,8 @@ inline std::string unbase64(std::string_view text) { std::string b; VeinUnbase64
 
 /// Runs `work` on a worker with COM, the urgent ones first.
 void work(bool urgent, std::function<void()> work);
-/// Images that show something of a site load it again.
-extern std::function<void(const std::string &site)> siteChanged;
+/// Images that show something of a site load it again: image_node.blood.
+extern "C" void VeinImagesSiteChanged(const char *site, uint64_t length);
 /// The placeholder for a hash, on the main thread, at once when it is kept.
 void hashed(const std::string &thumb, const std::string &blur, std::function<void(PicRef)> got);
 

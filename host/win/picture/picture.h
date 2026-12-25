@@ -155,7 +155,9 @@ Stop onAgain(std::function<void()> fn);
 void trim();
 
 /// The words an `image` component has for those who cannot see it; empty for one that is only decoration, or another node.
-std::string label(const Node &n);
+/// image_node.blood has them.
+extern "C" void VeinImageLabel(const Node *n, OutText *out);
+inline std::string label(const Node &n) { std::string s; VeinImageLabel(&n, reinterpret_cast<OutText *>(&s)); return s; }
 
 // ---- Drawing without a window, for the service `picture`
 
