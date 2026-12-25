@@ -432,11 +432,11 @@ context menu of `F_MENU`, `bar.blood` the menu bar and the reading of described 
 - **Material.** A panel has Windows' own acrylic, corners (8 or 4 points) and shadow. Within a window it is what lies below, blurred
   and tinted. Both are a plain color without transparency effects. On its way out a panel has that color as well, since Windows' does
   not fade. `carries_material` in a panel gives the plain color.
-- **Menus.** Drawn by the host after Windows 11: Windows' own menus are light in a dark app. `menu::open(items, where)` returns at
-  once. A control opens one with `Where{node->window(), menu::anchorOf(*node)}`, with side `ON` over what is chosen now. An icon in the
-  notification area has no window: leave `over` out, and give its rectangle. `menu::read` turns what `desktop.Menu` wrote into items. A
-  menu gets every press and key until it closes; the press that closes it does nothing else. `menu::isOpen()` is for who
-  looks at messages before.
+- **Menus.** Drawn by the host after Windows 11: Windows' own menus are light in a dark app. `menu.open(items, at, who)` returns at
+  once. A control opens one with `controls.menus.open`, with side `.On` over what is chosen now; others give a `Where` with `anchor_of(node)`. An
+  icon in the notification area has no window: leave `over` out, and give its rectangle. `menu::read` of `menu.h` turns what `desktop.Menu`
+  wrote into items for C++. A menu gets every press and key until it closes; the press that closes it does nothing else. `is_open()` is for
+  who looks at messages before.
 - **The menu bar** shows for as long as Alt or F10 asks for it, over the top of the window; Alt with a letter opens a menu. Its shortcuts work
   all the time, after a `View.command` with the same keys. Exit, Undo to Select all and Paste as plain text show their keys, but
   what has the focus hears them itself. `Recents` is what Windows keeps for the app; without files it cannot be opened.

@@ -9,6 +9,7 @@ using namespace vein;
 #pragma clang diagnostic ignored "-Winvalid-offsetof"
 #define LIES(type, field, at) static_assert(offsetof(type, field) == at, #type "::" #field " is not where node.blood reads it")
 LIES(Node, slot, 8); LIES(Node, kind, 12); LIES(Node, component, 16); LIES(Node, id, 24); LIES(Node, parent, 32);
+LIES(Node, from, 40); LIES(Ref, id, 8);
 LIES(Node, host, 56); LIES(Node, frame, 88); LIES(Node, drawn, 104); LIES(Node, pinned, 120); LIES(Node, fade, 128);
 LIES(Node, state, 132); LIES(Node, paint, 136); LIES(Node, pose, 176); LIES(Node, posed, 224);
 LIES(Node, leaving, 284); LIES(Node, corners, 288); LIES(Node, smooth, 304); LIES(Node, widths, 308);

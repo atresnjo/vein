@@ -3,7 +3,7 @@
 // acrylic and shadow. They follow the pointer (also one button held from what opened them), the keyboard, the access letters
 // and the user's contrast colors, and are there for assistive technology.
 //
-//     menu::Where at{node->window(), menu::anchorOf(*node)};
+//     menu::Where at{window, menu::anchorAtPointer()};
 //     menu::open({menu::item("doc.on.doc|Copy", "cmd+c", [] { ... })}, at);
 //
 // It is written in menu.blood, bar.blood and context.blood. This is what C++ still has of it: the functions of items stay on this side,
@@ -51,8 +51,6 @@ struct Where {
     float width = 0;               // points it is wide at least
     std::function<void()> closed;  // it is gone, before what was chosen runs
 };
-/// What a node covers now, in pixels of the screen, for `anchor`.
-RECT anchorOf(const Node &n);
 /// The pointer, as an anchor.
 RECT anchorAtPointer();
 
@@ -61,10 +59,6 @@ void open(std::vector<Item> items, Where at);
 /// Closes it without a choice.
 void close();
 bool isOpen();
-/// The bar of menus shows, and hears the keys.
-bool barShows();
-/// Alt was used with a key that no window heard of: letting go of it does not show the bar.
-void altUsed();
 /// Other items in the open menu, or other marks: it stays where it is.
 void change(std::vector<Item> items);
 

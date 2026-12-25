@@ -36,10 +36,6 @@ MIDL_INTERFACE("1a8a926c-725c-4d42-a706-5a5a13ee9c13") TypedTextCalls : public I
 };
 
 extern "C" {
-/// Whether one of the host's menus is open or the menu bar shows, which hear the keys while the text keeps the focus.
-bool VeinTypingMenus();
-/// A key with Alt went to an input method, so letting go of Alt opens no menu.
-void VeinTypingAltUsed();
 /// `access::composes`.
 void VeinTypingComposes(Window *w, const wchar_t *words, uint64_t units, uint32_t at, uint32_t count, uint32_t targetAt, uint32_t targetLength, bool done);
 }

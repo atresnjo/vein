@@ -1,11 +1,8 @@
 // The C++ side of blood_input.h, and what input.h hands to input.blood.
 #include "input.h"
 #include "../access/access.h"
-#include "../overlay/menu.h"
 
 namespace vein {
-extern "C" bool VeinTypingMenus() { return menu::isOpen() || menu::barShows(); }
-extern "C" void VeinTypingAltUsed() { menu::altUsed(); }
 extern "C" void VeinTypingComposes(Window *w, const wchar_t *words, uint64_t units, uint32_t at, uint32_t count, uint32_t targetAt, uint32_t targetLength, bool done) {
     access::composes(w, units ? std::wstring_view(words, size_t(units)) : std::wstring_view(), {at, count}, {targetAt, targetLength}, done);
 }

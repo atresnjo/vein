@@ -1,4 +1,4 @@
-// What the controls in Blood have of the parts that are C++ still, and the methods a control has beside those of a node.
+// What the controls in Blood have of the dialogs, which are C++ still, and the methods a control has beside those of a node.
 #pragma once
 #include "../blood.h"
 
@@ -32,38 +32,7 @@ MIDL_INTERFACE("6b1f0a52-3c1e-4d0c-9a51-7d1be5a10101") ControlCalls : public IUn
     virtual void STDMETHODCALLTYPE typed(Node *n) = 0;
 };
 
-#pragma clang diagnostic push
-#pragma clang diagnostic ignored "-Wreturn-type-c-linkage"
 extern "C" {
-
-// ---- Words and symbols
-
-/// A short text that is set, for the caller to release, and what it takes. `align` is that of `text::Words`, `lines` 0 for as many as it
-/// needs. The size is in points before the user's text size.
-IUnknown *VeinCtlPage(const char *text, uint64_t length, const char *family, uint64_t familyLength, float size, uint32_t weight, uint32_t align, uint32_t lines, bool digits, float width, plain::Size *takes);
-void VeinCtlPageDraw(IUnknown *page, Draw *d, plain::Point at, uint32_t argb);
-/// The same with the letters between two places selected.
-void VeinCtlPageChosen(IUnknown *page, Draw *d, plain::Point at, uint32_t argb, uint32_t from, uint32_t to);
-/// For a line that is typed in, in points of the page: how high its first line is, the place nearest to a point, the caret's box at a
-/// place, and the boxes of a stretch, four floats each.
-float VeinCtlPageHigh(IUnknown *page);
-uint32_t VeinCtlPageHit(IUnknown *page, plain::Point p, bool *upper);
-void VeinCtlPageCaret(IUnknown *page, uint32_t at, bool upper, Rect *out);
-plain::Reader VeinCtlPageRects(IUnknown *page, uint32_t at, uint32_t length);
-bool VeinCtlHasSymbol(const char *name, uint64_t length);
-plain::Size VeinCtlSymbolSize(const char *name, uint64_t length, float size, uint32_t weight);
-void VeinCtlDrawSymbol(Draw *d, const char *name, uint64_t length, const Rect *box, float size, uint32_t weight, uint32_t argb, bool mirrored);
-
-// ---- Drawing
-
-bool VeinCtlOnPaper();
-
-// ---- What assistive technology hears
-
-void VeinCtlChanged(Node *n);
-void VeinCtlFocusMoved(Node *n);
-void VeinCtlHighlighted(Node *n, uint32_t part);
-bool VeinCtlAsked();
 
 // ---- The system's own panels
 
@@ -75,5 +44,4 @@ void VeinCtlCloseColors();
 void VeinCtlOpenFonts(const char *family, uint64_t length, float size, void (*to)(plain::Reader family, float size));
 void VeinCtlCloseFonts();
 }
-#pragma clang diagnostic pop
 }
