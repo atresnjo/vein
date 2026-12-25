@@ -29,8 +29,7 @@ void VeinMediaDrop(uint64_t fetch);
 uint64_t VeinMediaVoice(IUnknown *engine, uint64_t format, uint64_t told, int32_t *hr);
 /// `ID2D1DeviceContext::DrawBitmap` without a perspective, which Blood's own always has.
 void VeinMediaDraw(ID2D1DeviceContext *dc, ID2D1Bitmap *bitmap, const D2D1_RECT_F *to, uint32_t interpolation, const D2D1_RECT_F *from);
-/// `menu::isOpen` and `access::nameOf`.
-bool VeinMenuIsOpen();
+/// `access::nameOf`.
 plain::Reader VeinNameOf(Node *n);
 }
 #pragma clang diagnostic pop
