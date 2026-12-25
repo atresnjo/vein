@@ -1,0 +1,240 @@
+/// The performance monitor as numbers: rings of the last frames and rounds, what the main thread worked, the readings
+/// of each half second (frames per second, percentiles, dropped frames, the processor's share), what it tells and logs,
+/// and the look of its panel. Times are milliseconds on the clock of `now()`.
+namespace host.win.core.monitor
+
+pub const OFF: u32 = 0
+pub const HIDDEN: u32 = 1
+pub const PILL: u32 = 2
+pub const PANEL: u32 = 3
+/// How many of the last numbers a ring keeps.
+pub const FRAMES: u32 = 120
+/// The event of the source `monitor`.
+pub const ON_MONITOR: u32 = 6950
+/// The first frames and rounds fill caches, and are not counted.
+pub const WARM: u32 = 4
+
+/// The last numbers, the oldest first.
+pub struct Ring { pub count: u32 = 0, pub next: u32 = 0, pub v: [f64; 120] = [0f64; 120] }
+pub fn Ring.add(mut r: Ring, n: f64) {
+    r.v[r.next.to_u64()] = n
+    r.next = (r.next + 1) % FRAMES
+    if r.count < FRAMES { r.count += 1 }
+}
+/// 0 is the oldest.
+pub fn Ring.at(r: Ring, i: u32) -> f64 { r.v[((r.next + FRAMES - r.count + i) % FRAMES).to_u64()] }
+pub fn Ring.mean(r: Ring) -> f64 {
+    if r.count == 0 { return 0.0 }
+    let all = 0.0f64
+    for i in 0..r.count { all += r.at(i) }
+    all / r.count.to_f64()
+}
+
+/// The mean, the median, the 95th percentile and the longest.
+@derive(Copy) pub struct Spread { pub mean: f64 = 0.0, pub p50: f64 = 0.0, pub p95: f64 = 0.0, pub most: f64 = 0.0 }
+pub fn spread(r: Ring) -> Spread {
+    if r.count == 0 { return Spread {} }
+    let v: Vec<f64> = []
+    for i in 0..r.count { v.push(r.at(i)) }
+    v.sort_by { (a: f64, b: f64) -> std.Ordering => if a < b { .Less } else if b < a { .Greater } else { .Equal } }
+    let n = r.count.to_u64()
+    Spread { mean: r.mean(), p50: v[(n - 1) / 2], p95: v[(n.to_f64() * 0.95).ceil().to_u64() - 1], most: v[n - 1] }
+}
+
+/// `fps`, `most`, `hz`: frames shown in the last second, those the main thread could keep up with, refreshes; 0 unknown.
+/// `dropped`, `cpu`: shares, of the frames those longer than a refresh, and of one core, -1 unknown. `rounds`, `bytes`: of
+/// Vein in the last second, and of operations in one. `tick`, `gap`: between turns of the clock, and between shown frames.
+/// `main`, `own`: a frame's work on the main thread, and Vein's part of it. `blood`, `apply`: of one round.
+pub struct Readings {
+    pub fps: f64 = 0.0, pub most: f64 = 0.0, pub hz: f64 = 0.0, pub dropped: f64 = 0.0, pub cpu: f64 = -1.0, pub rounds: f64 = 0.0, pub bytes: f64 = 0.0,
+    pub memory: u64 = 0, pub views: u64 = 0,
+    pub tick: Spread = Spread {}, pub gap: Spread = Spread {}, pub main: Spread = Spread {}, pub own: Spread = Spread {}, pub blood: Spread = Spread {}, pub apply: Spread = Spread {},
+    /// The last frames' work, the newest last.
+    pub frames: Vec<f64> = [],
+}
+
+/// What it measures while it is on. `since`: at work since, 0 while it waits.
+pub struct Meter {
+    pub mode: u32 = 0,
+    pub since: f64 = 0.0, pub worked: f64 = 0.0, pub own: f64 = 0.0, pub last: f64 = 0.0, pub hz: f64 = 0.0,
+    pub cpu: f64 = 0.0, pub cpu_at: f64 = 0.0, pub share: f64 = -1.0,
+    pub drew: bool = false, pub cold_frames: u32 = 0, pub cold_rounds: u32 = 0, pub beats: u32 = 0,
+    pub frame_at: Ring = Ring {}, pub frame: Ring = Ring {}, pub frame_own: Ring = Ring {}, pub ticks: Ring = Ring {},
+    pub round_at: Ring = Ring {}, pub blood: Ring = Ring {}, pub apply: Ring = Ring {}, pub sizes: Ring = Ring {},
+}
+
+/// It is turned on at `now`, with the refresh rate and the processor's time so far.
+pub fn Meter.start(mut m: Meter, now: f64, hz: f64, cpu: f64) {
+    let mode = m.mode
+    m = Meter { mode, hz, cpu, cpu_at: now, cold_frames: WARM, cold_rounds: WARM }
+}
+/// The main thread begins to work. `loop`: a message loop asks, which waited until now; a loop inside another call that
+/// is at work already does not count. True when this one is to end it.
+pub fn Meter.begin(mut m: Meter, now: f64, loop_: bool) -> bool {
+    if m.mode == OFF || (m.since != 0.0 && !loop_) { return false }
+    m.since = now
+    true
+}
+/// The work that `begin` answered true for ends.
+pub fn Meter.end(mut m: Meter, now: f64) {
+    if m.since == 0.0 { return }
+    m.worked += now - m.since
+    m.since = 0.0
+}
+/// Something new showed in a window that is not the monitor's own.
+pub fn Meter.shown(mut m: Meter) { m.drew = true }
+/// A turn of the frame clock: a frame closes, counted when something new showed in it.
+pub fn Meter.turned(mut m: Meter, now: f64) {
+    // A longer pause is no late turn.
+    if m.last != 0.0 && now - m.last < 100.0 { m.ticks.add(now - m.last) }
+    let cost = m.worked + (if m.since != 0.0 { now - m.since } else { 0.0 })
+    let own = m.own
+    m.own = 0.0
+    m.last = now
+    m.worked = 0.0
+    if m.since != 0.0 { m.since = now }
+    if !m.drew { return }
+    m.drew = false
+    if m.cold_frames > 0 { m.cold_frames -= 1; return }
+    m.frame_at.add(now)
+    m.frame.add(cost)
+    m.frame_own.add(own)
+}
+/// A round with Blood, as `hooks().round` tells it: nanoseconds, and bytes of operations.
+pub fn Meter.heard(mut m: Meter, now: f64, blood: u64, apply: u64, bytes: u64) {
+    if m.mode == OFF { return }
+    m.own += (blood + apply).to_f64() / 1000000.0
+    if bytes == 0 { return }
+    if m.cold_rounds > 0 { m.cold_rounds -= 1; return }
+    m.round_at.add(now)
+    m.blood.add(blood.to_f64() / 1000000.0)
+    m.apply.add(apply.to_f64() / 1000000.0)
+    m.sizes.add(bytes.to_f64())
+}
+/// Every half second, with the refresh rate (0 unknown) and the processor's time: whether a whole second is over, when the
+/// processor's share is measured anew and the line is logged.
+pub fn Meter.beat(mut m: Meter, now: f64, hz: f64, cpu: f64) -> bool {
+    if hz > 0.0 { m.hz = hz }
+    m.beats += 1
+    if m.beats % 2 != 0 { return false }
+    if now > m.cpu_at { m.share = (cpu - m.cpu) / (now - m.cpu_at) }
+    m.cpu = cpu
+    m.cpu_at = now
+    true
+}
+/// What it reads at `now`, with the memory the app takes and how many views it has.
+pub fn Meter.read(m: Meter, now: f64, memory: u64, views: u64) -> Readings {
+    let r = Readings { memory, views, hz: m.hz, cpu: m.share }
+    let refresh = 1000.0 / (if m.hz > 0.0 { m.hz } else { 60.0 })
+    let (first, shown, late): (f64, u32, u32) = (0.0, 0, 0)
+    let gaps = Ring {}
+    for i in 0..m.frame_at.count {
+        let (at, cost) = (m.frame_at.at(i), m.frame.at(i))
+        if now - at <= 1000.0 { if shown == 0 { first = at }; shown += 1 }
+        if cost > refresh { late += 1 }
+        if i > 0 { gaps.add(at - m.frame_at.at(i - 1)) }
+        r.frames.push(cost)
+    }
+    for i in 0..m.round_at.count { if now - m.round_at.at(i) <= 1000.0 { r.rounds += 1.0 } }
+    r.main = spread(m.frame)
+    // Over the time from the first to now, so that an app that came to rest reads low.
+    r.fps = if shown > 1 && now > first { (shown - 1).to_f64() * 1000.0 / (now - first) } else { 0.0 }
+    r.most = if r.main.mean > 0.0 { 1000.0 / r.main.mean } else { 0.0 }
+    if r.hz > 0.0 && r.hz < r.most { r.most = r.hz }
+    r.dropped = if m.frame.count > 0 { late.to_f64() / m.frame.count.to_f64() } else { 0.0 }
+    r.bytes = m.sizes.mean()
+    r.tick = spread(m.ticks)
+    r.gap = spread(gaps)
+    r.own = spread(m.frame_own)
+    r.blood = spread(m.blood)
+    r.apply = spread(m.apply)
+    r
+}
+
+/// How it begins: `VEIN_FPS` (`collapsed`, `hidden`, anything else for the panel; empty, `0` or `false` for none), and
+/// `--fps` on the command line for the panel.
+pub fn mode(fps: str, flag: bool) -> u32 {
+    if flag { return PANEL }
+    match fps.clone() { "" | "0" | "false" => OFF, "collapsed" => PILL, "hidden" => HIDDEN, _ => PANEL }
+}
+/// What the source `monitor` hears: how it shows, and what it read, which may be nothing yet.
+pub fn told(mode: u32, read: Option<Readings>) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.new()
+    b.push_u32_le(mode)
+    let .Some(r) = read else { b.push_u32_le(0); return b }
+    b.push_u32_le(1)
+    for n in [r.fps, r.hz, r.dropped, r.main.mean, r.own.mean, r.own.p95] { b.push_u32_le(n.to_f32().to_bits()) }
+    b.push_u64_le(r.memory)
+    b
+}
+
+/// `x` with `places` digits after the point, as `%.*f` writes it; a tie rounds away from zero.
+pub fn fixed(x: f64, places: u32) -> str {
+    if x.is_nan() { return "nan" }
+    if !x.is_finite() { return if x < 0.0 { "-inf" } else { "inf" } }
+    let scale: u64 = 1
+    for _ in 0..places { scale *= 10 }
+    let n = (x.abs() * scale.to_f64()).round().to_u64()
+    let s = if x < 0.0 { "-" } else { "" }
+    std.text.push_u64(mut s, n / scale)
+    if places == 0 { return s }
+    s.push(".")
+    let part = n % scale
+    let digits = ""
+    std.text.push_u64(mut digits, part)
+    for _ in digits.len()..places.to_u64() { s.push("0") }
+    s.push(digits)
+    s
+}
+fn four(s: Spread) -> str { "${fixed(s.mean, 2)}/${fixed(s.p50, 2)}/${fixed(s.p95, 2)}/${fixed(s.most, 2)}" }
+/// The line it logs each second: milliseconds as mean/median/95th percentile/longest.
+pub fn line(r: Readings) -> str {
+    "fps ${fixed(r.fps, 0)}/${fixed(r.hz, 0)} frame ${four(r.main)} gap ${four(r.gap)} over ${fixed(r.dropped * 100.0, 0)}% own ${four(r.own)} rounds ${fixed(r.rounds, 0)} blood ${four(r.blood)} apply ${four(r.apply)} bytes ${fixed(r.bytes, 0)} cpu ${fixed(r.cpu * 100.0, 0)}% mem ${fixed(r.memory.to_f64() / 1000000.0, 1)} MB views ${r.views}"
+}
+
+// ---- The panel, at the top right of the window in front
+
+/// How long a refresh is.
+pub fn refresh(hz: f64) -> f64 { 1000.0 / (if hz > 0.0 { hz } else { 60.0 }) }
+/// The color of a frame's work: green within half a refresh, amber within one, red beyond.
+pub fn tone(ms: f64, refresh: f64) -> host.win.core.shape.Ink {
+    if ms <= refresh / 2.0 { host.win.core.shape.Ink { r: 0.30, g: 0.85, b: 0.45, a: 1.0 } }
+    else if ms <= refresh { host.win.core.shape.Ink { r: 0.98, g: 0.75, b: 0.25, a: 1.0 } }
+    else { host.win.core.shape.Ink { r: 0.98, g: 0.35, b: 0.33, a: 1.0 } }
+}
+fn pad(s: str, width: u64) -> str {
+    let out = ""
+    for _ in s.len()..width { out.push(" ") }
+    out.push(s)
+    out
+}
+/// What the pill says.
+pub fn rate(r: Readings) -> str { "${fixed(r.fps, 0)} FPS" }
+/// What the panel says, in lines for a font of fixed width.
+pub fn lines(r: Readings) -> str {
+    let s = "${pad(fixed(r.fps, 0), 4)} FPS   max ${fixed(r.most, 0)} · ${if r.hz > 0.0 { "${fixed(r.hz, 0)} Hz" } else { "-" }}\n"
+    s.push(row_of("TICK ", r.tick)); s.push("gap ${fixed(r.gap.p95, 1)}\n")
+    s.push(row_of("MAIN ", r.main)); s.push("drop ${fixed(r.dropped * 100.0, 0)}%\n")
+    s.push(row_of("VEIN ", r.own)); s.push("${fixed(r.rounds, 0)}/s\n")
+    s.push(row_of("BLOOD", r.blood)); s.push("\n")
+    s.push(row_of("APPLY", r.apply)); s.push("${fixed(r.bytes / 1000.0, 1)} KB\n")
+    s.push("CPU ${if r.cpu < 0.0 { "-" } else { "${fixed(r.cpu * 100.0, 0)}%" }}  MEM ${fixed(r.memory.to_f64() / 1000000.0, 0)} MB  VIEWS ${r.views}")
+    s
+}
+fn row_of(name: str, s: Spread) -> str { "$name${pad(fixed(s.mean, 2), 6)}  p95 ${pad(fixed(s.p95, 2), 6)}  " }
+
+/// The panel's room around its words, and the height of its bars.
+pub const PAD: f32 = 8.0
+pub const BARS: f32 = 36.0
+/// The size of the pill or the panel for words `w` by `h` points, and the radius of its corners.
+pub fn size(w: f32, h: f32, pill: bool) -> (f32, f32, f32) {
+    if pill { return (w + 20.0, h + 8.0, (h + 8.0) / 2.0) }
+    (std.num.max(w + 2.0 * PAD, 262.0f32), h + BARS + PAD * 3.0, 8.0)
+}
+/// The bar of frame `i` of `count`, the newest at the right, in a graph at `x` that is `w` wide: its left, width and
+/// height. Twice a refresh fills it.
+pub fn bar(i: u64, count: u64, ms: f64, refresh: f64, x: f32, w: f32) -> (f32, f32, f32) {
+    let step = w / FRAMES.to_f32()
+    let h = (ms / refresh).to_f32() * BARS / 2.0
+    (x + (FRAMES.to_u64() - count + i).to_f32() * step, step - 0.5, if h < 1.0 { 1.0 } else if h > BARS { BARS } else { h })
+}
