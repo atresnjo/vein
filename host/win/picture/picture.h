@@ -2,6 +2,7 @@
 // the main thread unless it says otherwise.
 #pragma once
 #include "../host.h"
+#include "../blood.h"
 
 namespace vein { struct OutText; }
 
@@ -56,18 +57,24 @@ inline HBITMAP bitmapOf(const Pixels &p) { return p.bits ? VeinBitmapOf(p.bits.g
 /// A bitmap of today's device, for as long as `gfx().generation` stays the same.
 inline Com<ID2D1Bitmap1> upload(const Pixels &p) { Com<ID2D1Bitmap1> b; if (p.bits) b.Attach(VeinUpload(p.bits.get(), p.size(), p.w, p.h)); return b; }
 
-// ---- Where a picture comes from
+// ---- Where a picture comes from: loading.blood
 
 struct Source {
-    uint32_t kind = 0; // 0 none, 1 the web, 2 a file, 3 what came with the app, 4 bytes
-    std::string text;  // the address, the file's whole path (empty when it is none of the app's), its name in the app
-    std::shared_ptr<const std::string> bytes;
-    uint64_t key = 0;  // tells it from others of its kind
+    uint32_t kind = 0;  // 0 none, 1 the web, 2 a file, 3 what came with the app, 4 bytes
+    uint64_t key = 0;   // tells it from others of its kind
+    std::string record; // as `put_src` of vein/image.blood wrote it
     explicit operator bool() const { return kind != 0; }
     bool operator==(const Source &o) const { return kind == o.kind && key == o.key; }
 };
+extern "C" uint64_t VeinPicSource(const uint8_t *record, uint64_t length, uint32_t *kind, uint64_t *key);
 /// What `put_src` of vein/image.blood wrote.
-Source readSource(Reader &r);
+inline Source readSource(Reader &r) {
+    Source s;
+    const uint64_t n = VeinPicSource(r.at, uint64_t(r.end - r.at), &s.kind, &s.key);
+    s.record.assign(reinterpret_cast<const char *>(r.at), size_t(n));
+    r.at += n;
+    return s;
+}
 
 enum Fit : uint32_t { FILL, FIT, STRETCH, CENTER, SHRINK };
 struct Want {
@@ -78,8 +85,9 @@ struct Want {
     bool frames = false; // all of an animation, or the first one alone
     float screen = 1;    // pixels per point
 };
+extern "C" plain::Size VeinPicBucket(plain::Size points, float scale);
 /// The pixels of a box of `points`, rounded up, so that a small change decodes nothing anew.
-Size bucket(Size points, float scale);
+inline Size bucket(Size points, float scale) { return VeinPicBucket(plain::of(points), scale); }
 
 // ---- Pictures
 
@@ -107,58 +115,104 @@ public:
     size_t cost() const { size_t n = 0; for (auto &f : frames) n += f->size(); return n; }
 };
 using PicRef = std::shared_ptr<const Pic>;
+/// The picture an object of picture/blood.h holds; it takes the object. flat.cpp.
+PicRef unheld(IUnknown *pic);
+
+/// What who waits for a picture hears from loading.blood, for as long as the call: `data` is his, the picture is not held. When
+/// `stopped`, nothing is to be done but to let go of `data`.
+struct Told { void *data; IUnknown *pic; const char *why; uint64_t length; bool stopped; };
+extern "C" {
+IUnknown *VeinPicCachedOf(const uint8_t *record, uint64_t length, plain::Size px, uint32_t fit, float blur, uint32_t page, bool frames, float screen);
+IUnknown *VeinPicAtOnceOf(const uint8_t *record, uint64_t length, plain::Size px, uint32_t fit, float blur, uint32_t page, bool frames, float screen);
+IUnknown *VeinPicBegin(const uint8_t *record, uint64_t length, plain::Size px, uint32_t fit, float blur, uint32_t page, bool frames, float screen, bool urgent, DWORD (WINAPI *hears)(void *told), void *data);
+uint32_t VeinPicEditionNow();
+void VeinPicFollow(DWORD (WINAPI *hears)(void *told), void *data);
+void VeinPicTrim();
+IUnknown *VeinPicHeldNew();
+IUnknown *VeinPicHeldGet(IUnknown *held, const uint8_t *record, uint64_t length, plain::Size box, float scale, uint32_t fit, float blur, bool frames, DWORD (WINAPI *hears)(void *told), void *data);
+bool VeinPicHeldFailed(IUnknown *held);
+plain::Rect VeinPicPlaced(plain::Size own, plain::Size box, uint32_t fit, plain::Point focus);
+}
+inline const uint8_t *recordOf(const Source &s) { return reinterpret_cast<const uint8_t *>(s.record.data()); }
 
 /// The one that is in memory already, or null.
-PicRef cached(const Source &src, const Want &want);
+inline PicRef cached(const Source &src, const Want &w) {
+    return unheld(VeinPicCachedOf(recordOf(src), src.record.size(), plain::of(w.px), w.fit, w.blur, w.page, w.frames, w.screen));
+}
 /// The same, and one that needs no download is read and decoded at once: for a drawing that cannot wait for it. Null for
 /// one of the web that is not here yet.
-PicRef atOnce(const Source &src, const Want &want);
+inline PicRef atOnce(const Source &src, const Want &w) {
+    return unheld(VeinPicAtOnceOf(recordOf(src), src.record.size(), plain::of(w.px), w.fit, w.blur, w.page, w.frames, w.screen));
+}
 
 /// A load under way; it is called off when this goes.
 class Load {
 public:
-    struct Inside;
     Load() = default;
-    explicit Load(std::shared_ptr<Inside> in) : in(std::move(in)) {}
-    Load(Load &&) = default;
-    Load &operator=(Load &&o) { if (this != &o) { stop(); in = std::move(o.in); } return *this; }
-    ~Load() { stop(); }
-    void stop();
-    explicit operator bool() const { return in != nullptr; }
+    explicit Load(IUnknown *seat) { this->seat.Attach(seat); }
+    void stop() { seat.Reset(); }
+    explicit operator bool() const { return seat != nullptr; }
 private:
-    std::shared_ptr<Inside> in;
+    Com<IUnknown> seat;
 };
 /// Loads a picture off the main thread, together with others who want the same, and answers once and later, on the main
 /// thread: the picture, or null and why. `urgent` ones, which are on the screen, go first.
 using Got = std::function<void(PicRef pic, const std::string &error)>;
-Load load(const Source &src, const Want &want, bool urgent, Got got);
+inline DWORD WINAPI toldGot(void *told) {
+    const Told &t = *static_cast<const Told *>(told);
+    const std::unique_ptr<Got> got(static_cast<Got *>(t.data));
+    if (!t.stopped && *got) {
+        if (t.pic) t.pic->AddRef();
+        try { (*got)(unheld(t.pic), std::string(t.why, size_t(t.length))); } catch (...) {}
+    }
+    return 0;
+}
+inline Load load(const Source &src, const Want &w, bool urgent, Got got) {
+    return Load(VeinPicBegin(recordOf(src), src.record.size(), plain::of(w.px), w.fit, w.blur, w.page, w.frames, w.screen, urgent, toldGot, new Got(std::move(got))));
+}
 
 /// A picture that something draws: asked for in each drawing, it loads what is missing and says when to draw again. The
-/// one before stays until a sharper one is there.
+/// one before stays until a sharper one is there. held.blood has it.
 class Held {
 public:
+    Held() = default;
+    Held(const Held &) = delete;
+    Held &operator=(const Held &) = delete;
     /// What there is of `src` now for a box of `box` points, or null; `came` runs when more is.
-    PicRef get(const Source &src, Size box, float scale, uint32_t fit, const std::function<void()> &came, float blur = 0, bool frames = false);
+    PicRef get(const Source &src, Size box, float scale, uint32_t fit, const std::function<void()> &came, float blur = 0, bool frames = false) {
+        if (!it) it.Attach(VeinPicHeldNew());
+        *tell = came;
+        return unheld(VeinPicHeldGet(it.Get(), recordOf(src), src.record.size(), plain::of(box), scale, fit, blur, frames, toldCame, tell.get()));
+    }
     /// It will not come: the source cannot be read.
-    bool failed() const { return error; }
-    void drop();
+    bool failed() const { return it && VeinPicHeldFailed(it.Get()); }
+    void drop() { it.Reset(); }
 private:
-    Source source;
-    Want asked, has;
-    PicRef pic;
-    Load loading;
-    bool error = false;
-    uint32_t edition = 0;
+    static DWORD WINAPI toldCame(void *told) {
+        const Told &t = *static_cast<const Told *>(told);
+        auto &came = *static_cast<std::function<void()> *>(t.data);
+        if (!t.stopped && came) { auto now = came; try { now(); } catch (...) {} }
+        return 0;
+    }
+    std::unique_ptr<std::function<void()>> tell = std::make_unique<std::function<void()>>();
+    Com<IUnknown> it; // after `tell`, which it may tell until it goes
 };
 /// Where a picture of `own` points lies in a box: by how it fits, and which part of it stays in view (0 to 1 each way).
-Rect placed(Size own, Size box, uint32_t fit, Point focus = {0.5f, 0.5f});
+inline Rect placed(Size own, Size box, uint32_t fit, Point focus = {0.5f, 0.5f}) {
+    const plain::Rect r = VeinPicPlaced(plain::of(own), plain::of(box), fit, plain::of(focus));
+    return {r.x, r.y, r.w, r.h};
+}
 
 /// Grows when a site has other headers: what came from the web is asked for again. `onAgain` runs then, for what draws
-/// pictures and does not ask in each drawing.
-uint32_t edition();
-Stop onAgain(std::function<void()> fn);
+/// pictures and does not ask in each drawing, for as long as the app runs.
+inline uint32_t edition() { return VeinPicEditionNow(); }
+inline DWORD WINAPI toldAgain(void *told) {
+    try { (*static_cast<std::function<void()> *>(static_cast<const Told *>(told)->data))(); } catch (...) {}
+    return 0;
+}
+inline void onAgain(std::function<void()> fn) { VeinPicFollow(toldAgain, new std::function<void()>(std::move(fn))); }
 /// Forgets the decoded pictures and downloads held in memory. What is shown keeps its own.
-void trim();
+inline void trim() { VeinPicTrim(); }
 
 /// The words an `image` component has for those who cannot see it; empty for one that is only decoration, or another node.
 /// image_node.blood has them.
