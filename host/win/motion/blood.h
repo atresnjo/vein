@@ -17,7 +17,5 @@ uint64_t VeinScrollId(const Node *n);
 /// Whether the decoration of that key takes part in drawing its node: around all the others, as a picture of the whole node takes
 /// the place of all they draw.
 void VeinMotionDraws(Node *n, uint64_t key, bool on);
-/// Whether this is drawn for the first of the sheets of the window that the node is in.
-bool VeinMotionFirstSheet(const Draw *d, const Node *n);
 }
 }

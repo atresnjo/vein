@@ -66,7 +66,7 @@ Every `.cpp` in `host/win/*/` is compiled into the app. A file names the librari
 | Folder | What is there |
 |---|---|
 | `host/win/host.h` | the contract: nodes, drawing, input, registering, threads, the app |
-| `host/win/core/main.cpp` | `wWinMain`, the message loop, timers, `post`, the frame clock, the app's name and folders, the log |
+| `host/win/core/main.blood`, `time.blood` | `wWinMain`, the start and the end, the log, the message loop, the app's name and folders, the environment; `post`, timers and the frame clock (`flat_main.cpp` has host.h's functions for them, a line or two each) |
 | `host/win/core/loop.cpp` | the conversation with Blood: events in, operations out; slots; what the parts registered |
 | `host/win/core/node.blood`, `color.blood`, `draw.blood` | boxes, their looks and hit testing; colors; devices and drawing the tree (`flat_node.cpp` and `flat_draw.cpp` have the methods of `Node` and host.h's functions for them, a line each) |
 | `host/win/core/paint.blood` | what a window shows: which part is drawn again, and the sheets around visuals of other devices (`Painter` of `core.h` holds a window's; `flat_paint.cpp` has what it asks of the C++, and `Node`'s destructor) |
@@ -90,21 +90,21 @@ Every `.cpp` in `host/win/*/` is compiled into the app. A file names the librari
 | `host/win/code/` | The code editor, in Blood. Without Windows: `mirror.blood`, the text; `laid.blood`, the letters of a row; `sheet.blood`, rows and places; `ink.blood`, what is drawn; `code.blood`, keys, the pointer and what is told; `typing.blood`, input methods; `words.blood`, assistive technology; `diff.blood`, selecting in a diff view. With it: `code_win.blood`, the node, and `laid_win`, `ink_win`, `words_win` and `diff_win` for the others. `kept.blood`: what a node remembers when it has lists |
 | `host/win/rich/` | The rich text editor, in Blood: `story.blood`, its text, read paragraph by paragraph and set only where it changed, and where everything in it is; `story_win.blood` and `draw_win.blood`, setting it with DirectWrite and drawing it; `editor.blood`, `hands.blood`, `reads.blood`, `board.blood`, what the document says and hears, keys and the pointer, assistive technology, copying, pasting and RTF, none of which knows Windows; `node.blood` with `node_talk.blood`, `node_hands.blood`, `node_reads.blood` and `board_win.blood`, the same asked of Windows |
 | `host/win/touch/` | In Blood: `finger.blood`: what a finger or a pen is for, with `gesture.blood`, what it decides without Windows; `slide.blood`: scroll views under it; `roll.blood`: what scrolls itself; `zoom.blood`, `swipe.blood`, `lift.blood`, `refresh.blood`: two fingers, and what a list does with one. Nothing for other parts: what they need is in `host.h` |
-| `host/win/core/dev.cpp` | only with `--dev`: the line to the Mac of `vein dev`, taking new code, and the bar that shows errors |
+| `host/win/core/use/` | only with `--dev`, which names the part `dev`: `dev.blood`, taking new code, rounds that may trap and the bar that shows errors; `dev_link.blood`, the program that fetches what the Mac built and starts it as the app; `dev_line.blood`, their connection, with `dev_order.blood`, what goes over it, without Windows. `dev.cpp` puts it between loop.cpp and the app |
 | `host/win/update/` | In Blood: `update_win.blood`: feeds, downloads and installing, with `fetch.blood` and `archive.blood`, what they decide; `trust.blood`: whose signature a program has; `swap_win.blood` with `swap.blood`: putting a new version in the place of the old; `setup_win.blood` with `setup.blood`: installing and removing; `words.blood`: what they say. The installer is a program of its own, `tools/windows/installer.blood`, with `installer.blood`, what it decides |
 | `host/win/access/` | `access.h`: how a node describes itself to screen readers; `tree.blood`: which elements there are; `provider.blood`, `range.blood`: UI Automation's questions about them and their text; `notice.blood`: what is told without a question; `roles`, `said`, `changes`, `units`: the rules without Windows |
 
 ## How it starts and ends
 
-1. Before `wWinMain`, each file registers itself in its `VEIN_LOAD { ... }` block. No window or device exists yet: it may
-   only call `onFacet`, `onKind`, `onNative`, `onCall`, `onSource`, `atLaunch`, `atEnd` and set `hooks()`.
+1. `wWinMain` has the host's Blood ready, and each file registers itself: C++ in its `VEIN_LOAD { ... }` block, then Blood in its `load`. No
+   window or device exists yet: a file may only call `onFacet`, `onKind`, `onNative`, `onCall`, `onSource` and what else registers, and set `hooks()`.
 2. `hooks().instead` may do something else with the program and end it: installing and removing (`--vein-install`, `--vein-uninstall`,
-   `--vein-remove`), and the line of `vein dev`. Then OLE, the clock, and what `atLaunch` was given (one that answers `false` ends the app at once: a second instance).
+   `--vein-remove`), and the line of `vein dev`. Then OLE, the clock, and what `host.at_launch` was given (one that answers `false` ends the app at once: a second instance).
 3. The devices, the window class, and the first window, still hidden, so that Blood hears its real size.
 4. `vein_open`, then `EV_START` with the environment. Blood answers with the first tree.
 5. The window shows, already drawn.
 
-`quit()` ends without asking: views hear it (`life`), windows hide and keep their places, `atEnd` runs, and the process
+`quit()` ends without asking: views hear it (`life`), windows hide and keep their places, what `host.at_end` was given runs, and the process
 goes while threads may still run. Closing the last window asks `hooks().mayQuit` first, and `hooks().keepsRunning` whether
 the app goes on without one. A trap in Blood is logged, shown when nobody reads the log, and ends the process.
 
@@ -276,7 +276,7 @@ example of what exactly happens.
 | 16 | Rich text editor | `rich/*` | rich text |
 | 17 | Code editor and differences | `code/*` | code editor, code, diff |
 | 18 | Programs and the terminal | `term/*` | terminal |
-| 19 | Development, packaging, updates | `bin/vein`, `tools/windows/*`, `core/dev.cpp`, `update/*` | desktop |
+| 19 | Development, packaging, updates | `bin/vein`, `tools/windows/*`, `core/use/*`, `update/*` | desktop |
 
 ### 1. The core's rest
 
