@@ -504,6 +504,12 @@ void VeinToldClosing(Window *w);
 void VeinWork(void (*f)(uint64_t data), uint64_t data);
 void VeinApart(void (*f)(uint64_t data), uint64_t data);
 
+/// The app's Blood has a runtime beside the host's, with the same names, which is reached by these. The code of the trap that ended
+/// the last call into the app on this thread, or 0, and what it said; and that the thread needs none of the app's memory any more.
+int32_t VeinAppTrap();
+plain::Reader VeinAppTrapMessage();
+void VeinAppThreadLeave();
+
 double VeinNow();
 Timer VeinAfter(uint32_t ms, void (*f)(IUnknown *data), IUnknown *data);
 Timer VeinEvery(uint32_t ms, void (*f)(IUnknown *data), IUnknown *data);
