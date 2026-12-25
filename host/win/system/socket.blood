@@ -1,6 +1,6 @@
-/// What WebSockets and server-sent events decide without WinHTTP: the numbers and words of a socket's end, how often the
-/// connection below it asks for a sign of life, and the reading of an event stream. WinHTTP carries both, in
-/// `system/socket.cpp`.
+/// WebSockets, through WinHTTP, and server-sent events, which are requests that do not end. Both live as long as their
+/// source. First what they decide without Windows: the numbers and words of a socket's end, how often the connection below
+/// it asks for a sign of life, and the reading of an event stream.
 namespace host.win.system.socket
 
 pub const LARGEST: u64 = 8388608      // bytes of a message that comes
@@ -132,4 +132,573 @@ fn Events.event(mut e: Events) -> Option<Event> {
     let name = std.mem.replace(mut e.name, [])
     if data.len() == 0 { return .None }
     .Some(Event { kind: if name.len() == 0 { std.bytes.of_str("message") } else { name }, id: e.last.clone(), data: data[0..data.len() - 1].to_vec() })
+}
+
+// With Windows
+
+const ON_OPEN: u32 = 3210
+const ON_WORDS: u32 = 3211
+const ON_BYTES: u32 = 3212
+const ON_CLOSED: u32 = 3213
+const ON_BROKEN: u32 = 3214
+const ON_STREAM: u32 = 3220
+const ON_EVENT: u32 = 3221
+const ON_STREAM_LOST: u32 = 3222
+const ROOM: u64 = 65536 // bytes read at once
+
+/// A socket. All of it happens on the main thread, which WinHTTP's threads tell what is done. What WinHTTP reads and
+/// writes lies at `room` and `on_way`, and each handle holds this until it is gone.
+///
+/// WinHTTP answers pings by itself, but neither lets us send one nor tells of a pong. So a socket that is to notice when the
+/// network went away has the connection below it ask: TCP's keep-alive waits as long and gives up as fast as the app
+/// says, and any computer answers it.
+@derive(Copy) struct Socket {
+    slot: u32,
+    url: win.Text,
+    server: win.Text, path: win.Text, safe: bool, // for its cookies
+    every: u32, patience: u32,
+    own: win.HINTERNET,                 // a session, for one that asks for signs of life
+    connection: win.HINTERNET, request: win.HINTERNET, socket: win.HINTERNET,
+    open: bool,
+    over: bool,                         // nothing more is told
+    sending: bool, saying: bool,        // `on_way` is; so is the end
+    asked: bool, said: bool,            // the app closes it; the other side was told
+    code: u32, reason: win.Text, reason_at: u64,
+    waiting: win.List<Message>,
+    on_way: u64, room: u64,             // what is written; what is read
+    told: u64,                          // where WinHTTP may write what it read and of which kind, until it tells
+    message: u64, length: u64,          // the message that is read
+    context: u64,                       // the request's
+    secure: u32, resends: u32, heard: f64,
+    limit: u64,                         // for opening, and for the answer to the end
+}
+@derive(Copy) struct Message { binary: bool, bytes: win.Text }
+const SOCKET: win.Kind<Socket> = win.kind("host.win.system.socket.socket")
+/// What a handle holds: the socket, and whether it is the socket's own or the request's before.
+@derive(Copy) struct Holder { me: win.Strong<win.IUnknown>, upgraded: bool }
+/// What WinHTTP told, on its way to the main thread.
+@derive(Copy) struct Told { me: win.Strong<win.IUnknown>, what: u32, a: u32, b: u32 }
+@derive(Copy) struct Ref { me: win.Strong<win.IUnknown> }
+/// What a source holds; the key finds it for what the app sends.
+@derive(Copy) struct Source { me: win.Strong<win.IUnknown>, key: win.Text }
+/// The sockets by their keys, which do not hold them.
+const NAMED: win.Fixed<win.Table<u64>> = win.fixed("host.win.system.socket.named")
+
+/// A stream of events, which asks again when it broke, for what comes after the last one it had. It hears its request itself.
+@derive(Copy) struct Stream {
+    slot: u32, url: win.Text, headers: win.Text, // the app's, as `takePairs` reads them
+    fetch: u64, again: u64, over: bool,
+    line: win.Text, data: win.Text, name: win.Text, last: win.Text, retry: u32, after_return: bool, begun: bool,
+}
+const STREAM: win.Kind<Stream> = win.kind("host.win.system.socket.stream")
+@derive(Copy) struct Heard { me: win.Strong<host.FetchCalls> }
+
+/// What WinHTTP tells of a socket.
+fn told_of() -> u32 {
+    win.WINHTTP_CALLBACK_FLAG_ALL_COMPLETIONS | win.WINHTTP_CALLBACK_FLAG_HANDLES | win.WINHTTP_CALLBACK_FLAG_SECURE_FAILURE
+        | win.WINHTTP_CALLBACK_STATUS_CLOSE_COMPLETE | win.WINHTTP_CALLBACK_STATUS_SHUTDOWN_COMPLETE
+}
+// What the main thread is told.
+const T_SECURE: u32 = 1
+const T_SENT: u32 = 2
+const T_HEADERS: u32 = 3
+const T_FAILED: u32 = 4
+const T_CAME: u32 = 5
+const T_WROTE: u32 = 6
+const T_CLOSED: u32 = 7
+const T_BROKE: u32 = 8
+
+pub fn load() needs { host.win.All, std.Unsafe } {
+    SOCKET.begin()
+    let t: win.IUnknown = SOCKET.face()
+    win.Basis.last(t.raw, { me => ended(win.IUnknown { raw: me }) })
+    SOCKET.done()
+    STREAM.begin()
+    let e: host.FetchCalls = STREAM.face()
+    host.FetchCalls_on.head(e, { me, status, kind => headed(me, status, kind) })
+    host.FetchCalls_on.part(e, { me, bytes => came_in(me, bytes) })
+    host.FetchCalls_on.end(e, { me, failed, outcome, words => stream_ended(me, failed, outcome, words) })
+    STREAM.done()
+    host.on_source("socket", { slot, move r => socket_started(slot, r) }, { s => socket_stopped(s) })
+    host.on_call("socket.send", { _, move r => asked_send(r) })
+    host.on_call("socket.close", { _, move r => asked_close(r) })
+    host.on_source("events", { slot, move r => stream_started(slot, r) }, { s => stream_stopped(s) })
+}
+
+// The app's calls
+
+fn socket_started(slot: u32, args: host.Reader) -> Source needs { host.win.All, std.Unsafe } {
+    let r = args
+    let key = r.str()
+    let made: win.Own<win.IUnknown> = SOCKET.make()
+    defer made.release()
+    let me = made.it()
+    SOCKET.edit(me, { mut s => s.slot = slot })
+    // Before it starts: what the app sends when it hears of it finds it.
+    let k = win.key(key)
+    NAMED.edit({ mut all => all.set(k, me.raw) })
+    start(me, r)
+    Source { me: win.strong(me), key: win.kept(key) }
+}
+fn socket_stopped(s: Source) needs { host.win.All, std.Unsafe } {
+    let me = s.me.get()
+    leave(me)
+    let k = win.key(s.key.get())
+    NAMED.edit({ mut all => if all.get(k) == .Some(me.raw) { all.remove(k) } })
+}
+/// The socket of the key that comes first, held for the call.
+fn named(mut r: host.Reader) -> win.Own<win.IUnknown> needs { host.win.All, std.Unsafe } {
+    let k = win.key(r.str())
+    let .Some(raw) = NAMED.get().get(k) else { return win.none<win.IUnknown>() }
+    win.own(win.IUnknown { raw })
+}
+fn asked_send(args: host.Reader) needs { host.win.All, std.Unsafe } {
+    let r = args
+    let me = named(mut r)
+    defer me.release()
+    let binary = r.flag()
+    if !me.empty() { send(me.it(), binary, r.data()) }
+}
+fn asked_close(args: host.Reader) needs { host.win.All, std.Unsafe } {
+    let r = args
+    let me = named(mut r)
+    defer me.release()
+    let code = r.u32()
+    if !me.empty() { close(me.it(), code, r.str()) }
+}
+
+// Opening
+
+fn start(me: win.IUnknown, args: host.Reader) needs { host.win.All, std.Unsafe } {
+    let r = args
+    let url = r.str()
+    let headers = pairs(mut r)
+    let _ = r.u32() // `again`
+    let every = r.u32()
+    let patience = patience(r.u32())
+    let _ = host.C.VeinOffline() // to know it when this fails
+    let to = host.C.VeinAddress(host.of(url), host.of("ws"), host.of("wss"))
+    if !to.has() { lost(me, .Failed, "not a socket's address: $url"); return }
+    let a = to
+    let (_, _, server, path) = (a.str(), a.str(), a.str(), a.str())
+    let _ = a.str()
+    let _ = a.u32()
+    let safe = a.flag()
+    SOCKET.edit(me, { mut s => s.url = win.kept(url); s.server = win.kept(server); s.path = win.kept(path); s.safe = safe; s.every = every; s.patience = patience })
+    let limit = host.after(OPENING.to_f64() / 1000.0, Ref { me: win.strong(me) }, { r => opening_over(r) })
+    SOCKET.edit(me, { mut s => s.limit = limit })
+    let e = begin(me, headers[..])
+    if e != 0 { lost_by(me, e, 0) }
+}
+fn opening_over(r: Ref) needs { host.win.All, std.Unsafe } { lost(r.me.get(), .TimedOut, "the server did not answer") }
+/// The error, or 0.
+fn begin(me: win.IUnknown, headers: [host.win.system.http.Header]) -> u32 needs { host.win.All, std.Unsafe } {
+    let s = SOCKET.state(me)
+    if s.every != 0 {
+        // Only a session has it, and only until something is opened with it. Windows asks ten times before it gives up.
+        let own = host.C.VeinNewSession()
+        SOCKET.edit(me, { mut x => x.own = own })
+        let (time, interval) = keepalive(s.every, s.patience)
+        let ask = win.cell(win.tcp_keepalive { onoff: 1, keepalivetime: time, keepaliveinterval: interval })
+        defer ask.release()
+        if own.raw != 0 && win.WinHttpSetOption(own, win.WINHTTP_OPTION_TCP_KEEPALIVE, ask.at(), win.size_tcp_keepalive) == 0 { host.log("a socket cannot ask for a sign of life: ${win.Rt.GetLastError()}") }
+    }
+    let own = SOCKET.state(me).own
+    let (connection, request) = (win.HINTERNET { raw: 0 }, win.HINTERNET { raw: 0 })
+    let url = s.url.get()
+    let e = host.C.VeinOpenRequest(host.of(url), host.of("ws"), host.of("wss"), host.of("GET"), if own.raw != 0 { own } else { host.C.VeinWebSession() }, mut connection, mut request)
+    SOCKET.edit(me, { mut x => x.connection = connection; x.request = request })
+    if e != 0 { return e }
+    let holder = win.boxed(Holder { me: win.strong(me), upgraded: false })
+    let context = win.cell(holder.it().raw)
+    defer context.release()
+    if win.WinHttpSetStatusCallback(request, told_by(), told_of(), 0) == win.WINHTTP_INVALID_STATUS_CALLBACK || win.WinHttpSetOption(request, win.WINHTTP_OPTION_CONTEXT_VALUE, context.at(), 8) == 0 {
+        let e = win.Rt.GetLastError()
+        let _ = win.WinHttpSetStatusCallback(request, 0, 0, 0)
+        holder.release()
+        return e
+    }
+    let raw = holder.give() // until the handle is gone
+    SOCKET.edit(me, { mut x => x.context = raw })
+    let old = win.cell(0u32) // only the first version of HTTP can become a socket
+    defer old.release()
+    let _ = win.WinHttpSetOption(request, win.WINHTTP_OPTION_ENABLE_HTTP_PROTOCOL, old.at(), 4)
+    if win.WinHttpSetOption(request, win.WINHTTP_OPTION_UPGRADE_TO_WEB_SOCKET, 0, 0) == 0 { return win.Rt.GetLastError() }
+    let tidy = host.C.VeinTidyHeaders(encoded(headers)[..], host.of(url), host.of("ws"), host.of("wss"))
+    let t = tidy
+    let sent = host.win.system.cookies.with(pairs(mut t)[..], server_of(me))
+    let e = host.C.VeinAddHeaders(request, encoded(sent[..])[..])
+    if e != 0 { return e }
+    if win.WinHttpSendRequest(request, win.no_text(), 0, 0, 0, 0, raw) != 0 { 0 } else { win.Rt.GetLastError() }
+}
+fn server_of(me: win.IUnknown) -> host.win.system.address.Address needs { host.win.All, std.Unsafe } {
+    let s = SOCKET.state(me)
+    host.win.system.address.Address { scheme: "", user: "", host: s.server.get(), path: s.path.get(), fragment: "", port: 0, secure: s.safe, foreign: false }
+}
+fn answered(me: win.IUnknown) needs { host.win.All, std.Unsafe } {
+    let request = SOCKET.state(me).request
+    host.win.system.cookies.take(request, server_of(me))
+    let status = host.C.VeinStatusOf(request)
+    if status != win.HTTP_STATUS_SWITCH_PROTOCOLS { lost(me, .Failed, "no socket, but status $status"); return }
+    let holder = win.boxed(Holder { me: win.strong(me), upgraded: true })
+    let socket = win.WinHttpWebSocketCompleteUpgrade(request, holder.it().raw)
+    if socket.raw == 0 { let e = win.Rt.GetLastError(); holder.release(); lost_by(me, e, 0); return }
+    let _ = holder.give()
+    let _ = win.WinHttpSetStatusCallback(socket, told_by(), told_of(), 0)
+    let (room, told) = (win.Rt.calloc(ROOM, 1), win.Rt.calloc(2, 4))
+    SOCKET.edit(me, { mut s => s.socket = socket; s.room = room; s.told = told })
+    let_go(me, H_REQUEST)
+    let_go(me, H_CONNECTION)
+    let every = SOCKET.state(me).every
+    if every != 0 {
+        let ms = win.cell(pings(every))
+        defer ms.release()
+        let _ = win.WinHttpSetOption(socket, win.WINHTTP_OPTION_WEB_SOCKET_KEEPALIVE_INTERVAL, ms.at(), 4)
+    }
+    let heard = host.now()
+    let limit = SOCKET.edit(me, { mut s => s.open = true; s.heard = heard; let l = s.limit; s.limit = 0; l })
+    host.cancel(limit)
+    host.emit(SOCKET.state(me).slot, ON_OPEN, 0.0, [])
+    if SOCKET.state(me).over { return }
+    receive(me)
+    drain(me)
+}
+
+// What WinHTTP tells, from its threads to the main one
+
+fn told_by() -> u64 needs { host.win.All, std.Unsafe } { win.Code.WINHTTP_STATUS_CALLBACK({ h, context, what, info, length => tell(context, what, info, length) }) }
+fn tell(context: u64, what: u32, info: u64, length: u32) needs { host.win.All, std.Unsafe } {
+    if context == 0 { return }
+    let holder = win.unboxed<Holder>(win.IUnknown { raw: context })
+    if what == win.WINHTTP_CALLBACK_STATUS_HANDLE_CLOSING {
+        // Its end is the main thread's too, where the timers live.
+        host.later(Ref { me: holder.me }, { r => let_be(r) })
+        win.let_loose(context)
+        return
+    }
+    // What `info` points to is WinHTTP's, and only for now.
+    if what == win.WINHTTP_CALLBACK_STATUS_SECURE_FAILURE {
+        if info != 0 && length >= 4 { to_main(holder, T_SECURE, win.nth<u32>(info, 0), 0) }
+    } else if !holder.upgraded {
+        if what == win.WINHTTP_CALLBACK_STATUS_SENDREQUEST_COMPLETE { to_main(holder, T_SENT, 0, 0) }
+        else if what == win.WINHTTP_CALLBACK_STATUS_HEADERS_AVAILABLE { to_main(holder, T_HEADERS, 0, 0) }
+        else if what == win.WINHTTP_CALLBACK_STATUS_REQUEST_ERROR { to_main(holder, T_FAILED, if info != 0 { win.nth<win.WINHTTP_ASYNC_RESULT>(info, 0).dwError } else { win.ERROR_WINHTTP_INTERNAL_ERROR }, 0) }
+    } else if what == win.WINHTTP_CALLBACK_STATUS_READ_COMPLETE {
+        if info != 0 { let st = win.nth<win.WINHTTP_WEB_SOCKET_STATUS>(info, 0); to_main(holder, T_CAME, st.eBufferType, st.dwBytesTransferred) }
+    } else if what == win.WINHTTP_CALLBACK_STATUS_WRITE_COMPLETE { to_main(holder, T_WROTE, 0, 0) }
+    // SHUTDOWN_COMPLETE: the other side answers with its own end.
+    else if what == win.WINHTTP_CALLBACK_STATUS_CLOSE_COMPLETE { to_main(holder, T_CLOSED, 0, 0) }
+    else if what == win.WINHTTP_CALLBACK_STATUS_REQUEST_ERROR {
+        if info != 0 { let r = win.nth<win.WINHTTP_WEB_SOCKET_ASYNC_RESULT>(info, 0); to_main(holder, T_BROKE, r.Operation, r.AsyncResult.dwError) }
+    }
+}
+fn let_be(r: Ref) {}
+fn to_main(holder: Holder, what: u32, a: u32, b: u32) needs { host.win.All, std.Unsafe } { host.later(Told { me: holder.me, what, a, b }, { t => told(t) }) }
+fn told(t: Told) needs { host.win.All, std.Unsafe } {
+    let me = t.me.get()
+    let s = SOCKET.state(me)
+    if t.what == T_SECURE { SOCKET.edit(me, { mut x => x.secure = x.secure | t.a }) }
+    else if t.what == T_SENT {
+        if !s.over && s.request.raw != 0 && win.WinHttpReceiveResponse(s.request, 0) == 0 { lost_by(me, win.Rt.GetLastError(), s.secure) }
+    }
+    else if t.what == T_HEADERS { if !s.over && s.request.raw != 0 { answered(me) } }
+    else if t.what == T_FAILED {
+        if s.over || s.request.raw == 0 { return }
+        // It has to prove who it is to a proxy or the server, and asks once more.
+        if t.a == win.ERROR_WINHTTP_RESEND_REQUEST {
+            SOCKET.edit(me, { mut x => x.resends += 1 })
+            if s.resends < 5 && win.WinHttpSendRequest(s.request, win.no_text(), 0, 0, 0, 0, s.context) != 0 { return }
+        }
+        lost_by(me, t.a, SOCKET.state(me).secure)
+    }
+    else if t.what == T_CAME { came(me, t.a, t.b) }
+    else if t.what == T_WROTE { wrote(me) }
+    else if t.what == T_CLOSED { let_go(me, H_SOCKET) }
+    else if t.what == T_BROKE { broke(me, t.a, t.b) }
+}
+
+// Open
+
+fn wrong(e: u32) -> u32 { if e == win.ERROR_IO_PENDING { 0 } else { e } }
+fn receive(me: win.IUnknown) needs { host.win.All, std.Unsafe } {
+    let s = SOCKET.state(me)
+    // Where it would write what is told in the callback instead: it lives as long as this.
+    let e = wrong(win.WinHttpWebSocketReceive(s.socket, s.room, ROOM.to_u32(), s.told, s.told + 4))
+    if e != 0 { broke(me, win.WINHTTP_WEB_SOCKET_RECEIVE_OPERATION, e) }
+}
+fn came(me: win.IUnknown, kind: u32, n: u32) needs { host.win.All, std.Unsafe } {
+    let s = SOCKET.state(me)
+    if s.over || s.socket.raw == 0 { return }
+    let heard = host.now()
+    SOCKET.edit(me, { mut x => x.heard = heard })
+    if kind == win.WINHTTP_WEB_SOCKET_CLOSE_BUFFER_TYPE {
+        let (code, length) = (0u16, 0u32)
+        let reason = win.Rt.calloc(REASON, 1)
+        defer win.Rt.free(reason)
+        if win.WinHttpWebSocketQueryCloseStatus(s.socket, mut code, reason, REASON.to_u32(), mut length) != 0 { code = 0; length = 0 }
+        closed(me, host.win.system.socket.heard(code.to_u32()), win.bytes_at(reason, length.to_u64())[..])
+        return
+    }
+    if s.length + n.to_u64() > LARGEST { lost(me, .Failed, "a message of more than 8 MB"); return }
+    let message = win.Rt.realloc(s.message, s.length + n.to_u64() + 1)
+    let _ = win.Rt.copy(message + s.length, s.room, n.to_u64())
+    let length = s.length + n.to_u64()
+    SOCKET.edit(me, { mut x => x.message = message; x.length = length })
+    let words = kind == win.WINHTTP_WEB_SOCKET_UTF8_MESSAGE_BUFFER_TYPE
+    if words || kind == win.WINHTTP_WEB_SOCKET_BINARY_MESSAGE_BUFFER_TYPE {
+        let bytes = win.bytes_at(message, length)
+        SOCKET.edit(me, { mut x => x.length = 0 })
+        host.emit(s.slot, if words { ON_WORDS } else { ON_BYTES }, 0.0, bytes[..])
+        if SOCKET.state(me).over { return }
+    }
+    receive(me) // only now, so that a busy app slows the other side down
+}
+fn drain(me: win.IUnknown) needs { host.win.All, std.Unsafe } {
+    let s = SOCKET.state(me)
+    if !s.open || s.sending || s.socket.raw == 0 { return }
+    if s.waiting.len() > 0 {
+        let m = s.waiting.get(0)
+        let bytes = m.bytes.bytes()
+        s.waiting.remove(0)
+        let at = copied(bytes[..])
+        let old = SOCKET.edit(me, { mut x => let o = x.on_way; x.on_way = at; x.sending = true; o })
+        win.Rt.free(old)
+        let kind = if m.binary { win.WINHTTP_WEB_SOCKET_BINARY_MESSAGE_BUFFER_TYPE } else { win.WINHTTP_WEB_SOCKET_UTF8_MESSAGE_BUFFER_TYPE }
+        let e = wrong(win.WinHttpWebSocketSend(s.socket, kind, at, bytes.len().to_u32()))
+        if e != 0 { broke(me, win.WINHTTP_WEB_SOCKET_SEND_OPERATION, e) }
+    } else if s.asked && !s.said {
+        // What it still sends arrives, its own end at last. One that does not answer is not waited for.
+        let reason = s.reason.bytes()
+        let at = copied(reason[..])
+        let old = SOCKET.edit(me, { mut x => let o = x.reason_at; x.reason_at = at; x.said = true; o })
+        win.Rt.free(old)
+        later_limit(me, { r => end_unanswered(r) })
+        let e = wrong(win.WinHttpWebSocketShutdown(s.socket, s.code.to_u16(), at, reason.len().to_u32()))
+        if e != 0 { broke(me, win.WINHTTP_WEB_SOCKET_SHUTDOWN_OPERATION, e) }
+    }
+}
+fn end_unanswered(r: Ref) needs { host.win.All, std.Unsafe } {
+    let me = r.me.get()
+    let s = SOCKET.state(me)
+    closed(me, s.code, s.reason.bytes()[..])
+}
+/// In place of the timer before, `LEAVING` from now.
+@inline fn later_limit(me: win.IUnknown, f: (Ref) -> ()) needs { host.win.All, std.Unsafe } {
+    let limit = host.after(LEAVING.to_f64() / 1000.0, Ref { me: win.strong(me) }, { r => f(r) })
+    host.cancel(SOCKET.edit(me, { mut x => let l = x.limit; x.limit = limit; l }))
+}
+fn wrote(me: win.IUnknown) needs { host.win.All, std.Unsafe } {
+    SOCKET.edit(me, { mut x => x.sending = false })
+    if SOCKET.state(me).over { goodbye(me, NORMAL) } else { drain(me) }
+}
+fn broke(me: win.IUnknown, what: u32, error: u32) needs { host.win.All, std.Unsafe } {
+    let s = SOCKET.state(me)
+    if s.over {
+        // Saying goodbye ends what is read, which is no news.
+        if what != win.WINHTTP_WEB_SOCKET_RECEIVE_OPERATION { let_go(me, H_SOCKET) }
+        return
+    }
+    if s.said { closed(me, s.code, s.reason.bytes()[..]); return }
+    if silent(s.every, host.now() - s.heard) { lost(me, .TimedOut, "the other side does not answer"); return }
+    lost_by(me, error, s.secure)
+}
+/// `bytes` waits while it is not open yet.
+fn send(me: win.IUnknown, binary: bool, bytes: Vec<u8>) needs { host.win.All, std.Unsafe } {
+    let s = SOCKET.state(me)
+    if s.over || s.asked { return }
+    s.waiting.push(Message { binary, bytes: win.kept_bytes(bytes[..]) })
+    SOCKET.edit(me, { mut x => x.waiting = s.waiting })
+    drain(me)
+}
+fn close(me: win.IUnknown, code: u32, why: str) needs { host.win.All, std.Unsafe } {
+    let s = SOCKET.state(me)
+    if s.over || s.asked { return }
+    let (c, r) = (host.win.system.socket.code(code), reason(why))
+    SOCKET.edit(me, { mut x => x.asked = true; x.code = c; x.reason = win.kept(r) })
+    if s.open { drain(me) } else { closed(me, c, std.bytes.of_str(r)[..]) }
+}
+/// Nobody listens any more. What is on its way still goes, then the other side hears that this was all.
+fn leave(me: win.IUnknown) needs { host.win.All, std.Unsafe } {
+    if SOCKET.state(me).over { return }
+    SOCKET.edit(me, { mut x => x.over = true; x.waiting = win.List.new() })
+    goodbye(me, NORMAL)
+}
+
+// The end
+
+/// Why it ended: an error of WinHTTP's, with the flags of a secure failure.
+fn lost_by(me: win.IUnknown, error: u32, secure: u32) needs { host.win.All, std.Unsafe } {
+    let f = host.win.system.http.failure(error, host.C.VeinFailureWords(error).rest(), secure, host.C.VeinOffline())
+    lost(me, f.outcome, f.words)
+}
+fn lost(me: win.IUnknown, outcome: host.win.system.outcome.Outcome, words: str) needs { host.win.All, std.Unsafe } {
+    if SOCKET.state(me).over { return }
+    end(me)
+    // Without this what never opened would stay, and with it all of this.
+    let_go(me, H_REQUEST)
+    let_go(me, H_CONNECTION)
+    let_go(me, H_SOCKET)
+    let b = host.bytes()
+    b.u32(win.unsigned(outcome.code())); b.str(broken(words))
+    host.emit(SOCKET.state(me).slot, ON_BROKEN, 0.0, b.all())
+}
+fn closed(me: win.IUnknown, code: u32, reason: [u8]) needs { host.win.All, std.Unsafe } {
+    if SOCKET.state(me).over { return }
+    end(me)
+    let b = host.bytes()
+    b.u32(code); b.data(reason)
+    goodbye(me, answer(code))
+    host.emit(SOCKET.state(me).slot, ON_CLOSED, 0.0, b.all())
+}
+fn end(me: win.IUnknown) needs { host.win.All, std.Unsafe } {
+    let limit = SOCKET.edit(me, { mut x => x.over = true; x.length = 0; let l = x.limit; x.limit = 0; l })
+    host.cancel(limit)
+}
+/// Ends the connection in good order when it can, and then lets go of it.
+fn goodbye(me: win.IUnknown, code: u32) needs { host.win.All, std.Unsafe } {
+    let_go(me, H_REQUEST)
+    let_go(me, H_CONNECTION)
+    let s = SOCKET.state(me)
+    if s.socket.raw == 0 || s.saying { return }
+    later_limit(me, { r => let_socket_go(r) })
+    if s.sending { return } // `wrote` comes here again
+    SOCKET.edit(me, { mut x => x.saying = true })
+    if wrong(win.WinHttpWebSocketClose(s.socket, code.to_u16(), 0, 0)) != 0 { let_go(me, H_SOCKET) }
+}
+fn let_socket_go(r: Ref) needs { host.win.All, std.Unsafe } { let_go(r.me.get(), H_SOCKET) }
+const H_REQUEST: u32 = 0
+const H_CONNECTION: u32 = 1
+const H_SOCKET: u32 = 2
+/// Closes a handle. What it tells of that comes later.
+fn let_go(me: win.IUnknown, which: u32) needs { host.win.All, std.Unsafe } {
+    let h = SOCKET.edit(me, { mut x =>
+        let none = win.HINTERNET { raw: 0 }
+        let h = if which == H_REQUEST { x.request } else if which == H_CONNECTION { x.connection } else { x.socket }
+        if which == H_REQUEST { x.request = none } else if which == H_CONNECTION { x.connection = none } else { x.socket = none }
+        h
+    })
+    if h.raw != 0 { let _ = win.WinHttpCloseHandle(h) }
+}
+/// The object ends: no handle holds it any more.
+fn ended(me: win.IUnknown) needs { host.win.All, std.Unsafe } {
+    let s = SOCKET.state(me)
+    for at in [s.on_way, s.room, s.told, s.message, s.reason_at] { win.Rt.free(at) }
+    if s.own.raw != 0 { let _ = win.WinHttpCloseHandle(s.own) }
+}
+
+// Server-sent events
+
+fn stream_started(slot: u32, args: host.Reader) -> Heard needs { host.win.All, std.Unsafe } {
+    let r = args
+    let url = r.str()
+    let headers = pairs(mut r)
+    let made: win.Own<host.FetchCalls> = STREAM.make()
+    defer made.release()
+    let me = made.it()
+    STREAM.edit(me, { mut s => s.slot = slot; s.url = win.kept(url); s.headers = win.kept_bytes(encoded(headers[..])[..]); s.retry = RETRY })
+    if !host.C.VeinAddress(host.of(url), host.of("http"), host.of("https")).has() { stream_lost(me, win.unsigned(host.win.system.outcome.Outcome.Failed.code()), "not a web address: $url", false) }
+    else { stream(me) }
+    Heard { me: win.strong(me) }
+}
+fn stream_stopped(h: Heard) needs { host.win.All, std.Unsafe } {
+    let me = h.me.get()
+    let (again, fetch) = STREAM.edit(me, { mut s => s.over = true; let a = (s.again, s.fetch); s.again = 0; s.fetch = 0; a })
+    host.cancel(again)
+    if fetch != 0 { host.C.VeinFetchDrop(fetch) }
+}
+fn stream(me: host.FetchCalls) needs { host.win.All, std.Unsafe } {
+    STREAM.edit(me, { mut s => s.line = win.kept(""); s.data = win.kept(""); s.name = win.kept(""); s.after_return = false; s.begun = false })
+    let s = STREAM.state(me)
+    let kept = s.headers.bytes()
+    let all = from_pairs(kept[..])
+    let sent = asked(all[..], std.text.from_utf8_lossy(s.last.bytes()[..]))
+    let made = 0u64
+    let why = host.C.VeinFetch(host.of(s.url.get()), encoded(sent[..])[..], QUIET, true, me, mut made)
+    if made == 0 {
+        let r = why
+        let outcome = r.u32()
+        stream_lost(me, outcome, r.str(), false)
+        return
+    }
+    STREAM.edit(me, { mut x => x.fetch = made })
+}
+fn headed(me: host.FetchCalls, status: u32, kind: [u8]) needs { host.win.All, std.Unsafe } {
+    let s = STREAM.state(me)
+    if s.over || s.fetch == 0 { return }
+    // Any other answer ends the stream for good.
+    if !is_stream(status, std.text.from_utf8_lossy(kind)) { stream_lost(me, win.unsigned(host.win.system.outcome.Outcome.Failed.code()), "no event stream, but status $status", false) }
+    else { host.emit(s.slot, ON_STREAM, 0.0, []) }
+}
+fn came_in(me: host.FetchCalls, bytes: [u8]) needs { host.win.All, std.Unsafe } {
+    let s = STREAM.state(me)
+    if s.over { return }
+    let e = Events { line: s.line.bytes(), data: s.data.bytes(), name: s.name.bytes(), last: s.last.bytes(), retry: s.retry, after_return: s.after_return, begun: s.begun }
+    let all = e.read(bytes)
+    STREAM.edit(me, { mut x =>
+        x.line = win.kept_bytes(e.line[..]); x.data = win.kept_bytes(e.data[..]); x.name = win.kept_bytes(e.name[..]); x.last = win.kept_bytes(e.last[..])
+        x.retry = e.retry; x.after_return = e.after_return; x.begun = e.begun
+    })
+    for one in all {
+        if STREAM.state(me).over { return }
+        let b = host.bytes()
+        b.data(one.kind[..]); b.data(one.id[..]); b.data(one.data[..])
+        host.emit(s.slot, ON_EVENT, 0.0, b.all())
+    }
+}
+fn stream_ended(me: host.FetchCalls, failed: bool, outcome: u32, words: [u8]) needs { host.win.All, std.Unsafe } {
+    if failed { stream_lost(me, outcome, std.text.from_utf8_lossy(words), true) }
+    else { stream_lost(me, win.unsigned(host.win.system.outcome.Outcome.Failed.code()), "the server ended the stream", true) }
+}
+fn stream_lost(me: host.FetchCalls, outcome: u32, words: str, comes_back: bool) needs { host.win.All, std.Unsafe } {
+    let s = STREAM.state(me)
+    if s.over { return }
+    STREAM.edit(me, { mut x => x.fetch = 0; x.over = !comes_back })
+    if s.fetch != 0 { host.C.VeinFetchDrop(s.fetch) }
+    let retry = STREAM.state(me).retry
+    if comes_back {
+        let again = host.after(retry.to_f64() / 1000.0, Heard { me: win.strong(me) }, { h => asked_again(h) })
+        host.cancel(STREAM.edit(me, { mut x => let a = x.again; x.again = again; a }))
+    }
+    let b = host.bytes()
+    b.u32(outcome); b.u32(if comes_back { retry } else { 0 }); b.str(words)
+    host.emit(s.slot, ON_STREAM_LOST, 0.0, b.all())
+}
+fn asked_again(h: Heard) needs { host.win.All, std.Unsafe } {
+    let me = h.me.get()
+    STREAM.edit(me, { mut x => x.again = 0 })
+    if !STREAM.state(me).over { stream(me) }
+}
+
+// Headers as `takePairs` reads them
+
+fn pairs(mut r: host.Reader) -> Vec<host.win.system.http.Header> needs { host.win.All, std.Unsafe } {
+    let all: Vec<host.win.system.http.Header> = []
+    let n = r.u32()
+    while n > 0 && r.at < r.end {
+        let name = r.str()
+        all.push(host.win.system.http.Header { name, value: r.str() })
+        n -= 1
+    }
+    all
+}
+fn from_pairs(b: [u8]) -> Vec<host.win.system.http.Header> needs { host.win.All, std.Unsafe } {
+    let n = b.len()
+    win.lent_bytes(b, { at => pairs_at(at, n) })
+}
+fn pairs_at(at: u64, n: u64) -> Vec<host.win.system.http.Header> needs { host.win.All, std.Unsafe } {
+    let r = host.Reader { at, end: at + n }
+    pairs(mut r)
+}
+fn encoded(all: [host.win.system.http.Header]) -> Vec<u8> {
+    let b = host.bytes()
+    b.u32(all.len().to_u32())
+    for h in all { b.str(h.name); b.str(h.value) }
+    b.all().to_vec()
+}
+/// A copy where Windows can read it until it is freed; 0 for none.
+fn copied(b: [u8]) -> u64 needs { host.win.All, std.Unsafe } {
+    if b.len() == 0 { return 0 }
+    let at = win.Rt.calloc(b.len(), 1)
+    win.put_bytes(at, b)
+    at
 }
