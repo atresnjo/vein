@@ -29,6 +29,10 @@ new one. [blood-host.md](blood-host.md) tells the same of the Mac and iOS; what 
   writes the user's registry; `VeinPackaged`, `VeinStartNext`, `VeinRegOpens` and `VeinIconOfApp` are what they take of `desktop`.
 - **WinRT** is there: `win.factory`, `win.activated`, `win.wait`, and `….of(state, { … })` for events and ends. See "WinRT" below.
 - `host.thread` for a loop on a thread of its own; `VeinAppTrap`, `VeinAppTrapMessage` and `VeinAppThreadLeave` for who runs code of the app's.
+- **The clipboard and dragging out are Blood**: `host.win.drop.board` and `host.win.drop.carry`; docs/windows.md, section 7, tells which
+  function is for what. `VeinBoard…`, `VeinHeld…`, `VeinCarryText`, `VeinDropTakes`, `VeinDropFilesWanted`, `VeinKeepPicture`,
+  `VeinRichCopy`, `VeinMediaCarried`, `VeinClipboard` and `VeinSetClipboard` are not in `host.C` any more. `TakesCalls` is in
+  `drop/blood.h` and has a fourth method, `carried`, in place of the function that `VeinCarryText` got: whoever has `TakesCalls` gives it.
 - `win.Two64`, for a field that lies where Blood cannot put it: `hwndParent: win.two64(w.raw)`, and `x.hwndParent.whole()`.
 
 ## What is where
@@ -155,7 +159,7 @@ fn drawn(target: win.ID2D1RenderTarget) needs { host.win.All, std.Unsafe } fails
 **A state holds objects** with `win.Strong<I>`, as a member that is a `ComPtr`. States are the `T` of an object made in Blood, a
 `win.Fixed` (a `static` of C), what a node remembers, and what `later` and `work` carry. When another object is put there, or none,
 the old one is let go at once. So what you took out of a state with `get()` may be gone after an edit of it; `win.own(s.x.get())`
-where you need it longer.
+where you need it longer. The same goes for a `win.Text` or an item of a `win.List`: read it before you take it out of the state or the list.
 
 A state is a `Copy` struct that starts as zeros. A `Vec`, a `str` or a `Map` cannot be in it. In their place: `win.Text`,
 `win.List<T>`, `win.Table<T>`, which many can hold; `win.List` and `win.Table` are one list for all who hold it.
@@ -232,9 +236,13 @@ fn enter(me: win.IDropTarget, data: win.IDataObject, at: win.POINTL, effect: win
 
 - `load` runs once at the start of the app, before there is a window. A file with a `load` needs to be named nowhere.
 - Mark the interface in the list with `+` to get its `…_on`. `QueryInterface`, `AddRef` and `Release` are there by themselves.
+  There may be as many as you like: their methods are all in one `extern service`. A service of its own is another matter: Blood has room
+  for about 120 in a bundle, and with more `blood build` says only `the request is invalid`, while `blood check` is content.
 - **Several interfaces:** `let u: win.ITfInputScope = KIND.face()` and its methods. The object answers for each, and for what each
   inherits from. The first is its identity. `KIND.as<win.ITfInputScope>(me)` is the same object by another of them.
 - **The closures capture nothing.** They are C functions; what they need is in the state. The build refuses one that captures.
+- **Not too many in one function.** `bin/vein host` accepts it, but the build ends with "the request is invalid" and names nothing. From
+  about 48 on it may happen: register them in several functions, as `load` of rich/node.blood does.
 - A struct by value is `move` in the closure, and the compiler says so.
 - `done` ends the app when a method is missing. `win.rest(t)` before it lets the others answer `E_NOTIMPL`.
 - `win.IDropTarget_on.last(t, { me => … })` is for what has to happen when the object ends. What its state holds is let go by itself.
@@ -421,6 +429,7 @@ plain::Reader VeinLongPath(const char *path, uint64_t length);
 - Names begin with `Vein`; those of an interface end with `Calls`.
 - A text or bytes go in as an address and a `uint64_t`: one `[u8]` in Blood, `host.of("…")`.
 - A text or a list comes back as a `plain::Reader` made with `lend(…)`; one text is `.rest()`, a list `.strs()`.
+  There is room for one: read it before you ask C++ for the next, and `host.app_name()` and the folders ask too.
 - **By value only what is a struct in C too:** `plain::Point`, not `Point`. A struct whose members have values of their own travels in
   other registers on ARM64. `plain::of(p)` turns one into the other. The generator refuses the wrong one.
 - An interface that is handed over is one the caller releases: say so in the comment, and `win.owned(….raw)` it in Blood.
@@ -659,7 +668,8 @@ So never keep the offset of a field, or a `Node *` as something else than a `hos
 ## One file moves
 
 `host/win/drop` shows it whole: `drop.blood` is a window procedure and an object that Windows calls, `promised.blood` reads what other apps
-give and works on a thread of its own, `blood.h` and `flat.cpp` are what it uses of the C++, `drag.h` what is left for the C++ that uses it.
+give and works on a thread of its own, `board.blood` is the clipboard, `formats.blood` what of it needs no Windows and has tests on any
+computer. `blood.h` has the interface that C++ gives too, `drag.h` and `clipboard.h` are what is left for the C++ that uses them.
 
 1. Create `X.blood` beside `X.cpp`, with the same functions. Everything of the C++ host it calls is in `host.C` or a method of
    `host.Node`; add what is missing to the part's `blood.h`, and its body to `flat.cpp` beside it. Structs that cross by value are
@@ -686,7 +696,6 @@ Blood already keeps its header with thin functions. The order in the last column
 | Animation | `motion` | 1,400 | |
 | Text, input methods | `text` | 4,800 | |
 | Accessibility | `access` | 2,800 | `text` for what it reads of it |
-| The clipboard, dragging out | `drop`, without the drops, which are Blood | 900 | |
 | Controls | `controls` | 4,800 | `text`, `overlay` |
 | Menus, sheets, popovers | `overlay` | 2,200 | |
 | Navigation, toolbars | `nav` | 1,600 | `controls`, `overlay` |

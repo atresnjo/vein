@@ -68,15 +68,6 @@ void VeinCtlFocusMoved(Node *n) { access::focusMoved(n); }
 void VeinCtlHighlighted(Node *n, uint32_t part) { access::highlighted(n, part); }
 bool VeinCtlAsked() { return access::asked(); }
 
-void VeinCtlShare(Window *w, const char *text, uint64_t n, const char *link, uint64_t linkLength) {
-    try {
-        sys::Sharing what;
-        what.text.assign(text, n);
-        what.link.assign(link, linkLength);
-        const Window *over = w ? hostOf(w) : nullptr;
-        sys::share(over ? over->hwnd() : nullptr, std::move(what), [](int32_t, const std::string &) {});
-    } catch (const std::exception &) {}
-}
 void VeinCtlOpenColors(uint32_t now, void (*to)(bool there, uint32_t argb)) {
     try { sys::openColors(now, [to](std::optional<uint32_t> c) { to(c.has_value(), c.value_or(0)); }); } catch (const std::exception &) {}
 }

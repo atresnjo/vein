@@ -1,0 +1,442 @@
+/// Canvases: the operations of vein/canvas.blood, which canvas_ops.blood reads, with Direct2D; and those whose shapes travel to the next
+/// ones (facet 208). The same draws masks of drawings and the pictures of the service `picture`.
+namespace host.win.draw.canvas
+
+// ---- What a drawing keeps
+
+/// As long as its operations stay the same: its shapes, in their order, and its pictures, which are made when the first one is drawn. The
+/// node is drawn again when one of them has come.
+@derive(Copy) struct Kept { shapes: win.List<win.Strong<win.ID2D1Geometry>>, pictures: win.Strong<win.IUnknown>, node: host.Ref }
+const KEPT: win.Kind<Kept> = win.kind("host.win.draw.canvas.kept")
+pub fn kept(n: host.Node) -> win.Own<win.IUnknown> needs { host.win.All, std.Unsafe } {
+    let k: win.Own<win.IUnknown> = KEPT.make()
+    let node = n.keep()
+    KEPT.edit(k.it(), { mut s => s.node = node })
+    k
+}
+fn pictures(k: win.IUnknown) -> win.IUnknown needs { host.win.All, std.Unsafe } {
+    if k.raw == 0 { return k }
+    let s = KEPT.state(k)
+    if s.pictures.empty() {
+        let made: win.Own<win.IUnknown> = win.owned(host.C.VeinArtPictures(s.node.get()).raw)
+        let held = win.strong(made.it())
+        KEPT.edit(k, { mut s => s.pictures = held })
+        made.release()
+    }
+    KEPT.state(k).pictures.get()
+}
+
+// ---- Drawing
+
+/// Draws a picture by its name (a file's whole path, or one the app brings), or a symbol ("sf:gear"), stretched into `to`, with the
+/// transform `dc` has.
+pub fn picture(d: host.Draw, dc: win.ID2D1DeviceContext, name: str, to: host.win.draw.matrix.Rect, label: win.D2D1_COLOR_F, k: win.IUnknown) needs { host.win.All, std.Unsafe } {
+    if name.is_empty() || to.w <= 0.0 || to.h <= 0.0 { return }
+    let box = host.Rect { x: to.x, y: to.y, w: to.w, h: to.h }
+    if host.win.draw.pictures.symbol(name) is .Some(symbol) {
+        // Drawn as large as fits: a symbol keeps its shape.
+        let its = host.C.VeinArtSymbolSize(host.of(symbol), 100.0)
+        let size = host.win.draw.pictures.symbol_size(to, host.win.draw.matrix.Size { w: its.w, h: its.h })
+        if size > 0.0 { host.C.VeinArtSymbol(d, dc, host.of(symbol), box, size, label) }
+        return
+    }
+    host.C.VeinArtPicture(d, dc, host.win.draw.pictures.source(name).view_of(), box, pictures(k))
+}
+
+/// How a drawing goes on: what it draws with, and which of the kept shapes is next.
+struct Hand { d: host.Draw, dc: win.ID2D1DeviceContext, base: host.win.draw.matrix.Matrix, tone: host.win.draw.art.Tone, kept: win.IUnknown, next: u64 }
+
+/// A thing to draw with the transform of now. The objects in it are lent.
+enum Thing {
+    Line { a: win.D2D1_POINT_2F, b: win.D2D1_POINT_2F, width: f32, style: win.ID2D1StrokeStyle },
+    Box { box: host.win.draw.matrix.Rect, round: f32 },
+    Dot { at: win.D2D1_POINT_2F, radius: f32 },
+    Shape(win.ID2D1Geometry),
+    Outline { of: win.ID2D1Geometry, width: f32, style: win.ID2D1StrokeStyle },
+    /// Filled with a gradient, or its outline where there is a style.
+    Shaded { of: win.ID2D1Geometry, brush: win.ID2D1Brush, outline: bool, width: f32, style: win.ID2D1StrokeStyle },
+    Words { said: host.win.draw.art.Said, at: host.win.draw.matrix.Point },
+    Picture { to: host.win.draw.matrix.Rect, name: str, alpha: f32 },
+    Glyph { family: str, name: str, size: f32, at: host.win.draw.matrix.Point },
+}
+const NO_BRUSH: win.ID2D1Brush = win.ID2D1Brush { raw: 0 }
+
+fn Hand.put(h: Hand, dc: win.ID2D1DeviceContext, t: Thing, ink: host.win.draw.gradient.Rgba, how: host.win.draw.canvas_ops.As) needs { host.win.All, std.Unsafe } {
+    let c = host.win.draw.canvas_ops.as_(ink, how)
+    match t {
+        .Line { a, b, width, style } => dc.DrawLine(a, b, host.win.draw.art.pen(c), width, style),
+        .Box { box, round } => {
+            if round > 0.0 { dc.FillRoundedRectangle(win.D2D1_ROUNDED_RECT { rect: host.win.draw.art.rect(box), radiusX: round, radiusY: round }, host.win.draw.art.pen(c)) }
+            else { dc.FillRectangle(host.win.draw.art.rect(box), host.win.draw.art.pen(c)) }
+        }
+        .Dot { at, radius } => dc.FillEllipse(win.D2D1_ELLIPSE { point: at, radiusX: radius, radiusY: radius }, host.win.draw.art.pen(c)),
+        .Shape(g) => dc.FillGeometry(g, host.win.draw.art.pen(c), NO_BRUSH),
+        .Outline { of, width, style } => dc.DrawGeometry(of, host.win.draw.art.pen(c), width, style),
+        .Shaded { of, brush, outline, width, style } => {
+            if how == .Rest { return }
+            if outline { dc.DrawGeometry(of, brush, width, style) } else { dc.FillGeometry(of, brush, NO_BRUSH) }
+        }
+        .Words { said, at } => said.draw(dc, at, c),
+        .Picture { to, name, alpha } => {
+            if how == .Rest { return }
+            if alpha < 1.0 { host.win.draw.art.layer(dc, host.win.draw.art.EVERYWHERE, host.win.draw.art.NO_GEOMETRY, alpha) }
+            // The layer has the alpha already.
+            let label = if alpha > 0.0 && alpha < 1.0 { host.win.draw.gradient.Rgba { a: ink.a / alpha, ..ink } } else { ink }
+            picture(h.d, dc, name, to, host.win.draw.art.color(label), h.kept)
+            if alpha < 1.0 { dc.PopLayer() }
+        }
+        .Glyph { family, name, size, at } => host.win.draw.glyph.draw(dc, family, name, size, at, c),
+    }
+}
+/// The thing as it is drawn `how`, by itself.
+fn Hand.taken(h: Hand, t: Thing, ink: host.win.draw.gradient.Rgba, how: host.win.draw.canvas_ops.As) -> win.Own<win.ID2D1Image> needs { host.win.All, std.Unsafe } {
+    let with = host.win.draw.art.record(h.d.scale(), host.win.draw.art.matrix(host.win.draw.art.transform(h.dc)))
+    if with.empty() { with.release(); return win.none() }
+    h.put(with.it(), t, ink, how)
+    win.owned(host.win.draw.art.recorded(move with).give())
+}
+fn Hand.lay(h: Hand, image: win.ID2D1Image, mode: u32) needs { host.win.All, std.Unsafe } {
+    let was = host.win.draw.art.transform(h.dc)
+    h.dc.SetTransform(host.win.draw.art.matrix(host.win.draw.matrix.PLAIN))
+    host.win.draw.art.blend(h.dc, image, mode)
+    h.dc.SetTransform(host.win.draw.art.matrix(was))
+}
+/// Draws a thing with the shadow and the blend of the state. `square` is its box, for one that is a rectangle.
+fn Hand.thing(h: Hand, o: host.win.draw.canvas_ops.Hand, t: Thing, ink: host.win.draw.gradient.Rgba, square: Option<host.win.draw.matrix.Rect>) needs { host.win.All, std.Unsafe } {
+    let (shade, mode) = (h.tone.of(o.s.shade), o.s.blend)
+    if shade.a > 0.0 {
+        let its = h.taken(t, ink, .Itself)
+        if !its.empty() {
+            let (blur, by) = host.win.draw.canvas_ops.shadow_of(o)
+            let shadow = host.win.draw.art.shadow(h.dc, its.it(), blur, shade, by)
+            h.lay(shadow.it(), mode)
+            shadow.release()
+        }
+        its.release()
+    }
+    if mode == 0 { h.put(h.dc, t, ink, .Itself); return }
+    // What these leave outside of the thing stays as it was. A rectangle is cut out for them; other shapes are put together from those
+    // that keep to the shape.
+    if square is .Some(r) {
+        if host.win.draw.canvas_ops.whole(mode) is .Some(lay) {
+            let its = h.taken(t, ink, .Itself)
+            if !its.empty() {
+                let was = host.win.draw.art.transform(h.dc)
+                h.dc.PushAxisAlignedClip(host.win.draw.art.rect(r), win.D2D1_ANTIALIAS_MODE_PER_PRIMITIVE)
+                h.dc.SetTransform(host.win.draw.art.matrix(host.win.draw.matrix.PLAIN))
+                h.dc.DrawImage(its.it(), 0, 0, win.D2D1_INTERPOLATION_MODE_LINEAR, host.win.draw.art.lay_of(lay))
+                h.dc.SetTransform(host.win.draw.art.matrix(was))
+                h.dc.PopAxisAlignedClip()
+            }
+            its.release()
+            return
+        }
+    }
+    for step in host.win.draw.canvas_ops.plan(mode) {
+        let its = h.taken(t, ink, step.0)
+        h.lay(its.it(), step.1)
+        its.release()
+    }
+}
+
+/// Whether the next shape is there from the last time.
+fn Hand.again(h: Hand) -> bool needs { host.win.All, std.Unsafe } { h.kept.raw != 0 && h.next < KEPT.state(h.kept).shapes.len() }
+/// The next shape: one from the last time, or made now. Whoever may need one asks, whether or not it shows: they are kept by their order.
+fn Hand.shape(mut h: Hand, t: host.win.draw.trace.Trace, evenly: bool, through: Option<host.win.draw.matrix.Matrix>) -> win.Own<win.ID2D1Geometry> needs { host.win.All, std.Unsafe } {
+    if h.again() {
+        let g = KEPT.state(h.kept).shapes.get(h.next)
+        h.next += 1
+        return win.own(g.get())
+    }
+    let g = host.win.draw.art.shape(t, evenly, through)
+    if h.kept.raw != 0 {
+        let held = win.strong(g.it())
+        KEPT.edit(h.kept, { mut k => k.shapes.push(held) })
+        h.next += 1
+    }
+    g
+}
+fn Hand.at(h: Hand, m: host.win.draw.matrix.Matrix) needs { host.win.All, std.Unsafe } { h.dc.SetTransform(host.win.draw.art.matrix(host.win.draw.matrix.times(m, h.base))) }
+
+/// Draws operations from 0, 0 with the transform `d.dc()` has. `k` is what was `kept` for them, or none.
+pub fn draw(d: host.Draw, b: [u8], size: host.win.draw.matrix.Size, tone: host.win.draw.art.Tone, k: win.IUnknown) needs { host.win.All, std.Unsafe } {
+    let own = host.win.draw.canvas_ops.takes_away(b)
+    if own { host.win.draw.art.layer(d.dc(), win.D2D1_RECT_F { left: 0.0, top: 0.0, right: size.w, bottom: size.h }, host.win.draw.art.NO_GEOMETRY, 1.0) }
+    let base = host.win.draw.art.transform(d.dc())
+    let h = Hand { d, dc: d.dc(), base, tone, kept: k, next: 0 }
+    let o = host.win.draw.canvas_ops.Hand.new(base)
+    loop {
+        let act = o.next(b)
+        if act is .Done { break }
+        h.act(mut o, act, b)
+    }
+    h.unclip(o.end())
+    h.dc.SetTransform(host.win.draw.art.matrix(base))
+    if own { d.dc().PopLayer() }
+}
+fn Hand.unclip(h: Hand, clips: [bool]) needs { host.win.All, std.Unsafe } { for layer in clips { if layer { h.dc.PopLayer() } else { h.dc.PopAxisAlignedClip() } } }
+
+fn Hand.act(mut h: Hand, mut o: host.win.draw.canvas_ops.Hand, act: host.win.draw.canvas_ops.Act, b: [u8]) needs { host.win.All, std.Unsafe } {
+    match act {
+        .Nothing => {}
+        .Done => {}
+        .One { op, color, f } => h.one(o, op, h.ink(o, color), f),
+        .Fill { color, evenly } => {
+            if o.path.empty() { return }
+            // The path was put in its place as it was made.
+            let g = h.shape(o.path, evenly, .None)
+            h.at(host.win.draw.matrix.PLAIN)
+            if !g.empty() { h.thing(o, .Shape(g.it()), h.ink(o, color), .None) }
+            g.release()
+        }
+        .Stroke { color } => {
+            let g = h.stroked(o)
+            if !g.empty() {
+                let style = host.win.draw.art.style(o.s.line)
+                h.at(o.s.m)
+                h.thing(o, .Outline { of: g.it(), width: o.s.line.width, style: style.it() }, h.ink(o, color), .None)
+                style.release()
+            }
+            g.release()
+        }
+        .Clip { evenly, square } => {
+            let g = h.shape(o.path, evenly, .None)
+            if !g.empty() {
+                h.at(host.win.draw.matrix.PLAIN)
+                if square { h.dc.PushAxisAlignedClip(host.win.draw.art.rect(host.win.draw.art.bounds(g.it())), win.D2D1_ANTIALIAS_MODE_PER_PRIMITIVE) }
+                else { host.win.draw.art.layer(h.dc, host.win.draw.art.EVERYWHERE, g.it(), 1.0) }
+                o.clipped(!square)
+            }
+            g.release()
+        }
+        .Gradient { strokes, kind, f, stops } => h.gradient(o, strokes, kind, f, stops[..]),
+        .Erase(r) => {
+            h.at(o.s.m)
+            h.dc.SetPrimitiveBlend(win.D2D1_PRIMITIVE_BLEND_COPY)
+            h.dc.FillRectangle(host.win.draw.art.rect(r), host.win.draw.art.pen(host.win.draw.gradient.CLEAR))
+            h.dc.SetPrimitiveBlend(win.D2D1_PRIMITIVE_BLEND_SOURCE_OVER)
+        }
+        .Unclip(clips) => h.unclip(clips[..]),
+        .Text { color, x, y, size, weight, mono, align, most, words } => {
+            let text = host.win.draw.read.words(b, words)
+            if text.is_empty() || !(size > 0.0) { return }
+            let said = host.win.draw.art.say(text, size, weight, mono, most)
+            h.at(o.s.m)
+            h.thing(o, .Words { said, at: host.win.draw.matrix.Point { x: host.win.draw.canvas_ops.aligned(x, said.width, align), y } }, h.ink(o, color), .None)
+        }
+        .Image { to, name } => {
+            if !(to.w > 0.0) || !(to.h > 0.0) { return }
+            h.at(o.s.m)
+            h.thing(o, .Picture { to, name: host.win.draw.read.words(b, name), alpha: o.s.alpha }, h.ink(o, LABEL), .Some(to))
+        }
+        .Glyph { color, x, y, size, family, name } => {
+            h.at(o.s.m)
+            h.thing(o, .Glyph { family: host.win.draw.read.words(b, family), name: host.win.draw.read.words(b, name), size, at: host.win.draw.matrix.Point { x, y } }, h.ink(o, color), .None)
+        }
+    }
+}
+/// `LABEL` in vein/types.blood.
+const LABEL: host.win.draw.read.Color = host.win.draw.read.Color { light: 1, dark: 1 }
+fn Hand.ink(h: Hand, o: host.win.draw.canvas_ops.Hand, c: host.win.draw.read.Color) -> host.win.draw.gradient.Rgba needs { host.win.All } { h.tone.of(c).faded(o.s.alpha) }
+/// The path as the pen sees it, which the transform of now bends.
+fn Hand.stroked(mut h: Hand, o: host.win.draw.canvas_ops.Hand) -> win.Own<win.ID2D1Geometry> needs { host.win.All, std.Unsafe } {
+    if o.path.empty() || !(o.s.line.width > 0.0) { return win.none() }
+    let .Some(m) = host.win.draw.matrix.back(o.s.m) else { return win.none() }
+    h.shape(o.path, false, .Some(m))
+}
+
+/// A shape drawn in one call.
+fn Hand.one(mut h: Hand, o: host.win.draw.canvas_ops.Hand, op: u32, ink: host.win.draw.gradient.Rgba, f: [f32; 6]) needs { host.win.All, std.Unsafe } {
+    h.at(o.s.m)
+    let width = f[0]
+    if op == host.win.draw.canvas_ops.DOT { h.thing(o, .Dot { at: win.D2D1_POINT_2F { x: f[1], y: f[2] }, radius: width }, ink, .None); return }
+    if op == host.win.draw.canvas_ops.BOX {
+        let (box, round) = host.win.draw.canvas_ops.box_of(f)
+        h.thing(o, .Box { box, round }, ink, if round <= 0.0 { .Some(box) } else { .None })
+        return
+    }
+    let style = host.win.draw.art.style(host.win.draw.trace.rounded(width))
+    if op == host.win.draw.canvas_ops.LINE {
+        if width > 0.0 { h.thing(o, .Line { a: win.D2D1_POINT_2F { x: f[1], y: f[2] }, b: win.D2D1_POINT_2F { x: f[3], y: f[4] }, width, style: style.it() }, ink, .None) }
+    } else {
+        let t = host.win.draw.trace.Trace.new()
+        if !h.again() { host.win.draw.canvas_ops.add_one(mut t, op, f) }
+        let g = h.shape(t, false, .None)
+        if !g.empty() && width > 0.0 { h.thing(o, .Outline { of: g.it(), width, style: style.it() }, ink, .None) }
+        g.release()
+    }
+    style.release()
+}
+
+fn Hand.gradient(mut h: Hand, o: host.win.draw.canvas_ops.Hand, strokes: bool, kind: u32, f: [f32; 4], colors: [(host.win.draw.read.Color, f32)]) needs { host.win.All, std.Unsafe } {
+    if !strokes && o.path.empty() { return }
+    let g = if strokes { h.stroked(o) } else { h.shape(o.path, false, .None) }
+    defer g.release()
+    if g.empty() || colors.is_empty() { return }
+    let stops: Vec<host.win.draw.gradient.Stop> = Vec.new()
+    for c in colors { stops.push(host.win.draw.gradient.Stop { color: h.ink(o, c.0), at: c.1 }) }
+    let middle = host.win.draw.matrix.Point { x: f[0], y: f[1] }
+    let way = if kind == 0 { host.win.draw.gradient.linear(move stops, middle, host.win.draw.matrix.Point { x: f[2], y: f[3] }) }
+        else if kind == 1 { host.win.draw.gradient.radial(move stops, middle, f[2]) }
+        else {
+            let .Some(over) = host.win.draw.canvas_ops.conic_over(host.win.draw.art.bounds(g.it()), strokes, o.s) else { return }
+            host.win.draw.gradient.Brush.Conic { stops, middle, start: f[2], over, scale: host.win.draw.canvas_ops.conic_scale(o, h.d.scale()) }
+        }
+    let brush = host.win.draw.art.brush(h.dc, way)
+    defer brush.release()
+    if brush.empty() { return }
+    let clear = host.win.draw.gradient.CLEAR
+    if strokes {
+        let style = host.win.draw.art.style(o.s.line)
+        h.at(o.s.m)
+        h.thing(o, .Shaded { of: g.it(), brush: brush.it(), outline: true, width: o.s.line.width, style: style.it() }, clear, .None)
+        style.release()
+        return
+    }
+    // The gradient lies in the points of now, the shape in the canvas's.
+    let own = win.D2D1_MATRIX_3X2_F {}
+    brush.it().GetTransform(mut own)
+    let its = host.win.draw.matrix.Matrix { m11: own.m11, m12: own.m12, m21: own.m21, m22: own.m22, dx: own.dx, dy: own.dy }
+    brush.it().SetTransform(host.win.draw.art.matrix(host.win.draw.matrix.times(its, o.s.m)))
+    h.at(host.win.draw.matrix.PLAIN)
+    h.thing(o, .Shaded { of: g.it(), brush: brush.it(), outline: false, width: 0.0, style: win.ID2D1StrokeStyle { raw: 0 } }, clear, .None)
+}
+
+// ---- The node
+
+@derive(Copy) struct Canvas { ops: win.Text, kept: win.Strong<win.IUnknown>, morph: host.win.code.kept.Kept<fn(host.win.draw.canvas_ops.Morph) -> ()>, ticket: u64 }
+const CANVAS: win.Kind<Canvas> = win.kind("host.win.draw.canvas")
+
+pub fn load() needs { host.win.All, std.Unsafe } {
+    KEPT.begin()
+    let _: win.IUnknown = KEPT.face()
+    KEPT.done()
+    CANVAS.begin()
+    let t: host.NodeCalls = CANVAS.face()
+    host.NodeCalls_on.setText(t, { me, n, words => set(me, n, words) })
+    host.NodeCalls_on.draw(t, { me, n, d => drawn(me, n, d) })
+    host.NodeCalls_on.reach(t, { _, _ => 0.0f32 })
+    host.NodeCalls_on.gone(t, { me, _ => stop(me) })
+    host.NodeCalls_on.last(t, { me => CANVAS.state(me).morph.drop() })
+    win.like(t, host.plain())
+    CANVAS.done()
+    host.on_kind(host.K_CANVAS, { _, _ => made() })
+    host.on_facet(208, { _, n, move r => travels(n, r) })
+}
+fn made() -> host.Node needs { host.win.All, std.Unsafe } {
+    let n = host.made(CANVAS)
+    CANVAS.edit(n.calls(), { mut s => s.morph = host.win.code.kept.of(host.win.draw.canvas_ops.Morph {}) })
+    n
+}
+
+fn set(me: host.NodeCalls, n: host.Node, t: host.Text) needs { host.win.All, std.Unsafe } {
+    let (next, s) = (win.bytes_at(t.data, t.dataLen.to_u64()), CANVAS.state(me))
+    if s.ops.bytes() == next { return }
+    let ops = win.kept_bytes(next[..])
+    CANVAS.edit(me, { mut s => s.ops = ops })
+    if !s.kept.empty() { KEPT.edit(s.kept.get(), { mut k => k.shapes = win.List.new() }) }
+    if s.morph.read({ m => m.on }) {
+        let (now, moves) = (host.now(), may_move(n))
+        let _ = s.morph.edit({ mut m => m.take(next[..], now, moves) })
+        pace(me, n)
+    }
+    n.redraw()
+}
+fn may_move(n: host.Node) -> bool needs { host.win.All } { !host.C.VeinReduceMotion() && !n.window().empty() }
+/// Whether its shapes travel, and how long.
+fn travels(n: host.Node, r: host.Reader) needs { host.win.All, std.Unsafe } {
+    if !n.has(CANVAS) { return }
+    let (on, secs) = host.win.draw.canvas_ops.read_morph(r.bytes()[..], r.has())
+    let me = n.calls()
+    let (s, now, moves) = (CANVAS.state(me), host.now(), may_move(n))
+    let (was, ops) = (s.morph.read({ m => m.on }), s.ops.bytes())
+    s.morph.edit({ mut m => m.set(secs, on, ops[..], now, moves) })
+    if on == was { return }
+    pace(me, n)
+    n.redraw()
+}
+
+fn stop(me: host.NodeCalls) needs { host.win.All, std.Unsafe } {
+    let ticket = CANVAS.state(me).ticket
+    CANVAS.edit(me, { mut s => s.ticket = 0 })
+    host.stop_frames(ticket)
+}
+/// Frames while something travels. `gone` stops them.
+fn pace(me: host.NodeCalls, n: host.Node) needs { host.win.All, std.Unsafe } {
+    let s = CANVAS.state(me)
+    if !s.morph.read({ m => m.moving() }) { stop(me); return }
+    if s.ticket != 0 { return }
+    let ticket = host.frames(n, { ms, mut n => frame(n, ms) })
+    CANVAS.edit(me, { mut s => s.ticket = ticket })
+}
+fn frame(n: host.Node, ms: f64) -> bool needs { host.win.All, std.Unsafe } {
+    let me = n.calls()
+    n.redraw()
+    let on = CANVAS.state(me).morph.edit({ mut m => m.tick(ms) })
+    if !on { CANVAS.edit(me, { mut s => s.ticket = 0 }) }
+    on
+}
+
+fn drawn(me: host.NodeCalls, n: host.Node, d: host.Draw) needs { host.win.All, std.Unsafe } {
+    let (s, r) = (CANVAS.state(me), n.drawn())
+    if s.ops.empty() || r.w <= 0.0 || r.h <= 0.0 { return }
+    d.dc().PushAxisAlignedClip(n.all().d2d(), win.D2D1_ANTIALIAS_MODE_PER_PRIMITIVE)
+    if s.morph.read({ m => m.plain }) { travelling(s, d) }
+    else {
+        if s.kept.empty() {
+            let k = kept(n)
+            let held = win.strong(k.it())
+            CANVAS.edit(me, { mut s => s.kept = held })
+            k.release()
+        }
+        draw(d, s.ops.bytes()[..], host.win.draw.matrix.Size { w: r.w, h: r.h }, lit(n), CANVAS.state(me).kept.get())
+    }
+    d.dc().PopAxisAlignedClip()
+}
+/// How a node around it shows its words, one that is chosen.
+fn lit(n: host.Node) -> host.win.draw.art.Tone needs { host.win.All, std.Unsafe } {
+    let (at, words, on) = (n.parent(), host.Color {}, host.Color {})
+    while !at.empty() {
+        if host.C.VeinNodeLit(at, mut words, mut on) {
+            return host.win.draw.art.Tone { words: host.win.draw.read.Color { light: words.light, dark: words.dark }, on: host.win.draw.read.Color { light: on.light, dark: on.dark } }
+        }
+        at = at.parent()
+    }
+    host.win.draw.art.Tone {}
+}
+/// The shapes on their way, one after the other.
+fn travelling(s: Canvas, d: host.Draw) needs { host.win.All, std.Unsafe } {
+    let now = host.now()
+    let (count, k) = s.morph.read({ m => (m.shapes.len(), m.along(now)) })
+    let (dc, tone) = (d.dc(), host.win.draw.art.Tone {})
+    for i in 0..count {
+        let (t, fill, evenly, c, line) = s.morph.read({ m => (m.shown(i, k), m.shapes[i].fill, m.shapes[i].evenly, m.shapes[i].color, m.shapes[i].line.clone()) })
+        let ink = tone.of(c)
+        if ink.a <= 0.0 || (!fill && !(line.width > 0.0)) { continue }
+        let g = host.win.draw.art.shape(t, evenly, .None)
+        if !g.empty() {
+            if fill { dc.FillGeometry(g.it(), host.win.draw.art.pen(ink), NO_BRUSH) }
+            else {
+                let style = host.win.draw.art.style(line)
+                dc.DrawGeometry(g.it(), host.win.draw.art.pen(ink), line.width, style.it())
+                style.release()
+            }
+        }
+        g.release()
+    }
+}
+
+// ---- For the C++ that is left
+
+@export("VeinArtKept") pub fn c_kept(n: u64) -> u64 { provide { std.Unsafe } { provide { host.win.All } { kept(host.Node { raw: n }).give() } } }
+@export("VeinArtCanvas") pub fn c_canvas(d: u64, ops: u64, length: u64, move size: host.Size, dark: i32, k: u64) {
+    provide { std.Unsafe } { provide { host.win.All } {
+        draw(host.Draw { raw: d }, win.bytes_at(ops, length)[..], host.win.draw.matrix.Size { w: size.w, h: size.h }, host.win.draw.art.Tone { dark }, win.IUnknown { raw: k })
+    } }
+}
+@export("VeinArtPictured") pub fn c_pictured(d: u64, name: u64, length: u64, move to: host.Rect, label: u64, k: u64) {
+    provide { std.Unsafe } { provide { host.win.All } { pictured(host.Draw { raw: d }, std.text.from_utf8_lossy(win.bytes_at(name, length)[..]), to, label, win.IUnknown { raw: k }) } }
+}
+fn pictured(d: host.Draw, name: str, to: host.Rect, label: u64, k: win.IUnknown) needs { host.win.All, std.Unsafe } {
+    picture(d, d.dc(), name, host.win.draw.matrix.Rect { x: to.x, y: to.y, w: to.w, h: to.h }, win.nth<win.D2D1_COLOR_F>(label, 0), k)
+}
