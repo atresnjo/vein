@@ -1,5 +1,5 @@
 # The Mac's end of `vein dev`, `vein script` and `vein check` with --windows. The other end is the development build of the
-# app itself, started on a Windows machine (host/win/core/dev.cpp): it connects to here, fetches what was built, runs it, and
+# app itself, started on a Windows machine (host/win/core/use/dev_link.blood): it connects to here, fetches what was built, runs it, and
 # says what became of it. What goes over the network is signed with a secret that only this build and its copy have, but not
 # encrypted.
 #

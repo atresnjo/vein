@@ -257,7 +257,6 @@ plain::Reader VeinAppText(uint32_t which);
 plain::Reader VeinAppList(uint32_t which);
 /// The size of its first window, and the smallest of any.
 plain::Size VeinAppSize(bool smallest);
-plain::Reader VeinFile(const char *path, uint64_t length);
 bool VeinDeveloping();
 bool VeinScripted();
 void VeinAtLaunch(bool (*f)());
@@ -382,7 +381,6 @@ LRESULT VeinAskObject(Window *w, WPARAM wp, LPARAM lp);
 void VeinHookFocused(void (*f)(Window *w));
 void VeinToldFocused(Window *w);
 void VeinHookSettled(void (*f)());
-void VeinToldSettled();
 void VeinHookPlates(void (*f)(Node *anchor, OutNodes *out));
 Node *const *VeinAskPlates(Node *anchor, uint32_t *count); // until the next call
 void VeinHookMenu(void (*f)(Node *n, bool byKey));
@@ -392,7 +390,7 @@ void VeinToldDrawing(Window *w);
 void VeinHookClosing(void (*f)(Window *w));
 void VeinToldClosing(Window *w);
 
-// ---- Time. `VeinPost` is in core/blood.cpp
+// ---- Time. `VeinPost` is in core/time.blood
 
 /// On a thread of Windows' pool.
 void VeinWork(void (*f)(uint64_t data), uint64_t data);
