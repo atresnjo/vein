@@ -7,10 +7,15 @@
 namespace vein {
 extern "C" {
 
+// ---- main.blood and time.blood
+
+/// Runs each `VEIN_LOAD`.
+void VeinLoads();
+/// Opens the app and tells it where it is; a window is there already.
+void VeinStartLoop();
+
 // ---- monitor.blood
 
-/// Of the environment, UTF-8; empty when there is none.
-plain::Reader VeinVariable(const char *name, uint64_t length);
 /// How many nodes there are.
 uint64_t VeinNodeCount();
 /// For the performance monitor: what the Task Manager shows as the app's memory, and the screen's refreshes a second, 0
@@ -140,9 +145,6 @@ void VeinHandlingBegin();
 void VeinHandlingEnd();
 /// Calls `f(data)` once nothing that is under way can still use what it takes away: `whenIdle` of core.h.
 void VeinWhenIdle(void (*f)(IUnknown *data), IUnknown *data);
-/// `maybeQuit` and `quitNow` of main.cpp.
-void VeinMaybeQuit();
-void VeinQuitNow();
 /// Milliseconds since 1970, or VEIN_NOW_MS; the minutes east of UTC. loop.cpp's.
 uint64_t VeinNowMs();
 int32_t VeinZoneMinutes();
