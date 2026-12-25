@@ -33,7 +33,7 @@ void VeinScriptFrame();
 namespace vein {
 inline void frameShown() { VeinScriptFrame(); }
 
-// ---- node.blood: the methods of `Node` and host.h's functions for nodes are in flat_node.cpp
+// ---- node.blood: host.h's functions for nodes are in flat_node.cpp, and what a `Node` is in C++ in flat.cpp
 
 }
 extern "C" {
