@@ -10,8 +10,6 @@ extern "C" {
 void VeinReadingOrder(Node *n, OutNodes *out);
 bool VeinWheel(Node *scroll, plain::Point delta, bool precise);
 bool VeinScrollKey(Window *w, uint32_t vk, uint32_t mods);
-void VeinScrollCommitted();
-void VeinReveal(Node *scroll, float y);
 void VeinScrollLetGo(Node *scroll);
 }
 }
@@ -63,7 +61,5 @@ bool scrollBy(Node *n, Point by) { return VeinScrollBy(n, plain::of(by)); }
 
 bool wheel(Node *scroll, Point delta, bool precise) { return VeinWheel(scroll, plain::of(delta), precise); }
 bool scrollKey(Win &w, UINT vk, uint32_t mods) { return VeinScrollKey(&w, vk, mods); }
-void scrollCommitted() { VeinScrollCommitted(); }
-void reveal(Node *scroll, float y) { VeinReveal(scroll, y); }
 void scrollLetGo(Node *scroll) { VeinScrollLetGo(scroll); }
 }

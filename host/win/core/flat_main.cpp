@@ -43,7 +43,6 @@ void ran(uint64_t p) { const std::unique_ptr<std::function<void()>> f(reinterpre
 
 extern "C" {
 void VeinLoads() { Loader::run(); }
-void VeinStartLoop() { startLoop(); }
 }
 
 namespace vein {

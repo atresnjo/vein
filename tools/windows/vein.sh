@@ -151,7 +151,7 @@ build_windows() {
   seen=""; uses "$app"
   texts
   objs="build/host-windows-$arch"
-  # `vein dev` is a part of the host that --dev names: host/win/core/use/dev.blood, dev_*.blood and dev.cpp.
+  # `vein dev` is a part of the host that --dev names: host/win/core/use/dev.blood and dev_*.blood.
   [ -z "$mode" ] || USES="$USES dev"
   kept="$objs/blood$(printf %s "$USES" | tr -s ' ' '\n' | sort | sed '/./s/^/-/' | tr -d '\n')"; mkdir -p "$kept"
   windows_host & host_job=$!

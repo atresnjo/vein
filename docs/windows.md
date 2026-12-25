@@ -67,12 +67,12 @@ Every `.cpp` in `host/win/*/` is compiled into the app. A file names the librari
 |---|---|
 | `host/win/host.h` | the contract: nodes, drawing, input, registering, threads, the app |
 | `host/win/core/main.blood`, `time.blood` | `wWinMain`, the start and the end, the log, the message loop, the app's name and folders, the environment; `post`, timers and the frame clock (`flat_main.cpp` has host.h's functions for them, a line or two each) |
-| `host/win/core/loop.cpp` | the conversation with Blood: events in, operations out; slots; what the parts registered |
+| `host/win/core/loop.blood` | the conversation with the app's Blood: events in, operations out; slots; what the parts registered (`flat_loop.cpp` has host.h's functions for them, a line each) |
 | `host/win/core/node.blood`, `color.blood`, `draw.blood` | boxes, their looks and hit testing; colors; devices and drawing the tree (`flat_node.cpp` and `flat_draw.cpp` have the methods of `Node` and host.h's functions for them, a line each) |
 | `host/win/core/paint.blood` | what a window shows: which part is drawn again, and the sheets around visuals of other devices (`Painter` of `core.h` holds a window's; `flat_paint.cpp` has what it asks of the C++, and `Node`'s destructor) |
 | `host/win/core/window.blood` | windows, their title bar, places, full screen, panels, screens, the environment (`flat_window.cpp` has host.h's functions for windows and what Blood reads of a `Win`, a line each) |
 | `host/win/core/pointer.blood`, `focus.blood`, `keys.blood`, `scroll.blood` | the mouse, fingers and pens; focus and Tab; keys and shortcuts; scroll views and their bars (`flat_pointer.cpp`, `flat_focus.cpp` and `flat_scroll.cpp` have host.h's functions for them, a line each) |
-| `host/win/core/app.blood`, `work.blood`, `script.blood` | appearance, languages, the app's life (`flat_app.cpp` has host.h's functions for languages, a line each); `Cmds.work`; `VEIN_SCRIPT` and its verbs (`flat_script.cpp` keeps those that parts add with `onVerb`) |
+| `host/win/core/app.blood`, `work.blood`, `script.blood` | appearance, languages, the app's life (`flat_app.cpp` has host.h's functions for languages, a line each); `Cmds.work`; `VEIN_SCRIPT` and its verbs (`flat_script.cpp` has what it asks of the C++) |
 | `host/win/core/monitor.blood`, `crash.cpp` | the performance monitor and its panel; what is left of an app that crashed |
 | `host/win/core/core.h` | what these files share. Other folders use `host.h` alone |
 | `host/win/text/` | In Blood: `layout.blood` sets, measures and draws every text, with `style.blood` and `cut.blood`; `text.blood` is the text node and what Blood asks while it lays out; `fonts.blood`; `edit.blood` with `editor.blood` and `bounds.blood` has the letters, selection, undo and keys of a text that is edited; `input.blood` is the store of input methods; `field.blood` fields and areas, their paragraphs `sheet.blood`; `select.blood` selecting text nobody types in; `acts.blood` the menu of texts; `spell.blood` misspelled words; `attached.blood` pictures among words. What C++ of other parts still uses: `input.h` for the loop, `field.h` (a node that is a `text::Acts`) |
@@ -90,7 +90,7 @@ Every `.cpp` in `host/win/*/` is compiled into the app. A file names the librari
 | `host/win/code/` | The code editor, in Blood. Without Windows: `mirror.blood`, the text; `laid.blood`, the letters of a row; `sheet.blood`, rows and places; `ink.blood`, what is drawn; `code.blood`, keys, the pointer and what is told; `typing.blood`, input methods; `words.blood`, assistive technology; `diff.blood`, selecting in a diff view. With it: `code_win.blood`, the node, and `laid_win`, `ink_win`, `words_win` and `diff_win` for the others. `kept.blood`: what a node remembers when it has lists |
 | `host/win/rich/` | The rich text editor, in Blood: `story.blood`, its text, read paragraph by paragraph and set only where it changed, and where everything in it is; `story_win.blood` and `draw_win.blood`, setting it with DirectWrite and drawing it; `editor.blood`, `hands.blood`, `reads.blood`, `board.blood`, what the document says and hears, keys and the pointer, assistive technology, copying, pasting and RTF, none of which knows Windows; `node.blood` with `node_talk.blood`, `node_hands.blood`, `node_reads.blood` and `board_win.blood`, the same asked of Windows |
 | `host/win/touch/` | In Blood: `finger.blood`: what a finger or a pen is for, with `gesture.blood`, what it decides without Windows; `slide.blood`: scroll views under it; `roll.blood`: what scrolls itself; `zoom.blood`, `swipe.blood`, `lift.blood`, `refresh.blood`: two fingers, and what a list does with one. Nothing for other parts: what they need is in `host.h` |
-| `host/win/core/use/` | only with `--dev`, which names the part `dev`: `dev.blood`, taking new code, rounds that may trap and the bar that shows errors; `dev_link.blood`, the program that fetches what the Mac built and starts it as the app; `dev_line.blood`, their connection, with `dev_order.blood`, what goes over it, without Windows. `dev.cpp` puts it between loop.cpp and the app |
+| `host/win/core/use/` | only with `--dev`, which names the part `dev`: `dev.blood`, taking new code, rounds that may trap and the bar that shows errors; `dev_link.blood`, the program that fetches what the Mac built and starts it as the app; `dev_line.blood`, their connection, with `dev_order.blood`, what goes over it, without Windows. `VeinUseCode` puts it between loop.blood and the app |
 | `host/win/update/` | In Blood: `update_win.blood`: feeds, downloads and installing, with `fetch.blood` and `archive.blood`, what they decide; `trust.blood`: whose signature a program has; `swap_win.blood` with `swap.blood`: putting a new version in the place of the old; `setup_win.blood` with `setup.blood`: installing and removing; `words.blood`: what they say. The installer is a program of its own, `tools/windows/installer.blood`, with `installer.blood`, what it decides |
 | `host/win/access/` | `access.h`: how a node describes itself to screen readers; `tree.blood`: which elements there are; `provider.blood`, `range.blood`: UI Automation's questions about them and their text; `notice.blood`: what is told without a question; `roles`, `said`, `changes`, `units`: the rules without Windows |
 
@@ -118,11 +118,13 @@ the app goes on without one. A trap in Blood is logged, shown when nobody reads 
 - **Services**: `onCall("name", fn(request, args))`, answered once with `reply(request, status, body)` on the main
   thread; a request of 0 wants no answer. A name nobody registered is answered with 127.
 - **Sources**: `onSource("name", fn(slot, args) -> Stop)`, which report with `emit(slot, code, b, body)`.
-- **Operations that are not about nodes**, and what looks into every window: `hooks()`. `exec` (20), `pickFolder` (25), `copy`
-  (26), `watch` (32), `round` (what a round with Blood cost), `coming` (a batch's operations before they are applied, for the effects), `mayQuit`, `keepsRunning`, `message` (every window
+- **Operations that are not about nodes**: `VeinHookExec` (20), `VeinHookPickFolder` (25), `VeinHookCopy` (26) and `VeinHookWatch` (32) of
+  `host/win/blood.h`, with one owner each. `VeinHookRound` tells what a round with Blood cost, `VeinHookComing` a batch's operations before they
+  are applied, for the effects, and `VeinHookSettled` that Blood answered all events.
+- **What looks into every window**: `hooks()`. `mayQuit`, `keepsRunning`, `message` (every window
   message first), `key` (every key first), `stage` (what lies on top and keeps Tab to itself), `moving`, `changing` and `look` (a
   frame, a paint, pose or text about to change; how a node shows), `scrolled`, `pointer` (the left button), `object` (what is in a
-  window, for assistive technology), `instead` (another use of the program, before it is an app), `focused` (another node or window has the focus), `settled` (Blood answered all events). A `std::function` has one owner,
+  window, for assistive technology), `instead` (another use of the program, before it is an app), `focused` (another node or window has the focus). A `std::function` has one owner,
   whom the table under [Parts](#parts) names; the others (`Told`, `Asked`) take a listener more with each `=`.
 - **Verbs of a script**: `onVerb("mark", fn(words))`, for what only a part can do to its own nodes.
 
@@ -676,7 +678,7 @@ Mac: `host/mac/native/nav.blood`.
 Written, and tried as [State](#state) says: `navstack`, `navpage`, `navtabs`, `navtab`, `navsplit`, `navcolumn`, `navtoolbar`, `navitem`; facet 460;
 events 3500 to 3506 and 5600.
 
-- **Rooms.** Blood lays a page, a tab or a column out at the size of event 3500. In `hooks().settled` each `Owner` places its rooms and tells
+- **Rooms.** Blood lays a page, a tab or a column out at the size of event 3500. In `VeinHookSettled` each `Owner` places its rooms and tells
   those that changed, until nothing does. The safe area is what the window's title bar covers of a page or a column.
 - **Pages.** The top one shows, the others are `hidden`. One that Blood takes away stays by `Node::leaves` until it is out of sight and is
   released then; also when a push or a pop comes in between, for that ends the one that runs first. `Move.Default` is Windows' own: the page
@@ -795,7 +797,7 @@ What other parts need to know:
 
 Mac: `host/mac/process.blood`, `host/shared/term.blood`, `host/mac/term.blood`.
 
-Written, and tried as [State](#state) says: the source `program` with its services, `hooks().exec`, and the component `term` with facet 570,
+Written, and tried as [State](#state) says: the source `program` with its services, `VeinHookExec`, and the component `term` with facet 570,
 events 6700 to 6708 and its keys as [the Blood side](windows-blood.md) says.
 
 - **Nothing outlives the app.** Each program starts in a job of its own that ends all in it with its last handle, which only the app has: so
@@ -822,7 +824,7 @@ Mac: `host/shared/dev.blood`, `bin/vein`, `host/mac/desktop/update.blood`, `trun
 The line between the two machines, the installer and an update have run ([State](#state)). How to use
 them, and what an update has to pass, is in [windows-build.md](windows-build.md). For others in it:
 
-- **Blood is called through `code`** (`core.h`), whose functions `vein dev` exchanges: never call `vein_send` and the others by name.
+- **The app's Blood is called through `send`, `take` and the others of `loop.blood`**, which `vein dev` exchanges with `VeinUseCode`: never call `vein_send` by name.
   A piece of `Cmds.work` that is on its way ends in the code it began in, so old code is never unloaded.
 - **New code is a `.dll` that shares the program's runtime**: `tools/windows/shared.pl` turns Blood's variables per thread and its runtime into imports. With
   `--dev` the program exports what begins with `blood` and `vein_`, and the C functions of `native/win`. A new function in the host that Blood calls
