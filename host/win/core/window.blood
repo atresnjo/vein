@@ -45,6 +45,11 @@ pub fn Bar.height(b: Bar) -> f32 {
 }
 /// Where its buttons are in a window `w` wide, always on the right.
 pub fn Bar.strip(b: Bar, w: f32) -> host.win.core.pose.Rect { r4(w - 3.0 * BUTTON, 0.0, 3.0 * BUTTON, b.height()) }
+/// How much of the end of it the buttons take, in a window `w` wide.
+pub fn Bar.buttons_width(b: Bar, w: f32) -> f32 { if b.buttons() { b.strip(w).w } else { 0.0 } }
+/// Whether a press `y` points down a window moves it, where nothing in it takes the press: it drags from `anywhere`, or that is
+/// its own title bar with the buttons in it.
+pub fn Bar.moves_at(b: Bar, anywhere: bool, y: f32) -> bool { anywhere || (b.buttons() && y < b.height()) }
 /// The button at `p`, 0 for none.
 pub fn Bar.button_at(b: Bar, w: f32, p: host.win.core.pose.Point) -> i32 {
     if !b.buttons() || p.y < 0.0 || p.y >= b.height() { return 0 }
@@ -321,33 +326,109 @@ const LIMIT: host.Side<Limit> = host.side("host.win.core.window.limit")
 
 const CLASS: str = "VeinWindow"
 
-/// What a window of the core's is now, read at once: `Win` of core.h.
-fn fields(w: host.Window) -> host.WinFields needs { host.win.All, std.Unsafe } { let s = host.WinFields {}; host.C.VeinWinFields(w, mut s); s }
-/// Changes some of it. `change` calls nothing: what changed meanwhile would be lost.
-fn edit(w: host.Window, change: (mut host.WinFields) -> ()) needs { host.win.All, std.Unsafe } {
-    let s = fields(w)
-    change(mut s)
-    host.C.VeinWinSetFields(w, s)
+/// What a window of the core's is. It lives in a box from `born` to `free`, and the C++ object that `Window` of host.h is (`Win`
+/// of core.h) holds only where it lies. `pixels` of its client area, `dots` pixels a point. `below`: what a panel is over.
+/// `focused`: what has the keyboard in it, and `key` whether the window has it. `slot`: of its K_WINDOW node, 0 for the app's
+/// first one. `cannot`: what Blood says it cannot do, `FIXED`, `FLOATING` and `NO_…`. `bare`: no title bar at all; `ownBar`: the
+/// content reaches the top, with the buttons over it; `bar` the height of that bar while no toolbar is in it. `page`: of a view's
+/// window, what Blood puts in it, below the toolbar. `said`: the last size Blood was told, or asked for. `name`: its place is kept
+/// under it. `seeing`: how many views see through it. `behind`: the backdrop Blood asked for the whole window (DWMSBT_*);
+/// `glass` whether the system draws one, `viewed` whether a view in it wants one, `wantsGlass` whether a node in it asked for
+/// it. `flat`: without a shadow; `everywhere`: on every desktop; `sheer`: the opacity of all of it. `before` and `beforeStyle`:
+/// where it was and how before full screen. `over` and `held`: the buttons of its own bar that the pointer is on and holds (HT*,
+/// 0 none).
+@derive(Copy) @repr(C) struct WinState {
+    window: win.HWND = win.HWND { raw: 0 },
+    content: host.Node = host.Node { raw: 0 }, tools: host.Node = host.Node { raw: 0 }, page: host.Node = host.Node { raw: 0 },
+    below: host.Window = host.Window { raw: 0 },
+    focused: host.Ref = host.Ref { slot: 0, id: 0 },
+    painter: win.Strong<win.IUnknown>,
+    name: win.Text,
+    dots: f32 = 1.0,
+    pixels: win.SIZE = win.SIZE {},
+    dirty: bool = true, visible: bool = false, main: bool = false, floats: bool = false, aside: bool = false, key: bool = false,
+    bare: bool = false, ownBar: bool = false, hidesButtons: bool = false, dragsAnywhere: bool = false, wasPlaced: bool = false,
+    glass: bool = false, viewed: bool = false, wantsGlass: bool = false, flat: bool = false, everywhere: bool = false, full: bool = false,
+    slot: u32 = 0, cannot: u32 = 0, level: u32 = 0, behind: u32 = DWMSBT_NONE,
+    seeing: i32 = 0, over: i32 = 0, held: i32 = 0,
+    bar: f32 = 32.0, toolsHeight: f32 = 0.0, sheer: f32 = 1.0,
+    minimum: host.Size = host.Size {}, said: host.Size = host.Size {},
+    before: win.WINDOWPLACEMENT = win.WINDOWPLACEMENT { length: win.size_WINDOWPLACEMENT },
+    beforeStyle: i64 = 0,
 }
-fn bar_of(s: host.WinFields) -> Bar { Bar { own: s.ownBar, full: s.full, hides: s.hidesButtons, bar: s.bar, tools: s.tools.raw != 0, tools_height: s.toolsHeight } }
-fn size_of(s: host.WinFields) -> host.Size { host.Size { w: s.pixels.cx.to_f32() / s.dots, h: s.pixels.cy.to_f32() / s.dots } }
+const NO_PAINTER: win.Strong<win.IUnknown> = win.strong(win.IUnknown { raw: 0 })
+
+/// Where the state of a window lies. `Win` of core.h is a C++ object: the table of its virtual methods first, then the address
+/// of its state, which flat_window.cpp holds to with a `static_assert`. Nothing else knows that, and this goes when `Window` is
+/// Blood's and a window is its state.
+fn state_at(w: host.Window) -> u64 needs { std.Unsafe } { win.nth<u64>(w.raw + 8, 0) }
+/// What a window is now, read at once.
+fn fields(w: host.Window) -> WinState needs { std.Unsafe } { win.nth<WinState>(state_at(w), 0) }
+/// Changes some of it. `change` has all of it and writes all back, so it calls nothing: what changed meanwhile would be lost.
+fn edit(w: host.Window, change: (mut WinState) -> ()) needs { host.win.All, std.Unsafe } { win.in_box<WinState, ()>(win.box_of(state_at(w)), change) }
+/// A window of the core's without one of Windows' yet, with its painter and its content.
+fn born() -> host.Window needs { host.win.All, std.Unsafe } {
+    let state = win.state_of(win.IUnknown { raw: win.boxed(WinState { painter: NO_PAINTER, name: win.kept("") }).give() })
+    let w = host.C.VeinWinShell(state)
+    let made = host.win.core.paint.made(w)
+    let painter = win.strong(made.it())
+    let content = host.C.VeinNodeNew()
+    content.set_host(w)
+    // The state counts the painter as it takes it; only then is this reference given back, and the state's is the only one.
+    edit(w, { mut f => f.painter = painter; f.content = content })
+    made.release()
+    w
+}
+/// The end of a window that went, once nothing asks anything of it: its state lets go of what it holds, the painter among it.
+fn free(w: host.Window) needs { host.win.All, std.Unsafe } {
+    let state = state_at(w)
+    win.let_loose(win.box_of(state).raw)
+    host.C.VeinWinShellFree(w)
+}
+fn bar_of(s: WinState) -> Bar { Bar { own: s.ownBar, full: s.full, hides: s.hidesButtons, bar: s.bar, tools: s.tools.raw != 0, tools_height: s.toolsHeight } }
+fn size_of(s: WinState) -> host.Size { host.Size { w: s.pixels.cx.to_f32() / s.dots, h: s.pixels.cy.to_f32() / s.dots } }
 /// What a toolbar takes from the content.
-fn above(s: host.WinFields) -> f32 { if s.page.raw != 0 && s.tools.raw != 0 { s.toolsHeight } else { 0.0 } }
+fn above(s: WinState) -> f32 { if s.page.raw != 0 && s.tools.raw != 0 { s.toolsHeight } else { 0.0 } }
 /// `lround`, but not further than any screen goes: what is reckoned with a size of millions would end the app.
 pub fn round(v: f32) -> i32 { std.num.clamp(v.to_f64().round().to_i32(), -4000000, 4000000) }
-fn dpi_of(s: host.WinFields) -> u32 { round(s.dots * 96.0).to_u32() }
+fn dpi_of(s: WinState) -> u32 { round(s.dots * 96.0).to_u32() }
 fn zoomed(h: win.HWND) -> bool needs { host.win.All } { win.IsZoomed(h) != 0 }
 fn iconic(h: win.HWND) -> bool needs { host.win.All } { win.IsIconic(h) != 0 }
 fn scripted() -> bool needs { host.win.All } { host.C.VeinScripted() }
-fn painter(w: host.Window) -> win.IUnknown needs { host.win.All } { host.C.VeinWinPainter(w) }
-/// `n` goes out of the window with all in it: what lies there draws again.
-pub fn left(w: host.Window, n: host.Node) needs { host.win.All, std.Unsafe } {
-    host.win.core.paint.left(painter(w), n)
+fn painter(w: host.Window) -> win.IUnknown needs { std.Unsafe } { fields(w).painter.get() }
+/// It draws at the next frame.
+pub fn wake(w: host.Window) needs { host.win.All, std.Unsafe } {
     if fields(w).dirty { return }
     edit(w, { mut s => s.dirty = true })
     host.win.core.time.wake()
 }
-fn redraw(w: host.Window) needs { host.win.All } { host.C.VeinWindowRedraw(w) }
+/// `n` goes out of the window with all in it: what lies there draws again.
+pub fn left(w: host.Window, n: host.Node) needs { host.win.All, std.Unsafe } {
+    host.win.core.paint.left(painter(w), n)
+    wake(w)
+}
+/// All of it draws again, or what `n` covers.
+fn redraw(w: host.Window) needs { host.win.All, std.Unsafe } { host.win.core.paint.all(painter(w)); wake(w) }
+fn redraw_node(w: host.Window, n: host.Node) needs { host.win.All, std.Unsafe } { host.win.core.paint.touch(painter(w), n); wake(w) }
+/// Clears to nothing instead of the window's color, for a backdrop of the system behind it. Counted.
+fn see_through(w: host.Window, on: bool) needs { host.win.All, std.Unsafe } {
+    let by: i32 = if on { 1 } else { -1 }
+    edit(w, { mut f => f.seeing += by })
+    redraw(w)
+}
+/// A point of its content in pixels of the screen, and back.
+fn on_screen(w: host.Window, p: host.Point) -> win.POINT needs { host.win.All, std.Unsafe } {
+    let s = fields(w)
+    let q = win.POINT { x: round(p.x * s.dots), y: round(p.y * s.dots) }
+    let _ = win.ClientToScreen(s.window, mut q)
+    q
+}
+fn from_screen(w: host.Window, p: win.POINT) -> host.Point needs { host.win.All, std.Unsafe } {
+    let s = fields(w)
+    let q = p
+    let _ = win.ScreenToClient(s.window, mut q)
+    host.Point { x: q.x.to_f32() / s.dots, y: q.y.to_f32() / s.dots }
+}
 fn none() -> host.Window { host.Window { raw: 0 } }
 fn no_window() -> win.HWND { win.HWND { raw: 0 } }
 fn pose_point(p: host.Point) -> host.win.core.pose.Point { host.win.core.pose.Point { x: p.x, y: p.y } }
@@ -357,8 +438,39 @@ fn px_of(r: win.RECT) -> host.win.core.paint.Px { host.win.core.paint.Px { left:
 fn draw_strip(w: host.Window) needs { host.win.All, std.Unsafe } {
     let s = fields(w)
     host.win.core.paint.stain(painter(w), bar_of(s).strip(size_of(s).w))
-    host.C.VeinWinWake(w)
+    wake(w)
 }
+
+// ---- What other files of the core ask of a window
+
+/// What its painter asks of a window: pixels of its client area, how many views see through it, the system's backdrop behind
+/// it and in a view, whether it has buttons of its own and where they are, and whether a node in it asked for the backdrop.
+@derive(Copy) pub struct Painted { pub pixels: win.SIZE, pub seeing: i32, pub glass: bool, pub viewed: bool, pub buttons: bool, pub wantsGlass: bool, pub strip: host.Rect }
+pub fn painted_of(w: host.Window) -> Painted needs { std.Unsafe } {
+    let s = fields(w)
+    let b = bar_of(s)
+    Painted { pixels: s.pixels, seeing: s.seeing, glass: s.glass, viewed: s.viewed, buttons: b.buttons(), wantsGlass: s.wantsGlass, strip: host_rect(b.strip(size_of(s).w)) }
+}
+/// A node in it would show the system's backdrop: the window has it drawn from the next frame on. Whether it is drawn now.
+pub fn wants_glass(w: host.Window) -> bool needs { host.win.All, std.Unsafe } {
+    edit(w, { mut f => f.wantsGlass = true })
+    fields(w).glass
+}
+/// Whether a press `y` points down it moves it, where nothing in it takes the press: it drags from anywhere, or that is its own
+/// title bar with the buttons in it.
+pub fn on_bar(w: host.Window, y: f32) -> bool needs { std.Unsafe } { let s = fields(w); bar_of(s).moves_at(s.dragsAnywhere, y) }
+/// Whether a window of the core's was shown, even when it is minimized now.
+pub fn shows(w: host.Window) -> bool needs { host.win.All, std.Unsafe } {
+    if w.empty() { return false }
+    let one = win_of(fields(w).window)
+    !one.empty() && fields(one).visible
+}
+/// What has the keyboard in it, none for none; and whether the window has it. focus.blood says so.
+pub fn set_focused(w: host.Window, n: host.Node) needs { host.win.All, std.Unsafe } {
+    let r = n.keep()
+    edit(w, { mut f => f.focused = r })
+}
+pub fn set_key(w: host.Window, on: bool) needs { host.win.All, std.Unsafe } { edit(w, { mut f => f.key = on }) }
 
 // ---- Which window
 
@@ -381,7 +493,7 @@ fn unlist(w: host.Window) needs { host.win.All, std.Unsafe } {
 pub fn main_window() -> host.Window needs { host.win.All, std.Unsafe } { WINDOWS.get().main }
 /// The window of a message, none for one that is not ours.
 pub fn win_of(h: win.HWND) -> host.Window needs { host.win.All, std.Unsafe } {
-    for w in ours() { if host.C.VeinWindowHwnd(w).raw == h.raw { return w } }
+    for w in ours() { if fields(w).window.raw == h.raw { return w } }
     none()
 }
 /// `w`, or for a panel the window it came from in the end.
@@ -447,7 +559,7 @@ fn button_font() -> win.IDWriteTextFormat needs { host.win.All, std.Unsafe } {
 }
 fn d2d(i: host.win.core.shape.Ink) -> win.D2D1_COLOR_F { win.D2D1_COLOR_F { r: i.r, g: i.g, b: i.b, a: i.a } }
 /// The three buttons, as Windows draws them.
-fn draw_buttons(w: host.Window, d: host.Draw) needs { host.win.All, std.Unsafe } {
+pub fn draw_buttons(w: host.Window, d: host.Draw) needs { host.win.All, std.Unsafe } {
     let font = button_font()
     if font.raw == 0 { return }
     let s = fields(w)
@@ -465,10 +577,10 @@ fn draw_buttons(w: host.Window, d: host.Draw) needs { host.win.All, std.Unsafe }
 
 // ---- The frame around the content
 
-fn edge(s: host.WinFields) -> i32 needs { host.win.All } {
+fn edge(s: WinState) -> i32 needs { host.win.All } {
     win.GetSystemMetricsForDpi(win.SM_CXSIZEFRAME.to_i32(), dpi_of(s)) + win.GetSystemMetricsForDpi(win.SM_CXPADDEDBORDER.to_i32(), dpi_of(s))
 }
-fn frame_line(s: host.WinFields) -> i32 needs { host.win.All, std.Unsafe } {
+fn frame_line(s: WinState) -> i32 needs { host.win.All, std.Unsafe } {
     // One of a fixed size without a title bar has no frame at all.
     if s.bare && (s.cannot & FIXED) != 0 { return 0 }
     let n = win.cell(0u32)
@@ -476,7 +588,7 @@ fn frame_line(s: host.WinFields) -> i32 needs { host.win.All, std.Unsafe } {
     if win.DwmGetWindowAttribute(s.window, win.DWMWA_VISIBLE_FRAME_BORDER_THICKNESS, n.at(), 4) >= 0 { n.get().to_i32() } else { 1 }
 }
 /// The whole window's size in pixels for a content of `size` points.
-fn outer(s: host.WinFields, size: host.Size) -> (i32, i32) needs { host.win.All, std.Unsafe } {
+fn outer(s: WinState, size: host.Size) -> (i32, i32) needs { host.win.All, std.Unsafe } {
     let r = win.RECT { right: round(size.w * s.dots), bottom: round((size.h + above(s)) * s.dots) }
     if s.full { return (r.right, r.bottom) }
     let style = win.unsigned(win.GetWindowLongW(s.window, win.GWL_STYLE))
@@ -496,7 +608,7 @@ fn dword(h: win.HWND, what: u32, v: u32) needs { host.win.All, std.Unsafe } {
     let _ = win.DwmSetWindowAttribute(h, what, at.at(), 4)
 }
 /// Without a shadow, or clear, a window without the system's title bar is only what the app draws: no border, no round corners.
-fn outlined(s: host.WinFields) needs { host.win.All, std.Unsafe } {
+fn outlined(s: WinState) needs { host.win.All, std.Unsafe } {
     let flat = plain(s.flat, s.seeing, s.glass, s.bare, s.ownBar)
     dword(s.window, win.DWMWA_NCRENDERING_POLICY, if flat { win.DWMNCRP_DISABLED } else { win.DWMNCRP_USEWINDOWSTYLE })
     dword(s.window, win.DWMWA_WINDOW_CORNER_PREFERENCE, if flat { win.DWMWCP_DONOTROUND } else { win.DWMWCP_DEFAULT })
@@ -504,7 +616,7 @@ fn outlined(s: host.WinFields) needs { host.win.All, std.Unsafe } {
 }
 /// Maximized and with the frame under all of it, a window would show the system's buttons below ours. Otherwise it keeps the
 /// style: screen readers find the buttons by it.
-fn may_show_other(s: host.WinFields) -> bool needs { host.win.All } { shows_other(s.ownBar, zoomed(s.window), s.seeing, s.glass) }
+fn may_show_other(s: WinState) -> bool needs { host.win.All } { shows_other(s.ownBar, zoomed(s.window), s.seeing, s.glass) }
 fn restyle(w: host.Window) needs { host.win.All, std.Unsafe } {
     let s = fields(w)
     if s.full { return }
@@ -535,7 +647,7 @@ fn show_backdrop_now(w: host.Window) needs { host.win.All, std.Unsafe } {
     if there != s.glass { edit(w, { mut f => f.glass = there }); redraw(w) }
 }
 /// Has the system draw its backdrop behind it, for a view that lets it through.
-fn show_backdrop(w: host.Window) needs { host.win.All, std.Unsafe } {
+pub fn show_backdrop(w: host.Window) needs { host.win.All, std.Unsafe } {
     let s = fields(w)
     // Clear on purpose, it would fill up with it.
     if s.viewed || s.seeing > 0 { return }
@@ -562,7 +674,7 @@ fn system_menu(w: host.Window, x: i32, y: i32) needs { host.win.All, std.Unsafe 
     let id = win.TrackPopupMenuEx(all, side | win.TPM_RIGHTBUTTON | win.TPM_RETURNCMD, x, y, s.window, 0)
     if id != 0 { let _ = win.PostMessageW(s.window, win.WM_SYSCOMMAND, id.to_u64(), 0) }
 }
-fn point_in(s: host.WinFields, screen: i64) -> host.win.core.pose.Point needs { host.win.All } {
+fn point_in(s: WinState, screen: i64) -> host.win.core.pose.Point needs { host.win.All } {
     let p = win.POINT { x: win.low(screen), y: win.high(screen) }
     let _ = win.ScreenToClient(s.window, mut p)
     host.win.core.pose.Point { x: p.x.to_f32() / s.dots, y: p.y.to_f32() / s.dots }
@@ -586,7 +698,7 @@ fn title_bar_info(w: host.Window, wp: u64, lp: i64) -> i64 needs { host.win.All,
     win.set_at<win.TITLEBARINFOEX>(lp.to_u64(), info)
     said
 }
-fn place_on_screen(s: host.WinFields, l: f32, r: f32) -> win.RECT needs { host.win.All } {
+fn place_on_screen(s: WinState, l: f32, r: f32) -> win.RECT needs { host.win.All } {
     let at = [win.POINT { x: round(l * s.dots), y: 0 }, win.POINT { x: round(r * s.dots), y: round(bar_of(s).height() * s.dots) }]
     let _ = win.MapWindowPoints(s.window, no_window(), mut at, 2)
     win.RECT { left: at[0].x, top: at[0].y, right: at[1].x, bottom: at[1].y }
@@ -662,7 +774,8 @@ fn full_screen(w: host.Window, on: bool) needs { host.win.All, std.Unsafe } {
 // ---- Places, kept in a file beside the app's own
 
 fn places_file() -> str needs { host.win.All, std.Unsafe } { "${host.data_folder()}\\vein-windows.ini" }
-fn name_of(w: host.Window) -> str needs { host.win.All, std.Unsafe } { host.C.VeinWinName(w).rest() }
+fn name_of(w: host.Window) -> str needs { host.win.All, std.Unsafe } { fields(w).name.get() }
+fn set_name(w: host.Window, name: str) needs { host.win.All, std.Unsafe } { let t = win.kept(name); edit(w, { mut f => f.name = t }) }
 fn keep_place(w: host.Window) needs { host.win.All, std.Unsafe } {
     let name = name_of(w)
     if scripted() || name.is_empty() { return }
@@ -750,7 +863,7 @@ pub fn set_toolbar(w: host.Window, to: host.Node, asked: f32) needs { host.win.A
         // Above what Blood put there, and below what floats over all of it.
         let before = host.NONE
         for c in s.content.children() { if c != to && c.slot() == 0 && c != s.page { before = c; break } }
-        host.C.VeinNodePutBefore(to, before)
+        to.put_before(before)
     }
     let grows = !s.page.empty() && s.visible && !s.full && !zoomed(s.window) && !iconic(s.window)
     let size = size_of(s)
@@ -830,10 +943,8 @@ pub fn environment() -> std.bytes.Bytes needs { host.win.All, std.Unsafe } {
 
 /// A new window, not shown. Windows asks things of it before the call returns, so it is found by its handle from the first one on.
 fn make(first: bool) -> host.Window needs { host.win.All, std.Unsafe } {
-    let w = host.C.VeinWinNew()
-    let content = host.C.VeinNodeNew()
-    content.set_host(w)
-    edit(w, { mut f => f.main = first; f.ownBar = first; f.content = content })
+    let w = born()
+    edit(w, { mut f => f.main = first; f.ownBar = first })
     WINDOWS.edit({ mut s => s.all.push(w) })
     let module = win.GetModuleHandleW(win.no_text())
     let h = win.CreateWindowExW(win.WS_EX_NOREDIRECTIONBITMAP, win.w(CLASS), win.w(""), win.WS_OVERLAPPEDWINDOW | win.WS_CLIPCHILDREN, win.CW_USEDEFAULT, win.CW_USEDEFAULT,
@@ -887,8 +998,8 @@ fn found(f: Found) needs { host.win.All, std.Unsafe } {
     let n = host.at(f.slot)
     if n.empty() || n.id() != f.id { return }
     let s = fields(f.win)
-    host.C.VeinNodeSetFrom(s.content, n)
-    host.C.VeinNodeSetFrom(s.page, n)
+    s.content.set_from(n)
+    s.page.set_from(n)
 }
 fn inside(n: host.Node) -> host.Node needs { host.win.All, std.Unsafe } {
     let w = opening(n).win
@@ -935,7 +1046,7 @@ fn node_gone(n: host.Node) needs { host.win.All, std.Unsafe } {
     host.C.VeinWhenIdle({ b => ended(win.unboxed<host.Window>(b)) }, box.it())
 }
 fn ended(w: host.Window) needs { host.win.All, std.Unsafe } {
-    host.C.VeinWinFree(w)
+    free(w)
     for one in ours() { let s = fields(one); if s.visible && !s.floats { return } }
     if !host.C.VeinAskKeepsRunning() { host.win.core.main.maybe_quit() }
 }
@@ -1023,10 +1134,8 @@ fn software_now() -> bool needs { host.win.All, std.Unsafe } {
     (d.Flags & win.DXGI_ADAPTER_FLAG_SOFTWARE) != 0 || (d.VendorId == 0x1414 && d.DeviceId == 0x8C)
 }
 pub fn open_panel(over: host.Window, aside: bool, frosted: bool) -> host.Window needs { host.win.All, std.Unsafe } {
-    let w = host.C.VeinWinNew()
-    let content = host.C.VeinNodeNew()
-    content.set_host(w)
-    edit(w, { mut f => f.floats = true; f.aside = aside; f.below = over; f.content = content })
+    let w = born()
+    edit(w, { mut f => f.floats = true; f.aside = aside; f.below = over })
     WINDOWS.edit({ mut s => s.all.push(w) })
     // Only a layered window hands the pointer on to the windows of other programs.
     let ex = win.WS_EX_NOREDIRECTIONBITMAP | win.WS_EX_TOOLWINDOW | win.WS_EX_NOACTIVATE | (if aside { win.WS_EX_LAYERED | win.WS_EX_TRANSPARENT } else { 0 }) | (if over.empty() { win.WS_EX_TOPMOST } else { 0 })
@@ -1037,7 +1146,7 @@ pub fn open_panel(over: host.Window, aside: bool, frosted: bool) -> host.Window 
     if aside { let _ = win.SetLayeredWindowAttributes(h, 0, 255, win.LWA_ALPHA) }
     let dots = if over.empty() { win.GetDpiForWindow(h).to_f32() / 96.0 } else { over.scale() }
     edit(w, { mut f => f.dots = dots })
-    host.C.VeinWindowSeeThrough(w, true)
+    see_through(w, true)
     dword(h, win.DWMWA_TRANSITIONS_FORCEDISABLED, 1)
     follow(h)
     if frosted {
@@ -1097,7 +1206,7 @@ pub fn close_panel(w: host.Window) needs { host.win.All, std.Unsafe } {
     host.C.VeinPutAway(content)
     let box = win.boxed(w)
     defer box.release()
-    host.C.VeinWhenIdle({ b => host.C.VeinWinFree(win.unboxed<host.Window>(b)) }, box.it())
+    host.C.VeinWhenIdle({ b => free(win.unboxed<host.Window>(b)) }, box.it())
 }
 /// What is different in a panel. None for what it does as any window.
 fn panel_message(w: host.Window, msg: u32, wp: u64, lp: i64) -> Option<i64> needs { host.win.All, std.Unsafe } {
@@ -1149,14 +1258,14 @@ fn procedure() -> u64 needs { host.win.All, std.Unsafe } { win.Code.WNDPROC({ h,
 pub fn open_main() needs { host.win.All, std.Unsafe } {
     let w = make(true)
     WINDOWS.edit({ mut s => s.main = w })
-    host.C.VeinWinSetName(w, host.of("main"))
+    set_name(w, "main")
     let min = host.C.VeinAppSize(true)
     let size = host.C.VeinAppSize(false)
     edit(w, { mut f => f.minimum = min })
     if size_asked(host.win.core.main.variable("VEIN_SIZE")) is .Some((x, y)) {
         size = host.Size { w: x, h: y }
         edit(w, { mut f => f.minimum = host.Size {} })
-        host.C.VeinWinSetName(w, host.of(""))
+        set_name(w, "")
     }
     restyle(w)
     let dpi = win.GetDpiForWindow(fields(w).window)
@@ -1429,7 +1538,7 @@ fn dress_window(w: host.Window, n: host.Node, on: bool, level: u32, material: u3
     let was = DRESSED.find(n) ?? Dressed { window: no_window(), clear: false }
     if d.clear != was.clear {
         DRESSED.edit(n, { mut s => s.clear = d.clear })
-        host.C.VeinWindowSeeThrough(w, d.clear)
+        see_through(w, d.clear)
     }
     edit(w, { mut f => f.behind = d.behind })
     show_backdrop_now(w)
@@ -1515,7 +1624,7 @@ fn described(n: host.Node, r: host.Reader) needs { host.win.All, std.Unsafe } {
     let high = from.u32()
     if !o.opened {
         edit(w, { mut f => f.said = size })
-        host.C.VeinWinSetName(w, host.of(name(low, high)))
+        set_name(w, name(low, high))
     } else { restyle(w) }
 }
 
@@ -1676,10 +1785,26 @@ fn listen() needs { host.win.All, std.Unsafe } {
 @export("VeinHidePanel") pub fn c_hide_panel(w: host.Window) { provide { std.Unsafe } { provide { host.win.All } { hide_panel(w) } } }
 @export("VeinClosePanel") pub fn c_close_panel(w: host.Window) { provide { std.Unsafe } { provide { host.win.All } { close_panel(w) } } }
 @export("VeinWindowNodeGone") pub fn c_node_gone(n: host.Node) { provide { std.Unsafe } { provide { host.win.All } { left_for_good(n) } } }
-@export("VeinWindowRender") pub fn c_render(w: host.Window) -> bool { provide { std.Unsafe } { provide { host.win.All } { render(w) } } }
-@export("VeinWindowStrip") pub fn c_strip(w: host.Window) -> host.Rect { provide { std.Unsafe } { provide { host.win.All } { let s = fields(w); host_rect(bar_of(s).strip(size_of(s).w)) } } }
-@export("VeinWindowResized") pub fn c_resized(w: host.Window) { provide { std.Unsafe } { provide { host.win.All } { resized(w) } } }
-@export("VeinWindowLay") pub fn c_lay(w: host.Window) { provide { std.Unsafe } { provide { host.win.All } { lay(w) } } }
 @export("VeinWindowSetToolbar") pub fn c_set_toolbar(w: host.Window, bar: host.Node, height: f32) { provide { std.Unsafe } { provide { host.win.All } { set_toolbar(w, bar, height) } } }
-@export("VeinWindowButtons") pub fn c_buttons(w: host.Window, d: host.Draw) { provide { std.Unsafe } { provide { host.win.All } { draw_buttons(w, d) } } }
-@export("VeinWindowBackdrop") pub fn c_backdrop(w: host.Window) { provide { std.Unsafe } { provide { host.win.All } { show_backdrop(w) } } }
+
+// The methods of `Window` of host.h: `Win` of core.h hands each on to one of these, and ../blood.h has them for Blood.
+@export("VeinWindowHwnd") pub fn c_hwnd(w: host.Window) -> win.HWND { provide { std.Unsafe } { fields(w).window } }
+@export("VeinWindowScale") pub fn c_scale(w: host.Window) -> f32 { provide { std.Unsafe } { fields(w).dots } }
+@export("VeinWindowRoot") pub fn c_root(w: host.Window) -> host.Node { provide { std.Unsafe } { fields(w).content } }
+@export("VeinWindowSize") pub fn c_size(w: host.Window) -> host.Size { provide { std.Unsafe } { size_of(fields(w)) } }
+@export("VeinWindowRedraw") pub fn c_redraw(w: host.Window) { provide { std.Unsafe } { provide { host.win.All } { redraw(w) } } }
+@export("VeinWindowRedrawNode") pub fn c_redraw_node(w: host.Window, n: host.Node) { provide { std.Unsafe } { provide { host.win.All } { redraw_node(w, n) } } }
+@export("VeinWindowFocused") pub fn c_focused(w: host.Window) -> host.Node { provide { std.Unsafe } { provide { host.win.All } { fields(w).focused.get() } } }
+@export("VeinWindowFocus") pub fn c_focus(w: host.Window, n: host.Node, how: u32) { provide { std.Unsafe } { provide { host.win.All } { host.win.core.focus.set_focus(w, n, host.win.core.focus.how_of(how)) } } }
+@export("VeinWindowSeeThrough") pub fn c_see_through(w: host.Window, on: bool) { provide { std.Unsafe } { provide { host.win.All } { see_through(w, on) } } }
+@export("VeinWindowLayer") pub fn c_layer(w: host.Window) -> u64 { provide { std.Unsafe } { provide { host.win.All } { host.win.core.paint.layer(painter(w)).raw } } }
+@export("VeinWindowScreen") pub fn c_screen(w: host.Window, move p: host.Point) -> win.POINT { provide { std.Unsafe } { provide { host.win.All } { on_screen(w, p) } } }
+@export("VeinWindowFromScreen") pub fn c_from_screen(w: host.Window, move p: win.POINT) -> host.Point { provide { std.Unsafe } { provide { host.win.All } { from_screen(w, p) } } }
+@export("VeinWindowPanel") pub fn c_panel(w: host.Window) -> bool { provide { std.Unsafe } { fields(w).floats } }
+@export("VeinWindowOwner") pub fn c_owner(w: host.Window) -> host.Window { provide { std.Unsafe } { fields(w).below } }
+@export("VeinWindowFrosted") pub fn c_frosted(w: host.Window) -> bool { provide { std.Unsafe } { let s = fields(w); s.floats && s.glass } }
+@export("VeinWindowOpen") pub fn c_open(w: host.Window) -> bool { provide { std.Unsafe } { provide { host.win.All } { let s = fields(w); s.visible && s.window.raw != 0 && !iconic(s.window) } } }
+@export("VeinWindowActive") pub fn c_active(w: host.Window) -> bool { provide { std.Unsafe } { fields(w).key } }
+@export("VeinWindowTitleBar") pub fn c_title_bar(w: host.Window) -> f32 { provide { std.Unsafe } { bar_of(fields(w)).height() } }
+@export("VeinWindowTitleButtons") pub fn c_title_buttons(w: host.Window) -> f32 { provide { std.Unsafe } { let s = fields(w); bar_of(s).buttons_width(size_of(s).w) } }
+@export("VeinWindowToolbar") pub fn c_toolbar(w: host.Window) -> host.Node { provide { std.Unsafe } { fields(w).tools } }

@@ -84,8 +84,5 @@ using namespace vein;
 
 extern "C" {
 void VeinNodeDelete(Node *n) { delete n; }
-void VeinNodePutChild(Node *n, uint32_t at, Node *child) { n->children.insert(n->children.begin() + at, child); }
-void VeinNodeTakeChild(Node *n, Node *child) { auto &all = n->children; all.erase(std::remove(all.begin(), all.end(), child), all.end()); }
-void VeinNodeSetChildren(Node *n, const uint64_t *all, uint64_t count) { auto *first = reinterpret_cast<Node *const *>(all); n->children.assign(first, first + count); }
 void VeinExtrasGone(Node *n) { for (size_t i = 0; i < n->extras.size(); i++) n->extras[i].second->gone(*n); }
 }

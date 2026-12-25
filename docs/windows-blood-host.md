@@ -8,6 +8,11 @@ new one. [blood-host.md](blood-host.md) tells the same of the Mac and iOS; what 
 
 **Changed since the first draft:**
 
+- **An interface between Blood and Blood is a trait in Blood**, not a class in a header: see "An interface of the host's own". The `blood.h` of controls,
+  drop, media, overlay and system, and `blood_edit.h`, `blood_fonts.h` and `blood_input.h` of text are gone. `host.TakesCalls` and the others are
+  as they were.
+- **An object released before its state is stored is refused** by the build and `bin/vein host`: see "A state holds objects". New for it: `host.handed(o)`, for
+  a function that gives back a state with an object it made.
 - `win/api/list` has all that the C++ uses today; its first lines tell how to write a name. Add one on the line of its kind.
 - `win.RECT {}` in place of `win.zero_RECT()`; every field has a default.
 - `win.cell(v)` for a pointer that may be 0. `win.query` takes its type from the variable: `let o: win.Own<win.IStream> = win.query(i)`.
@@ -43,7 +48,7 @@ new one. [blood-host.md](blood-host.md) tells the same of the Mac and iOS; what 
 - **The clipboard and dragging out are Blood**: `host.win.drop.board` and `host.win.drop.carry`; docs/windows.md, section 7, tells which
   function is for what. `VeinBoard…`, `VeinHeld…`, `VeinCarryText`, `VeinDropTakes`, `VeinDropFilesWanted`, `VeinKeepPicture`,
   `VeinRichCopy`, `VeinMediaCarried`, `VeinClipboard` and `VeinSetClipboard` are not in `host.C` any more. `TakesCalls` is in
-  `drop/blood.h` and has a fourth method, `carried`, in place of the function that `VeinCarryText` got: whoever has `TakesCalls` gives it.
+  `drop/drop.blood` and has a fourth method, `carried`, in place of the function that `VeinCarryText` got: whoever has `TakesCalls` gives it.
 - **The conversation with the app is Blood**: `host.win.core.loop` has `event`, `at`, `put_away`, `tell`, `environment_changed`, `start`, `use_code`
   and the rest of what `loop.cpp` was. `host.at`, `host.emit`, `host.reply`, `host.on_facet` and the others are as they were. The hooks for
   `exec`, `pickFolder`, `copy`, `watch`, `round`, `coming` and `settled` are its own now, only as `VeinHook…`: `hooks()` has them no more.
@@ -51,6 +56,10 @@ new one. [blood-host.md](blood-host.md) tells the same of the Mac and iOS; what 
 - **A `VEIN_LOAD` runs when the host's Blood is ready**, right before the first `load`, no longer before `wWinMain`. Nothing before that may
   touch the tree, the registry, `hooks()` or a timer.
 - `win.Two64`, for a field that lies where Blood cannot put it: `hwndParent: win.two64(w.raw)`, and `x.hwndParent.whole()`.
+- **A node's children, `from`, motion's `way` and the core's `last` are read and written by node.blood** where they lie: `n.child_list()`,
+  `put_child`, `take_child`, `set_children`, `put_before`; `n.from()` and `set_from`; `n.way(rests)`, `set_way`, `end_way`; `n.covered()` and
+  `set_covered`. The children are a `win.List` that the node holds. What `axPieces` answers into is a `win.List<host.Piece>`, and
+  `VeinAccessPieces` is Blood's. `VeinNodeChildren`, `VeinNodeWay`, `VeinCoveredOf` and the like are gone.
 
 - **The start, the loop and time are Blood**: `core/main.blood` and `core/time.blood`. `host.win.core.main.variable("NAME")` reads the environment and
   `host.file` finds a path, in place of `VeinVariable` and `VeinFile`; `VeinPost`, `VeinAfter`, `VeinFrames` and the like are exports of theirs.
@@ -67,14 +76,14 @@ new one. [blood-host.md](blood-host.md) tells the same of the Mac and iOS; what 
 | `host/win/**/*.blood` | the host's own code, namespace by its path: `host/win/drop/drop.blood` is `host.win.drop.drop` |
 | `host/win/<part>/use/NAME.blood`, `NAME_….blood` | the same, only in apps that name `NAME` in `USES`; what is C++ of it still is `NAME_….cpp` beside |
 | `host/win/blood.blood` | what is the same for all of it: `host.win.All`, `host.later`, `host.work` |
-| `host/win/api.blood` | the host's C++ as Blood sees it: `host.C`, structs. **Generated** from `host/win/host.h` and each `blood.h` |
+| `host/win/api.blood` | the host's C++ as Blood sees it: `host.C`, structs. **Generated** from `host/win/host.h` and each `blood.h`, and from the traits in `host/win` whose names end in `Calls` |
 | `host/win/blood.h`, `host/win/<part>/blood.h` | what Blood uses of the C++: functions named `Vein…`, written in a `flat.cpp` beside. Each part has its own |
 | `host/win/node.blood` | nodes, windows, drawing: `host.Node`, `host.Window`, `host.Draw`, `host.Reader`, `host.Point` |
 
 | Command | |
 |---|---|
 | `bin/vein host` | checks all Blood of the host, for Windows too. Run it all the time |
-| `tools/windows/bind` | after a change of `win/api/list`, `host/win/host.h` or a `blood.h` |
+| `tools/windows/bind` | after a change of `win/api/list`, `host/win/host.h` or a `blood.h`, or of a trait whose name ends in `Calls` |
 | `tools/windows/bind --check` | whether the generated files are what the headers say |
 | `bin/vein build gallery --windows`, `--windows --x64` | finds what the check does not: a C symbol that is missing |
 
@@ -174,12 +183,32 @@ fn drawn(target: win.ID2D1RenderTarget) needs { host.win.All, std.Unsafe } fails
 | `o.release()` | gives it back. Write it as a `defer` right after the call that filled it |
 | `win.own(i)` | one more reference to an object that another holds |
 | `let o: win.Own<win.IStream> = win.query(i)` | the object by another interface; `empty()` when it has none |
-| `win.strong(i)` | to put it in a state: the state counts it itself, so the `Own` is still released |
+| `win.strong(i)` | to put it in a state: the state counts it itself, so the `Own` is still released, but only after the state is stored: `strong` alone counts nothing |
+| `host.handed(o)` | the same for a state that this function gives back and its caller stores. It takes the `Own` and releases it when the loop goes on |
 
 **A state holds objects** with `win.Strong<I>`, as a member that is a `ComPtr`. States are the `T` of an object made in Blood, a
 `win.Fixed` (a `static` of C), what a node remembers, and what `later` and `work` carry. When another object is put there, or none,
 the old one is let go at once. So what you took out of a state with `get()` may be gone after an edit of it; `win.own(s.x.get())`
 where you need it longer. The same goes for a `win.Text` or an item of a `win.List`: read it before you take it out of the state or the list.
+
+**Release only after the state is stored.** Until then a `win.strong` is an address and nothing more, and what nobody else holds is gone
+with the `release`, also with a `defer` before the function gives the state back:
+
+```blood
+    // Wrong: `style` is gone before KEPT counts it.           // Right
+    let kept = win.strong(style.it())                          let kept = win.strong(style.it())
+    style.release()                                            KEPT.edit({ mut k => k.round = kept })
+    KEPT.edit({ mut k => k.round = kept })                     style.release()
+
+    // Wrong: the caller stores what is gone.                  // Right
+    let made: win.Own<win.IUnknown> = TCP.make()               let made: win.Own<win.IUnknown> = TCP.make()
+    defer made.release()                                       start(made.it())
+    start(made.it())                                           Listening { me: host.handed(made) }
+    Listening { me: win.strong(made.it()) }
+```
+
+The compiler cannot tell. `tools/windows/held.pl` can: every build for Windows and `bin/vein host` run it, and it names the line. It
+follows an object through the names, structs and closures of one function; what goes on through another function it does not see.
 
 A state is a `Copy` struct that starts as zeros. A `Vec`, a `str` or a `Map` cannot be in it. In their place: `win.Text`,
 `win.List<T>`, `win.Table<T>`, which many can hold; `win.List` and `win.Table` are one list for all who hold it.
@@ -532,8 +561,8 @@ fn key(me: host.NodeCalls, n: host.Node, k: host.Key) -> bool needs { host.win.A
 - While `make` runs the node has no slot yet, and `n.keep()` refers to nothing. It does from the first `args` on, or after `VeinPutIn`.
 - For a kind of node instead of a component: `host.on_kind(host.K_SWITCH, { slot, parent => host.made(SWITCH) })`.
 
-**What it says of itself**, and what an Edit menu does with it, are further interfaces of the same object, before `done`. C++ then finds
-the node to be an `access::Speaks` or a `text::Acts`:
+**What it says of itself**, and what an Edit menu does with it, are further interfaces of the same object, before `done`. access/speakers.blood
+finds them by asking the object:
 
 ```blood
     let s: host.SpeaksCalls = BELL.face()
@@ -552,6 +581,32 @@ fn about(me: host.SpeaksCalls, mut says: host.Says, texts: host.About) needs { h
 **A decoration** is an object with `host.DecorCalls`, `win.like(t, host.C.VeinPlainDecor())`, put on any node by a name:
 `n.decorate(GLOW, "host.win.draw.glow")`, then `GLOW.edit(n.decor("host.win.draw.glow"), …)`, and `n.undecorate("host.win.draw.glow")`.
 
+## An interface of the host's own
+
+What one part asks of another is an interface when many can answer it: who hears the color panel, what a control does. It is declared once, in
+the file that calls it:
+
+```blood
+/// Who hears the color panel or the font panel.
+// id 6b1f0a52-3c1e-4d0c-9a51-7d1be5a10091
+pub trait PanelCalls {
+    fn color(argb: u32)
+    fn font(family: [u8], size: f32)
+    fn closed()
+}
+```
+
+After a change of it run `tools/windows/bind`. It writes `host.PanelCalls`, to call one, and `host.PanelCalls_on`, to make one, as for the interfaces
+of Windows. The trait itself is only the declaration: nothing implements or names it.
+
+- The name ends in `Calls`, and each method is one line. The `id` is any that no other has: `uuidgen`, in small letters.
+- Types are written with their namespace, `host.Node`, `win.RECT`. A list is given as `[u8]`.
+- A struct that comes back is `mut out: host.Rect`; no method returns one. One that goes in as `p: host.Press` goes by its address, as
+  `move p: host.Point` whole, and who makes the object writes `move` there too.
+- A struct for it is Blood as well: `@derive(Copy) @repr(C) pub struct …` below a second `namespace host` at the end of the file, as in
+  `text/input.blood`.
+- The order of the methods is the order in the table. All sides are built together, so it may change.
+
 ## Classes that C++ elsewhere builds on
 
 A class that other parts derive from can move before they do. Its **header stays**, as thin C++ with the same names, so none of them
@@ -559,14 +614,14 @@ changes. Two things go through it: what they call, and what they override.
 
 | The class has | What to do |
 |---|---|
-| only methods to override: `access::Speaks`, `access::Words` | nothing. The bridge is there |
+| only methods to override: `SpeaksCalls`, `WordsCalls` | nothing. The bridge is there |
 | both in one: `text::Editor`, `board::Held`, `controls::Control` | as below |
 | no methods, only functions: `text::set` | one line each |
 
 ### Both in one
 
 `text::Editor` keeps the text and the selection, and asks the class that shows them where things are. First an interface for what is
-overridden, in the part's `blood.h`:
+overridden, in the part's `blood.h`, as C++ is on one side of it. Between Blood and Blood it is a trait instead:
 
 ```cpp
 MIDL_INTERFACE("…a GUID of its own…") EditorCalls : public IUnknown {
@@ -651,27 +706,29 @@ pub fn drag(me: win.IUnknown, p: host.Point) needs { host.win.All, std.Unsafe } 
   both as `win.Strong`, and the editor's state only the plain interface, or the two would hold each other for good.
 - **Someone in Blood wants to derive while `Editor` is still C++:** the same interface and the same functions, in the part's `flat.cpp`,
   over a `struct BloodEditor final : Editor` that calls an `EditorCalls`. When `Editor` moves, that goes, and `host.C.VeinEditorDrag(e, p)`
-  becomes `edit.drag(e, p)`. `BloodSpeaks` in `host/win/core/flat_access.cpp` is one of these.
+  becomes `edit.drag(e, p)`. `BloodSpeaks` and `BloodWords` in `host/win/core/flat_access.cpp` were such, until
+  access/speakers.blood and words.blood asked the objects themselves.
 
 When the last C++ that derives from it is gone, the header, the exports and `Asked` go.
 
-### `access::Speaks` and `access::Words`
+### What a node says, and its words
 
-C++ goes on writing `class Slider : public Node, public access::Speaks`, also when `access` is Blood. Blood asks every node the same way:
+A node made in Blood says what it is with `host.SpeaksCalls` beside its `host.NodeCalls` (`win.like(s, host.C.VeinPlainSpeaks())`), and has an Edit
+menu with `host.ActsCalls`. access/speakers.blood finds them by asking the node's object; no C++ casts a node. Blood asks every node the same way:
 
 ```blood
 fn letters(n: host.Node) -> u32 needs { host.win.All, std.Unsafe } {
-    let words = host.C.VeinAnySpeaks().axWords(n)
-    if words.raw == 0 { return 0 }
-    let w: win.Own<host.WordsCalls> = win.owned(host.C.VeinWordsCalls(words).raw)
+    let w = host.win.access.words.held(host.win.access.speakers.words(n))
     defer w.release()
-    w.it().length()
+    if w.empty() { 0 } else { w.it().length() }
 }
 ```
 
-`host.C.VeinSpeaks(n)` tells whether it says anything. What it says is `host.win.access.told(n, part)`, an `About` with its texts. Words made in Blood are an object with `host.WordsCalls`, `win.like(t, host.C.VeinPlainWords())`; `axWords`
-answers `host.C.VeinWordsMake(calls)`, which is kept in the state and given to `VeinWordsFree` in `gone`: it holds the object, and the two would
-never go. They are freed after what runs now, for whoever has them may still ask. The methods of `WordsCalls` get no node, so the object keeps a `host.Ref` to it.
+`host.win.access.speakers.speaks(n)` tells whether it says anything. For `axAbout`, begin with `host.says()` and `host.win.access.about.made()` (and `free`), and read a text
+with `host.C.VeinAboutText(texts, host.ABOUT_NAME).rest()`. Words are a face `host.WordsCalls` of an object made in Blood, `win.like(t, host.C.VeinPlainWords())`,
+and `axWords` lends it: the node's own object, `X.as(me)`, or one the node's state holds as a `win.Strong`. Who asks holds them while asking
+(`words.held`), for what is asked may take the node away. Their answers go into boxes of access/words.blood: `put_units`, `put_rect` and `tell` fill
+them, `slice`, `rects` and `looks` read them. The methods of `WordsCalls` get no node, so an object of its own keeps a `host.Ref` to it.
 
 ### What input methods type in
 
@@ -705,7 +762,7 @@ So never keep the offset of a field, or a `Node *` as something else than a `hos
 
 `host/win/drop` shows it whole: `drop.blood` is a window procedure and an object that Windows calls, `promised.blood` reads what other apps
 give and works on a thread of its own, `board.blood` is the clipboard, `formats.blood` what of it needs no Windows and has tests on any
-computer. `blood.h` has the interface that nodes of other parts give, from which `tools/windows/bind` makes `host.TakesCalls`.
+computer. `drop.blood` declares the interface that nodes of other parts give, from which `tools/windows/bind` makes `host.TakesCalls`.
 
 1. Create `X.blood` beside `X.cpp`, with the same functions. Everything of the C++ host it calls is in `host.C` or a method of
    `host.Node`; add what is missing to the part's `blood.h`, and its body to `flat.cpp` beside it. Structs that cross by value are
@@ -744,6 +801,6 @@ Blood already keeps its header with thin functions. The order in the last column
 
 - One part has one owner. Another part's file is changed only for a `blood.h` line, and its owner hears of it.
 - A file moves whole or not at all, and the Gallery works after each.
-- Within a part, begin with files that nobody derives from. `text::Editor`, `access::Speaks` and `access::Words` are
-  derived from in other parts: their headers go when the last of those moved.
+- Within a part, begin with files that nobody derives from. A class that
+  other parts derive from goes when the last of those moved.
 - Nothing is kept in both languages for longer than the header needs.
