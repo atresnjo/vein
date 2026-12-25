@@ -81,6 +81,10 @@ change. It does not write a static library for it, so `bin/vein` has it write LL
 --emit-ir`), compiles that with the flags Blood names, and links it with the host. Compiled pieces are kept by their
 content, so only what changed is compiled again.
 
+The host's files are put together by the linker (`-flto=thin`), as Blood gives the compiler a small function only in the files that
+call it themselves, and reading one field of a node was several calls. It takes in only very small functions, so the program does not
+grow, and all keep their names for crash reports. `--dev` goes without, for a quicker build.
+
 Blood's own documents call Windows on x64 experimental, and say that ARM64 has never run on a real machine. In a virtual
 machine it does.
 
