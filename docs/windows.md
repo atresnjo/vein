@@ -77,8 +77,8 @@ Every `.cpp` in `host/win/*/` is compiled into the app. A file names the librari
 | `host/win/core/core.h` | what these files share. Other folders use `host.h` alone |
 | `host/win/text/` | In Blood: `layout.blood` sets, measures and draws every text, with `style.blood` and `cut.blood`; `text.blood` is the text node and what Blood asks while it lays out; `fonts.blood`; `edit.blood` with `editor.blood` and `bounds.blood` has the letters, selection, undo and keys of a text that is edited; `input.blood` is the store of input methods; `field.blood` fields and areas, their paragraphs `sheet.blood`; `select.blood` selecting text nobody types in; `acts.blood` the menu of texts; `spell.blood` misspelled words; `attached.blood` pictures among words. What C++ of other parts still uses: `layout.h` (words, styles and pages, `flat_layout.cpp`), `input.h` (`flat_input.cpp`), `select.h` (`flat_select.cpp`), `field.h` |
 | `host/win/overlay/` | In Blood: `menu.blood`, the host's own menus, for every part that opens one; `overlay.blood`: what floats above a window; `words.blood`: Windows' words for menus and keys. `menu.h` and `words.h` are what C++ has of them |
-| `host/win/system/` | `system.h`: outcomes, file work off the main thread, states and mail, files and their places, one part for each thing that shows; `http.h`: requests, for every part that loads something; `dialogs.h`: the color and font panels and sharing, for controls and menus |
-| `host/win/picture/` | `picture.h`: pictures by where they come from, pixels to files and back, drawing into a picture, symbols. `loading.blood`: what is in memory and loads that several wait for, decoded on the threads of `workers.blood`; `web.blood`, `web_win.blood`: downloads and what is kept on the disk; `decode.blood` (with `decode_reel.blood` for animations and `decode_pdf.blood` for PDF pages through WinRT), `svg.blood`, `hash.blood`: files to pixels; `pixels.blood`: pixels to files and bitmaps, drawn into; `easel.blood`: drawing off the main thread; `held.blood`: pictures by their source held and drawn, for the Blood of other parts; `image_node.blood`: the component `image`, with `image.blood` for what it decides without Windows; `symbol.blood`: symbols |
+| `host/win/system/` | `system.h`: outcomes, file work off the main thread, states and mail, files and their places, one part for each thing that shows; `http.h`: requests, for every part that loads something; `dialogs.h`: the color and font panels, for controls |
+| `host/win/picture/` | `picture.h`: pictures by where they come from, pixels to files and back, drawing into a picture, symbols. `loading.blood`: what is in memory and loads that several wait for, decoded on the threads of `workers.blood`; `web.blood`, `web_win.blood`: downloads and what is kept on the disk; `decode.blood` (with `decode_reel.blood` for animations and `decode_pdf.blood` for PDF pages through WinRT), `svg.blood`, `hash.blood`: files to pixels; `pixels.blood`: pixels to files and bitmaps, drawn into; `easel.blood`: drawing off the main thread; `shrink_win.blood`, with `shrink.blood` for what it decides without Windows: the services `picture.shrink`, `picture.kind` and `picture`; `held.blood`: pictures by their source held and drawn, for the Blood of other parts; `image_node.blood`: the component `image`, with `image.blood` for what it decides without Windows; `symbol.blood`: symbols |
 | `host/win/draw/` | `art.blood`: shapes, pens, gradients, recordings of what a node draws, words; `trace.blood`: paths; `canvas.blood`, `glyph.blood`: canvases; `looks.blood`, `looks_win.blood`: what decorates a box; `filter.blood`, `filter_win.blood`: filters and backdrops; `hlsl.blood`, `shader.blood`: the apps' shaders, with `shader_logic.blood`; `effect.blood`: shaders over nodes, windows, and what comes and goes, with `effect_logic.blood`; `plot.blood`, `plot_marks.blood`: charts; `shade.blood`: the fields of color pickers |
 | `host/win/desktop/` | `desktop.h`: the app among others: one copy, the taskbar, the notification area, the registry, icons |
 | `host/win/drop/` | `board.blood`: the clipboard and what a drag carries; `formats.blood`: how each format is written; `drop.blood`: drops; `carry.blood`: dragging out; `clipboard.h` and `drag.h` for the C++ that uses them |
@@ -334,7 +334,7 @@ Mac: `host/shared/image.blood`, `image_hash.blood`, `place.blood`, `host/mac/ima
 
 Written, and tried as [State](#state) says: `K_ICON` with facet 190; the component `image` with event 2900; `image.size`, `image.headers`,
 `image.prefetch`, `image.clear`, `picture.kind`, `picture.shrink`, `place`, `place.reveal`. The service `picture` is in
-`draw/canvas.blood`.
+`picture/shrink_win.blood`, and draws with `draw/canvas.blood`.
 
 What other parts build on, all in `picture/picture.h`:
 
@@ -510,9 +510,8 @@ while it is open; those that hold up the window come one after the other. In a s
 
 What other parts need to know:
 
-- **`system/dialogs.h`** opens the color panel, the font panel and the share sheet, and has `ask` for a dialog of a part's own; from Blood
-  `host.win.system.dialogs.ask(state, { over, s => … })`.
-  Part 13's `color`, `font` and `share` controls go through it.
+- **`host.win.system.dialogs.ask(state, { over, s => … })`** is for a dialog of a part's own: it waits for its turn in the line of
+  dialogs. `system/dialogs.h` opens the color panel and the font panel for the C++ of part 13's `color` and `font` controls.
 - **`sys::owner`** is the window a dialog goes over: never a panel, and NULL when none is on the screen.
 - **`sys::claim`** is for a source that shows something there is only one of, such as a panel: when Blood describes it anew, it stays.
 - **Folders** are watched with all in them, by `ReadDirectoryChangesExW`. Git's own files are told apart from the others, as on the Mac.
