@@ -74,24 +74,43 @@ inline Node *twisted(Node *n) { return VeinTwisted(n); }
 /// The fingers are there; P_DOWN, P_MOVE, P_UP or P_CANCEL.
 inline void twist(Node *n, uint32_t phase, Point a, Point b) { VeinTwist(n, phase, plain::of(a), plain::of(b)); }
 
-// ---- swipe.cpp
+// ---- swipe.blood
+
+}
+extern "C" {
+vein::Node *VeinSwipes(vein::Node *n);
+bool VeinSwipeOpened(vein::Node *n);
+void VeinSwipeBegin(vein::Node *row);
+void VeinSwipeBy(float dx);
+void VeinSwipeEnd(float speed);
+void VeinSwipeClose(bool animated);
+}
+namespace vein::touch {
 
 /// The row of a list `n` is in, when it has actions to swipe to.
-Node *swipes(Node *n);
+inline Node *swipes(Node *n) { return VeinSwipes(n); }
 /// The row `n` is in is open.
-bool opened(Node *n);
-void swipeBegin(Node *row);
-void swipeBy(float dx);
-void swipeEnd(float speed);
-void swipeClose(bool animated);
+inline bool opened(Node *n) { return VeinSwipeOpened(n); }
+inline void swipeBegin(Node *row) { VeinSwipeBegin(row); }
+inline void swipeBy(float dx) { VeinSwipeBy(dx); }
+inline void swipeEnd(float speed) { VeinSwipeEnd(speed); }
+inline void swipeClose(bool animated) { VeinSwipeClose(animated); }
 
-// ---- lift.cpp
+// ---- lift.blood
+
+}
+extern "C" {
+vein::Node *VeinLifts(vein::Node *n);
+bool VeinLift(vein::Node *row, vein::plain::Point p, bool finger);
+void VeinLiftEnd(bool drop);
+}
+namespace vein::touch {
 
 /// The row `n` is in, when it can be dragged to another place in its list.
-Node *lifts(Node *n);
+inline Node *lifts(Node *n) { return VeinLifts(n); }
 /// It goes along with the press that is held, and is dropped when that ends.
-bool lift(Node *row, Point p, bool finger);
-void liftEnd(bool drop);
+inline bool lift(Node *row, Point p, bool finger) { return VeinLift(row, plain::of(p), finger); }
+inline void liftEnd(bool drop) { VeinLiftEnd(drop); }
 
 // ---- finger.cpp
 
