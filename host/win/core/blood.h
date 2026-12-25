@@ -11,17 +11,8 @@ extern "C" {
 
 /// Runs each `VEIN_LOAD`.
 void VeinLoads();
-/// Has the C++ know who the app is.
-void VeinKnowApp();
-/// What the parts of C++ that `run` starts are, in their order.
-void VeinStartWindows();
-void VeinOpenMain();
+/// Opens the app and tells it where it is; a window is there already.
 void VeinStartLoop();
-void VeinShowMain();
-void VeinCloseAll();
-/// A message is being handled from true to false: `Handling` of core.h.
-void VeinHandling(bool begins);
-bool VeinDrawWindows();
 
 // ---- monitor.blood
 
@@ -64,11 +55,6 @@ uint64_t VeinCodeNow();
 uint64_t VeinCodeWork(uint64_t code, const uint8_t *said, uint64_t length);
 /// Events are heard again after a trap, so what they name has to stay.
 bool VeinCodeKept();
-
-// ---- use/dev.blood, only with --dev: use/dev.cpp has these
-
-/// Tells the app where it is once more, changed or not.
-void VeinTellWhere();
 
 // ---- scroll.blood
 
@@ -119,6 +105,51 @@ void VeinWinWake(Window *w);
 void VeinWinBackdrop(Window *w);
 /// Draws the buttons of a window's own title bar, over what is drawn.
 void VeinWinDrawButtons(Window *w, Draw *d);
+
+// ---- window.blood
+
+/// A window of the core's, `Win` of core.h, field for field as window.blood reads and writes it: all of it at once, put back before
+/// anything else is called, or what changed in between is lost. `pixels` of its client area, `dots` pixels a point.
+struct WinFields {
+    HWND window;
+    Node *content, *tools, *page;
+    Window *below;
+    float dots;
+    SIZE pixels;
+    bool dirty, visible, main, floats, aside, key, bare, ownBar, hidesButtons, dragsAnywhere, wasPlaced, glass, viewed, flat, everywhere, full;
+    uint32_t slot, cannot, level, behind;
+    int32_t seeing, over, held;
+    float bar, toolsHeight, sheer;
+    Size minimum, said;
+    WINDOWPLACEMENT before;
+    int64_t beforeStyle;
+};
+void VeinWinFields(const Window *w, WinFields *out);
+/// All but `key` and `seeing`, which focus.blood and `seeThrough` count.
+void VeinWinSetFields(Window *w, const WinFields *in);
+/// The name its place is kept under.
+plain::Reader VeinWinName(const Window *w);
+void VeinWinSetName(Window *w, const char *name, uint64_t length);
+/// A window of the core's without one of Windows' yet, and its end. C++ for as long as `Window` of host.h is a class.
+Window *VeinWinNew();
+void VeinWinFree(Window *w);
+/// Its painter, lent.
+IUnknown *VeinWinPainter(Window *w);
+/// A node of no kind of its own: the content of a window, the page of a view's window.
+Node *VeinNodeNew();
+/// Moves `n`, which is among its parent's children, to just before `before` there; to the end for null. C++ for as long as the
+/// children of a node are.
+void VeinNodePutBefore(Node *n, Node *before);
+/// A message of a window is handled from the one to the other: `Handling` of core.h.
+void VeinHandlingBegin();
+void VeinHandlingEnd();
+/// Calls `f(data)` once nothing that is under way can still use what it takes away: `whenIdle` of core.h.
+void VeinWhenIdle(void (*f)(IUnknown *data), IUnknown *data);
+/// Milliseconds since 1970, or VEIN_NOW_MS; the minutes east of UTC. loop.cpp's.
+uint64_t VeinNowMs();
+int32_t VeinZoneMinutes();
+/// Whether anybody answers WM_GETOBJECT. Where nobody does, Windows does.
+bool VeinObjectHeard();
 
 // ---- draw.blood
 
