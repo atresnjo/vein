@@ -52,6 +52,8 @@
   minute, later ones some seconds: Blood runs only those again that a change reaches.
 - **An object released before its state is stored is refused** by the build and `bin/vein host`: see "A state holds objects". New for it: `host.handed(o)`, for
   a function that gives back a state with an object it made.
+- **`texts.say` in `axAbout`, and `put_units`, `put_text`, `put_rect` and `tell` of words.blood, need `std.Unsafe`**: what they fill is plain memory that
+  who asks makes and frees, no longer a `std.hot` box, which hashed its type at each opening. A screen reader asks it several times for each element.
 - `win/api/list` has what the host uses today; its first lines tell how to write a name. Add one on the line of its kind.
 - `win.RECT {}` in place of `win.zero_RECT()`; every field has a default.
 - `win.cell(v)` for a pointer that may be 0. `win.query` takes its type from the variable: `let o: win.Own<win.IStream> = win.query(i)`.
