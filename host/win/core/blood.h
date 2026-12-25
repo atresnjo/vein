@@ -66,6 +66,13 @@ uint64_t VeinCodeWork(uint64_t code, const uint8_t *said, uint64_t length);
 /// Events are heard again after a trap, so what they name has to stay.
 bool VeinCodeKept();
 
+// ---- use/dev.blood, only with --dev: use/dev.cpp has these
+
+/// The trap that `VeinAppTrap` told of is seen to: the app's code can be called again.
+void VeinAppTrapOver();
+/// Tells the app where it is once more, changed or not.
+void VeinTellWhere();
+
 // ---- scroll.blood
 
 /// Whether the pointer meets `n` at `p`, in its own points, its slop included.

@@ -37,6 +37,7 @@ new one. [blood-host.md](blood-host.md) tells the same of the Mac and iOS; what 
 
 - **The start, the loop and time are Blood**: `core/main.blood` and `core/time.blood`. `host.win.core.main.variable("NAME")` reads the environment and
   `host.file` finds a path, in place of `VeinVariable` and `VeinFile`; `VeinPost`, `VeinAfter`, `VeinFrames` and the like are exports of theirs.
+- **What only `vein dev` has** is the part `dev`, in `core/use`: `--dev` names it as an app names one in `USES`.
 
 ## What is where
 

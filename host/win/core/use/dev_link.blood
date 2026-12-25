@@ -1,0 +1,372 @@
+/// The program that `vein dev` watches over, in its first shape: started by hand beside the file `dev`, it is the link. It finds the
+/// Mac named in there, fetches what bin/vein built, starts it as the app, and hands on what either says; tools/windows/dev.pl is
+/// the other end. It has no window, only a console, and all it does runs on the main thread but for what listens to the app.
+namespace host.win.core.use.dev_link
+
+/// To the console, as the bytes are.
+fn show_bytes(b: [u8]) needs { host.win.All, std.Unsafe } {
+    let h = win.GetStdHandle(win.STD_OUTPUT_HANDLE)
+    if h.raw != 0 && h != win.INVALID_HANDLE_VALUE { let _ = written(h, b) }
+}
+fn show(line: str) needs { host.win.All, std.Unsafe } { show_bytes(host.of("$line\n")) }
+fn written(h: win.HANDLE, b: [u8]) -> bool needs { host.win.All, std.Unsafe } {
+    let n = win.cell(0u32)
+    defer n.release()
+    win.lent_bytes(b, { at => win.WriteFile(h, at, b.len().to_u32(), n.at(), 0) }) != 0
+}
+/// A word for a pipe between the link and the app: its length, and it.
+pub fn put(pipe: win.HANDLE, word: [u8]) needs { host.win.All, std.Unsafe } {
+    let b = std.bytes.Bytes.with_capacity(4 + word.len())
+    b.push_u32_le(word.len().to_u32())
+    b.push_bytes(word)
+    let _ = written(pipe, b.view_of())
+}
+/// The next word of a pipe, none at its end.
+pub fn get(pipe: win.HANDLE) -> Option<Vec<u8>> needs { host.win.All, std.Unsafe } {
+    let .Some(head) = all_of(pipe, 4) else { return .None }
+    let length = host.win.core.use.dev_order.number(head)
+    if length > 64 << 20 { return .None }
+    all_of(pipe, length)
+}
+fn all_of(pipe: win.HANDLE, n: u64) -> Option<Vec<u8>> needs { host.win.All, std.Unsafe } {
+    let (room, got) = (win.Rt.calloc(1, n + 1), win.cell(0u32))
+    defer { win.Rt.free(room); got.release() }
+    let have: u64 = 0
+    while have < n {
+        if win.ReadFile(pipe, room + have, (n - have).to_u32(), got.at(), 0) == 0 || got.get() == 0 { return .None }
+        have += got.get().to_u64()
+    }
+    .Some(win.bytes_at(room, n))
+}
+fn tell(what: u8, text: str) needs { host.win.All, std.Unsafe } { let _ = host.win.core.use.dev_line.say(what, host.of(text)) }
+fn why() -> str needs { host.win.All, std.Unsafe } { host.win.system.files.words(win.Rt.GetLastError()) }
+
+// ---- Files
+
+/// Beside the app's own files, which it goes on using.
+fn home() -> str needs { host.win.All, std.Unsafe } { "${host.data_folder()}-dev" }
+fn stored(sum: str) -> str needs { host.win.All, std.Unsafe } { "${home()}\\store\\$sum" }
+fn long(path: str) -> win.Wide { win.w(host.win.system.files.long(path)) }
+fn is_there(path: str) -> bool needs { host.win.All, std.Unsafe } { win.GetFileAttributesW(long(path)) != win.INVALID_FILE_ATTRIBUTES }
+fn copied(from: str, to: str) -> bool needs { host.win.All, std.Unsafe } { win.CopyFileW(long(from), long(to), 0) != 0 }
+
+/// What is in a folder: a name, and what Windows says of it.
+struct Found { name: str, folder: bool, link: bool }
+fn inside(folder: str) -> Vec<Found> needs { host.win.All, std.Unsafe } {
+    let all: Vec<Found> = []
+    let f = win.WIN32_FIND_DATAW {}
+    let h = win.FindFirstFileW(long("$folder\\*"), mut f)
+    if h == win.INVALID_HANDLE_VALUE { return all }
+    let more = true
+    while more {
+        let name = win.words(f.cFileName[..])
+        if name != "." && name != ".." {
+            all.push(Found { name, folder: f.dwFileAttributes & win.FILE_ATTRIBUTE_DIRECTORY != 0, link: f.dwFileAttributes & win.FILE_ATTRIBUTE_REPARSE_POINT != 0 })
+        }
+        more = win.FindNextFileW(h, mut f) != 0
+    }
+    let _ = win.FindClose(h)
+    all
+}
+/// Takes a folder away with all in it. What a link leads to stays.
+fn clear(folder: str) needs { host.win.All, std.Unsafe } {
+    for f in inside(folder) {
+        let path = "$folder\\${f.name}"
+        if f.folder && !f.link { clear(path) } else if f.folder { let _ = win.RemoveDirectoryW(long(path)) } else { let _ = win.DeleteFileW(long(path)) }
+    }
+    let _ = win.RemoveDirectoryW(long(folder))
+}
+
+// ---- The app it watches over
+
+/// An app that runs, or ran last: the word for it goes into `word`, `watch` is the thread that waits for its end, and `loads` how
+/// many times new code came. On the main thread.
+@derive(Copy) struct Child { there: bool, id: win.Text, folder: win.Text, once: bool, process: u64, job: u64, word: u64, watch: u64, loads: u32 }
+const CHILD: win.Fixed<Child> = win.fixed("host.win.core.use.dev_link.child")
+/// How its end came: by us, or at all. Its threads use it too, inside `TURN`.
+@derive(Copy) struct End { dropped: bool, ended: bool }
+const END: win.Fixed<End> = win.fixed("host.win.core.use.dev_link.end")
+const TURN: win.Lock = win.lock("host.win.core.use.dev_link.end")
+fn ended() -> bool needs { host.win.All, std.Unsafe } { TURN.with({ => END.get().ended }) }
+fn dropped() -> bool needs { host.win.All, std.Unsafe } { TURN.with({ => END.get().dropped }) }
+fn running() -> bool needs { host.win.All, std.Unsafe } { CHILD.get().there && !ended() }
+
+/// What the threads that listen to it have.
+@derive(Copy) struct Watch { process: u64, folder: win.Text, log: u64, did: u64 }
+/// How much of a file goes in one frame.
+const PIECE: u64 = 1 << 20
+
+/// A thread that can be waited for: the caller closes it.
+@inline fn thread(move w: Watch, f: (Watch) -> ()) -> win.HANDLE needs { host.win.All, std.Unsafe } {
+    let t = win.CreateThread(0, 0, win.Code.LPTHREAD_START_ROUTINE({ box => { f(win.unboxed<Watch>(win.IUnknown { raw: box })); win.let_loose(box); 0 } }), win.boxed(move w).give(), 0, 0)
+    if t.raw == 0 { win.halt("no thread for vein dev: ${win.Rt.GetLastError()}") }
+    t
+}
+fn join(t: win.HANDLE) needs { host.win.All, std.Unsafe } {
+    let _ = win.WaitForSingleObject(t, win.INFINITE)
+    let _ = win.CloseHandle(t)
+}
+/// Its log, to the console and the Mac.
+fn reads(w: Watch) needs { host.win.All, std.Unsafe } {
+    let log = win.HANDLE { raw: w.log }
+    let (room, n) = (win.Rt.calloc(1, 16 << 10), win.cell(0u32))
+    defer { win.Rt.free(room); n.release() }
+    while win.ReadFile(log, room, 16 << 10, n.at(), 0) != 0 && n.get() != 0 {
+        let b = win.bytes_at(room, n.get().to_u64())
+        show_bytes(b)
+        let _ = host.win.core.use.dev_line.say('O', b)
+    }
+    let _ = win.CloseHandle(log)
+}
+/// What it answers.
+fn hears(w: Watch) needs { host.win.All, std.Unsafe } {
+    let did = win.HANDLE { raw: w.did }
+    while get(did) is .Some(word) { let _ = host.win.core.use.dev_line.say('A', word) }
+    let _ = win.CloseHandle(did)
+}
+/// Waits for the end of the app, and sends what is left to say: its log, the files its script wrote, and its exit code.
+fn watch(w: Watch) needs { host.win.All, std.Unsafe } {
+    let (log, did) = (thread(w, { w => reads(w) }), thread(w, { w => hears(w) }))
+    let process = win.HANDLE { raw: w.process }
+    let _ = win.WaitForSingleObject(process, win.INFINITE)
+    // Its end closes the pipes, unless a program it started has them.
+    if win.WaitForMultipleObjects(2, [log, did], 1, 2000) == win.WAIT_TIMEOUT { let _ = win.CancelSynchronousIo(log); let _ = win.CancelSynchronousIo(did) }
+    join(log)
+    join(did)
+    let folder = "${w.folder.get()}\\out"
+    if !dropped() { for f in inside(folder) { if host.win.system.files.read("$folder\\${f.name}") is .Some(bytes) { give(f.name, bytes) } } }
+    let code: u32 = 0
+    let _ = win.GetExitCodeProcess(process, mut code)
+    let e = TURN.edit(END, { mut e => e.ended = true })
+    if e.dropped { return }
+    show("-- ended ($code)")
+    tell('E', "$code")
+}
+/// A file its script wrote, in pieces.
+fn give(name: str, bytes: [u8]) needs { host.win.All, std.Unsafe } {
+    let at: u64 = 0
+    loop {
+        let n = std.num.min(PIECE, bytes.len() - at)
+        let last = at + n == bytes.len()
+        let b = std.bytes.Bytes.with_capacity(name.len() + 2 + n)
+        b.push_str(name)
+        b.push_str(if last { "\ne" } else { "\nm" })
+        b.push_bytes(bytes[at..at + n])
+        let _ = host.win.core.use.dev_line.say('G', b.view_of())
+        if last { break }
+        at += n
+    }
+}
+fn stop_child() needs { host.win.All, std.Unsafe } {
+    let c = CHILD.get()
+    if !c.there { return }
+    let process = win.HANDLE { raw: c.process }
+    if !ended() {
+        let _ = TURN.edit(END, { mut e => e.dropped = true })
+        put(win.HANDLE { raw: c.word }, host.of("quit"))
+        if win.WaitForSingleObject(process, 2000) == win.WAIT_TIMEOUT { let _ = win.TerminateProcess(process, 1) }
+    }
+    join(win.HANDLE { raw: c.watch })
+    for h in [c.word, c.job, c.process] { host.win.term.launch_win.shut(win.HANDLE { raw: h }) }
+    CHILD.edit({ mut c => c.there = false })
+}
+
+/// Both ends of a pipe, that to read from and that to write to. `ours` is not handed on to the app.
+fn pipe(reads: bool) -> (win.HANDLE, win.HANDLE) needs { host.win.All, std.Unsafe } {
+    let open = win.cell(win.SECURITY_ATTRIBUTES { nLength: win.size_SECURITY_ATTRIBUTES, bInheritHandle: 1 })
+    defer open.release()
+    let (from, to) = (win.HANDLE { raw: 0 }, win.HANDLE { raw: 0 })
+    if win.CreatePipe(mut from, mut to, open.at(), 0) == 0 { win.halt("no pipe: ${win.Rt.GetLastError()}") }
+    let ours = if reads { from } else { to }
+    let _ = win.SetHandleInformation(ours, win.HANDLE_FLAG_INHERIT, 0)
+    if reads { (from, to) } else { (to, from) }
+}
+/// The names that the last app got in its environment, for they stay in ours.
+@derive(Copy) struct Names { all: win.List<win.Text> }
+const NAMES: win.Fixed<Names> = win.fixed("host.win.core.use.dev_link.names")
+fn dress(env: [str]) needs { host.win.All, std.Unsafe } {
+    let was = NAMES.get().all
+    for i in 0..was.len() { let _ = win.SetEnvironmentVariableW(win.w(was.get(i).get()), win.no_text()) }
+    let now: win.List<win.Text> = win.List.new()
+    for one in env {
+        if !one.contains("=") { continue }
+        let (name, value) = host.win.core.use.dev_order.halves(one, '=')
+        now.push(win.kept(name))
+        let _ = win.SetEnvironmentVariableW(win.w(name), win.w(value))
+    }
+    NAMES.set(Names { all: now })
+}
+/// Starts `exe` as the app. When Windows does not, the reason is told.
+fn start_child(exe: str, folder: str, o: host.win.core.use.dev_order.Order) needs { host.win.All, std.Unsafe } {
+    stop_child()
+    // The word for it, what it did, its log.
+    let ((word, its_word), (did, its_did), (log, its_log)) = (pipe(false), pipe(true), pipe(true))
+    defer { for h in [its_word, its_did, its_log] { let _ = win.CloseHandle(h) } }
+    let env = o.env.clone()
+    env.push("VEIN_DEV=${its_word.raw},${its_did.raw}")
+    dress(env[..])
+    // It gets these handles and no others, and goes when the link does.
+    let hands = win.cells([its_word, its_did, its_log])
+    let size: u64 = 0
+    let _ = win.InitializeProcThreadAttributeList(0, 1, 0, mut size)
+    let extras = win.Rt.calloc(1, size)
+    let _ = win.InitializeProcThreadAttributeList(extras, 1, 0, mut size)
+    let _ = win.UpdateProcThreadAttribute(extras, 0, win.PROC_THREAD_ATTRIBUTE_HANDLE_LIST.to_u64(), hands.at(), 24, 0, 0)
+    let s = win.cell(win.STARTUPINFOEXW {
+        StartupInfo: win.STARTUPINFOW { cb: win.size_STARTUPINFOEXW, dwFlags: win.STARTF_USESTDHANDLES, hStdOutput: its_log, hStdError: its_log },
+        lpAttributeList: extras,
+    })
+    let line = win.wide("\"$exe\"")
+    let p = win.PROCESS_INFORMATION {}
+    let went = win.CreateProcessW(win.w(exe), line.at(), 0, 0, 1, win.EXTENDED_STARTUPINFO_PRESENT | win.CREATE_SUSPENDED | win.CREATE_NO_WINDOW, 0, win.w(folder), s.at(), mut p) != 0
+    let error = win.Rt.GetLastError()
+    win.DeleteProcThreadAttributeList(extras)
+    win.Rt.free(extras)
+    hands.release()
+    s.release()
+    line.release()
+    if !went {
+        for h in [word, did, log] { let _ = win.CloseHandle(h) }
+        lost("Windows does not start it: ${host.win.system.files.words(error)}")
+        return
+    }
+    let job = win.CreateJobObjectW(0, win.no_text())
+    let limit = win.cell(win.JOBOBJECT_EXTENDED_LIMIT_INFORMATION {
+        BasicLimitInformation: win.JOBOBJECT_BASIC_LIMIT_INFORMATION { LimitFlags: win.JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | win.JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK }
+    })
+    let _ = win.SetInformationJobObject(job, win.JobObjectExtendedLimitInformation, limit.at(), win.size_JOBOBJECT_EXTENDED_LIMIT_INFORMATION)
+    limit.release()
+    let _ = win.AssignProcessToJobObject(job, p.hProcess)
+    let _ = win.AllowSetForegroundWindow(p.dwProcessId)
+    let _ = TURN.edit(END, { mut e => e = End { dropped: false, ended: false } })
+    let at = win.kept(folder)
+    let watching = thread(Watch { process: p.hProcess.raw, folder: at, log: log.raw, did: did.raw }, { w => watch(w) })
+    let _ = win.ResumeThread(p.hThread)
+    let _ = win.CloseHandle(p.hThread)
+    CHILD.set(Child { there: true, id: win.kept(o.id), folder: at, once: o.once, process: p.hProcess.raw, job: job.raw, word: word.raw, watch: watching.raw, loads: 0 })
+    show("-- started")
+    tell('S', "")
+}
+fn lost(why: str) needs { host.win.All, std.Unsafe } {
+    show("-- $why")
+    tell('X', why)
+}
+
+// ---- What the Mac says
+
+/// Puts the files of an order in a folder of their own, and starts the app there.
+fn carry_out(o: host.win.core.use.dev_order.Order) needs { host.win.All, std.Unsafe } {
+    stop_child()
+    let runs = "${home()}\\runs"
+    clear(runs)
+    // One that still has a file open keeps its folder.
+    let folder = "$runs\\${host.win.term.launch_win.unique()[0..8]}"
+    let _ = host.win.system.files.make_folder("$folder\\out")
+    for f in o.files {
+        let (from, to) = (stored(f.sum), "$folder\\${f.path}")
+        let _ = host.win.system.files.make_folder(host.win.system.files.folder_of(to))
+        if win.CreateHardLinkW(long(to), long(from), 0) == 0 && !copied(from, to) { let why = why(); lost("${f.path} could not be written: $why"); return }
+    }
+    let store = "${home()}\\store"
+    for f in inside(store) { if !names(o, f.name) { let _ = win.DeleteFileW(win.w("$store\\${f.name}")) } }
+    start_child("$folder\\${o.exe}", folder, o)
+}
+fn names(o: host.win.core.use.dev_order.Order, sum: str) -> bool { for f in o.files { if f.sum == sum { return true } }; false }
+
+/// The Mac's words, until the connection ends. True when it said goodbye.
+fn serve() -> bool needs { host.win.All, std.Unsafe } {
+    let order: Option<host.win.core.use.dev_order.Order> = .None
+    let missing: Vec<str> = []
+    let coming = std.bytes.Bytes.new() // the file whose pieces come now
+    while host.win.core.use.dev_line.take() is .Some(word) {
+        let (what, rest) = (word[0], word[1..word.len()])
+        if what == 'B' { stop_child(); return true }
+        if what == 'R' {
+            let .Some(o) = host.win.core.use.dev_order.read(std.text.from_utf8_lossy(rest)) else { return false }
+            missing.clear()
+            for f in o.files { if !missing.contains(f.sum) && !is_there(stored(f.sum)) { missing.push(f.sum.clone()) } }
+            let all = ""
+            for sum in missing { all.push(sum); all.push("\n") }
+            tell('W', all)
+            if missing.is_empty() { carry_out(o); order = .None } else { order = .Some(o) }
+        } else if what == 'D' {
+            if rest.len() < 65 { return false }
+            let sum = std.text.from_utf8_lossy(rest[0..64])
+            if !host.win.core.use.dev_order.is_sum(sum) { return false }
+            coming.push_bytes(rest[65..rest.len()])
+            if rest[64] != 'e' { continue }
+            let bytes = std.mem.replace(mut coming, std.bytes.Bytes.new())
+            if host.win.system.settings_hello.hexed(host.win.system.settings_hello.digest(bytes.view_of())) != sum { return false }
+            let _ = host.win.system.files.make_folder("${home()}\\store")
+            if !host.win.system.files.write(stored(sum), bytes.view_of()) { let why = why(); tell('X', "a file could not be written: $why"); return false }
+            missing.retain { one => one != sum }
+            if missing.is_empty() { if std.mem.replace(mut order, .None) is .Some(o) { carry_out(o) } }
+        } else if what == 'L' {
+            if !take_new(rest) { return false }
+        }
+    }
+    false
+}
+/// Hands new code, new texts or an error on to the app. False when that was not the Mac's way to say it.
+fn take_new(rest: [u8]) -> bool needs { host.win.All, std.Unsafe } {
+    if !running() { tell('A', "restart it was not running"); return true }
+    let c = CHILD.get()
+    let word = win.HANDLE { raw: c.word }
+    let (kind, of) = host.win.core.use.dev_order.halves(std.text.from_utf8_lossy(rest), '\n')
+    if kind == "error" { put(word, rest); return true }
+    if !host.win.core.use.dev_order.is_sum(of) { return false }
+    let to = "${c.folder.get()}\\resources\\locales.bin"
+    if kind == "load" {
+        CHILD.edit({ mut c => c.loads += 1 })
+        to = "${c.folder.get()}\\${c.loads + 1}.dll"
+    }
+    // Not over what is there: that is the store's file as well.
+    let _ = win.DeleteFileW(long(to))
+    if !copied(stored(of), to) { let why = why(); tell('A', "restart the new code could not be written: $why"); return true }
+    let _ = win.DeleteFileW(win.w(stored(of)))
+    put(word, host.of("$kind\n$to"))
+    true
+}
+
+/// Whether the program was the link, until its end. It is an app as any other when it is one that the link started, and without the
+/// file `dev`.
+pub fn watches_over() -> bool needs { host.win.All, std.Unsafe } {
+    if !host.win.core.main.variable("VEIN_DEV").is_empty() { return false }
+    let program = host.win.desktop.common.program()
+    let folder = host.win.core.main.folder(program)
+    let .Some(text) = host.win.system.files.read("$folder\\dev") else { return false }
+    let .Some(mac) = host.win.core.use.dev_order.mac(std.text.from_utf8_lossy(text)) else { return false }
+    if win.AttachConsole(win.ATTACH_PARENT_PROCESS) == 0 { let _ = win.AllocConsole() }
+    let _ = win.SetConsoleOutputCP(win.CP_UTF8)
+    let _ = win.SetConsoleTitleW(win.w("${host.app_name()}: vein dev"))
+    let out = win.CreateFileW(win.w("CONOUT$"), win.GENERIC_READ | win.GENERIC_WRITE, win.FILE_SHARE_READ | win.FILE_SHARE_WRITE, 0, win.OPEN_EXISTING, 0, win.HANDLE { raw: 0 })
+    if out != win.INVALID_HANDLE_VALUE { let _ = win.SetStdHandle(win.STD_OUTPUT_HANDLE, out) }
+    let w = win.WSADATA {}
+    if win.WSAStartup(0x0202, mut w) != 0 { win.halt("no network: ${win.WSAGetLastError()}") }
+    show("-- Looking for vein dev on the Mac. Close this window to end the app.")
+    let since = host.now()
+    let (alone, met) = (false, false)
+    loop {
+        let at = ""
+        for one in mac.at { if host.win.core.use.dev_line.open(one, mac.port, mac.secret) { at = one.clone(); break } }
+        if at.is_empty() {
+            // Nobody works on it now: it is an app as any other, until somebody does.
+            if !met && !alone && host.now() - since > 3000.0 {
+                alone = true
+                show("-- No Mac answers yet. The app starts as it is.")
+                start_child(program, folder, host.win.core.use.dev_order.Order { id: "own", env: ["VEIN_RUN=1"] })
+            }
+            if alone && !met && CHILD.get().there && ended() { stop_child(); return true }
+            win.Sleep(1000)
+            continue
+        }
+        met = true
+        show("-- Connected to $at")
+        tell('H', if running() { CHILD.get().id.get() } else { "-" })
+        let bye = serve()
+        host.win.core.use.dev_line.close()
+        if !bye && CHILD.get().there && CHILD.get().once { stop_child() }
+        show(if bye { "-- vein dev ended. Waiting for the next one." } else { "-- The connection ended." })
+        win.Sleep(1000)
+    }
+}
