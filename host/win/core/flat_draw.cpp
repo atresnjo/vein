@@ -11,7 +11,7 @@
 #pragma comment(lib, "ole32.lib")
 #pragma comment(lib, "uuid.lib")
 
-// draw.blood makes a `Draw` as a `DrawGiven`, and reads `Shown` as its twin.
+// draw.blood makes a `Draw` as a `DrawGiven`.
 #pragma clang diagnostic ignored "-Winvalid-offsetof"
 #define SAME(a, b, field) static_assert(offsetof(a, field) == offsetof(b, field), #a "::" #field " is not where " #b " has it")
 static_assert(sizeof(vein::DrawGiven) == sizeof(vein::Draw));
@@ -28,12 +28,7 @@ Gfx const *VeinGfx();
 
 using namespace vein;
 
-namespace {
-NodeShown flat(const Shown &s) { return {s.bg, s.border, s.width, s.opacity, s.scale, s.ring.width, s.ring.color, s.ring.line, s.ring.gap}; }
-}
-
 extern "C" {
-void VeinNodeShown(Node *n, NodeShown *out) { *out = flat(shown(*n)); }
 Decor *const *VeinNodeDecors(const Node *n, uint32_t *count) { *count = uint32_t(n->decors.size()); return n->decors.data(); }
 bool VeinDecorDoes(Decor *decor, uint32_t what, Node *n, Draw *d) {
     switch (what) {

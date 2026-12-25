@@ -32,7 +32,6 @@ struct Lost final : IUnknown {
 }
 
 extern "C" {
-bool VeinNodeInside(Node *n, plain::Point p) { return inside(*n, p); }
 void VeinRunHeld(uint64_t f, IUnknown *data) { reinterpret_cast<void (*)(IUnknown *)>(f)(data); }
 Node *const *VeinInReadingOrder(Node *n, uint32_t *count) {
     static std::vector<Node *> all;
