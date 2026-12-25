@@ -3,7 +3,6 @@
 #include "../access/access.h"
 #include "../overlay/words.h"
 #include "../system/http.h"
-#include <xaudio2.h>
 
 namespace vein {
 namespace {
@@ -59,12 +58,6 @@ extern "C" void VeinMediaDrop(uint64_t id) {
     gets().erase(at);
     if (g.web) g.web->drop();
 }
-extern "C" uint64_t VeinMediaVoice(IUnknown *engine, uint64_t format, uint64_t told, int32_t *hr) {
-    IXAudio2SourceVoice *voice = nullptr;
-    *hr = static_cast<IXAudio2 *>(engine)->CreateSourceVoice(&voice, reinterpret_cast<const WAVEFORMATEX *>(format), 0, 2.0f, reinterpret_cast<IXAudio2VoiceCallback *>(told));
-    return reinterpret_cast<uint64_t>(voice);
-}
-
 extern "C" plain::Reader VeinNameOf(Node *n) { return lend(access::nameOf(n)); }
 // As host/win/media/use/video_screen.blood has them.
 static_assert(words::FullScreen == 29 && words::Close == 30);
