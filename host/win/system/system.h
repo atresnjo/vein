@@ -1,6 +1,6 @@
 // What the files of this folder share: outcomes, more fields, words, the queue of file work, states and mail. common.cpp
 // has them, but for what Windows says of the program, of errors and of names, the owner of dialogs and the mail itself, which
-// are in common.blood and seen here through thin lines; files.cpp has files and their places.
+// are in common.blood and seen here through thin lines; files.blood has files and their places.
 #pragma once
 #include <winsock2.h>
 #include <ws2tcpip.h>
@@ -162,31 +162,49 @@ inline void onMail(const char *name) {
 }
 inline void mail(const char *name, std::string body) { VeinMail(name, strlen(name), body.data(), body.size()); }
 
-// ---- Files. files.cpp
+// ---- Files. files.blood has them; what only looks at the text is here.
 
-/// The file a path of files.blood names; empty when it leads out of its place.
-std::wstring fileOf(std::string_view path);
+}
+struct OutText; // a std::string, as ../blood.h has it
+extern "C" {
+// A text goes in as UTF-8. Those that answer a number answer what went wrong, or 0.
+uint32_t VeinFilesMade(const char *path, uint64_t length);
+uint32_t VeinFilesRead(const char *path, uint64_t length, OutText *out);
+uint32_t VeinFilesSaved(const char *path, uint64_t length, const uint8_t *bytes, uint64_t size);
+}
+namespace sys {
+
+/// True for 0; else `GetLastError` says what went wrong.
+inline bool told(DWORD error) { if (error) SetLastError(error); return !error; }
+
 /// With `\\?\` before it when it is too long without.
-std::wstring longPath(const std::wstring &path);
-bool isWhole(std::wstring_view path);
-bool makeFolder(const std::wstring &path);
-std::wstring folderOf(const std::wstring &path);
-std::wstring nameOf(const std::wstring &path);
-std::optional<std::string> readFile(const std::wstring &path);
+inline std::wstring longPath(const std::wstring &p) {
+    if (p.size() < MAX_PATH - 12 || p.rfind(L"\\\\?\\", 0) == 0) return p;
+    return p.rfind(L"\\\\", 0) == 0 ? L"\\\\?\\UNC" + p.substr(1) : L"\\\\?\\" + p;
+}
+/// The folder it lies in, empty when it names none; `C:\` keeps its stroke.
+inline std::wstring folderOf(const std::wstring &p) {
+    size_t cut = p.find_last_of(L"\\/");
+    if (cut == p.npos) return {};
+    return p.substr(0, cut == 2 && p[1] == L':' ? 3 : cut);
+}
+/// A folder, and those it lies in.
+inline bool makeFolder(const std::wstring &path) {
+    if (path.empty()) return false;
+    const std::string p = narrow(path);
+    return told(VeinFilesMade(p.data(), p.size()));
+}
+inline std::optional<std::string> readFile(const std::wstring &path) {
+    const std::string p = narrow(path);
+    std::string all;
+    if (!told(VeinFilesRead(p.data(), p.size(), reinterpret_cast<OutText *>(&all)))) return std::nullopt;
+    return all;
+}
 /// Beside its place first, so that there is never half a file.
-bool writeFile(const std::wstring &path, std::string_view bytes);
-/// Moves over what is there, and tries again while something else has the file open.
-bool moveOver(const std::wstring &from, const std::wstring &to);
-/// Something in a folder.
-std::wstring under(const std::wstring &folder, std::wstring_view name);
-bool isFolder(const std::wstring &path);
-/// `path` is `folder` or lies in it.
-bool isInside(const std::wstring &path, const std::wstring &folder);
-/// Where a file or folder really is, with links followed; `path` itself when there is nothing.
-std::wstring realPath(const std::wstring &path);
-std::wstring realPath(HANDLE open);
-/// Moves or copies a file or a folder, in place of what is there. What went wrong, or 0.
-DWORD placeFile(const std::wstring &from, const std::wstring &to, bool copy);
+inline bool writeFile(const std::wstring &path, std::string_view bytes) {
+    const std::string p = narrow(path);
+    return told(VeinFilesSaved(p.data(), p.size(), reinterpret_cast<const uint8_t *>(bytes.data()), bytes.size()));
+}
 
 /// The window dialogs open over, or NULL.
 inline HWND owner() { return VeinDialogOwner(); }
