@@ -756,6 +756,13 @@ final class VeinGestureScroll extends VeinScroll {
         if (!right.isFinished()) { int s = c.save(); c.rotate(90); c.translate(y, -(Math.max(x, maxX()) + w)); right.setSize(h, w); more |= right.draw(c); c.restoreToCount(s); }
         if (more) postInvalidateOnAnimation();
     }
+    // A view draws its foreground, here its border, where it has scrolled to; it belongs at its edges, as its fill does.
+    @Override public void onDrawForeground(Canvas c) {
+        int s = c.save();
+        c.translate(getScrollX(), getScrollY());
+        super.onDrawForeground(c);
+        c.restoreToCount(s);
+    }
     @Override protected void dispatchDraw(Canvas c) {
         // Its parents let children draw past their edges, and a ViewGroup without padding clips nothing itself: what
         // scrolled out would show over what is beside it.
