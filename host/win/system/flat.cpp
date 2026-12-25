@@ -64,6 +64,19 @@ static std::string_view bytesOf(const uint8_t *b, uint64_t n) { return {reinterp
 extern "C" plain::Reader VeinSealed(const uint8_t *b, uint64_t size) { return lendSome(sys::sealed(bytesOf(b, size))); }
 extern "C" plain::Reader VeinUnsealed(const uint8_t *b, uint64_t size) { return lendSome(sys::unsealed(bytesOf(b, size))); }
 
+// notices: notices_win.blood
+extern "C" plain::Reader VeinKeptPairs(const char *file, uint64_t n) {
+    Bytes b;
+    const sys::Pairs all = sys::keptPairs(wide({file, n}).c_str());
+    b.u32(uint32_t(all.size()));
+    for (auto &[name, value] : all) { b.str(name); b.str(value); }
+    return lend(b.b);
+}
+extern "C" void VeinKeepPairs(const char *file, uint64_t n, const uint8_t *pairs, uint64_t size) {
+    Reader r{pairs, pairs + size};
+    sys::keepPairs(wide({file, n}).c_str(), sys::takePairs(r));
+}
+
 // desktop
 extern "C" HWND VeinEar() { return sys::ear(); }
 extern "C" void VeinOnEar(uint32_t message, bool (*f)(WPARAM, LPARAM, LRESULT *)) {

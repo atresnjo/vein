@@ -1,0 +1,390 @@
+// Adapted from other work and changed; see THIRD_PARTY.md.
+/// Notices of the app with Windows' toasts, now or later: `notices.blood` says what one says and `notices_plan.blood` when it comes.
+///
+/// Windows has nothing that repeats: so many times ahead are planned, and more each time the app runs.
+namespace host.win.system.notices_win
+
+/// The app was installed as a package (MSIX).
+fn packaged() -> bool needs { host.win.All } { let n: u32 = 0; win.unsigned(win.GetCurrentPackageFullName(mut n, 0)) != win.APPMODEL_ERROR_NO_PACKAGE }
+
+// ---- One after the other, off the main thread
+
+@derive(Copy, Eq) enum What { More, May, Show, Cancel, Clear }
+@derive(Copy) struct Job { what: What, request: u32, bytes: win.Text }
+@derive(Copy) struct Line { waiting: win.List<Job>, there: bool }
+const LINE: win.Fixed<Line> = win.fixed("host.win.system.notices_win.line")
+const TURN: win.Lock = win.lock("host.win.system.notices_win.turn")
+
+fn run(j: Job) needs { host.win.All, std.Unsafe } { if TURN.with({ => put_in(j) }) { host.win.media.media.aside(0u32, { _ => work() }) } }
+/// Whether somebody has to begin.
+fn put_in(j: Job) -> bool needs { host.win.All, std.Unsafe } {
+    let l = LINE.get()
+    l.waiting.push(j)
+    let starts = !l.there
+    l.there = true
+    LINE.set(l)
+    starts
+}
+/// With its bytes, which end as it leaves the line.
+fn next() -> Option<(Job, Vec<u8>)> needs { host.win.All, std.Unsafe } {
+    let l = LINE.get()
+    if l.waiting.len() == 0 { l.there = false; LINE.set(l); return .None }
+    let j = l.waiting.get(0)
+    let bytes = j.bytes.bytes()
+    l.waiting.remove(0)
+    .Some((j, bytes))
+}
+fn work() needs { host.win.All, std.Unsafe } { while TURN.with({ => next() }) is .Some((j, bytes)) { one(j, bytes[..]) } }
+fn one(j: Job, bytes: [u8]) needs { host.win.All, std.Unsafe } {
+    match j.what {
+        .More => plan_more() catch { win.Failed { code } => { host.log(host.win.system.notices.unplanned_words(words(code))) } }
+        .May => {
+            let b = host.bytes()
+            b.u32(if may() catch { win.Failed { code } => { answer(j.request, .Unsupported, words(code)); return } } { 2 } else { 1 })
+            host.win.media.media.answer(j.request, 0, b.all())
+        }
+        .Show => show(j.request, bytes) catch { win.Failed { code } => { answer(j.request, .Failed, words(code)) } }
+        // On a failure there were none.
+        .Cancel => take_back(.Some(std.bytes.to_str(bytes) ?? "")) catch { win.Failed { .. } => {} }
+        .Clear => take_back(.None) catch { win.Failed { .. } => {} }
+    }
+}
+/// The app does not end before what was asked for is done.
+fn finish() needs { host.win.All, std.Unsafe } { while TURN.with({ => LINE.get().there }) { win.Sleep(1) } }
+
+/// Right after the call that failed, on its thread.
+fn words(code: i32) -> str needs { host.win.All, std.Unsafe } { let all = win.reason(code); if all.is_empty() { host.win.media.media.said(code) } else { all } }
+fn answer(request: u32, o: host.win.system.outcome.Outcome, words: str) needs { host.win.All, std.Unsafe } { host.win.media.media.answer_text(request, o.code(), words) }
+
+// ---- Presses, on the main thread
+
+const PRESSES: win.Kind<u32> = win.kind("host.win.system.notices_win.presses")
+const MAKES: win.Kind<u32> = win.kind("host.win.system.notices_win.makes")
+
+fn class() -> win.GUID needs { host.win.All, std.Unsafe } { win.lent_bytes(host.win.system.notices.class_of(host.app_id())[..], { at => win.nth<win.GUID>(at, 0) }) }
+
+/// From here on the presses come to this copy of the app.
+fn hear() needs { host.win.All, std.Unsafe } {
+    if !win.first("host.win.system.notices_win.hears") || host.C.VeinScripted() { return }
+    let maker: win.Own<win.IClassFactory> = MAKES.make()
+    defer maker.release()
+    let ticket: u32 = 0
+    let hr = win.CoRegisterClassObject(class(), win.IUnknown { raw: maker.it().raw }, win.CLSCTX_LOCAL_SERVER, win.REGCLS_MULTIPLEUSE, mut ticket)
+    if hr < 0 { host.log(host.win.system.notices.deaf_words(host.win.system.files.words(win.unsigned(hr)))) }
+}
+fn made(outer: win.IUnknown, iid: u64, out: win.OutObject) -> i32 needs { host.win.All, std.Unsafe } {
+    out.none()
+    if outer.raw != 0 { return win.CLASS_E_NOAGGREGATION }
+    let one: win.Own<win.INotificationActivationCallback> = PRESSES.make()
+    defer one.release()
+    let as_: u64 = 0
+    let hr = win.Rt.query(win.slot(one.it().raw, 0), one.it().raw, win.nth<win.GUID>(iid, 0), mut as_)
+    if hr >= 0 { out.give(win.owned<win.IUnknown>(as_)) }
+    hr
+}
+fn pressed(what: u64, data: u64, count: u32) -> i32 needs { host.win.All, std.Unsafe } {
+    if what == 0 { return win.S_OK }
+    let .Some(p) = host.win.system.notices.press(win.text(what)) else { return win.S_OK }
+    let typed = ""
+    if data != 0 {
+        for i in 0..count.to_u64() {
+            let d = win.nth<win.NOTIFICATION_USER_INPUT_DATA>(data, i)
+            if d.Key != 0 && d.Value != 0 && win.text(d.Key) == p.field { typed = win.text(d.Value) }
+        }
+    }
+    let b = host.bytes()
+    b.data(p.notice[..])
+    b.data(p.action[..])
+    b.str(typed)
+    host.win.system.common.mail(MAIL, b.all())
+    if !p.opens { return win.S_OK }
+    // Now: Windows lets the app come to the front only during the press.
+    host.C.VeinToFront()
+    host.soon({ => open_again() })
+    win.S_OK
+}
+const MAIL: str = "notice"
+fn open_again() needs { host.win.All, std.Unsafe } { if !host.C.VeinShows() { host.C.VeinOpenedAgain(); host.C.VeinToFront() } }
+
+// ---- Who shows them. All from here on is in `work`.
+
+/// Tells Windows whose the notices are, once.
+fn introduce() needs { host.win.All, std.Unsafe } {
+    if !win.first("host.win.system.notices_win.introduced") || packaged() { return }
+    let id = host.win.system.notices.id_key(host.app_id())
+    let class = host.win.system.notices.guid_text(host.win.system.notices.class_of(host.app_id())[..])
+    let folder = host.data_folder()
+    let icon = "${folder}${if folder.ends_with("\\") { "" } else { "\\" }}${host.win.system.notices.icon()}"
+    let _ = host.win.system.files.make_folder(folder)
+    let e = put(id, win.w("DisplayName"), host.app_name())
+    if e == 0 && host.C.VeinIconToFile(256, host.of(icon)) { e = put(id, win.w("IconUri"), icon) }
+    if e == 0 { e = put(host.win.system.notices.server_key(class), win.no_text(), host.win.system.notices.server_command(host.win.desktop.common.program())) }
+    if e == 0 { e = put(id, win.w("CustomActivator"), class) }
+    if e != 0 { host.log(host.win.system.notices.unknown_words(host.win.system.files.words(e))) }
+}
+/// Into the registry, under the user's own key.
+fn put(key: str, name: win.Wide, value: str) -> u32 needs { host.win.All, std.Unsafe } {
+    let v = win.w(value)
+    let size = (v.len().to_u32() + 1) * 2
+    win.unsigned(v.lent({ at => win.RegSetKeyValueW(win.HKEY_CURRENT_USER, win.w(key), name, win.REG_SZ, at, size) }))
+}
+fn manager() -> win.Own<win.IToastNotificationManagerStatics> needs { host.win.All, std.Unsafe } fails { win.Failed } {
+    win.factory(win.RuntimeClass_Windows_UI_Notifications_ToastNotificationManager)?
+}
+fn shower() -> win.Own<win.IToastNotifier> needs { host.win.All, std.Unsafe } fails { win.Failed } {
+    introduce()
+    let all = manager()?
+    defer all.release()
+    let by = win.none<win.IToastNotifier>()
+    errdefer by.release()
+    win.check(if packaged() { all.it().CreateToastNotifier(mut by) } else { all.it().CreateToastNotifierWithId(host.app_id(), mut by) })?
+    by
+}
+/// Windows does not ask: they show until the user turns them off in the settings. It knows nothing of an app that showed none.
+fn allowed(by: win.IToastNotifier) -> bool needs { host.win.All, std.Unsafe } fails { win.Failed } {
+    let how = win.NotificationSetting_Enabled
+    let hr = by.get_Setting(mut how)
+    if host.win.system.outcome.plain(win.unsigned(hr)) == host.win.system.outcome.NOT_FOUND { return true }
+    win.check(hr)?
+    how == win.NotificationSetting_Enabled
+}
+fn may() -> bool needs { host.win.All, std.Unsafe } fails { win.Failed } {
+    let by = shower()?
+    defer by.release()
+    allowed(by.it())?
+}
+
+/// Those of the app that are planned, all or the ones with that tag: takes them back, or says when they come.
+fn planned(by: win.IToastNotifier, tag: Option<str>, drops: bool) -> Vec<u64> needs { host.win.All, std.Unsafe } fails { win.Failed } {
+    let all = win.none<win.IVectorView_ScheduledToastNotification>()
+    defer all.release()
+    win.check(by.GetScheduledToastNotifications(mut all))?
+    let (count, times): (u32, Vec<u64>) = (0, [])
+    win.check(all.it().get_Size(mut count))?
+    for i in 0u32..count {
+        let one = win.none<win.IScheduledToastNotification>()
+        defer one.release()
+        win.check(all.it().GetAt(i, mut one))?
+        let named: win.Own<win.IScheduledToastNotification2> = win.query(one.it())
+        defer named.release()
+        let (group, its) = ("", "")
+        win.check(named.it().get_Group(mut group))?
+        win.check(named.it().get_Tag(mut its))?
+        if group != host.win.system.notices.group() { continue }
+        if tag is .Some(t) && its != t { continue }
+        if drops { win.check(by.RemoveFromSchedule(one.it()))?; continue }
+        let at = win.DateTime {}
+        win.check(one.it().get_DeliveryTime(mut at))?
+        times.push(host.win.system.notices_plan.ms_of(at.UniversalTime.to_u64()))
+    }
+    times
+}
+
+// ---- When
+
+fn now_ms() -> u64 needs { host.win.All } { let f = win.FILETIME {}; win.GetSystemTimePreciseAsFileTime(mut f); host.win.system.notices_plan.ms_of(ticks_of(f)) }
+fn ticks_of(f: win.FILETIME) -> u64 { f.dwHighDateTime.to_u64() << 32 | f.dwLowDateTime.to_u64() }
+fn local_of(ms: u64) -> Option<host.win.system.notices_plan.Local> needs { host.win.All } {
+    let t = host.win.system.notices_plan.ticks(ms)
+    let (utc, l) = (win.SYSTEMTIME {}, win.SYSTEMTIME {})
+    if win.FileTimeToSystemTime(win.FILETIME { dwLowDateTime: (t & 0xffff_ffff).to_u32(), dwHighDateTime: (t >> 32).to_u32() }, mut utc) == 0 { return .None }
+    if win.SystemTimeToTzSpecificLocalTime(0, utc, mut l) == 0 { return .None }
+    .Some(host.win.system.notices_plan.Local { year: l.wYear.to_u32(), month: l.wMonth.to_u32(), day: l.wDay.to_u32(), weekday: l.wDayOfWeek.to_u32(), hour: l.wHour.to_u32(), minute: l.wMinute.to_u32(), second: l.wSecond.to_u32(), ms: l.wMilliseconds.to_u32() })
+}
+fn ms_of(l: host.win.system.notices_plan.Local) -> u64 needs { host.win.All } {
+    let (utc, f) = (win.SYSTEMTIME {}, win.FILETIME {})
+    let there = win.SYSTEMTIME { wYear: l.year.to_u16(), wMonth: l.month.to_u16(), wDayOfWeek: l.weekday.to_u16(), wDay: l.day.to_u16(), wHour: l.hour.to_u16(), wMinute: l.minute.to_u16(), wSecond: l.second.to_u16(), wMilliseconds: l.ms.to_u16() }
+    if win.TzSpecificLocalTimeToSystemTime(0, there, mut utc) == 0 || win.SystemTimeToFileTime(utc, mut f) == 0 { return 0 }
+    host.win.system.notices_plan.ms_of(ticks_of(f))
+}
+
+fn document(xml: str) -> win.Own<win.IXmlDocument> needs { host.win.All, std.Unsafe } fails { win.Failed } {
+    let d: win.Own<win.IXmlDocument> = win.activated(win.RuntimeClass_Windows_Data_Xml_Dom_XmlDocument)?
+    errdefer d.release()
+    let reads: win.Own<win.IXmlDocumentIO> = win.query(d.it())
+    defer reads.release()
+    win.check(reads.it().LoadXml(xml))?
+    d
+}
+fn plan(by: win.IToastNotifier, n: host.win.system.notices.Notice, at: u64) needs { host.win.All, std.Unsafe } fails { win.Failed } {
+    let d = document(host.win.system.notices.xml(n, false, packaged()))?
+    defer d.release()
+    let makes: win.Own<win.IScheduledToastNotificationFactory> = win.factory(win.RuntimeClass_Windows_UI_Notifications_ScheduledToastNotification)?
+    defer makes.release()
+    let t = win.none<win.IScheduledToastNotification>()
+    defer t.release()
+    win.check(makes.it().CreateScheduledToastNotification(d.it(), win.DateTime { UniversalTime: host.win.system.notices_plan.ticks(at).to_i64() }, mut t))?
+    let named: win.Own<win.IScheduledToastNotification2> = win.query(t.it())
+    defer named.release()
+    win.check(named.it().put_Tag(host.win.system.notices.tag(n.id)))?
+    win.check(named.it().put_Group(host.win.system.notices.group()))?
+    win.check(by.AddToSchedule(t.it()))?
+}
+/// Plans those of a repeating notice that are not planned yet.
+fn plan_ahead(by: win.IToastNotifier, n: host.win.system.notices.Notice) needs { host.win.All, std.Unsafe } fails { win.Failed } {
+    let there = planned(by, .Some(host.win.system.notices.tag(n.id)), false)?
+    let times = host.win.system.notices_plan.times(n.at, n.repeat, now_ms(), { ms => local_of(ms) }, { l => ms_of(l) })
+    for t in host.win.system.notices_plan.unplanned(times[..], there[..]) { plan(by, n, t)? }
+}
+fn plan_more() needs { host.win.All, std.Unsafe } fails { win.Failed } {
+    let all = kept()
+    if all.is_empty() { return }
+    let by = shower()?
+    defer by.release()
+    for p in all { plan_ahead(by.it(), read(p.value[..]).0)? }
+}
+
+// ---- What the app asks for
+
+/// A notice as `notice.show` brings it, and where its `at` stands in there.
+fn read(bytes: [u8]) -> (host.win.system.notices.Notice, u64) needs { host.win.All, std.Unsafe } {
+    win.lent_bytes(bytes, { at => read_at(at, at + bytes.len()) })
+}
+fn read_at(from: u64, end: u64) -> (host.win.system.notices.Notice, u64) needs { host.win.All, std.Unsafe } {
+    let r = host.Reader { at: from, end }
+    let n = host.win.system.notices.Notice { id: r.str(), title: r.str(), subtitle: r.str(), body: r.str() }
+    let place = r.at - from
+    n.at = r.u64()
+    n.repeat = host.win.system.notices.Repeat.of(r.u32())
+    n.silent = r.flag()
+    n.sound = r.str()
+    n.group = r.str()
+    let left = r.u32()
+    while left > 0 && r.at < end {
+        n.actions.push(host.win.system.notices.Action { id: r.str(), title: r.str(), opens: r.flag(), danger: r.flag(), reply: r.str() })
+        left -= 1
+    }
+    (n, place)
+}
+
+/// What repeats is kept as the app wrote it.
+fn kept() -> Vec<host.win.system.settings.Pair> needs { host.win.All, std.Unsafe } {
+    let (r, all): (host.Reader, Vec<host.win.system.settings.Pair>) = (host.C.VeinKeptPairs(host.of(host.win.system.notices.kept())), [])
+    let left = r.u32()
+    while left > 0 && r.at < r.end { all.push(host.win.system.settings.Pair { name: r.data(), value: r.data() }); left -= 1 }
+    all
+}
+fn keep(all: [host.win.system.settings.Pair]) needs { host.win.All, std.Unsafe } {
+    let b = host.bytes()
+    b.u32(all.len().to_u32())
+    for p in all { b.data(p.name[..]); b.data(p.value[..]) }
+    host.C.VeinKeepPairs(host.of(host.win.system.notices.kept()), b.all())
+}
+fn keep_notice(id: str, move bytes: Option<Vec<u8>>) needs { host.win.All, std.Unsafe } {
+    if host.win.system.notices.kept_after(kept()[..], id, move bytes) is .Some(all) { keep(all[..]) }
+}
+
+/// A sound of the app's own for a notice without a package: where it is, or "" when it cannot be played now.
+fn playable(n: host.win.system.notices.Notice) -> str needs { host.win.All, std.Unsafe } {
+    if n.silent || n.sound.is_empty() || packaged() { return "" }
+    let (path, state) = (host.file(n.sound), 0u32)
+    let heard = win.SHQueryUserNotificationState(mut state) >= 0 && state == win.QUNS_ACCEPTS_NOTIFICATIONS
+    if heard && host.win.system.notices.playable(path) && win.GetFileAttributesW(win.w(path)) != win.INVALID_FILE_ATTRIBUTES { path } else { "" }
+}
+fn show(request: u32, bytes: [u8]) needs { host.win.All, std.Unsafe } fails { win.Failed } {
+    let (n, place) = read(bytes)
+    let by = shower()?
+    defer by.release()
+    if !allowed(by.it())? { answer(request, .Denied, host.win.system.notices.denied_words()); return }
+    let _ = planned(by.it(), .Some(host.win.system.notices.tag(n.id)), true)?
+    let now = now_ms()
+    match host.win.system.notices.showing(n, now) {
+        .Repeating => {
+            let kept = bytes.to_vec()
+            // `at` stands for a day in there, also when it was 0 for now.
+            if n.at == 0 {
+                n.at = now
+                for i in 0..8 { if place + i < kept.len() { kept[place + i] = (now >> (8 * i) & 0xff).to_u8() } }
+            }
+            keep_notice(n.id, .Some(kept))
+            plan_ahead(by.it(), n)?
+        }
+        .Later { at } => { keep_notice(n.id, .None); plan(by.it(), n, at)? }
+        .Now => { keep_notice(n.id, .None); show_now(by.it(), n)? }
+    }
+    answer(request, .Done, "")
+}
+fn show_now(by: win.IToastNotifier, n: host.win.system.notices.Notice) needs { host.win.All, std.Unsafe } fails { win.Failed } {
+    let sound = playable(n)
+    let d = document(host.win.system.notices.xml(n, !sound.is_empty(), packaged()))?
+    defer d.release()
+    let makes: win.Own<win.IToastNotificationFactory> = win.factory(win.RuntimeClass_Windows_UI_Notifications_ToastNotification)?
+    defer makes.release()
+    let t = win.none<win.IToastNotification>()
+    defer t.release()
+    win.check(makes.it().CreateToastNotification(d.it(), mut t))?
+    let named: win.Own<win.IToastNotification2> = win.query(t.it())
+    defer named.release()
+    win.check(named.it().put_Tag(host.win.system.notices.tag(n.id)))?
+    win.check(named.it().put_Group(host.win.system.notices.group()))?
+    win.check(by.Show(t.it()))?
+    if !sound.is_empty() { let _ = win.PlaySoundW(win.w(sound), win.HMODULE { raw: 0 }, win.SND_FILENAME | win.SND_ASYNC | win.SND_NODEFAULT) }
+}
+/// One by its id, or all.
+fn take_back(id: Option<str>) needs { host.win.All, std.Unsafe } fails { win.Failed } {
+    if id is .Some(one) { keep_notice(one, .None) } else { keep([]) }
+    let tag: Option<str> = if id is .Some(one) { .Some(host.win.system.notices.tag(one)) } else { .None }
+    let by = shower()?
+    defer by.release()
+    let _ = planned(by.it(), tag, true)?
+    let all = manager()?
+    defer all.release()
+    let more: win.Own<win.IToastNotificationManagerStatics2> = win.query(all.it())
+    defer more.release()
+    let shown = win.none<win.IToastNotificationHistory>()
+    defer shown.release()
+    win.check(more.it().get_History(mut shown))?
+    let (group, app) = (host.win.system.notices.group(), host.app_id())
+    win.check(match tag {
+        .Some(t) => if packaged() { shown.it().RemoveGroupedTag(t, group) } else { shown.it().RemoveGroupedTagWithId(t, group, app) }
+        .None => if packaged() { shown.it().RemoveGroup(group) } else { shown.it().RemoveGroupWithId(group, app) }
+    })?
+}
+
+// ---- The services
+
+fn launched() -> bool needs { host.win.All, std.Unsafe } {
+    if host.C.VeinScripted() { return true }
+    // The last to be registered is the first to end: the queue of the disk, which writes what is kept here, has to be there before.
+    host.win.system.files.disk(0u32, { _ => () })
+    host.at_end({ => finish() })
+    // Notices of an earlier run may lie there still, and the press on one may have started this run.
+    if packaged() || win.RegGetValueW(win.HKEY_CURRENT_USER, win.w(host.win.system.notices.id_key(host.app_id())), win.w("CustomActivator"), win.RRF_RT_REG_SZ, 0, 0, 0) == 0 { hear() }
+    more()
+    let _ = host.every(host.win.system.notices_plan.AGAIN.to_f64() / 1000.0, 0u32, { mut _ => more() })
+    true
+}
+fn more() needs { host.win.All, std.Unsafe } { run(Job { what: .More, request: 0, bytes: win.kept("") }) }
+fn ask(request: u32) needs { host.win.All, std.Unsafe } {
+    if host.C.VeinScripted() { answer(request, .Unsupported, ""); return }
+    run(Job { what: .May, request, bytes: win.kept("") })
+}
+fn asked(request: u32, args: host.Reader) needs { host.win.All, std.Unsafe } {
+    if host.C.VeinScripted() { answer(request, .Unsupported, ""); return }
+    hear()
+    run(Job { what: .Show, request, bytes: win.kept_bytes(args.bytes()[..]) })
+}
+fn cancel(args: host.Reader) needs { host.win.All, std.Unsafe } {
+    let r = args
+    if !host.C.VeinScripted() { run(Job { what: .Cancel, request: 0, bytes: win.kept(r.str()) }) }
+}
+fn clear() needs { host.win.All, std.Unsafe } { if !host.C.VeinScripted() { run(Job { what: .Clear, request: 0, bytes: win.kept("") }) } }
+
+pub fn load() needs { host.win.All, std.Unsafe } {
+    PRESSES.begin()
+    let p: win.INotificationActivationCallback = PRESSES.face()
+    win.INotificationActivationCallback_on.Activate(p, { me, app, what, data, count => pressed(what, data, count) })
+    PRESSES.done()
+    MAKES.begin()
+    let f: win.IClassFactory = MAKES.face()
+    win.IClassFactory_on.CreateInstance(f, { me, outer, iid, out => made(outer, iid, out) })
+    win.IClassFactory_on.LockServer(f, { me, _ => win.S_OK })
+    MAKES.done()
+
+    host.on_source(MAIL, { slot, move args => host.win.system.common.listen(MAIL, slot) }, { l => host.win.system.common.leave(l) })
+    host.at_launch({ => launched() })
+    host.on_call("notice.permission", { request, move args => ask(request) })
+    host.on_call("notice.show", { request, move args => asked(request, args) })
+    host.on_call("notice.cancel", { request, move args => cancel(args) })
+    host.on_call("notice.clear", { request, move args => clear() })
+}
