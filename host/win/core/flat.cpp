@@ -181,12 +181,7 @@ uint32_t VeinArgb(VeinColor c) { return argb(c); }
 uint32_t VeinArgbIn(VeinColor c, bool dark) { return argb(c, dark); }
 D2D1_COLOR_F VeinColorNow(VeinColor c) { return color(c); }
 
-// ---- Drawing. Layers, clips, pictures and the brush are draw.blood's
-
-ID2D1Geometry *VeinShape(const Rect *r, const Corners *corners, bool smooth) { return shape(*r, corners->of, smooth).Detach(); }
-bool VeinTint(const Node *n, VeinColor *out) { return tint(n, *out); }
-
-// ---- Nodes
+// ---- Nodes. What a node is and does by itself is node.blood's
 
 Node *VeinAt(uint32_t slot) { return at(slot); }
 Node *VeinRef(uint32_t slot, uint64_t id) { Ref r; r.slot = slot; r.id = id; return r.get(); }
@@ -196,27 +191,16 @@ Node *const *VeinNodeChildren(const Node *n, uint32_t *count) { *count = uint32_
 bool VeinNodeWay(const Node *n, bool rests, Matrix *out) { const auto &m = rests ? n->rests : n->way; if (m) *out = *m; return m.has_value(); }
 void VeinNodeSetWay(Node *n, bool rests, const Matrix *m) { (rests ? n->rests : n->way) = *m; }
 void VeinNodeEndWay(Node *n, bool rests) { (rests ? n->rests : n->way).reset(); }
-Window *VeinNodeWindow(const Node *n) { return n->window(); }
 void VeinNodeRedraw(Node *n) { n->redraw(); }
 Matrix VeinNodeToWindow(const Node *n) { return n->toWindow(); }
-plain::Point VeinNodeLocal(const Node *n, plain::Point p) { return plain::of(n->local(p)); }
-ID2D1Geometry *VeinNodeOutline(const Node *n, float inset) { return n->outline(inset).Detach(); }
-bool VeinNodeRounded(const Node *n) { return n->rounded(); }
 bool VeinNodeLive(const Node *n) { return n->live(); }
-Node *VeinNodeOutward(const Node *n) { return n->outward(); }
 void VeinRelease(Node *n) { release(*n); }
 Matrix VeinPoseMatrix(const Pose *p, plain::Size size) { return poseMatrix(*p, size); }
 Matrix VeinPlaceOf(const Node *n) { return placeOf(*n); }
 Matrix VeinDrawnAt(const Node *n) { return drawnAt(*n); }
-bool VeinRightToLeft(const Node *n) { return rightToLeft(n); }
 void VeinPutIn(Node *n, Node *to) { putIn(n, to); }
 void VeinSeat(Node *n) { seat(n); }
 void VeinPutAway(Node *n) { putAway(n); }
-bool VeinIsIn(const Node *n, const Node *around) { return isIn(n, around); }
-Node *VeinUnder(Window *w, plain::Point p) { return under(*w, p); }
-Node *VeinUnderWhere(Window *w, plain::Point p, bool (*wanted)(Node *, IUnknown *), IUnknown *data) { return under(*w, p, [&](Node &n) { return wanted(&n, data); }); }
-plain::Rect VeinSeenOf(const Node *n) { return plain::of(seenOf(*n)); }
-bool VeinClips(const Node *n) { return clips(*n); }
 
 // ---- Windows
 
@@ -238,18 +222,8 @@ bool VeinWindowOpen(const Window *w) { return w->open(); }
 bool VeinWindowActive(const Window *w) { return w->active(); }
 float VeinWindowTitleBar(const Window *w) { return w->titleBar(); }
 float VeinWindowTitleButtons(const Window *w) { return w->titleButtons(); }
-void VeinWindowSetToolbar(Window *w, Node *bar, float height) { w->setToolbar(bar, height); }
 Node *VeinWindowToolbar(const Window *w) { return w->toolbar(); }
-Window *VeinWindowOf(HWND h) { return Window::of(h); }
 Window *const *VeinWindows(uint32_t *count) { const auto &all = windows(); *count = uint32_t(all.size()); return all.data(); }
-Window *VeinFront() { return front(); }
-Window *VeinHostOf(Window *w) { return hostOf(w); }
-Window *VeinOpenPanel(Window *over, bool aside, bool frosted) { return openPanel(over, aside, frosted); }
-void VeinPlacePanel(Window *panel, const RECT *to, float scale) { placePanel(panel, *to, scale); }
-void VeinThawPanel(Window *panel) { thawPanel(panel); }
-void VeinHidePanel(Window *panel) { hidePanel(panel); }
-void VeinClosePanel(Window *panel) { closePanel(panel); }
-void VeinActOnFront(uint32_t what) { actOnFront(what); }
 
 // ---- Keys. The pointer and fingers are pointer.blood's
 
@@ -381,7 +355,6 @@ void VeinStopFrames(Ticket t) { stopFrames(t); }
 
 // ---- The environment
 
-float VeinTextScale() { return textScale(); }
 plain::Reader VeinLanguage() { return lend(language()); }
 plain::Reader VeinLocaleTag() { return lend(localeTag()); }
 plain::Reader VeinLanguages() { return lend(languages()); }

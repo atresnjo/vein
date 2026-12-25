@@ -106,7 +106,7 @@ static const char *meaning(DWORD code) {
     }
     return "exception";
 }
-/// One place in the code: `Gallery.exe+0x1234 vein::Win::render +0x20 (window.cpp:50)`.
+/// One place in the code: `Gallery.exe+0x1234 vein::leave +0x20 (loop.cpp:150)`.
 static std::string place(const Help &h, HANDLE self, DWORD64 at, bool returns) {
     HMODULE module = nullptr;
     std::string s;
