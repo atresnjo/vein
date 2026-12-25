@@ -7,7 +7,10 @@
 use strict; use warnings;
 
 my $bad = 0;
-for my $file (split /\n/, `find @ARGV -name '*.blood' ! -name api.blood ! -path '*/api/*' | sort`) {
+die "held.pl: no folder to look in\n" unless @ARGV;
+-d or die "held.pl: there is no folder $_\n" for @ARGV; # or it would find nothing wrong there
+open my $found, "-|", "find", @ARGV, qw(-name *.blood ! -name api.blood ! -path */api/*) or die "find: $!\n";
+for my $file (sort map { chomp; $_ } <$found>) {
   open my $h, "<", $file or die "$file: $!\n"; local $/; my $all = <$h>; close $h;
   next unless $all =~ /\bstrong\(/ && $all =~ /\.release\(/;
   # Comments and texts become spaces, so that brackets and names in them count for nothing and every place stays where it is.
