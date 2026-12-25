@@ -30,12 +30,6 @@ void VeinOverForgetRecentFiles();
 
 /// Puts `n` right below `above`, which is in the same node.
 void VeinOverPutBelow(Node *n, Node *above);
-/// Has the exit of what is in `n` run, and releases `n` after it. False when there is none.
-bool VeinOverLeaves(Node *n);
-/// How long that still takes, in milliseconds.
-double VeinOverExitLeft(Node *n);
-/// Told how much of the backdrop of the overlay that `n` is in should show.
-void VeinOverOnBackdrop(void (*f)(Node *n, float share));
 
 }
 #pragma clang diagnostic pop
