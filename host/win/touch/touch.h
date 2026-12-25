@@ -2,6 +2,7 @@
 // Points are of the window unless they say otherwise, and all of it is on the main thread.
 #pragma once
 #include "../host.h"
+#include "../blood.h"
 
 namespace vein::touch {
 
@@ -38,14 +39,23 @@ void settle(Node *scroll, const std::function<void()> &first = nullptr);
 /// A scale past its limits resists.
 float resisted(float scale, float low, float high);
 
-// ---- roll.cpp
+// ---- roll.blood
+
+}
+extern "C" {
+void VeinRollBegin(vein::Node *n, vein::plain::Point at);
+void VeinRollBy(vein::plain::Point by);
+void VeinRollEnd(vein::plain::Point speed);
+bool VeinRollHalt(vein::Node *n);
+}
+namespace vein::touch {
 
 /// A node that `rolls` follows the finger, and goes on by itself.
-void rollBegin(Node *n, Point at);
-void rollBy(Point by);
-void rollEnd(Point speed);
+inline void rollBegin(Node *n, Point at) { VeinRollBegin(n, plain::of(at)); }
+inline void rollBy(Point by) { VeinRollBy(plain::of(by)); }
+inline void rollEnd(Point speed) { VeinRollEnd(plain::of(speed)); }
 /// Stops what `n` is in. True when it was on its way.
-bool rollHalt(Node *n);
+inline bool rollHalt(Node *n) { return VeinRollHalt(n); }
 
 // ---- refresh.cpp
 
