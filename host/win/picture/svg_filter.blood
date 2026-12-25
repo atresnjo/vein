@@ -1,0 +1,273 @@
+/// The steps of an SVG filter as effects of Direct2D.
+namespace host.win.picture.svg_filter
+
+/// What steps are taken with: `sx` and `sy` pixels are a unit, the picture is `w` by `h` of them. `linear`: in linear light.
+/// `made` are the images that `close` releases, for effects hold their inputs but nobody the last ones.
+struct Steps { dc: win.ID2D1DeviceContext, sx: f64, sy: f64, w: f64, h: f64, linear: bool, color: host.win.picture.svg_read.Ink, made: Vec<u64> = [] }
+
+fn floats(all: [f32]) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(all.len() * 4)
+    for v in all { b.push_u32_le(v.to_bits()) }
+    b.view_of().to_vec()
+}
+/// Sets a property of an effect, whose type is that of the effect's own.
+pub fn put(e: win.ID2D1Effect, property: u32, all: [f32]) needs { host.win.All, std.Unsafe } {
+    let b = floats(all)
+    let _ = e.SetValue(property, win.D2D1_PROPERTY_TYPE_UNKNOWN, b[..], b.len().to_u32())
+}
+pub fn put_u32(e: win.ID2D1Effect, property: u32, v: u32) needs { host.win.All, std.Unsafe } { put(e, property, [std.f32.from_bits(v)]) }
+
+/// What comes out of an effect, which is done with after this; none for none.
+fn Steps.out(mut t: Steps, move e: win.Own<win.ID2D1Effect>) -> win.ID2D1Image needs { host.win.All, std.Unsafe } {
+    let i = win.none<win.ID2D1Image>()
+    if !e.empty() { e.it().GetOutput(mut i) }
+    e.release()
+    let raw = i.give()
+    if raw != 0 { t.made.push(raw) }
+    win.ID2D1Image { raw }
+}
+fn Steps.close(mut t: Steps) needs { host.win.All, std.Unsafe } { for raw in t.made { win.let_loose(raw) }; t.made.clear() }
+
+/// An effect on `from`; empty when Windows has none.
+fn Steps.effect(t: Steps, id: win.GUID, from: [win.ID2D1Image]) -> win.Own<win.ID2D1Effect> needs { host.win.All, std.Unsafe } {
+    let e = win.none<win.ID2D1Effect>()
+    if t.dc.CreateEffect(id, mut e) < 0 { return e }
+    for i in 0..from.len() { e.it().SetInput(i.to_u32(), from[i], 1) }
+    e
+}
+fn Steps.cut(mut t: Steps, i: win.ID2D1Image) -> win.ID2D1Image needs { host.win.All, std.Unsafe } {
+    let e = t.effect(win.CLSID_D2D1Crop, [i])
+    if e.empty() { e.release(); return i }
+    put(e.it(), win.D2D1_CROP_PROP_RECT, [0.0, 0.0, t.w.to_f32(), t.h.to_f32()])
+    t.out(move e)
+}
+fn Steps.turned(mut t: Steps, i: win.ID2D1Image, a: f64, d: f64, x: f64, y: f64) -> win.ID2D1Image needs { host.win.All, std.Unsafe } {
+    let e = t.effect(win.CLSID_D2D12DAffineTransform, [i])
+    if e.empty() { e.release(); return i }
+    put(e.it(), win.D2D1_2DAFFINETRANSFORM_PROP_TRANSFORM_MATRIX, [a.to_f32(), 0.0, 0.0, d.to_f32(), x.to_f32(), y.to_f32()])
+    put_u32(e.it(), win.D2D1_2DAFFINETRANSFORM_PROP_BORDER_MODE, win.D2D1_BORDER_MODE_SOFT)
+    t.out(move e)
+}
+fn Steps.soft(mut t: Steps, i: win.ID2D1Image, by: host.win.picture.svg_path.P) -> win.ID2D1Image needs { host.win.All, std.Unsafe } {
+    let x = by.x * t.sx
+    let y = by.y * t.sy
+    if x <= 0.0 && y <= 0.0 { return i }
+    // Uneven: blurred evenly in a space stretched to fit. One wider than the effect goes is made smaller for it.
+    let most = std.f64.max(x, y)
+    let k = std.f64.min(1.0, 200.0 / most)
+    let kx = std.f64.min(most / std.f64.max(x, 0.05), 8.0) * k
+    let ky = std.f64.min(most / std.f64.max(y, 0.05), 8.0) * k
+    let even = (kx - 1.0).abs() < 0.01 && (ky - 1.0).abs() < 0.01
+    let from = if even { i } else { t.turned(i, kx, ky, 0.0, 0.0) }
+    let e = t.effect(win.CLSID_D2D1GaussianBlur, [from])
+    if e.empty() { e.release(); return i }
+    put(e.it(), win.D2D1_GAUSSIANBLUR_PROP_STANDARD_DEVIATION, [(most * k).to_f32()])
+    let done = t.out(move e)
+    if !even { done = t.turned(done, 1.0 / kx, 1.0 / ky, 0.0, 0.0) }
+    t.cut(done)
+}
+fn Steps.put(mut t: Steps, top: win.ID2D1Image, under: win.ID2D1Image, how: u32) -> win.ID2D1Image needs { host.win.All, std.Unsafe } {
+    let e = t.effect(win.CLSID_D2D1Composite, [under, top])
+    if !e.empty() { put_u32(e.it(), win.D2D1_COMPOSITE_PROP_MODE, how) }
+    let done = t.out(move e)
+    t.cut(done)
+}
+/// Rows of `x` are what comes out, columns red, green, blue, alpha and one, as in the file.
+fn Steps.matrix(mut t: Steps, i: win.ID2D1Image, x: [f64; 20]) -> win.ID2D1Image needs { host.win.All, std.Unsafe } {
+    let from = t.cut(i)
+    let e = t.effect(win.CLSID_D2D1ColorMatrix, [from])
+    if e.empty() { e.release(); return i }
+    let m: [f32; 20] = [0.0f32; 20]
+    for row in 0..4u64 { for k in 0..5u64 { m[k * 4 + row] = x[row * 5 + k].to_f32() } }
+    put(e.it(), win.D2D1_COLORMATRIX_PROP_COLOR_MATRIX, m[..])
+    put_u32(e.it(), win.D2D1_COLORMATRIX_PROP_CLAMP_OUTPUT, 1)
+    let done = t.out(move e)
+    t.cut(done)
+}
+fn Steps.flood(mut t: Steps, k: host.win.picture.svg_read.Node) -> win.ID2D1Image needs { host.win.All, std.Unsafe } {
+    let v = host.win.picture.svg_plan.flood(k, t.color, t.linear)
+    let e = t.effect(win.CLSID_D2D1Flood, [])
+    if !e.empty() { put(e.it(), win.D2D1_FLOOD_PROP_COLOR, [v.r.to_f32(), v.g.to_f32(), v.b.to_f32(), 1.0]) }
+    let full = t.out(move e)
+    let less = t.effect(win.CLSID_D2D1Opacity, [full])
+    if !less.empty() { put(less.it(), win.D2D1_OPACITY_PROP_OPACITY, [v.a.to_f32()]) }
+    let done = t.out(move less)
+    t.cut(done)
+}
+fn Steps.grown(mut t: Steps, from: win.ID2D1Image, by: host.win.picture.svg_path.P, more: bool) -> win.ID2D1Image needs { host.win.All, std.Unsafe } {
+    // The effect goes 100 pixels at most, so it is taken several times.
+    let i = from
+    let xs = by.x.round().to_i64()
+    let ys = by.y.round().to_i64()
+    while xs > 0 || ys > 0 {
+        let a = std.num.min(xs, 49i64)
+        let b = std.num.min(ys, 49i64)
+        let e = t.effect(win.CLSID_D2D1Morphology, [i])
+        if e.empty() { e.release(); return i }
+        put_u32(e.it(), win.D2D1_MORPHOLOGY_PROP_MODE, if more { win.D2D1_MORPHOLOGY_MODE_DILATE } else { win.D2D1_MORPHOLOGY_MODE_ERODE })
+        put_u32(e.it(), win.D2D1_MORPHOLOGY_PROP_WIDTH, (2 * a + 1).to_u32())
+        put_u32(e.it(), win.D2D1_MORPHOLOGY_PROP_HEIGHT, (2 * b + 1).to_u32())
+        let done = t.out(move e)
+        i = t.cut(done)
+        xs -= a
+        ys -= b
+    }
+    i
+}
+/// Into linear light, or back.
+fn Steps.lit(mut t: Steps, i: win.ID2D1Image, linear: bool) -> win.ID2D1Image needs { host.win.All, std.Unsafe } {
+    let plain = win.none<win.ID2D1ColorContext>()
+    defer plain.release()
+    let light = win.none<win.ID2D1ColorContext>()
+    defer light.release()
+    let e = t.effect(win.CLSID_D2D1ColorManagement, [i])
+    if e.empty() || t.dc.CreateColorContext(win.D2D1_COLOR_SPACE_SRGB, .None, 0, mut plain) < 0 || t.dc.CreateColorContext(win.D2D1_COLOR_SPACE_SCRGB, .None, 0, mut light) < 0 { e.release(); return i }
+    let (from, to) = if linear { (plain.it(), light.it()) } else { (light.it(), plain.it()) }
+    put_object(e.it(), win.D2D1_COLORMANAGEMENT_PROP_SOURCE_COLOR_CONTEXT, from.raw)
+    put_object(e.it(), win.D2D1_COLORMANAGEMENT_PROP_DESTINATION_COLOR_CONTEXT, to.raw)
+    t.out(move e)
+}
+fn put_object(e: win.ID2D1Effect, property: u32, raw: u64) needs { host.win.All, std.Unsafe } {
+    let b = std.bytes.Bytes.with_capacity(8)
+    b.push_u64_le(raw)
+    let _ = e.SetValue(property, win.D2D1_PROPERTY_TYPE_UNKNOWN, b.view_of(), 8)
+}
+
+/// A blend effect's number for how to mix; none for what is another thing to Direct2D, `plus-lighter`.
+pub fn mode(b: host.win.picture.svg_plan.Blend) -> Option<u32> {
+    match b {
+        .Multiply => .Some(win.D2D1_BLEND_MODE_MULTIPLY), .Screen => .Some(win.D2D1_BLEND_MODE_SCREEN), .Overlay => .Some(win.D2D1_BLEND_MODE_OVERLAY)
+        .Darken => .Some(win.D2D1_BLEND_MODE_DARKEN), .Lighten => .Some(win.D2D1_BLEND_MODE_LIGHTEN), .ColorDodge => .Some(win.D2D1_BLEND_MODE_COLOR_DODGE)
+        .ColorBurn => .Some(win.D2D1_BLEND_MODE_COLOR_BURN), .HardLight => .Some(win.D2D1_BLEND_MODE_HARD_LIGHT), .SoftLight => .Some(win.D2D1_BLEND_MODE_SOFT_LIGHT)
+        .Difference => .Some(win.D2D1_BLEND_MODE_DIFFERENCE), .Exclusion => .Some(win.D2D1_BLEND_MODE_EXCLUSION), .Hue => .Some(win.D2D1_BLEND_MODE_HUE)
+        .Saturation => .Some(win.D2D1_BLEND_MODE_SATURATION), .Color => .Some(win.D2D1_BLEND_MODE_COLOR), .Luminosity => .Some(win.D2D1_BLEND_MODE_LUMINOSITY), .Plus => .None
+    }
+}
+
+/// What the steps gave a name, and what came out last.
+struct Named { all: Vec<(str, win.ID2D1Image)>, last: win.ID2D1Image }
+/// The image that `key` of a step names; the last one when it names none.
+fn Named.of(t: Named, k: host.win.picture.svg_read.Node, key: str) -> win.ID2D1Image {
+    if !k.has(key) { return t.last }
+    let name = k.get(key)
+    for one in t.all { if one.0 == name { return one.1 } }
+    t.last
+}
+fn Named.put(mut t: Named, name: str, i: win.ID2D1Image) {
+    for one in mut t.all { if one.0 == name { one.1 = i; return } }
+    t.all.push((name.clone(), i))
+}
+
+const OVER: u32 = win.D2D1_COMPOSITE_MODE_SOURCE_OVER
+
+/// Draws `drawn`, `w` by `h` pixels, into `dc` as filter `n` of `f` leaves it. It was drawn through `m` for a node that covers `b` and
+/// looks as `s`.
+pub fn draw(dc: win.ID2D1DeviceContext, drawn: win.ID2D1Bitmap1, w: f64, h: f64, f: host.win.picture.svg_read.File, n: u64, b: host.win.picture.svg_path.Rect, s: host.win.picture.svg_read.Look, m: host.win.picture.svg_path.M) needs { host.win.All, std.Unsafe } {
+    // Steps are taken with more than a byte a color, or dark ones would show them.
+    let controls = win.D2D1_RENDERING_CONTROLS {}
+    dc.GetRenderingControls(mut controls)
+    controls.bufferPrecision = win.D2D1_BUFFER_PRECISION_16BPC_FLOAT
+    dc.SetRenderingControls(controls)
+    let boxed = f.nodes[n].get("primitiveUnits") == "objectBoundingBox"
+    let said = f.nodes[n].get("color-interpolation-filters")
+    let t = Steps { dc, sx: m.sx() * (if boxed { b.w } else { 1.0 }), sy: m.sy() * (if boxed { b.h } else { 1.0 }), w, h, linear: if said.is_empty() { s.linear } else { said != "sRGB" }, color: s.color }
+    let source = win.ID2D1Image { raw: drawn.raw }
+    if t.linear { source = t.lit(source, true) }
+    source = t.cut(source)
+    let shade: [f64; 20] = [0.0; 20]
+    shade[18] = 1.0
+    let dark = t.matrix(source, shade)
+    shade[18] = 0.0
+    let none = t.matrix(source, shade)
+    let all = Named { all: [], last: source }
+    all.put("SourceGraphic", source)
+    all.put("SourceAlpha", dark)
+    for k in ["BackgroundImage", "BackgroundAlpha", "BackgroundImageFix", "FillPaint", "StrokePaint"] { all.put(k, none) }
+    for i in f.nodes[n].kids {
+        let k = f.nodes[i]
+        if k.tag.is_empty() { continue }
+        let from = all.of(k, "in")
+        let to = t.step(f, k, from, all, none, b, s, m, boxed)
+        if to.raw == 0 { to = from }
+        all.last = to
+        if k.has("result") { all.put(k.get("result").to_owned(), to) }
+    }
+    let last = if t.linear { t.lit(all.last, false) } else { all.last }
+    dc.DrawImage(last, 0, 0, win.D2D1_INTERPOLATION_MODE_LINEAR, OVER)
+    t.close()
+}
+fn factor(k: host.win.picture.svg_read.Node, name: str) -> f32 { host.win.picture.svg_path.length(k.get(name), 1.0, 1.0, 0.0).to_f32() }
+
+/// What step `k` makes of `from`.
+fn Steps.step(mut t: Steps, f: host.win.picture.svg_read.File, k: host.win.picture.svg_read.Node, from: win.ID2D1Image, all: Named, none: win.ID2D1Image, b: host.win.picture.svg_path.Rect, s: host.win.picture.svg_read.Look, m: host.win.picture.svg_path.M, boxed: bool) -> win.ID2D1Image needs { host.win.All, std.Unsafe } {
+    if k.is("feGaussianBlur") { return t.soft(from, host.win.picture.svg_plan.deviations(k, 0.0)) }
+    if k.is("feOffset") || k.is("feDropShadow") {
+        // Offsets go with the picture.
+        let by = host.win.picture.svg_plan.offset(k, s, b, boxed, m)
+        if k.is("feOffset") {
+            let to = t.turned(from, 1.0, 1.0, by.x, by.y)
+            return t.cut(to)
+        }
+        let color = t.flood(k)
+        let shadow = t.soft(from, host.win.picture.svg_plan.deviations(k, 2.0))
+        shadow = t.turned(shadow, 1.0, 1.0, by.x, by.y)
+        shadow = t.cut(shadow)
+        shadow = t.put(color, shadow, win.D2D1_COMPOSITE_MODE_SOURCE_IN)
+        return t.put(from, shadow, OVER)
+    }
+    if k.is("feFlood") { return t.flood(k) }
+    if k.is("feMerge") {
+        let to = none
+        for e in k.kids { if !f.nodes[e].tag.is_empty() { to = t.put(all.of(f.nodes[e], "in"), to, OVER) } }
+        return to
+    }
+    if k.is("feBlend") {
+        let back = all.of(k, "in2")
+        let how: Option<u32> = if host.win.picture.svg_plan.blend_of(k.get("mode")) is .Some(one) { mode(one) } else { .None }
+        let .Some(number) = how else { return t.put(from, back, OVER) }
+        let e = t.effect(win.CLSID_D2D1Blend, [back, from])
+        if e.empty() { e.release(); return from }
+        put_u32(e.it(), win.D2D1_BLEND_PROP_MODE, number)
+        let to = t.out(move e)
+        return t.cut(to)
+    }
+    if k.is("feComposite") {
+        let back = all.of(k, "in2")
+        let how = match host.win.picture.svg_plan.composite_of(k.get("operator")) {
+            .Over => OVER, .In => win.D2D1_COMPOSITE_MODE_SOURCE_IN, .Out => win.D2D1_COMPOSITE_MODE_SOURCE_OUT, .Atop => win.D2D1_COMPOSITE_MODE_SOURCE_ATOP
+            .Xor => win.D2D1_COMPOSITE_MODE_XOR, .Lighter => win.D2D1_COMPOSITE_MODE_PLUS
+            .Arithmetic => {
+                let e = t.effect(win.CLSID_D2D1ArithmeticComposite, [from, back])
+                if e.empty() { e.release(); return from }
+                put(e.it(), win.D2D1_ARITHMETICCOMPOSITE_PROP_COEFFICIENTS, [factor(k, "k1"), factor(k, "k2"), factor(k, "k3"), factor(k, "k4")])
+                put_u32(e.it(), win.D2D1_ARITHMETICCOMPOSITE_PROP_CLAMP_OUTPUT, 1)
+                // No color is more than its alpha.
+                let same: [f64; 20] = [0.0; 20]
+                for i in 0..4u64 { same[i * 6] = 1.0 }
+                let to = t.out(move e)
+                return t.matrix(to, same)
+            }
+        }
+        return t.put(from, back, how)
+    }
+    if k.is("feColorMatrix") { return t.matrix(from, host.win.picture.svg_plan.color_matrix(k)) }
+    if k.is("feMorphology") {
+        let .Some(by) = host.win.picture.svg_plan.radius(k, t.sx, t.sy) else { return from }
+        return t.grown(from, by, k.get("operator") == "dilate")
+    }
+    if k.is("feComponentTransfer") {
+        let e = t.effect(win.CLSID_D2D1TableTransfer, [from])
+        if e.empty() { e.release(); return from }
+        for i in k.kids {
+            let one = f.nodes[i]
+            let channel: u32 = if one.is("feFuncR") { 0 } else if one.is("feFuncG") { 1 } else if one.is("feFuncB") { 2 } else if one.is("feFuncA") { 3 } else { continue }
+            let values: Vec<f32> = []
+            for v in host.win.picture.svg_plan.table(one) { values.push(v.to_f32()) }
+            if !values.is_empty() { put(e.it(), channel * 2, values[..]) }
+        }
+        put_u32(e.it(), win.D2D1_TABLETRANSFER_PROP_CLAMP_OUTPUT, 1)
+        let to = t.out(move e)
+        return t.cut(to)
+    }
+    from
+}
