@@ -39,7 +39,7 @@ They were translated and changed: to Blood, and for the Windows host to C++. The
 `base/rich_step.blood`, `base/rich_schema.blood`, `base/rich_rules.blood`, `host/win/core/window.cpp`, `host/win/core/paint.cpp`, `host/win/core/window.blood`, `host/win/core/paint.blood`,
 `host/win/draw/art.cpp`, `host/win/drop/clipboard.cpp`, `host/win/drop/drop.blood`, `host/win/system/dialogs_share.cpp`, `host/win/system/notices.cpp`,
 `host/win/desktop/app.cpp`, `host/win/desktop/status.cpp`,
-`host/win/desktop/icon.cpp`, `host/win/term/launch.blood`, `host/win/term/process.blood`,
+`host/win/term/launch.blood`, `host/win/term/process.blood`,
 `host/win/term/process_once.blood`, `host/win/term/process_run.blood`, `host/win/touch/slide.cpp`,
 `host/win/touch/slide.blood`, `host/win/media/use/video.blood`, `host/win/media/use/video_player.blood`,
 `host/win/media/use/video_screen.blood`, `host/win/media/use/web.blood`, `host/win/media/use/web_going.blood`,
