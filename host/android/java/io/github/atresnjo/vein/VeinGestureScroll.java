@@ -757,8 +757,11 @@ final class VeinGestureScroll extends VeinScroll {
         if (more) postInvalidateOnAnimation();
     }
     @Override protected void dispatchDraw(Canvas c) {
-        super.dispatchDraw(c);
+        // Its parents let children draw past their edges, and a ViewGroup without padding clips nothing itself: what
+        // scrolled out would show over what is beside it.
         int s = c.save();
+        c.clipRect(getScrollX(), getScrollY(), getScrollX() + getWidth(), getScrollY() + getHeight());
+        super.dispatchDraw(c);
         c.translate(getScrollX(), getScrollY());
         drawSpinner(c);
         drawBars(c);
