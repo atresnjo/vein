@@ -1,79 +1,45 @@
-// The clipboard, and what a drag carries, for every part of the host. On the main thread.
+// The clipboard for the C++ there is: board.blood has it. It goes with text/acts.cpp and text/field.cpp.
 #pragma once
-#include "../host.h"
+#include "blood.h"
 #include <optional>
+
+extern "C" {
+bool VeinBoardHasText();
+bool VeinBoardOpen();
+bool VeinHeldHas(vein::board::Held *what, const char *kind, uint64_t length);
+bool VeinHeldText(vein::board::Held *what, vein::OutText *out);
+bool VeinHeldData(vein::board::Held *what, const char *kind, uint64_t length, vein::OutText *out);
+void VeinHeldFiles(vein::board::Held *what, vein::OutText *out);
+}
 
 namespace vein::board {
 
-/// The text on it, with "\n" at the end of a line; nothing when it holds none, or another app keeps it to itself.
-std::optional<std::string> text();
 /// Whether there is text, found without reading it: whether to offer Paste.
-bool hasText();
-/// Puts text on it in place of all that was there. False when another app keeps it to itself; `GetLastError` says more.
-bool copy(std::string_view text);
+inline bool hasText() { return VeinBoardHasText(); }
 
-/// One thing in several formats. Files go alone: with one, the rest is left out.
-struct Clip {
-    std::string text, html;                                 // a piece of HTML, without the page around it
-    std::string image;                                      // a file of a picture: PNG, JPEG, GIF, WebP, HEIC and others
-    std::vector<std::pair<std::string, std::string>> data;  // bytes by the name of their type, as in `Held::data`
-    std::vector<std::wstring> files;                        // whole paths
-};
-bool copy(const Clip &c);
-
-/// A picture as a file, `kind` its type, such as `public.png`, with its size in pixels.
-struct Picture { uint32_t w = 0, h = 0; std::string kind, bytes; };
-
-/// What is on the clipboard or in a drag. Types have one name on every system: `public.utf8-plain-text`, `public.html`,
-/// `public.rtf`, `public.url`, `public.png`, `public.jpeg`, `com.compuserve.gif`, `public.tiff`, `com.microsoft.bmp` and
-/// `public.file-url` stand for the formats of Windows; any other name is one of an app's own.
+/// What is on the clipboard or in a drag, by the names of types that every system has. It is never made: its address says which.
 class Held {
 public:
-    virtual ~Held() = default;
-    /// By a format of Windows, and its bytes as Windows keeps them.
-    virtual bool has(UINT format) = 0;
-    virtual std::optional<std::string> bytes(UINT format) = 0;
-    virtual std::vector<UINT> formats() = 0;
-
-    bool has(std::string_view kind);
-    std::optional<std::string> data(std::string_view kind);
-    /// As `board::text`, and the piece of HTML that was copied, without the page around it.
-    std::optional<std::string> text();
-    std::optional<std::string> html();
-    std::vector<std::wstring> files();
-    /// Whether there is a picture. One that is only beside files does not count: it is their icon.
-    bool hasPicture();
-    /// Reads the picture, and answers who makes it into a file; null when there is none. What it answers may run on any thread
-    /// that has COM, as `sys::aside` does, once this is gone too: a large one takes a while.
-    std::function<std::optional<Picture>()> picture();
-    std::vector<std::string> kinds();
+    Held() = delete;
+    bool has(std::string_view kind) { return VeinHeldHas(this, kind.data(), kind.size()); }
+    std::optional<std::string> text() { std::string s; return VeinHeldText(this, out(s)) ? std::optional(std::move(s)) : std::nullopt; }
+    std::optional<std::string> data(std::string_view kind) { std::string s; return VeinHeldData(this, kind.data(), kind.size(), out(s)) ? std::optional(std::move(s)) : std::nullopt; }
+    std::vector<std::string> files() {
+        std::vector<std::string> all;
+        std::string s;
+        VeinHeldFiles(this, out(s));
+        for (size_t at = 0, to; at < s.size(); at = to + 1) { to = std::min(s.find('\n', at), s.size()); all.push_back(s.substr(at, to - at)); }
+        return all;
+    }
 };
 /// The clipboard, open for as long as this lives: for no longer than reading takes, for no other app gets in.
-class Now final : public Held {
+class Now {
 public:
-    Now();
-    ~Now() override;
-    Now(const Now &) = delete;
-    Now &operator=(const Now &) = delete;
+    ~Now() { if (on) CloseClipboard(); }
     explicit operator bool() const { return on; }
-    using Held::has;
-    bool has(UINT format) override;
-    std::optional<std::string> bytes(UINT format) override;
-    std::vector<UINT> formats() override;
+    Held *operator->() const { return reinterpret_cast<Held *>(1); } // `NOW` of board.blood
 private:
-    bool on;
+    const bool on = VeinBoardOpen();
 };
-
-/// The format of Windows a type goes by.
-UINT formatOf(std::string_view kind);
-/// A clip as Windows wants it, the best format first.
-std::vector<std::pair<UINT, std::string>> written(const Clip &c);
-/// Bytes as memory to be given away, or null.
-HGLOBAL memory(std::string_view bytes);
-std::optional<std::string> bytesOf(HGLOBAL h);
-/// A picture's file in the formats other apps take. pictures.cpp
-std::vector<std::pair<UINT, std::string>> pictured(const std::string &file);
-/// A file of what `CF_DIB` holds, empty when it is none.
-std::string bmpOf(std::string_view dib);
 
 }

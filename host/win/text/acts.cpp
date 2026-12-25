@@ -72,10 +72,10 @@ std::vector<std::string> pastedFiles() {
     {
         board::Now now;
         if (!now) return all;
-        for (auto &f : now.files()) all.push_back(narrow(f));
-        if (!all.empty() || now.has(CF_UNICODETEXT)) return all;
-        if (auto png = now.data("public.png")) picture = std::move(*png);
-        else for (const char *kind : {"com.microsoft.bmp", "public.tiff", "public.jpeg", "com.compuserve.gif"}) if (auto file = now.data(kind)) { picture = pngOf(*file); if (!picture.empty()) break; }
+        all = now->files();
+        if (!all.empty() || board::hasText()) return all;
+        if (auto png = now->data("public.png")) picture = std::move(*png);
+        else for (const char *kind : {"com.microsoft.bmp", "public.tiff", "public.jpeg", "com.compuserve.gif"}) if (auto file = now->data(kind)) { picture = pngOf(*file); if (!picture.empty()) break; }
     }
     if (picture.empty()) return all;
     wchar_t folder[MAX_PATH + 1], name[40];
