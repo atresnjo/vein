@@ -73,12 +73,12 @@ Every `.cpp` in `host/win/*/` is compiled into the app. A file names the librari
 | `host/win/core/window.cpp` | windows, their title bar, places, full screen, screens, the environment |
 | `host/win/core/pointer.cpp`, `focus.cpp`, `scroll.cpp` | the mouse; focus, keys and shortcuts; scroll views |
 | `host/win/core/app.cpp`, `work.cpp`, `script.cpp` | appearance, languages, the app's life; `Cmds.work`; `VEIN_SCRIPT` and its verbs |
-| `host/win/core/monitor.cpp`, `crash.cpp` | the performance monitor and its panel; what is left of an app that crashed |
+| `host/win/core/monitor.blood`, `crash.cpp` | the performance monitor and its panel; what is left of an app that crashed |
 | `host/win/core/core.h` | what these files share. Other folders use `host.h` alone |
 | `host/win/text/` | `layout.h`: setting a text in its room, measuring and drawing it; text nodes; fonts. `edit.h`: letters, selection, undo and keys of a text that is edited, without a look; `sheet.h`: such a text as it is set, a paragraph at a time; `input.h`: input methods; `field.h`: fields and areas, their menu, who Edit > Copy is for; `select.h`: selecting text nobody types in; `spell.h`: misspelled words |
 | `host/win/overlay/` | `menu.h`: the host's own menus, for every part that opens one; `overlay.h`: what floats above a window; `words.h`: Windows' words for menus and keys |
 | `host/win/system/` | `system.h`: outcomes, file work off the main thread, states and mail, files and their places, one part for each thing that shows; `http.h`: requests, for every part that loads something; `dialogs.h`: the color and font panels, sharing and printing, for controls and menus |
-| `host/win/picture/` | `picture.h`: pictures by where they come from, pixels to files and back, drawing into a picture, symbols. `web.cpp`, `load.cpp`: downloads and what is kept; `decode.cpp`, `svg*.cpp`, `hash.cpp`: files to pixels; `image.cpp`: the component; `symbol*.cpp`: symbols |
+| `host/win/picture/` | `picture.h`: pictures by where they come from, pixels to files and back, drawing into a picture, symbols. `web.cpp`, `load.cpp`: downloads and what is kept; `decode.cpp`, `svg*.cpp`, `hash.blood`: files to pixels; `image.cpp`: the component; `symbol*.cpp`: symbols |
 | `host/win/draw/` | `draw.h`: paths, pens, gradients, recordings of what a node draws, words; `canvas.cpp`, `pictures.cpp`, `glyph.cpp`: canvases; `looks.h`: what decorates a box; `filter.cpp`: filters and backdrops; `hlsl.h`, `shader.h`: the apps' shaders; `effect.h`: shaders over nodes, windows, and what comes and goes; `plot.cpp`: charts; `shade.blood`: the fields of color pickers |
 | `host/win/desktop/` | `desktop.h`: the app among others: one copy, the taskbar, the notification area, the registry, icons |
 | `host/win/drop/` | `clipboard.h`: the clipboard and what a drag carries, in every format; `drag.h`: drops, and dragging out |
@@ -258,7 +258,7 @@ example of what exactly happens.
 
 | | Part | Files | Gallery pages |
 |---|---|---|---|
-| 1 | The core's rest | `core/*`, `host.h`, `core/monitor.cpp`, `core/crash.cpp` | all |
+| 1 | The core's rest | `core/*`, `host.h`, `core/monitor.blood`, `core/crash.cpp` | all |
 | 2 | Text input and selection | `text/*` | text, forms, direction, markdown |
 | 3 | Pictures and symbols | `picture/*` | images, places, press, chips |
 | 4 | Painting: canvas, charts, decorations, shaders | `draw/*` | drawing, charts, effects |
