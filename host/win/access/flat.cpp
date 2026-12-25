@@ -20,6 +20,7 @@ void VeinAccessLooks(access::Type *t, const LetterLooks *how, const char *family
     t->italic = how->italic; t->underlined = how->underlined; t->struck = how->struck; t->bullet = how->bullet; t->misspelled = how->misspelled;
     t->fg = how->fg; t->bg = how->bg;
 }
+void VeinPutUnits(OutWide *o, const wchar_t *text, uint64_t units) { reinterpret_cast<std::wstring *>(o)->assign(text, size_t(units)); }
 plain::Reader VeinAccessPieces(Node *n, uint32_t part) {
     std::string all;
     if (access::Speaks *k = access::speaker(n)) for (const access::Piece &p : k->axPieces(part)) {
