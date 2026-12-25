@@ -576,7 +576,17 @@ void Page::over(Draw &d, Point at, const Chosen &c, D2D1_COLOR_F back, D2D1_COLO
     Holder::to = d.dc; Holder::plain = ink.Get();
     for (const Rect &r : cuts) {
         d.dc->PushAxisAlignedClip(r.d2d(), D2D1_ANTIALIAS_MODE_ALIASED);
+        // What is marked keeps its mark on the selection, half as strong, and its rules in the color of the letters.
+        for (const Span &s : words.spans) if (!clear(s.bg)) {
+            D2D1_COLOR_F mark = vein::color(s.bg);
+            mark.a *= 0.5f;
+            for (Rect m : rects(s.at, s.length)) {
+                m.x += at.x; m.y += at.y;
+                d.dc->FillRoundedRectangle(D2D1::RoundedRect(m.d2d(), s.radius, s.radius), brush(mark));
+            }
+        }
         d.dc->DrawTextLayout({at.x, at.y}, layout.Get(), ink.Get(), D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT);
+        drawRules(d, at, VeinColor{}, &letters);
         d.dc->PopAxisAlignedClip();
     }
     Holder::to = nullptr; Holder::plain = nullptr;
@@ -594,7 +604,7 @@ void Page::color(ID2D1DeviceContext *dc) {
         layout->SetDrawingEffect(b.Get(), {s.at, s.length});
     }
 }
-void Page::drawRules(Draw &d, Point at, VeinColor fg) {
+void Page::drawRules(Draw &d, Point at, VeinColor fg, const D2D1_COLOR_F *all) {
     const auto lines = linesOf(layout.Get());
     auto rule = [&](uint32_t from, uint32_t length, uint32_t kind, bool through, VeinColor ink, float thick, float gap, float size) {
         // The spaces a line breaks at are not underlined.
@@ -611,7 +621,7 @@ void Page::drawRules(Draw &d, Point at, VeinColor fg) {
             float base = 0, top = 0;
             for (auto &l : lines) { base = top + l.baseline; if (r.y + r.h / 2 < top + l.height) break; top += l.height; }
             const float y = at.y + (through ? base - size * 0.27f : base + gap + thick / 2);
-            auto *b = brush(ink);
+            auto *b = all ? brush(*all) : brush(ink);
             d.dc->DrawLine({at.x + r.x, y}, {at.x + r.x + r.w, y}, b, thick, style.Get());
             if (kind == 2) d.dc->DrawLine({at.x + r.x, y + 2 * thick}, {at.x + r.x + r.w, y + 2 * thick}, b, thick);
         }
