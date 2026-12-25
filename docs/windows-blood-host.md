@@ -3,8 +3,8 @@
 `host/win` moves from C++ to Blood, file by file, and the app works after each. This is for whoever moves a file or writes a
 new one. [blood-host.md](blood-host.md) tells the same of the Mac and iOS; what is said there about Blood itself holds here too.
 
-> **Young.** The drop target (`host/win/drop/drop.blood`) works with all of this in Windows, on both processors. WinRT is still to come,
-> and the next files that move will show what is missing. A change is made here in the same commit, and named below.
+> **Young.** The drop target (`host/win/drop/drop.blood`) works with all of this in Windows, on both processors. WinRT builds
+> and has not run yet. The next files that move will show what is missing. A change is made here in the same commit, and named below.
 
 **Changed since the first draft:**
 
@@ -20,8 +20,12 @@ new one. [blood-host.md](blood-host.md) tells the same of the Mac and iOS; what 
   `let r = win.cell(rect)`, then `r.at()`. The dashes of `CreateStrokeStyle` are `.None` or `.Some([…])`. The compiler names each place.
 - What Windows writes to after the call, or reads while something lives, is an address too: `WinHttpReadData` and `WinHttpWriteData`,
   `GetOverlappedResult`, `IWICStream.InitializeFromMemory`. The memory has to be there for as long.
+- The build holds each `@export("Vein…")` against its declaration in C++ (`tools/windows/exports.pl`) and names what differs: a struct by value on
+  one side and its address on the other, a missing argument, another size. By value go `plain::` structs and Windows' own.
 - Two states of the same name (`win.kind`, `win.fixed`, `host.side`) are refused by the build. A lock may have the name of what it guards.
 - `LINE.edit(…)` and `LINE.in_box(…)` change what several threads share. `load` runs before `VeinHookInstead` is asked.
+- `host.apart` is Blood now and ends the host when Windows has no thread for it, as `host.thread` does. `VeinApart` is gone.
+- **WinRT** is there: `win.factory`, `win.activated`, `win.wait`, and `….of(state, { … })` for events and ends. See "WinRT" below.
 - `host.thread` for a loop on a thread of its own; `VeinAppTrap`, `VeinAppTrapMessage` and `VeinAppThreadLeave` for who runs code of the app's.
 - `win.Two64`, for a field that lies where Blood cannot put it: `hwndParent: win.two64(w.raw)`, and `x.hwndParent.whole()`.
 
@@ -34,6 +38,7 @@ new one. [blood-host.md](blood-host.md) tells the same of the Mac and iOS; what 
 | `win/api/list` | the names that are generated |
 | `tools/windows/bind` | writes `win/api` and `host/win/api.blood` from Microsoft's headers and the host's own |
 | `host/win/**/*.blood` | the host's own code, namespace by its path: `host/win/drop/drop.blood` is `host.win.drop.drop` |
+| `host/win/<part>/use/NAME.blood`, `NAME_….blood` | the same, only in apps that name `NAME` in `USES`; what is C++ of it still is `NAME_….cpp` beside |
 | `host/win/blood.blood` | what is the same for all of it: `host.win.All`, `host.later`, `host.work` |
 | `host/win/api.blood` | the host's C++ as Blood sees it: `host.C`, structs. **Generated** from `host/win/host.h` and each `blood.h` |
 | `host/win/blood.h`, `host/win/<part>/blood.h` | what Blood uses of the C++: functions named `Vein…`, written in a `flat.cpp` beside. Each part has its own |
@@ -139,6 +144,44 @@ where you need it longer.
 
 A state is a `Copy` struct that starts as zeros. A `Vec`, a `str` or a `Map` cannot be in it. In their place: `win.Text`,
 `win.List<T>`, `win.Table<T>`, which many can hold; `win.List` and `win.Table` are one list for all who hold it.
+
+## WinRT
+
+Toasts, speech, Hello, sharing and other newer parts of Windows. In C++ that was C++/WinRT; here it is COM as above, with texts as `str`:
+
+```blood
+fn asked() -> bool needs { host.win.All, std.Unsafe } fails { win.Failed } {   // on a thread of the pool
+    let v: win.Own<win.IUserConsentVerifierStatics> = win.factory(win.RuntimeClass_Windows_Security_Credentials_UI_UserConsentVerifier)?
+    defer v.release()
+    let op = win.none<win.IAsyncOperation_UserConsentVerificationResult>()
+    defer op.release()
+    win.check(v.it().RequestVerificationAsync("Open the vault", mut op))?
+    win.wait(op.it())?
+    let result = win.UserConsentVerificationResult_Canceled
+    win.check(op.it().GetResults(mut result))?
+    result == win.UserConsentVerificationResult_Verified
+}
+```
+
+- **What a class does without an object** and what makes one with arguments are interfaces of its factory, `I…Statics` and `I…Factory`:
+  `win.factory(NAME)`. An object of a class that needs nothing: `win.activated(NAME)`. A thread needs no `CoInitializeEx` before.
+- **Interfaces** have their plain name. A class is used by them: `IDataPackage`, and `win.query` for `IDataPackage3`. One that
+  the older half of Windows has too has a longer one: `SpeechRecognition_ISpeechRecognizer`. Which interface a
+  method is on stands in Microsoft's documentation of the class, or in the headers under `winrt` in the SDK.
+- **`IAsyncOperation<StorageFile>`** is `win.IAsyncOperation_StorageFile`, `IVectorView<…>` and the others the same way.
+- **An operation:** `win.wait` on a thread of the pool. On the UI thread `put_Completed`, with an object that is told the end.
+- **An event or an end** is told to an object with a state, made in one line. WinRT calls it on any thread, so it posts what is the UI's:
+
+```blood
+let told = win.ITypedEventHandler_Geolocator_PositionChangedEventArgs.of(Following { at }, { s, _, _ => host.later(s, { s => moved(s) }) })
+defer told.release()
+let token = win.EventRegistrationToken {}
+win.check(locator.it().add_PositionChanged(told.it(), mut token))?          // the token goes into the state, for `remove_PositionChanged`
+```
+
+- **A number where WinRT wants an `IReference<uint32_t>`** is `CreateUInt32` of `IPropertyValueStatics`, with `win.query` for `win.IReference_UINT32`.
+- **What went wrong** in words is `win.reason(hr)`, right after, on the same thread.
+- In an object made in Blood a text comes as a `win.HSTRING`: `win.text_in(h)`. Its owner keeps it.
 
 ## An object that Windows calls
 

@@ -158,7 +158,7 @@ build_windows() {
   # The names and lines for the .pdb change nothing in the program.
   flags="$windows_flags -std=c++20 -O2 -gcodeview -gline-tables-only -fdebug-compilation-dir=. -Wall -Ihost -Ihost/win"
   compile "$objs" host "$flags" host/win/*.cpp $(ls host/win/*/*.cpp | grep -v '/core/dev\.cpp$')
-  parts=""; for u in $USES; do parts="$parts host/win/*/use/$u.cpp"; done
+  parts=""; for u in $USES; do parts="$parts host/win/*/use/$u.cpp host/win/*/use/${u}_*.cpp"; done
   compile "$out/use" host "$flags" $parts
   compile "$out/native" "apps/$app" "$flags" "apps/$app"/native/win/*.cpp
   wait $host_job || die "the host's Blood did not compile"

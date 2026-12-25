@@ -1,0 +1,600 @@
+/// The map as a node: what map.blood says is drawn, loaded, told to the app and read aloud. The user's own place comes from WinRT, by map_here.cpp.
+namespace host.win.media.use.map_view
+
+const NIGHT: win.D2D1_COLOR_F = win.D2D1_COLOR_F { r: 0.1, g: 0.1, b: 0.12, a: 1.0 }
+const WHITE: win.D2D1_COLOR_F = win.D2D1_COLOR_F { r: 1.0, g: 1.0, b: 1.0, a: 1.0 }
+fn rgb(c: u32, a: f32) -> win.D2D1_COLOR_F {
+    win.D2D1_COLOR_F { r: (c >> 16 & 255).to_f32() / 255.0, g: (c >> 8 & 255).to_f32() / 255.0, b: (c & 255).to_f32() / 255.0, a }
+}
+fn faded(c: win.D2D1_COLOR_F, a: f32) -> win.D2D1_COLOR_F { win.D2D1_COLOR_F { a: c.a * a, ..c } }
+
+/// Words that are laid out, none for an empty text, and how large they are.
+@derive(Copy) struct Words { page: win.Strong<win.IDWriteTextLayout>, size: host.Size }
+/// Those of a pin: under it, and the two lines of its callout.
+@derive(Copy) struct Texts { name: Words, title: Words, detail: Words }
+
+/// `said`: the bytes of the pins, as the app sent them. `by`, `link`: who made the map. `texts` has one for each pin, in their order.
+@derive(Copy) struct Map {
+    chart: host.win.code.kept.Kept<fn(host.win.media.use.map.Chart) -> ()>
+    node: host.Ref, kind: u32, said: win.Text
+    night: bool, behind: u32, by: win.Text, link: win.Text
+    letters: f32, texts: win.List<Texts>, credit: Words // for this size of letters, 0 for none
+    way: host.win.motion.clock.Number, ticked: f64, ticket: u64, settling: u64
+    here: u64, looking: u64 // where the user is: the watch, and the timer until there is one
+}
+const MAP: win.Kind<Map> = win.kind("host.win.media.use.map_view.map")
+
+/// What all maps share. The pictures in `tiles` are held by who put them there; `coming` has the loads, by the number of their place.
+@derive(Copy) struct All {
+    tiles: host.win.code.kept.Kept<fn(host.win.media.use.map.Store<win.IUnknown>) -> ()>
+    coming: win.Table<win.Strong<win.IUnknown>>
+    maps: win.List<host.NodeCalls>, later: u64, cleaned: bool
+    read: bool, servers: win.Text // maps.txt
+}
+const ALL: win.Fixed<All> = win.fixed("host.win.media.use.map_view.all")
+
+pub fn load() needs { host.win.All, std.Unsafe } {
+    let tiles = host.win.code.kept.of(host.win.media.use.map.Store.new<win.IUnknown>())
+    ALL.edit({ mut a => a.tiles = tiles })
+    MAP.begin()
+    let t: host.NodeCalls = MAP.face()
+    host.NodeCalls_on.last(t, { me => ended(me) })
+    host.NodeCalls_on.args(t, { me, n, move r => args(me, n, r) })
+    host.NodeCalls_on.gone(t, { me, _ => gone(me) })
+    host.NodeCalls_on.reach(t, { _, _ => 0.0 })
+    host.NodeCalls_on.draw(t, { me, n, d => draw(me, n, d) })
+    host.NodeCalls_on.press(t, { me, n, p => press(me, n, p) })
+    host.NodeCalls_on.drags(t, { me, _, move _ => drags(me) })
+    host.NodeCalls_on.pinch(t, { me, n, phase, move p, wider => pinch(me, n, phase, p, wider) })
+    host.NodeCalls_on.cursor(t, { me, _, move p => cursor(me, p) })
+    host.NodeCalls_on.focusable(t, { me, _ => focusable(me) })
+    host.NodeCalls_on.key(t, { me, n, k => key(me, n, k) })
+    win.like(t, host.plain())
+    let s: host.SpeaksCalls = MAP.face()
+    host.SpeaksCalls_on.axAbout(s, { me, _, part, mut says, texts => about(me, part, mut says, texts) })
+    host.SpeaksCalls_on.axPieces(s, { me, _, part, out => pieces(me, part, out) })
+    host.SpeaksCalls_on.axPlace(s, { me, _, part, mut out => out = place(me, part) })
+    host.SpeaksCalls_on.axPress(s, { me, n, part => pressed(me, n, part) })
+    win.like(s, host.C.VeinPlainSpeaks())
+    MAP.done()
+    host.on_sized("map", { => make() }, { move _, room => host.Size { w: room, h: 280.0 } })
+}
+fn make() -> host.Node needs { host.win.All, std.Unsafe } {
+    let n = host.made(MAP)
+    let (me, chart) = (n.calls(), host.win.code.kept.of(host.win.media.use.map.Chart {}))
+    MAP.edit(me, { mut s => s.chart = chart })
+    ALL.edit({ mut a => a.maps.push(me) })
+    n
+}
+fn gone(me: host.NodeCalls) needs { host.win.All, std.Unsafe } {
+    let s = MAP.state(me)
+    host.stop_frames(s.ticket)
+    host.cancel(s.settling)
+    MAP.edit(me, { mut s => s.ticket = 0; s.settling = 0 })
+    lose_user(me)
+}
+fn ended(me: host.NodeCalls) needs { host.win.All, std.Unsafe } {
+    let maps = ALL.get().maps
+    if maps.find({ m => m == me }) is .Some(i) { maps.remove(i) }
+    MAP.state(me).chart.drop()
+}
+
+// ---- What the app says
+
+fn number(mut r: host.Reader) -> f64 needs { std.Unsafe } {
+    let low = r.u32().to_u64()
+    std.f64.from_bits(r.u32().to_u64() << 32 | low)
+}
+fn args(me: host.NodeCalls, n: host.Node, r: host.Reader) needs { host.win.All, std.Unsafe } {
+    let (a, node, calm) = (r, n.keep(), host.C.VeinReduceMotion())
+    let _ = a.str() // the key, which no command goes to
+    let area = [number(mut a), number(mut a), number(mut a), number(mut a)]
+    let (kind, flags, picked) = (a.u32(), a.u32(), a.u32())
+    let s = MAP.state(me)
+    MAP.edit(me, { mut s => s.node = node; s.kind = kind })
+    if flags & (host.win.media.use.map.M_USER | host.win.media.use.map.M_FOLLOW) != 0 { find_user(me) } else { lose_user(me) }
+    let then = s.chart.edit({ mut m => if s.kind != kind { m.source = .None }; m.told(area, flags, picked, calm) })
+    let said = a.bytes()
+    if said != s.said.bytes() {
+        let (pins, all) = (pins(a), win.kept_bytes(said[..]))
+        s.chart.edit({ mut m => m.pinned(pins) })
+        MAP.edit(me, { mut s => s.said = all; s.letters = 0.0 })
+    }
+    n.redraw()
+    let _ = does(me, n, then)
+    host.C.VeinCtlChanged(n)
+}
+fn pins(r: host.Reader) -> Vec<host.win.media.use.map.Pin> needs { host.win.All, std.Unsafe } {
+    let all: Vec<host.win.media.use.map.Pin> = []
+    let a = r
+    let left = a.u32()
+    while left > 0 && a.at < a.end {
+        let id = a.u32()
+        let (lat, lon) = (number(mut a), number(mut a))
+        let (title, detail) = (a.str(), a.str())
+        all.push(host.win.media.use.map.Pin { id, at: host.win.media.use.map.Spot.at(lat, lon), title, detail, tint: a.color() })
+        left -= 1
+    }
+    all
+}
+
+// ---- What happens to it
+
+/// Lets something happen to the map, which is drawn again when that shows. What it answers is for `does`.
+@inline fn change(me: host.NodeCalls, n: host.Node, f: (mut host.win.media.use.map.Chart) -> host.win.media.use.map.Then) -> host.win.media.use.map.Then needs { host.win.All, std.Unsafe } {
+    let (then, shows) = MAP.state(me).chart.edit({ mut m =>
+        let (at, dirty) = (m.at, m.dirty)
+        let then = f(mut m)
+        (then, m.at != at || m.dirty != dirty)
+    })
+    if shows { n.redraw() }
+    then
+}
+/// Does what follows. It may tell the app, so it comes last. False when it was nothing for the map.
+fn does(me: host.NodeCalls, n: host.Node, then: host.win.media.use.map.Then) -> bool needs { host.win.All, std.Unsafe } {
+    match then {
+        .Pass => return false
+        .Nothing | .Tap => {}
+        .Run => run(me)
+        .Fly => {
+            let way: host.win.motion.clock.Number = host.win.motion.clock.number(0.0)
+            way.go(1.0, host.win.motion.clock.curve(0.3, 0.0, 0.1, 1.0, 0.45, 0.0), host.now())
+            MAP.edit(me, { mut s => s.way = way })
+            run(me)
+        }
+        .Settle(ms) => {
+            let s = MAP.state(me)
+            host.cancel(s.settling)
+            let timer = host.after(ms.to_f64() / 1000.0, s.node, { r => settled(r) })
+            MAP.edit(me, { mut s => s.settling = timer })
+        }
+        .Pick(id) => {
+            n.redraw()
+            host.C.VeinCtlChanged(n)
+            n.emit(host.win.media.media.ON_MAP_PICK, id.to_f32(), [])
+        }
+        .Link => { let _ = open(me) }
+    }
+    true
+}
+fn run(me: host.NodeCalls) needs { host.win.All, std.Unsafe } {
+    let s = MAP.state(me)
+    if s.ticket != 0 { return }
+    let now = host.now()
+    let ticket = host.frames(s.node, { ms, mut r => tick(r, ms) })
+    MAP.edit(me, { mut s => s.ticked = now; s.ticket = ticket })
+}
+fn tick(r: host.Ref, ms: f64) -> bool needs { host.win.All, std.Unsafe } {
+    let n = r.get()
+    if n.empty() { return false }
+    let me = n.calls()
+    let s = MAP.state(me)
+    MAP.edit(me, { mut s => s.ticked = ms })
+    let then = change(me, n, { mut m => m.tick(host.win.media.use.map.seconds(s.ticked, ms), if s.way.moves(ms) { .Some(s.way.at(ms)) } else { .None }) })
+    if then == .Run { return true }
+    MAP.edit(me, { mut s => s.ticket = 0 })
+    let _ = does(me, n, then)
+    false
+}
+fn settled(r: host.Ref) needs { host.win.All, std.Unsafe } {
+    let n = r.get()
+    if n.empty() { return }
+    let me = n.calls()
+    MAP.edit(me, { mut s => s.settling = 0 })
+    let .Some(area) = MAP.state(me).chart.edit({ mut m => m.settled() }) else { return }
+    let b = host.bytes()
+    for one in area { b.u32((one.to_bits() & 0xffff_ffff).to_u32()); b.u32((one.to_bits() >> 32).to_u32()) }
+    n.emit(host.win.media.media.ON_MAP_MOVE, 0.0, b.all())
+}
+/// The page of who made the map. False when there is none or it does not open.
+fn open(me: host.NodeCalls) -> bool needs { host.win.All, std.Unsafe } {
+    let link = MAP.state(me).link
+    !link.empty() && host.C.VeinOpenOutside(host.of(link.get())) == 0
+}
+
+/// How large the words of who made the map are, none when nobody is named.
+fn credit(s: Map) -> Option<host.Size> { if s.by.empty() { .None } else { .Some(s.credit.size) } }
+
+fn press(me: host.NodeCalls, n: host.Node, p: host.Press) -> bool needs { host.win.All, std.Unsafe } {
+    let (s, at, ms, calm) = (MAP.state(me), p.at, host.now(), host.C.VeinReduceMotion())
+    if p.phase == host.P_DOWN { return p.button == 0 && does(me, n, change(me, n, { mut m => m.down(at, ms) })) }
+    if p.phase == host.P_MOVE { return does(me, n, change(me, n, { mut m => m.moved(at, ms) })) }
+    if p.phase == host.P_WHEEL { return does(me, n, change(me, n, { mut m => m.wheel(at, p.wheel[1], calm) })) }
+    if p.phase != host.P_UP && p.phase != host.P_CANCEL { return false }
+    let then = change(me, n, { mut m => m.up(ms, p.phase == host.P_CANCEL, calm) })
+    does(me, n, if then == .Tap { change(me, n, { mut m => m.tap(at, p.clicks, credit(s), calm) }) } else { then })
+}
+fn drags(me: host.NodeCalls) -> u32 needs { host.win.All, std.Unsafe } { if MAP.state(me).chart.read({ m => m.flags & host.win.media.use.map.M_SCROLL != 0 }) { 3 } else { 0 } }
+fn focusable(me: host.NodeCalls) -> bool needs { host.win.All, std.Unsafe } { MAP.state(me).chart.read({ m => m.flags & host.win.media.use.map.M_FREE != 0 }) }
+fn pinch(me: host.NodeCalls, n: host.Node, phase: u32, p: host.Point, wider: f32) -> bool needs { host.win.All, std.Unsafe } {
+    if phase == 0 { return MAP.state(me).chart.read({ m => m.flags & host.win.media.use.map.M_ZOOM != 0 }) }
+    does(me, n, change(me, n, { mut m => if phase == host.P_DOWN { m.pinch(p) } else if phase == host.P_MOVE { m.pinched(p, wider) } else { m.pinch_ends() } }))
+}
+/// A hand over what can be clicked.
+fn cursor(me: host.NodeCalls, p: host.Point) -> u32 needs { host.win.All, std.Unsafe } {
+    let s = MAP.state(me)
+    if s.chart.read({ m => !m.held && ((credit(s) is .Some(words) && m.by_box(words).contains(p)) || m.pin_at(p).is_some()) }) { 1 } else { 0 }
+}
+fn key(me: host.NodeCalls, n: host.Node, k: host.Key) -> bool needs { host.win.All, std.Unsafe } {
+    if !k.down() { return false }
+    let (key, mods, calm) = (k.vk(), k.mods(), host.C.VeinReduceMotion())
+    does(me, n, change(me, n, { mut m => m.key(key, mods, calm) }))
+}
+
+// ---- Where the user is
+
+/// It asks nobody: before the app may know the place it looks now and then whether that changed.
+fn find_user(me: host.NodeCalls) needs { host.win.All, std.Unsafe } {
+    let s = MAP.state(me)
+    if s.here != 0 || s.looking != 0 { return }
+    watch(me)
+    if MAP.state(me).here != 0 { return }
+    let timer = host.every(3.0, s.node, { mut r => look_again(r) })
+    MAP.edit(me, { mut s => s.looking = timer })
+}
+fn look_again(r: host.Ref) needs { host.win.All, std.Unsafe } { let n = r.get(); if !n.empty() { watch(n.calls()) } }
+fn watch(me: host.NodeCalls) needs { host.win.All, std.Unsafe } {
+    if host.win.media.media.privacy("location") != host.win.media.media.ALLOW_GRANTED { return }
+    let s = MAP.state(me)
+    let box = win.boxed(s.node)
+    defer box.release()
+    let here = host.C.VeinMapHere({ lat, lon, unsure, node => found(win.unboxed<host.Ref>(node), lat, lon, unsure) }, box.it())
+    if here == 0 { return }
+    host.cancel(s.looking)
+    MAP.edit(me, { mut s => s.here = here; s.looking = 0 })
+}
+fn lose_user(me: host.NodeCalls) needs { host.win.All, std.Unsafe } {
+    let s = MAP.state(me)
+    host.cancel(s.looking)
+    if s.here != 0 { host.C.VeinMapHereEnd(s.here) }
+    MAP.edit(me, { mut s => s.here = 0; s.looking = 0 })
+}
+fn found(r: host.Ref, lat: f64, lon: f64, unsure: f64) needs { host.win.All, std.Unsafe } {
+    let (n, calm) = (r.get(), host.C.VeinReduceMotion())
+    if n.empty() { return }
+    let me = n.calls()
+    let then = change(me, n, { mut m => m.found(lat, lon, unsure, calm) })
+    n.redraw()
+    let _ = does(me, n, then)
+}
+
+// ---- The pictures
+
+fn server(kind: u32, night: bool) -> host.win.media.use.map.Server needs { host.win.All, std.Unsafe } {
+    if !ALL.get().read {
+        let there = false
+        let text = win.kept(host.C.VeinMediaRead(host.of(host.file("maps.txt")), mut there).rest())
+        ALL.edit({ mut a => a.read = true; a.servers = text })
+    }
+    let s = host.win.media.use.map.Server.of(host.win.media.use.map.lines(ALL.get().servers.get()), kind, night)
+    if kind >= 2 && !s.own { host.not_yet("satellite maps without a server for them in resources/maps.txt") }
+    s
+}
+/// Loads what the maps want now, and gives up what nobody wants any longer.
+fn pump() needs { host.win.All, std.Unsafe } {
+    let a = ALL.get()
+    if !a.cleaned { ALL.edit({ mut a => a.cleaned = true }); host.C.VeinMediaDisk({ _ => clean_all() }, 0) }
+    let wanted: Vec<host.win.media.use.map.Place> = []
+    for i in 0..a.maps.len() {
+        let s = MAP.state(a.maps.get(i))
+        let n = s.node.get()
+        if !n.empty() && !n.window().empty() { for p in s.chart.read({ m => m.wanted() }) { wanted.push(p) } }
+    }
+    let ms = host.now()
+    let plan = a.tiles.edit({ mut t => t.pump(wanted, ms) })
+    for p in plan.stop {
+        if a.coming.get(p.number()) is .Some(l) { host.win.media.media.stop(l.get()) }
+        a.coming.remove(p.number())
+    }
+    for one in plan.gone { win.let_loose(one.raw) }
+    for p in plan.load { fetch(p) }
+    host.cancel(a.later)
+    let later = if plan.again is .Some(wait) { host.after(wait.to_f64() / 1000.0, 0u32, { _ => pump_again() }) } else { 0u64 }
+    ALL.edit({ mut a => a.later = later })
+}
+fn pump_again() needs { host.win.All, std.Unsafe } {
+    ALL.edit({ mut a => a.later = 0 })
+    pump()
+}
+fn fetch(p: host.win.media.use.map.Place) needs { host.win.All, std.Unsafe } {
+    let of = ALL.get().tiles.read({ t => t.servers[p.server.to_u64()].clone() })
+    let load = host.win.media.media.fetch(p.address(of), "${host.cache_folder()}\\${p.file(of)}", 14, p, { p, still, _ => came(p, still) })
+    defer load.release()
+    ALL.edit({ mut a => a.coming.set(p.number(), win.strong(load.it())) })
+}
+fn came(p: host.win.media.use.map.Place, still: win.IUnknown) needs { host.win.All, std.Unsafe } {
+    let (a, ms) = (ALL.get(), host.now())
+    a.coming.remove(p.number())
+    if still.raw == 0 { a.tiles.edit({ mut t => t.came(p, .None, ms) }) } else {
+        let picture = win.IUnknown { raw: looking(still, p.look).give() }
+        a.tiles.edit({ mut t => t.came(p, .Some(picture), ms) })
+        for i in 0..a.maps.len() { let n = MAP.state(a.maps.get(i)).node.get(); if !n.empty() { n.redraw() } }
+    }
+    pump()
+}
+/// A picture in a look, itself when it needs no other.
+fn looking(still: win.IUnknown, look: u32) -> win.Own<win.IUnknown> needs { host.win.All, std.Unsafe } {
+    if look == 0 { return win.own(still) }
+    let ((w, h), pixels) = (host.win.media.media.size_of(still), host.win.media.media.pixels_of(still))
+    host.win.media.use.map.recolor(mut pixels[..], look)
+    host.win.media.media.still(w, h, pixels[..])
+}
+
+/// What nobody looked at for two months goes. On the thread for files.
+fn clean_all() needs { host.win.All, std.Unsafe } { clean("${host.cache_folder()}\\maps") }
+fn clean(folder: str) needs { host.win.All, std.Unsafe } {
+    let (f, now) = (win.WIN32_FIND_DATAW {}, win.FILETIME {})
+    let h = win.FindFirstFileW(host.win.media.media.at("$folder\\*"), mut f)
+    if h == win.INVALID_HANDLE_VALUE { return }
+    win.GetSystemTimeAsFileTime(mut now)
+    loop {
+        let name = win.words(f.cFileName[..])
+        if name != "." && name != ".." && f.dwFileAttributes & win.FILE_ATTRIBUTE_REPARSE_POINT == 0 {
+            let path = "$folder\\$name"
+            if f.dwFileAttributes & win.FILE_ATTRIBUTE_DIRECTORY != 0 {
+                clean(path)
+                let _ = win.RemoveDirectoryW(host.win.media.media.at(path)) // one with something in it stays
+            } else if host.win.media.use.map.stale(host.win.media.media.ticks(now), host.win.media.media.ticks(f.ftLastWriteTime)) { let _ = win.DeleteFileW(host.win.media.media.at(path)) }
+        }
+        if win.FindNextFileW(h, mut f) == 0 { break }
+    }
+    let _ = win.FindClose(h)
+}
+
+// ---- Words
+
+const FORMATS: win.Fixed<win.Table<win.Strong<win.IDWriteTextFormat>>> = win.fixed("host.win.media.use.map_view.formats")
+fn format(size: f32, strong: bool) -> win.IDWriteTextFormat needs { host.win.All, std.Unsafe } {
+    let k = size.to_bits().to_u64() << 1 | (if strong { 1 } else { 0 })
+    if FORMATS.get().get(k) is .Some(f) { return f.get() }
+    let f = win.none<win.IDWriteTextFormat>()
+    defer f.release()
+    let weight = if strong { win.DWRITE_FONT_WEIGHT_SEMI_BOLD } else { win.DWRITE_FONT_WEIGHT_NORMAL }
+    let hr = host.gfx().dwrite.CreateTextFormat(win.w("Segoe UI Variable Text"), win.IDWriteFontCollection { raw: 0 }, weight, win.DWRITE_FONT_STYLE_NORMAL, win.DWRITE_FONT_STRETCH_NORMAL, size, win.w(""), mut f)
+    if hr < 0 { return win.IDWriteTextFormat { raw: 0 } }
+    FORMATS.edit({ mut all => all.set(k, win.strong(f.it())) })
+    f.it()
+}
+/// None for an empty text.
+fn laid(text: str, size: f32, strong: bool, room: f32) -> win.Own<win.IDWriteTextLayout> needs { host.win.All, std.Unsafe } {
+    let l = win.none<win.IDWriteTextLayout>()
+    let how = if text.is_empty() { win.IDWriteTextFormat { raw: 0 } } else { format(size * host.C.VeinTextScale(), strong) }
+    if how.raw == 0 { return l }
+    let w = win.w(text)
+    if host.gfx().dwrite.CreateTextLayout(w.units(), w.len().to_u32(), how, room, 1000.0, mut l) < 0 { return l }
+    // As wide as its words are, and no wider than there is room.
+    let m = win.DWRITE_TEXT_METRICS {}
+    if l.it().GetMetrics(mut m) >= 0 { let _ = l.it().SetMaxWidth(m.widthIncludingTrailingWhitespace.ceil() + 1.0) }
+    l
+}
+/// To put into a state while the layout is held.
+fn words(l: win.IDWriteTextLayout) -> Words needs { host.win.All, std.Unsafe } {
+    let m = win.DWRITE_TEXT_METRICS {}
+    let _ = l.GetMetrics(mut m)
+    Words { page: win.strong(l), size: host.Size { w: m.widthIncludingTrailingWhitespace.ceil(), h: m.height.ceil() } }
+}
+/// Words on a map, with a rim that lifts them off it.
+fn write(dc: win.ID2D1DeviceContext, w: Words, x: f32, y: f32, ink: win.D2D1_COLOR_F, rim: win.D2D1_COLOR_F) needs { host.win.All, std.Unsafe } {
+    if w.page.empty() { return }
+    for (dx, dy) in [(-1.0f32, 0.0f32), (1.0, 0.0), (0.0, -1.0), (0.0, 1.0), (-0.7, -0.7), (0.7, -0.7), (-0.7, 0.7), (0.7, 0.7)] { put(dc, w, x + dx, y + dy, faded(rim, 0.75)) }
+    put(dc, w, x, y, ink)
+}
+fn put(dc: win.ID2D1DeviceContext, w: Words, x: f32, y: f32, ink: win.D2D1_COLOR_F) needs { host.win.All, std.Unsafe } {
+    if !w.page.empty() { dc.DrawTextLayout(win.D2D1_POINT_2F { x, y }, w.page.get(), host.brush(ink), win.D2D1_DRAW_TEXT_OPTIONS_NONE) }
+}
+
+// ---- How it looks
+
+/// What depends on the kind, the light or dark look and the size of letters.
+fn look(me: host.NodeCalls) needs { host.win.All, std.Unsafe } {
+    let (s, night, letters) = (MAP.state(me), host.C.VeinDark(), host.C.VeinTextScale())
+    if s.night != night || s.chart.read({ m => m.source is .None }) {
+        let of = server(s.kind, night)
+        let source = host.win.media.use.map.Source { server: ALL.get().tiles.edit({ mut t => t.server(of.address) }), look: of.look(s.kind, night), most: of.most }
+        s.chart.edit({ mut m => m.source = .Some(source); m.dirty = true })
+        let (behind, by, link) = (of.behind(s.kind, night), win.kept(of.by), win.kept(of.link))
+        MAP.edit(me, { mut s => s.night = night; s.behind = behind; s.by = by; s.link = link; s.letters = 0.0 })
+    }
+    let s = MAP.state(me)
+    if s.letters == letters { return }
+    let all: win.List<Texts> = win.List.new()
+    for (title, detail) in s.chart.read({ m => [(p.title.clone(), p.detail.clone()) for p in m.pins] }) {
+        let (name, head, more) = (laid(title, 11.0, true, 140.0), laid(title, 13.0, true, 240.0), laid(detail, 12.0, false, 240.0))
+        let _ = name.it().SetTextAlignment(win.DWRITE_TEXT_ALIGNMENT_CENTER)
+        all.push(Texts { name: words(name.it()), title: words(head.it()), detail: words(more.it()) })
+        name.release()
+        head.release()
+        more.release()
+    }
+    let by = laid(s.by.get(), 10.0, false, 400.0)
+    defer by.release()
+    let credit = words(by.it())
+    MAP.edit(me, { mut s => s.letters = letters; s.texts = all; s.credit = credit })
+}
+
+/// A map that leaves with an animation gets another slot: what goes on by itself goes on with that one.
+fn moved(me: host.NodeCalls, n: host.Node) needs { host.win.All, std.Unsafe } {
+    let (s, node) = (MAP.state(me), n.keep())
+    if s.node == node { return }
+    host.stop_frames(s.ticket)
+    MAP.edit(me, { mut s => s.node = node; s.ticket = 0 })
+    if s.ticket != 0 { run(me) }
+}
+fn draw(me: host.NodeCalls, n: host.Node, d: host.Draw) needs { host.win.All, std.Unsafe } {
+    moved(me, n)
+    let (chart, room, scale, dc) = (MAP.state(me).chart, n.all(), d.scale(), d.dc())
+    let shows = chart.edit({ mut m =>
+        if m.size.w != room.w || m.size.h != room.h { m.sized(host.Size { w: room.w, h: room.h }) }
+        let shows = m.size.w > 0.0 && m.size.h > 0.0
+        if shows && m.scale != scale { m.scale = scale; m.dirty = true }
+        shows
+    })
+    if !shows { return }
+    look(me)
+    // Only what is drawn is loaded.
+    if chart.edit({ mut m => let was = m.dirty; m.dirty = false; was }) { host.soon({ => pump() }) }
+    let s = MAP.state(me)
+    dc.PushAxisAlignedClip(room.d2d(), win.D2D1_ANTIALIAS_MODE_PER_PRIMITIVE)
+    draw_tiles(s, dc, room)
+    draw_user(s, dc)
+    draw_pins(s, dc)
+    if chart.read({ m => m.flags & host.win.media.use.map.M_SCALE != 0 }) { draw_scale(s, dc, room.h - 12.0) }
+    if !s.credit.page.empty() {
+        let r = chart.read({ m => m.by_box(s.credit.size) })
+        dc.FillRectangle(r.d2d(), host.brush(if s.night { faded(NIGHT, 0.7) } else { faded(WHITE, 0.75) }))
+        put(dc, s.credit, r.x + 5.0, r.y + 1.0, ink(s))
+    }
+    dc.PopAxisAlignedClip()
+}
+fn ink(s: Map) -> win.D2D1_COLOR_F { if s.night { WHITE } else { NIGHT } }
+fn rim(s: Map) -> win.D2D1_COLOR_F { if s.night { NIGHT } else { WHITE } }
+fn rect(e: host.win.media.use.map.Edges) -> win.D2D1_RECT_F { win.D2D1_RECT_F { left: e.left, top: e.top, right: e.right, bottom: e.bottom } }
+
+fn draw_tiles(s: Map, dc: win.ID2D1DeviceContext, room: host.Rect) needs { host.win.All, std.Unsafe } {
+    dc.FillRectangle(room.d2d(), host.brush(rgb(s.behind, 1.0)))
+    let ms = host.now()
+    let all: Vec<(win.IUnknown, host.win.media.use.map.Edges, host.win.media.use.map.Part)> = []
+    ALL.get().tiles.edit({ mut t => s.chart.read({ m => m.pictures(mut t, ms, { one, to, part => all.push((win.IUnknown { raw: one.raw }, to, part)) }) }) })
+    let was = dc.GetAntialiasMode()
+    dc.SetAntialiasMode(win.D2D1_ANTIALIAS_MODE_ALIASED)
+    for (one, to, part) in all {
+        let ((w, h), picture) = (host.win.media.media.size_of(one), host.win.media.media.bitmap_of(one, dc))
+        let (at, from) = (win.cell(rect(to)), win.cell(rect(part.of(w, h))))
+        defer at.release()
+        defer from.release()
+        if picture.raw != 0 { dc.DrawBitmap_2(picture, at.at(), 1.0, win.D2D1_INTERPOLATION_MODE_LINEAR, from.at(), 0) }
+    }
+    dc.SetAntialiasMode(was)
+}
+fn dot(dc: win.ID2D1DeviceContext, x: f32, y: f32, r: f32, ink: win.D2D1_COLOR_F) needs { host.win.All, std.Unsafe } {
+    dc.FillEllipse(win.D2D1_ELLIPSE { point: win.D2D1_POINT_2F { x, y }, radiusX: r, radiusY: r }, host.brush(ink))
+}
+fn draw_user(s: Map, dc: win.ID2D1DeviceContext) needs { host.win.All, std.Unsafe } {
+    let there: Option<(host.Point, f32)> = s.chart.read({ m => if m.flags & host.win.media.use.map.M_USER != 0 && m.me is .Some(at) { .Some((m.to_view(at), m.around(at))) } else { .None } })
+    let .Some((p, around)) = there else { return }
+    if around > 14.0 { dot(dc, p.x, p.y, around, rgb(0x0A84FF, 0.15)) }
+    dot(dc, p.x, p.y + 0.5, 11.5, rgb(0, 0.2))
+    dot(dc, p.x, p.y, 11.0, WHITE)
+    dot(dc, p.x, p.y, 7.5, rgb(0x0A84FF, 1.0))
+}
+/// The names below all pins, and the chosen one with its callout above them.
+fn draw_pins(s: Map, dc: win.ID2D1DeviceContext) needs { host.win.All, std.Unsafe } {
+    let texts: Vec<Texts> = [s.texts.get(i) for i in 0..s.texts.len()]
+    let names: Vec<(Words, host.Rect)> = []
+    let pins: Vec<(host.Rect, host.Color)> = []
+    let callout: Option<(Texts, host.Rect)> = .None
+    s.chart.read({ m =>
+        let top = m.chosen()
+        let taken: Vec<host.Rect> = []
+        let i = m.pins.len()
+        while i > 0 {
+            i -= 1
+            let name = texts[i].name
+            if top != .Some(i) && !name.page.empty() && m.name_box(m.pins[i], name.size, mut taken) is .Some(b) { names.push((name, b)) }
+        }
+        for i in 0..m.pins.len() { if top != .Some(i) { pins.push((m.box_of(m.pins[i]), m.pins[i].tint)) } }
+        if top is .Some(i) {
+            let b = m.box_of(m.pins[i])
+            pins.push((b, m.pins[i].tint))
+            if !texts[i].title.page.empty() { callout = .Some((texts[i], m.callout(b, texts[i].title.size, texts[i].detail.size))) }
+        }
+        pins.retain { one => m.sees(one.0) }
+    })
+    for (name, b) in names { write(dc, name, b.x, b.y, ink(s), rim(s)) }
+    for (b, tint) in pins { draw_pin(dc, b, if host.C.VeinArgb(tint) >> 24 == 0 { rgb(if s.night { 0xFF453A } else { 0xFF3B30 }, 1.0) } else { host.color(tint) }) }
+    let .Some((t, r)) = callout else { return }
+    let box = win.D2D1_ROUNDED_RECT { rect: r.d2d(), radiusX: 8.0, radiusY: 8.0 }
+    dc.DrawRoundedRectangle(box, host.brush(rgb(0, 0.18)), 2.0, win.ID2D1StrokeStyle { raw: 0 })
+    dc.FillRoundedRectangle(box, host.brush(if s.night { rgb(0x2C2C2E, 1.0) } else { WHITE }))
+    put(dc, t.title, r.x + 12.0, r.y + 8.0, ink(s))
+    put(dc, t.detail, r.x + 12.0, r.y + 8.0 + t.title.size.h, faded(ink(s), 0.65))
+}
+/// A round head on a point.
+fn draw_pin(dc: win.ID2D1DeviceContext, b: host.Rect, tint: win.D2D1_COLOR_F) needs { host.win.All, std.Unsafe } {
+    let r = b.w / 2.0
+    let (x, y, lean, down) = (b.x + r, b.y + r, r * std.f32.sin(0.6), r * std.f32.cos(0.6))
+    let shape = win.none<win.ID2D1PathGeometry>()
+    defer shape.release()
+    if host.gfx().d2dFactory.CreatePathGeometry(mut shape) < 0 { return }
+    let to = win.none<win.ID2D1GeometrySink>()
+    defer to.release()
+    if shape.it().Open(mut to) < 0 { return }
+    to.it().BeginFigure(win.D2D1_POINT_2F { x, y: b.y + b.h }, win.D2D1_FIGURE_BEGIN_FILLED)
+    to.it().AddLine(win.D2D1_POINT_2F { x: x - lean, y: y + down })
+    to.it().AddArc(win.D2D1_ARC_SEGMENT { point: win.D2D1_POINT_2F { x: x + lean, y: y + down }, size: win.D2D1_SIZE_F { width: r, height: r }, sweepDirection: win.D2D1_SWEEP_DIRECTION_CLOCKWISE, arcSize: win.D2D1_ARC_SIZE_LARGE })
+    to.it().EndFigure(win.D2D1_FIGURE_END_CLOSED)
+    if to.it().Close() < 0 { return }
+    let whole = win.ID2D1Geometry { raw: shape.it().raw }
+    dc.DrawGeometry(whole, host.brush(rgb(0, 0.18)), 2.0, win.ID2D1StrokeStyle { raw: 0 })
+    dc.FillGeometry(whole, host.brush(tint), win.ID2D1Brush { raw: 0 })
+    dot(dc, x, y, r * 0.38, WHITE)
+}
+
+/// 1 where the user measures in miles, 2 elsewhere, 0 until it is asked.
+const MILES: win.Fixed<u32> = win.fixed("host.win.media.use.map_view.miles")
+fn miles() -> bool needs { host.win.All, std.Unsafe } {
+    if MILES.get() == 0 {
+        let v = win.cell(0u32)
+        defer v.release()
+        // Two units of a text have room for the number.
+        let there = win.GetLocaleInfoEx(win.no_text(), win.LOCALE_IMEASURE | win.LOCALE_RETURN_NUMBER, v.at(), 2) != 0
+        MILES.set(if there && v.get() == 1 { 1 } else { 2 })
+    }
+    MILES.get() == 1
+}
+fn draw_scale(s: Map, dc: win.ID2D1DeviceContext, y: f32) needs { host.win.All, std.Unsafe } {
+    let miles = miles()
+    let (text, w) = s.chart.read({ m => m.ruler(miles) })
+    for (c, by) in [(rim(s), 1.5f32), (ink(s), 0.0)] {
+        let b = host.brush(c)
+        dc.FillRectangle(win.D2D1_RECT_F { left: 12.0 - by, top: y - 1.0 - by, right: 12.0 + w + by, bottom: y + 1.0 + by }, b)
+        dc.FillRectangle(win.D2D1_RECT_F { left: 12.0 - by, top: y - 5.0 - by, right: 14.0 + by, bottom: y + 1.0 + by }, b)
+        dc.FillRectangle(win.D2D1_RECT_F { left: 10.0 + w - by, top: y - 5.0 - by, right: 12.0 + w + by, bottom: y + 1.0 + by }, b)
+    }
+    let l = laid(text, 10.0, true, 240.0)
+    defer l.release()
+    let over = words(l.it())
+    write(dc, over, 17.0, y - 5.0 - over.size.h, ink(s), rim(s))
+}
+
+// ---- For who does not see it: a marker each, and who made the map
+
+fn about(me: host.SpeaksCalls, part: u32, mut says: host.Says, texts: host.About) needs { host.win.All, std.Unsafe } {
+    if part == 0 { says.role = host.R_GROUP; return }
+    let s = MAP.state(me)
+    let i = (part - 1).to_u64()
+    let pin: Option<(str, str, bool)> = s.chart.read({ m =>
+        if i < m.pins.len() { let p = m.pins[i]; .Some((p.title.clone(), p.detail.clone(), m.is_picked(p))) } else { .None }
+    })
+    says.presses = true
+    let .Some((title, detail, chosen)) = pin else {
+        says.role = host.R_LINK
+        texts.say(host.ABOUT_NAME, s.by.get())
+        return
+    }
+    says.role = host.R_BUTTON
+    says.selected = chosen
+    texts.say(host.ABOUT_NAME, title)
+    texts.say(host.ABOUT_MORE, detail)
+}
+fn pieces(me: host.SpeaksCalls, part: u32, out: host.OutPieces) needs { host.win.All, std.Unsafe } {
+    if part != 0 { return }
+    let s = MAP.state(me)
+    let n = s.chart.read({ m => m.pins.len() }).to_u32() + (if s.credit.page.empty() { 0 } else { 1 })
+    for i in 1..=n { out.push(i, host.NONE) }
+}
+fn place(me: host.SpeaksCalls, part: u32) -> host.Rect needs { host.win.All, std.Unsafe } {
+    let s = MAP.state(me)
+    s.chart.read({ m =>
+        if part == 0 { host.Rect { x: 0.0, y: 0.0, w: m.size.w, h: m.size.h } }
+        else if part.to_u64() > m.pins.len() { m.by_box(s.credit.size) }
+        else { m.box_of(m.pins[(part - 1).to_u64()]) }
+    })
+}
+fn pressed(me: host.SpeaksCalls, n: host.Node, part: u32) -> bool needs { host.win.All, std.Unsafe } {
+    let map: host.NodeCalls = MAP.as(me)
+    let i = part.to_u64()
+    if i == 0 { return false }
+    if i > MAP.state(me).chart.read({ m => m.pins.len() }) { return open(map) }
+    does(map, n, change(map, n, { mut m => m.choose(m.pins[i - 1].id) }))
+}

@@ -11,7 +11,7 @@ app made with Vein contains the parts it uses, so whoever ships one probably has
 | Rules for plural forms | `i18n/words.blood` | [Unicode CLDR](https://cldr.unicode.org) | Unicode License v3 |
 | HTML's named characters | `base/md_entities.blood` | [WHATWG HTML Standard](https://html.spec.whatwg.org/multipage/named-characters.html) | BSD 3-Clause |
 | Measures of the font STIX Two Math; the font itself is not here, but builds of Windows apps with formulas carry the Mac's copy of it | `base/math_font.blood`, written by `tools/math_font` | [STIX Fonts](https://github.com/stipub/stixfonts) 2.13 | SIL Open Font License 1.1 |
-| The loader of WebView2, in Windows apps that show web pages. It is not in this repository: `tools/windows/setup` fetches it | `host/win/media/use/web.cpp` | [Microsoft.Web.WebView2](https://www.nuget.org/packages/Microsoft.Web.WebView2) 1.0.4443.33 | BSD 3-Clause |
+| The loader of WebView2, in Windows apps that show web pages. It is not in this repository: `tools/windows/setup` fetches it | `host/win/media/use/web.blood` | [Microsoft.Web.WebView2](https://www.nuget.org/packages/Microsoft.Web.WebView2) 1.0.4443.33 | BSD 3-Clause |
 | ThumbHash | `host/shared/image_hash.blood`, `host/win/picture/hash_pixels.blood` | [ThumbHash](https://github.com/evanw/thumbhash) | MIT |
 | BlurHash | `host/shared/image_hash.blood`, `host/win/picture/hash_pixels.blood` | [BlurHash](https://github.com/woltapp/blurhash) | MIT |
 | Paths of symbols Windows has no sign for | `host/win/picture/symbol_paths.cpp` | [Fluent UI System Icons](https://github.com/microsoft/fluentui-system-icons) | MIT |
@@ -37,12 +37,13 @@ They were translated and changed: to Blood, and for the Windows host to C++. The
 `base/diff_patch.blood`, `base/code_edit.blood`, `base/code_text.blood`, `base/languages.blood`, `base/syntax.blood`,
 `base/grid.blood`, `base/color.blood`, `base/pagination.blood`, `base/emoji.blood`, `base/rich_history.blood`,
 `base/rich_step.blood`, `base/rich_schema.blood`, `base/rich_rules.blood`, `host/win/core/window.cpp`, `host/win/core/paint.cpp`, `host/win/core/window.blood`, `host/win/core/paint.blood`,
-`host/win/draw/art.cpp`, `host/win/drop/clipboard.cpp`, `host/win/drop/drop.cpp`, `host/win/system/dialogs_share.cpp`, `host/win/system/notices.cpp`,
+`host/win/draw/art.cpp`, `host/win/drop/clipboard.cpp`, `host/win/drop/drop.blood`, `host/win/system/dialogs_share.cpp`, `host/win/system/notices.cpp`,
 `host/win/desktop/app.cpp`, `host/win/desktop/registry.cpp`, `host/win/desktop/status.cpp`,
 `host/win/desktop/icon.cpp`, `host/win/term/launch.blood`, `host/win/term/process.blood`,
 `host/win/term/process_once.blood`, `host/win/term/process_run.blood`, `host/win/touch/slide.cpp`,
 `host/win/touch/slide.blood`, `host/win/media/use/video.blood`, `host/win/media/use/video_player.blood`,
-`host/win/media/use/video_screen.blood`, `host/win/media/use/web.cpp`, `host/win/media/use/web_files.h`,
+`host/win/media/use/video_screen.blood`, `host/win/media/use/web.blood`, `host/win/media/use/web_going.blood`,
+`host/win/media/use/web_files.blood`, `host/win/media/use/web_input.blood`,
 `host/win/term/launch_win.blood`, `host/win/term/process_pipe.blood`, `host/win/term/process_win.blood`,
 `host/win/update/swap.h`, `host/win/desktop/launch.blood`, `host/win/desktop/registry.blood`, `host/win/desktop/status.blood`,
 `host/win/desktop/hotkey.blood`, `host/win/desktop/icon.blood`, `host/win/system/notices.blood`, `host/win/system/notices_plan.blood`,
