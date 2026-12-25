@@ -86,7 +86,7 @@ Every `.cpp` in `host/win/*/` is compiled into the app. A file names the librari
 | `host/win/motion/` | `motion.h`: curves, springs, a number on its way, exits, scroll views by their id, drags that are followed |
 | `host/win/controls/` | `control.h`: Windows 11's look (colors, shapes, words, glyphs) and the control others are made from, for every part that draws one; `button.h`: buttons, and menus at a control; `flyout.h`: a panel beside a control; `entry.h`: a line that is typed in, inside a control; `fields.h`, `segments.h`: the search field and the segments |
 | `host/win/nav/` | `nav.h`: what pages, tabs and columns share, and the changes of pages another part draws; `stack.cpp`, `tabs.cpp`, `split.cpp`, `toolbar.cpp` |
-| `host/win/term/` | `launch.h`: starting programs that end with the app; `process.cpp`: what they write and read; `term.blood`: what the terminal shows and does, with `rows.blood`, `keys.blood` and `compose.blood`, all without a call to Windows; `term_win.blood`: its node; `rows_win.blood`: how its rows are drawn |
+| `host/win/term/` | `launch.blood`, `launch_win.blood`: what is started and how, in a job that ends with the app; `process_win.blood`: the threads of programs, with `process_run.blood`, which says what each does next, and `process_pipe.blood`; `term.blood`: what the terminal shows and does, with `rows.blood`, `keys.blood` and `compose.blood`, all without a call to Windows; `term_win.blood`: its node; `rows_win.blood`: how its rows are drawn |
 | `host/win/code/` | The code editor: `sheet.h`, its text, rows and places; `laid.cpp`, the letters of a row; `ink.cpp`, drawing; `code.cpp`, the node. `diff.cpp`: selecting in a diff view |
 | `host/win/rich/` | The rich text editor: `story.h`, its text, read paragraph by paragraph and set only where it changed, and where everything in it is; `draw.cpp`, drawing it; `editor.cpp`, the node and its conversation with the document; `hands.cpp`, keys, the pointer, the menu; `board.cpp`, copying, pasting, RTF; `reads.cpp`, assistive technology |
 | `host/win/touch/` | `finger.cpp`: what a finger or a pen is for; `slide.cpp`: scroll views under it; `roll.cpp`: what scrolls itself; `zoom.cpp`, `swipe.cpp`, `lift.cpp`, `refresh.cpp`: two fingers, and what a list does with one. Nothing for other parts: what they need is in `host.h` |
@@ -786,7 +786,10 @@ events 6700 to 6708 and its keys as [the Blood side](windows-blood.md) says.
   the whole app. Only what a service of Windows starts for a program (a scheduled task, an app of the Store) is not in it.
 - **Being asked to end** needs a console on Windows, so a program on pipes gets one nobody sees. Through it come Ctrl+C and Ctrl+Break,
   and its end tells the program to end too. After a quarter of a second the job ends what is left.
-- **`launch.h`** starts any program that way: `launch` with a `Command`, and `open` for pipes that are read and written without waiting.
+- **`launch_win.blood`** starts any program that way: `start` with a `Command`, in a job from `new_job`; `pipe` is for pipes that are read and written
+  without waiting, by `process_pipe.blood`.
+- **A thread waits for one program**, runs Blood, and knows nothing of the main thread but its orders: `Run` (`process_run.blood`) hears what happened and
+  says what to do, without a call to Windows, so it is tested on a Mac.
 - **The terminal's selection is Blood's**, for it goes into lines the host does not have. So it is a `text::Acts`, for menus, and no
   `text::Selectable`: it does not join the selection of the texts around it, on the Mac neither.
 - **Its cells are whole pixels wide**, so the same size may have another number of columns on a screen of another scale.
