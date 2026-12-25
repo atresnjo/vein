@@ -81,7 +81,7 @@ Every `.cpp` in `host/win/*/` is compiled into the app. A file names the librari
 | `host/win/picture/` | `picture.h`: pictures by where they come from, pixels to files and back, drawing into a picture, symbols. `web.cpp`, `load.cpp`: downloads and what is kept; `decode.cpp`, `svg*.cpp`, `hash.blood`: files to pixels; `image.cpp`: the component; `symbol*.cpp`: symbols |
 | `host/win/draw/` | `art.blood`: shapes, pens, gradients, recordings of what a node draws, words, with `draw.h` for C++; `trace.blood`: paths; `canvas.blood`, `glyph.blood`: canvases; `looks.h`: what decorates a box; `filter.cpp`: filters and backdrops; `hlsl.h`, `shader.h`: the apps' shaders; `effect.h`: shaders over nodes, windows, and what comes and goes; `plot.blood`, `plot_marks.blood`: charts; `shade.blood`: the fields of color pickers |
 | `host/win/desktop/` | `desktop.h`: the app among others: one copy, the taskbar, the notification area, the registry, icons |
-| `host/win/drop/` | `clipboard.h`: the clipboard and what a drag carries, in every format; `drag.h`: drops, and dragging out |
+| `host/win/drop/` | `board.blood`: the clipboard and what a drag carries; `formats.blood`: how each format is written; `drop.blood`: drops; `carry.blood`: dragging out; `clipboard.h` and `drag.h` for the C++ that uses them |
 | `host/win/media/` | `media.blood`: media views by their key, addresses, what the user allows, pictures loaded in the background; `sound.blood`: short sounds and the voice; `mobile.blood`: "not supported"; `use/`: web, video, map, camera, recorder, dictation, the place |
 | `host/win/motion/` | `motion.h`: curves, springs, a number on its way (`clock.blood`), scroll views by their id, drags that are followed, for the C++ of other parts; `motion.blood`: the motion of a node, with `moves.blood`, values on their way; `drive.blood`: what a clock, a scroll view or a drag moves, scroll views by their id and the drags that are followed; `blood.h`, `flat.cpp`: what that Blood uses of the C++ beside it |
 | `host/win/controls/` | In Blood: `look.blood` and `paint.blood`, Windows 11's look (colors, shapes, words, glyphs), for every part that draws one; `control.blood`: what all controls do alike; `button.blood`, `menus.blood`: buttons, and menus at a control; `flyout.blood`: a panel beside a control; `entry.blood`: a line that is typed in, inside a control |
@@ -450,17 +450,20 @@ pasted comes as the file it was, or as a PNG when it was a TIFF or a bitmap.
 
 What other parts need to know:
 
-- **Copy and paste**: `board::text`, `copy` and `hasText` of `drop/clipboard.h`, or `board::Now` for other formats. Lines end with
-  "\n" on our side and "\r\n" on the clipboard. Types have the Mac's names (`public.html`, `public.png`); any other name is a
-  format of the app's own. Keep a `Now` no longer than reading takes: no other app gets at the clipboard meanwhile.
-- **Drops** on a node that takes more than files, a text or an editor: `drag::takes` of `drop/drag.h`. It reads what is dragged
-  as it reads the clipboard. A step it answers with `NONE` goes to the node around it.
-- **Dragging out** of one: `drag::carry`, from its `press` once the pointer went a few points. It hears `P_CANCEL` then, and
-  `done` when the drag is over. A node with `focusable()` keeps the presses in it from an outer `View.drag_files`.
+- **Copy and paste**: `pasted()`, `copy_text(…)` and `has_text()` of `host.win.drop.board`, or `reading({ what => … })` for other
+  formats: what the clipboard has is there for as long as that runs, and no other app gets at it meanwhile. `Clip` is what goes
+  onto it. Lines end with "\n" on our side and "\r\n" on the clipboard. Types have the Mac's names (`public.html`,
+  `public.png`); any other name is a format of the app's own.
+- **Drops** on a node that takes more than files, a text or an editor: `host.win.drop.drop.takes(n, …)` with an object that has
+  `TakesCalls`, all four methods of it. It reads what is dragged as it reads the clipboard. A step it answers with 0 goes to the
+  node around it.
+- **Dragging out** of one: `host.win.drop.carry.carry_text(…)`, from its `press` once the pointer went a few points. It hears
+  `P_CANCEL` then, and its `TakesCalls` hears `carried` when the drag is over. A node with `focusable()` keeps the presses in it
+  from an outer `View.drag_files`.
 - Files another app only promises are written into a folder of their own in the temporary one; `Drop` comes once they are there.
 - A window gets its drops with the first node that wants some. Windows of other parts (overlays) need nothing for it but
   `Node::window()`, `hwnd()` and `root()`.
-- **With a finger or a pen** `carry` works the same. Windows begins no drag from their messages, so the mouse goes where the finger
+- **With a finger or a pen** carrying works the same. Windows begins no drag from their messages, so the mouse goes where the finger
   is, presses there and follows it (`SendInput`) until it is lifted.
 
 ### 8. Touch, pen and list gestures
@@ -799,7 +802,7 @@ events 6700 to 6708 and its keys as [the Blood side](windows-blood.md) says.
 - **The terminal's selection is Blood's**, for it goes into lines the host does not have. So it is a `text::Acts`, for menus, and no
   `text::Selectable`: it does not join the selection of the texts around it, on the Mac neither.
 - **Its cells are whole pixels wide**, so the same size may have another number of columns on a screen of another scale.
-- **Files dropped on it** are pasted as paths, unless the app takes files there itself (`drag::wantsFiles`).
+- **Files dropped on it** are pasted as paths, unless the app takes files there itself (`wants_files` of `drop/drop.blood`).
 
 Unlike on the Mac: a program's `Terminate` closes its console for good; `User1` and `User2` do nothing; the shell is not a login shell, which
 Windows does not have.
