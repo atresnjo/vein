@@ -48,9 +48,14 @@ public:
     }
     /// Once it has its slot.
     void takeDrops() {
-        drag::takes(this, {[](Node &n, const drag::Over &o) { return static_cast<FieldNode &>(n).dragged(o); },
-                           [](Node &n) { static_cast<FieldNode &>(n).dropAt(-1); },
-                           [](Node &n, const drag::Over &o) { return static_cast<FieldNode &>(n).dropped(o); }});
+        static struct : Standing<TakesCalls> {
+            static FieldNode &of(Node *n) { return *static_cast<FieldNode *>(n); }
+            uint32_t STDMETHODCALLTYPE over(Node *n, plain::Point at, board::Held *what, uint32_t allowed, uint32_t mods, Node *from) override { return of(n).dragged({at, *what, allowed, mods, from}); }
+            void STDMETHODCALLTYPE left(Node *n) override { of(n).dropAt(-1); }
+            uint32_t STDMETHODCALLTYPE dropped(Node *n, plain::Point at, board::Held *what, uint32_t allowed, uint32_t mods, Node *from) override { return of(n).dropped({at, *what, allowed, mods, from}); }
+            void STDMETHODCALLTYPE carried(Node *n, uint32_t how) override { of(n).carriedOff(how); }
+        } calls;
+        VeinDropTakes(this, &calls);
     }
     ~FieldNode() override { stopBlinking(); vein::cancel(pulling); vein::cancel(checking); stopFrames(gliding); if (caretOf) DestroyCaret(); }
 
@@ -574,9 +579,7 @@ private:
         dropAt(-1);
         if (how == drag::NONE) return how;
         if (hears & HEAR_PASTE) if (auto files = o.what.files(); !files.empty()) {
-            std::vector<std::string> all;
-            for (auto &f : files) all.push_back(narrow(f));
-            tellFiles(all);
+            tellFiles(files);
             return drag::COPY;
         }
         auto s = o.what.text();
@@ -602,16 +605,11 @@ private:
         return how;
     }
     void carryOff() {
-        drag::Carry c;
-        c.what.text = narrow(ed.selected());
-        c.allowed = ed.readOnly ? drag::COPY : drag::COPY | drag::MOVE;
         carried = true;
-        c.done = [me = Ref(this)](uint32_t how) {
-            auto *n = static_cast<FieldNode *>(me.get());
-            if (n && std::exchange(n->carried, false) && how == drag::MOVE && n->ed.replace(n->ed.from(), n->ed.to(), {})) n->edited();
-        };
-        drag::carry(this, std::move(c));
+        const std::string words = narrow(ed.selected());
+        VeinCarryText(this, words.data(), words.size(), ed.readOnly ? drag::COPY : drag::COPY | drag::MOVE);
     }
+    void carriedOff(uint32_t how) { if (std::exchange(carried, false) && how == drag::MOVE && ed.replace(ed.from(), ed.to(), {})) edited(); }
 
     /// The color of its words.
     VeinColor ink() const {

@@ -234,43 +234,38 @@ void closeAll();
 /// Title bars are light or dark as the app is.
 void titleBarsFollow();
 
-// ---- pointer.cpp
+// ---- pointer.blood: below, once `Win` is there
 
-/// A message of the mouse; true when it was one.
-bool pointerMessage(Win &w, UINT msg, WPARAM wp, LPARAM lp, LRESULT &result);
-void cancelPointer(Win *w);
-/// Ends the press `w` holds, if there is one.
-void cancelPressIn(Win &w);
-/// The next press is a first one, however soon it comes.
-void forgetClicks();
-/// Looks again at what is under a pointer that rests, after things moved.
-void repick();
-void pointerGone(Node &n);
-/// What is asked for is what lies under a finger: bars that are thin do not count.
-bool forFingers();
-/// At `p` nothing takes a press, and the window moves with it.
-bool dragsWindow(Win &w, Point p);
-bool acts(Node &n);
 /// Whether a look of its own follows the pointer. node.cpp
 bool hasLooks(const Node &n);
 
-// ---- focus.cpp
+// ---- focus.blood and keys.blood. Those that take a `Win` are written out after it, below.
 
-bool keyMessage(Win &w, UINT msg, WPARAM wp, LPARAM lp, LRESULT &result);
-void focusGone(Node &n);
-void focusCommitted();
+extern "C" {
+bool VeinKeyMessage(Window *w, uint32_t message, WPARAM wp, LPARAM lp, LRESULT *result);
+void VeinFocusGone(Node *n, bool left);
+void VeinFocusCommitted();
+void VeinFocusLeaves(Node *n);
+void VeinSetFocus(Window *w, Node *n, uint32_t how);
+void VeinWindowKeyboard(Window *w, bool on);
+bool VeinTakesRows(Node *n, Window *w);
+void VeinClicked();
+}
+/// A message of the keyboard; true when it was one that is used.
+inline bool keyMessage(Win &w, UINT msg, WPARAM wp, LPARAM lp, LRESULT &result);
+/// `n` hides, or with `left` leaves for good.
+inline void focusGone(Node &n, bool left = false) { VeinFocusGone(&n, left); }
+inline void focusCommitted() { VeinFocusCommitted(); }
 /// `n`, or what it is in, is on its way out: the keyboard goes to where a trap for Tab took it from now, not when that is over.
-void focusLeaves(Node &n);
+inline void focusLeaves(Node &n) { VeinFocusLeaves(&n); }
 /// Gives the keyboard to `n`; null for none.
-void setFocus(Win &w, Node *n, Focused how);
+inline void setFocus(Win &w, Node *n, Focused how);
 /// The window got or lost the keyboard.
-void windowFocus(Win &w, bool on);
+inline void windowFocus(Win &w, bool on);
 /// A press on a row in it gives it the focus: a list that has it for all of its rows.
-bool takesRows(Node &n, Win &w);
-/// Whether the focus was moved by the keyboard last, so that it shows.
-bool focusShows();
-void clicked();
-void releaseKeys();
+inline bool takesRows(Node &n, Win &w);
+/// A click: the focus does not show from here on.
+inline void clicked() { VeinClicked(); }
 
 // ---- scroll.blood, through flat_scroll.cpp
 
@@ -302,18 +297,29 @@ inline void forgetColors() { VeinForgetColors(); }
 inline void paperColors(bool on) { VeinPaperColors(on); }
 inline bool onPaper() { return VeinOnPaper(); }
 
-// ---- app.cpp
+// ---- app.blood; host.h's functions for languages are in flat_app.cpp
 
-std::optional<bool> chosenDark();
-void lifeChanged(bool active);
+}
+extern "C" {
+void VeinLifeChanged(bool active);
+void VeinLifeLooks();
+void VeinLifeQuitting();
+void VeinStartApp();
+void VeinExtentsCommitted();
+bool VeinRunsRightToLeft();
+void VeinTellTexts();
+}
+namespace vein {
+inline void lifeChanged(bool active) { VeinLifeChanged(active); }
 /// A window shows, or one went: the app may be in the background now.
-void lifeLooks();
-void lifeQuitting();
-void startApp();
-void extentsCommitted();
-bool runsRightToLeft();
+inline void lifeLooks() { VeinLifeLooks(); }
+inline void lifeQuitting() { VeinLifeQuitting(); }
+/// The ear hears the power and the user's languages from here on.
+inline void startApp() { VeinStartApp(); }
+inline void extentsCommitted() { VeinExtentsCommitted(); }
+inline bool runsRightToLeft() { return VeinRunsRightToLeft(); }
 /// Has Blood read the app's own texts, resources\\locales.bin.
-void tellTexts();
+inline void tellTexts() { VeinTellTexts(); }
 
 /// The curve things that move by themselves follow, 0 to 1.
 float glide(float t);
@@ -402,4 +408,36 @@ public:
 Win *hostWin(Win *w);
 /// The window of a message, null for one that is not ours.
 Win *winOf(HWND h);
+
+// ---- pointer.blood
+
+extern "C" {
+bool VeinPointerMessage(Window *w, uint32_t msg, WPARAM wp, LPARAM lp, LRESULT *result);
+void VeinCancelPointer(Window *w);
+void VeinCancelPressIn(Window *w);
+void VeinRepick();
+void VeinPointerGone(Node *n);
+bool VeinDragsWindow(Window *w, float x, float y);
+bool VeinPointerActs(Node *n);
+}
+/// A message of the mouse; true when it was one.
+inline bool pointerMessage(Win &w, UINT msg, WPARAM wp, LPARAM lp, LRESULT &result) { return VeinPointerMessage(&w, msg, wp, lp, &result); }
+/// Ends the press, as if Windows had taken the pointer. With a window: only one that it holds, and the pointer left it.
+inline void cancelPointer(Win *w) { VeinCancelPointer(w); }
+/// Ends the press `w` holds, if there is one.
+inline void cancelPressIn(Win &w) { VeinCancelPressIn(&w); }
+/// Looks again at what is under a pointer that rests, after things moved.
+inline void repick() { VeinRepick(); }
+inline void pointerGone(Node &n) { VeinPointerGone(&n); }
+/// At `p` nothing takes a press, and the window moves with it.
+inline bool dragsWindow(Win &w, Point p) { return VeinDragsWindow(&w, p.x, p.y); }
+/// Whether a press acts on it: it is there to be met at all.
+inline bool acts(Node &n) { return VeinPointerActs(&n); }
+
+// ---- focus.blood and keys.blood, for a `Win`
+
+inline bool keyMessage(Win &w, UINT msg, WPARAM wp, LPARAM lp, LRESULT &result) { return VeinKeyMessage(&w, msg, wp, lp, &result); }
+inline void setFocus(Win &w, Node *n, Focused how) { VeinSetFocus(&w, n, uint32_t(how)); }
+inline void windowFocus(Win &w, bool on) { VeinWindowKeyboard(&w, on); }
+inline bool takesRows(Node &n, Win &w) { return VeinTakesRows(&n, &w); }
 }
