@@ -3,6 +3,17 @@
 // `Node::setFrame`, and draws. All of it is for the main thread. Times are milliseconds of `now()`.
 #pragma once
 #include "../host.h"
+#include <algorithm>
+
+// motion/clock.blood: the structs below go by their address, with these layouts.
+extern "C" {
+void VeinClockOf(const void *way, double speed, void *clock);
+double VeinClockAt(const void *clock, double secs);
+double VeinShare(const void *way, double secs);
+double VeinNumberAt(const void *number, double ms);
+double VeinNumberSpeed(const void *number, double ms);
+void VeinNumberGo(void *number, double value, const void *way, double ms);
+}
 
 namespace vein::motion {
 
@@ -18,7 +29,13 @@ struct Way {
     /// It takes time at all.
     bool lasts() const { return kind == SPRING ? a > 0 : secs > 0; }
 };
-Way readWay(Reader &r);
+inline Way readWay(Reader &r) {
+    Way w;
+    w.what = r.u32(); w.kind = r.u32();
+    w.a = r.f32(); w.b = r.f32(); w.c = r.f32(); w.d = r.f32();
+    w.secs = r.f32(); w.delay = std::max(r.f32(), 0.f);
+    return w;
+}
 inline Way spring(double secs, double bounce = 0, double delay = 0) { return {ALL, SPRING, secs, bounce, 0, 0, 0, delay}; }
 inline Way curve(double x1, double y1, double x2, double y2, double secs, double delay = 0) { return {ALL, CURVE, x1, y1, x2, y2, secs, delay}; }
 /// Out fast and slowly to rest, as what Windows shows comes in; and what leaves.
@@ -31,12 +48,12 @@ struct Clock {
     double w = 0, z = 0, v = 0;          // angular speed, damping, speed at the start in ways a second
     double a = 0, b = 0, c = 1, d = 1;   // the points of a curve
     double secs = 0;                     // until it rests
-    double at(double secs) const;
+    double at(double secs) const { return VeinClockAt(this, secs); }
 };
 /// `speed` is what it starts with, in ways a second.
-Clock clockOf(const Way &w, double speed = 0);
+inline Clock clockOf(const Way &w, double speed = 0) { Clock k; VeinClockOf(&w, speed, &k); return k; }
 /// The share of `w` that is done `secs` after it was asked for, its delay included.
-double share(const Way &w, double secs);
+inline double share(const Way &w, double secs) { return VeinShare(&w, secs); }
 
 /// A number on its way. Sent elsewhere it goes on from where it is, with the speed it has. Draw `at(now())`, and ask
 /// for frames while `moves(now())`. It does not ask for Reduce Motion: `set` it then.
@@ -44,11 +61,11 @@ class Number {
 public:
     explicit Number(double value = 0) : from(value), to(value) {}
     void set(double value) { from = to = value; on = false; }
-    void go(double value, const Way &way, double ms = now());
-    double at(double ms) const;
+    void go(double value, const Way &way, double ms = now()) { VeinNumberGo(this, value, &way, ms); }
+    double at(double ms) const { return VeinNumberAt(this, ms); }
     double goal() const { return to; }
     /// In units a second.
-    double speed(double ms) const;
+    double speed(double ms) const { return VeinNumberSpeed(this, ms); }
     bool moves(double ms) const { return on && ms < ends(); }
     double ends() const { return on ? began + clock.secs * 1000 : 0; }
 private:
@@ -56,6 +73,7 @@ private:
     bool on = false;
     Clock clock;
 };
+static_assert(sizeof(Way) == 56 && sizeof(Clock) == 72 && sizeof(Number) == 104, "motion/clock.blood reads these by their layout");
 
 /// The exit of `n` by its presence, once Blood removed it: it moves itself, not a picture of it, takes no press, and
 /// hides when it is done. Then `done` is called, once, on a frame; never when it is destroyed before. False when it has
