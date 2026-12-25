@@ -145,7 +145,7 @@ final class VeinNavStack extends ViewGroup implements Vein.Holder, VeinNav.Owner
         finish();
         parting = null;
         top = to;
-        boolean left = was != null && (was.gone || was.getParent() == null);
+        boolean left = was != null && (was.gone || was.getParent() == null || pages.indexOfChild(was) < 0);
         boolean back = left || (was != null && to != null && to.index < was.index);
         for (VeinNavPage p : all) if (p != to && p != was) p.show(false);
         if (to != null) to.show(true);
@@ -247,7 +247,8 @@ final class VeinNavStack extends ViewGroup implements Vein.Holder, VeinNav.Owner
         boolean left = false;
         if (went != null) {
             went.rest();
-            if (went.getParent() == null) { pages.endViewTransition(went); left = true; }
+            // Taken away during its way out: ViewGroup keeps the parent of a view in transition, so ask the children.
+            if (went.getParent() == null || pages.indexOfChild(went) < 0) { pages.endViewTransition(went); left = true; }
             else if (went != top) went.show(false);
         }
         pages.invalidate();
