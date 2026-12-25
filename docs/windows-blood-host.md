@@ -34,6 +34,7 @@ new one. [blood-host.md](blood-host.md) tells the same of the Mac and iOS; what 
 - **WinRT** is there: `win.factory`, `win.activated`, `win.wait`, and `….of(state, { … })` for events and ends. See "WinRT" below.
 - `host.thread` for a loop on a thread of its own; `VeinAppTrap`, `VeinAppTrapMessage`, `VeinAppAgain` and `VeinAppThreadLeave` for who runs code of the app's.
   They are Blood now; the name `"vein_app.NAME"` in an `extern service` is a function of the app's runtime.
+- **`crash.cpp` stays C++**, and is the only file that does. See "Why `crash.cpp` stays C++" below.
 - **Memory that is free goes back to Windows when the outermost callback of a thread is over**, no longer after each one that Windows
   calls from inside a call of yours. A loop that runs for long and waits calls `win.give_back()` before the wait: see "Threads".
 - **A thing that others know by its address**, as a node or a window: `win.state_of(box)` and `win.box_of(state)`. See the end of "Interfaces and who owns an object". `List.all` and
@@ -357,6 +358,16 @@ a `let`. Where Windows wants no address in asynchronous use, the argument is a `
   report names it. In a terminal of an administrator, under `HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Image File Execution Options`,
   a key with the program's name (`Gallery.exe`) and two numbers in it: `GlobalFlag` 0x02000000 and `PageHeapFlags` 3. Take the key away after.
 - **C++ exceptions** must not come up through Blood. A C++ function that Blood calls catches its own.
+
+### Why `crash.cpp` stays C++
+
+`host/win/core/crash.cpp` writes the report when the app has crashed. It is the one file of the host that stays C++ for good; everything else
+becomes Blood. Code of Blood's needs a stack, sound memory and its runtime. After a crash any of these may be what broke, or the thread that
+crashed may hold a lock that the runtime waits for. The report would then be lost for the worst crashes, where it is needed most.
+
+So the file stands on its own. It includes `crash.h` and what comes with Windows and C++, never `core.h` or `host.h`, and calls nothing of the
+rest of the host. What a report says of the app it is told at the start, by `VeinCrashReports`. Two ways lead into it from Blood:
+`VeinTrapped`, where a trap ends, and `VeinHalt`, which `win.halt` calls. Whoever adds something to it keeps it that way.
 
 ## The rest of the host, seen from Blood
 
