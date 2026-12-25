@@ -12,4 +12,10 @@ extern "C" void VeinLettersIn(Draw *d, const char *text, uint64_t n, const Rect 
     desk::lettersIn(*d, wide({text, n}), *box, size, *ink);
 }
 
+// notices
+extern "C" void VeinToFront() { desk::toFront(); }
+extern "C" bool VeinShows() { return desk::shows(); }
+extern "C" void VeinOpenedAgain() { desk::openedAgain(); }
+extern "C" bool VeinIconToFile(int32_t side, const char *path, uint64_t n) { return desk::iconToFile(side, wide({path, n})); }
+
 }
