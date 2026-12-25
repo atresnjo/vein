@@ -79,7 +79,7 @@ R
 compile() {
   dir=$1; from=$2; how=$3; shift 3
   mkdir -p "$dir"; : > "$dir/list.$$"; : > "$dir/stale.$$"
-  newest=$(ls -t bin/vein tools/windows/env.sh tools/windows/vein.sh $(find host/win -name "*.h") "$from"/native/win/*.h 2>/dev/null | head -1)
+  newest=$(ls -t bin/vein tools/windows/env.sh tools/windows/vein.sh $(find host/win "$from/native/win" -name "*.h" 2>/dev/null) | head -1) # only what is there: ls may order the rest wrongly beside a missing one
   for f in "$@"; do
     [ -f "$f" ] || continue
     o="$dir/$(echo "${f#"$from"/}" | tr / -).o"
