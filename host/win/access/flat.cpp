@@ -13,6 +13,13 @@ extern "C" {
 
 // ---- access
 
+void VeinAccessLooks(access::Type *t, const LetterLooks *how, const char *family, uint64_t length, const char *link, uint64_t linkLength) {
+    t->family = wide({family, size_t(length)});
+    t->link.assign(link, size_t(linkLength));
+    t->size = how->size; t->weight = how->weight; t->heading = how->heading;
+    t->italic = how->italic; t->underlined = how->underlined; t->struck = how->struck; t->bullet = how->bullet; t->misspelled = how->misspelled;
+    t->fg = how->fg; t->bg = how->bg;
+}
 plain::Reader VeinAccessPieces(Node *n, uint32_t part) {
     std::string all;
     if (access::Speaks *k = access::speaker(n)) for (const access::Piece &p : k->axPieces(part)) {

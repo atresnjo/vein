@@ -1,4 +1,4 @@
-// What the terminal uses of parts that are C++ still, where host/win/blood.h and host/win/code/blood.h have nothing for it.
+// What the terminal uses of parts that are C++ still, where host/win/blood.h has nothing for it.
 #pragma once
 #include "../blood.h"
 

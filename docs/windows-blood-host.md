@@ -539,7 +539,6 @@ changes. Two things go through it: what they call, and what they override.
 | The class has | What to do |
 |---|---|
 | only methods to override: `access::Speaks`, `access::Words` | nothing. The bridge is there |
-| methods to override, and another class that calls them: `text::Typed` and `text::Typing` | the other class becomes thin, as below |
 | both in one: `text::Editor`, `board::Held`, `controls::Control` | as below |
 | no methods, only functions: `text::set` | one line each |
 
@@ -654,12 +653,12 @@ fn letters(n: host.Node) -> u32 needs { host.win.All, std.Unsafe } {
 answers `host.C.VeinWordsMake(calls)`, which is kept in the state and given to `VeinWordsFree` in `gone`: it holds the object, and the two would
 never go. They are freed after what runs now, for whoever has them may still ask. The methods of `WordsCalls` get no node, so the object keeps a `host.Ref` to it.
 
-### `text::Typed`
+### What input methods type in
 
-It has only methods to override, and `text::Typing` calls them. So `TypedCalls` is made of `Typed`, and `Typing` is the class that keeps an `Asked`,
-made from the `Typed &` it is given, and the object of Blood: `VeinTypingMake(&asked)`, `VeinTypingFocus`, `VeinTypingChanged`. A `Shown` or a
-`Composed` crosses as a plain struct with addresses and lengths for its texts, good during the call. A node in Blood that is typed in is
-an object with `TypedCalls`, and uses the Blood of `Typing` itself.
+No C++ is typed in any more. A node that is has an object with `host.TypedTextCalls` besides `host.NodeCalls`, and calls `host.win.text.input`: `made`
+gives it a store for its state, `focus`, `changed`, `placed`, `finish` and `renewed` say what happened, and `close` lets go of it in `last`. The store
+does not hold the object, and the methods get no node: the object keeps a `host.Ref` to it. `shown` answers with `input.show`, and
+`type_` reads the parts of a step with `input.clauses`. `host/win/controls/entry.blood` is the smallest of these.
 
 ### `text::set` and other functions
 
@@ -739,6 +738,6 @@ Blood already keeps its header with thin functions. The order in the last column
 
 - One part has one owner. Another part's file is changed only for a `blood.h` line, and its owner hears of it.
 - A file moves whole or not at all, and the Gallery works after each.
-- Within a part, begin with files that nobody derives from. `text::Typed`, `text::Editor`, `access::Speaks` and `access::Words` are
+- Within a part, begin with files that nobody derives from. `text::Editor`, `access::Speaks` and `access::Words` are
   derived from in other parts: their headers go when the last of those moved.
 - Nothing is kept in both languages for longer than the header needs.
