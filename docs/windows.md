@@ -59,7 +59,7 @@ tools/windows/cc -Ihost/win -fsyntax-only host/win/text/text.cpp    # one file; 
 
 Every `.cpp` in `host/win/*/` is compiled into the app. A file names the libraries it needs
 (`#pragma comment(lib, "d2d1.lib")`), so there is no list to edit. What only some apps use lies in
-`host/win/PART/use/NAME.cpp` and is linked when the app names `NAME` in `USES`.
+`host/win/PART/use/NAME.cpp`, with more of it in `NAME_….cpp`, and is linked when the app names `NAME` in `USES`.
 
 ## Folders
 

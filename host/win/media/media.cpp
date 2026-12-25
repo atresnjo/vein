@@ -36,7 +36,6 @@ Doer::~Doer() {
 
 // ---- Events and answers
 
-double takeDouble(Reader &r) { return std::bit_cast<double>(sys::take64(r)); }
 void putDouble(Bytes &b, double n) { sys::put64(b, std::bit_cast<uint64_t>(n)); }
 
 void tell(Ref node, uint32_t code, float b, std::string body) {

@@ -11,7 +11,7 @@ enum : uint32_t {
     ON_PLAY_LOAD = 3400, ON_PLAY_TIME, ON_PLAY_END, ON_PLAY_WAIT, ON_PLAY_STATE, ON_PLAY_FLOAT, ON_MEDIA_FAIL,
     ON_RECORD_LEVEL = 3410, ON_RECORD_DONE,
     ON_WEB_START = 3420, ON_WEB_LOAD, ON_WEB_STATE, ON_WEB_MESSAGE, ON_WEB_ASK, ON_WEB_GONE, ON_WEB_DOWNLOAD = 5900,
-    ON_MAP_MOVE = 3430, ON_MAP_PICK, ON_CAMERA_CODE = 3440,
+    ON_CAMERA_CODE = 3440,
     ON_LOCATED = 3450, ON_LOCATE_FAIL, ON_MOTION_FAIL = 3471, ON_HEARD_START = 3480, ON_HEARD, ON_HEARD_END,
 };
 /// What `allow.*` answers, as mobile's `Allowed`.
@@ -30,7 +30,6 @@ private:
     std::string kept;
 };
 
-double takeDouble(Reader &r);
 void putDouble(Bytes &b, double n);
 
 /// `emit` for a node from any thread, while it is still there.

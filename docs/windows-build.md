@@ -57,7 +57,8 @@ Gallery/
 ```
 
 - **The host**: every `.cpp` in `host/win` and one folder below is compiled; for apps that name them in `USES` also
-  `host/win/*/use/NAME.cpp`, and the app's own `native/win/*.cpp`. `host` and `host/win` are on the include path. Files
+  `host/win/*/use/NAME.cpp` and `NAME_….cpp`, and the app's own `native/win/*.cpp`. `host` and `host/win` are on the include
+  path. Files
   register themselves with a static constructor, as `VEIN_LOAD` does; the linker keeps those.
 - **What the host has to have**: `wWinMain`, and what Blood calls: `vein_host_measure`, `vein_host_measure_words`,
   `vein_host_measure_base`, `vein_host_measure_native`, `vein_host_stand`, `vein_host_place` and `vein_host_font`, as in
