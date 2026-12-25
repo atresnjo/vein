@@ -383,17 +383,10 @@ bool VeinTell(const char *service, uint64_t length, const uint8_t *args, uint64_
 void VeinFocusNext(Node *from, bool forward);
 void VeinCancelPress();
 void VeinPressTaken();
-bool VeinAskMenu(Node *under);
 POINT VeinPointerAt();
 void VeinCursorChanged(Node *n);
-Node *VeinUnderFinger(Window *w, plain::Point p);
-void VeinHandDown(Window *w, plain::Point p, Node *under, uint32_t hand, uint32_t button, bool waits);
-void VeinHandMoved(Window *w, plain::Point p, bool up);
-void VeinHandDrags();
-bool VeinHandSelects();
 void VeinPenHovers(Window *w, plain::Point p);
 uint32_t VeinDragWays(Node *n, plain::Point at);
-bool VeinHearsHold(const Node *n);
 
 // ---- Scrolling
 
@@ -506,6 +499,8 @@ void VeinWork(void (*f)(uint64_t data), uint64_t data);
 /// the last call into the app on this thread, or 0, and what it said; and that the thread needs none of the app's memory any more.
 int32_t VeinAppTrap();
 plain::Reader VeinAppTrapMessage();
+/// After a trap in code of the app's that is tried out: the app may be called again.
+void VeinAppAgain();
 void VeinAppThreadLeave();
 
 double VeinNow();

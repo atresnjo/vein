@@ -2,14 +2,18 @@
 // in flat_*.cpp beside it.
 #pragma once
 #include "../blood.h"
+#include "crash.h"
 
 namespace vein {
 extern "C" {
 
 // ---- main.blood and time.blood
 
+/// Runs each `VEIN_LOAD`.
+void VeinLoads();
+/// Has the C++ know who the app is.
+void VeinKnowApp();
 /// What the parts of C++ that `run` starts are, in their order.
-void VeinStartCrashReports();
 void VeinStartWindows();
 void VeinOpenMain();
 void VeinStartLoop();
@@ -63,8 +67,6 @@ bool VeinCodeKept();
 
 // ---- use/dev.blood, only with --dev: use/dev.cpp has these
 
-/// The trap that `VeinAppTrap` told of is seen to: the app's code can be called again.
-void VeinAppTrapOver();
 /// Tells the app where it is once more, changed or not.
 void VeinTellWhere();
 

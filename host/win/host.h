@@ -614,8 +614,16 @@ bool scrollBy(Node *n, Point by);
 
 // ---- Registering: call these from a `VEIN_LOAD { ... }` block in your own file
 
-struct Loader { explicit Loader(void (*f)()) { f(); } };
-/// Runs before `main`; registries only, no windows or devices yet. One per file.
+/// Those of all files, in no order.
+struct Loader {
+    explicit Loader(void (*f)()) : load(f) { *last = this; last = &next; }
+    static void run() { for (Loader *l = first; l; l = l->next) l->load(); }
+    void (*load)();
+    Loader *next = nullptr;
+    static inline Loader *first = nullptr, **last = &first;
+};
+/// Runs at the start, when the host's Blood is there, before the `load` of any file in Blood; registries only, no windows or
+/// devices yet. One per file.
 #define VEIN_LOAD static void veinLoad(); static ::vein::Loader veinLoader(veinLoad); static void veinLoad()
 
 /// Facets: `bytes.has()` is false when the node lost it. Called before the node's first frame. One handler per id.
