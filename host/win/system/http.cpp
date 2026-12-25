@@ -1,4 +1,4 @@
-// Requests, on one session of WinHTTP with the user's proxies; the cookies are in cookies.cpp. Certificates are checked as
+// Requests, on one session of WinHTTP with the user's proxies; the cookies are in cookies.blood. Certificates are checked as
 // Windows does it by itself; nothing here changes that.
 #include "http.h"
 #include "network.h"

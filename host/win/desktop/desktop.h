@@ -30,15 +30,20 @@ DWORD regDrop(const std::wstring &key, const wchar_t *name);
 /// Tells Windows how to open the app's links and files, when that changed. Off the main thread.
 void regOpens();
 
-// ---- Its button in the taskbar. taskbar.cpp
+// ---- Its button in the taskbar. taskbar.blood
 
+}
+extern "C" bool VeinInTaskbar();
+extern "C" void VeinTaskbarPolicy(bool shown);
+extern "C" void VeinTaskChosen(const char *task, uint64_t length);
+namespace vein::desk {
 /// Whether its windows have one.
-bool inTaskbar();
-void taskbarPolicy(bool shown);
+inline bool inTaskbar() { return VeinInTaskbar(); }
+inline void taskbarPolicy(bool shown) { VeinTaskbarPolicy(shown); }
 /// An item of its menu that was chosen in a jump list, as `taskOf` wrote it: goes to the app, now or once it describes the menu.
-void taskChosen(const std::string &task);
-/// What comes before it on the command line.
-extern const wchar_t *const TASK;
+inline void taskChosen(const std::string &task) { VeinTaskChosen(task.data(), task.size()); }
+/// What comes before it on the command line: `TASK` of taskbar.blood.
+inline const wchar_t *const TASK = L"--vein-task=";
 
 // ---- Icons. icon.cpp
 
