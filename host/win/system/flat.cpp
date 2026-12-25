@@ -115,9 +115,6 @@ extern "C" uint32_t VeinOwnMessage() { return sys::ownMessage(); }
 
 // settings_win.blood
 extern "C" void VeinDiskReady() { sys::disk(); }
-static sys::Queue &vault() { static auto &q = *new sys::Queue; return q; }
-extern "C" void VeinVault(void (*f)(uint64_t), uint64_t data) { vault().run([=] { f(data); }); }
-extern "C" void VeinVaultReady() { vault(); }
 extern "C" void VeinAside(void (*f)(uint64_t), uint64_t data) { sys::aside([=] { f(data); }); }
 
 // watch_win.blood
