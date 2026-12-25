@@ -130,10 +130,13 @@ extern "C" void VeinOnEar(uint32_t message, bool (*f)(WPARAM, LPARAM, LRESULT *)
 }
 extern "C" uint32_t VeinOwnMessage() { return sys::ownMessage(); }
 
-// settings.blood
+// settings_win.blood
 extern "C" void VeinDiskReady() { sys::disk(); }
 static sys::Queue &vault() { static auto &q = *new sys::Queue; return q; }
 extern "C" void VeinVault(void (*f)(uint64_t), uint64_t data) { vault().run([=] { f(data); }); }
 extern "C" void VeinVaultReady() { vault(); }
 extern "C" void VeinAside(void (*f)(uint64_t), uint64_t data) { sys::aside([=] { f(data); }); }
+
+// watch_win.blood
+extern "C" plain::Reader VeinRealPath(const char *path, uint64_t n) { return lend(narrow(sys::realPath(wide({path, n})))); }
 }

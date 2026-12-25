@@ -39,7 +39,7 @@ void VeinOnEar(uint32_t message, bool (*f)(WPARAM wp, LPARAM lp, LRESULT *result
 /// A message for the ear that no other file has: `sys::ownMessage`.
 uint32_t VeinOwnMessage();
 
-// settings.blood
+// settings_win.blood
 /// Makes the queue of file work, so that the app waits for it at its end before what others keep then.
 void VeinDiskReady();
 /// `f` in the queue of the secrets, one after the other; the app waits for it at its end. `VeinVaultReady` makes the queue,
@@ -48,5 +48,9 @@ void VeinVault(void (*f)(uint64_t data), uint64_t data);
 void VeinVaultReady();
 /// `sys::aside`: on a thread of Windows' pool that may wait long, with COM there.
 void VeinAside(void (*f)(uint64_t data), uint64_t data);
+
+// watch_win.blood
+/// `sys::realPath`: where a file or folder really is, with links followed; `path` itself when there is nothing.
+plain::Reader VeinRealPath(const char *path, uint64_t length);
 }
 }
