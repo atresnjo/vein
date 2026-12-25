@@ -1,0 +1,704 @@
+/// Selecting text that nobody types in, on Windows: in one text, and across the texts of a view (`View.select_together`,
+/// facet 680, and a text view, facet 530), with its keys, the pointer, the menu of a text and the tooltip of a link. There
+/// is one selection in the app, it needs no focus, and it is on the UI thread. across.blood has the rules; this is what the
+/// host does with them, and `Nodes` answers what they ask of the nodes. C++ calls the exports that select.h names, and a
+/// text answers through `host.SelectableCalls`.
+namespace host.win.text.select
+
+// ---- What Blood says of views and texts, kept on the nodes
+
+/// Facets 530 and 680 of a view, and whether the selection of its text view waits to be told.
+@derive(Copy) struct Group { together: host.win.text.across.Together, waiting: bool }
+const GROUP: host.Side<Group> = host.side("host.win.text.select.group")
+const ROW: host.Side<host.win.text.across.Row> = host.side("host.win.text.select.row")
+const TAG: host.Side<host.win.text.across.Tag> = host.side("host.win.text.select.tag")
+
+fn heard(slot: u32, n: host.Node, bytes: host.Reader, facet: u32) needs { host.win.All, std.Unsafe, host.win.text.across.Texts } {
+    if n.empty() { return }
+    let on = bytes.has()
+    let r = bytes
+    let copies = facet == host.win.text.across.FACET_TOGETHER && on && r.u32() == 2
+    let none = GROUP.edit(n, { mut g =>
+        let bit: u32 = 1
+        if facet == host.win.text.across.FACET_ACROSS { if on { g.together.hears = slot } }
+        else { g.together.copies = copies; g.together.whole = slot; bit = 2 }
+        g.together.bits = if on { g.together.bits | bit } else { g.together.bits & ~bit }
+        g.together.bits == 0
+    })
+    if none { GROUP.drop(n) }
+    if none && STATE.get().area == n.id() { with({ mut a => a.clear() }) } else { texts_changed() }
+}
+fn tagged(n: host.Node, bytes: host.Reader) needs { host.win.All, std.Unsafe } {
+    if n.empty() { return }
+    if !bytes.has() { TAG.drop(n); return }
+    let r = bytes
+    let block = r.u32()
+    let start = r.u32()
+    let selectable = r.u32() != 0
+    TAG.set(n, host.win.text.across.Tag { block, start, selectable })
+}
+fn rowed(n: host.Node, bytes: host.Reader) needs { host.win.All, std.Unsafe, host.win.text.across.Texts } {
+    if n.empty() { return }
+    if bytes.has() {
+        let r = bytes
+        let low = r.u32().to_u64()
+        let high = r.u32().to_u64()
+        let row = r.u32().to_i64()
+        ROW.set(n, host.win.text.across.Row { key: low | (high << 32), row })
+    } else { ROW.drop(n) }
+    texts_changed()
+}
+
+// ---- The nodes, as across.blood asks for them
+
+/// A node by its id, which no other node has. The selection keeps those it still needs between calls (`prune`) and finds
+/// them again, or not, by their slots.
+fn node(n: u64) -> host.Node needs { host.win.All, std.Unsafe } {
+    if n == 0 { return host.NONE }
+    let .Some(r) = STATE.get().nodes.get(n) else { return host.NONE }
+    r.get()
+}
+fn name(n: host.Node) -> u64 needs { host.win.All, std.Unsafe } {
+    if n.empty() { return 0 }
+    let id = n.id()
+    let refs = STATE.get().nodes
+    if !refs.has(id) { refs.set(id, n.keep()) }
+    id
+}
+
+fn texts() -> host.SelectableCalls needs { host.win.All } { host.C.VeinAnySelectable() }
+fn selectable(n: host.Node) -> bool needs { host.win.All, std.Unsafe } { !n.empty() && texts().selectable(n) }
+fn said_of(n: host.Node) -> host.win.text.across.Words needs { host.win.All, std.Unsafe } {
+    if n.empty() { return host.win.text.across.Words {} }
+    let r = host.Reader {}
+    texts().said(n, mut r)
+    host.win.text.across.read_words(r.bytes()[..])
+}
+fn mapped(m: win.D2D1_MATRIX_3X2_F, x: f32, y: f32) -> host.Point { host.Point { x: x * m.m11 + y * m.m21 + m.dx, y: x * m.m12 + y * m.m22 + m.dy } }
+fn ours(p: host.Point) -> host.win.text.across.Point { host.win.text.across.Point { x: p.x, y: p.y } }
+fn theirs(p: host.win.text.across.Point) -> host.Point { host.Point { x: p.x, y: p.y } }
+fn rect(r: host.Rect) -> host.win.text.across.Rect { host.win.text.across.Rect { x: r.x, y: r.y, w: r.w, h: r.h } }
+/// Whether a text runs right to left: its first letter with a direction says so.
+fn runs_back(units: [u16]) -> bool needs { host.win.All, std.Unsafe } {
+    if units.len() == 0 { return false }
+    win.lent_units(units, { at => kinds_back(at, units.len()) })
+}
+/// The same for `n` units at an address that is lent for the call.
+fn kinds_back(at: u64, n: u64) -> bool needs { host.win.All, std.Unsafe } {
+    for i in 0..n {
+        let kind: u16 = 0
+        if win.Dll.GetStringTypeW(win.CT_CTYPE2, at + 2 * i, 1, mut kind) == 0 { return false }
+        if kind == host.win.text.style.C2_RIGHTTOLEFT { return true }
+        if kind == host.win.text.style.C2_LEFTTORIGHT { return false }
+    }
+    false
+}
+
+/// What the selection asks of the nodes, answered by the host's.
+pub layer Nodes: host.win.text.across.Texts needs { host.win.All, std.Unsafe } {
+    fn alive(n: u64) -> bool { !node(n).empty() }
+    fn up(n: u64) -> u64 { let v = node(n); if v.empty() { 0 } else { name(v.parent()) } }
+    fn kids(n: u64) -> Vec<u64> {
+        let out: Vec<u64> = []
+        let v = node(n)
+        if !v.empty() { for c in v.children() { if !c.hidden() && !c.leaving() { out.push(name(c)) } } }
+        out
+    }
+    fn together(n: u64) -> host.win.text.across.Together {
+        let v = node(n)
+        if v.empty() { return host.win.text.across.Together {} }
+        if GROUP.find(v) is .Some(g) { g.together } else { host.win.text.across.Together {} }
+    }
+    fn row(n: u64) -> Option<host.win.text.across.Row> { let v = node(n); if v.empty() { .None } else { ROW.find(v) } }
+    fn tag(n: u64) -> Option<host.win.text.across.Tag> { let v = node(n); if v.empty() { .None } else { TAG.find(v) } }
+    fn selectable(n: u64) -> bool { selectable(node(n)) }
+    fn frame(n: u64) -> host.win.text.across.Rect { let v = node(n); if v.empty() { host.win.text.across.Rect {} } else { rect(v.frame()) } }
+    fn box_in(n: u64, r: host.win.text.across.Rect, area: u64) -> host.win.text.across.Rect {
+        let (v, a) = (node(n), node(area))
+        if v.empty() || a.empty() { return host.win.text.across.Rect {} }
+        let m = v.to_window()
+        let p = a.local(mapped(m, r.x, r.y))
+        let q = a.local(mapped(m, r.x + r.w, r.y + r.h))
+        host.win.text.across.Rect { x: std.f32.min(p.x, q.x), y: std.f32.min(p.y, q.y), w: std.f32.abs(q.x - p.x), h: std.f32.abs(q.y - p.y) }
+    }
+    fn local(n: u64, p: host.win.text.across.Point) -> host.win.text.across.Point { let v = node(n); if v.empty() { p } else { ours(v.local(theirs(p))) } }
+    fn in_window(n: u64, p: host.win.text.across.Point) -> host.win.text.across.Point { let v = node(n); if v.empty() { p } else { ours(mapped(v.to_window(), p.x, p.y)) } }
+    fn units(n: u64) -> u32 { let v = node(n); if v.empty() { 0 } else { texts().units(v) } }
+    fn said(n: u64) -> host.win.text.across.Words { said_of(node(n)) }
+    fn runs_back(n: u64) -> bool { runs_back(said_of(node(n)).units[..]) }
+    fn place_at(n: u64, p: host.win.text.across.Point) -> host.win.text.across.Caret {
+        let v = node(n)
+        if v.empty() { return host.win.text.across.Caret {} }
+        let upper = false
+        let at = texts().placeAt(v, theirs(p), mut upper)
+        host.win.text.across.Caret { at, upper }
+    }
+    fn caret_at(n: u64, at: u32, upper: bool) -> host.win.text.across.Rect {
+        let v = node(n)
+        if v.empty() { return host.win.text.across.Rect {} }
+        let r = host.Rect {}
+        texts().caretAt(v, at, upper, mut r)
+        rect(r)
+    }
+    fn line_at(n: u64, at: u32, upper: bool) -> (u32, u32) {
+        let v = node(n)
+        if v.empty() { return (0, 0) }
+        let from: u32 = 0
+        let to: u32 = 0
+        texts().lineAt(v, at, upper, mut from, mut to)
+        (from, to)
+    }
+}
+
+/// Where Left, Right, a word and a paragraph stop in a text's words.
+fn stop_at(n: u64, how: host.win.text.across.Stop, at: u32) -> u32 needs { host.win.All, std.Unsafe } {
+    let w = said_of(node(n))
+    let s = w.units[..]
+    // By ICU, as in what is typed in.
+    match how {
+        .Next => host.win.text.bounds.next_in(s, at, host.win.text.edit.stops(s, at, false))
+        .Prev => host.win.text.bounds.prev_in(s, at, host.win.text.edit.stops(s, at, false))
+        .NextWord => host.win.text.bounds.next_word_in(s, at, host.win.text.edit.stops(s, at, true))
+        .PrevWord => host.win.text.bounds.prev_word_in(s, at, host.win.text.edit.stops(s, at, true))
+        .WordStart => host.win.text.bounds.word_in(s, at, false, host.win.text.edit.stops(s, at, true)).0
+        .WordEnd => host.win.text.bounds.word_in(s, at, false, host.win.text.edit.stops(s, at, true)).1
+        .ParagraphStart => host.win.text.bounds.paragraph(s, at).0
+        .ParagraphEnd => host.win.text.bounds.paragraph(s, at).1
+    }
+}
+
+// ---- The selection, between calls
+
+/// An item with a part selected, kept for when it has scrolled away: its texts as `words_bytes` writes them.
+@derive(Copy) struct Item { place: host.win.text.across.Place, height: f32, texts: win.List<win.Text>, frames: win.List<host.win.text.across.Rect> }
+/// What `Across` has, and the host's of the press that is held: the window it is in, the timer that pulls on what scrolls,
+/// and the views that scroll around its text. And the nodes by their ids.
+@derive(Copy) struct State {
+    area: u64
+    has_from: bool
+    from: host.win.text.across.Spot
+    has_to: bool
+    to: host.win.text.across.Spot
+    whole: bool
+    kept: win.List<Item>
+    shown: win.List<u64>
+    asked: bool
+    goal: f32
+    down: bool
+    moved: bool
+    start: host.win.text.across.Point
+    at: host.win.text.across.Point
+    unit: u32
+    first: host.win.text.across.Spot
+    last: host.win.text.across.Spot
+    window: win.HWND
+    timer: u64
+    scrolls: win.List<host.Ref>
+    nodes: win.Table<host.Ref>
+}
+const STATE: win.Fixed<State> = win.fixed("host.win.text.select.state")
+
+fn take() -> host.win.text.across.Across needs { host.win.All, std.Unsafe } {
+    let s = STATE.get()
+    let a = host.win.text.across.Across {
+        area: s.area
+        from: if s.has_from { .Some(s.from) } else { .None }
+        to: if s.has_to { .Some(s.to) } else { .None }
+        whole: s.whole
+        asked: s.asked
+        goal: s.goal
+        hold: host.win.text.across.Hold { down: s.down, moved: s.moved, start: s.start, at: s.at, unit: s.unit, first: s.first, last: s.last }
+    }
+    for i in 0..s.kept.len() {
+        let k = s.kept.get(i)
+        let item = host.win.text.across.Kept { place: k.place, height: k.height }
+        for j in 0..k.texts.len() { item.texts.push(host.win.text.across.read_words(k.texts.get(j).bytes()[..])) }
+        for j in 0..k.frames.len() { item.frames.push(k.frames.get(j)) }
+        a.kept.push(move item)
+    }
+    for i in 0..s.shown.len() { a.shown.push(s.shown.get(i)) }
+    a
+}
+fn put(a: host.win.text.across.Across) needs { host.win.All, std.Unsafe } {
+    let kept: win.List<Item> = win.List.new()
+    for i in 0..a.kept.len() {
+        let texts: win.List<win.Text> = win.List.new()
+        for j in 0..a.kept[i].texts.len() { texts.push(win.kept_bytes(host.win.text.across.words_bytes(a.kept[i].texts[j])[..])) }
+        let frames: win.List<host.win.text.across.Rect> = win.List.new()
+        for j in 0..a.kept[i].frames.len() { frames.push(a.kept[i].frames[j]) }
+        kept.push(Item { place: a.kept[i].place, height: a.kept[i].height, texts, frames })
+    }
+    let shown: win.List<u64> = win.List.new()
+    for x in a.shown { shown.push(x) }
+    let none = host.win.text.across.Spot {}
+    let (has_from, from) = if a.from is .Some(f) { (true, f) } else { (false, none) }
+    let (has_to, to) = if a.to is .Some(f) { (true, f) } else { (false, none) }
+    let (area, wholly, asked, goal) = (a.area, a.whole, a.asked, a.goal)
+    let h = host.win.text.across.Hold { ..a.hold }
+    STATE.edit({ mut s =>
+        s.area = area
+        s.has_from = has_from
+        s.from = from
+        s.has_to = has_to
+        s.to = to
+        s.whole = wholly
+        s.kept = kept
+        s.shown = shown
+        s.asked = asked
+        s.goal = goal
+        s.down = h.down
+        s.moved = h.moved
+        s.start = h.start
+        s.at = h.at
+        s.unit = h.unit
+        s.first = h.first
+        s.last = h.last
+    })
+}
+/// Does something to the selection, tells the texts what they show now, and forgets the nodes it no longer needs.
+@inline fn with<R>(f: (mut host.win.text.across.Across) -> R) -> R needs { host.win.All, std.Unsafe, host.win.text.across.Texts } {
+    let a = take()
+    let r = f(mut a)
+    let chose = std.mem.take(mut a.chose)
+    put(a)
+    for c in chose { tell(c) }
+    prune()
+    r
+}
+fn tell(c: host.win.text.across.Chose) needs { host.win.All, std.Unsafe, host.win.text.across.Texts } {
+    let n = node(c.node)
+    if n.empty() { return }
+    texts().chosen(n, c.from, c.to)
+    report(host.win.text.across.group_of(c.node))
+}
+fn prune() needs { host.win.All, std.Unsafe } {
+    let s = STATE.get()
+    let keep: Vec<u64> = [0, s.area, s.first.node, s.last.node]
+    if s.has_from { keep.push(s.from.node) }
+    if s.has_to { keep.push(s.to.node) }
+    for i in 0..s.shown.len() { keep.push(s.shown.get(i)) }
+    for k in s.nodes.keys() { if !keep.contains(k) { s.nodes.remove(k) } }
+}
+/// The press is over, or another one begins: its timer, window and views go.
+fn stop() needs { host.win.All, std.Unsafe } {
+    host.cancel(STATE.get().timer)
+    let none = host.win.text.across.Spot {}
+    STATE.edit({ mut s =>
+        s.timer = 0
+        s.down = false
+        s.moved = false
+        s.start = host.win.text.across.Point {}
+        s.at = host.win.text.across.Point {}
+        s.unit = 1
+        s.first = none
+        s.last = none
+        s.window = win.HWND { raw: 0 }
+        s.scrolls = win.List.new()
+    })
+}
+fn area() -> host.Node needs { host.win.All, std.Unsafe } { node(STATE.get().area) }
+
+// ---- What a text view hears
+
+/// Tells a text view what its texts have selected, once the changes of this turn are over, once for each.
+fn report(group: u64) needs { host.win.All, std.Unsafe, host.win.text.across.Texts } {
+    let g = node(group)
+    if g.empty() { return }
+    let .Some(x) = GROUP.find(g) else { return }
+    if x.waiting { return }
+    GROUP.edit(g, { mut x => x.waiting = true })
+    host.later(g.keep(), { r => reported(r) })
+}
+fn reported(r: host.Ref) needs { host.win.All, std.Unsafe, host.win.text.across.Texts } {
+    let g = r.get()
+    if g.empty() { return }
+    let .Some(x) = GROUP.find(g) else { return }
+    GROUP.edit(g, { mut x => x.waiting = false })
+    let told = with({ mut a => a.told(name(g)) })
+    host.emit(x.together.hears, host.win.text.across.ON_SELECT, 0.0, host.win.text.across.told_bytes(STATE.get().down, told[..]))
+}
+
+// ---- For the texts
+
+fn press_text(n: host.Node, p: host.Point, clicks: u32, mods: u32) needs { host.win.All, std.Unsafe, host.win.text.across.Texts } {
+    if n.empty() { return }
+    let w = n.window()
+    if w.empty() || !selectable(n) { return }
+    // The keyboard is with this now. A list or a button that has it keeps it, so that its keys go on.
+    let f = w.focused()
+    if !f.empty() && host.its().focusable(f) { w.focus(host.NONE, host.TOLD) }
+    let timer = STATE.get().timer
+    let shift = mods & host.M_SHIFT != 0
+    let taken = with({ mut a => a.press(name(n), ours(p), clicks, shift, { x, how, at => stop_at(x, how, at) }) })
+    if !taken { return }
+    host.cancel(timer)
+    let scrolls: win.List<host.Ref> = win.List.new()
+    let v = host.C.VeinScrollAround(n)
+    while !v.empty() {
+        scrolls.push(v.keep())
+        let up = v.parent()
+        v = if up.empty() { host.NONE } else { host.C.VeinScrollAround(up) }
+    }
+    let hwnd = w.hwnd()
+    STATE.edit({ mut s => s.timer = 0; s.window = hwnd; s.scrolls = scrolls })
+}
+fn select_text(n: host.Node, from: u32, to: u32) needs { host.win.All, std.Unsafe, host.win.text.across.Texts } {
+    if n.empty() { return }
+    with({ mut a => a.select_text(name(n), from, to) })
+}
+fn texts_changed() needs { host.win.All, std.Unsafe, host.win.text.across.Texts } {
+    let s = STATE.get()
+    if !s.has_from || s.asked { return }
+    STATE.edit({ mut s => s.asked = true })
+    host.after_commit(0u32, { x => again() })
+}
+fn again() needs { host.win.All, std.Unsafe, host.win.text.across.Texts } { with({ mut a => a.again() }) }
+fn clear_selection() needs { host.win.All, std.Unsafe, host.win.text.across.Texts } {
+    if with({ mut a => a.clear_selection() }) {
+        host.cancel(STATE.get().timer)
+        STATE.edit({ mut s => s.timer = 0; s.window = win.HWND { raw: 0 }; s.scrolls = win.List.new() })
+    }
+}
+
+// ---- As an Edit menu has it. The numbers of `text::Act`.
+
+const COPY: u32 = 3
+const SELECT_ALL: u32 = 6
+
+fn can(what: u32) -> bool needs { host.win.All, std.Unsafe, host.win.text.across.Texts } {
+    if what == COPY { with({ mut a => a.can(.Copy) }) } else { what == SELECT_ALL && with({ mut a => a.can(.SelectAll) }) }
+}
+fn act(what: u32) needs { host.win.All, std.Unsafe, host.win.text.across.Texts } {
+    if what == SELECT_ALL { with({ mut a => a.select_all() }); return }
+    if what != COPY { return }
+    // Then the list is asked, and its app copies.
+    match with({ mut a => a.copying() }) {
+        .Nothing => ()
+        .All { slot } => host.emit(slot, host.win.text.across.ON_COPY_ALL, 0.0, [])
+        .Text { text } => { let _ = host.C.VeinBoardCopyText(host.of(text)) }
+    }
+}
+
+// ---- Keys: Shift moves the end that moved last
+
+fn key_of(vk: u32) -> host.win.text.across.Key {
+    if vk == 0x43 { .C } else if vk == win.VK_INSERT { .Insert } else if vk == 0x41 { .A }
+    else if vk == win.VK_LEFT { .Left } else if vk == win.VK_RIGHT { .Right } else if vk == win.VK_UP { .Up } else if vk == win.VK_DOWN { .Down }
+    else if vk == win.VK_HOME { .Home } else if vk == win.VK_END { .End } else { .Other }
+}
+fn act_of(a: host.win.text.across.Act) -> u32 { if a == .Copy { COPY } else { SELECT_ALL } }
+
+fn keyed(w: host.Window, k: host.Key) -> bool needs { host.win.All, std.Unsafe, host.win.text.across.Texts } {
+    if !k.down() { return false }
+    let n = area()
+    let mine = !n.empty() && n.window() == w && STATE.get().has_from
+    let text = if mine { n } else { host.NONE }
+    let key = key_of(k.vk())
+    let any = mine && with({ mut a => a.any() })
+    match host.win.text.across.keyed(key, k.mods(), mine, any, { x => host.C.VeinSelectOtherCan(host.C.VeinSelectOther(w, text), act_of(x)) }) {
+        .No => false
+        .Theirs { act } => { host.C.VeinSelectOtherAct(host.C.VeinSelectOther(w, text), act_of(act)); true }
+        .Copy => { act(COPY); true }
+        .All => { with({ mut a => a.select_all() }); true }
+        .Extend => {
+            let ctrl = k.mods() & host.M_CTRL != 0
+            match with({ mut a => a.extend(key, ctrl, { x, how, at => stop_at(x, how, at) }) }) {
+                .No => false
+                .Moved => true
+                .Show { node: shown, at } => {
+                    let v = node(shown)
+                    if !v.empty() { host.C.VeinShowPart(v, host.Rect { x: at.x, y: at.y, w: at.w, h: at.h }) }
+                    true
+                }
+            }
+        }
+    }
+}
+
+// ---- The pointer
+
+/// Something under a press takes it, which leaves the selection alone: a button that does something with what is selected.
+fn acted(n: host.Node) -> bool needs { host.win.All, std.Unsafe } {
+    let v = n
+    while !v.empty() {
+        let scroll = host.C.VeinIsScroll(v)
+        if scroll || v.paint().flags & (host.F_TAP | host.F_DOUBLE | host.F_DRAG | host.F_PRESS) != 0 { return !scroll }
+        v = v.outward()
+    }
+    false
+}
+fn pointed(w: host.Window, phase: u32, p: host.Point, under: host.Node) needs { host.win.All, std.Unsafe, host.win.text.across.Texts } {
+    if phase == host.P_DOWN {
+        show_link(host.NONE, "")
+        if !STATE.get().has_from { return }
+        if selectable(under) || acted(under) || (!under.empty() && host.its().covers(under, under.local(p))) { return }
+        with({ mut a => a.clear() })
+        return
+    }
+    let s = STATE.get()
+    if !s.down || s.window != w.hwnd() { return }
+    if phase == host.P_MOVE { moves(p); return }
+    // After the text it began in, which asks whether it was dragged.
+    host.soon({ => lifted() })
+    host.cancel(s.timer)
+    STATE.edit({ mut s => s.timer = 0 })
+    if with({ mut a => a.lift() }) {
+        let shown = STATE.get().shown
+        for i in 0..shown.len() { report(host.win.text.across.group_of(shown.get(i))) }
+    }
+}
+fn lifted() needs { host.win.All, std.Unsafe } { if !STATE.get().down { stop() } }
+fn moves(p: host.Point) needs { host.win.All, std.Unsafe, host.win.text.across.Texts } {
+    let dragging = with({ mut a => a.moves(ours(p), { x, how, at => stop_at(x, how, at) }) })
+    if !dragging || STATE.get().timer != 0 { return }
+    let timer = host.every(0.03, 0u32, { s => pull() })
+    STATE.edit({ mut s => s.timer = timer })
+}
+/// The pointer rests outside of what scrolls: it goes on there.
+fn pull() needs { host.win.All, std.Unsafe, host.win.text.across.Texts } {
+    let s = STATE.get()
+    if !s.down || host.window_of(s.window).empty() { stop(); return }
+    for i in 0..s.scrolls.len() {
+        let v = s.scrolls.get(i).get()
+        if v.empty() { continue }
+        let seen = host.C.VeinSeenOf(v)
+        let ways = host.C.VeinScrollWays(v)
+        let by = host.Point {
+            x: if ways & 1 != 0 { host.win.text.across.pull_by(s.at.x, seen.x, seen.w) } else { 0.0 }
+            y: if ways & 2 != 0 { host.win.text.across.pull_by(s.at.y, seen.y, seen.h) } else { 0.0 }
+        }
+        if (by.x != 0.0 || by.y != 0.0) && host.C.VeinScrollBy(v, by) {
+            with({ mut a => a.reach({ x, how, at => stop_at(x, how, at) }) })
+            return
+        }
+    }
+}
+
+// ---- What the core tells
+
+fn focused(w: host.Window) needs { host.win.All, std.Unsafe, host.win.text.across.Texts } {
+    let n = area()
+    if n.empty() { return }
+    // One selection at a time: a field that has the keyboard has its own.
+    let f = w.focused()
+    if w.active() && !f.empty() && (host.its().types(f) || host.C.VeinActs(f)) { with({ mut a => a.clear() }); return }
+    if n.window() != w { return }
+    let shown = STATE.get().shown
+    for i in 0..shown.len() { let v = node(shown.get(i)); if !v.empty() { v.redraw() } }
+}
+fn closing(w: host.Window) needs { host.win.All, std.Unsafe, host.win.text.across.Texts } {
+    if TIP.get().over == w.hwnd() { show_link(host.NONE, "") }
+    let n = area()
+    if !n.empty() && n.window() == w { stop(); with({ mut a => a.clear() }) }
+}
+
+// ---- Links: where one goes, shown after a moment as Windows' tooltip
+
+/// The tooltip, the window it is over, the timer that shows it, and for which link of which text. `ready`: 1 once the common
+/// controls are there, 2 when they cannot be.
+@derive(Copy) struct Tip { window: win.HWND, over: win.HWND, timer: u64, node: host.Ref, link: win.Text, ready: u32 }
+const TIP: win.Fixed<Tip> = win.fixed("host.win.text.select.tip")
+
+fn show_link(n: host.Node, link: str) needs { host.win.All, std.Unsafe } {
+    let tip = TIP.get()
+    if tip.link.get() == link && (link.len() == 0 || tip.node.get() == n) { return }
+    hide_tip()
+    let r = n.keep()
+    let kept = win.kept(link)
+    TIP.edit({ mut t => t.node = r; t.link = kept })
+    if link.len() == 0 { return }
+    let ms = win.cell(400u32)
+    defer ms.release()
+    let _ = win.SystemParametersInfoW(win.SPI_GETMOUSEHOVERTIME, 0, ms.at(), 0)
+    let box = win.boxed(0u32)
+    defer box.release()
+    let timer = host.C.VeinAfter(ms.get(), { b => show_tip() }, box.it())
+    TIP.edit({ mut t => t.timer = timer })
+}
+fn hide_tip() needs { host.win.All, std.Unsafe } {
+    let tip = TIP.get()
+    host.cancel(tip.timer)
+    TIP.edit({ mut t => t.timer = 0; t.window = win.HWND { raw: 0 } })
+    if tip.window.raw != 0 { let _ = win.DestroyWindow(tip.window) }
+}
+fn show_tip() needs { host.win.All, std.Unsafe } {
+    TIP.edit({ mut t => t.timer = 0 })
+    let tip = TIP.get()
+    let n = tip.node.get()
+    if n.empty() { return }
+    let w = n.window()
+    if w.empty() || host.C.VeinScripted() { return }
+    if tip.ready == 0 {
+        let all = win.INITCOMMONCONTROLSEX { dwSize: win.size_INITCOMMONCONTROLSEX, dwICC: win.ICC_WIN95_CLASSES }
+        let ready: u32 = if win.InitCommonControlsEx(all) != 0 { 1 } else { 2 }
+        TIP.edit({ mut t => t.ready = ready })
+    }
+    if TIP.get().ready != 1 { return }
+    let over = w.hwnd()
+    // In the struct, and read by the tooltip when it is added: held until then.
+    let words = win.wide(host.win.text.across.where_to(tip.link.get()))
+    defer words.release()
+    let module = win.GetModuleHandleW(win.no_text())
+    let window = win.CreateWindowExW(win.WS_EX_TOPMOST | win.WS_EX_TRANSPARENT | win.WS_EX_NOACTIVATE, win.w(win.TOOLTIPS_CLASSW), win.no_text(),
+        win.WS_POPUP | win.TTS_NOPREFIX | win.TTS_ALWAYSTIP, 0, 0, 0, 0, over, win.HMENU { raw: 0 }, win.HINSTANCE { raw: module.raw }, 0)
+    TIP.edit({ mut t => t.over = over; t.window = window })
+    if window.raw == 0 { return }
+    if host.C.VeinDark() { let _ = win.SetWindowTheme(window, win.w("DarkMode_Explorer"), win.no_text()) }
+    let tool = win.cell(win.TTTOOLINFOW { cbSize: win.TTTOOLINFOW_V1_SIZE, uFlags: win.TTF_TRACK | win.TTF_ABSOLUTE | win.TTF_TRANSPARENT, hwnd: over, lpszText: words.at() })
+    defer tool.release()
+    let _ = win.SendMessageW(window, win.TTM_ADDTOOLW, 0, tool.at().to_i64())
+    // With a width of its own it breaks the title from the address.
+    let scale = w.scale()
+    let _ = win.SendMessageW(window, win.TTM_SETMAXTIPWIDTH, 0, (600.0 * scale).to_i64())
+    let p = win.POINT {}
+    let _ = win.GetCursorPos(mut p)
+    let _ = win.SendMessageW(window, win.TTM_TRACKPOSITION, 0, lparam(p.x, p.y + (20.0 * scale).to_i32()))
+    let _ = win.SendMessageW(window, win.TTM_TRACKACTIVATE, 1, tool.at().to_i64())
+}
+/// `MAKELPARAM`.
+fn lparam(low: i32, high: i32) -> i64 { (low.to_i64() & 0xffff) | ((high.to_i64() & 0xffff) << 16) }
+fn leave_link(n: host.Node) needs { host.win.All, std.Unsafe } {
+    let tip = TIP.get()
+    if !n.empty() && !tip.link.empty() && tip.node.id == n.id() { show_link(host.NONE, "") }
+}
+
+// ---- The menu of a text: a link's own entries, then Copy and Select All
+
+/// What an entry does when it is chosen: open the link of `node`, copy it, or Copy and Select All of who selects otherwise
+/// (`acts`), else of the selection here.
+@derive(Copy) struct Entry { does: u32, node: host.Ref, link: win.Text, acts: u64 }
+const OPEN_LINK: u32 = 1
+const COPY_LINK: u32 = 2
+const COPIES: u32 = 3
+const SELECTS_ALL: u32 = 4
+/// `menu::LINE`.
+const LINE: u32 = 1
+/// The menu that opens when the right button is up again: its window, where, its entries as `VeinSelectMenu` takes them, and
+/// what each does.
+@derive(Copy) struct Offer { window: win.HWND, at: win.POINT, items: win.Text, entries: win.List<Entry> }
+const OFFER: win.Fixed<Offer> = win.fixed("host.win.text.select.offer")
+
+struct Line { kind: u32 = 0, title: str = "", chord: str = "", off: bool = false, does: u32 = 0, acts: u64 = 0 }
+
+fn text_menu(n: host.Node, p: host.Point, link: str) -> bool needs { host.win.All, std.Unsafe, host.win.text.across.Texts } {
+    if n.empty() { return false }
+    let w = n.window()
+    if w.empty() { return false }
+    let lines: Vec<Line> = []
+    if link.len() > 0 && TAG.on(n) {
+        let speaks = host.C.VeinSpeaksIn()
+        lines.push(Line { title: "arrow.up.right.square|${open_link(speaks)}", does: OPEN_LINK })
+        lines.push(Line { title: "link|${copy_link(speaks)}", does: COPY_LINK })
+    } else {
+        // The app's own menu goes before this one.
+        let v = n
+        while !v.empty() { if v.paint().flags & host.F_MENU != 0 { return false }; v = v.outward() }
+    }
+    if selectable(n) {
+        let own = host.C.VeinSelectOther(w, n)
+        let upper = false
+        let at = texts().placeAt(n, p, mut upper)
+        let on = own != 0 && host.C.VeinSelectOtherCan(own, COPY)
+        let copies = if on { own } else { 0 }
+        if !on { on = with({ mut a => a.covers(name(n), at) }) }
+        if !on {
+            select_text(n, at, at)
+            let f = w.focused()
+            if !f.empty() && host.its().focusable(f) { w.focus(host.NONE, host.TOLD) }
+        }
+        let speaks = host.C.VeinSpeaksIn()
+        let off = if copies != 0 { !host.C.VeinSelectOtherCan(copies, COPY) } else { !can(COPY) }
+        let all: str = host.win.overlay.words.own(.SelectAll, speaks).to_owned()
+        lines.push(Line { kind: LINE })
+        lines.push(Line { title: "doc.on.doc|${host.win.overlay.words.own(.Copy, speaks)}", chord: "cmd+c", off, does: COPIES, acts: copies })
+        lines.push(Line { title: all, chord: "cmd+a", does: SELECTS_ALL, acts: own })
+    }
+    if lines.len() == 0 { return false }
+    let b = host.bytes()
+    b.u32(lines.len().to_u32())
+    let entries: win.List<Entry> = win.List.new()
+    let r = n.keep()
+    let kept = win.kept(link)
+    for x in lines {
+        b.u32(x.kind)
+        b.str(x.title)
+        b.str(x.chord)
+        b.u32(if x.off { 1 } else { 0 })
+        entries.push(Entry { does: x.does, node: r, link: kept, acts: x.acts })
+    }
+    let at = w.screen(mapped(n.to_window(), p.x, p.y))
+    let hwnd = w.hwnd()
+    let items = win.kept_bytes(b.all())
+    OFFER.edit({ mut o => o.window = hwnd; o.at = at; o.items = items; o.entries = entries })
+    true
+}
+fn open_text_menu() needs { host.win.All, std.Unsafe, host.win.text.across.Texts } {
+    let o = OFFER.get()
+    let items = o.items.bytes()
+    // The box holds the entries while the menu is open.
+    let box = win.boxed(o.entries)
+    defer box.release()
+    let empty = win.kept("")
+    OFFER.edit({ mut x => x.window = win.HWND { raw: 0 }; x.items = empty; x.entries = win.List.new() })
+    if items.len() == 0 { return }
+    let w = host.window_of(o.window)
+    if w.empty() { return }
+    host.C.VeinSelectMenu(w, o.at, items[..], { n, data => chosen(n, data) }, box.it())
+}
+fn chosen(n: u32, data: win.IUnknown) needs { host.win.All, std.Unsafe, host.win.text.across.Texts } {
+    let entries = win.unboxed<win.List<Entry>>(data)
+    if n.to_u64() >= entries.len() { return }
+    let e = entries.get(n.to_u64())
+    if e.does == OPEN_LINK { let v = e.node.get(); if !v.empty() { v.emit_text(11, 0.0, e.link.get()) } }
+    else if e.does == COPY_LINK { let _ = host.C.VeinBoardCopyText(host.of(host.win.text.across.goes_to(e.link.get()))) }
+    else if e.does == COPIES { if e.acts != 0 { host.C.VeinSelectOtherAct(e.acts, COPY) } else { act(COPY) } }
+    else if e.does == SELECTS_ALL { if e.acts != 0 { host.C.VeinSelectOtherAct(e.acts, SELECT_ALL) } else { act(SELECT_ALL) } }
+}
+fn open_link(speaks: u32) -> str {
+    match speaks {
+        1 => "リンクを開く", 2 => "打开链接", 3 => "開啟連結", 4 => "링크 열기", 5 => "Link öffnen", 6 => "Ouvrir le lien"
+        7 => "Abrir enlace", 8 => "Abrir link", 9 => "Открыть ссылку", 10 => "Apri link", _ => "Open link"
+    }
+}
+fn copy_link(speaks: u32) -> str {
+    match speaks {
+        1 => "リンクをコピー", 2 => "复制链接", 3 => "複製連結", 4 => "링크 복사", 5 => "Link kopieren", 6 => "Copier le lien"
+        7 => "Copiar enlace", 8 => "Copiar link", 9 => "Скопировать ссылку", 10 => "Copia link", _ => "Copy link"
+    }
+}
+
+// ---- The start
+
+/// Only an export can give `Nodes`, and what is registered here needs it: the closures for C++ get what the function they
+/// are made in has. So `load` has C++ call the export `VeinSelectLoad` (`VeinSelectStart`, flat_select.cpp), and that registers.
+pub fn load() needs { host.win.All, std.Unsafe } { host.C.VeinSelectStart() }
+fn start() needs { host.win.All, std.Unsafe, host.win.text.across.Texts } {
+    STATE.edit({ mut s => s.goal = -1.0; s.unit = 1; s.nodes.set(0, host.Ref { slot: 0, id: 0 }) })
+    host.on_facet(host.win.text.across.FACET_ACROSS, { slot, n, move bytes => heard(slot, n, bytes, host.win.text.across.FACET_ACROSS) })
+    host.on_facet(host.win.text.across.FACET_TOGETHER, { slot, n, move bytes => heard(slot, n, bytes, host.win.text.across.FACET_TOGETHER) })
+    host.on_facet(host.win.text.across.FACET_WORDS, { slot, n, move bytes => tagged(n, bytes) })
+    host.on_facet(host.win.text.across.FACET_ROW, { slot, n, move bytes => rowed(n, bytes) })
+    host.C.VeinHookSelected({ w, k => keyed(w, k) })
+    host.C.VeinHookPointer({ w, phase, move p, under => pointed(w, phase, p, under) })
+    host.C.VeinHookFocused({ w => focused(w) })
+    host.C.VeinHookScrolled({ n => hide_link() })
+    host.C.VeinHookClosing({ w => closing(w) })
+}
+fn hide_link() needs { host.win.All, std.Unsafe } { show_link(host.NONE, "") }
+
+// ---- What C++ calls: select.h and flat_select.cpp
+
+fn text_at(at: u64, length: u64) -> str needs { host.win.All } { std.text.from_utf8_lossy(win.bytes_at(at, length)[..]) }
+
+@export("VeinSelectLoad") pub fn c_load() { provide { std.Unsafe } { provide { host.win.All } { provide { Nodes } { start() } } } }
+@export("VeinPressText") pub fn c_press_text(n: u64, move p: host.Point, clicks: u32, mods: u32) { provide { std.Unsafe } { provide { host.win.All } { provide { Nodes } { press_text(host.Node { raw: n }, p, clicks, mods) } } } }
+@export("VeinSelectPresses") pub fn c_presses_text() -> bool { provide { std.Unsafe } { provide { host.win.All } { STATE.get().down } } }
+@export("VeinDraggedText") pub fn c_dragged_text() -> bool { provide { std.Unsafe } { provide { host.win.All } { STATE.get().moved } } }
+@export("VeinSelectText") pub fn c_select_text(n: u64, from: u32, to: u32) { provide { std.Unsafe } { provide { host.win.All } { provide { Nodes } { select_text(host.Node { raw: n }, from, to) } } } }
+@export("VeinTextMenu") pub fn c_text_menu(n: u64, move p: host.Point, link: u64, length: u64) -> bool { provide { std.Unsafe } { provide { host.win.All } { provide { Nodes } { text_menu(host.Node { raw: n }, p, text_at(link, length)) } } } }
+@export("VeinOpenTextMenu") pub fn c_open_text_menu() { provide { std.Unsafe } { provide { host.win.All } { provide { Nodes } { open_text_menu() } } } }
+@export("VeinTextsChanged") pub fn c_texts_changed() { provide { std.Unsafe } { provide { host.win.All } { provide { Nodes } { texts_changed() } } } }
+@export("VeinSelectClear") pub fn c_clear_selection() { provide { std.Unsafe } { provide { host.win.All } { provide { Nodes } { clear_selection() } } } }
+@export("VeinTellsLinks") pub fn c_tells_links(n: u64) -> bool { provide { std.Unsafe } { provide { host.win.All } { n != 0 && TAG.on(host.Node { raw: n }) } } }
+@export("VeinSelectShowLink") pub fn c_show_link(n: u64, link: u64, length: u64) { provide { std.Unsafe } { provide { host.win.All } { show_link(host.Node { raw: n }, text_at(link, length)) } } }
+@export("VeinLeaveLink") pub fn c_leave_link(n: u64) { provide { std.Unsafe } { provide { host.win.All } { leave_link(host.Node { raw: n }) } } }
