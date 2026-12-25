@@ -1,0 +1,676 @@
+/// Text as UI Automation reads it: the Text pattern of an element with `Words`, and the ranges it gives. A range keeps two
+/// places and finds the words again for each question; units.blood has where its units are and how it moves. In a text
+/// that is edited it moves along when what is before it changes.
+namespace host.win.access
+
+// ---- The words of an element, for one question
+
+/// What units.blood asks of them goes through `calls`, which the caller holds for as long.
+@derive(Copy) struct Text { words: host.Words, calls: host.WordsCalls }
+
+priv fn ask_text(t: Text, q: Ask) -> Answer needs { host.win.All, std.Unsafe } {
+    match q {
+        .Length => Answer { n: t.calls.length() },
+        .Slice { at, len } => Answer { units: slice_units(t.words, at, len) },
+        .Line { at } => {
+            let r = host.Range {}
+            t.calls.line(at, mut r)
+            Answer { span: Span { at: r.at, len: r.length } }
+        },
+        .Look { at } => Answer { span: style_at(t.words, at).span },
+        .Secret => Answer { n: if t.calls.secret() { 1 } else { 0 } },
+    }
+}
+
+/// How words look at a place and how far that goes: `Words::type`.
+struct Styled { span: Span = Span {}, seen: host.AccessType = host.AccessType {}, family: Vec<u16> = [] }
+priv fn style_at(w: host.Words, at: u32) -> Styled needs { host.win.All, std.Unsafe } {
+    let seen = host.AccessType {}
+    let r = host.C.VeinAccessType(w, at, mut seen)
+    let family = win.units_at(r.at, (r.end - r.at) / 2)
+    Styled { span: Span { at: seen.at, len: seen.length }, seen, family }
+}
+
+/// Breaks of letters and words as the languages have them: ICU's iterators, one of each kind, made once.
+@derive(Copy) struct Breaks { words: u64, letters: u64 }
+const BREAKS: win.Fixed<Breaks> = win.fixed("host.win.access.breaks")
+
+/// The `stop` of units.blood: the next break after `i` in `s`, or the one before it; none when there is none. When ICU
+/// fails, the next unit.
+priv fn icu_stop(s: [u16], i: u32, forward: bool, words: bool) -> Option<u32> needs { host.win.All, std.Unsafe } {
+    let step: Option<u32> = if forward { .Some(i + 1) } else if i > 0 { .Some(i - 1) } else { .None }
+    let failed = win.cell(0i32)
+    defer failed.release()
+    let held = BREAKS.get()
+    let b = if words { held.words } else { held.letters }
+    if b == 0 {
+        b = win.ubrk_open(if words { win.UBRK_WORD } else { win.UBRK_CHARACTER }, 0, win.no_text(), 0, failed.at())
+        if failed.get() > 0 { b = 0 }
+        if b == 0 { return step }
+        BREAKS.edit({ mut k => if words { k.words = b } else { k.letters = b } })
+    }
+    win.Dll.ubrk_setText(b, win.Rt.of_units(s), s.len().to_i32(), failed.at())
+    if failed.get() > 0 { return step }
+    let n = if forward { win.ubrk_following(b, i.to_i32()) } else { win.ubrk_preceding(b, i.to_i32()) }
+    if n == win.UBRK_DONE { .None } else { .Some(n.to_u32()) }
+}
+
+// ---- Looks
+
+priv fn is_known_look(id: u32) -> bool {
+    id == win.UIA_FontNameAttributeId || id == win.UIA_FontSizeAttributeId || id == win.UIA_FontWeightAttributeId || id == win.UIA_IsItalicAttributeId
+        || id == win.UIA_UnderlineStyleAttributeId || id == win.UIA_StrikethroughStyleAttributeId || id == win.UIA_ForegroundColorAttributeId
+        || id == win.UIA_BackgroundColorAttributeId || id == win.UIA_StyleIdAttributeId || id == win.UIA_BulletStyleAttributeId
+        || id == win.UIA_IsReadOnlyAttributeId || id == win.UIA_IsHiddenAttributeId || id == win.UIA_AnnotationTypesAttributeId
+}
+/// A color as COLORREF, none where it is clear.
+priv fn colored(c: host.Color) -> win.VARIANT needs { host.win.All, std.Unsafe } {
+    let v = host.C.VeinArgb(c)
+    if v >> 24 == 0 { return win.VARIANT {} }
+    v_int(((v >> 16 & 255) | (v >> 8 & 255) << 8 | (v & 255) << 16).to_i32())
+}
+/// One look of a stretch; empty when nobody knows. `edits` and `off`: the words can be edited, and their element is off.
+priv fn look_value(id: u32, t: Styled, edits: bool, off: bool) -> win.VARIANT needs { host.win.All, std.Unsafe } {
+    let y = t.seen
+    if id == win.UIA_FontNameAttributeId { return if t.family.is_empty() { win.VARIANT {} } else { v_units(t.family[..]) } }
+    // In points of a printer.
+    if id == win.UIA_FontSizeAttributeId { return if y.size > 0.0 { v_real(y.size.to_f64() * 0.75) } else { win.VARIANT {} } }
+    if id == win.UIA_FontWeightAttributeId { return if y.weight != 0 { v_int(y.weight.to_i32()) } else { win.VARIANT {} } }
+    if id == win.UIA_IsItalicAttributeId { return v_bool(y.italic) }
+    if id == win.UIA_UnderlineStyleAttributeId { return v_int(if y.underlined { win.TextDecorationLineStyle_Single } else { win.TextDecorationLineStyle_None }) }
+    if id == win.UIA_StrikethroughStyleAttributeId { return v_int(if y.struck { win.TextDecorationLineStyle_Single } else { win.TextDecorationLineStyle_None }) }
+    if id == win.UIA_ForegroundColorAttributeId { return colored(y.fg) }
+    if id == win.UIA_BackgroundColorAttributeId { return colored(y.bg) }
+    if id == win.UIA_StyleIdAttributeId {
+        let style = if y.heading != 0 { win.StyleId_Heading1 + std.num.min(y.heading, 9) - 1 } else if y.bullet { win.StyleId_BulletedList } else { win.StyleId_Normal }
+        return v_int(style.to_i32())
+    }
+    if id == win.UIA_BulletStyleAttributeId { return v_int(if y.bullet { win.BulletStyle_FilledRoundBullet } else { win.BulletStyle_None }) }
+    if id == win.UIA_IsReadOnlyAttributeId { return v_bool(off || !edits) }
+    if id == win.UIA_IsHiddenAttributeId { return v_bool(false) }
+    if id == win.UIA_AnnotationTypesAttributeId {
+        // Kinds of notes: none, or that it is misspelled.
+        let all = array_of(win.VT_I4, if y.misspelled { 1 } else { 0 })
+        if all == 0 { return win.VARIANT {} }
+        if y.misspelled { win.set_at<u32>(data_of(all), win.AnnotationType_SpellingError) }
+        return win.VARIANT { vt: (win.VT_ARRAY | win.VT_I4).to_u16(), llVal: all.to_i64() }
+    }
+    win.VARIANT {}
+}
+pub fn v_units(units: [u16]) -> win.VARIANT needs { host.win.All, std.Unsafe } {
+    let b = bstr_of(units)
+    win.VARIANT { vt: (if b == 0 { win.VT_EMPTY } else { win.VT_BSTR }).to_u16(), llVal: b.to_i64() }
+}
+/// The last of an array's places.
+priv fn upper_of(array: u64) -> i64 needs { host.win.All, std.Unsafe } {
+    if array == 0 { return -1 }
+    let a = win.get_at<win.SAFEARRAY>(array)
+    a.rgsabound[0].lLbound.to_i64() + a.rgsabound[0].cElements.to_i64() - 1
+}
+priv fn is_mixed(a: win.VARIANT, b: win.VARIANT) -> bool needs { host.win.All, std.Unsafe } {
+    if a.vt != b.vt { return true }
+    let vt = a.vt.to_u32()
+    if vt == win.VT_EMPTY { return false }
+    if vt == win.VT_BOOL { return a.llVal & 0xFFFF != b.llVal & 0xFFFF }
+    if vt == win.VT_I4 { return a.llVal & 0xFFFF_FFFF != b.llVal & 0xFFFF_FFFF }
+    if vt == win.VT_R8 {
+        let d = std.f64.from_bits(a.llVal.to_u64()) - std.f64.from_bits(b.llVal.to_u64())
+        return d > 0.01 || d < -0.01
+    }
+    if vt == win.VT_BSTR { return units_of_bstr(a.llVal.to_u64()) != units_of_bstr(b.llVal.to_u64()) }
+    if vt == (win.VT_ARRAY | win.VT_I4) { return upper_of(a.llVal.to_u64()) != upper_of(b.llVal.to_u64()) }
+    true
+}
+
+// ---- A range
+
+@derive(Copy) struct Ranged { h: Handle, from: u32, to: u32 }
+const RANGE: win.Kind<Ranged> = win.kind("host.win.access.range")
+
+/// The ranges somebody holds of texts that are edited, by node, and each text as it was when their places were right.
+struct Follow { ranges: Vec<u64> = [], text: Vec<u16> = [] }
+struct Follows { all: Map<u64, Follow> = Map.new() }
+@derive(Copy) struct FollowsHeld { kept: host.win.code.kept.Kept<fn(Follows) -> ()> }
+const FOLLOWS: win.Fixed<FollowsHeld> = win.fixed("host.win.access.follows")
+priv fn follows_now() -> host.win.code.kept.Kept<fn(Follows) -> ()> needs { host.win.All, std.Unsafe } {
+    let k = FOLLOWS.get().kept
+    if !k.empty() { return k }
+    let made = host.win.code.kept.of(Follows {})
+    FOLLOWS.set(FollowsHeld { kept: made })
+    made
+}
+
+/// A range of the words of an element, which follows them when they are edited.
+pub fn range_of(h: Handle, from: u32, to: u32) -> win.Own<win.ITextRangeProvider2> needs { host.win.All, std.Unsafe } {
+    let o: win.Own<win.ITextRangeProvider2> = RANGE.make()
+    RANGE.edit(o.it(), { mut s => s.h = h; s.from = from; s.to = std.num.max(from, to) })
+    let raw = o.it().raw
+    let id = h.key.id
+    let k = follows_now()
+    if k.edit({ mut f => add_range(mut f, id, raw) }) { return o }
+    let f = h.open()
+    let words = if f.ok { words_of(f.a) } else { host.Words { raw: 0 } }
+    if words.raw == 0 { return o }
+    let c = calls_of(words)
+    defer c.release()
+    let length = c.it().length()
+    if !followed(c.it().edits(), c.it().secret(), length) { return o }
+    let text = slice_units(words, 0, length)
+    k.edit({ mut all => all.all.insert(id, Follow { ranges: [raw], text: text.clone() }) })
+    o
+}
+/// Whether the words were followed already: then the range is one more.
+priv fn add_range(mut f: Follows, id: u64, raw: u64) -> bool {
+    let .Some(i) = f.all.index_of_opt(id) else { return false }
+    f.all.with_value_mut(i, { mut one => one.ranges.push(raw) })
+    true
+}
+priv fn range_gone(me: win.ITextRangeProvider2) needs { host.win.All, std.Unsafe } {
+    let id = RANGE.state(me).h.key.id
+    let raw = me.raw
+    follows_now().edit({ mut f => drop_range(mut f, id, raw) })
+}
+priv fn without(mut all: Vec<u64>, raw: u64) { all.retain({ r => r != raw }) }
+priv fn drop_range(mut f: Follows, id: u64, raw: u64) {
+    let .Some(i) = f.all.index_of_opt(id) else { return }
+    f.all.with_value_mut(i, { mut one => without(mut one.ranges, raw) })
+    let empty = if f.all.get_view(id) is .Some(one) { one.ranges.is_empty() } else { false }
+    if empty { let _ = f.all.remove(id) }
+}
+
+/// The text of a node changed: the ranges somebody holds of it move along.
+pub fn follow_words(n: host.Node) needs { host.win.All, std.Unsafe } {
+    let id = n.id()
+    let k = follows_now()
+    if !k.read({ f => f.all.contains(id) }) { return }
+    let words = words_of(whole(n))
+    let c = calls_of(words)
+    defer c.release()
+    if words.raw == 0 || !still_followed(c.it().secret(), c.it().length()) { k.edit({ mut f => let _ = f.all.remove(id) }); return }
+    let now = slice_units(words, 0, c.it().length())
+    let (was, ranges) = k.read({ f => held_of(f, id) })
+    if was == now { return }
+    let change = change_between(was[..], now[..], c.it().caret())
+    for raw in ranges { RANGE.edit(win.ITextRangeProvider2 { raw }, { mut s => move_along(mut s, change) }) }
+    k.edit({ mut f => keep_text(mut f, id, now) })
+}
+priv fn held_of(f: Follows, id: u64) -> (Vec<u16>, Vec<u64>) {
+    if f.all.get_view(id) is .Some(one) { return (one.text.clone(), one.ranges.clone()) }
+    let (text, ranges): (Vec<u16>, Vec<u64>) = ([], [])
+    (text, ranges)
+}
+priv fn move_along(mut s: Ranged, change: host.win.text.editor.Change) {
+    let e = Ends { from: s.from, to: s.to }.moved(change)
+    s.from = e.from
+    s.to = e.to
+}
+priv fn keep_text(mut f: Follows, id: u64, now: Vec<u16>) {
+    let .Some(i) = f.all.index_of_opt(id) else { return }
+    f.all.with_value_mut(i, { mut one => one.text = now.clone() })
+}
+
+/// The ends of a range, kept within its words, and the words; none when they are gone.
+@derive(Copy) struct Open { h: Handle, ends: Ends, f: Found, words: host.Words }
+priv fn open_range(me: win.ITextRangeProvider2) -> Option<Open> needs { host.win.All, std.Unsafe } {
+    let r = RANGE.state(me)
+    let f = r.h.open()
+    let words = if f.ok { words_of(f.a) } else { host.Words { raw: 0 } }
+    if words.raw == 0 { return .None }
+    let c = calls_of(words)
+    defer c.release()
+    let e = Ends { from: r.from, to: r.to }.within(c.it().length())
+    RANGE.edit(me, { mut s => s.from = e.from; s.to = e.to })
+    .Some(Open { h: r.h, ends: e, f, words })
+}
+priv fn keep_ends(me: win.ITextRangeProvider2, e: Ends) needs { host.win.All, std.Unsafe } { RANGE.edit(me, { mut s => s.from = e.from; s.to = e.to }) }
+/// Another range of ours, as it is; none for one of somebody else.
+priv fn ours(other: win.ITextRangeProvider) -> Option<Ranged> needs { host.win.All, std.Unsafe } {
+    let mine: win.Own<host.AccessRangeCalls> = win.query(other)
+    defer mine.release()
+    if mine.empty() { .None } else { .Some(RANGE.state(mine.it())) }
+}
+priv fn endpoint(n: u32) -> Endpoint { if n == win.TextPatternRangeEndpoint_Start { .Start } else { .End } }
+priv fn unit_from(n: u32) -> Unit { unit_of(win.signed(n)) }
+
+priv fn clone_range(me: win.ITextRangeProvider2, out: win.OutObject) -> i32 needs { host.win.All, std.Unsafe } {
+    let r = RANGE.state(me)
+    out.give(range_of(r.h, r.from, r.to))
+    win.S_OK
+}
+priv fn compare(me: win.ITextRangeProvider2, other: win.ITextRangeProvider, out: win.OutI32) -> i32 needs { host.win.All, std.Unsafe } {
+    out.set(0)
+    let r = RANGE.state(me)
+    if ours(other) is .Some(o) { out.set(if o.h.same(r.h) && o.from == r.from && o.to == r.to { 1 } else { 0 }) }
+    win.S_OK
+}
+priv fn compare_endpoints(me: win.ITextRangeProvider2, mine: u32, other: win.ITextRangeProvider, its: u32, out: win.OutI32) -> i32 needs { host.win.All, std.Unsafe } {
+    out.set(0)
+    let r = RANGE.state(me)
+    let .Some(o) = ours(other) else { return win.E_INVALIDARG }
+    if !o.h.same(r.h) { return win.E_INVALIDARG }
+    out.set(compare_ends(Ends { from: r.from, to: r.to }, endpoint(mine), Ends { from: o.from, to: o.to }, endpoint(its)))
+    win.S_OK
+}
+priv fn expand_range(me: win.ITextRangeProvider2, unit: u32) -> i32 needs { host.win.All, std.Unsafe } {
+    let .Some(o) = open_range(me) else { return element_gone() }
+    let c = calls_of(o.words)
+    defer c.release()
+    let t = Text { words: o.words, calls: c.it() }
+    keep_ends(me, expand({ q => ask_text(t, q) }, unit_from(unit), o.ends, { s, i, f, w => icu_stop(s, i, f, w) }))
+    win.S_OK
+}
+/// Each stretch of one look in the range, at most 4000, with its look. A mere place has the look of what is there.
+priv fn looks_of(t: Text, e: Ends) -> Vec<(Span, Styled)> needs { host.win.All, std.Unsafe } {
+    let length = t.calls.length()
+    let all: Vec<(Span, Styled)> = []
+    for s in stretches({ q => ask_text(t, q) }, e) { all.push((s, if s.at < length { style_at(t.words, s.at) } else { Styled {} })) }
+    all
+}
+priv fn find_look(me: win.ITextRangeProvider2, id: i32, value: win.VARIANT, backward: i32, out: win.OutObject) -> i32 needs { host.win.All, std.Unsafe } {
+    out.none()
+    let .Some(o) = open_range(me) else { return element_gone() }
+    let a = win.unsigned(id)
+    if !is_known_look(a) { return win.S_OK }
+    let c = calls_of(o.words)
+    defer c.release()
+    let t = Text { words: o.words, calls: c.it() }
+    let (edits, off) = (c.it().edits(), about_at(o.f.a).disabled)
+    let found = false
+    let (from, to): (u32, u32) = (0, 0)
+    for one in looks_of(t, o.ends) {
+        let is = look_value(a, one.1, edits, off)
+        let mixed = is_mixed(is, value)
+        cleared(is)
+        // The last one, or the first whole one.
+        if mixed { if backward != 0 || !found { continue } else { break } }
+        if found && to == one.0.at { to = one.0.end() } else { from = one.0.at; to = one.0.end() }
+        found = true
+    }
+    if found { out.give(range_of(o.h, from, to)) }
+    win.S_OK
+}
+priv fn find_text(me: win.ITextRangeProvider2, what: u64, backward: i32, any_case: i32, out: win.OutObject) -> i32 needs { host.win.All, std.Unsafe } {
+    out.none()
+    let .Some(o) = open_range(me) else { return element_gone() }
+    let sought = units_of_bstr(what)
+    if sought.is_empty() { return win.E_INVALIDARG }
+    let c = calls_of(o.words)
+    defer c.release()
+    if c.it().secret() { return win.S_OK }
+    let t = Text { words: o.words, calls: c.it() }
+    let s = text_of({ q => ask_text(t, q) }, Span { at: o.ends.from, len: o.ends.to - o.ends.from })
+    if s.is_empty() { return win.S_OK }
+    let i = win.FindStringOrdinal(if backward != 0 { win.FIND_FROMEND } else { win.FIND_FROMSTART }, s[..], s.len().to_i32(), sought[..], sought.len().to_i32(), any_case)
+    if i >= 0 { out.give(range_of(o.h, o.ends.from + i.to_u32(), o.ends.from + i.to_u32() + sought.len().to_u32())) }
+    win.S_OK
+}
+/// One of UI Automation's own values for what is not supported, or is mixed.
+priv fn reserved(out: win.OutVARIANT, mixed: bool) -> i32 needs { host.win.All, std.Unsafe } {
+    let v = win.cell(0u64)
+    defer v.release()
+    let hr = if mixed { win.UiaGetReservedMixedAttributeValue(v.at()) } else { win.UiaGetReservedNotSupportedValue(v.at()) }
+    if hr >= 0 { out.set(v_unknown(v.get())) }
+    hr
+}
+priv fn get_look(me: win.ITextRangeProvider2, id: i32, out: win.OutVARIANT) -> i32 needs { host.win.All, std.Unsafe } {
+    out.set(win.VARIANT {})
+    let .Some(o) = open_range(me) else { return element_gone() }
+    let c = calls_of(o.words)
+    defer c.release()
+    let t = Text { words: o.words, calls: c.it() }
+    let a = win.unsigned(id)
+    if a == win.UIA_CaretPositionAttributeId {
+        if !c.it().edits() && !c.it().selects() { return reserved(out, false) }
+        let place = match caret_place({ q => ask_text(t, q) }, c.it().caret()) {
+            .BeginningOfLine => win.CaretPosition_BeginningOfLine, .EndOfLine => win.CaretPosition_EndOfLine, .Unknown => win.CaretPosition_Unknown
+        }
+        out.set(v_int(place.to_i32()))
+        return win.S_OK
+    }
+    if a == win.UIA_SelectionActiveEndAttributeId {
+        if !c.it().selects() { return reserved(out, false) }
+        let s = host.Range {}
+        c.it().selection(mut s)
+        let end = match active_end(Span { at: s.at, len: s.length }, c.it().caret()) { .None => win.ActiveEnd_None, .Start => win.ActiveEnd_Start, .End => win.ActiveEnd_End }
+        out.set(v_int(end.to_i32()))
+        return win.S_OK
+    }
+    if a == win.UIA_IsActiveAttributeId {
+        let n = o.f.a.node
+        let v = o.f.w
+        out.set(v_bool(!v.empty() && v.focused() == n && v.active()))
+        return win.S_OK
+    }
+    if !is_known_look(a) { return reserved(out, false) }
+    let (edits, off) = (c.it().edits(), about_at(o.f.a).disabled)
+    let first = win.VARIANT {}
+    let (any, mixed) = (false, false)
+    for one in looks_of(t, o.ends) {
+        let is = look_value(a, one.1, edits, off)
+        if !any { first = is } else { mixed = is_mixed(first, is); cleared(is) }
+        any = true
+        if mixed { break }
+    }
+    if mixed { cleared(first); return reserved(out, true) }
+    if first.vt == win.VT_EMPTY.to_u16() { return reserved(out, false) }
+    out.set(first)
+    win.S_OK
+}
+priv fn bounding(me: win.ITextRangeProvider2, out: win.OutU64) -> i32 needs { host.win.All, std.Unsafe } {
+    out.set(0)
+    let .Some(o) = open_range(me) else { return element_gone() }
+    let (n, v) = (o.f.a.node, o.f.w)
+    let all: Vec<f64> = []
+    if o.ends.to > o.ends.from && v.open() {
+        let r = host.C.VeinAccessRects(o.words, o.ends.from, o.ends.to - o.ends.from)
+        let at = r.at
+        while at + 16 <= r.end {
+            let line = host.Rect { x: win.nth<f32>(at, 0), y: win.nth<f32>(at, 1), w: win.nth<f32>(at, 2), h: win.nth<f32>(at, 3) }
+            at += 16
+            let shown = shown_of(n, place_in(n, line))
+            if shown.w <= 0.0 || shown.h <= 0.0 { continue }
+            let s = screen_of(v, shown)
+            all.push(s.x.to_f64()); all.push(s.y.to_f64()); all.push(s.w.to_f64()); all.push(s.h.to_f64())
+        }
+    }
+    let array = array_of(win.VT_R8, all.len())
+    if array == 0 { return win.E_OUTOFMEMORY }
+    let data = data_of(array)
+    for i in 0..all.len() { win.set_at<f64>(data + i * 8, all[i]) }
+    out.set(array)
+    win.S_OK
+}
+/// Where an element in the words stands among them.
+priv fn place_among_words(c: win.Own<host.WordsCalls>, holder: At, e: At) -> Span needs { host.win.All, std.Unsafe } {
+    let r = host.Range {}
+    if e.node == holder.node {
+        if e.part != 0 && e.part < ACTION { c.it().pieceAt(e.part, host.NONE, mut r) }
+        return Span { at: r.at, len: r.length }
+    }
+    // The view that was put there may only hold the element.
+    let n = e.node
+    while !n.empty() && n != holder.node {
+        c.it().pieceAt(0, n, mut r)
+        if r.length != 0 { return Span { at: r.at, len: r.length } }
+        n = n.parent()
+    }
+    Span {}
+}
+priv fn enclosing(me: win.ITextRangeProvider2, out: win.OutObject) -> i32 needs { host.win.All, std.Unsafe } {
+    out.none()
+    let .Some(o) = open_range(me) else { return element_gone() }
+    let c = calls_of(o.words)
+    defer c.release()
+    let a = o.f.a
+    let found = a
+    if o.ends.to > o.ends.from {
+        for e in children_of(a) {
+            let r = place_among_words(c, a, e)
+            if r.len != 0 && r.at <= o.ends.from && o.ends.to <= r.end() { found = e; break }
+        }
+    }
+    out.give(provider_of(o.f.w, found))
+    win.S_OK
+}
+priv fn get_text(me: win.ITextRangeProvider2, most: i32, out: win.OutU64) -> i32 needs { host.win.All, std.Unsafe } {
+    out.set(0)
+    let .Some(o) = open_range(me) else { return element_gone() }
+    let c = calls_of(o.words)
+    defer c.release()
+    let t = Text { words: o.words, calls: c.it() }
+    let .Some(s) = text_in({ q => ask_text(t, q) }, o.ends, most) else { return win.E_INVALIDARG }
+    let b = bstr_of(s[..])
+    out.set(b)
+    if b == 0 { win.E_OUTOFMEMORY } else { win.S_OK }
+}
+priv fn move_range(me: win.ITextRangeProvider2, unit: u32, count: i32, out: win.OutI32) -> i32 needs { host.win.All, std.Unsafe } {
+    out.set(0)
+    let .Some(o) = open_range(me) else { return element_gone() }
+    let c = calls_of(o.words)
+    defer c.release()
+    let t = Text { words: o.words, calls: c.it() }
+    let m = move_by({ q => ask_text(t, q) }, unit_from(unit), o.ends, count, { s, i, f, w => icu_stop(s, i, f, w) })
+    keep_ends(me, m.ends)
+    out.set(m.by)
+    win.S_OK
+}
+priv fn move_endpoint(me: win.ITextRangeProvider2, which: u32, unit: u32, count: i32, out: win.OutI32) -> i32 needs { host.win.All, std.Unsafe } {
+    out.set(0)
+    let .Some(o) = open_range(me) else { return element_gone() }
+    let c = calls_of(o.words)
+    defer c.release()
+    let t = Text { words: o.words, calls: c.it() }
+    let m = move_end({ q => ask_text(t, q) }, unit_from(unit), o.ends, endpoint(which), count, { s, i, f, w => icu_stop(s, i, f, w) })
+    keep_ends(me, m.ends)
+    out.set(m.by)
+    win.S_OK
+}
+priv fn move_to_range(me: win.ITextRangeProvider2, which: u32, other: win.ITextRangeProvider, its: u32) -> i32 needs { host.win.All, std.Unsafe } {
+    let r = RANGE.state(me)
+    let .Some(o) = ours(other) else { return win.E_INVALIDARG }
+    if !o.h.same(r.h) { return win.E_INVALIDARG }
+    keep_ends(me, Ends { from: r.from, to: r.to }.put(endpoint(which), Ends { from: o.from, to: o.to }.at(endpoint(its))))
+    win.S_OK
+}
+priv fn select_range(me: win.ITextRangeProvider2) -> i32 needs { host.win.All, std.Unsafe } {
+    let .Some(o) = open_range(me) else { return element_gone() }
+    let c = calls_of(o.words)
+    defer c.release()
+    asking()
+    defer asked_done()
+    if c.it().selects() && c.it().select(o.ends.from, o.ends.to - o.ends.from) { win.S_OK } else { wrong() }
+}
+/// There is only one selection.
+priv fn one_selection() -> i32 { wrong() }
+priv fn range_into_view(me: win.ITextRangeProvider2) -> i32 needs { host.win.All, std.Unsafe } {
+    let .Some(o) = open_range(me) else { return element_gone() }
+    let c = calls_of(o.words)
+    defer c.release()
+    let (from, to) = (o.ends.from, o.ends.to)
+    c.it().show(from, to - from)
+    let n = o.h.key.get().node
+    let view = if n.empty() { host.NONE } else { host.C.VeinScrollAround(n.parent()) }
+    if view.empty() { return win.S_OK }
+    let length = c.it().length()
+    let r = host.C.VeinAccessRects(o.words, from, if to > from { to - from } else { std.num.min(1, length - from) })
+    if r.at + 16 > r.end { host.C.VeinScrollIntoView(n); return win.S_OK }
+    // The first line of it, a little away from the edges.
+    let line = place_in(n, host.Rect { x: win.nth<f32>(r.at, 0), y: win.nth<f32>(r.at, 1), w: win.nth<f32>(r.at, 2), h: win.nth<f32>(r.at, 3) })
+    let v = place_in(view, host.Rect { w: view.frame().w, h: view.frame().h })
+    let s = host.C.VeinScrolled(view)
+    let gap = std.num.min(20.0f32, v.h / 4.0)
+    let at = s.at
+    if line.y < v.y + gap { at.y += line.y - v.y - gap } else if line.y + line.h > v.y + v.h - gap { at.y += line.y + line.h - v.y - v.h + gap }
+    if line.x < v.x { at.x += line.x - v.x } else if line.x + line.w > v.x + v.w { at.x += std.num.min(line.x + line.w - v.x - v.w, line.x - v.x) }
+    if at.x != s.at.x || at.y != s.at.y { host.C.VeinScrollTo(view, at, false) }
+    win.S_OK
+}
+priv fn range_children(me: win.ITextRangeProvider2, out: win.OutU64) -> i32 needs { host.win.All, std.Unsafe } {
+    out.set(0)
+    let .Some(o) = open_range(me) else { return element_gone() }
+    let c = calls_of(o.words)
+    defer c.release()
+    let a = o.f.a
+    let found: Vec<At> = []
+    for e in children_of(a) {
+        let r = place_among_words(c, a, e)
+        if r.len != 0 && r.at < o.ends.to && r.end() > o.ends.from { found.push(e) }
+    }
+    let array = several(o.f.w, found[..])
+    out.set(if array != 0 { array } else { array_of(win.VT_UNKNOWN, 0) })
+    win.S_OK
+}
+priv fn range_menu(me: win.ITextRangeProvider2) -> i32 needs { host.win.All, std.Unsafe } {
+    let .Some(o) = open_range(me) else { return element_gone() }
+    let c = calls_of(o.words)
+    defer c.release()
+    if c.it().selects() {
+        asking()
+        let _ = c.it().select(o.ends.from, o.ends.to - o.ends.from)
+        asked_done()
+    }
+    let a = o.h.key.get()
+    if !a.empty() && open_menu(a) { win.S_OK } else { wrong() }
+}
+
+// ---- The pattern
+
+@derive(Copy) struct Patterned { h: Handle }
+const PATTERN: win.Kind<Patterned> = win.kind("host.win.access.text")
+
+/// The Text pattern of an element that has `Words`.
+pub fn text_pattern(h: Handle) -> win.Own<win.ITextProvider2> needs { host.win.All, std.Unsafe } {
+    let o: win.Own<win.ITextProvider2> = PATTERN.make()
+    PATTERN.edit(o.it(), { mut s => s.h = h })
+    o
+}
+priv fn pattern_of<I: win.Interface>(me: I) -> (Handle, Found, host.Words) needs { host.win.All, std.Unsafe } {
+    let h = PATTERN.state(me).h
+    let f = h.open()
+    (h, f, if f.ok { words_of(f.a) } else { host.Words { raw: 0 } })
+}
+/// One range, in an array.
+priv fn one_range(h: Handle, r: Span, out: win.OutU64) -> i32 needs { host.win.All, std.Unsafe } {
+    let array = array_of(win.VT_UNKNOWN, 1)
+    if array == 0 { return win.E_OUTOFMEMORY }
+    win.set_at<u64>(data_of(array), range_of(h, r.at, r.end()).give())
+    out.set(array)
+    win.S_OK
+}
+priv fn text_selection<I: win.Interface>(me: I, out: win.OutU64) -> i32 needs { host.win.All, std.Unsafe } {
+    out.set(0)
+    let (h, _, words) = pattern_of(me)
+    if words.raw == 0 { return element_gone() }
+    let c = calls_of(words)
+    defer c.release()
+    if !c.it().selects() { return wrong() }
+    let r = host.Range {}
+    c.it().selection(mut r)
+    one_range(h, Span { at: r.at, len: r.length }, out)
+}
+priv fn visible<I: win.Interface>(me: I, out: win.OutU64) -> i32 needs { host.win.All, std.Unsafe } {
+    out.set(0)
+    let (h, _, words) = pattern_of(me)
+    if words.raw == 0 { return element_gone() }
+    let c = calls_of(words)
+    defer c.release()
+    let r = host.Range {}
+    c.it().seen(mut r)
+    one_range(h, Span { at: r.at, len: r.length }, out)
+}
+priv fn from_child<I: win.Interface>(me: I, child: win.IRawElementProviderSimple, out: win.OutObject) -> i32 needs { host.win.All, std.Unsafe } {
+    out.none()
+    let (h, f, words) = pattern_of(me)
+    if words.raw == 0 { return element_gone() }
+    let .Some(other) = handle_of(child) else { return win.E_INVALIDARG }
+    if other.root != 0 { return win.E_INVALIDARG }
+    let e = other.key.get()
+    if e.empty() { return element_gone() }
+    let c = calls_of(words)
+    defer c.release()
+    let r = place_among_words(c, f.a, e)
+    if r.len == 0 { return win.E_INVALIDARG }
+    out.give(range_of(h, r.at, r.end()))
+    win.S_OK
+}
+priv fn from_text_point<I: win.Interface>(me: I, p: win.UiaPoint, out: win.OutObject) -> i32 needs { host.win.All, std.Unsafe } {
+    out.none()
+    let (h, f, words) = pattern_of(me)
+    if words.raw == 0 { return element_gone() }
+    let c = calls_of(words)
+    defer c.release()
+    let n = f.a.node
+    let at = c.it().at(n.local(window_point(f.w, p.x, p.y)))
+    out.give(range_of(h, at, at))
+    win.S_OK
+}
+priv fn whole_range<I: win.Interface>(me: I, out: win.OutObject) -> i32 needs { host.win.All, std.Unsafe } {
+    out.none()
+    let (h, _, words) = pattern_of(me)
+    if words.raw == 0 { return element_gone() }
+    let c = calls_of(words)
+    defer c.release()
+    out.give(range_of(h, 0, c.it().length()))
+    win.S_OK
+}
+priv fn selection_kind<I: win.Interface>(me: I, out: win.OutU32) -> i32 needs { host.win.All, std.Unsafe } {
+    out.set(win.SupportedTextSelection_None)
+    let (_, _, words) = pattern_of(me)
+    if words.raw == 0 { return element_gone() }
+    let c = calls_of(words)
+    defer c.release()
+    if c.it().selects() { out.set(win.SupportedTextSelection_Single) }
+    win.S_OK
+}
+priv fn no_annotation(out: win.OutObject) -> i32 needs { std.Unsafe } { out.none(); win.S_OK }
+priv fn caret_range(me: win.ITextProvider2, active: win.OutI32, out: win.OutObject) -> i32 needs { host.win.All, std.Unsafe } {
+    active.set(0)
+    out.none()
+    let (h, f, words) = pattern_of(me)
+    if words.raw == 0 { return element_gone() }
+    let c = calls_of(words)
+    defer c.release()
+    if !c.it().edits() && !c.it().selects() { return win.S_OK }
+    let n = f.a.node
+    active.set(if f.w.focused() == n && f.w.active() { 1 } else { 0 })
+    let at = c.it().caret()
+    out.give(range_of(h, at, at))
+    win.S_OK
+}
+/// Nothing, when nothing is composed.
+priv fn composed(me: win.ITextEditProvider, target: bool, out: win.OutObject) -> i32 needs { host.win.All, std.Unsafe } {
+    out.none()
+    let (h, f, words) = pattern_of(me)
+    if words.raw == 0 { return element_gone() }
+    let r = composition(f.a.node, target)
+    if r.len != 0 { out.give(range_of(h, r.at, r.end())) }
+    win.S_OK
+}
+
+pub fn load_range() needs { host.win.All, std.Unsafe } {
+    RANGE.begin()
+    let t: win.ITextRangeProvider2 = RANGE.face()
+    win.ITextRangeProvider2_on.Clone(t, { me, out => clone_range(me, out) })
+    win.ITextRangeProvider2_on.Compare(t, { me, other, out => compare(me, other, out) })
+    win.ITextRangeProvider2_on.CompareEndpoints(t, { me, mine, other, its, out => compare_endpoints(me, mine, other, its, out) })
+    win.ITextRangeProvider2_on.ExpandToEnclosingUnit(t, { me, unit => expand_range(me, unit) })
+    win.ITextRangeProvider2_on.FindAttribute(t, { me, id, move value, backward, out => find_look(me, id, value, backward, out) })
+    win.ITextRangeProvider2_on.FindTextW(t, { me, what, backward, any_case, out => find_text(me, what, backward, any_case, out) })
+    win.ITextRangeProvider2_on.GetAttributeValue(t, { me, id, out => get_look(me, id, out) })
+    win.ITextRangeProvider2_on.GetBoundingRectangles(t, { me, out => bounding(me, out) })
+    win.ITextRangeProvider2_on.GetEnclosingElement(t, { me, out => enclosing(me, out) })
+    win.ITextRangeProvider2_on.GetText(t, { me, most, out => get_text(me, most, out) })
+    win.ITextRangeProvider2_on.Move(t, { me, unit, count, out => move_range(me, unit, count, out) })
+    win.ITextRangeProvider2_on.MoveEndpointByUnit(t, { me, which, unit, count, out => move_endpoint(me, which, unit, count, out) })
+    win.ITextRangeProvider2_on.MoveEndpointByRange(t, { me, which, other, its => move_to_range(me, which, other, its) })
+    win.ITextRangeProvider2_on.Select(t, { me => select_range(me) })
+    win.ITextRangeProvider2_on.AddToSelection(t, { _ => one_selection() })
+    win.ITextRangeProvider2_on.RemoveFromSelection(t, { _ => one_selection() })
+    win.ITextRangeProvider2_on.ScrollIntoView(t, { me, _ => range_into_view(me) })
+    win.ITextRangeProvider2_on.GetChildren(t, { me, out => range_children(me, out) })
+    win.ITextRangeProvider2_on.ShowContextMenu(t, { me => range_menu(me) })
+    win.ITextRangeProvider2_on.last(t, { me => range_gone(me) })
+    let _: host.AccessRangeCalls = RANGE.face()
+    RANGE.done()
+
+    PATTERN.begin()
+    let p: win.ITextProvider2 = PATTERN.face()
+    win.ITextProvider2_on.GetSelection(p, { me, out => text_selection(me, out) })
+    win.ITextProvider2_on.GetVisibleRanges(p, { me, out => visible(me, out) })
+    win.ITextProvider2_on.RangeFromChild(p, { me, child, out => from_child(me, child, out) })
+    win.ITextProvider2_on.RangeFromPoint(p, { me, move at, out => from_text_point(me, at, out) })
+    win.ITextProvider2_on.get_DocumentRange(p, { me, out => whole_range(me, out) })
+    win.ITextProvider2_on.get_SupportedTextSelection(p, { me, out => selection_kind(me, out) })
+    win.ITextProvider2_on.RangeFromAnnotation(p, { _, _, out => no_annotation(out) })
+    win.ITextProvider2_on.GetCaretRange(p, { me, active, out => caret_range(me, active, out) })
+    let e: win.ITextEditProvider = PATTERN.face()
+    win.ITextEditProvider_on.GetSelection(e, { me, out => text_selection(me, out) })
+    win.ITextEditProvider_on.GetVisibleRanges(e, { me, out => visible(me, out) })
+    win.ITextEditProvider_on.RangeFromChild(e, { me, child, out => from_child(me, child, out) })
+    win.ITextEditProvider_on.RangeFromPoint(e, { me, move at, out => from_text_point(me, at, out) })
+    win.ITextEditProvider_on.get_DocumentRange(e, { me, out => whole_range(me, out) })
+    win.ITextEditProvider_on.get_SupportedTextSelection(e, { me, out => selection_kind(me, out) })
+    win.ITextEditProvider_on.GetActiveComposition(e, { me, out => composed(me, false, out) })
+    win.ITextEditProvider_on.GetConversionTarget(e, { me, out => composed(me, true, out) })
+    PATTERN.done()
+}

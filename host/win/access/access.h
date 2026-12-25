@@ -19,6 +19,9 @@
 #pragma once
 #include "../host.h"
 
+namespace vein {
+struct OutText; // a std::string, as ../blood.h has it
+}
 namespace vein::access {
 
 /// In the order of `Role` in vein/facet.blood.
@@ -144,44 +147,62 @@ protected:
     ~Speaks() = default;
 };
 /// The one a node is, or null.
-Speaks *speaker(Node *n);
+inline Speaks *speaker(Node *n) { return dynamic_cast<Speaks *>(n); }
+
+// What access/*.blood does, for the C++ that asks and tells.
+extern "C" {
+bool VeinAccessListening();
+void VeinAccessChanged(Node *n);
+void VeinAccessWordsChanged(Node *n);
+void VeinAccessSelectionChanged(Node *n);
+void VeinAccessComposes(Window *w, const wchar_t *words, uint64_t units, uint32_t at, uint32_t length, uint32_t targetAt, uint32_t targetLength, bool done);
+void VeinAccessFocusMoved(Node *n);
+void VeinAccessHighlighted(Node *n, uint32_t part);
+void VeinAccessAnnounce(const char *text, uint64_t length, bool urgent);
+bool VeinAccessAsked();
+void VeinAccessNameOf(Node *n, OutText *out);
+void VeinAccessAboutOf(Node *n, About *out);
+Node *VeinAccessElementOf(Node *n);
+void VeinAccessOutlineOf(Window *w, OutText *out);
+LRESULT VeinAccessAnswer(Window *w, WPARAM wp, LPARAM lp);
+}
 
 // ---- What a part tells. All of it costs nothing while nobody listens, and is said after the batch.
 
 /// Whether assistive technology follows what happens here.
-bool listening();
+inline bool listening() { return VeinAccessListening(); }
 /// Something `axAbout` or `axPieces` answers is another now, without Blood having said so: a value while it is dragged.
-void changed(Node *n);
+inline void changed(Node *n) { VeinAccessChanged(n); }
 /// The text of its `Words` is another one.
-void wordsChanged(Node *n);
+inline void wordsChanged(Node *n) { VeinAccessWordsChanged(n); }
 /// Its caret or selection moved.
-void selectionChanged(Node *n);
+inline void selectionChanged(Node *n) { VeinAccessSelectionChanged(n); }
 /// For text/input.cpp: an input method composes `words` at `r` of the text with the keyboard, of which it converts
 /// `target`; with `done` they are final.
-void composes(Window *w, std::wstring_view words, Range r, Range target, bool done);
+inline void composes(Window *w, std::wstring_view words, Range r, Range target, bool done) { VeinAccessComposes(w, words.data(), words.size(), r.at, r.length, target.at, target.length, done); }
 /// `axFocus` answers another part.
-void focusMoved(Node *n);
+inline void focusMoved(Node *n) { VeinAccessFocusMoved(n); }
 /// What the user is at although the keyboard is not there: the highlighted item of a menu that hears its keys through
 /// `hooks().key`. It counts as the focus until another one is, the node is gone, or this is called with null.
-void highlighted(Node *n, uint32_t part = 0);
+inline void highlighted(Node *n, uint32_t part = 0) { VeinAccessHighlighted(n, part); }
 /// Reads words aloud when a screen reader runs; an urgent one interrupts what is being read.
-void announce(std::string_view text, bool urgent);
+inline void announce(std::string_view text, bool urgent) { VeinAccessAnnounce(text.data(), text.size(), urgent); }
 
 // ---- What a part may ask
 
 /// Whether what runs now was asked for by assistive technology: a menu opens at its node then, and not at the pointer.
-bool asked();
+inline bool asked() { return VeinAccessAsked(); }
 /// How the node is called: its label, else the words in it.
-std::string nameOf(Node *n);
+inline std::string nameOf(Node *n) { std::string s; VeinAccessNameOf(n, reinterpret_cast<OutText *>(&s)); return s; }
 /// What Blood said of a node and what it says itself, together.
-About aboutOf(Node *n);
+inline About aboutOf(Node *n) { About a; VeinAccessAboutOf(n, &a); return a; }
 /// The nearest node around `n`, `n` included, that the user meets as one; null when it is hidden.
-Node *elementOf(Node *n);
+inline Node *elementOf(Node *n) { return VeinAccessElementOf(n); }
 /// Every element of a window, a line each, two spaces deeper for each step: for scripts and the log.
-std::string outlineOf(Window &w);
+inline std::string outlineOf(Window &w) { std::string s; VeinAccessOutlineOf(&w, reinterpret_cast<OutText *>(&s)); return s; }
 
 /// For a part whose windows the core does not make: answers WM_GETOBJECT for one, from its `root()`. The root's `host`
 /// is the window for as long as the window is there. The core's windows and panels are answered for already. At its WM_DESTROY
 /// such a window calls `UiaReturnRawElementProvider(hwnd, 0, 0, nullptr)`.
-LRESULT answer(Window &w, WPARAM wp, LPARAM lp);
+inline LRESULT answer(Window &w, WPARAM wp, LPARAM lp) { return VeinAccessAnswer(&w, wp, lp); }
 }
