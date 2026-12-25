@@ -1,13 +1,8 @@
-// What the Blood of motion/ uses of what is still C++, and who follows a drag.
+// What the Blood of motion/ uses of what is still C++.
 #pragma once
 #include "../blood.h"
 
 namespace vein {
-
-/// Who follows a drag (`follow` of drive.blood): how far the pointer is from where the drag began, then `released`.
-MIDL_INTERFACE("6b1f0a52-3c1e-4d0c-9a51-7d1be5a10a02") DraggedCalls : public IUnknown {
-    virtual void STDMETHODCALLTYPE dragged(float by, bool released) = 0;
-};
 
 extern "C" {
 /// `n` is the scroll view with this id (facet 413). When it goes, `VeinDriveLookAgain` is called.
