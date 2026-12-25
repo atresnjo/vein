@@ -19,9 +19,6 @@
 #pragma once
 #include "../host.h"
 
-namespace vein {
-struct OutText; // a std::string, as ../blood.h has it
-}
 namespace vein::access {
 
 /// In the order of `Role` in vein/facet.blood.
@@ -148,33 +145,4 @@ protected:
 };
 /// The one a node is, or null.
 inline Speaks *speaker(Node *n) { return dynamic_cast<Speaks *>(n); }
-
-// What access/*.blood does, for the C++ that asks and tells.
-extern "C" {
-void VeinAccessChanged(Node *n);
-void VeinAccessFocusMoved(Node *n);
-void VeinAccessHighlighted(Node *n, uint32_t part);
-bool VeinAccessAsked();
-void VeinAccessAboutOf(Node *n, About *out);
-void VeinAccessOutlineOf(Window *w, OutText *out);
-}
-
-// ---- What a part tells. All of it costs nothing while nobody listens, and is said after the batch.
-
-/// Something `axAbout` or `axPieces` answers is another now, without Blood having said so: a value while it is dragged.
-inline void changed(Node *n) { VeinAccessChanged(n); }
-/// `axFocus` answers another part.
-inline void focusMoved(Node *n) { VeinAccessFocusMoved(n); }
-/// What the user is at although the keyboard is not there: the highlighted item of a menu that hears its keys through
-/// `hooks().key`. It counts as the focus until another one is, the node is gone, or this is called with null.
-inline void highlighted(Node *n, uint32_t part = 0) { VeinAccessHighlighted(n, part); }
-
-// ---- What a part may ask
-
-/// Whether what runs now was asked for by assistive technology: a menu opens at its node then, and not at the pointer.
-inline bool asked() { return VeinAccessAsked(); }
-/// What Blood said of a node and what it says itself, together.
-inline About aboutOf(Node *n) { About a; VeinAccessAboutOf(n, &a); return a; }
-/// Every element of a window, a line each, two spaces deeper for each step: for scripts and the log.
-inline std::string outlineOf(Window &w) { std::string s; VeinAccessOutlineOf(&w, reinterpret_cast<OutText *>(&s)); return s; }
 }

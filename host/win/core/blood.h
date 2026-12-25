@@ -29,17 +29,8 @@ bool VeinQuitting();
 Window *VeinMainWindow();
 /// Whether a window of the core's was shown, even when it is minimized now.
 bool VeinWindowShows(const Window *w);
-/// What Blood said of a node and what it says itself, together (`access::aboutOf`), until the next call: `VeinAboutText` reads it.
-const access::About *VeinAboutOf(Node *n);
-/// What `axPieces` answers: how many, then of each its part and its node as two `u32`s, low first.
-plain::Reader VeinPieces(Node *n, uint32_t part);
-/// Of words: what a range has, in UTF-8; its rectangles, how many and then x, y, w, h of each; and how it looks at a place,
-/// as `script.blood` reads it.
-plain::Reader VeinWordsSlice(access::Words *w, uint32_t at, uint32_t length);
-plain::Reader VeinWordsRects(access::Words *w, uint32_t at, uint32_t length);
+/// How words look at a place, as `script.blood` reads it.
 plain::Reader VeinWordsType(access::Words *w, uint32_t at);
-/// Every element of a window, a line each (`access::outlineOf`).
-plain::Reader VeinOutlineOf(Window *w);
 
 // ---- loop.blood. First what it asks of the C++
 
@@ -51,6 +42,7 @@ void VeinNodeTakeChild(Node *n, Node *child);
 void VeinNodeSetChildren(Node *n, const uint64_t *all, uint64_t count);
 /// Tells what the parts keep on a node that it leaves.
 void VeinExtrasGone(Node *n);
+
 // And what others ask of it.
 
 /// A node without a slot that is destroyed is found no more.

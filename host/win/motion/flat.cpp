@@ -29,6 +29,5 @@ void VeinMotionDraws(Node *n, uint64_t key, bool on) {
         return;
     }
 }
-bool VeinMotionFirstSheet(const Draw *d, const Node *n) { return d->sheet < 0 || d->sheet == n->last.from; }
 }
 }
