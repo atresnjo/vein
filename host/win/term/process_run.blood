@@ -1,0 +1,467 @@
+// Adapted from other work and changed; see THIRD_PARTY.md.
+//
+/// A program that runs, on its thread: what is waited for, what came of it, and what to do then. The thread starts it, and says
+/// so with `Run.started` or `Run.lost`. Then, until `done`:
+///
+/// 1. what `Run.reads` answers is asked for with `ReadFile`, one after the other; when that fails, `Run.no_more`;
+/// 2. it waits for all that `Run.waits` has, the first that is there, for as long as `Run.wait_ms` says;
+/// 3. what happened goes to `Run.hear`, one for each order, `Run.came`, `Run.wrote` or `Run.exited`;
+/// 4. and the time to `Run.tick`, also when nothing happened, until it answers false.
+///
+/// After each of these it does all of `todo`, in order, before it goes on. Times are those of `GetTickCount64`.
+///
+/// Programs without a terminal get a console nobody sees: only through one can Windows ask a program to stop or to end.
+namespace host.win.term.process_run
+
+// What the app hears.
+const ON_STARTED: u32 = 6750
+const ON_OUTPUT: u32 = 6751
+const ON_ERRORS: u32 = 6752
+const ON_ENDED: u32 = 6753
+pub const ON_LOST: u32 = 6754
+const ON_BEHIND: u32 = 6755
+
+// How it went, in the order of system/reply.blood.
+pub const DONE: u32 = 0
+pub const NOTHING: u32 = 1
+pub const CANCELLED: u32 = 2
+pub const TIMED_OUT: u32 = 6
+pub const FAILED: u32 = 7
+
+// The signals of `system.signal`.
+const HANGUP: u32 = 1
+const INTERRUPT: u32 = 2
+const QUIT: u32 = 3
+const KILL: u32 = 9
+const TERMINATE: u32 = 15
+const PAUSE: u32 = 17
+const RESUME: u32 = 19
+
+/// Columns and rows of a terminal, as a `COORD` has them.
+@derive(Copy, Eq) pub struct Size { pub cols: i16, pub rows: i16 }
+
+/// How a program runs, for its thread.
+pub struct How {
+    pub command: host.win.term.launch.Command
+    /// Of its terminal.
+    pub size: Size
+    /// Its output comes in lines, it can be written to, and there are too many already.
+    pub lines: bool
+    pub takes: bool
+    pub full: bool
+    /// In milliseconds; 0 is none.
+    pub timeout: u32
+}
+
+/// What the thread of a program is asked to do.
+pub enum Order {
+    /// The app had the piece of a flow, so the next may come.
+    Had(u64)
+    Write(Vec<u8>)
+    EndInput
+    Resize(Size)
+    Signal(u32)
+    /// Ends it and all it started; the outcome is what `.Ended` tells the app.
+    End(u32)
+}
+
+/// The flows: what a program writes to its output, or what its terminal shows; its errors; and what the console nobody sees
+/// shows.
+pub const OUTPUT: u64 = 0
+pub const ERRORS: u64 = 1
+pub const SCREEN: u64 = 2
+/// The sinks: what a program or its terminal reads, and the keys of the console nobody sees.
+pub const INTO: u64 = 0
+pub const KEYS: u64 = 1
+
+/// As much of a flow is read at once, and as much of a sink is written.
+pub const PIECE: u64 = 262144
+const CHUNK: u64 = 65536
+/// As long may a line be, and so much may wait for a program that does not read.
+const LONGEST: u64 = 8388608
+const WAITING: u64 = 1048576
+const GRACE: u64 = 250
+const NEVER: u64 = 0xFFFF_FFFF_FFFF_FFFF
+pub const INFINITE: u32 = 0xFFFF_FFFF
+/// What a program ends with that did not take care of Ctrl+C, Ctrl+Break or its console's end.
+const INTERRUPTED: u32 = 0xC000013A
+
+/// What the thread is to do.
+pub enum Do {
+    /// Tells the app, on the main thread.
+    Tell { code: u32, body: Vec<u8> }
+    /// The same, and once the app had it `Order.Had(flow)` comes back.
+    Hand { flow: u64, code: u32, body: Vec<u8> }
+    /// Writes what `Run.piece` has; `Run.wrote` hears of it later, or at once with none when that fails.
+    Write(u64)
+    /// Closes the end of a pipe. When a call is on its way in it that is called off first, and waited for: until then Windows uses
+    /// its memory.
+    CloseFlow(u64)
+    CloseSink(u64)
+    /// Closes the console, on another thread, for that may wait until its last output was read.
+    CloseConsole
+    Resize(Size)
+    /// Holds all threads of the job still, or lets them go on.
+    Hold(bool)
+    /// Asks the windows of the job to close.
+    CloseWindows
+    /// Says with `Run.left` whether anything runs in the job.
+    Look
+    /// Ends the program itself, and when that worked says so with `Run.killed`.
+    Kill
+    /// Ends all in the job.
+    EndJob
+    /// It is over: closes what is open still, and tells the main thread, which calls `Programs.over`.
+    Finish
+}
+@derive(Copy, Eq) pub enum Wait { Orders, Flow(u64), Sink(u64), Process }
+
+// ---- What a program reads
+
+/// One end of a pipe we write to, a piece at a time.
+pub struct Sink {
+    open: bool = false
+    busy: bool = false  // a piece is on its way
+    ends: bool = false  // after what waits
+    waiting: Vec<u8> = []
+    from: u64 = 0       // what was before this in `waiting` is in `going`
+    /// The piece Windows reads from: it stays as it is until the call has ended, and until the pipe is closed.
+    going: Vec<u8> = []
+    gone: u64 = 0
+}
+pub enum Next { Nothing, Write, Close }
+
+/// One that ends after `waiting`.
+pub fn Sink.of(move waiting: Vec<u8>) -> Sink { Sink { open: true, ends: true, waiting } }
+pub fn Sink.is_busy(s: Sink) -> bool { s.busy }
+/// What is to be written now.
+pub fn Sink.piece(s: Sink) -> [u8] { s.going.view_of()[s.gone..] }
+fn Sink.size(s: Sink) -> u64 { s.waiting.len() - s.from + s.going.len() - s.gone }
+fn Sink.put(mut s: Sink, bytes: [u8]) -> Next {
+    // Nobody will read it.
+    if !s.open { return .Nothing }
+    s.waiting.push_bytes(bytes)
+    s.next()
+}
+pub fn Sink.next(mut s: Sink) -> Next {
+    if !s.open || s.busy { return .Nothing }
+    if s.gone == s.going.len() {
+        s.going.clear()
+        s.gone = 0
+        let to = std.num.min(s.from + CHUNK, s.waiting.len())
+        s.going.push_bytes(s.waiting.view_of()[s.from..to])
+        s.from = to
+        // What is left moves to the front only now and then.
+        if s.from >= s.waiting.len() / 2 { s.waiting.drop_front(s.from); s.from = 0 }
+    }
+    if !s.going.is_empty() { s.busy = true; return .Write }
+    if !s.ends { return .Nothing }
+    s.open = false
+    .Close
+}
+/// Windows took so many bytes; none when the program does not read any more.
+pub fn Sink.wrote(mut s: Sink, n: Option<u64>) -> Next {
+    s.busy = false
+    let .Some(k) = n else { return s.stop() }
+    s.gone = std.num.min(s.gone + k, s.going.len())
+    s.next()
+}
+fn Sink.stop(mut s: Sink) -> Next {
+    if !s.open { return .Nothing }
+    s.open = false
+    s.busy = false
+    s.waiting = []
+    s.from = 0
+    .Close
+}
+pub fn Next.push(n: Next, mut todo: Vec<Do>, which: u64) { match n { .Nothing => {}, .Write => todo.push(.Write(which)), .Close => todo.push(.CloseSink(which)) } }
+
+// ---- A program
+
+/// What a program writes, a piece at a time.
+struct Flow {
+    code: u32 = 0
+    rest: Vec<u8> = []  // a line that has not ended
+    open: bool = false
+    busy: bool = false  // a piece was asked for
+    held: bool = false  // one is on its way to the app
+    ends: bool = false  // it was the last
+    over: bool = true   // and that is there
+}
+/// Pieces of it are taken.
+fn Flow.reads(f: Flow) -> bool { f.open && !f.held }
+pub struct Run {
+    pub todo: Vec<Do> = []
+    pub done: bool = false
+    terminal: bool
+    lines: bool
+    timeout: u32
+    flows: Vec<Flow>
+    sinks: Vec<Sink>
+    console: bool = false
+    paused: bool = false
+    dead: bool = false
+    ending: bool = false
+    forced: bool = false
+    last: bool = false
+    why: u32 = DONE
+    asked: u32 = 0
+    code: u32 = 0
+    words: str = ""
+    time_at: u64 = NEVER
+    force_at: u64 = NEVER
+    quiet_at: u64 = NEVER
+}
+
+/// Before it starts. When there are too many already it is done at once.
+pub fn run(how: How) -> Run {
+    let r = Run { terminal: how.command.terminal, lines: how.lines, timeout: how.timeout, flows: [Flow {}, Flow {}, Flow {}], sinks: [Sink {}, Sink {}] }
+    if how.full { r.lost(host.win.term.launch.Lost { why: FAILED, words: "32 programs run already" }) }
+    r
+}
+/// It runs, with this number. `takes`: it has a pipe we write to; `console`: it has one, its terminal or one nobody sees.
+pub fn Run.started(mut r: Run, id: u32, takes: bool, console: bool, now: u64) {
+    r.flows[OUTPUT] = Flow { code: ON_OUTPUT, open: true, over: false }
+    if !r.terminal { r.flows[ERRORS] = Flow { code: ON_ERRORS, open: true, over: false } }
+    r.sinks[INTO].open = r.terminal || takes
+    r.console = console
+    if console && !r.terminal { r.flows[SCREEN].open = true; r.sinks[KEYS].open = true }
+    if r.timeout != 0 { r.time_at = now + r.timeout.to_u64() }
+    r.todo.push(.Tell { code: ON_STARTED, body: say_started(id) })
+}
+/// It did not start.
+pub fn Run.lost(mut r: Run, l: host.win.term.launch.Lost) {
+    r.todo.push(.Tell { code: ON_LOST, body: say_lost(l) })
+    r.finish()
+}
+fn Run.finish(mut r: Run) { r.done = true; r.todo.push(.Finish) }
+
+// ---- What it waits for
+
+/// The next flow a piece is to be asked for from.
+pub fn Run.reads(mut r: Run) -> Option<u64> {
+    if r.done { return .None }
+    for i in 0..r.flows.len() {
+        if r.flows[i].reads() && !r.flows[i].busy { r.flows[i].busy = true; return .Some(i) }
+    }
+    .None
+}
+/// All to wait for. When several are there the first counts: that the program ended comes after what it wrote, so that this is
+/// not cut off.
+pub fn Run.waits(r: Run) -> Vec<Wait> {
+    let all: Vec<Wait> = [.Orders]
+    for i in 0..r.flows.len() { if r.flows[i].busy { all.push(.Flow(i)) } }
+    for i in 0..r.sinks.len() { if r.sinks[i].busy { all.push(.Sink(i)) } }
+    if !r.dead { all.push(.Process) }
+    all
+}
+pub fn Run.wait_ms(r: Run, now: u64) -> u32 {
+    let next = std.num.min(std.num.min(r.time_at, r.force_at), r.quiet_at)
+    if next == NEVER { INFINITE } else if next > now { std.num.min(next - now, 1 << 30).to_u32() } else { 0 }
+}
+/// What `Do.Write` writes.
+pub fn Run.piece(r: Run, which: u64) -> [u8] { r.sinks[which].piece() }
+
+// ---- What the app asks for
+
+pub fn Run.hear(mut r: Run, move order: Order) {
+    if r.done { return }
+    match order {
+        .Had(flow) => r.had(flow)
+        .Write(bytes) => r.write(bytes)
+        .EndInput => r.end_input()
+        .Resize(size) => { if r.terminal && r.console { r.todo.push(.Resize(size)) } }
+        .Signal(sig) => r.signal(sig)
+        .End(why) => r.end(why, "")
+    }
+}
+fn Run.had(mut r: Run, which: u64) {
+    r.flows[which].held = false
+    if r.flows[which].ends { r.flows[which].over = true }
+    r.settle()
+}
+fn Run.put(mut r: Run, which: u64, bytes: [u8]) { r.sinks[which].put(bytes).push(mut r.todo, which) }
+fn Run.write(mut r: Run, bytes: [u8]) {
+    if !r.sinks[INTO].open || r.sinks[INTO].ends || r.dead { return }
+    if r.sinks[INTO].size() + bytes.len() > WAITING { r.todo.push(.Tell { code: ON_BEHIND, body: [] }); return }
+    r.put(INTO, bytes)
+}
+fn Run.end_input(mut r: Run) {
+    if !r.sinks[INTO].open || r.sinks[INTO].ends { return }
+    // What says it at the start of a line of a console.
+    if r.terminal { r.write(b"\x1a\r"); return }
+    r.sinks[INTO].ends = true
+    r.sinks[INTO].next().push(mut r.todo, INTO)
+}
+fn Run.signal(mut r: Run, sig: u32) {
+    if r.dead { return }
+    let holds = sig == PAUSE || sig == RESUME
+    if !holds { r.asked = sig }
+    let keys = if r.terminal { INTO } else { KEYS }
+    if holds { r.still(sig == PAUSE) }
+    else if sig == INTERRUPT { r.put(keys, b"\x03") }
+    // Ctrl+Break, as a console is told of keys that have no characters.
+    else if sig == QUIT { r.put(keys, b"\x1b[3;70;0;1;8;1_") }
+    else if sig == KILL { r.todo.push(.Kill) }
+    else if sig == TERMINATE || sig == HANGUP { r.todo.push(.CloseWindows); r.close_console() }
+}
+/// `Do.Kill` ended it.
+pub fn Run.killed(mut r: Run) { r.forced = true }
+fn Run.still(mut r: Run, on: bool) { if r.paused != on { r.paused = on; r.todo.push(.Hold(on)) } }
+fn Run.close_console(mut r: Run) { if r.console { r.console = false; r.todo.push(.CloseConsole) } }
+
+// ---- What it writes
+
+/// A flow cannot be read from any more.
+pub fn Run.no_more(mut r: Run, which: u64) { r.flows[which].busy = false; r.ended(which, []) }
+/// A piece that was asked for came, with all that was there already; `ends` when there is no more. It waits until the app had it
+/// before it takes another: what a program writes too fast waits in the pipe.
+pub fn Run.came(mut r: Run, which: u64, got: [u8], ends: bool, now: u64) {
+    r.flows[which].busy = false
+    if which == SCREEN {
+        // A new console asks what it is shown on, and waits a while for the answer.
+        if std.bytes.find(got, 0, got.len(), b"\x1b[c") < got.len() { r.put(KEYS, b"\x1b[?61c") }
+        if ends { r.close_flow(which) }
+        return
+    }
+    // Something still writes, after all it started was ended.
+    if r.last && !got.is_empty() { r.quiet_at = now + r.rest() }
+    let body = if r.lines { r.split(which, got, ends) } else { got.to_vec() }
+    if ends { r.ended(which, body) } else if !body.is_empty() { r.hand(which, body) }
+}
+fn Run.close_flow(mut r: Run, which: u64) {
+    if !r.flows[which].open { return }
+    r.flows[which].open = false
+    r.flows[which].busy = false
+    r.todo.push(.CloseFlow(which))
+}
+fn Run.ended(mut r: Run, which: u64, move body: Vec<u8>) {
+    r.close_flow(which)
+    r.flows[which].ends = true
+    if which == SCREEN { return }
+    let all = if body.is_empty() && r.lines { r.split(which, [], true) } else { body }
+    if all.is_empty() { r.had(which) } else { r.hand(which, all) }
+}
+fn Run.hand(mut r: Run, which: u64, move body: Vec<u8>) {
+    r.flows[which].held = true
+    r.todo.push(.Hand { flow: which, code: r.flows[which].code, body })
+}
+/// The lines that are whole now, each with its length.
+fn Run.split(mut r: Run, which: u64, s: [u8], ends: bool) -> Vec<u8> {
+    let body = std.bytes.Bytes.new()
+    let rest = std.mem.replace(mut r.flows[which].rest, [])
+    let at: u64 = 0
+    while at < s.len() {
+        let stop = std.bytes.find_byte(s, at, s.len(), '\n')
+        if rest.len() + stop - at > LONGEST {
+            r.end(FAILED, "a line is longer than 8 MiB")
+            return body.into_vec()
+        }
+        if stop == s.len() || !rest.is_empty() { rest.push_bytes(s[at..stop]) }
+        if stop == s.len() { break }
+        if rest.is_empty() { put_line(mut body, s[at..stop]) } else { put_line(mut body, rest); rest.clear() }
+        at = stop + 1
+    }
+    if ends && !rest.is_empty() { put_line(mut body, rest); rest.clear() }
+    r.flows[which].rest = rest
+    body.into_vec()
+}
+fn put_line(mut to: std.bytes.Bytes, s: [u8]) {
+    let n = s.len()
+    host.win.term.bytes.put_data(mut to, if n > 0 && s[n - 1] == '\r' { s[..n - 1] } else { s })
+}
+/// `Do.Write` has ended: how much of it was taken, or none when that failed.
+pub fn Run.wrote(mut r: Run, which: u64, n: Option<u64>) { r.sinks[which].wrote(n).push(mut r.todo, which) }
+
+// ---- Ending
+
+/// Asks all it started to end, and makes them after a while. One that ended by itself is ending already.
+fn Run.end(mut r: Run, why: u32, words: str) {
+    if r.done || r.ending { return }
+    r.why = why
+    r.words = words.clone()
+    r.asked = TERMINATE
+    r.wind()
+}
+fn Run.wind(mut r: Run) {
+    if r.ending { return }
+    r.ending = true
+    r.still(false)
+    // The console's end tells all in it, and Windows ends those that do not see to it.
+    r.todo.push(.CloseWindows)
+    r.close_console()
+    r.todo.push(.Look)
+}
+/// `Do.Look`: something runs in the job, or nothing.
+pub fn Run.left(mut r: Run, any: bool, now: u64) { r.force_at = now + (if any { GRACE } else { 0 }) }
+/// How long nothing comes before it counts as all. A console takes its time to show the last of it and to go.
+fn Run.rest(r: Run) -> u64 { if r.terminal { 2000 } else { GRACE } }
+
+/// What is due by now, one thing at a time: true when there was one, and then it is asked again after `todo` is done. `runs`: the
+/// program has not ended. `more`: the piece that was asked for from this flow is there, or `PeekNamedPipe` says that there is one.
+pub fn Run.tick(mut r: Run, now: u64, runs: () -> bool, more: u64 -> bool) -> bool {
+    if r.done { return false }
+    if now >= r.time_at {
+        r.time_at = NEVER
+        r.end(TIMED_OUT, "its time was over")
+        return true
+    }
+    if now >= r.force_at {
+        r.force_at = NEVER
+        if !r.dead && runs() { r.forced = true }
+        r.todo.push(.EndJob)
+        r.last = true
+        r.quiet_at = now + r.rest()
+        return true
+    }
+    if now < r.quiet_at { return false }
+    r.quiet(now, more)
+    true
+}
+/// Everything it started is over. Whoever else has its output open is no longer waited for.
+fn Run.quiet(mut r: Run, now: u64, more: u64 -> bool) {
+    if r.dead {
+        for i in OUTPUT..SCREEN {
+            if !r.done && r.flows[i].reads() && !more(i) { r.ended(i, []) }
+        }
+    }
+    // It has not ended, something is there still, or the app has not had the last piece yet: once more after that.
+    r.quiet_at = now + GRACE
+}
+/// The program ended, with this code.
+pub fn Run.exited(mut r: Run, code: u32) {
+    r.dead = true
+    r.code = code
+    r.wind()
+    r.settle()
+}
+fn Run.settle(mut r: Run) {
+    if !r.dead || r.done || !r.flows[OUTPUT].over || !r.flows[ERRORS].over { return }
+    for i in 0..r.sinks.len() { r.sinks[i].stop().push(mut r.todo, i) }
+    r.todo.push(.EndJob)
+    let signal = if r.forced { "SIGKILL" } else if r.code != INTERRUPTED { "" } else {
+        match r.asked { QUIT => "SIGQUIT", HANGUP => "SIGHUP", TERMINATE => "SIGTERM", _ => "SIGINT" }
+    }
+    r.todo.push(.Tell { code: ON_ENDED, body: say_ended(r.code, signal, r.why, r.words) })
+    r.finish()
+}
+
+// ---- What the app hears. A piece of output, and of errors, is what the program wrote; with lines each has its length.
+
+fn say_started(id: u32) -> Vec<u8> { let b = std.bytes.Bytes.new(); host.win.term.bytes.put_u32(mut b, id); b.into_vec() }
+pub fn say_lost(l: host.win.term.launch.Lost) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    host.win.term.bytes.put_u32(mut b, l.why)
+    host.win.term.bytes.put_str(mut b, l.words)
+    b.into_vec()
+}
+/// `signal` is "" for one that ended by itself, with `code`.
+fn say_ended(code: u32, signal: str, why: u32, words: str) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    host.win.term.bytes.put_flag(mut b, signal.is_empty())
+    host.win.term.bytes.put_u32(mut b, if signal.is_empty() { code } else { 0 })
+    host.win.term.bytes.put_str(mut b, signal)
+    host.win.term.bytes.put_u32(mut b, why)
+    host.win.term.bytes.put_str(mut b, words)
+    b.into_vec()
+}

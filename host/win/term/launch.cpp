@@ -59,7 +59,8 @@ static std::wstring endingOf(const std::wstring &path) {
     CharLowerBuffW(s.data(), DWORD(s.size()));
     return s;
 }
-static bool isBatch(const std::wstring &path) { const auto e = endingOf(path); return e == L".cmd" || e == L".bat"; }
+/// Windows drops dots and blanks at the end of a file's name: "a.bat. " is a batch file too.
+static bool isBatch(const std::wstring &path) { const auto e = endingOf(path.substr(0, path.find_last_not_of(L". ") + 1)); return e == L".cmd" || e == L".bat"; }
 static bool isProgram(const std::wstring &path) { const auto e = endingOf(path); return e == L".exe" || e == L".com" || e == L".cmd" || e == L".bat"; }
 /// With the ending of a program when it was left out; empty when there is none.
 static std::wstring programAt(const std::wstring &path, const Names &names) {
