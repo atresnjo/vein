@@ -239,23 +239,33 @@ void titleBarsFollow();
 /// Whether a look of its own follows the pointer. node.cpp
 bool hasLooks(const Node &n);
 
-// ---- focus.cpp
+// ---- focus.blood and keys.blood. Those that take a `Win` are written out after it, below.
 
-bool keyMessage(Win &w, UINT msg, WPARAM wp, LPARAM lp, LRESULT &result);
-void focusGone(Node &n);
-void focusCommitted();
+extern "C" {
+bool VeinKeyMessage(Window *w, uint32_t message, WPARAM wp, LPARAM lp, LRESULT *result);
+void VeinFocusGone(Node *n, bool left);
+void VeinFocusCommitted();
+void VeinFocusLeaves(Node *n);
+void VeinSetFocus(Window *w, Node *n, uint32_t how);
+void VeinWindowKeyboard(Window *w, bool on);
+bool VeinTakesRows(Node *n, Window *w);
+void VeinClicked();
+}
+/// A message of the keyboard; true when it was one that is used.
+inline bool keyMessage(Win &w, UINT msg, WPARAM wp, LPARAM lp, LRESULT &result);
+/// `n` hides, or with `left` leaves for good.
+inline void focusGone(Node &n, bool left = false) { VeinFocusGone(&n, left); }
+inline void focusCommitted() { VeinFocusCommitted(); }
 /// `n`, or what it is in, is on its way out: the keyboard goes to where a trap for Tab took it from now, not when that is over.
-void focusLeaves(Node &n);
+inline void focusLeaves(Node &n) { VeinFocusLeaves(&n); }
 /// Gives the keyboard to `n`; null for none.
-void setFocus(Win &w, Node *n, Focused how);
+inline void setFocus(Win &w, Node *n, Focused how);
 /// The window got or lost the keyboard.
-void windowFocus(Win &w, bool on);
+inline void windowFocus(Win &w, bool on);
 /// A press on a row in it gives it the focus: a list that has it for all of its rows.
-bool takesRows(Node &n, Win &w);
-/// Whether the focus was moved by the keyboard last, so that it shows.
-bool focusShows();
-void clicked();
-void releaseKeys();
+inline bool takesRows(Node &n, Win &w);
+/// A click: the focus does not show from here on.
+inline void clicked() { VeinClicked(); }
 
 // ---- scroll.blood, through flat_scroll.cpp
 
@@ -423,4 +433,11 @@ inline void pointerGone(Node &n) { VeinPointerGone(&n); }
 inline bool dragsWindow(Win &w, Point p) { return VeinDragsWindow(&w, p.x, p.y); }
 /// Whether a press acts on it: it is there to be met at all.
 inline bool acts(Node &n) { return VeinPointerActs(&n); }
+
+// ---- focus.blood and keys.blood, for a `Win`
+
+inline bool keyMessage(Win &w, UINT msg, WPARAM wp, LPARAM lp, LRESULT &result) { return VeinKeyMessage(&w, msg, wp, lp, &result); }
+inline void setFocus(Win &w, Node *n, Focused how) { VeinSetFocus(&w, n, uint32_t(how)); }
+inline void windowFocus(Win &w, bool on) { VeinWindowKeyboard(&w, on); }
+inline bool takesRows(Node &n, Win &w) { return VeinTakesRows(&n, &w); }
 }
