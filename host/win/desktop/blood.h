@@ -19,5 +19,15 @@ bool VeinShows();
 void VeinOpenedAgain();
 bool VeinIconToFile(int32_t side, const char *path, uint64_t length);
 
+// updates and the installation
+/// Whether it came as a package of Windows', which installs and updates it. app.cpp
+bool VeinPackaged();
+/// Starts this program again, to go on when this one ended. app.cpp
+bool VeinStartNext();
+/// Has Windows know which links and files are the app's. registry.cpp
+void VeinRegOpens();
+/// The app's icon, `side` pixels square; the caller destroys it. icon.cpp
+HICON VeinIconOfApp(int32_t side);
+
 }
 }
