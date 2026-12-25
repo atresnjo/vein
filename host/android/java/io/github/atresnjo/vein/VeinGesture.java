@@ -172,7 +172,7 @@ final class VeinGesture implements View.OnTouchListener {
         return s != null && ((s.focused != null && s.focused.says()) || (s.focusRing != null && s.focusRing.on()));
     }
     /** Vein's own boxes and texts: a system control of another part (A2, A1's fields) keeps its own touches. */
-    private static boolean ours(View v) { return v instanceof VeinBox || v instanceof VeinText; }
+    private static boolean ours(View v) { return v instanceof VeinBox || v instanceof VeinText || v instanceof VeinDraw; } // a canvas hears the finger as a box does
     private static void listen(View v) {
         attach();
         if (!ours(v) && besides(v) == null) return;
