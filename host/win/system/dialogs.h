@@ -1,31 +1,38 @@
 // The system's dialogs and panels, for what opens them besides the services: controls, menus, the web view.
 #pragma once
 #include "system.h"
-
-/// The share sheet, one at a time: another takes its place. `over` is NULL for the window the user is in. `fields` are a text, a link,
-/// a title and a list of whole paths; `request` hears how it ended. dialogs_share.blood
-extern "C" void VeinShareSheet(HWND over, uint32_t request, const uint8_t *fields, uint64_t size);
+#include "blood.h"
 
 namespace vein::sys {
 
-/// Runs `show` on a thread of its own with a COM apartment, so that the app goes on while the dialog waits. Dialogs that hold
-/// up the window come one after the other. `over` is the window it opens over, NULL when none is on the screen. On the UI thread.
-void ask(std::function<void(HWND over)> show);
-/// Whether the words run from right to left, for a dialog's layout.
-bool mirrored();
+// dialogs_panel.blood. `to` is held while the panel is open.
+extern "C" void VeinOpenColors(uint32_t now, PanelCalls *to);
+extern "C" void VeinCloseColors();
+extern "C" void VeinOpenFonts(const char *family, uint64_t length, float size, PanelCalls *to);
+extern "C" void VeinCloseFonts();
 
-/// The extensions, without a dot, of types given as extensions or by Apple's names. It leaves out those it does not know, and
-/// is empty when any file will do or none is left.
-std::vector<std::string> extensionsOf(const std::vector<std::string> &types);
+/// Hands on what a panel tells. There is one of each panel, so one of these each, for good.
+struct PanelHeard final : Standing<PanelCalls> {
+    std::function<void(std::optional<uint32_t>)> colors;
+    std::function<void(const std::string &family, float size)> fonts;
+    void STDMETHODCALLTYPE color(uint32_t argb) override { if (auto to = colors) to(argb); }
+    void STDMETHODCALLTYPE font(const char *family, uint64_t length, float size) override { if (auto to = fonts) to({family, size_t(length)}, size); }
+    void STDMETHODCALLTYPE closed() override { if (auto to = colors) to(std::nullopt); else if (auto to = fonts) to({}, 0); }
+};
+inline PanelHeard &colorsHeard() { static auto &heard = *new PanelHeard; return heard; }
+inline PanelHeard &fontsHeard() { static auto &heard = *new PanelHeard; return heard; }
 
 /// The color panel. There is one: opened again it shows another color and tells another. `to` hears each color picked, and
 /// nothing once the user closed it. 0xAARRGGBB; the panel leaves the opacity as it was.
-void openColors(uint32_t now, std::function<void(std::optional<uint32_t>)> to);
-void closeColors();
+inline void openColors(uint32_t now, std::function<void(std::optional<uint32_t>)> to) {
+    colorsHeard().colors = std::move(to);
+    VeinOpenColors(now, &colorsHeard());
+}
+inline void closeColors() { VeinCloseColors(); }
 /// The font panel, in the same way. A size of 0 says that the user closed it.
-void openFonts(const std::string &family, float size, std::function<void(const std::string &family, float size)> to);
-void closeFonts();
-
-/// Prints a file, or the window the user is in for an empty path, after asking how. Answers `request`.
-void print(uint32_t request, const std::string &path);
+inline void openFonts(const std::string &family, float size, std::function<void(const std::string &family, float size)> to) {
+    fontsHeard().fonts = std::move(to);
+    VeinOpenFonts(family.data(), family.size(), size, &fontsHeard());
+}
+inline void closeFonts() { VeinCloseFonts(); }
 }

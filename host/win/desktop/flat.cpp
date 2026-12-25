@@ -25,12 +25,4 @@ extern "C" plain::Reader VeinPixelsOfFile(const char *path, uint64_t n, uint32_t
     return pixels(p, why);
 }
 
-// notices
-extern "C" void VeinToFront() { desk::toFront(); }
-extern "C" bool VeinShows() { return desk::shows(); }
-extern "C" void VeinOpenedAgain() { desk::openedAgain(); }
-// registry, updates and the installation
-extern "C" bool VeinPackaged() { return desk::packaged(); }
-extern "C" bool VeinStartNext() { return desk::startNext(); }
-
 }

@@ -14,7 +14,7 @@ app made with Vein contains the parts it uses, so whoever ships one probably has
 | The loader of WebView2, in Windows apps that show web pages. It is not in this repository: `tools/windows/setup` fetches it | `host/win/media/use/web.blood` | [Microsoft.Web.WebView2](https://www.nuget.org/packages/Microsoft.Web.WebView2) 1.0.4443.33 | BSD 3-Clause |
 | ThumbHash | `host/shared/image_hash.blood`, `host/win/picture/hash_pixels.blood` | [ThumbHash](https://github.com/evanw/thumbhash) | MIT |
 | BlurHash | `host/shared/image_hash.blood`, `host/win/picture/hash_pixels.blood` | [BlurHash](https://github.com/woltapp/blurhash) | MIT |
-| Paths of symbols Windows has no sign for | `host/win/picture/symbol_paths.cpp` | [Fluent UI System Icons](https://github.com/microsoft/fluentui-system-icons) | MIT |
+| Paths of symbols Windows has no sign for | `host/win/picture/symbol_paths.blood` | [Fluent UI System Icons](https://github.com/microsoft/fluentui-system-icons) | MIT |
 | Ticks of a scale | `plot/scale.blood` | [d3-array](https://github.com/d3/d3-array) | ISC |
 | Squarified treemap | `plot/tree.blood` | [d3-hierarchy](https://github.com/d3/d3-hierarchy) | ISC |
 | Layout of flows between nodes | `plot/flow.blood` | [d3-sankey](https://github.com/d3/d3-sankey) | BSD 3-Clause |
@@ -36,17 +36,19 @@ They were translated and changed: to Blood, and for the Windows host to C++. The
 `vein/motion.blood`, `plot/flow.blood`, `plot/tree.blood`, `base/md_stream.blood`, `base/diff.blood`,
 `base/diff_patch.blood`, `base/code_edit.blood`, `base/code_text.blood`, `base/languages.blood`, `base/syntax.blood`,
 `base/grid.blood`, `base/color.blood`, `base/pagination.blood`, `base/emoji.blood`, `base/rich_history.blood`,
-`base/rich_step.blood`, `base/rich_schema.blood`, `base/rich_rules.blood`, `host/win/core/window.cpp`, `host/win/core/window.blood`, `host/win/core/paint.blood`,
-`host/win/drop/board.blood`, `host/win/drop/carry.blood`, `host/win/drop/drop.blood`, `host/win/drop/formats.blood`, `host/win/desktop/app.cpp`,
+`base/rich_step.blood`, `base/rich_schema.blood`, `base/rich_rules.blood`,
+`host/win/core/window.cpp`, `host/win/core/window.blood`, `host/win/core/paint.blood`,
+`host/win/drop/board.blood`, `host/win/drop/carry.blood`, `host/win/drop/drop.blood`,
+`host/win/drop/formats.blood`,
 `host/win/draw/art.blood`, `host/win/draw/conic.blood`, `host/win/draw/gradient.blood`,
-`host/win/draw/trace.blood`, `host/win/desktop/status.cpp`, `host/win/term/launch.blood`,
+`host/win/draw/trace.blood`, `host/win/term/launch.blood`,
 `host/win/term/process.blood`,
 `host/win/term/process_once.blood`, `host/win/term/process_run.blood`,
 `host/win/touch/slide.blood`, `host/win/media/use/video.blood`, `host/win/media/use/video_player.blood`,
 `host/win/media/use/video_screen.blood`, `host/win/media/use/web.blood`, `host/win/media/use/web_going.blood`,
 `host/win/media/use/web_files.blood`, `host/win/media/use/web_input.blood`,
 `host/win/term/launch_win.blood`, `host/win/term/process_pipe.blood`, `host/win/term/process_win.blood`,
-`host/win/desktop/launch.blood`, `host/win/desktop/registry.blood`, `host/win/desktop/status.blood`,
+`host/win/desktop/launch.blood`, `host/win/desktop/app.blood`, `host/win/desktop/registry.blood`, `host/win/desktop/status.blood`,
 `host/win/desktop/hotkey.blood`, `host/win/desktop/icon.blood`, `host/win/system/notices.blood`,
 `host/win/system/notices_plan.blood`, `host/win/system/notices_win.blood`, `host/win/desktop/registry_win.blood`,
 `host/win/system/dialogs_share.blood`, `host/win/update/swap.blood`, `host/win/update/swap_win.blood`.

@@ -1,6 +1,5 @@
 // The C++ side of blood.h.
 #include "blood.h"
-#include "../draw/effect.h"
 #include "../system/system.h"
 #include <algorithm>
 
@@ -17,12 +16,6 @@ bool VeinNavAbove(Node *n, const Node *under) {
     std::rotate(a, a + 1, b + 1);
     return true;
 }
-
-bool VeinNavPasses(Node *page) { return art::passes(*page); }
-void VeinNavPassThrough(Node *page, Node *at, Node *without, bool back, void (*done)(IUnknown *), IUnknown *data) {
-    art::passThrough(*page, *at, {without}, back, [done, data = Com<IUnknown>(data)] { done(data.Get()); });
-}
-void VeinNavEndPassage(Node *at) { art::endPassage(*at); }
 
 plain::Reader VeinNavKept(const char *file, uint64_t length) {
     std::vector<std::string> all;

@@ -178,7 +178,8 @@ plain::Reader VeinAboutText(const access::About *a, uint32_t what) { return what
 access::About *VeinAboutNew() { static access::About a; a = {}; return &a; }
 
 access::Words *VeinWordsMake(WordsCalls *calls) { return new BloodWords(calls); }
-void VeinWordsFree(access::Words *w) { delete w; }
+// Whoever has them now may still ask: to show a place may be what took the node away.
+void VeinWordsFree(access::Words *w) { post([w] { delete w; }); }
 WordsCalls *VeinWordsCalls(access::Words *w) {
     auto *b = dynamic_cast<BloodWords *>(w);
     if (b) b->calls->AddRef();

@@ -1,4 +1,4 @@
-// What the Blood of spell.blood and fonts.blood uses of the C++.
+// What the Blood of spell.blood uses of the C++.
 #pragma once
 #include "../blood.h"
 
