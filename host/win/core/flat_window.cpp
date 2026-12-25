@@ -23,11 +23,6 @@ extern "C" {
 Window *VeinWinShell(uint64_t state) { return new Win(state); }
 void VeinWinShellFree(Window *w) { delete static_cast<Win *>(w); }
 Node *VeinNodeNew() { return new Node; }
-void VeinNodePutBefore(Node *n, Node *before) {
-    auto &all = n->parent->children;
-    all.erase(std::remove(all.begin(), all.end(), n), all.end());
-    all.insert(std::find(all.begin(), all.end(), before), n);
-}
 bool VeinObjectHeard() { return bool(hooks().object); }
 }
 

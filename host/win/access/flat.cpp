@@ -20,17 +20,6 @@ void VeinAccessLooks(access::Type *t, const LetterLooks *how, const char *family
     t->fg = how->fg; t->bg = how->bg;
 }
 void VeinPutUnits(OutWide *o, const wchar_t *text, uint64_t units) { reinterpret_cast<std::wstring *>(o)->assign(text, size_t(units)); }
-plain::Reader VeinAccessPieces(SpeaksCalls *s, Node *n, uint32_t part) {
-    std::vector<access::Piece> pieces;
-    s->axPieces(n, part, out(pieces));
-    std::string all;
-    for (const access::Piece &p : pieces) {
-        const uint32_t head[2] = {p.part, 0};
-        all += bytesOf(head, 2);
-        all += bytesOf(&p.node, 1);
-    }
-    return lend(std::move(all));
-}
 plain::Reader VeinAccessSlice(access::Words *w, uint32_t at, uint32_t length) { const std::wstring s = w->slice({at, length}); return lend(bytesOf(s.data(), s.size())); }
 plain::Reader VeinAccessRects(access::Words *w, uint32_t at, uint32_t length) { const std::vector<Rect> all = w->rects({at, length}); return lend(bytesOf(all.data(), all.size())); }
 plain::Reader VeinAccessType(access::Words *w, uint32_t at, AccessType *seen) {

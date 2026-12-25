@@ -32,12 +32,8 @@ plain::Reader VeinWordsType(access::Words *w, uint32_t at);
 
 // ---- loop.blood. First what it asks of the C++
 
-/// The end of any node; `VeinNodeNew` is below, for windows.
+/// The end of any node, once node.blood let go of its children's list; `VeinNodeNew` is below, for windows.
 void VeinNodeDelete(Node *n);
-/// `Node::children`: one in at a place, one out, and all of them anew.
-void VeinNodePutChild(Node *n, uint32_t at, Node *child);
-void VeinNodeTakeChild(Node *n, Node *child);
-void VeinNodeSetChildren(Node *n, const uint64_t *all, uint64_t count);
 /// Tells what the parts keep on a node that it leaves.
 void VeinExtrasGone(Node *n);
 
@@ -88,12 +84,6 @@ void VeinKeyFree(Key *k);
 
 // ---- paint.blood
 
-/// `Node::last`: what a node covered in its window when it was drawn last, with all in it and by itself; the sheets it
-/// begins and ends in; whether it asked to be drawn, was ever marked, draws anything, and has a border or decorations to
-/// draw last.
-struct Covered { Rect all, own; uint32_t from, to; bool touched, known, paints, edged; };
-void VeinCoveredOf(const Node *n, Covered *out);
-void VeinSetCovered(Node *n, const Covered *c);
 /// Its decorations: how many; how far around it the farthest reads what lies below, -1 for none; whether one draws over
 /// `part` (its own points) last.
 uint32_t VeinDecorCount(const Node *n);
@@ -110,9 +100,6 @@ void VeinWinShellFree(Window *w);
 void VeinWindowRedrawNode(Window *w, Node *n);
 /// A node of no kind of its own: the content of a window, the page of a view's window.
 Node *VeinNodeNew();
-/// Moves `n`, which is among its parent's children, to just before `before` there; to the end for null. C++ for as long as the
-/// children of a node are.
-void VeinNodePutBefore(Node *n, Node *before);
 /// Whether anybody answers WM_GETOBJECT. Where nobody does, Windows does.
 bool VeinObjectHeard();
 
