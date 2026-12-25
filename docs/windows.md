@@ -75,9 +75,9 @@ Every `.cpp` in `host/win/*/` is compiled into the app. A file names the librari
 | `host/win/core/app.blood`, `work.blood`, `script.blood` | appearance, languages, the app's life (`flat_app.cpp` has host.h's functions for languages, a line each); `Cmds.work`; `VEIN_SCRIPT` and its verbs (`flat_script.cpp` has what it asks of the C++) |
 | `host/win/core/monitor.blood`, `crash.cpp` | the performance monitor and its panel; what is left of an app that crashed |
 | `host/win/core/core.h` | what these files share. Other folders use `host.h` alone |
-| `host/win/text/` | In Blood: `layout.blood` sets, measures and draws every text, with `style.blood` and `cut.blood`; `text.blood` is the text node and what Blood asks while it lays out; `fonts.blood`; `edit.blood` with `editor.blood` and `bounds.blood` has the letters, selection, undo and keys of a text that is edited; `input.blood` is the store of input methods; `field.blood` fields and areas, their paragraphs `sheet.blood`; `select.blood` selecting text nobody types in; `acts.blood` the menu of texts; `spell.blood` misspelled words; `attached.blood` pictures among words. What C++ of other parts still uses: `input.h` for the loop, `field.h` (a node that is a `text::Acts`) |
+| `host/win/text/` | In Blood: `layout.blood` sets, measures and draws every text, with `style.blood` and `cut.blood`; `text.blood` is the text node and what Blood asks while it lays out; `fonts.blood`; `edit.blood` with `editor.blood` and `bounds.blood` has the letters, selection, undo and keys of a text that is edited; `input.blood` is the store of input methods; `field.blood` fields and areas, their paragraphs `sheet.blood`; `select.blood` selecting text nobody types in; `acts.blood` the menu of texts; `spell.blood` misspelled words; `attached.blood` pictures among words. What C++ of other parts still uses: `field.h` (a node that is a `text::Acts`) |
 | `host/win/overlay/` | In Blood: `menu.blood`, the host's own menus, for every part that opens one; `overlay.blood`: what floats above a window; `words.blood`: Windows' words for menus and keys |
-| `host/win/system/` | In Blood: `common.blood`: the ear, queues of work off the main thread, mail, what Windows says of the program and of errors; `files.blood`: files and their places; `http_win.blood`: requests, for every part that loads something; `dialogs_panel.blood`: the color and font panels, also for controls. `system.h` has thin lines over them for the C++ that is left (core/loop.cpp) |
+| `host/win/system/` | In Blood: `common.blood`: the ear, queues of work off the main thread, mail, what Windows says of the program and of errors; `files.blood`: files and their places; `http_win.blood`: requests, for every part that loads something; `dialogs_panel.blood`: the color and font panels, also for controls. |
 | `host/win/picture/` | In Blood: `pic.blood`: a decoded picture, its frames as `bits.blood` objects (pixels in memory of their own), and their bitmaps on the device. `loading.blood`: what is in memory and loads that several wait for, decoded on the threads of `workers.blood`; `web.blood`, `web_win.blood`: downloads and what is kept on the disk; `decode.blood` (with `decode_reel.blood` for animations and `decode_pdf.blood` for PDF pages through WinRT), `svg.blood`, `hash.blood`: files to pictures; `pixels.blood`: codecs, pixels to files, turned and softened; `easel.blood`: drawing off the main thread; `shrink_win.blood`, with `shrink.blood` for what it decides without Windows: the services `picture.shrink`, `picture.kind` and `picture`; `held.blood`: pictures by their source held and drawn, for the Blood of other parts; `image_node.blood`: the component `image`, with `image.blood` for what it decides without Windows; `symbol.blood`: symbols. |
 | `host/win/draw/` | `art.blood`: shapes, pens, gradients, recordings of what a node draws, words; `trace.blood`: paths; `canvas.blood`, `glyph.blood`: canvases; `looks.blood`, `looks_win.blood`: what decorates a box; `filter.blood`, `filter_win.blood`: filters and backdrops; `hlsl.blood`, `shader.blood`: the apps' shaders, with `shader_logic.blood`; `effect.blood`: shaders over nodes, windows, and what comes and goes, with `effect_logic.blood`; `plot.blood`, `plot_marks.blood`: charts; `shade.blood`: the fields of color pickers |
 | `host/win/desktop/` | In Blood: the app among others: `app.blood` one copy and quitting, `taskbar.blood`, `status.blood` the notification area, `registry.blood`, `icon.blood`, `hotkey.blood` |
@@ -515,8 +515,8 @@ while it is open; those that hold up the window come one after the other. In a s
 
 What other parts need to know:
 
-- **Files and their places** are `system/files.blood`: `file_of`, `read`, `write`, `make_folder` and `disk`; `sys::readFile`, `writeFile` and
-  `makeFolder` of `system.h` for the C++ that is left. A path that leads out of the app's folders names no file.
+- **Files and their places** are `system/files.blood`: `file_of`, `read`, `write`, `make_folder` and `disk`. A path that
+  leads out of the app's folders names no file.
 - **`host.win.system.dialogs.ask(request, state, { over, s => … })`** is for a dialog of a part's own: it waits for its turn in the line of
   dialogs. `system/dialogs_panel.blood` opens the color panel and the font panel for part 13's `color` and `font` controls too.
 - **`host.win.system.common.owner`** is the window a dialog goes over: never a panel, and NULL when none is on the screen.
@@ -565,9 +565,9 @@ Mac: `host/mac/desktop/app.blood`, `dock.blood`, `status.blood`, `hotkey.blood`,
 
 Written, and tried as [State](#state) says. For others in it:
 
-- **`desktop/desktop.h`**: the app to the front, whether a window shows, whether it is packaged, icons from drawings, and
-  `startNext`, which opens another copy that waits until this one is gone (for updates).
-- **`sys::sealed` and `sys::keptPairs`** of `system.h`: bytes only this user of this computer can read, and small things by name.
+- **`desktop/app.blood`**: the app to the front, whether a window shows, whether it is packaged, icons from drawings, and
+  `start_next`, which opens another copy that waits until this one is gone (for updates).
+- **`sealed`** of `system/settings_win.blood`: bytes only this user of this computer can read.
 - **One copy.** The first one of an app has a mutex and a title on its hidden window by which others find it. One started with
   links, files or a task of the jump list hands them over and ends. One started with nothing does so when the app wants a single
   copy (`app single`), or when the first one shows no window; else it goes on beside it.
