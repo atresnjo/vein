@@ -1,0 +1,382 @@
+/// The editor that C++ derives from, `text::Editor` of text/edit.h: an object whose state holds the editor, and the class
+/// that derives answers through `host.EditorCalls`. What the editor does is host/win/text/editor.blood; here is what keeps
+/// it between calls and tells C++, ICU's stops between characters and words, and the exports edit.h calls. On the UI thread.
+namespace host.win.text.edit
+
+/// `who` is not held: it holds this, and is there for as long. The editor lies on the heap. `busy` while a call has it:
+/// another that comes in meanwhile does nothing. `tell` is what the call tells `who` when it is done, `NONE`, `MOVED`,
+/// `EDITED` or `PASTE` (to ask `pasteOther` first). `told_*` is what `who` holds.
+@derive(Copy) struct Edit {
+    who: host.EditorCalls
+    editor: host.win.code.kept.Kept<fn(host.win.text.editor.Editor) -> ()>
+    busy: bool
+    tell: u32
+    told: bool
+    told_turn: u32
+    told_anchor: u32
+    told_caret: u32
+    told_flags: u32
+}
+const EDIT: win.Kind<Edit> = win.kind("host.win.text.edit")
+
+priv const NONE: u32 = 0
+priv const MOVED: u32 = 1
+priv const EDITED: u32 = 2
+priv const PASTE: u32 = 3
+
+pub fn load() needs { host.win.All, std.Unsafe } {
+    EDIT.begin()
+    let t: win.IUnknown = EDIT.face()
+    win.Basis.last(t.raw, { me => gone(win.IUnknown { raw: me }) })
+    EDIT.done()
+}
+
+/// A new editor for `who`, which is not asked anything yet: the class that derives is not built.
+pub fn made(who: host.EditorCalls) -> win.Own<win.IUnknown> needs { host.win.All, std.Unsafe } {
+    let e: win.Own<win.IUnknown> = EDIT.make()
+    let kept = host.win.code.kept.of(host.win.text.editor.Editor.new())
+    EDIT.edit(e.it(), { mut s => s.who = who; s.editor = kept })
+    e
+}
+priv fn gone(me: win.IUnknown) needs { host.win.All, std.Unsafe } { EDIT.state(me).editor.drop() }
+
+// ---- A call
+
+/// Begins a call of C++: the object stays until `closed`, also when `who` lets go of it meanwhile, and what `who` sets
+/// (`how`, `longest`) is read now. False when another call is going on: then this one does nothing.
+priv fn opened(me: win.IUnknown) -> bool needs { host.win.All, std.Unsafe } {
+    if EDIT.state(me).busy { return false }
+    win.held(me.raw)
+    let who = EDIT.state(me).who
+    let (how, longest) = (who.how(), who.longest())
+    EDIT.edit(me, { mut s => s.busy = true; s.tell = NONE })
+    EDIT.state(me).editor.edit({ mut e =>
+        e.line = how & 1 != 0
+        e.read_only = how & 2 != 0
+        e.secret = how & 4 != 0
+        e.longest = longest
+    })
+    true
+}
+/// Ends it: tells `who` what it holds now, when that changed, and then of an edit or a move, after which `who` may be gone.
+priv fn closed(me: win.IUnknown) needs { host.win.All, std.Unsafe } {
+    let s = EDIT.state(me)
+    let (turn, anchor, caret, flags) = s.editor.read({ e => {
+        let (undo, redo) = e.has_steps()
+        (e.turn(), e.anchor(), e.caret(), (if e.upper() { 1u32 } else { 0 }) | (if e.grouping() { 2 } else { 0 }) | (if undo { 4 } else { 0 }) | (if redo { 8 } else { 0 }))
+    } })
+    let fresh = !s.told || s.told_turn != turn
+    EDIT.edit(me, { mut t => t.busy = false; t.told = true; t.told_turn = turn; t.told_anchor = anchor; t.told_caret = caret; t.told_flags = flags })
+    if fresh {
+        let text = s.editor.read({ e => e.value().to_owned() })
+        s.who.holds(text.view_of(), anchor, caret, flags | 16)
+    } else if s.told_anchor != anchor || s.told_caret != caret || s.told_flags != flags {
+        s.who.holds([], anchor, caret, flags)
+    }
+    if s.tell == EDITED { s.who.edited() } else if s.tell == MOVED { s.who.moved() }
+    win.let_loose(me.raw)
+}
+
+/// What the editor asks while it works, which only `who`, the clipboard and ICU know: what is not known yet is noted as
+/// `open`, found out, and the editor works again from where it began, until all is known. What it tells is kept for the end.
+struct Asks {
+    places: Vec<(f32, f32, u32, bool)> = []
+    carets: Vec<(u32, bool, host.win.text.editor.Rect)> = []
+    lines: Vec<(u32, bool, u32, u32)> = []
+    backs: Vec<(u32, bool)> = []
+    page: Option<f32> = .None
+    cuts: Vec<(bool, host.win.text.bounds.Stops)> = []
+    copied: Vec<(Vec<u16>, bool)> = []
+    board: Option<Option<Vec<u16>>> = .None
+    open: Open = .Nothing
+    tell: u32 = 0
+}
+enum Open { Nothing, Place { x: f32, y: f32 }, Caret { at: u32, upper: bool }, Line { at: u32, upper: bool }, Back { at: u32 }, Page, Cut { a: u32, b: u32, words: bool }, Copy(Vec<u16>), Board }
+
+priv fn Asks.ask(mut a: Asks, move o: Open) { if a.open is .Nothing { a.open = o } }
+impl host.win.text.editor.Shows for Asks {
+    fn place_at(mut a: Self, _e: host.win.text.editor.Editor, p: host.win.text.editor.Point) -> (u32, bool) {
+        for (x, y, at, upper) in a.places { if x == p.x && y == p.y { return (at, upper) } }
+        a.ask(.Place { x: p.x, y: p.y })
+        (0, false)
+    }
+    fn caret_at(mut a: Self, _e: host.win.text.editor.Editor, at: u32, upper: bool) -> host.win.text.editor.Rect {
+        for (k, up, r) in a.carets { if k == at && up == upper { return r } }
+        a.ask(.Caret { at, upper })
+        host.win.text.editor.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+    }
+    fn line_at(mut a: Self, _e: host.win.text.editor.Editor, at: u32, upper: bool) -> host.win.text.editor.Line {
+        for (k, up, from, to) in a.lines { if k == at && up == upper { return host.win.text.editor.Line { from, to } } }
+        a.ask(.Line { at, upper })
+        host.win.text.editor.Line { from: 0, to: 0 }
+    }
+    fn runs_back(mut a: Self, _e: host.win.text.editor.Editor, at: u32) -> bool {
+        for (k, back) in a.backs { if k == at { return back } }
+        a.ask(.Back { at })
+        false
+    }
+    fn shows(mut a: Self, _e: host.win.text.editor.Editor) -> f32 {
+        if a.page is .Some(p) { return p }
+        a.ask(.Page)
+        0.0
+    }
+    fn edited(mut a: Self, _e: host.win.text.editor.Editor) { if a.tell < EDITED { a.tell = EDITED } }
+    fn moved(mut a: Self, _e: host.win.text.editor.Editor) { if a.tell < MOVED { a.tell = MOVED } }
+    fn to_clipboard(mut a: Self, text: [u16]) -> bool {
+        for (t, went) in a.copied { if std.slice.eq(t.view_of(), text) { return went } }
+        a.ask(.Copy(text.to_vec()))
+        false
+    }
+    fn from_clipboard(mut a: Self) -> Option<Vec<u16>> {
+        if a.board is .Some(there) { return there.clone() }
+        a.ask(.Board)
+        .None
+    }
+    fn paste_other(mut a: Self, _e: host.win.text.editor.Editor) -> bool {
+        a.tell = PASTE
+        true
+    }
+    fn stops(mut a: Self, text: [u16], at: u32, words: bool) -> host.win.text.bounds.Stops {
+        let (from, to) = host.win.text.bounds.reach(text, at)
+        for (w, s) in a.cuts { if w == words && s.a == from && s.b == to { return s.clone() } }
+        a.ask(.Cut { a: from, b: to, words })
+        host.win.text.bounds.rules_at(text, at, words)
+    }
+}
+/// Finds out what is open. False when nothing was.
+priv fn answered(me: win.IUnknown, mut asks: Asks) -> bool needs { host.win.All, std.Unsafe } {
+    let who = EDIT.state(me).who
+    match asks.open {
+        .Nothing => return false
+        .Place { x, y } => {
+            let upper = false
+            let at = who.placeAt(host.Point { x, y }, mut upper)
+            asks.places.push((x, y, at, upper))
+        }
+        .Caret { at, upper } => {
+            let r = host.Rect {}
+            who.caretAt(at, upper, mut r)
+            asks.carets.push((at, upper, host.win.text.editor.Rect { x: r.x, y: r.y, w: r.w, h: r.h }))
+        }
+        .Line { at, upper } => {
+            let (from, to) = (0u32, 0u32)
+            who.lineAt(at, upper, mut from, mut to)
+            asks.lines.push((at, upper, from, to))
+        }
+        .Back { at } => asks.backs.push((at, who.runsBack(at)))
+        .Page => asks.page = .Some(who.shows())
+        .Cut { a, b, words } => asks.cuts.push((words, stops_of(me, a, b, words)))
+        .Copy(t) => {
+            let went = host.C.VeinBoardCopyText(host.of(std.utf16.utf16_to_utf8_lossy(t)))
+            asks.copied.push((t.clone(), went))
+        }
+        .Board => {
+            let there = false
+            let r = host.C.VeinBoardText(mut there)
+            asks.board = .Some(if there { .Some(std.utf16.utf8_to_utf16(r.rest())) } else { .None })
+        }
+    }
+    asks.open = .Nothing
+    true
+}
+/// ICU's stops from `a` to `b` in the editor's text.
+priv fn stops_of(me: win.IUnknown, a: u32, b: u32, words: bool) -> host.win.text.bounds.Stops needs { host.win.All, std.Unsafe } {
+    let part = EDIT.state(me).editor.read({ e => e.value().slice(a.to_u64(), b.to_u64()) })
+    let (stops, wordy) = cut(part, 0, b - a, words)
+    let placed: Vec<u32> = Vec.with_capacity(stops.len())
+    for s in stops { placed.push(a + s) }
+    host.win.text.bounds.Stops { a, b, stops: placed, words: wordy }
+}
+/// Has the editor do something, as often as it takes to know all it asks, and keeps what it did at the end. Whether `f`
+/// said so.
+priv fn run(me: win.IUnknown, move asks: Asks, f: (mut host.win.text.editor.Editor, mut Asks) -> bool) -> bool needs { host.win.All, std.Unsafe } {
+    for _ in 0..16 {
+        let ed = EDIT.state(me).editor.read({ e => e.clone() })
+        asks.tell = NONE
+        let own = f(mut ed, mut asks)
+        if answered(me, mut asks) { continue }
+        EDIT.state(me).editor.edit({ mut e => std.mem.swap(mut e, mut ed) })
+        let tell = asks.tell
+        EDIT.edit(me, { mut s => s.tell = tell })
+        return own
+    }
+    false
+}
+/// What the editor will ask of a key, found out before, so that it works once in most cases.
+priv fn warmed(me: win.IUnknown, k: host.win.text.editor.Key) -> Asks needs { host.win.All, std.Unsafe } {
+    let asks = Asks {}
+    let (tip, above, size) = EDIT.state(me).editor.read({ e => (e.caret(), e.upper(), e.value().len().to_u32()) })
+    let words = k.mods & host.M_CTRL != 0
+    let who = EDIT.state(me).who
+    if k.vk == win.VK_LEFT || k.vk == win.VK_RIGHT { asks.backs.push((tip, who.runsBack(tip))) }
+    if (k.vk == win.VK_HOME || k.vk == win.VK_END) && !words {
+        let (from, to) = (0u32, 0u32)
+        who.lineAt(tip, above, mut from, mut to)
+        asks.lines.push((tip, above, from, to))
+    }
+    if size > 0 && (k.vk == win.VK_LEFT || k.vk == win.VK_RIGHT || k.vk == win.VK_BACK || k.vk == win.VK_DELETE) {
+        let (a, b) = EDIT.state(me).editor.read({ e => host.win.text.bounds.reach(e.value().view_of(), tip) })
+        asks.cuts.push((words, stops_of(me, a, b, words)))
+    }
+    asks
+}
+
+/// A paste that `who` is to try first, when the editor's `paste` began. `who` is asked once the editor is done, for it may
+/// tell the app, which may come back in; when it takes nothing, the clipboard's text is pasted in a call of its own.
+priv fn pasted(me: win.IUnknown) -> bool needs { host.win.All, std.Unsafe } {
+    EDIT.edit(me, { mut s => s.busy = false; s.tell = NONE })
+    if EDIT.state(me).who.pasteOther() {
+        win.let_loose(me.raw)
+        return true
+    }
+    let again = opened(me)
+    win.let_loose(me.raw)
+    if !again { return false }
+    let done = run(me, Asks {}, { mut ed, mut asks => ed.paste_text(mut asks) })
+    closed(me)
+    done
+}
+
+// ---- ICU's stops
+
+/// ICU's iterators over characters and words, made once; 1 where ICU could not make one.
+@derive(Copy) struct Breakers { characters: u64, words: u64 }
+const BREAKERS: win.Fixed<Breakers> = win.fixed("host.win.text.edit.breakers")
+
+/// The stops of icu.dll, so that words in Chinese, Japanese and Thai are found as in the rest of Windows. Without ICU, those
+/// of `bounds.Breaks.Rules`. On the UI thread.
+layer host.win.text.bounds.Breaks.Icu: host.win.text.bounds.Breaks needs { host.win.All, std.Unsafe } {
+    fn cut(s: [u16], a: u32, b: u32, words: bool) -> (Vec<u32>, Vec<bool>) { cut(s, a, b, words) }
+}
+priv fn breaker(words: bool) -> u64 needs { host.win.All, std.Unsafe } {
+    let all = BREAKERS.get()
+    let have = if words { all.words } else { all.characters }
+    if have != 0 { return have }
+    let status = win.cell(win.U_ZERO_ERROR)
+    defer status.release()
+    let it = win.ubrk_open(if words { win.UBRK_WORD } else { win.UBRK_CHARACTER }, 0, win.no_text(), 0, status.at())
+    let made = if it != 0 && status.get() <= win.U_ZERO_ERROR { it } else { 1 }
+    BREAKERS.edit({ mut b => if words { b.words = made } else { b.characters = made } })
+    made
+}
+/// The stops from `a` to `b` and, of words, whether each piece is one: ICU's rule status of a letter, a number, kana or an
+/// ideograph.
+priv fn cut(s: [u16], a: u32, b: u32, words: bool) -> (Vec<u32>, Vec<bool>) needs { host.win.All, std.Unsafe } {
+    if a >= b { return ([a], []) }
+    let it = breaker(words)
+    if it == 1 { return host.win.text.bounds.rules(s, a, b, words) }
+    // ICU reads the text while it is walked, and keeps its address until the next: a copy that stays until then.
+    let units = win.cells(s[a.to_u64()..b.to_u64()])
+    defer units.release()
+    let status = win.cell(win.U_ZERO_ERROR)
+    defer status.release()
+    win.ubrk_setText(it, win.numbered(units.at()), (b - a).to_i32(), status.at())
+    if status.get() > win.U_ZERO_ERROR { return host.win.text.bounds.rules(s, a, b, words) }
+    let (stops, wordy): (Vec<u32>, Vec<bool>) = ([a], [])
+    let _ = win.ubrk_first(it)
+    loop {
+        let n = win.ubrk_next(it)
+        if n < 0 { break }
+        stops.push(a + n.to_u32())
+        if words { wordy.push(win.ubrk_getRuleStatus(it) >= win.UBRK_WORD_NONE_LIMIT.to_i32()) }
+    }
+    (stops, wordy)
+}
+
+// ---- What edit.h calls
+
+/// `Editor::Kind`: 0 typing, 1 erasing, 2 anything else.
+priv fn kind_of(kind: u32) -> host.win.text.editor.Kind { if kind == 0 { .Typing } else if kind == 1 { .Erasing } else { .Other } }
+
+pub fn select(me: win.IUnknown, anchor: u32, caret: u32, upper: bool) needs { host.win.All, std.Unsafe } {
+    if !opened(me) { return }
+    EDIT.state(me).editor.edit({ mut e => e.select(anchor, caret, upper) })
+    closed(me)
+}
+pub fn select_all(me: win.IUnknown) needs { host.win.All, std.Unsafe } {
+    if !opened(me) { return }
+    EDIT.state(me).editor.edit({ mut e => e.select_all() })
+    closed(me)
+}
+pub fn write(me: win.IUnknown, s: [u16]) needs { host.win.All, std.Unsafe } {
+    if !opened(me) { return }
+    EDIT.state(me).editor.edit({ mut e => e.write(s) })
+    closed(me)
+}
+pub fn replace(me: win.IUnknown, from: u32, to: u32, with: [u16], kind: u32) -> bool needs { host.win.All, std.Unsafe } {
+    if !opened(me) { return false }
+    let done = EDIT.state(me).editor.edit({ mut e => e.replace(from, to, with, kind_of(kind)) })
+    closed(me)
+    done
+}
+/// `begin` and `end` of a group, or `seal`: 0, 1 or 2.
+pub fn group(me: win.IUnknown, what: u32) needs { host.win.All, std.Unsafe } {
+    if !opened(me) { return }
+    EDIT.state(me).editor.edit({ mut e => if what == 0 { e.begin() } else if what == 1 { e.end() } else { e.seal() } })
+    closed(me)
+}
+/// Undo, redo, copy, cut or paste: 0 to 4. False when nothing came of it.
+pub fn act(me: win.IUnknown, what: u32) -> bool needs { host.win.All, std.Unsafe } {
+    if !opened(me) { return false }
+    let done = run(me, Asks {}, { mut ed, mut asks => acted(mut ed, mut asks, what) })
+    if EDIT.state(me).tell == PASTE { return pasted(me) }
+    closed(me)
+    done
+}
+priv fn acted(mut e: host.win.text.editor.Editor, mut asks: Asks, what: u32) -> bool {
+    if what == 0 { e.undo(mut asks); return true }
+    if what == 1 { e.redo(mut asks); return true }
+    if what == 2 { return e.copy_selected(mut asks) }
+    if what == 3 { e.cut(mut asks) } else { e.paste(mut asks) }
+}
+pub fn key(me: win.IUnknown, k: host.Key) -> bool needs { host.win.All, std.Unsafe } {
+    if !opened(me) { return false }
+    let pressed = host.win.text.editor.Key { vk: k.vk(), scan: k.scan(), down: k.down(), repeat: k.repeat(), mods: k.mods() }
+    let taken = run(me, warmed(me, pressed), { mut ed, mut asks => ed.key(mut asks, pressed) })
+    if EDIT.state(me).tell == PASTE {
+        let _ = pasted(me)
+        return taken
+    }
+    closed(me)
+    taken
+}
+pub fn press(me: win.IUnknown, p: host.Point, clicks: u32, extend: bool) needs { host.win.All, std.Unsafe } {
+    if !opened(me) { return }
+    let at = host.win.text.editor.Point { x: p.x, y: p.y }
+    let _ = run(me, Asks {}, { mut ed, mut asks => { ed.press(mut asks, at, clicks, extend); true } })
+    closed(me)
+}
+pub fn drag(me: win.IUnknown, p: host.Point) needs { host.win.All, std.Unsafe } {
+    if !opened(me) { return }
+    let at = host.win.text.editor.Point { x: p.x, y: p.y }
+    let _ = run(me, Asks {}, { mut ed, mut asks => { ed.drag(mut asks, at); true } })
+    closed(me)
+}
+
+@export("VeinEditorMake") pub fn c_make(who: u64) -> u64 { provide { std.Unsafe } { provide { host.win.All } { made(host.EditorCalls { raw: who }).give() } } }
+@export("VeinEditorSelect") pub fn c_select(me: u64, anchor: u32, caret: u32, upper: bool) { provide { std.Unsafe } { provide { host.win.All } { select(win.IUnknown { raw: me }, anchor, caret, upper) } } }
+@export("VeinEditorSelectAll") pub fn c_select_all(me: u64) { provide { std.Unsafe } { provide { host.win.All } { select_all(win.IUnknown { raw: me }) } } }
+@export("VeinEditorWrite") pub fn c_write(me: u64, s: [u16]) { provide { std.Unsafe } { provide { host.win.All } { write(win.IUnknown { raw: me }, s) } } }
+@export("VeinEditorReplace") pub fn c_replace(me: u64, from: u32, to: u32, with: [u16], kind: u32) -> bool { provide { std.Unsafe } { provide { host.win.All } { replace(win.IUnknown { raw: me }, from, to, with, kind) } } }
+@export("VeinEditorGroup") pub fn c_group(me: u64, what: u32) { provide { std.Unsafe } { provide { host.win.All } { group(win.IUnknown { raw: me }, what) } } }
+@export("VeinEditorAct") pub fn c_act(me: u64, what: u32) -> bool { provide { std.Unsafe } { provide { host.win.All } { act(win.IUnknown { raw: me }, what) } } }
+@export("VeinEditorKey") pub fn c_key(me: u64, k: u64) -> bool { provide { std.Unsafe } { provide { host.win.All } { key(win.IUnknown { raw: me }, host.Key { raw: k }) } } }
+@export("VeinEditorPress") pub fn c_press(me: u64, move p: host.Point, clicks: u32, extend: bool) { provide { std.Unsafe } { provide { host.win.All } { press(win.IUnknown { raw: me }, p, clicks, extend) } } }
+@export("VeinEditorDrag") pub fn c_drag(me: u64, move p: host.Point) { provide { std.Unsafe } { provide { host.win.All } { drag(win.IUnknown { raw: me }, p) } } }
+
+// The free functions of edit.h. A pair comes back as one number, the first in the lower half.
+@export("VeinBoundsNext") pub fn c_next(s: [u16], at: u32) -> u32 { provide { std.Unsafe } { provide { host.win.All } { provide { host.win.text.bounds.Breaks.Icu } { host.win.text.bounds.next_by(s, at) } } } }
+@export("VeinBoundsPrev") pub fn c_prev(s: [u16], at: u32) -> u32 { provide { std.Unsafe } { provide { host.win.All } { provide { host.win.text.bounds.Breaks.Icu } { host.win.text.bounds.prev_by(s, at) } } } }
+@export("VeinBoundsBack") pub fn c_back(s: [u16], at: u32) -> u32 { provide { std.Unsafe } { provide { host.win.All } { provide { host.win.text.bounds.Breaks.Icu } { host.win.text.bounds.back_by(s, at) } } } }
+@export("VeinBoundsNextWord") pub fn c_next_word(s: [u16], at: u32) -> u32 { provide { std.Unsafe } { provide { host.win.All } { provide { host.win.text.bounds.Breaks.Icu } { host.win.text.bounds.next_word_by(s, at) } } } }
+@export("VeinBoundsPrevWord") pub fn c_prev_word(s: [u16], at: u32) -> u32 { provide { std.Unsafe } { provide { host.win.All } { provide { host.win.text.bounds.Breaks.Icu } { host.win.text.bounds.prev_word_by(s, at) } } } }
+@export("VeinBoundsWord") pub fn c_word(s: [u16], at: u32, spaces: bool) -> u64 { provide { std.Unsafe } { provide { host.win.All } { provide { host.win.text.bounds.Breaks.Icu } { pair(host.win.text.bounds.word_by(s, at, spaces)) } } } }
+@export("VeinBoundsParagraph") pub fn c_paragraph(s: [u16], at: u32) -> u64 { pair(host.win.text.bounds.paragraph(s, at)) }
+@export("VeinBoundsBreakAt") pub fn c_break_at(s: [u16], at: u32) -> u32 { host.win.text.bounds.break_at(s, at) }
+@export("VeinBoundsWhole") pub fn c_whole(s: [u16], at: u32) -> u32 { host.win.text.bounds.whole(s, at) }
+@export("VeinTextScalars") pub fn c_scalars(s: [u16]) -> u32 { host.win.text.bounds.scalars(s) }
+@export("VeinTextBytesBefore") pub fn c_bytes_before(s: [u16], at: u32) -> u32 { host.win.text.bounds.bytes_before(s, at) }
+@export("VeinTextUnitsBefore") pub fn c_units_before(s: [u16], bytes: u32) -> u32 { host.win.text.bounds.units_before(s, bytes) }
+@export("VeinTextDifference") pub fn c_difference(was: [u16], now: [u16], caret: u32) -> u64 { let c = host.win.text.editor.difference(was, now, caret); pair((c.at, c.length)) }
+@export("VeinTextShifted") pub fn c_shifted(at: u32, from: u32, length: u32, with: u32) -> u32 { if at >= from + length { at - length + with } else { std.num.min(at, from + with) } }
+priv fn pair(p: (u32, u32)) -> u64 { p.0.to_u64() | p.1.to_u64() << 32 }
