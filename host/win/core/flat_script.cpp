@@ -4,14 +4,10 @@
 
 namespace vein {
 
-static std::string_view view(const void *at, uint64_t length) { return {(const char *)at, size_t(length)}; }
 static plain::Reader lent(Bytes &b) { return lend(std::move(b.b)); }
 
 extern "C" {
 
-void VeinSayPlainly(const char *text, uint64_t length) { sayPlainly(std::string(view(text, length))); }
-bool VeinQuitting() { return quitting(); }
-Window *VeinMainWindow() { return mainWindow(); }
 bool VeinWindowShows(const Window *w) { Win *one = w ? winOf(w->hwnd()) : nullptr; return one && one->visible; }
 
 const access::About *VeinAboutOf(Node *n) { static access::About a; a = access::aboutOf(n); return &a; }

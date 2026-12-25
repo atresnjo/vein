@@ -7,10 +7,13 @@
 namespace vein {
 extern "C" {
 
+// ---- main.blood and time.blood
+
+/// Runs each `VEIN_LOAD`.
+void VeinLoads();
+
 // ---- monitor.blood
 
-/// Of the environment, UTF-8; empty when there is none.
-plain::Reader VeinVariable(const char *name, uint64_t length);
 /// For the performance monitor: what the Task Manager shows as the app's memory, and the screen's refreshes a second, 0
 /// unknown. C++ until Blood can have the structs: DWM_TIMING_INFO is packed, and PROCESS_MEMORY_COUNTERS_EX2 goes where the
 /// smaller PROCESS_MEMORY_COUNTERS is declared.
@@ -40,10 +43,7 @@ plain::Reader VeinOutlineOf(Window *w);
 
 // ---- loop.blood. First what it asks of the C++
 
-/// The `VEIN_LOAD`s of the host's C++, which only registered until now, one after the other.
-void VeinLoads();
-/// A plain box, and the end of any node.
-Node *VeinNodeNew();
+/// The end of any node; `VeinNodeNew` is below, for windows.
 void VeinNodeDelete(Node *n);
 /// `Node::children`: one in at a place, one out, and all of them anew.
 void VeinNodePutChild(Node *n, uint32_t at, Node *child);
@@ -51,17 +51,9 @@ void VeinNodeTakeChild(Node *n, Node *child);
 void VeinNodeSetChildren(Node *n, const uint64_t *all, uint64_t count);
 /// Tells what the parts keep on a node that it leaves.
 void VeinExtrasGone(Node *n);
-/// `n` goes out of a window of the core's: what lies there draws again.
-void VeinWinLeft(Window *w, Node *n);
-/// What Blood is told of where it is; the title of the app's first window; and windows that changed in this batch are shown.
-plain::Reader VeinEnvironment();
-void VeinSetTitle(const char *title, uint64_t length);
-void VeinWindowsCommitted();
-
 // And what others ask of it.
 
-/// How many nodes there are; and a node without a slot that is destroyed is found no more.
-uint64_t VeinNodeCount();
+/// A node without a slot that is destroyed is found no more.
 void VeinNodeForgotten(const Node *n);
 /// `f` with its data, once nothing is under way that may still be at work with what it ends.
 void VeinWhenIdle(void (*f)(IUnknown *data), IUnknown *data);
@@ -75,6 +67,11 @@ void VeinOnNativeHeld(const char *name, uint64_t length, Node *(*make)(void *dat
 void VeinOnVerbHeld(const char *name, uint64_t length, void (*f)(plain::Reader words, void *data), void *data);
 /// Does the verb of a script that was registered with `onVerb` or `host.on_verb`; false when none has that name. `words` is a list, the verb first.
 bool VeinScriptVerb(const uint8_t *words, uint64_t length);
+/// `vein dev` puts itself between the host and the app's code, which without it is called as it is. `send` and `take` answer ~0 when the
+/// app cannot go on. `now` is the code that knows a job which is asked for now, and `work` that code at work with one, on any thread: what
+/// it made, or ~0 for nothing. `kept`: events are heard again after a trap, so what they name has to stay.
+void VeinUseCode(uint64_t (*open)(), uint64_t (*send)(uint64_t app, uint64_t events, uint64_t length), uint64_t (*take)(uint64_t app, uint64_t out, uint64_t length), uint64_t (*now)(),
+                 uint64_t (*work)(uint64_t code, uint64_t said, uint64_t length), bool kept);
 /// The app's code that knows a job which is asked for now, and that code at work with one, on any thread: what it made, or
 /// ~0 for nothing. `vein dev` puts itself in between. A trap in the app's code is seen to in there.
 uint64_t VeinCodeNow();
@@ -131,6 +128,43 @@ void VeinWinWake(Window *w);
 void VeinWinBackdrop(Window *w);
 /// Draws the buttons of a window's own title bar, over what is drawn.
 void VeinWinDrawButtons(Window *w, Draw *d);
+
+// ---- window.blood
+
+/// A window of the core's, `Win` of core.h, field for field as window.blood reads and writes it: all of it at once, put back before
+/// anything else is called, or what changed in between is lost. `pixels` of its client area, `dots` pixels a point.
+struct WinFields {
+    HWND window;
+    Node *content, *tools, *page;
+    Window *below;
+    float dots;
+    SIZE pixels;
+    bool dirty, visible, main, floats, aside, key, bare, ownBar, hidesButtons, dragsAnywhere, wasPlaced, glass, viewed, flat, everywhere, full;
+    uint32_t slot, cannot, level, behind;
+    int32_t seeing, over, held;
+    float bar, toolsHeight, sheer;
+    Size minimum, said;
+    WINDOWPLACEMENT before;
+    int64_t beforeStyle;
+};
+void VeinWinFields(const Window *w, WinFields *out);
+/// All but `key` and `seeing`, which focus.blood and `seeThrough` count.
+void VeinWinSetFields(Window *w, const WinFields *in);
+/// The name its place is kept under.
+plain::Reader VeinWinName(const Window *w);
+void VeinWinSetName(Window *w, const char *name, uint64_t length);
+/// A window of the core's without one of Windows' yet, and its end. C++ for as long as `Window` of host.h is a class.
+Window *VeinWinNew();
+void VeinWinFree(Window *w);
+/// Its painter, lent.
+IUnknown *VeinWinPainter(Window *w);
+/// A node of no kind of its own: the content of a window, the page of a view's window.
+Node *VeinNodeNew();
+/// Moves `n`, which is among its parent's children, to just before `before` there; to the end for null. C++ for as long as the
+/// children of a node are.
+void VeinNodePutBefore(Node *n, Node *before);
+/// Whether anybody answers WM_GETOBJECT. Where nobody does, Windows does.
+bool VeinObjectHeard();
 
 // ---- draw.blood
 

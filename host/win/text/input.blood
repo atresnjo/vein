@@ -3,8 +3,9 @@
 ///
 /// Each text that is typed in has a store (an `ITextStoreACP`) made here, around the logic of store.blood: input methods read
 /// and change a copy of the text while they hold a lock, and when they let go of it, what they did goes to the text as one
-/// step. The text is a `host.TypedTextCalls`: input.h makes one of a `text::Typed`, and a node in Blood is one itself and calls
-/// `made`, `focus`, `changed`, `placed`, `finish`, `renewed`, `message` and `close` as input.h does. On the UI thread.
+/// step. The text is a `host.TypedTextCalls`: what a node is that shows text of its own. It has a store of its own from `made`, says
+/// when it gets and loses the keyboard (`focus`), when its text or selection changed by anything but `type` (`changed`), and when
+/// the text moved on the screen (`placed`), and lets go of the store with `close`. On the UI thread.
 ///
 /// The framework calls back while it is called: RequestLock leads to OnLockGranted and to the methods here, TerminateComposition
 /// to OnEndComposition and to the text's `type`. So nothing of the state is held across a call of Windows or of the text: it
@@ -266,7 +267,7 @@ pub fn eats(m: win.MSG) -> bool needs { host.win.All, std.Unsafe } {
     let threads = TSF.get().threads.get()
     if threads.raw == 0 || current().raw == 0 { return false }
     // A menu hears the keys while the text keeps the focus.
-    if host.C.VeinTypingMenus() { return false }
+    if host.win.overlay.menu.is_open() || host.win.overlay.bar.shows() { return false }
     let keys: win.Own<win.ITfKeystrokeMgr> = win.query(threads)
     defer keys.release()
     if keys.empty() { return false }
@@ -276,7 +277,7 @@ pub fn eats(m: win.MSG) -> bool needs { host.win.All, std.Unsafe } {
     takes = 0
     let done = if down { keys.it().KeyDown(m.wParam, m.lParam, mut takes) } else { keys.it().KeyUp(m.wParam, m.lParam, mut takes) }
     if done < 0 || takes == 0 { return false }
-    if m.message == win.WM_SYSKEYDOWN && m.wParam != win.VK_MENU.to_u64() { host.C.VeinTypingAltUsed() }
+    if m.message == win.WM_SYSKEYDOWN && m.wParam != win.VK_MENU.to_u64() { host.win.overlay.bar.alt_used() }
     true
 }
 
@@ -285,7 +286,26 @@ pub fn eats(m: win.MSG) -> bool needs { host.win.All, std.Unsafe } {
 fn shown(who: host.TypedTextCalls) -> host.win.text.store.Shown needs { host.win.All, std.Unsafe } {
     let g = host.ShownGiven {}
     who.shown(mut g)
-    host.win.text.store.Shown { text: win.units_at(g.text, g.units), base: g.base, from: g.from, to: g.to, backwards: g.backwards }
+    let text = win.units_at(g.text, g.units)
+    if g.text != 0 { win.Rt.free(g.text) }
+    host.win.text.store.Shown { text, base: g.base, from: g.from, to: g.to, backwards: g.backwards }
+}
+/// What a text answers as its `shown`, with the units in memory of their own.
+pub fn show(mut out: host.ShownGiven, text: [u16], base: u32, from: u32, to: u32, backwards: bool) needs { win.Rt, std.Unsafe } {
+    let at = win.Rt.calloc(text.len() + 1, 2)
+    let bytes: Vec<u8> = Vec.with_capacity(text.len() * 2)
+    for c in text { bytes.push((c & 0xFF).to_u8()); bytes.push((c >> 8).to_u8()) }
+    win.put_bytes(at, bytes[..])
+    out = host.ShownGiven { text: at, units: text.len(), base, from, to, backwards }
+}
+/// The parts of a step, for as long as one likes. The bits of their `colors`:
+pub const INK: u32 = 1
+pub const BACK: u32 = 2
+pub const RULE: u32 = 4
+pub fn clauses(c: host.ComposedGiven) -> Vec<host.ClauseGiven> needs { std.Unsafe } {
+    let all: Vec<host.ClauseGiven> = []
+    for i in 0..c.clauseCount { all.push(win.nth<host.ClauseGiven>(c.clauses, i)) }
+    all
 }
 fn takes(who: host.TypedTextCalls) -> host.win.text.store.Takes needs { host.win.All, std.Unsafe } {
     if who.raw == 0 { return .All }
@@ -317,9 +337,9 @@ fn told(who: host.TypedTextCalls, c: host.win.text.store.Composed) needs { host.
 fn given(k: host.win.text.store.Clause) -> host.ClauseGiven {
     let line: u32 = match k.line { .None => 0, .Solid => 1, .Dotted => 2, .Dashed => 3, .Wavy => 4 }
     let g = host.ClauseGiven { at: k.at, length: k.length, line, bold: k.bold }
-    if k.ink is .Some(c) { g.colors |= 1; g.ink = d2d(c) }
-    if k.back is .Some(c) { g.colors |= 2; g.back = d2d(c) }
-    if k.rule is .Some(c) { g.colors |= 4; g.rule = d2d(c) }
+    if k.ink is .Some(c) { g.colors |= INK; g.ink = d2d(c) }
+    if k.back is .Some(c) { g.colors |= BACK; g.back = d2d(c) }
+    if k.rule is .Some(c) { g.colors |= RULE; g.rule = d2d(c) }
     g
 }
 fn d2d(c: host.win.text.store.Color) -> win.D2D1_COLOR_F { win.D2D1_COLOR_F { r: c.r, g: c.g, b: c.b, a: 1.0 } }
@@ -419,7 +439,8 @@ fn flush(me: win.ITextStoreACP) needs { host.win.All, std.Unsafe } {
     let .Some(one) = flushed else { return }
     save(me, s, WAS)
     if one.spoken is .Some(said) {
-        host.C.VeinTypingComposes(TYPING.state(me).who.shownIn(), said.text[..], said.at, said.count, said.target.0, said.target.1, said.done)
+        let (at, target) = (host.win.access.Span { at: said.at, len: said.count }, host.win.access.Span { at: said.target.0, len: said.target.1 })
+        host.win.access.composes(TYPING.state(me).who.shownIn(), said.text[..], at, target, said.done)
     }
     told(TYPING.state(me).who, one.step)
     // It may have taken less, and the app may have answered with another text.
@@ -905,14 +926,4 @@ fn active_view(out: win.OutU32) -> i32 needs { std.Unsafe } {
 
 // ---- For input.h
 
-@export("VeinTypingMake") pub fn c_make(who: u64) -> u64 { provide { std.Unsafe } { provide { host.win.All } { made(host.TypedTextCalls { raw: who }).give() } } }
-@export("VeinTypingClose") pub fn c_close(me: u64) { provide { std.Unsafe } { provide { host.win.All } { close(win.ITextStoreACP { raw: me }) } } }
-@export("VeinTypingFocus") pub fn c_focus(me: u64, on: bool) { provide { std.Unsafe } { provide { host.win.All } { focus(win.ITextStoreACP { raw: me }, on) } } }
-@export("VeinTypingChanged") pub fn c_changed(me: u64) { provide { std.Unsafe } { provide { host.win.All } { changed(win.ITextStoreACP { raw: me }) } } }
-@export("VeinTypingPlaced") pub fn c_placed(me: u64) { provide { std.Unsafe } { provide { host.win.All } { placed(win.ITextStoreACP { raw: me }) } } }
-@export("VeinTypingComposing") pub fn c_composing(me: u64) -> bool { provide { std.Unsafe } { provide { host.win.All } { composing(win.ITextStoreACP { raw: me }) } } }
-@export("VeinTypingFinish") pub fn c_finish(me: u64) { provide { std.Unsafe } { provide { host.win.All } { finish(win.ITextStoreACP { raw: me }) } } }
-@export("VeinTypingRenewed") pub fn c_renewed(me: u64) { provide { std.Unsafe } { provide { host.win.All } { renewed(win.ITextStoreACP { raw: me }) } } }
-@export("VeinTypingMessage") pub fn c_message(me: u64, msg: u32) { provide { std.Unsafe } { provide { host.win.All } { message(win.ITextStoreACP { raw: me }, msg) } } }
-@export("VeinTypingFollow") pub fn c_follow(moved: bool) { provide { std.Unsafe } { provide { host.win.All } { follow(moved) } } }
 @export("VeinTypingEats") pub fn c_eats(m: u64) -> bool { provide { std.Unsafe } { provide { host.win.All } { eats(win.nth<win.MSG>(m, 0)) } } }
