@@ -41,7 +41,7 @@ They were translated and changed: to Blood, and for the Windows host to C++. The
 `host/win/desktop/app.cpp`, `host/win/desktop/registry.cpp`, `host/win/desktop/hotkey.cpp`, `host/win/desktop/status.cpp`,
 `host/win/desktop/icon.cpp`, `host/win/term/launch.cpp`, `host/win/term/process.cpp`, `host/win/term/launch.blood`,
 `host/win/term/process.blood`, `host/win/term/process_once.blood`, `host/win/term/process_run.blood`,
-`host/win/touch/slide.cpp`, `host/win/media/use/video.cpp`, `host/win/media/use/web.cpp`, `host/win/media/use/web_files.h`,
+`host/win/touch/slide.cpp`, `host/win/touch/slide.blood`, `host/win/media/use/video.cpp`, `host/win/media/use/web.cpp`, `host/win/media/use/web_files.h`,
 `host/win/update/swap.h`.
 
 Single comments and samples of the Gallery elsewhere come from it too.
