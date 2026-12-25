@@ -160,7 +160,11 @@ final class VeinNav {
         int w = v.getWidth(), h = v.getHeight();
         int[] s;
         VeinNavRoom room = null;
-        for (ViewParent p = v.getParent(); p instanceof View; p = p.getParent()) if (p instanceof VeinNavRoom) { room = (VeinNavRoom) p; break; }
+        for (ViewParent p = v.getParent(); p instanceof View; p = p.getParent()) {
+            if (p instanceof VeinNavRoom) { room = (VeinNavRoom) p; break; }
+            // In what scrolls it is no edge of the window: the page around it leaves the safe area's room already.
+            if (p instanceof VeinScroll) return new int[4];
+        }
         int ox, oy, ow, oh;
         if (room != null) {
             int[] r = new int[2];
