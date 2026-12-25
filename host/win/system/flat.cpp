@@ -120,25 +120,6 @@ extern "C" void VeinWebTold(uint64_t id, uint32_t what, plain::Reader with, uint
     }
 }
 
-// network: cookies.blood
-static plain::Reader lendSome(const std::optional<std::string> &s) { return s ? lend(*s) : plain::Reader{}; }
-static std::string_view bytesOf(const uint8_t *b, uint64_t n) { return {reinterpret_cast<const char *>(b), n}; }
-extern "C" plain::Reader VeinSealed(const uint8_t *b, uint64_t size) { return lendSome(sys::sealed(bytesOf(b, size))); }
-extern "C" plain::Reader VeinUnsealed(const uint8_t *b, uint64_t size) { return lendSome(sys::unsealed(bytesOf(b, size))); }
-
-// notices: notices_win.blood
-extern "C" plain::Reader VeinKeptPairs(const char *file, uint64_t n) {
-    Bytes b;
-    const sys::Pairs all = sys::keptPairs(wide({file, n}).c_str());
-    b.u32(uint32_t(all.size()));
-    for (auto &[name, value] : all) { b.str(name); b.str(value); }
-    return lend(b.b);
-}
-extern "C" void VeinKeepPairs(const char *file, uint64_t n, const uint8_t *pairs, uint64_t size) {
-    Reader r{pairs, pairs + size};
-    sys::keepPairs(wide({file, n}).c_str(), sys::takePairs(r));
-}
-
 // dialogs: dialogs.blood
 extern "C" void VeinAsk(void (*show)(HWND, IUnknown *), IUnknown *data) { sys::ask([show, its = Com<IUnknown>(data)](HWND over) { show(over, its.Get()); }); }
 
@@ -148,4 +129,11 @@ extern "C" void VeinOnEar(uint32_t message, bool (*f)(WPARAM, LPARAM, LRESULT *)
     sys::onMessage(message, [f](WPARAM a, LPARAM b) -> std::optional<LRESULT> { LRESULT r = 0; if (f(a, b, &r)) return r; return std::nullopt; });
 }
 extern "C" uint32_t VeinOwnMessage() { return sys::ownMessage(); }
+
+// settings.blood
+extern "C" void VeinDiskReady() { sys::disk(); }
+static sys::Queue &vault() { static auto &q = *new sys::Queue; return q; }
+extern "C" void VeinVault(void (*f)(uint64_t), uint64_t data) { vault().run([=] { f(data); }); }
+extern "C" void VeinVaultReady() { vault(); }
+extern "C" void VeinAside(void (*f)(uint64_t), uint64_t data) { sys::aside([=] { f(data); }); }
 }
