@@ -50,7 +50,6 @@ Windows' emulation, and all its pages open. `bin/vein check gallery --windows` p
 
 **Known faults**:
 
-- In a contrast theme, a fill that is only a shade of the background disappears, such as the chosen page in the Gallery's list.
 - A formula in selected text keeps its dark letters. The Mac does the same.
 
 ## Building
@@ -644,7 +643,8 @@ What other parts build on, all in `host/win/controls/`:
 - **Typing** (`entry.h`): an `Entry` is a line in a control, with input methods, undo and the clipboard; the control hands its events on.
 
 The core has for it, and for others: `contrast()` and `contrastColor`, `textScale()`, `hooks().unused` (a key that nothing took: Return for the
-main button), and `seat` (a slot for a node of the host's own, so that it lies among Blood's and not above them).
+main button), and `seat` (a slot for a node of the host's own, so that it lies among Blood's and not above them). In a contrast theme a box
+filled with `FILL` gets a line around it (`core/node.cpp`), as these themes have no second shade. Fills that an app mixes itself stay as they are.
 
 A control shows what the app says: after a change by the user it goes back unless the app takes it over. What differs from the Mac:
 

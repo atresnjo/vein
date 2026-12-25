@@ -294,6 +294,9 @@ static bool alike(const Shown &a, const Shown &b) {
 static Shown stated(Node &n) {
     Ring ring;
     Look l = lookOf(n, &ring);
+    // The few colors of a contrast theme have none for a fill (`FILL` in vein/types.blood) that differs from the
+    // background: a line around it shows it, as around the theme's own buttons.
+    if (contrast() && l.bg.light == 8 && l.bg.dark == 8 && l.width <= 0 && !n.sided) { l.border = {1, 1}; l.width = 1; }
     Shown to{color(l.bg), color(l.border), l.width, l.opacity, l.scale, ring};
     States *s = n.get<States>();
     if (!s || !s->styled || s->fade <= 0 || onPaper() || reduceMotion()) return to;
