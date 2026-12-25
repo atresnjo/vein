@@ -72,7 +72,8 @@ public class VeinActivity extends Activity {
         } else {
             View d = getWindow().getDecorView();
             int f = d.getSystemUiVisibility();
-            f = dark ? f & ~View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR : f | View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR;
+            int light = View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR | View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR; // both from Android 8
+            f = dark ? f & ~light : f | light;
             d.setSystemUiVisibility(f);
         }
         VeinControl.stale();
