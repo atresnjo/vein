@@ -11,6 +11,8 @@ new one. [blood-host.md](blood-host.md) tells the same of the Mac and iOS; what 
 - **An interface between Blood and Blood is a trait in Blood**, not a class in a header: see "An interface of the host's own". The `blood.h` of controls,
   drop, media, overlay and system, and `blood_edit.h`, `blood_fonts.h` and `blood_input.h` of text are gone. `host.TakesCalls` and the others are
   as they were.
+- **`bin/vein host` runs the tests of the host** (`host/win/**/*_tests.blood`), which had to be run by hand before. The first time takes most of a
+  minute, later ones some seconds: Blood runs only those again that a change reaches.
 - **An object released before its state is stored is refused** by the build and `bin/vein host`: see "A state holds objects". New for it: `host.handed(o)`, for
   a function that gives back a state with an object it made.
 - `win/api/list` has all that the C++ uses today; its first lines tell how to write a name. Add one on the line of its kind.
@@ -82,7 +84,7 @@ new one. [blood-host.md](blood-host.md) tells the same of the Mac and iOS; what 
 
 | Command | |
 |---|---|
-| `bin/vein host` | checks all Blood of the host, for Windows too. Run it all the time |
+| `bin/vein host` | checks all Blood of the host, for Windows too, and runs the tests in `host/win` (`NAME_tests.blood`) on the Mac. Run it all the time |
 | `tools/windows/bind` | after a change of `win/api/list`, `host/win/host.h` or a `blood.h`, or of a trait whose name ends in `Calls` |
 | `tools/windows/bind --check` | whether the generated files are what the headers say |
 | `bin/vein build gallery --windows`, `--windows --x64` | finds what the check does not: a C symbol that is missing |
