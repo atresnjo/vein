@@ -47,7 +47,7 @@ void Looks::shadows(Draw &d, Node &n, bool inset) {
     bool cuts = inset;
     if (!inset) {
         cuts = color(n.paint.bg).a < 1 || n.fade < 1;
-        if (cuts && ramp) { cuts = false; for (auto &s : ramp->stops) cuts = cuts || color(s.first).a < 1; }
+        if (cuts && ramp) cuts = !ramp->covers();
     }
     bool open = false;
     // The first one lies on top.
@@ -185,11 +185,8 @@ void Looks::pop(Draw &d, Node &n) {
         m.dc = r.dc();
         m.picture = true;
         const Rect box{0, 0, n.drawn.w, n.drawn.h};
-        if (!mask->kept.again) mask->kept.again = [ref = Ref(&n)] { if (Node *n = ref.get()) n->redraw(); };
         m.dc->PushAxisAlignedClip(box.d2d(), D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
-        const auto *at = reinterpret_cast<const uint8_t *>(mask->what.data());
-        if (mask->kind == 1) picture(m, mask->what, box, D2D1::ColorF(0), &mask->kept);
-        else canvas(m, Reader{at, at + mask->what.size()}, {box.w, box.h}, {}, &mask->kept);
+        if (mask->kind == 1) picture(m, mask->what, box, D2D1::ColorF(0), mask->kept.of(n)); else canvas(m, mask->what, {box.w, box.h}, mask->kept.of(n));
         m.dc->PopAxisAlignedClip();
         auto by = r.end();
         auto cutOut = effect(d.dc, CLSID_D2D1AlphaMask, image.Get());

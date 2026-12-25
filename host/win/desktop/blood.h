@@ -18,7 +18,6 @@ void VeinToFront();
 bool VeinShows();
 void VeinOpenedAgain();
 bool VeinIconToFile(int32_t side, const char *path, uint64_t length);
-
 // updates and the installation
 /// Whether it came as a package of Windows', which installs and updates it. app.cpp
 bool VeinPackaged();
