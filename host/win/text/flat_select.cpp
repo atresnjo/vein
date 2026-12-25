@@ -11,44 +11,6 @@ namespace {
 /// Who selects otherwise. What it answers is there for good: select.blood keeps it as a number, for the menu that opens later.
 std::function<text::Acts *(Window &, Node *)> &other() { static auto &one = *new std::function<text::Acts *(Window &, Node *)>; return one; }
 
-struct SelectableOf final : Standing<SelectableCalls> {
-    static text::Selectable *of(Node *n) { return dynamic_cast<text::Selectable *>(n); }
-    bool STDMETHODCALLTYPE selectable(Node *n) override { text::Selectable *s = of(n); return s && s->selectable(); }
-    uint32_t STDMETHODCALLTYPE units(Node *n) override { text::Selectable *s = of(n); return s ? uint32_t(s->said().text.size()) : 0; }
-    void STDMETHODCALLTYPE said(Node *n, plain::Reader *out) override {
-        text::Selectable *s = of(n);
-        Bytes b;
-        if (!s) { b.u32(0); b.u32(0); *out = lend(std::move(b.b)); return; }
-        const text::Words &w = s->said();
-        put(b, w.text);
-        uint32_t held = 0;
-        for (const text::Span &x : w.spans) held += x.holds;
-        b.u32(held);
-        for (const text::Span &x : w.spans) {
-            if (!x.holds) continue;
-            b.u32(x.at);
-            b.u32(x.length);
-            put(b, wide(x.says));
-        }
-        *out = lend(std::move(b.b));
-    }
-    /// How many units, and the units, to four.
-    static void put(Bytes &b, std::wstring_view s) {
-        b.u32(uint32_t(s.size()));
-        b.b.append(reinterpret_cast<const char *>(s.data()), s.size() * 2);
-        while (b.b.size() % 4) b.b.push_back(0);
-    }
-    uint32_t STDMETHODCALLTYPE placeAt(Node *n, plain::Point p, bool *upper) override { text::Selectable *s = of(n); *upper = false; return s ? s->placeAt(p, upper) : 0; }
-    void STDMETHODCALLTYPE caretAt(Node *n, uint32_t at, bool upper, Rect *out) override { text::Selectable *s = of(n); *out = s ? s->caretAt(at, upper) : Rect{}; }
-    void STDMETHODCALLTYPE lineAt(Node *n, uint32_t at, bool upper, uint32_t *from, uint32_t *to) override {
-        text::Selectable *s = of(n);
-        const auto [a, b] = s ? s->lineAt(at, upper) : std::pair<uint32_t, uint32_t>{0, 0};
-        *from = a;
-        *to = b;
-    }
-    void STDMETHODCALLTYPE chosen(Node *n, uint32_t from, uint32_t to) override { if (text::Selectable *s = of(n)) s->chosen(from, to); }
-};
-
 }
 
 namespace vein::text {
@@ -57,8 +19,6 @@ void selectOtherwise(std::function<Acts *(Window &w, Node *text)> who) { other()
 
 namespace vein {
 extern "C" {
-
-SelectableCalls *VeinAnySelectable() { static SelectableOf all; return &all; }
 
 void VeinSelectLoad();
 void VeinSelectStart() { VeinSelectLoad(); }
