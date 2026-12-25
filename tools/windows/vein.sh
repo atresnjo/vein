@@ -87,7 +87,8 @@ compile() {
     if [ ! -f "$o" ] || [ "$f" -nt "$o" ] || [ "$newest" -nt "$o" ]; then printf '%s\0%s\0' "$f" "$o" >> "$dir/stale.$$"; fi
   done
   # Written beside its place and moved there, so two builds at once cannot spoil each other's objects.
-  cxx="$cxx" how="$how" xargs -0 -n 2 -P "${VEIN_JOBS:-8}" sh -c '"$cxx" $how -c "$1" -o "$2.$$" && mv "$2.$$" "$2"' vein < "$dir/stale.$$" || die "the host did not compile"
+  # An empty list is asked for first: Linux's xargs runs its command once with nothing.
+  [ ! -s "$dir/stale.$$" ] || cxx="$cxx" how="$how" xargs -0 -n 2 -P "${VEIN_JOBS:-8}" sh -c '"$cxx" $how -c "$1" -o "$2.$$" && mv "$2.$$" "$2"' vein < "$dir/stale.$$" || die "the host did not compile"
   rm "$dir/stale.$$"; put "$dir/list.$$" "$dir/list"
 }
 
