@@ -1,4 +1,5 @@
-// What the media files in Blood use of system/ for as long as that is C++.
+// What media views in Blood are for media.blood. Both sides are Blood; it stands here because tools/windows/bind makes the
+// interfaces of the host's own out of its headers.
 #pragma once
 #include "../blood.h"
 
@@ -8,14 +9,4 @@ namespace vein {
 MIDL_INTERFACE("6b1f0a52-3c1e-4d0c-9a51-7d1be5a10031") DoerCalls : public IUnknown {
     virtual void STDMETHODCALLTYPE act(Node *n, uint32_t op, plain::Reader args, uint32_t request) = 0;
 };
-
-#pragma clang diagnostic push
-#pragma clang diagnostic ignored "-Wreturn-type-c-linkage"
-extern "C" {
-/// `sys::realPath`: a path without links in it; the same one when there is no such file.
-plain::Reader VeinMediaRealPath(const char *path, uint64_t length);
-/// `sys::moveOver`.
-bool VeinMediaMoveOver(const char *from, uint64_t length, const char *to, uint64_t size);
-}
-#pragma clang diagnostic pop
 }

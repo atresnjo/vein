@@ -1,4 +1,5 @@
-// How a part takes what is dragged over its nodes, and hears of what they carried away: drop.blood and carry.blood.
+// How a part takes what is dragged over its nodes, and hears of what they carried away: drop.blood and carry.blood. Both sides are
+// Blood; it stands here because tools/windows/bind makes the interfaces of the host's own out of its headers.
 #pragma once
 #include "../blood.h"
 
