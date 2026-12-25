@@ -38,7 +38,7 @@ They were translated and changed: to Blood, and for the Windows host to C++. The
 `base/grid.blood`, `base/color.blood`, `base/pagination.blood`, `base/emoji.blood`, `base/rich_history.blood`,
 `base/rich_step.blood`, `base/rich_schema.blood`, `base/rich_rules.blood`, `host/win/core/window.cpp`, `host/win/core/paint.cpp`, `host/win/core/window.blood`, `host/win/core/paint.blood`,
 `host/win/draw/art.cpp`, `host/win/drop/clipboard.cpp`, `host/win/drop/drop.blood`,
-`host/win/system/dialogs_share.cpp`, `host/win/system/notices.cpp`, `host/win/desktop/app.cpp`,
+`host/win/system/dialogs_share.cpp`, `host/win/desktop/app.cpp`,
 `host/win/desktop/registry.cpp`, `host/win/desktop/status.cpp`,
 `host/win/desktop/icon.cpp`, `host/win/term/launch.blood`, `host/win/term/process.blood`,
 `host/win/term/process_once.blood`, `host/win/term/process_run.blood`, `host/win/touch/slide.cpp`,
@@ -47,7 +47,7 @@ They were translated and changed: to Blood, and for the Windows host to C++. The
 `host/win/media/use/web_files.blood`, `host/win/media/use/web_input.blood`,
 `host/win/term/launch_win.blood`, `host/win/term/process_pipe.blood`, `host/win/term/process_win.blood`,
 `host/win/update/swap.h`, `host/win/desktop/launch.blood`, `host/win/desktop/registry.blood`, `host/win/desktop/status.blood`,
-`host/win/desktop/hotkey.blood`, `host/win/desktop/icon.blood`, `host/win/system/notices.blood`, `host/win/system/notices_plan.blood`,
+`host/win/desktop/hotkey.blood`, `host/win/desktop/icon.blood`, `host/win/system/notices.blood`, `host/win/system/notices_plan.blood`, `host/win/system/notices_win.blood`,
 `host/win/system/dialogs_share.blood`, `host/win/update/swap.blood`, `host/win/update/swap_win.blood`.
 
 Single comments and samples of the Gallery elsewhere come from it too.
