@@ -22,5 +22,12 @@ void VeinRegOpens();
 /// The app's icon, `side` pixels square; the caller destroys it. icon.cpp
 HICON VeinIconOfApp(int32_t side);
 
+// notices: system/notices_win.blood
+/// `desk::toFront`, `shows`, `openedAgain` and `iconToFile` of desktop.h.
+void VeinToFront();
+bool VeinShows();
+void VeinOpenedAgain();
+bool VeinIconToFile(int32_t side, const char *path, uint64_t length);
+
 }
 }
