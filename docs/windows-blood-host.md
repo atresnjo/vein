@@ -25,6 +25,8 @@ new one. [blood-host.md](blood-host.md) tells the same of the Mac and iOS; what 
 - Two states of the same name (`win.kind`, `win.fixed`, `host.side`) are refused by the build. A lock may have the name of what it guards.
 - `LINE.edit(…)` and `LINE.in_box(…)` change what several threads share. `load` runs before `VeinHookInstead` is asked.
 - `host.apart` is Blood now and ends the host when Windows has no thread for it, as `host.thread` does. `VeinApart` is gone.
+- **Updates and the installation are Blood.** `VeinFetch` gets a file for Blood until `http.cpp` moved; `desktop/registry_win.blood` reads and
+  writes the user's registry; `VeinPackaged`, `VeinStartNext`, `VeinRegOpens` and `VeinIconOfApp` are what they take of `desktop`.
 - **WinRT** is there: `win.factory`, `win.activated`, `win.wait`, and `….of(state, { … })` for events and ends. See "WinRT" below.
 - `host.thread` for a loop on a thread of its own; `VeinAppTrap`, `VeinAppTrapMessage` and `VeinAppThreadLeave` for who runs code of the app's.
 - `win.Two64`, for a field that lies where Blood cannot put it: `hwndParent: win.two64(w.raw)`, and `x.hwndParent.whole()`.
@@ -111,6 +113,19 @@ if win.WriteFile(f, at, size, n.at(), 0) != 0 { done += n.get() }
 **A .dll or function that not every Windows has** is marked `?` in the list. It is looked for when it is first called; without
 it the call answers `win.MISSING`, a failed `HRESULT`, or 0 for functions with other answers, and `win.has_X()` tells.
 
+### What the bridge has no name for
+
+It goes through one small function in the part's `blood.h` and `flat.cpp`:
+
+- **A constant that a header makes of braces**, as softpub.h does `WINTRUST_ACTION_GENERIC_VERIFY_V2`: a function that gives its address.
+  `VeinTrustAction` in `update/blood.h` is one.
+- **A function that no header declares**, as `RtlGetVersion`: a function that looks it up with `GetProcAddress` and calls it.
+- **A C++ function that takes a `std::function`**: its view takes a plain function with an `IUnknown *data` last, and `data` itself.
+  `held<void>(f, data)` in `core/flat.cpp`, or a lambda with a `Com<IUnknown>` of `data`, makes the `std::function` of them and keeps the state for
+  as long as that lives. `VeinAfter` and `VeinFetch` are written so. In Blood `data` is `win.boxed(state)`, released after the call, and the
+  function begins with `win.unboxed<T>(box)`.
+- **A helper of yours that takes a closure and hands it to C** is `@inline`. Without that it passes `bin/vein host`, and the build for Windows refuses it.
+
 ## Interfaces and who owns an object
 
 An interface is a plain value, the address of an object: `win.IDropTarget`. It has the methods of the interface and of those
@@ -140,7 +155,7 @@ fn drawn(target: win.ID2D1RenderTarget) needs { host.win.All, std.Unsafe } fails
 **A state holds objects** with `win.Strong<I>`, as a member that is a `ComPtr`. States are the `T` of an object made in Blood, a
 `win.Fixed` (a `static` of C), what a node remembers, and what `later` and `work` carry. When another object is put there, or none,
 the old one is let go at once. So what you took out of a state with `get()` may be gone after an edit of it; `win.own(s.x.get())`
-where you need it longer.
+where you need it longer. The same goes for a `win.Text` or an item of a `win.List`: read it before you take it out of the state or the list.
 
 A state is a `Copy` struct that starts as zeros. A `Vec`, a `str` or a `Map` cannot be in it. In their place: `win.Text`,
 `win.List<T>`, `win.Table<T>`, which many can hold; `win.List` and `win.Table` are one list for all who hold it.
@@ -220,6 +235,8 @@ fn enter(me: win.IDropTarget, data: win.IDataObject, at: win.POINTL, effect: win
 - **Several interfaces:** `let u: win.ITfInputScope = KIND.face()` and its methods. The object answers for each, and for what each
   inherits from. The first is its identity. `KIND.as<win.ITfInputScope>(me)` is the same object by another of them.
 - **The closures capture nothing.** They are C functions; what they need is in the state. The build refuses one that captures.
+- **Not too many in one function.** `bin/vein host` accepts it, but the build ends with "the request is invalid" and names nothing. From
+  about 48 on it may happen: register them in several functions, as `load` of rich/node.blood does.
 - A struct by value is `move` in the closure, and the compiler says so.
 - `done` ends the app when a method is missing. `win.rest(t)` before it lets the others answer `E_NOTIMPL`.
 - `win.IDropTarget_on.last(t, { me => … })` is for what has to happen when the object ends. What its state holds is let go by itself.
@@ -406,6 +423,7 @@ plain::Reader VeinLongPath(const char *path, uint64_t length);
 - Names begin with `Vein`; those of an interface end with `Calls`.
 - A text or bytes go in as an address and a `uint64_t`: one `[u8]` in Blood, `host.of("…")`.
 - A text or a list comes back as a `plain::Reader` made with `lend(…)`; one text is `.rest()`, a list `.strs()`.
+  There is room for one: read it before you ask C++ for the next, and `host.app_name()` and the folders ask too.
 - **By value only what is a struct in C too:** `plain::Point`, not `Point`. A struct whose members have values of their own travels in
   other registers on ARM64. `plain::of(p)` turns one into the other. The generator refuses the wrong one.
 - An interface that is handed over is one the caller releases: say so in the comment, and `win.owned(….raw)` it in Blood.
@@ -665,7 +683,7 @@ Blood already keeps its header with thin functions. The order in the last column
 | Part | Folders of `host/win` | Lines | Best after |
 |---|---|---|---|
 | Files, network, dialogs | `system` | 6,100 | |
-| Desktop, updates | `desktop`, `update`; the installer is Blood | 2,000 | `system` |
+| Desktop | `desktop`; `update` and the installer are Blood | 850 | `system` |
 | Pictures and symbols | `picture` | 6,800 | |
 | Decorations, plots, effects | `draw` | 4,300 | |
 | Animation | `motion` | 1,400 | |
