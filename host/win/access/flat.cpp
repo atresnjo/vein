@@ -39,12 +39,5 @@ plain::Reader VeinAccessType(access::Words *w, uint32_t at, AccessType *seen) {
 }
 access::About *VeinAccessAboutMake() { return new access::About; }
 void VeinAccessAboutFree(access::About *a) { delete a; }
-void VeinAccessTake(access::About *a, const Says *s) {
-    a->role = s->role; a->checked = s->checked; a->expanded = s->expanded; a->level = s->level;
-    a->selected = s->selected; a->disabled = s->disabled; a->busy = s->busy; a->invalid = s->invalid; a->popup = s->popup;
-    a->presses = s->presses; a->one = s->one; a->sets = s->sets; a->steps = s->steps;
-    a->min = s->min; a->max = s->max; a->now = s->now; a->step = s->step;
-    a->row = s->row; a->col = s->col; a->rows = s->rows; a->cols = s->cols;
-}
 }
 }

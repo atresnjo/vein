@@ -1,5 +1,5 @@
 // What the Blood of other parts and of this folder still uses of this folder's C++: thin entries over the Blood of pic.blood and
-// bits.blood for what has not moved yet, a `Draw` for drawing into a picture, and the queue of system.h. flat.cpp has the bodies,
+// bits.blood for what has not moved yet, and a `Draw` for drawing into a picture. flat.cpp has the bodies,
 // each with what it waits for.
 #pragma once
 #include "../blood.h"
