@@ -57,7 +57,6 @@ menu::Item entry(Reader &r, const Ref &n, void (*chosen)(Node *, uint32_t)) {
     one.off = off;
     return one;
 }
-plain::Reader maybe(std::optional<std::string> s, bool *there) { *there = s.has_value(); return lend(std::move(s).value_or(std::string())); }
 std::string_view view(const char *s, uint64_t n) { return {s, size_t(n)}; }
 }
 
@@ -112,38 +111,6 @@ plain::Reader VeinOwnWord(uint32_t which) { return lend(std::string(which < word
 void VeinWordsChanged(Node *n) { access::wordsChanged(n); }
 void VeinSelectionChanged(Node *n) { access::selectionChanged(n); }
 
-void VeinDropTakes(Node *n, TakesCalls *how) {
-    // The node holds `how` for as long as it has this.
-    drag::takes(n, {[how](Node &n, const drag::Over &o) { return how->over(&n, plain::of(o.at), &o.what, o.allowed, o.mods, const_cast<Node *>(o.from)); },
-                    [how](Node &n) { how->left(&n); },
-                    [how](Node &n, const drag::Over &o) { return how->dropped(&n, plain::of(o.at), &o.what, o.allowed, o.mods, const_cast<Node *>(o.from)); }});
-}
-bool VeinDropFilesWanted(const Node *n) { return drag::wantsFiles(n); }
-void VeinCarryText(Node *from, const char *text, uint64_t length, const char *html, uint64_t htmlLength, const char *kind, uint64_t kindLength,
-                   const char *own, uint64_t ownLength, uint32_t allowed, void (*done)(Node *, uint32_t)) {
-    drag::Carry c;
-    c.what.text = view(text, length);
-    c.what.html = view(html, htmlLength);
-    if (ownLength) c.what.data.emplace_back(view(kind, kindLength), view(own, ownLength));
-    c.allowed = allowed;
-    c.done = [me = Ref(from), done](uint32_t how) { if (Node *n = me.get()) done(n, how); };
-    drag::carry(from, std::move(c));
-}
-
-plain::Reader VeinBoardText(bool *there) { return maybe(board::text(), there); }
-bool VeinBoardHasText() { return board::hasText(); }
-bool VeinBoardCopyText(const char *text, uint64_t length) { return board::copy(view(text, length)); }
-void VeinBoardRead(void (*use)(board::Held *, IUnknown *), IUnknown *data) { if (board::Now now; now) use(&now, data); }
-bool VeinHeldHas(board::Held *what, const char *kind, uint64_t length) { return what->has(view(kind, length)); }
-plain::Reader VeinHeldText(board::Held *what, bool *there) { return maybe(what->text(), there); }
-plain::Reader VeinHeldHtml(board::Held *what, bool *there) { return maybe(what->html(), there); }
-plain::Reader VeinHeldData(board::Held *what, const char *kind, uint64_t length, bool *there) { return maybe(what->data(view(kind, length)), there); }
-plain::Reader VeinHeldFiles(board::Held *what) {
-    std::vector<std::string> all;
-    for (auto &f : what->files()) all.push_back(narrow(f));
-    return lend(all);
-}
-
 plain::Reader VeinFontFamily(const char *families, uint64_t length, bool mono, float size, IDWriteFontCollection **in) {
     auto [name, from] = text::family(view(families, length), mono, size);
     *in = from.Detach();
@@ -153,9 +120,6 @@ void VeinPaintEmoji(IDWriteTextLayout *layout, const wchar_t *text, uint64_t uni
 
 // ---- What the diff view alone asks for
 
-bool VeinSelectable(Node *n) { auto *t = dynamic_cast<text::Selectable *>(n); return t && t->selectable(); }
-uint32_t VeinSelectableLength(Node *n) { auto *t = dynamic_cast<text::Selectable *>(n); return t ? uint32_t(t->said().text.size()) : 0; }
-uint32_t VeinSelectablePlace(Node *n, plain::Point p) { auto *t = dynamic_cast<text::Selectable *>(n); bool upper = false; return t ? t->placeAt(p, &upper) : 0; }
 bool VeinPressesText() { return text::pressesText(); }
 void VeinClearSelection() { text::clearSelection(); }
 void VeinSelectOtherwise(bool (*mine)(Window *, Node *), bool (*can)(Node *, uint32_t), void (*act)(Node *, uint32_t)) {

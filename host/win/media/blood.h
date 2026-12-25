@@ -1,7 +1,6 @@
-// What the media files in Blood use of system/, access/ and drop/ for as long as those are C++.
+// What the media files in Blood use of system/ and access/ for as long as those are C++.
 #pragma once
 #include "../blood.h"
-#include "../drop/clipboard.h"
 
 namespace vein {
 
@@ -20,9 +19,6 @@ plain::Reader VeinNameOf(Node *n);
 plain::Reader VeinMediaRealPath(const char *path, uint64_t length);
 /// `sys::moveOver`.
 bool VeinMediaMoveOver(const char *from, uint64_t length, const char *to, uint64_t size);
-/// What a drag holds, for a web page: a copy with its files, its text and its HTML, which the caller releases; null when there is
-/// no memory for it.
-IDataObject *VeinMediaCarried(board::Held *what);
 }
 #pragma clang diagnostic pop
 }
