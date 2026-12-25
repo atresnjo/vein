@@ -481,7 +481,6 @@ LRESULT VeinAskObject(Window *w, WPARAM wp, LPARAM lp);
 void VeinHookFocused(void (*f)(Window *w));
 void VeinToldFocused(Window *w);
 void VeinHookSettled(void (*f)());
-void VeinToldSettled();
 void VeinHookPlates(void (*f)(Node *anchor, OutNodes *out));
 Node *const *VeinAskPlates(Node *anchor, uint32_t *count); // until the next call
 void VeinHookMenu(void (*f)(Node *n, bool byKey));

@@ -641,9 +641,9 @@ static bool watchesOver() {
 }
 
 VEIN_LOAD {
-    code = {[] { live.app = vein_open(); return blood_cdylib_last_trap() ? ~0ull : live.app; }, send,
+    useCode({[] { live.app = vein_open(); return blood_cdylib_last_trap() ? ~0ull : live.app; }, send,
             [](uint64_t, uint8_t *out, uint64_t length) { return vein_take(live.app, out, size_t(length)); },
-            [] { return uint64_t(uintptr_t(live.newest)); }, labor, true};
+            [] { return uint64_t(uintptr_t(live.newest)); }, labor, true});
     hooks().instead = watchesOver;
     hooks().closing = [](Window &w) { if (&w == sorry.over) bar({}); };
     hooks().message = [](Window &w, UINT msg, WPARAM, LPARAM, LRESULT &) {

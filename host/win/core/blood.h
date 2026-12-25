@@ -11,8 +11,6 @@ extern "C" {
 
 /// Of the environment, UTF-8; empty when there is none.
 plain::Reader VeinVariable(const char *name, uint64_t length);
-/// How many nodes there are.
-uint64_t VeinNodeCount();
 /// For the performance monitor: what the Task Manager shows as the app's memory, and the screen's refreshes a second, 0
 /// unknown. C++ until Blood can have the structs: DWM_TIMING_INFO is packed, and PROCESS_MEMORY_COUNTERS_EX2 goes where the
 /// smaller PROCESS_MEMORY_COUNTERS is declared.
@@ -28,9 +26,6 @@ bool VeinQuitting();
 Window *VeinMainWindow();
 /// Whether a window of the core's was shown, even when it is minimized now.
 bool VeinWindowShows(const Window *w);
-/// Does the verb of a script that was registered with `onVerb` or `host.on_verb`; false when none has that name. `words` is a
-/// list, the verb first.
-bool VeinScriptVerb(const uint8_t *words, uint64_t length);
 /// What Blood said of a node and what it says itself, together (`access::aboutOf`), until the next call: `VeinAboutText` reads it.
 const access::About *VeinAboutOf(Node *n);
 /// What `axPieces` answers: how many, then of each its part and its node as two `u32`s, low first.
@@ -42,8 +37,44 @@ plain::Reader VeinWordsRects(access::Words *w, uint32_t at, uint32_t length);
 plain::Reader VeinWordsType(access::Words *w, uint32_t at);
 /// Every element of a window, a line each (`access::outlineOf`).
 plain::Reader VeinOutlineOf(Window *w);
-// ---- work.blood
 
+// ---- loop.blood. First what it asks of the C++
+
+/// The `VEIN_LOAD`s of the host's C++, which only registered until now, one after the other.
+void VeinLoads();
+/// A plain box, and the end of any node.
+Node *VeinNodeNew();
+void VeinNodeDelete(Node *n);
+/// `Node::children`: one in at a place, one out, and all of them anew.
+void VeinNodePutChild(Node *n, uint32_t at, Node *child);
+void VeinNodeTakeChild(Node *n, Node *child);
+void VeinNodeSetChildren(Node *n, const uint64_t *all, uint64_t count);
+/// Tells what the parts keep on a node that it leaves.
+void VeinExtrasGone(Node *n);
+/// `n` goes out of a window of the core's: what lies there draws again.
+void VeinWinLeft(Window *w, Node *n);
+/// What Blood is told of where it is; the title of the app's first window; and windows that changed in this batch are shown.
+plain::Reader VeinEnvironment();
+void VeinSetTitle(const char *title, uint64_t length);
+void VeinWindowsCommitted();
+
+// And what others ask of it.
+
+/// How many nodes there are; and a node without a slot that is destroyed is found no more.
+uint64_t VeinNodeCount();
+void VeinNodeForgotten(const Node *n);
+/// `f` with its data, once nothing is under way that may still be at work with what it ends.
+void VeinWhenIdle(void (*f)(IUnknown *data), IUnknown *data);
+/// As those in ../blood.h, for C++: `data` comes last, and stays.
+void VeinOnFacetHeld(uint32_t id, void (*f)(uint32_t slot, Node *n, plain::Reader bytes, void *data), void *data);
+void VeinOnKindHeld(uint32_t kind, Node *(*make)(uint32_t slot, uint32_t parent, void *data), void *data);
+void VeinOnCallHeld(const char *name, uint64_t length, void (*f)(uint32_t request, plain::Reader args, void *data), void *data);
+void VeinOnSourceHeld(const char *name, uint64_t length, IUnknown *(*start)(uint32_t slot, plain::Reader args, void *data), void (*stop)(IUnknown *data), void *data);
+/// `make` and `size` get the same `data`; `size` may be null. `words` is a list, the verb first.
+void VeinOnNativeHeld(const char *name, uint64_t length, Node *(*make)(void *data), plain::Size (*size)(plain::Reader args, float maxW, void *data), void *data);
+void VeinOnVerbHeld(const char *name, uint64_t length, void (*f)(plain::Reader words, void *data), void *data);
+/// Does the verb of a script that was registered with `onVerb` or `host.on_verb`; false when none has that name. `words` is a list, the verb first.
+bool VeinScriptVerb(const uint8_t *words, uint64_t length);
 /// The app's code that knows a job which is asked for now, and that code at work with one, on any thread: what it made, or
 /// ~0 for nothing. `vein dev` puts itself in between. A trap in the app's code is seen to in there.
 uint64_t VeinCodeNow();

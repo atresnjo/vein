@@ -182,8 +182,6 @@ D2D1_COLOR_F VeinColorNow(VeinColor c) { return color(c); }
 
 // ---- Nodes. What a node is and does by itself is node.blood's
 
-Node *VeinAt(uint32_t slot) { return at(slot); }
-Node *VeinRef(uint32_t slot, uint64_t id) { Ref r; r.slot = slot; r.id = id; return r.get(); }
 Node *VeinNodeFrom(const Node *n) { return n->from.get(); }
 void VeinNodeSetFrom(Node *n, Node *from) { n->from = Ref(from); }
 Node *const *VeinNodeChildren(const Node *n, uint32_t *count) { *count = uint32_t(n->children.size()); return n->children.data(); }
@@ -192,14 +190,9 @@ void VeinNodeSetWay(Node *n, bool rests, const Matrix *m) { (rests ? n->rests : 
 void VeinNodeEndWay(Node *n, bool rests) { (rests ? n->rests : n->way).reset(); }
 void VeinNodeRedraw(Node *n) { n->redraw(); }
 Matrix VeinNodeToWindow(const Node *n) { return n->toWindow(); }
-bool VeinNodeLive(const Node *n) { return n->live(); }
-void VeinRelease(Node *n) { release(*n); }
 Matrix VeinPoseMatrix(const Pose *p, plain::Size size) { return poseMatrix(*p, size); }
 Matrix VeinPlaceOf(const Node *n) { return placeOf(*n); }
 Matrix VeinDrawnAt(const Node *n) { return drawnAt(*n); }
-void VeinPutIn(Node *n, Node *to) { putIn(n, to); }
-void VeinSeat(Node *n) { seat(n); }
-void VeinPutAway(Node *n) { putAway(n); }
 
 // ---- Windows
 
@@ -242,44 +235,12 @@ const Key *VeinKey(uint32_t vk, uint32_t scan, bool down, bool repeat, uint32_t 
     k = {vk, scan, down, repeat, mods, std::string(view(chord, length))};
     return &k;
 }
-bool VeinTell(const char *service, uint64_t length, const uint8_t *args, uint64_t size) { return tell(view(service, length), view(args, size)); }
 
-// ---- Registering
-
-void VeinOnFacet(uint32_t id, void (*f)(uint32_t, Node *, plain::Reader)) { onFacet(id, [f](uint32_t slot, Node *n, Reader bytes) { f(slot, n, plain::of(bytes)); }); }
-void VeinOnKind(uint32_t kind, Node *(*make)(uint32_t, uint32_t)) { onKind(kind, make); }
-void VeinOnNative(const char *name, uint64_t length, Node *(*make)()) { onNative(view(name, length), make); }
-void VeinOnNativeSized(const char *name, uint64_t length, Node *(*make)(), plain::Size (*size)(plain::Reader, float)) { onNative(view(name, length), make, [size](Reader args, float maxW) -> Size { return size(plain::of(args), maxW); }); }
-void VeinOnCall(const char *name, uint64_t length, void (*f)(uint32_t, plain::Reader)) { onCall(view(name, length), [f](uint32_t request, Reader args) { f(request, plain::of(args)); }); }
-void VeinReply(uint32_t request, int32_t status, const uint8_t *body, uint64_t length) { reply(request, status, view(body, length)); }
-void VeinOnSource(const char *name, uint64_t length, IUnknown *(*start)(uint32_t, plain::Reader), void (*stop)(IUnknown *)) {
-    onSource(view(name, length), [=](uint32_t slot, Reader args) -> Stop {
-        Com<IUnknown> it;
-        it.Attach(start(slot, plain::of(args)));
-        if (!it) return nullptr;
-        return [=] { stop(it.Get()); };
-    });
-}
-void VeinOnVerb(const char *name, uint64_t length, void (*f)(plain::Reader)) { onVerb(view(name, length), [f](const std::vector<std::string> &words) { f(readerOf(listed(words))); }); }
-
-void VeinEmit(uint32_t slot, uint32_t code, float b, const uint8_t *body, uint64_t length) { emit(slot, code, b, view(body, length)); }
-void VeinEvent(uint32_t kind, uint32_t slot, float a, float b, const uint8_t *body, uint64_t length) { event(kind, slot, a, b, view(body, length)); }
-void VeinAfterCommit(void (*f)(IUnknown *), IUnknown *data) { afterCommit(held<void>(f, data)); }
-bool VeinBusy() { return busy(); }
-void VeinEnvironmentChanged() { environmentChanged(); }
 
 // ---- `Hooks`
 
 void VeinHookInstead(bool (*f)()) { hooks().instead = f; }
 bool VeinAskInstead() { return hooks().instead(); }
-void VeinHookExec(void (*f)(uint32_t, plain::Reader, plain::Reader)) {
-    hooks().exec = [f](uint32_t request, const std::vector<std::string> &args, std::string_view input) { f(request, readerOf(listed(args)), readerOf(input)); };
-}
-void VeinHookPickFolder(void (*f)(uint32_t)) { hooks().pickFolder = f; }
-void VeinHookCopy(void (*f)(plain::Reader)) { hooks().copy = [f](std::string_view text) { f(readerOf(text)); }; }
-void VeinHookWatch(void (*f)(plain::Reader)) { hooks().watch = [f](const std::vector<std::string> &paths) { f(readerOf(listed(paths))); }; }
-void VeinHookRound(void (*f)(plain::Reader, uint64_t, uint64_t, uint64_t)) { hooks().round = [f](std::string_view events, uint64_t blood, uint64_t applying, uint64_t bytes) { f(readerOf(events), blood, applying, bytes); }; }
-void VeinHookComing(void (*f)(plain::Reader)) { hooks().coming = [f](std::string_view operations) { f(readerOf(operations)); }; }
 void VeinHookMayQuit(bool (*f)()) { hooks().mayQuit = f; }
 bool VeinAskMayQuit() { return !hooks().mayQuit || hooks().mayQuit(); }
 void VeinHookKeepsRunning(bool (*f)()) { hooks().keepsRunning = f; }
@@ -322,8 +283,6 @@ void VeinHookScrolls(NodeHook f) { hooks().scrolls = nodes(f); }
 void VeinToldScrolls(Node *n) { hooks().scrolls(*n); }
 void VeinHookPointer(void (*f)(Window *, uint32_t, plain::Point, Node *)) { hooks().pointer = [f](Window &w, uint32_t phase, Point p, Node *under) { f(&w, phase, plain::of(p), under); }; }
 void VeinToldPointer(Window *w, uint32_t phase, plain::Point p, Node *under) { if (hooks().pointer) hooks().pointer(*w, phase, p, under); }
-void VeinHookSettled(void (*f)()) { hooks().settled = f; }
-void VeinToldSettled() { hooks().settled(); }
 void VeinHookPlates(void (*f)(Node *, OutNodes *)) { hooks().plates = [f](Node &anchor) { std::vector<Node *> all; f(&anchor, out(all)); return all; }; }
 Node *const *VeinAskPlates(Node *anchor, uint32_t *count) {
     static std::vector<Node *> all;
