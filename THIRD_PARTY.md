@@ -10,7 +10,8 @@ app made with Vein contains the parts it uses, so whoever ships one probably has
 | Names and keywords of the emoji | `base/emoji.blood` | [Unicode CLDR](https://cldr.unicode.org) | Unicode License v3 |
 | Rules for plural forms | `i18n/words.blood` | [Unicode CLDR](https://cldr.unicode.org) | Unicode License v3 |
 | HTML's named characters | `base/md_entities.blood` | [WHATWG HTML Standard](https://html.spec.whatwg.org/multipage/named-characters.html) | BSD 3-Clause |
-| Measures of the font STIX Two Math; the font itself is not here | `base/math_font.blood`, written by `tools/math_font` | [STIX Fonts](https://github.com/stipub/stixfonts) 2.13 | SIL Open Font License 1.1 |
+| Measures of the font STIX Two Math | `base/math_font.blood`, written by `tools/math_font` | [STIX Fonts](https://github.com/stipub/stixfonts) 2.13 | SIL Open Font License 1.1 |
+| The font STIX Two Math, unchanged (release 2.13 b171), for formulas on Android, which lacks it; it goes into the `.apk` of an app that names it | `host/android/draw/math/STIXTwoMath-Regular.otf`, with `OFL.txt` | [STIX Fonts](https://github.com/stipub/stixfonts) 2.13 b171 | SIL Open Font License 1.1 |
 | ThumbHash | `host/shared/image_hash.blood`, `host/android/java/io/github/atresnjo/vein/VeinImageHash.java` | [ThumbHash](https://github.com/evanw/thumbhash) | MIT |
 | BlurHash | `host/shared/image_hash.blood`, `host/android/java/io/github/atresnjo/vein/VeinImageHash.java` | [BlurHash](https://github.com/woltapp/blurhash) | MIT |
 | Paths of the symbols on Android | `host/android/java/io/github/atresnjo/vein/VeinImageSymbols.java`, `host/android/draw/symbols/extra_paths.txt` | [Fluent UI System Icons](https://github.com/microsoft/fluentui-system-icons) | MIT |

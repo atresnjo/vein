@@ -198,6 +198,11 @@ android_apk() {
   rm -rf "$out/assets"; mkdir -p "$out/assets"
   [ ! -f "$out/locales.bin" ] || cp "$out/locales.bin" "$out/assets/"
   [ ! -d "apps/$app/fonts" ] || cp -R "apps/$app/fonts" "$out/assets/fonts"
+  # Formulas (base/math) are set in STIX Two Math, which Android lacks: an app whose library names it gets it, as a font
+  # of its own (VeinDrawGlyphs draws its glyphs by their names).
+  if grep -q "STIX Two Math" "$lib/libveinapp.so" 2>/dev/null; then
+    mkdir -p "$out/assets/fonts"; cp host/android/draw/math/STIXTwoMath-Regular.otf "$out/assets/fonts/"
+  fi
   [ ! -d "apps/$app/resources" ] || rsync -a "apps/$app/resources/" "$out/assets/"
   "$tools/aapt2" compile --dir "$out/res" -o "$out/res.zip" >&2 || die "aapt2 compile failed"
   android_link -o "$out/base.apk"

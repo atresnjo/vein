@@ -856,7 +856,10 @@ decorations, and its swipe actions show symbols; A2's controls draw the symbols 
 - **Blur and drop shadow filters** before Android 12, and **some blend modes** on Android 9: Android has none there.
 - **HEIC**: Android decodes it and has no simple way to write it; `picture` and `picture.shrink` answer `.Unsupported`.
 - **Animated PNG**: its first frame. **SVG**: no filters, markers or text along a path.
-- **Glyphs by their names** in a canvas: Android draws letters, not the glyphs of a font.
+- **Glyphs by their names** in a canvas: only in a font of the app's own and from Android 12 (`VeinDrawGlyphs` finds the
+  name in the font's CFF charset and draws the glyph by its number); before that, letters only. Formulas need STIX Two
+  Math, which Android lacks: the build puts it (0.8 MB, `host/android/draw/math`) into the `.apk` of an app whose library
+  names it.
 - **`clip_to`** (612) cuts what is drawn, not what is pressed, and its change does not travel.
 - **Symbols** are Fluent's drawings, not Apple's; some are only near (the list is in the folder's README).
 - **`image.headers`**: requests with an app's own headers still send the cookies the app has for that server.

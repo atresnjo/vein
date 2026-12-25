@@ -133,6 +133,8 @@ final class VeinTextFonts {
         }
     }
 
+    /** The app's own file of `family` nearest to regular, for drawing its glyphs by their names; null without one. */
+    static Face regular(String family) { return family == null ? null : nearest(family, 400, false); }
     /** The face of `family` nearest to the weight and slant, or null when the app has no such family. */
     private static Face nearest(String family, int weight, boolean italic) {
         ArrayList<Face> faces = own.get(family.toLowerCase(Locale.ROOT));

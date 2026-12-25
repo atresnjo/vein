@@ -700,11 +700,15 @@ public final class VeinDraw extends View {
         float x = f(b), y = f(b), size = f(b);
         String from = s(b), name = s(b);
         if (name.isEmpty() || from.isEmpty() || !(size > 0)) return;
-        if (name.codePointCount(0, name.length()) != 1) { notYet("glyphs by their names in a canvas"); return; }
         Paint p = new Paint(Paint.ANTI_ALIAS_FLAG);
+        p.setColor(alpha(color, st.alpha));
+        if (name.codePointCount(0, name.length()) != 1) {
+            // By its name: in a font of the app's own, from Android 12 (VeinDrawGlyphs).
+            if (!VeinDrawGlyphs.draw(c, from, name, x, y, size, p)) notYet("glyphs by their names in a canvas, before Android 12 or in a font that is not the app's");
+            return;
+        }
         p.setTypeface(family(from));
         p.setTextSize(size);
-        p.setColor(alpha(color, st.alpha));
         c.drawText(name, x, y, p);
     }
 
