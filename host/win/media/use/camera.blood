@@ -1,9 +1,10 @@
 /// The camera's picture, photos from it and codes it sees: native/media.blood's `camera`, and `allow.camera`.
 namespace host.win.media.use.camera
 
+const REFUSED: str = "the camera is not allowed"
 /// What a camera that Windows does not open is told with; other errors in Windows' own words.
 pub fn why(error: u32) -> Option<str> {
-    if error == ACCESS_DENIED { return .Some("the camera is not allowed") }
+    if error == ACCESS_DENIED { return .Some(REFUSED) }
     if error == INVALIDATED { return .Some("the camera went away") }
     if error == LOCKED || error == PREEMPTED { return .Some("another app has the camera") }
     .None
@@ -62,20 +63,20 @@ pub fn format(w: u32, h: u32, n: u32, d: u32) -> Option<f64> {
 
 // ---- The picture
 
-/// The rows of a picture of 4 bytes a pixel, the top one first and without a gap. `from` begins at the lowest address; from
-/// row to row it is `stride` bytes, and the bottom row comes first when that is negative. `.None` when it is not all there.
-pub fn rows(from: [u8], w: u32, h: u32, stride: i32) -> Option<std.bytes.Bytes> {
+/// Where the rows of a picture of 4 bytes a pixel lie in memory, counted from its lowest address: `row` bytes each, the top one at
+/// `top`, and from row to row `step` bytes on, or back when the bottom row comes first.
+@derive(Copy, Eq) pub struct Rows { pub row: u64, pub count: u64, pub top: u64, pub step: u64, pub back: bool }
+
+/// The rows of a picture in `length` bytes; `.None` when it is not all there. `stride` is below 0 when the bottom row comes first.
+pub fn rows(length: u64, w: u32, h: u32, stride: i32) -> Option<Rows> {
     let (row, count) = (w.to_u64() * 4, h.to_u64())
     let step = stride.to_i64().abs().to_u64()
-    if row == 0 || count == 0 || step < row || from.len() < step * count { return .None }
-    let all = std.bytes.Bytes.with_capacity(row * count)
-    if stride > 0 && step == row { all.push_bytes(from[0..row * count]); return .Some(all) }
-    for y in 0..count {
-        let at = (if stride > 0 { y } else { count - 1 - y }) * step
-        all.push_bytes(from[at..at + row])
-    }
-    .Some(all)
+    if row == 0 || count == 0 || step < row || length < step * count { return .None }
+    .Some(Rows { row, count, top: if stride < 0 { step * (count - 1) } else { 0 }, step, back: stride < 0 })
 }
+pub fn Rows.at(r: Rows, y: u64) -> u64 { if r.back { r.top - y * r.step } else { r.top + y * r.step } }
+/// Whether they lie one after the other as they are wanted.
+pub fn Rows.whole(r: Rows) -> bool { r.step == r.row && !r.back }
 
 @derive(Copy, Eq) pub struct Clip { pub x: u32, pub y: u32, pub w: u32, pub h: u32 }
 
@@ -113,7 +114,7 @@ pub const CODES: [str; 11] = ["qr", "ean13", "ean8", "upce", "code128", "code39"
 const EAN13: u64 = 1
 
 /// What Windows calls the kinds, which it says at run time: those of `CODES`, and UPC-A.
-pub struct Kinds { pub codes: [u32; 11], pub upca: u32 }
+@derive(Copy) pub struct Kinds { pub codes: [u32; 11], pub upca: u32 }
 
 /// What a scanner is set to look for, and which of `CODES` it cannot read.
 pub struct Wanted { pub kinds: Vec<u32>, pub missing: Vec<u64> }
@@ -158,3 +159,602 @@ pub fn Seen.heard(mut s: Seen, move code: Code, ms: f64) -> bool {
     s.all.push(Sight { code, last: ms })
     true
 }
+
+// ---- A camera that is on, with a thread of its own
+
+/// `view`, `front`, `codes` and `ended`, the event that the camera is free again, stay as they are once its thread began. The rest is
+/// what the main thread and that one tell each other: `look` and `change` lock it. `waits`: a picture is on its way to the view.
+@derive(Copy) struct Eye {
+    view: host.Ref, front: bool, codes: u32, ended: win.HANDLE,
+    stop: bool, torch: bool, waits: bool, back: bool, built: bool, latest: win.Strong<win.IUnknown>,
+}
+const EYE: win.Kind<Eye> = win.kind("host.win.media.use.camera.eye")
+const SHARED: win.Lock = win.lock("host.win.media.use.camera.shared")
+
+/// Of `latest` only whether it is there: another thread may let go of it.
+fn look(eye: win.IUnknown) -> Eye needs { host.win.All, std.Unsafe } { SHARED.with({ => EYE.state(eye) }) }
+@inline fn change(eye: win.IUnknown, f: (mut Eye) -> ()) needs { host.win.All, std.Unsafe } { SHARED.with({ => EYE.edit(eye, { mut e => f(mut e) }) }) }
+
+/// `before` may be letting go of the same camera.
+@derive(Copy) struct Begin { eye: win.Strong<win.IUnknown>, before: win.Strong<win.IUnknown> }
+/// All that are not known to have ended. For the main thread.
+const EYES: win.Fixed<win.List<win.Strong<win.IUnknown>>> = win.fixed("host.win.media.use.camera.eyes")
+fn nothing() -> win.Strong<win.IUnknown> { win.strong(win.IUnknown { raw: 0 }) }
+
+/// A picture: BGR and a byte nobody needs, rows without a gap. Never changed once it is made; its memory goes with it.
+@derive(Copy) struct Shot { w: u32, h: u32, at: u64 }
+const SHOT: win.Kind<Shot> = win.kind("host.win.media.use.camera.shot")
+fn Shot.size(s: Shot) -> u64 { s.w.to_u64() * s.h.to_u64() * 4 }
+
+@derive(Copy) struct Broke { eye: win.Strong<win.IUnknown>, why: win.Text }
+/// Once; the thread ends by itself.
+fn fail_with(eye: win.IUnknown, words: str) needs { host.win.All, std.Unsafe } { host.later(Broke { eye: win.strong(eye), why: win.kept(words) }, { b => failed(b) }) }
+fn broke(eye: win.IUnknown, code: i32) needs { host.win.All, std.Unsafe } { fail_with(eye, why(win.unsigned(code)) ?? host.win.media.media.said(code)) }
+
+fn begun(at: u64) -> u32 needs { host.win.All, std.Unsafe } {
+    let box: win.Own<win.IUnknown> = win.owned(at)
+    defer box.release()
+    let b = win.unboxed<Begin>(box.it())
+    let eye = b.eye.get()
+    // Two of ours would fight for the same camera.
+    if !b.before.empty() { let _ = win.WaitForSingleObject(look(b.before.get()).ended, 5000) }
+    if !look(eye).stop {
+        let hr = win.CoInitializeEx(0, win.COINIT_MULTITHREADED | win.COINIT_DISABLE_OLE1DDE)
+        run(eye)
+        if hr >= 0 { win.CoUninitialize() }
+    }
+    let _ = win.SetEvent(look(eye).ended)
+    0
+}
+fn run(eye: win.IUnknown) needs { host.win.All, std.Unsafe } {
+    let e = look(eye)
+    let (id, panel) = choose(e.front) catch { win.Failed { code } => { broke(eye, code); return } }
+    if id.is_empty() { fail_with(eye, "there is no camera"); return }
+    change(eye, { mut e => e.back = panel == BACK; e.built = panel == BACK || panel == FRONT })
+    let scanner = if e.codes == 0 { 0 } else { scan(e, id) }
+    if !look(eye).stop { open(eye, id, scanner != 0) }
+    if scanner != 0 { host.C.VeinScannerClose(scanner) }
+}
+/// The camera's id and where it sits; "" when there is none.
+fn choose(front: bool) -> (str, i32) needs { host.win.All, std.Unsafe } fails { win.Failed } {
+    let hr = 0i32
+    let r = host.C.VeinCameras(mut hr)
+    win.check(hr)?
+    let (best, sits, most) = ("", UNKNOWN, -1i32)
+    while r.at < r.end {
+        let id = r.str()
+        let panel = win.signed(r.u32())
+        let fits = worth(panel, front, r.flag())
+        if fits > most { best = id; sits = panel; most = fits }
+    }
+    (best, sits)
+}
+fn open(eye: win.IUnknown, id: str, shared: bool) needs { host.win.All, std.Unsafe } {
+    let source = win.none<win.IMFMediaSource>()
+    defer source.release()
+    device(id, shared, mut source) catch { win.Failed { code } => { broke(eye, code); return } }
+    watch(eye, source.it(), shared)
+    let _ = source.it().Shutdown()
+}
+fn device(id: str, shared: bool, mut source: win.Own<win.IMFMediaSource>) needs { host.win.All, std.Unsafe } fails { win.Failed } {
+    let which = win.none<win.IMFAttributes>()
+    defer which.release()
+    win.check(win.MFCreateAttributes(mut which, 3))?
+    let _ = which.it().SetGUID(win.MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE, win.MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_VIDCAP_GUID)
+    let _ = which.it().SetString(win.MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_VIDCAP_SYMBOLIC_LINK, win.w(id))
+    if shared { let _ = which.it().SetUINT32(win.MF_DEVSOURCE_ATTRIBUTE_FRAMESERVER_SHARE_MODE, 1) }
+    win.check(win.MFCreateDeviceSource(which.it(), mut source))?
+}
+
+// ---- Its pictures, on that thread
+
+const STREAM: u32 = win.MF_SOURCE_READER_FIRST_VIDEO_STREAM
+
+fn open_reader(source: win.IMFMediaSource, shared: bool, mut reader: win.Own<win.IMFSourceReader>) needs { host.win.All, std.Unsafe } fails { win.Failed } {
+    let how = win.none<win.IMFAttributes>()
+    defer how.release()
+    win.check(win.MFCreateAttributes(mut how, 1))?
+    win.check(how.it().SetUINT32(win.MF_SOURCE_READER_ENABLE_ADVANCED_VIDEO_PROCESSING, 1))?
+    win.check(win.MFCreateSourceReaderFromMediaSource(source, how.it(), mut reader))?
+    // Who shares a camera takes the picture it has.
+    if !shared { ask_best(reader.it()) }
+    let rgb = win.none<win.IMFMediaType>()
+    defer rgb.release()
+    win.check(win.MFCreateMediaType(mut rgb))?
+    let _ = rgb.it().SetGUID(win.MF_MT_MAJOR_TYPE, win.MFMediaType_Video)
+    let _ = rgb.it().SetGUID(win.MF_MT_SUBTYPE, win.MFVideoFormat_RGB32)
+    win.check(reader.it().SetCurrentMediaType(STREAM, 0, rgb.it()))?
+}
+/// Two numbers that a type has as one.
+fn pair(t: win.IMFMediaType, key: win.GUID) -> Option<(u32, u32)> needs { host.win.All, std.Unsafe } {
+    let both = 0u64
+    if t.GetUINT64(key, mut both) < 0 { .None } else { .Some(((both >> 32).to_u32(), (both & 0xffff_ffff).to_u32())) }
+}
+fn ask_best(reader: win.IMFSourceReader) needs { host.win.All, std.Unsafe } {
+    let (best, most, i): (Option<u32>, f64, u32) = (.None, -1.0, 0)
+    loop {
+        let t = win.none<win.IMFMediaType>()
+        defer t.release()
+        if reader.GetNativeMediaType(STREAM, i, mut t) < 0 { break }
+        if pair(t.it(), win.MF_MT_FRAME_SIZE) is .Some(size) {
+            let rate = pair(t.it(), win.MF_MT_FRAME_RATE) ?? (0, 0)
+            if format(size.0, size.1, rate.0, rate.1) is .Some(worth) && worth > most { best = .Some(i); most = worth }
+        }
+        i += 1
+    }
+    let .Some(which) = best else { return }
+    let t = win.none<win.IMFMediaType>()
+    defer t.release()
+    if reader.GetNativeMediaType(STREAM, which, mut t) >= 0 { let _ = reader.SetCurrentMediaType(STREAM, 0, t.it()) }
+}
+
+/// How the pictures come.
+@derive(Copy) struct Frame { w: u32 = 0, h: u32 = 0, stride: i32 = 0 }
+fn measured(reader: win.IMFSourceReader, was: Frame) -> Frame needs { host.win.All, std.Unsafe } {
+    let t = win.none<win.IMFMediaType>()
+    defer t.release()
+    if reader.GetCurrentMediaType(STREAM, mut t) < 0 { return was }
+    let (w, h) = pair(t.it(), win.MF_MT_FRAME_SIZE) ?? (was.w, was.h)
+    let (across, stride) = (0u32, 0i32)
+    if t.it().GetUINT32(win.MF_MT_DEFAULT_STRIDE, mut across) >= 0 { stride = win.signed(across) }
+    else if win.MFGetStrideForBitmapInfoHeader(win.MFVideoFormat_RGB32.a, w, mut stride) < 0 { stride = win.signed(w * 4) }
+    Frame { w, h, stride }
+}
+fn watch(eye: win.IUnknown, source: win.IMFMediaSource, shared: bool) needs { host.win.All, std.Unsafe } {
+    let reader = win.none<win.IMFSourceReader>()
+    defer reader.release()
+    open_reader(source, shared, mut reader) catch { win.Failed { code } => { broke(eye, code); return } }
+    let (frame, lit) = (measured(reader.it(), Frame {}), false)
+    let flags = win.cell(0u32)
+    defer flags.release()
+    loop {
+        let e = look(eye)
+        if e.stop { break }
+        if e.torch != lit { lit = e.torch; light(source, lit) }
+        let s = win.none<win.IMFSample>()
+        defer s.release()
+        let hr = reader.it().ReadSample(STREAM, 0, 0, flags.at(), 0, mut s)
+        if hr < 0 { if !look(eye).stop { broke(eye, hr) }; break }
+        if flags.get() & (win.MF_SOURCE_READERF_ERROR | win.MF_SOURCE_READERF_ENDOFSTREAM) != 0 { fail_with(eye, "the camera went away"); break }
+        if flags.get() & win.MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED != 0 { frame = measured(reader.it(), frame) }
+        // One the view did not come to yet is enough.
+        if s.empty() || look(eye).waits { continue }
+        let shot = shot_of(s.it(), frame)
+        defer shot.release()
+        if !shot.empty() { give(eye, shot.it()) }
+    }
+    if lit { light(source, false) }
+}
+fn give(eye: win.IUnknown, shot: win.IUnknown) needs { host.win.All, std.Unsafe } {
+    let it = win.strong(shot)
+    // Nobody would take it out of a camera that is off.
+    change(eye, { mut e => if !e.stop { e.latest = it; e.waits = true } })
+    host.later(win.strong(eye), { eye => came(eye.get()) })
+}
+/// Nothing when the picture is not all there.
+fn shot_of(s: win.IMFSample, f: Frame) -> win.Own<win.IUnknown> needs { host.win.All, std.Unsafe } {
+    let b = win.none<win.IMFMediaBuffer>()
+    defer b.release()
+    if s.ConvertToContiguousBuffer(mut b) < 0 { return win.none() }
+    let flat: win.Own<win.IMF2DBuffer> = win.query(b.it())
+    defer flat.release()
+    let (at, pitch) = (0u64, 0i32)
+    if flat.it().Lock2D(mut at, mut pitch) >= 0 {
+        // `at` is the top row, which is not the lowest address when the bottom one comes first.
+        let length = pitch.to_i64().abs().to_u64() * f.h.to_u64()
+        let shot = win.none<win.IUnknown>()
+        if rows(length, f.w, f.h, pitch) is .Some(r) { shot.put(taken(at - r.top, f, r).give()) }
+        let _ = flat.it().Unlock2D()
+        return shot
+    }
+    let n = win.cell(0u32)
+    defer n.release()
+    if b.it().Lock(mut at, 0, n.at()) < 0 { return win.none() }
+    let shot = win.none<win.IUnknown>()
+    if rows(n.get().to_u64(), f.w, f.h, f.stride) is .Some(r) { shot.put(taken(at, f, r).give()) }
+    let _ = b.it().Unlock()
+    shot
+}
+fn taken(from: u64, f: Frame, r: Rows) -> win.Own<win.IUnknown> needs { host.win.All, std.Unsafe } {
+    let to = win.Rt.calloc(r.count, r.row)
+    if to == 0 { return win.none() }
+    if r.whole() { let _ = win.Rt.copy(to, from, r.row * r.count) }
+    else { for y in 0..r.count { let _ = win.Rt.copy(to + y * r.row, from + r.at(y), r.row) } }
+    let shot: win.Own<win.IUnknown> = SHOT.make()
+    SHOT.edit(shot.it(), { mut s => s.w = f.w; s.h = f.h; s.at = to })
+    shot
+}
+fn light(source: win.IMFMediaSource, on: bool) needs { host.win.All, std.Unsafe } {
+    let has: win.Own<win.IMFGetService> = win.query(source)
+    defer has.release()
+    let all = win.none<win.IMFExtendedCameraController>()
+    defer all.release()
+    if has.it().GetService(win.GUID { a: 0, b: 0, c: 0, d: [0u8; 8] }, mut all) < 0 { return }
+    let torch = win.none<win.IMFExtendedCameraControl>()
+    defer torch.release()
+    if all.it().GetExtendedCameraControl(win.MF_CAPTURE_ENGINE_MEDIASOURCE, win.KSPROPERTY_CAMERACONTROL_EXTENDED_TORCHMODE, mut torch) < 0 { return }
+    if on && torch.it().GetCapabilities() & win.KSCAMERA_EXTENDEDPROP_VIDEOTORCH_ON.to_u64() == 0 { return }
+    let flag = if on { win.KSCAMERA_EXTENDEDPROP_VIDEOTORCH_ON } else { win.KSCAMERA_EXTENDEDPROP_VIDEOTORCH_OFF }
+    if torch.it().SetFlags(flag.to_u64()) >= 0 { let _ = torch.it().CommitSettings() }
+}
+
+// ---- Its codes. WinRT's part is in camera_scan.cpp
+
+/// What the scanner's threads share, in a box; `SEEING` locks `seen`.
+@derive(Copy) struct Reading { view: host.Ref, kinds: Kinds, seen: win.List<Sighted> }
+@derive(Copy) struct Sighted { kind: u64, text: win.Text, last: f64 }
+const SEEING: win.Lock = win.lock("host.win.media.use.camera.seeing")
+
+/// Reads codes until it is closed; 0 when Windows has no scanner for this camera.
+fn scan(e: Eye, camera: str) -> u64 needs { host.win.All, std.Unsafe } {
+    let hr = 0i32
+    let scanner = host.C.VeinScannerFind(host.of(camera), mut hr)
+    if scanner != 0 {
+        hr = scans(e, scanner)
+        if hr == win.S_OK { return scanner }
+        host.C.VeinScannerClose(scanner)
+    }
+    if hr < 0 { host.log("no codes from the camera: ${host.win.media.media.said(hr)}") } else { host.not_yet("camera codes where Windows has no scanner for the camera") }
+    0
+}
+/// `S_FALSE` when it cannot do what is asked for.
+fn scans(e: Eye, scanner: u64) -> i32 needs { host.win.All, std.Unsafe } {
+    let hr = 0i32
+    let r = host.C.VeinScannerKinds(scanner, mut hr)
+    if hr < 0 { return hr }
+    let kinds = Kinds { codes: [0u32; 11], upca: 0 }
+    for i in 0..CODES.len() { kinds.codes[i] = r.u32() }
+    kinds.upca = r.u32()
+    let known: Vec<u32> = Vec.new()
+    while r.at < r.end { known.push(r.u32()) }
+    let w = kinds.wanted(e.codes, known)
+    for i in w.missing { host.not_yet("camera codes of the kind ${CODES[i]}") }
+    if w.kinds.is_empty() { return win.S_FALSE }
+    let box = win.boxed(Reading { view: e.view, kinds, seen: win.List.new() })
+    defer box.release()
+    host.C.VeinScannerStart(scanner, w.kinds[..], { kind, move label, box => scanned(kind, label, box) }, box.it())
+}
+fn scanned(kind: u32, label: host.Reader, box: win.IUnknown) needs { host.win.All, std.Unsafe } {
+    let r = SEEING.with({ => win.unboxed<Reading>(box) })
+    let .Some(code) = r.kinds.code(kind, text_of(label.bytes()[..])) else { return }
+    let b = host.bytes()
+    b.str(CODES[code.kind]); b.str(code.text)
+    if SEEING.with({ => is_new(box, code) }) { host.win.media.media.tell(r.view, host.win.media.media.ON_CAMERA_CODE, 0.0, b.all()) }
+}
+fn is_new(box: win.IUnknown, code: Code) -> bool needs { host.win.All, std.Unsafe } {
+    let (was, seen) = (win.unboxed<Reading>(box).seen, Seen {})
+    for i in 0..was.len() { let s = was.get(i); seen.all.push(Sight { code: Code { kind: s.kind, text: s.text.get() }, last: s.last }) }
+    let new = seen.heard(code.clone(), host.now())
+    let all: win.List<Sighted> = win.List.new()
+    for s in seen.all { all.push(Sighted { kind: s.code.kind, text: win.kept(s.code.text), last: s.last }) }
+    win.in_box<Reading, ()>(box, { mut r => r.seen = all })
+    new
+}
+
+// ---- Photos
+
+@derive(Copy) struct Photo { request: u32, shot: win.Strong<win.IUnknown>, zoom: f32, quarters: u32, to: win.Text }
+
+/// On a thread of Windows' pool.
+fn develop(p: Photo) needs { host.win.All, std.Unsafe } {
+    written(p) catch { win.Failed { code } => {
+        let _ = win.DeleteFileW(win.w(p.to.get()))
+        host.win.media.media.answer_text(p.request, host.win.media.media.FAILED, "the photo could not be written: ${host.win.media.media.said(code)}")
+        return
+    } }
+    let b = host.bytes()
+    b.u32(1); b.str(p.to.get())
+    host.win.media.media.answer(p.request, host.win.media.media.DONE, b.all())
+}
+/// What of the picture shows with this zoom, the right way up.
+fn written(p: Photo) needs { host.win.All, std.Unsafe } fails { win.Failed } {
+    let s = SHOT.state(p.shot.get())
+    let c = clip(s.w, s.h, zoomed(p.zoom))
+    let wic = win.none<win.IWICImagingFactory>()
+    defer wic.release()
+    win.check(win.CoCreateInstance(win.CLSID_WICImagingFactory, win.IUnknown { raw: 0 }, win.CLSCTX_INPROC_SERVER, mut wic))?
+    let all = win.none<win.IWICBitmap>()
+    defer all.release()
+    win.check(wic.it().CreateBitmapFromMemory(s.w, s.h, win.GUID_WICPixelFormat32bppBGR, s.w * 4, s.size().to_u32(), win.bytes_at(s.at, s.size())[..], mut all))?
+    let part = win.none<win.IWICBitmapClipper>()
+    defer part.release()
+    win.check(wic.it().CreateBitmapClipper(mut part))?
+    win.check(part.it().Initialize(win.IWICBitmapSource { raw: all.it().raw }, win.WICRect { X: c.x.to_i32(), Y: c.y.to_i32(), Width: c.w.to_i32(), Height: c.h.to_i32() }))?
+    let up = win.none<win.IWICBitmapFlipRotator>()
+    defer up.release()
+    win.check(wic.it().CreateBitmapFlipRotator(mut up))?
+    // Its first four values are quarters clockwise.
+    win.check(up.it().Initialize(win.IWICBitmapSource { raw: part.it().raw }, p.quarters & 3))?
+    let plain = win.none<win.IWICBitmapSource>()
+    defer plain.release()
+    win.check(win.WICConvertBitmapSource(win.GUID_WICPixelFormat24bppBGR, win.IWICBitmapSource { raw: up.it().raw }, mut plain))?
+    let file = win.none<win.IWICStream>()
+    defer file.release()
+    win.check(wic.it().CreateStream(mut file))?
+    win.check(file.it().InitializeFromFilename(win.w(p.to.get()), win.GENERIC_WRITE))?
+    let encoder = win.none<win.IWICBitmapEncoder>()
+    defer encoder.release()
+    win.check(wic.it().CreateEncoder(win.GUID_ContainerFormatJpeg, 0, mut encoder))?
+    win.check(encoder.it().Initialize(win.IStream { raw: file.it().raw }, win.WICBitmapEncoderNoCache))?
+    let (frame, bag) = (win.none<win.IWICBitmapFrameEncode>(), win.cell(0u64))
+    defer frame.release()
+    defer bag.release()
+    let hr = encoder.it().CreateNewFrame(mut frame, bag.at())
+    let how: win.Own<win.IPropertyBag2> = win.owned(bag.get())
+    defer how.release()
+    win.check(hr)?
+    let name = win.wide("ImageQuality")
+    defer name.release()
+    let much = win.VARIANT { vt: win.VT_R4.to_u16(), ullVal: 0.92f32.to_bits().to_u64() }
+    let _ = how.it().Write(1, [win.PROPBAG2 { pstrName: name.at() }], [much])
+    win.check(frame.it().Initialize(how.it()))?
+    let (w, h) = if p.quarters & 1 == 1 { (c.h, c.w) } else { (c.w, c.h) }
+    win.check(frame.it().SetSize(w, h))?
+    let format = win.GUID_WICPixelFormat24bppBGR
+    win.check(frame.it().SetPixelFormat(mut format))?
+    win.check(frame.it().WriteSource(plain.it(), 0))?
+    win.check(frame.it().Commit())?
+    win.check(encoder.it().Commit())?
+}
+
+// ---- The component
+
+/// `told`, `on`, `front`, `torch` and `codes` are what the app wants. `eye` is the camera while it is on, `shown` its last picture, in `bitmap`
+/// for the device `made` when it is not `fresh`. `screen` is how far the screen is turned, when that is `known`. `waiting`
+/// has the photos that were asked for before there was a picture.
+@derive(Copy) struct Camera {
+    key: win.Text, told: bool, on: bool, front: bool, torch: bool, codes: u32, zoom: f32, fit: u32,
+    eye: win.Strong<win.IUnknown>, shown: win.Strong<win.IUnknown>, fresh: bool, bitmap: win.Strong<win.ID2D1Bitmap1>, made: u32,
+    known: bool, screen: u32, waiting: win.List<u32>,
+}
+const CAMERA: win.Kind<Camera> = win.kind("host.win.media.use.camera.camera")
+/// All of them, for when the screen turns.
+const CAMERAS: win.Fixed<win.List<host.Ref>> = win.fixed("host.win.media.use.camera.cameras")
+
+fn set(me: host.NodeCalls, n: host.Node, args: host.Reader) needs { host.win.All, std.Unsafe } {
+    let r = args
+    let key = r.str()
+    let (on, front, torch) = (r.flag(), r.flag(), r.flag())
+    let (zoom, codes, fit) = (zoomed(r.f32()), r.u32(), if r.flag() { 1u32 } else { 0u32 })
+    let was = CAMERA.state(me)
+    host.win.media.media.keep(n, key, was.key.get())
+    let name = win.kept(key)
+    CAMERA.edit(me, { mut s => s.key = name; s.told = true; s.on = on; s.front = front; s.torch = torch; s.codes = codes; s.zoom = zoom; s.fit = fit })
+    if !was.told { let it = n.keep(); CAMERAS.edit({ mut all => all.push(it) }) }
+    if zoom != was.zoom || fit != was.fit { n.redraw() }
+    if !was.told || on != was.on || (on && (front != was.front || codes != was.codes)) {
+        let late = end(me, n)
+        if on { begin(me, n) }
+        refuse(late, OFF)
+    } else if !was.eye.empty() { change(was.eye.get(), { mut e => e.torch = torch }) }
+}
+const OFF: str = "the camera is not on"
+
+fn begin(me: host.NodeCalls, n: host.Node) needs { host.win.All, std.Unsafe } {
+    let s = CAMERA.state(me)
+    if !host.win.media.media.may(host.win.media.media.privacy("webcam")) { not_now(n, REFUSED); return }
+    if !host.win.media.media.ready() { not_now(n, host.win.media.media.no_media()); return }
+    let eye: win.Own<win.IUnknown> = EYE.make()
+    defer eye.release()
+    let (view, ended) = (n.keep(), win.CreateEventW(0, 1, 0, win.no_text()))
+    EYE.edit(eye.it(), { mut e => e.view = view; e.front = s.front; e.codes = s.codes; e.torch = s.torch; e.ended = ended })
+    let it = win.strong(eye.it())
+    CAMERA.edit(me, { mut s => s.eye = it })
+    let before = letting_go()
+    EYES.edit({ mut all => all.push(it) })
+    let begin = win.boxed(Begin { eye: it, before }).give()
+    let thread = win.CreateThread(0, 0, win.Code.LPTHREAD_START_ROUTINE({ at => begun(at) }), begin, 0, 0)
+    if thread.raw != 0 { let _ = win.CloseHandle(thread); return }
+    let hr = win.last()
+    win.let_loose(begin)
+    let _ = win.SetEvent(ended)
+    broke(eye.it(), hr)
+}
+/// The camera that was turned off last, by this view or another, while its thread runs. Forgets those that ended.
+fn letting_go() -> win.Strong<win.IUnknown> needs { host.win.All, std.Unsafe } {
+    let (all, i, last) = (EYES.get(), 0u64, nothing())
+    while i < all.len() {
+        let one = all.get(i)
+        let e = look(one.get())
+        if win.WaitForSingleObject(e.ended, 0) == win.WAIT_OBJECT_0 { all.remove(i); continue }
+        if e.stop { last = one }
+        i += 1
+    }
+    last
+}
+@derive(Copy) struct Refused { view: host.Ref, why: win.Text }
+fn not_now(n: host.Node, why: str) needs { host.win.All, std.Unsafe } { host.after_commit(Refused { view: n.keep(), why: win.kept(why) }, { r => refused(r) }) }
+fn refused(r: Refused) needs { host.win.All, std.Unsafe } { host.win.media.media.tell(r.view, host.win.media.media.ON_MEDIA_FAIL, 0.0, r.why.bytes()[..]) }
+
+/// Turns the camera off. Its thread lets go of it. What comes back is for `refuse`.
+fn end(me: host.NodeCalls, n: host.Node) -> Vec<u32> needs { host.win.All, std.Unsafe } {
+    let eye = CAMERA.state(me).eye
+    if !eye.empty() { change(eye.get(), { mut e => e.stop = true; e.latest = nothing() }) }
+    without(me, n)
+}
+/// Nothing is shown any more: the photos that somebody still waits for.
+fn without(me: host.NodeCalls, n: host.Node) -> Vec<u32> needs { host.win.All, std.Unsafe } {
+    let (late, shown) = (waiting(me), !CAMERA.state(me).shown.empty())
+    CAMERA.edit(me, { mut s => s.eye = nothing(); s.shown = nothing(); s.bitmap = win.strong(win.ID2D1Bitmap1 { raw: 0 }) })
+    if shown { n.redraw() }
+    late
+}
+/// Takes them out.
+fn waiting(me: host.NodeCalls) -> Vec<u32> needs { host.win.All, std.Unsafe } {
+    let list = CAMERA.state(me).waiting
+    let all: Vec<u32> = Vec.new()
+    for i in 0..list.len() { all.push(list.get(i)) }
+    CAMERA.edit(me, { mut s => s.waiting = win.List.new() })
+    all
+}
+fn refuse(requests: Vec<u32>, why: str) needs { host.win.All, std.Unsafe } {
+    for request in requests { host.win.media.media.answer_text(request, host.win.media.media.FAILED, why) }
+}
+
+/// The view that a camera is for, none when it has another one now or none.
+fn view_of(eye: win.IUnknown) -> host.Node needs { host.win.All, std.Unsafe } {
+    let n = look(eye).view.get()
+    if n.empty() || CAMERA.state(n.calls()).eye.get() != eye { host.NONE } else { n }
+}
+/// A picture.
+fn came(eye: win.IUnknown) needs { host.win.All, std.Unsafe } {
+    let n = view_of(eye)
+    if n.empty() { return }
+    let me = n.calls()
+    let there = SHARED.with({ => took(me, eye) })
+    if !there { return }
+    for request in waiting(me) { photo(me, request) }
+    n.redraw()
+}
+/// From the camera to the view, which nobody may come between.
+fn took(me: host.NodeCalls, eye: win.IUnknown) -> bool needs { host.win.All, std.Unsafe } {
+    let shot = EYE.state(eye).latest
+    if !shot.empty() { CAMERA.edit(me, { mut s => s.shown = shot; s.fresh = true }) }
+    EYE.edit(eye, { mut e => e.latest = nothing(); e.waits = false })
+    !shot.empty()
+}
+fn failed(b: Broke) needs { host.win.All, std.Unsafe } {
+    let n = view_of(b.eye.get())
+    if n.empty() { return }
+    // The last picture would look as if it went on.
+    let (late, view, why) = (without(n.calls(), n), n.keep(), b.why.get())
+    refuse(late, why)
+    host.win.media.media.tell(view, host.win.media.media.ON_MEDIA_FAIL, 0.0, host.of(why))
+}
+
+fn act(me: host.DoerCalls, op: u32, request: u32) needs { host.win.All, std.Unsafe } {
+    if op != SHOOT { host.win.media.media.answer(request, host.win.media.media.DONE, []); return }
+    let s = CAMERA.state(me)
+    if s.eye.empty() { refuse([request], OFF); return }
+    if s.shown.empty() { CAMERA.edit(me, { mut s => s.waiting.push(request) }); return }
+    let view: host.NodeCalls = CAMERA.as(me)
+    photo(view, request)
+}
+const SHOOT: u32 = 11
+fn photo(me: host.NodeCalls, request: u32) needs { host.win.All, std.Unsafe } {
+    let s = CAMERA.state(me)
+    let p = Photo { request, shot: s.shown, zoom: s.zoom, quarters: upright(me, false), to: win.kept(host.win.media.media.temp("jpg")) }
+    host.win.media.media.aside(p, { p => develop(p) })
+}
+
+/// `quarters` for the camera that is on.
+fn upright(me: host.NodeCalls, mirrored: bool) -> u32 needs { host.win.All, std.Unsafe } {
+    let s = CAMERA.state(me)
+    if s.eye.empty() { return 0 }
+    let e = look(s.eye.get())
+    if !e.built { return 0 }
+    if !s.known { s.screen = screen(); CAMERA.edit(me, { mut c => c.known = true; c.screen = s.screen }) }
+    quarters(true, e.back, mirrored, s.screen)
+}
+/// How far the screen of a tablet is turned. Its cameras do not turn with the picture.
+fn screen() -> u32 needs { host.win.All, std.Unsafe } {
+    let (paths, modes) = (0u32, 0u32)
+    if win.GetDisplayConfigBufferSizes(win.QDC_ONLY_ACTIVE_PATHS, mut paths, mut modes) != 0 { return 0 }
+    let path = [win.DISPLAYCONFIG_PATH_INFO {} for _ in 0..paths.to_u64()]
+    let mode = [win.DISPLAYCONFIG_MODE_INFO {} for _ in 0..modes.to_u64()]
+    if win.QueryDisplayConfig(win.QDC_ONLY_ACTIVE_PATHS, mut paths, mut path[..], mut modes, mut mode[..], 0) != 0 { return 0 }
+    for i in 0..paths.to_u64() {
+        let to = path[i].targetInfo
+        if inside(win.unsigned(to.outputTechnology)) { return turned(to.rotation) }
+    }
+    0
+}
+fn heard(message: u32) -> bool needs { host.win.All, std.Unsafe } {
+    if message == win.WM_DISPLAYCHANGE {
+        let all = CAMERAS.get()
+        for i in 0..all.len() { let n = all.get(i).get(); if !n.empty() { screen_turned(n) } }
+    }
+    false
+}
+fn screen_turned(n: host.Node) needs { host.win.All, std.Unsafe } {
+    CAMERA.edit(n.calls(), { mut s => s.known = false })
+    if !CAMERA.state(n.calls()).shown.empty() { n.redraw() }
+}
+
+fn draw(me: host.NodeCalls, n: host.Node, dc: win.ID2D1DeviceContext) needs { host.win.All, std.Unsafe } {
+    if CAMERA.state(me).shown.empty() || !uploaded(me, dc) { return }
+    let s = CAMERA.state(me)
+    let (shot, all) = (SHOT.state(s.shown.get()), n.all())
+    let (w, h) = (shot.w.to_f32(), shot.h.to_f32())
+    let back = !s.eye.empty() && look(s.eye.get()).back
+    let to = drawn(w, h, all.w, all.h, s.fit, s.zoom, upright(me, true), !back)
+    let m = host.win.core.pose.Matrix { a: to.matrix[0], b: to.matrix[1], c: to.matrix[2], d: to.matrix[3], dx: to.matrix[4], dy: to.matrix[5] }
+    let was = win.D2D1_MATRIX_3X2_F {}
+    dc.GetTransform(mut was)
+    let in_window = m.then(host.win.core.pose.Matrix { a: was.m11, b: was.m12, c: was.m21, d: was.m22, dx: was.dx, dy: was.dy })
+    dc.PushAxisAlignedClip(win.D2D1_RECT_F { left: to.seen.x, top: to.seen.y, right: to.seen.x + to.seen.w, bottom: to.seen.y + to.seen.h }, win.D2D1_ANTIALIAS_MODE_PER_PRIMITIVE)
+    dc.SetTransform(win.D2D1_MATRIX_3X2_F { m11: in_window.a, m12: in_window.b, m21: in_window.c, m22: in_window.d, dx: in_window.dx, dy: in_window.dy })
+    let whole = win.cell(win.D2D1_RECT_F { left: 0.0, top: 0.0, right: w, bottom: h })
+    defer whole.release()
+    dc.DrawBitmap_2(win.ID2D1Bitmap { raw: s.bitmap.get().raw }, whole.at(), 1.0, win.D2D1_INTERPOLATION_MODE_LINEAR, 0, 0)
+    dc.SetTransform(was)
+    dc.PopAxisAlignedClip()
+}
+/// Puts what is shown into the bitmap, the same one for as long as size and device are.
+fn uploaded(me: host.NodeCalls, dc: win.ID2D1DeviceContext) -> bool needs { host.win.All, std.Unsafe } {
+    let (s, now) = (CAMERA.state(me), host.gfx().generation)
+    let there = !s.bitmap.empty() && s.made == now
+    if there && !s.fresh { return true }
+    let shot = SHOT.state(s.shown.get())
+    if there {
+        let is = win.D2D1_SIZE_U {}
+        s.bitmap.get().GetPixelSize(mut is)
+        if is.width == shot.w && is.height == shot.h {
+            let _ = s.bitmap.get().CopyFromMemory(0, shot.at, shot.w * 4)
+            CAMERA.edit(me, { mut s => s.fresh = false })
+            return true
+        }
+    }
+    let bitmap = win.none<win.ID2D1Bitmap1>()
+    let how = win.D2D1_BITMAP_PROPERTIES1 { pixelFormat: win.D2D1_PIXEL_FORMAT { format: win.DXGI_FORMAT_B8G8R8A8_UNORM, alphaMode: win.D2D1_ALPHA_MODE_IGNORE }, dpiX: 96.0, dpiY: 96.0 }
+    let hr = dc.CreateBitmap_2(win.D2D1_SIZE_U { width: shot.w, height: shot.h }, shot.at, shot.w * 4, how, mut bitmap)
+    defer bitmap.release()
+    CAMERA.edit(me, { mut s => s.bitmap = win.strong(bitmap.it()); s.made = now; s.fresh = false })
+    hr >= 0
+}
+
+fn gone(me: host.NodeCalls, n: host.Node) needs { host.win.All, std.Unsafe } {
+    let late = end(me, n)
+    host.win.media.media.lose(n, CAMERA.state(me).key.get())
+    let (all, it) = (CAMERAS.get(), n.id())
+    if all.find({ one => one.id == it }) is .Some(i) { all.remove(i) }
+    refuse(late, OFF)
+}
+fn about(part: u32, mut says: host.Says) { if part == 0 { says.role = host.R_IMAGE } }
+/// The light of the camera goes out with the app.
+fn finish() needs { host.win.All, std.Unsafe } {
+    let all = EYES.get()
+    for i in 0..all.len() { change(all.get(i).get(), { mut e => e.stop = true }) }
+    for i in 0..all.len() { let _ = win.WaitForSingleObject(look(all.get(i).get()).ended, 1000) }
+}
+fn ask(request: u32, args: host.Reader) needs { host.win.All, std.Unsafe } { let r = args; host.win.media.media.ask_privacy(request, r.flag(), "webcam") }
+
+pub fn load() needs { host.win.All, std.Unsafe } {
+    EYE.begin()
+    let e: win.IUnknown = EYE.face()
+    win.Basis.last(e.raw, { me => closed(win.IUnknown { raw: me }) })
+    EYE.done()
+    SHOT.begin()
+    let s: win.IUnknown = SHOT.face()
+    win.Basis.last(s.raw, { me => freed(win.IUnknown { raw: me }) })
+    SHOT.done()
+    CAMERA.begin()
+    let t: host.NodeCalls = CAMERA.face()
+    host.NodeCalls_on.args(t, { me, n, move args => set(me, n, args) })
+    host.NodeCalls_on.gone(t, { me, n => gone(me, n) })
+    host.NodeCalls_on.draw(t, { me, n, d => draw(me, n, d.dc()) })
+    host.NodeCalls_on.reach(t, { _, _ => 0.0 })
+    win.like(t, host.plain())
+    let d: host.DoerCalls = CAMERA.face()
+    host.DoerCalls_on.act(d, { me, _, op, move _, request => act(me, op, request) })
+    let a: host.SpeaksCalls = CAMERA.face()
+    host.SpeaksCalls_on.axAbout(a, { _, _, part, mut says, _ => about(part, mut says) })
+    win.like(a, host.C.VeinPlainSpeaks())
+    CAMERA.done()
+    host.on_sized("camera", { => host.made(CAMERA) }, { move _, w => host.Size { w, h: height(w) } })
+    host.on_call("allow.camera", { request, move args => ask(request, args) })
+    host.C.VeinHookMessage({ _, message, _, _, mut _ => heard(message) })
+    host.at_end({ => finish() })
+}
+fn closed(eye: win.IUnknown) needs { host.win.All, std.Unsafe } { let _ = win.CloseHandle(EYE.state(eye).ended) }
+fn freed(shot: win.IUnknown) needs { host.win.All, std.Unsafe } { win.Rt.free(SHOT.state(shot).at) }
