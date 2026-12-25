@@ -51,6 +51,8 @@ void VeinCtlDrawSymbol(Draw *d, const char *name, uint64_t length, const Rect *b
 bool VeinCtlOnPaper();
 /// A brush from one color to another over the 3 points next to an edge, for the caller to release.
 ID2D1LinearGradientBrush *VeinCtlShine(uint32_t strong, uint32_t weak);
+/// A brush through up to 8 colors at even steps, for the caller to place and release. None when it could not be made.
+ID2D1LinearGradientBrush *VeinCtlShades(const uint32_t *colors, uint64_t count);
 
 // ---- What assistive technology hears
 
@@ -58,6 +60,56 @@ void VeinCtlChanged(Node *n);
 void VeinCtlFocusMoved(Node *n);
 void VeinCtlHighlighted(Node *n, uint32_t part);
 bool VeinCtlAsked();
+
+// ---- The system's own panels
+
+/// The share sheet with a text, a link or both, over the window that `w` belongs to.
+void VeinCtlShare(Window *w, const char *text, uint64_t length, const char *link, uint64_t linkLength);
+/// The panel of colors, of which there is one: opened again it shows another color and tells another. `to` hears each color that is
+/// picked, 0xAARRGGBB, and once with `there` false that the user closed it.
+void VeinCtlOpenColors(uint32_t now, void (*to)(bool there, uint32_t argb));
+void VeinCtlCloseColors();
+/// The panel of fonts, in the same way. A size of 0 says that the user closed it.
+void VeinCtlOpenFonts(const char *family, uint64_t length, float size, void (*to)(plain::Reader family, float size));
+void VeinCtlCloseFonts();
+
+// ---- A line that is typed in, inside of a control: `controls::Entry`
+
+/// One for a node that keeps it for as long as it is there; the caller releases it. `changed` hears of what the user typed, last of
+/// all, for it may be the end of the node. An act is a `text::Act`.
+IUnknown *VeinCtlEntry(Node *of, void (*changed)(Node *n));
+/// What shows while it is empty.
+void VeinCtlEntryHint(IUnknown *entry, const char *text, uint64_t length);
+void VeinCtlEntryStyle(IUnknown *entry, float size, bool enabled);
+/// An `InputScope`.
+void VeinCtlEntryScope(IUnknown *entry, int scope);
+/// Where its text is, in the node's points.
+void VeinCtlEntryRoom(IUnknown *entry, const Rect *room);
+/// The app's text: what is typed goes back to it when the app, having heard of it, stays with the old one.
+void VeinCtlEntryGive(IUnknown *entry, const char *text, uint64_t length);
+/// Another text without the app, of which `all` is selected.
+void VeinCtlEntryPut(IUnknown *entry, const char *text, uint64_t length, bool all);
+plain::Reader VeinCtlEntrySaid(IUnknown *entry);
+/// The caret is at the start, and nothing is selected.
+bool VeinCtlEntryAtStart(IUnknown *entry);
+bool VeinCtlEntryComposes(IUnknown *entry);
+/// Where the menu opens that a key asks for.
+plain::Point VeinCtlEntryBelow(IUnknown *entry);
+/// Sends the text to the app from a slot, and goes back to the app's text where the app stays with that.
+void VeinCtlEntryTell(IUnknown *entry, uint32_t slot, uint32_t code);
+/// The words and those of the hint are in these colors, 0xAARRGGBB.
+void VeinCtlEntryDraw(IUnknown *entry, Draw *d, uint32_t ink, uint32_t faint);
+void VeinCtlEntryFocus(IUnknown *entry, bool on, uint32_t how);
+bool VeinCtlEntryKey(IUnknown *entry, const Key *k);
+bool VeinCtlEntryMessage(IUnknown *entry, uint32_t message, WPARAM w, LPARAM l, LRESULT *result);
+void VeinCtlEntryDown(IUnknown *entry, const Press *p);
+void VeinCtlEntryMoved(IUnknown *entry, const Press *p);
+bool VeinCtlEntryCan(IUnknown *entry, uint32_t act);
+void VeinCtlEntryAct(IUnknown *entry, uint32_t act);
+/// In place of what is selected, or `placed` at a point.
+bool VeinCtlEntryInsert(IUnknown *entry, const wchar_t *text, uint64_t units, bool placed, plain::Point at);
+/// For `axWords` of the node.
+access::Words *VeinCtlEntryWords(IUnknown *entry);
 }
 #pragma clang diagnostic pop
 }
