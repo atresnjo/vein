@@ -1,5 +1,5 @@
 // What input methods (input.blood) and the texts that are typed in say to each other. `ShownGiven` and `ComposedGiven` point to
-// their text. input.h has what the loop calls.
+// their text.
 #pragma once
 #include "../blood.h"
 
