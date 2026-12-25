@@ -41,7 +41,7 @@ They were translated and changed: to Blood, and for the Windows host to C++. The
 `host/win/draw/art.blood`, `host/win/draw/conic.blood`, `host/win/draw/gradient.blood`,
 `host/win/draw/trace.blood`, `host/win/desktop/status.cpp`, `host/win/term/launch.blood`,
 `host/win/term/process.blood`,
-`host/win/term/process_once.blood`, `host/win/term/process_run.blood`, `host/win/touch/slide.cpp`,
+`host/win/term/process_once.blood`, `host/win/term/process_run.blood`,
 `host/win/touch/slide.blood`, `host/win/media/use/video.blood`, `host/win/media/use/video_player.blood`,
 `host/win/media/use/video_screen.blood`, `host/win/media/use/web.blood`, `host/win/media/use/web_going.blood`,
 `host/win/media/use/web_files.blood`, `host/win/media/use/web_input.blood`,
