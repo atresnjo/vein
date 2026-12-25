@@ -1,4 +1,4 @@
-// Requests to a server, for the C++ of this host that loads something: picture/web.cpp and socket.cpp. The Blood is http_win.blood and
+// Requests to a server, for the C++ of this host that loads something: picture/web.cpp. The Blood is http_win.blood and
 // address.blood; the bodies are in flat.cpp.
 #pragma once
 #include "blood.h"
@@ -10,15 +10,6 @@ extern "C" {
 /// An address taken apart, for `Address`; false when it is none, or on neither of the two schemes. The second is where a link leads.
 bool VeinWebAddress(const char *url, uint64_t length, const char *plain, uint64_t plainLength, const char *secure, uint64_t secureLength, OutText *out);
 bool VeinWebLink(const char *url, uint64_t length, const char *link, uint64_t linkLength, OutText *out);
-/// `headers` as `takePairs` reads them, and the same way back.
-void VeinWebTidy(const uint8_t *headers, uint64_t size, const char *user, uint64_t length, OutText *out);
-void VeinWithCookies(const uint8_t *headers, uint64_t size, const char *host, uint64_t hostLength, const char *path, uint64_t pathLength, bool secure, OutText *out);
-void VeinTakeCookies(HINTERNET request, const char *host, uint64_t hostLength, const char *path, uint64_t pathLength, bool secure);
-DWORD VeinWebAddHeaders(HINTERNET request, const uint8_t *headers, uint64_t size);
-uint32_t VeinWebStatus(HINTERNET request);
-HINTERNET VeinWebSession(bool another);
-DWORD VeinWebOpen(const char *host, uint64_t length, uint32_t port, const char *path, uint64_t pathLength, bool secure, HINTERNET session, HINTERNET *connection, HINTERNET *request);
-int32_t VeinWebFailure(DWORD error, DWORD secure, OutText *words);
 /// Tells `VeinWebTold`, with `id`. The caller releases it; null, and why, when it cannot begin.
 IUnknown *VeinWebFetch(const uint8_t *asked, uint64_t size, uint64_t id, int32_t *outcome, OutText *words);
 void VeinWebDrop(IUnknown *fetch);
@@ -78,24 +69,4 @@ public:
 /// cannot begin.
 std::shared_ptr<Fetch> fetch(Ask ask, Fetch::Ear ear, Failure &why);
 
-/// The one session of the app, with the user's proxies.
-inline HINTERNET webSession() { return VeinWebSession(false); }
-/// Another like it, for what cannot be set once a session is in use. The caller closes it, after what was opened with it.
-inline HINTERNET newSession() { return VeinWebSession(true); }
-/// Adds the headers, and those that every request has. The error, or 0.
-DWORD addHeaders(HINTERNET request, const Pairs &headers);
-/// The headers to send for these: each name once, without what would break out of its line, and with who asks, in which
-/// language. For the main thread.
-Pairs tidyHeaders(const Pairs &headers, const Address &to);
-/// The headers with the cookies the app has for that address. They stay between starts. Any thread.
-Pairs withCookies(const Pairs &headers, const Address &to);
-/// Keeps those an answer of that address sets. Any thread.
-inline void takeCookies(const Address &from, HINTERNET request) { VeinTakeCookies(request, from.host.data(), from.host.size(), from.path.data(), from.path.size(), from.secure); }
-/// Opens a GET on a connection of its own. Both are closed by who asked, the request first.
-inline DWORD openRequest(const Address &to, HINTERNET &connection, HINTERNET &request, HINTERNET session) {
-    return VeinWebOpen(to.host.data(), to.host.size(), to.port, to.path.data(), to.path.size(), to.secure, session, &connection, &request);
-}
-inline uint32_t statusOf(HINTERNET request) { return VeinWebStatus(request); }
-/// Why a request ended. `secure` are the flags of WINHTTP_CALLBACK_STATUS_SECURE_FAILURE. For the main thread.
-inline Failure webFailure(DWORD error, DWORD secure = 0) { Failure f; f.outcome = VeinWebFailure(error, secure, out(f.words)); return f; }
 }
