@@ -1,10 +1,10 @@
 # IN OUT: a file of the host's Blood as LLVM code, made ready to stand beside the app's in one program. Each has a runtime of
-# its own with the same names, so all that is Blood's here gets a `host.` before its name. What C++ and Windows call keeps
+# its own with the same names, so all that is Blood's here gets a `host.` before its name. What crash.cpp and Windows call keeps
 # its own. And:
 #   - A trap ends the app with a line in its log and a crash report (host/win/core/blood.cpp). As Blood has it, an export would
 #     answer zeros and a callback would end the app without a word.
 #   - A callback that captures something is refused: Windows calls it when what it captured is gone, or on another thread.
-#   - An export that takes a struct without `move` is refused: Blood would take the struct's address there, and C++ gives the struct.
+#   - An export that takes a struct without `move` is refused: Blood would take the struct's address there, and C gives the struct.
 #   - Only the outermost callback of a thread gives the memory it has free back to Windows. As Blood has it each one does, also when
 #     Windows called it from inside a call of Blood's, and a drawing of many words spends its time with that alone.
 #   - The few functions that win/rt.blood and the generated `..._on` name and Blood cannot write are added.

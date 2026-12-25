@@ -3,7 +3,7 @@
 For whoever adds to Vein itself. The [README](../README.md) tells how to make an app with it, and
 [How the host works](blood-host.md) has the details of the native half, and [the Windows host in Blood](windows-blood-host.md) those of Windows.
 
-Everything is [Blood](https://blood-lang.org), also the host on the Mac and iOS; the one for [Windows](windows.md) is C++. An app has a `State`, a `Msg`, `view(s, mut v)` and
+Everything is [Blood](https://blood-lang.org), also the hosts for the Mac, iOS and [Windows](windows.md). An app has a `State`, a `Msg`, `view(s, mut v)` and
 `on(mut s, msg, mut c)`, as `apps/counter` shows.
 
 ## Layers
@@ -31,7 +31,7 @@ Good ones to read first: `base/press.blood`, `base/switch.blood`, and `native/sl
 ## Between `vein/` and the host
 
 `host/shared/plug.blood` has the host's side of all of these. A host file registers what it offers in its `load`. On Windows
-`host/win/host.h` has it, with the same names but for the `Vein` before them: `onFacet`, `emit`, `onNative`, `onCall`, `reply`, `onSource`.
+`host/win/blood.blood` has it, in Blood's way of writing: `host.on_facet`, `emit`, `on_native`, `on_call`, `reply`, `on_source`, `on_kind`.
 
 | | In Blood of `vein/`, `native/`, `base/` | In the host |
 |---|---|---|
