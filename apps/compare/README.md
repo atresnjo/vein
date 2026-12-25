@@ -64,12 +64,16 @@ Settings, as variables of the environment or as launch arguments of the form `NA
 
 | | |
 |---|---|
-| `VEIN_BENCH` | tests, separated by commas; all five when empty |
+| `VEIN_BENCH` | tests, separated by commas; all five when empty; `idle` runs none and shows the idle screen |
 | `VEIN_BENCH_RUNS` | runs of each test, 5 when empty |
 | `VEIN_BENCH_ROUND` | the number of the first run in the results, for runs that take turns with other apps |
 | `VEIN_BENCH_EXIT` | `1` ends the app when it is done |
 | `VEIN_BENCH_HZ` | `120` floods with an update at each refresh the display can do; the results are named `vein-120` |
 | `VEIN_BENCH_KEYED` | `1` gives the rows of the long list keys, their ids; the results are named `vein-keyed` |
+
+When the tests are done, and with `VEIN_BENCH=idle` from the start, the app shows a plain black screen and does nothing but
+print `VEINBENCH idle {…}` every 30 seconds, with the heat and the battery. The display stays on while the app is in
+front, so a phone neither locks nor warms up between runs.
 
 The whole run of all five tests once takes about four minutes on the simulator.
 
