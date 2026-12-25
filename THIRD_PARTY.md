@@ -24,7 +24,7 @@ app made with Vein contains the parts it uses, so whoever ships one probably has
 | Colors of the theme `NEUTRAL` | `base/theme.blood` | [shadcn/ui](https://github.com/shadcn-ui/ui) | MIT |
 | Colors for categories | `plot/color.blood` | [Tailwind CSS](https://github.com/tailwindlabs/tailwindcss) | MIT |
 | The 16 colors of the terminal | `base/term_view.blood` | [Visual Studio Code](https://github.com/microsoft/vscode) | MIT |
-| How arguments are written for cmd.exe | `host/win/term/launch.cpp`, `launch.blood` | [Rust](https://github.com/rust-lang/rust)'s standard library, by the Rust Project's contributors | Apache License 2.0, as [below](#nsh) |
+| How arguments are written for cmd.exe | `host/win/term/launch.blood` | [Rust](https://github.com/rust-lang/rust)'s standard library, by the Rust Project's contributors | Apache License 2.0, as [below](#nsh) |
 
 The Gallery loads sample pictures, sounds and videos from the web while it runs. None of them are in this repository.
 
@@ -39,9 +39,12 @@ They were translated and changed: to Blood, and for the Windows host to C++. The
 `base/rich_step.blood`, `base/rich_schema.blood`, `base/rich_rules.blood`, `host/win/core/window.cpp`, `host/win/core/paint.cpp`, `host/win/core/window.blood`, `host/win/core/paint.blood`,
 `host/win/draw/art.cpp`, `host/win/drop/clipboard.cpp`, `host/win/drop/drop.cpp`, `host/win/system/dialogs_share.cpp`, `host/win/system/notices.cpp`,
 `host/win/desktop/app.cpp`, `host/win/desktop/registry.cpp`, `host/win/desktop/hotkey.cpp`, `host/win/desktop/status.cpp`,
-`host/win/desktop/icon.cpp`, `host/win/term/launch.cpp`, `host/win/term/process.cpp`, `host/win/term/launch.blood`,
-`host/win/term/process.blood`, `host/win/term/process_once.blood`, `host/win/term/process_run.blood`,
-`host/win/touch/slide.cpp`, `host/win/touch/slide.blood`, `host/win/media/use/video.blood`, `host/win/media/use/video_player.blood`, `host/win/media/use/video_screen.blood`, `host/win/media/use/web.blood`, `host/win/media/use/web_going.blood`, `host/win/media/use/web_files.blood`, `host/win/media/use/web_input.blood`,
+`host/win/desktop/icon.cpp`, `host/win/term/launch.blood`, `host/win/term/process.blood`,
+`host/win/term/process_once.blood`, `host/win/term/process_run.blood`, `host/win/touch/slide.cpp`,
+`host/win/touch/slide.blood`, `host/win/media/use/video.blood`, `host/win/media/use/video_player.blood`,
+`host/win/media/use/video_screen.blood`, `host/win/media/use/web.blood`, `host/win/media/use/web_going.blood`,
+`host/win/media/use/web_files.blood`, `host/win/media/use/web_input.blood`,
+`host/win/term/launch_win.blood`, `host/win/term/process_pipe.blood`, `host/win/term/process_win.blood`,
 `host/win/update/swap.h`, `host/win/desktop/launch.blood`, `host/win/desktop/registry.blood`, `host/win/desktop/status.blood`,
 `host/win/desktop/hotkey.blood`, `host/win/desktop/icon.blood`, `host/win/system/notices.blood`, `host/win/system/notices_plan.blood`,
 `host/win/system/dialogs_share.blood`, `host/win/update/swap.blood`.
