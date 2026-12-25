@@ -72,7 +72,7 @@ Every `.cpp` in `host/win/*/` is compiled into the app. A file names the librari
 | `host/win/core/paint.cpp` | what a window shows: which part is drawn again, and the sheets around visuals of other devices |
 | `host/win/core/window.cpp` | windows, their title bar, places, full screen, screens, the environment |
 | `host/win/core/pointer.cpp`, `focus.cpp`, `scroll.cpp` | the mouse; focus, keys and shortcuts; scroll views |
-| `host/win/core/app.cpp`, `work.cpp`, `script.cpp` | appearance, languages, the app's life; `Cmds.work`; `VEIN_SCRIPT` and its verbs |
+| `host/win/core/app.cpp`, `work.cpp`, `script.blood` | appearance, languages, the app's life; `Cmds.work`; `VEIN_SCRIPT` and its verbs (`flat_script.cpp` keeps those that parts add with `onVerb`) |
 | `host/win/core/monitor.blood`, `crash.cpp` | the performance monitor and its panel; what is left of an app that crashed |
 | `host/win/core/core.h` | what these files share. Other folders use `host.h` alone |
 | `host/win/text/` | `layout.h`: setting a text in its room, measuring and drawing it; text nodes; fonts. `edit.h`: letters, selection, undo and keys of a text that is edited, without a look; `sheet.h`: such a text as it is set, a paragraph at a time; `input.h`: input methods; `field.h`: fields and areas, their menu, who Edit > Copy is for; `select.h`: selecting text nobody types in; `spell.h`: misspelled words |
