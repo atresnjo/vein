@@ -12,8 +12,6 @@ void VeinDisk(void (*f)(uint64_t data), uint64_t data);
 HWND VeinEar();
 /// `f` hears `message` when it reaches the ear, as with `sys::onMessage`. When it answers true, `*result` is the answer.
 void VeinOnEar(uint32_t message, bool (*f)(WPARAM wp, LPARAM lp, LRESULT *result));
-/// A message for the ear that no other file has: `sys::ownMessage`.
-uint32_t VeinOwnMessage();
 /// Waits for the file work that was asked for: `sys::disk().finish()`.
 void VeinDiskFinish();
 

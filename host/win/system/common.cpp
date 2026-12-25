@@ -56,7 +56,6 @@ bool onMain() { return GetCurrentThreadId() == mainThread; }
 
 static auto &heard() { static auto &all = *new std::map<UINT, std::vector<Heard>>; return all; }
 void onMessage(UINT message, Heard h) { heard()[message].push_back(std::move(h)); }
-UINT ownMessage() { static UINT next = WM_APP + 100; return next++; }
 
 static LRESULT CALLBACK listen(HWND w, UINT m, WPARAM a, LPARAM b) {
     std::optional<LRESULT> said;
@@ -116,16 +115,6 @@ void aside(std::function<void()> work) {
     auto *held = new std::function<void()>(std::move(work));
     if (!TrySubmitThreadpoolCallback(run, held, nullptr)) run(nullptr, held);
 }
-void apart(std::function<void()> work) {
-    auto run = [](void *p) -> DWORD {
-        std::unique_ptr<std::function<void()>> held(static_cast<std::function<void()> *>(p));
-        Apartment com;
-        (*held)();
-        return 0;
-    };
-    auto *held = new std::function<void()>(std::move(work));
-    if (HANDLE t = CreateThread(nullptr, 0, run, held, 0, nullptr)) CloseHandle(t); else delete held;
-}
 
 // ---- States and mail
 
@@ -164,11 +153,6 @@ void Followers::tell() const {
     for (auto &[id, f] : now) if (all.count(id)) f();
 }
 
-Stop claim(const char *name, std::function<void()> gone) {
-    static auto &turns = *new std::map<std::string, uint64_t>;
-    uint64_t turn = ++turns[name];
-    return [name = std::string(name), turn, gone = std::move(gone)] { afterCommit([=] { if (turns[name] == turn) gone(); }); };
-}
 
 
 }
