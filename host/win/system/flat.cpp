@@ -15,6 +15,7 @@ extern "C" plain::Reader VeinReadFile(const char *path, uint64_t n, bool *there)
     *there = all.has_value();
     return lend(all.value_or(""));
 }
+extern "C" plain::Reader VeinRealPath(const char *path, uint64_t n) { return lend(narrow(sys::realPath(wide({path, n})))); }
 extern "C" bool VeinWriteFile(const char *path, uint64_t n, const char *bytes, uint64_t size) { return sys::writeFile(wide({path, n}), {bytes, size}); }
 extern "C" void VeinDisk(void (*f)(uint64_t), uint64_t data) { sys::disk().run([=] { f(data); }); }
 

@@ -15,6 +15,8 @@ plain::Reader VeinUniqueName();
 plain::Reader VeinFailureWords(uint32_t error);
 /// All of a file; `there` false when it could not be read.
 plain::Reader VeinReadFile(const char *path, uint64_t length, bool *there);
+/// Where a file or folder really is, with links followed; `path` itself when there is nothing.
+plain::Reader VeinRealPath(const char *path, uint64_t length);
 bool VeinWriteFile(const char *path, uint64_t length, const char *bytes, uint64_t size);
 /// `f` off the UI thread, after the file work that came before.
 void VeinDisk(void (*f)(uint64_t data), uint64_t data);
