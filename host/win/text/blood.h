@@ -4,3 +4,4 @@
 #include "blood_edit.h"
 #include "blood_input.h"
 #include "blood_select.h"
+#include "blood_text.h"
