@@ -32,7 +32,8 @@ new one. [blood-host.md](blood-host.md) tells the same of the Mac and iOS; what 
 - **Alerts and printing are Blood.** A dialog of a part's own goes through `host.win.system.dialogs.ask(state, { over, s => … })`: on a thread of
   its own, one after the other.
 - **WinRT** is there: `win.factory`, `win.activated`, `win.wait`, and `….of(state, { … })` for events and ends. See "WinRT" below.
-- `host.thread` for a loop on a thread of its own; `VeinAppTrap`, `VeinAppTrapMessage` and `VeinAppThreadLeave` for who runs code of the app's.
+- `host.thread` for a loop on a thread of its own; `VeinAppTrap`, `VeinAppTrapMessage`, `VeinAppAgain` and `VeinAppThreadLeave` for who runs code of the app's.
+  They are Blood now; the name `"vein_app.NAME"` in an `extern service` is a function of the app's runtime.
 - **Memory that is free goes back to Windows when the outermost callback of a thread is over**, no longer after each one that Windows
   calls from inside a call of yours. A loop that runs for long and waits calls `win.give_back()` before the wait: see "Threads".
 - **A thing that others know by its address**, as a node or a window: `win.state_of(box)` and `win.box_of(state)`. See the end of "Interfaces and who owns an object". `List.all` and
@@ -311,7 +312,8 @@ safely to where it is used. The closures capture nothing.
 - **The app's Blood** is reached by the C names it exports (`vein_open`, `vein_send`, `vein_take`), in an `extern service`. What it has of
   its runtime has the same names as the host's own, so those are `host.C.VeinAppTrap()`, `VeinAppTrapMessage()` and `VeinAppThreadLeave()`: a trap
   in the app's code is not one of the host's, and the call answers 0. Ask on the same thread, right after the call. The last one gives
-  the thread's memory back before it ends, for one that lies idle. A thread that runs code of the app's has 8 MB of stack.
+  the thread's memory back before it ends, for one that lies idle. `VeinAppAgain()` is for code that is tried out, as in `vein dev`: after a
+  trap the app may be called again. Another function of the app's runtime is `"vein_app.NAME"` in an `extern service`. A thread that runs code of the app's has 8 MB of stack.
 - **What takes long** has a thread of its own, `host.apart` or `host.thread`: `host.work` lends one of a pool that others wait for.
 - **A loop on a thread** has a way out, or Blood refuses it: `if win.WaitForSingleObject(s.wanted, win.INFINITE) != 0 { break }`.
 

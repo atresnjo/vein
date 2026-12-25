@@ -380,9 +380,6 @@ void VeinWork(void (*f)(uint64_t), uint64_t data) {
     auto *j = new Job{f, data};
     if (!TrySubmitThreadpoolCallback(run, j, nullptr)) run(nullptr, j);
 }
-int32_t VeinAppTrap() { return blood_cdylib_last_trap(); }
-plain::Reader VeinAppTrapMessage() { const char *why = blood_last_trap_msg(); return lend(std::string(why ? why : "")); }
-void VeinAppThreadLeave() { blood_thread_leave(); }
 double VeinNow() { return now(); }
 Timer VeinAfter(uint32_t ms, void (*f)(IUnknown *), IUnknown *data) { return after(ms, held<void>(f, data)); }
 Timer VeinEvery(uint32_t ms, void (*f)(IUnknown *), IUnknown *data) { return every(ms, held<void>(f, data)); }
