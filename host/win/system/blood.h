@@ -10,8 +10,13 @@ plain::Reader VeinFileOf(const char *path, uint64_t length);
 /// A name nothing else has.
 plain::Reader VeinUniqueName();
 
-// update/trust.blood
+// Shared by the files that moved: what files.cpp keeps in C++ for now, the words of an error, and the queue of file work.
 /// What Windows says of an error, as a failed reply says it.
 plain::Reader VeinFailureWords(uint32_t error);
+/// All of a file; `there` false when it could not be read.
+plain::Reader VeinReadFile(const char *path, uint64_t length, bool *there);
+bool VeinWriteFile(const char *path, uint64_t length, const char *bytes, uint64_t size);
+/// `f` off the UI thread, after the file work that came before.
+void VeinDisk(void (*f)(uint64_t data), uint64_t data);
 }
 }
