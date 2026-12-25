@@ -29,12 +29,6 @@ void VeinSetCovered(Node *n, const Covered *c) {
     k.paints = c->paints;
     k.edged = c->edged;
 }
-bool VeinStandOf(Node *n, const Matrix *around, Stood *out) {
-    Stand s;
-    if (!stand(*n, *around, false, s)) return false;
-    *out = {s.at, s.own, s.reach, s.shown.width, s.shown.ring.width, s.shown.bg.a};
-    return true;
-}
 uint32_t VeinDecorCount(const Node *n) { return uint32_t(n->decors.size()); }
 float VeinDecorsRead(Node *n) {
     float reads = -1;
@@ -51,19 +45,5 @@ void VeinWinPainted(Window *w, Painted *out) {
 }
 void VeinWinWake(Window *w) { static_cast<Win *>(w)->wake(); }
 void VeinWinBackdrop(Window *w) { static_cast<Win *>(w)->showBackdrop(); }
-void VeinPaintTree(Window *w, float dots, int32_t sheet, plain::Rect part, bool buttons) {
-    Win &v = static_cast<Win &>(*w);
-    ID2D1DeviceContext *dc = gfx().dc;
-    Draw d{dc, &v, dots, 1, D2D1::Matrix3x2F::Identity()};
-    d.sheet = sheet;
-    drawTree(d, *v.content, {part.x, part.y, part.w, part.h});
-    dc->SetTransform(D2D1::IdentityMatrix());
-    if (buttons) v.drawButtons(d);
-}
-void VeinLostDevice(HRESULT why) { lostDevice(why); }
-void VeinDrawingBusy(bool on) {
-    static std::vector<std::unique_ptr<Drawing>> busy;
-    if (on) busy.push_back(std::make_unique<Drawing>());
-    else if (!busy.empty()) busy.pop_back();
-}
+void VeinWinDrawButtons(Window *w, Draw *d) { static_cast<Win *>(w)->drawButtons(*d); }
 }
