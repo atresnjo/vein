@@ -1,5 +1,6 @@
 // Hearing of changes on the disk: the source `file.watch`, for a file or a folder, and the folders the app watches as a
 // whole (operation 32).
+#include "../blood.h"
 #include "system.h"
 #pragma comment(lib, "kernel32.lib")
 
@@ -269,7 +270,12 @@ static void watchFolders(const std::vector<std::string> &paths) {
 }
 
 VEIN_LOAD {
-    hooks().watch = watchFolders;
+    VeinHookWatch([](plain::Reader given) {
+        Reader r = given;
+        std::vector<std::string> paths;
+        for (uint32_t n = r.u32(); n && r.at < r.end; n--) paths.emplace_back(r.str());
+        watchFolders(paths);
+    });
     onSource("file.watch", [](uint32_t slot, Reader r) -> Stop {
         std::wstring file = fileOf(r.str());
         if (file.empty()) return nullptr;

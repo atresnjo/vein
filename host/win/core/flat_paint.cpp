@@ -9,7 +9,7 @@ namespace vein {
 void Node::redraw() { if (Window *w = window()) w->redraw(*this); }
 Node::~Node() {
     if (last.known) VeinPaintEnds(this);
-    forgotten(*this);
+    VeinNodeForgotten(this);
 }
 }
 
