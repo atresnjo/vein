@@ -1,7 +1,6 @@
 // Texts set with DirectWrite: what is measured is what is drawn. host/win/text/layout.blood does it all; this is what C++
 // builds words with and calls while it is C++.
 #pragma once
-#include "../picture/picture.h"
 #include "../blood.h"
 #include <dwrite_3.h>
 #include <unordered_map>
