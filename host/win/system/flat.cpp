@@ -139,8 +139,10 @@ extern "C" void VeinKeepPairs(const char *file, uint64_t n, const uint8_t *pairs
     sys::keepPairs(wide({file, n}).c_str(), sys::takePairs(r));
 }
 
-// dialogs: dialogs.blood
-extern "C" void VeinAsk(void (*show)(HWND, IUnknown *), IUnknown *data) { sys::ask([show, its = Com<IUnknown>(data)](HWND over) { show(over, its.Get()); }); }
+// dialogs: dialogs.blood, dialogs_panel.blood, dialogs_look.blood
+extern "C" plain::Reader VeinRealPathOf(HANDLE open) { return lend(narrow(sys::realPath(open))); }
+extern "C" plain::Reader VeinRealPath(const char *path, uint64_t n) { return lend(narrow(sys::realPath(wide({path, n})))); }
+extern "C" uint32_t VeinPlaceFile(const char *from, uint64_t n, const char *to, uint64_t m, bool copy) { return sys::placeFile(wide({from, n}), wide({to, m}), copy); }
 
 // desktop
 extern "C" HWND VeinEar() { return sys::ear(); }
