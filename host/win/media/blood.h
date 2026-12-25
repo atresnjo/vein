@@ -32,6 +32,12 @@ void VeinMediaDraw(ID2D1DeviceContext *dc, ID2D1Bitmap *bitmap, const D2D1_RECT_
 /// `menu::isOpen` and `access::nameOf`.
 bool VeinMenuIsOpen();
 plain::Reader VeinNameOf(Node *n);
+
+/// Where the user is, in degrees, and within how many meters: `f` hears it on the main thread, never from within this call, each time
+/// it changes. 0 when it cannot be watched now. It asks nobody whether it may. In use/map_here.cpp, so only for the map.
+uint64_t VeinMapHere(void (*f)(double lat, double lon, double unsure, IUnknown *data), IUnknown *data);
+/// Nothing comes any more, and `data` is let go of.
+void VeinMapHereEnd(uint64_t watch);
 }
 #pragma clang diagnostic pop
 }
