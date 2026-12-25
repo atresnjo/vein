@@ -266,9 +266,9 @@ example of what exactly happens.
 | 6 | Overlays, menus, sheets, tooltips | `overlay/*`, `desktop/menu.blood` | overlays, menus, sheets, dates |
 | 7 | Clipboard, drag and drop | `drop/*` | system, desktop, lists, pointer |
 | 8 | Touch, pen and list gestures | `touch/*` | pointer, lists, direction |
-| 9 | Files and dialogs | `system/files*`, `system/dialogs*`, `system/watch.cpp` | system, places, desktop |
-| 10 | Network | `system/http_win.blood`, `socket.cpp`, `tcp_win.blood`, `network.blood` | system, translations |
-| 11 | The app on the desktop | `desktop/*`, `system/settings.cpp`, `settings_hello.blood`, `notices*.blood`, `device.blood`, `cookies.blood` | desktop, system |
+| 9 | Files and dialogs | `system/files*`, `system/dialogs*`, `system/watch*.blood` | system, places, desktop |
+| 10 | Network | `system/http_win.blood`, `socket_win.blood`, `tcp_win.blood`, `network.blood` | system, translations |
+| 11 | The app on the desktop | `desktop/*`, `system/settings_win.blood`, `settings_hello.blood`, `notices*.blood`, `device.blood`, `cookies.blood` | desktop, system |
 | 12 | Web, video, sound, recording | `media/*`, `media/use/*` | media, mobile, system |
 | 13 | Controls with the system's look | `controls/*` | controls, pickers |
 | 14 | Navigation with the system's look | `nav/*` | navigation, layouts |
@@ -526,10 +526,10 @@ What differs from the Mac, or is left out:
 
 Mac: `host/shared/system/http.blood`, `socket.blood`, `tcp.blood`, `network.blood`.
 
-Written, and tried as [State](#state) says: `system/http_win.blood`, `socket.cpp`, `tcp_win.blood`, `network.blood`. Certificates are checked as Windows
+Written, and tried as [State](#state) says: `system/http_win.blood`, `socket_win.blood`, `tcp_win.blood`, `network.blood`. Certificates are checked as Windows
 does it by itself, and no option here changes that. Other parts load with `fetch` of `system/http_win.blood`,
 and the C++ that is left with `sys::fetch` of `system/http.h`: it has the app's one session with its cookies and the user's proxies, follows
-redirects, and saves into a file. `sys::offline` is in `system/network.h`.
+redirects, and saves into a file. Whether Windows knows of no way out is `offline` of `system/network.blood`.
 
 What differs from the Mac, or is left out:
 
