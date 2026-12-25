@@ -1,7 +1,6 @@
 // The C++ side of blood.h.
 #include "blood.h"
 #include "system.h"
-#include "dialogs.h"
 
 namespace vein {
 extern "C" bool VeinMakeFolder(const char *path, uint64_t n) { return sys::makeFolder(wide({path, n})); }
