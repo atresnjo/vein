@@ -263,13 +263,13 @@ pub fn softened(p: host.Pixels, sigma: f32) needs { host.win.All, std.Unsafe } {
     win.put_bytes(at, bits[..])
 }
 
-/// In bands: one call takes no more than 4 GB, and a codec that is cancelled or fails ends early. A codec writes to a list, so
-/// each band goes through one of ours.
+/// In bands: a codec that is cancelled or fails ends early. A codec writes to a list, so each band goes through one of ours,
+/// which is small: a picture is not held twice.
 fn copied(from: win.IWICBitmapSource, p: host.Pixels, w: u32, h: u32) -> bool needs { host.win.All, std.Unsafe } {
     let (pw, ph) = (0u32, 0u32)
     let bits = host.C.VeinPixelsBits(p, mut pw, mut ph)
     let row = w * 4
-    let band = std.num.max(1u32, (256u32 << 20) / row)
+    let band = std.num.max(1u32, (4u32 << 20) / row)
     let room = Vec.filled(std.num.min(band, h).to_u64() * row.to_u64(), 0u8)
     let y: u32 = 0
     while y < h {
@@ -486,7 +486,8 @@ pub fn bitmap(pic: host.Pic, i: u64) -> win.ID2D1Bitmap1 needs { host.win.All, s
     if i >= n { return win.ID2D1Bitmap1 { raw: 0 } }
     let generation = host.gfx().generation
     let now = host.now()
-    let (had, first) = TURN.with({ => ready(pic.raw, n, i, generation, now) })
+    let (had, first, old) = TURN.with({ => ready(pic.raw, n, i, generation, now) })
+    let_go(old[..])
     if first { let _ = host.every(5.0, 0u32, { _ => sweep() }) }
     if had != 0 { return win.ID2D1Bitmap1 { raw: had } }
     let frame = host.C.VeinPicFrame(pic, i)
@@ -498,13 +499,16 @@ pub fn bitmap(pic: host.Pic, i: u64) -> win.ID2D1Bitmap1 needs { host.win.All, s
     if made.it().raw != 0 { TURN.with({ => keep(pic.raw, i, made.it()) }) }
     made.it()
 }
-/// What a picture has of today's device, made ready for it; and whether the sweep is to begin.
-fn ready(key: u64, n: u64, i: u64, generation: u32, now: f64) -> (u64, bool) needs { host.win.All, std.Unsafe } {
+/// What a picture has of today's device, made ready for it; whether the sweep is to begin; and the bitmaps of a device before,
+/// to let go of when the lock is.
+fn ready(key: u64, n: u64, i: u64, generation: u32, now: f64) -> (u64, bool, Vec<u64>) needs { host.win.All, std.Unsafe } {
+    let old: Vec<u64> = Vec.new()
     let all = UPLOADED.get()
     let first = false
     let had = all.pics.get(key)
     let u = had ?? Uploads { generation, made: win.List.new() }
     if had.is_none() || u.generation != generation {
+        if had is .Some(before) { held(before, mut old) }
         let made: win.List<Made> = win.List.new()
         for _ in 0..n { made.push(Made { bitmap: no_bitmap(), used: 0.0 }) }
         u = Uploads { generation, made }
@@ -512,8 +516,16 @@ fn ready(key: u64, n: u64, i: u64, generation: u32, now: f64) -> (u64, bool) nee
         UPLOADED.edit({ mut s => s.pics.set(key, u); s.sweeps = true })
     }
     u.made.edit(i, { mut m => m.used = now })
-    (u.made.get(i).bitmap.get().raw, first)
+    (u.made.get(i).bitmap.get().raw, first, old)
 }
+/// Its bitmaps, each with a reference of its own: Direct2D lets go of one under a lock of its own, never under `TURN`.
+fn held(u: Uploads, mut into: Vec<u64>) needs { host.win.All, std.Unsafe } {
+    for i in 0..u.made.len() {
+        let b = u.made.get(i).bitmap.get()
+        if b.raw != 0 { into.push(win.own(b).give()) }
+    }
+}
+fn let_go(all: [u64]) needs { host.win.All, std.Unsafe } { for b in all { win.let_loose(b) } }
 fn keep(key: u64, i: u64, b: win.ID2D1Bitmap1) needs { host.win.All, std.Unsafe } {
     let .Some(u) = UPLOADED.get().pics.get(key) else { return }
     u.made.edit(i, { mut m => m.bitmap = win.strong(b) })
@@ -521,9 +533,11 @@ fn keep(key: u64, i: u64, b: win.ID2D1Bitmap1) needs { host.win.All, std.Unsafe 
 /// Drops the bitmaps of pictures that were not drawn for a while.
 fn sweep() needs { host.win.All, std.Unsafe } {
     let old = host.now() - 10000.0
-    TURN.with({ => swept(old) })
+    let going = TURN.with({ => swept(old) })
+    let_go(going[..])
 }
-fn swept(old: f64) needs { host.win.All, std.Unsafe } {
+fn swept(old: f64) -> Vec<u64> needs { host.win.All, std.Unsafe } {
+    let going: Vec<u64> = Vec.new()
     let pics = UPLOADED.get().pics
     for key in pics.keys() {
         let .Some(u) = pics.get(key) else { continue }
@@ -531,13 +545,27 @@ fn swept(old: f64) needs { host.win.All, std.Unsafe } {
         for i in 0..u.made.len() {
             let m = u.made.get(i)
             if m.bitmap.empty() { continue }
-            if m.used < old { u.made.edit(i, { mut x => x.bitmap = no_bitmap() }) } else { any = true }
+            if m.used < old {
+                going.push(win.own(m.bitmap.get()).give())
+                u.made.edit(i, { mut x => x.bitmap = no_bitmap() })
+            } else { any = true }
         }
         if !any { pics.remove(key) }
     }
+    going
 }
 /// A picture goes: its bitmaps with it.
-fn gone(key: u64) needs { host.win.All, std.Unsafe } { TURN.with({ => UPLOADED.get().pics.remove(key) }) }
+fn gone(key: u64) needs { host.win.All, std.Unsafe } {
+    let going = TURN.with({ => taken_out(key) })
+    let_go(going[..])
+}
+fn taken_out(key: u64) -> Vec<u64> needs { host.win.All, std.Unsafe } {
+    let going: Vec<u64> = Vec.new()
+    let pics = UPLOADED.get().pics
+    if pics.get(key) is .Some(u) { held(u, mut going) }
+    pics.remove(key)
+    going
+}
 
 // ---- For the C++ that is left: picture.h and inside.h
 
