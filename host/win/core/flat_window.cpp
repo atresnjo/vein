@@ -2,7 +2,6 @@
 // a line each. A `Win` is C++ for as long as `Window` of host.h is a class: Blood reads and writes its fields here.
 #include "blood.h"
 #include "core.h"
-#include <new>
 
 namespace vein {
 extern "C" {
@@ -20,11 +19,6 @@ void VeinWindowBackdrop(Window *w);
 }
 
 using namespace vein;
-
-namespace {
-/// `Handling` counts in its constructor and its destructor, and has nothing else: one room serves every message that is under way.
-alignas(Handling) unsigned char handling[sizeof(Handling)];
-}
 
 extern "C" {
 void VeinWinFields(const Window *w, WinFields *out) {
@@ -55,13 +49,6 @@ void VeinNodePutBefore(Node *n, Node *before) {
     all.erase(std::remove(all.begin(), all.end(), n), all.end());
     all.insert(std::find(all.begin(), all.end(), before), n);
 }
-void VeinHandlingBegin() { new (handling) Handling; }
-void VeinHandlingEnd() { std::launder(reinterpret_cast<Handling *>(handling))->~Handling(); }
-void VeinWhenIdle(void (*f)(IUnknown *), IUnknown *data) { whenIdle([f, data = Com<IUnknown>(data)] { f(data.Get()); }); }
-void VeinMaybeQuit() { maybeQuit(); }
-void VeinQuitNow() { quitNow(); }
-uint64_t VeinNowMs() { return nowMs(); }
-int32_t VeinZoneMinutes() { return zoneMinutes(); }
 bool VeinObjectHeard() { return bool(hooks().object); }
 }
 
