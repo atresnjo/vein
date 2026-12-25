@@ -1,5 +1,5 @@
-// What text.blood uses of what is not its own: the exports of select.blood, which only an export can give its `Nodes`, so
-// text.blood reaches them through C.
+// The exports of select.blood: only an export can give its `Nodes`, so text.blood, code/diff_win.blood and select.blood itself
+// reach them through C.
 #pragma once
 #include "../blood.h"
 
@@ -16,5 +16,10 @@ bool VeinTextMenu(Node *n, plain::Point p, const char *link, uint64_t length);
 void VeinOpenTextMenu();
 /// A text, or what holds texts, is another one or somewhere else: the selection is found again after the batch.
 void VeinTextsChanged();
+/// Takes the selection away. A press that is still held selects no further, and what lies under it is not pressed.
+void VeinSelectClear();
+/// For select.blood itself: its start, and an entry of the menu that was chosen.
+void VeinSelectLoad();
+void VeinSelectChose(Node *n, const char *link, uint64_t length, uint32_t does);
 }
 }

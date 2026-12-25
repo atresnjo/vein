@@ -6,9 +6,9 @@ namespace host.win.rich.node
 /// `open`, answered, and then it is done again from where it began.
 struct Asks {
     doc: host.win.code.kept.Kept<fn(Doc) -> ()>, page: f32, stirs: bool = false, open: Open = .Nothing,
-    places: Vec<(f32, f32, u32, bool)> = [], carets: Vec<(u32, bool, host.win.rich.story.Rect)> = []
+    places: Vec<(f32, f32, u32, bool)> = [], carets: Vec<(u32, bool, host.win.rich.story.Rect)> = [], cuts: Vec<(bool, host.win.text.bounds.Stops)> = []
 }
-@derive(Copy) enum Open { Nothing, Place { x: f32, y: f32 }, Caret { at: u32, upper: bool } }
+enum Open { Nothing, Place { x: f32, y: f32 }, Caret { at: u32, upper: bool }, Cut { part: Vec<u16>, a: u32, words: bool } }
 impl host.win.text.editor.Shows for Asks {
     fn place_at(mut a: Self, _e: host.win.text.editor.Editor, p: host.win.text.editor.Point) -> (u32, bool) {
         for (x, y, at, upper) in a.places { if x == p.x && y == p.y { return (at, upper) } }
@@ -26,6 +26,13 @@ impl host.win.text.editor.Shows for Asks {
     }
     fn runs_back(mut a: Self, _e: host.win.text.editor.Editor, at: u32) -> bool { a.doc.read({ d => d.s.paras[d.s.para_of(at)].rtl }) }
     fn shows(mut a: Self, _e: host.win.text.editor.Editor) -> f32 { a.page }
+    /// ICU's, which finds the words of Chinese, Japanese and Thai.
+    fn stops(mut a: Self, text: [u16], at: u32, words: bool) -> host.win.text.bounds.Stops {
+        let (from, to) = host.win.text.bounds.reach(text, at)
+        for (w, s) in a.cuts { if w == words && s.a == from && s.b == to { return s.clone() } }
+        if a.open is .Nothing { a.open = .Cut { part: text[from.to_u64()..to.to_u64()].to_vec(), a: from, words } }
+        host.win.text.bounds.rules_at(text, at, words)
+    }
     fn moved(mut a: Self, _e: host.win.text.editor.Editor) { a.stirs = true }
     // hands.blood keeps the keys of these to itself.
     fn to_clipboard(mut _a: Self, _text: [u16]) -> bool { false }
@@ -56,6 +63,7 @@ fn answered(n: host.Node, mut asks: Asks) -> bool needs { host.win.All, std.Unsa
         .Nothing => return false
         .Place { x, y } => { let (at, upper) = see(n, { d => d.s.hit_at(host.win.rich.story.Point { x, y }) }); asks.places.push((x, y, at, upper)) }
         .Caret { at, upper } => { let r = see(n, { d => d.s.caret_at(at, upper) }); asks.carets.push((at, upper, r)) }
+        .Cut { part, a, words } => asks.cuts.push((words, host.win.text.edit.stops_in(part, a, words)))
     }
     asks.open = .Nothing
     true
@@ -116,14 +124,18 @@ fn does(n: host.Node, what: host.win.rich.hands.Do) -> bool needs { host.win.All
     true
 }
 fn erase(n: host.Node, forward: bool, word: bool) needs { host.win.All, std.Unsafe } {
-    let own = see(n, { d => if host.win.rich.hands.joins(d.now(), forward) { Option.None } else { Option.Some(host.win.rich.hands.erased(d.now(), forward, word)) } })
+    let own = see(n, { d =>
+        if host.win.rich.hands.joins(d.now(), forward) { return Option.None }
+        let stops = host.win.text.edit.stops(d.ed.value()[..], d.ed.caret(), word)
+        Option.Some(host.win.rich.hands.erased(d.now(), forward, word, stops))
+    })
     match own {
         .Some((from, to)) => put(n, from, to, [], .Erasing)
         .None => { let _ = tell_key(n, if forward { "forward" } else { "delete" }) }
     }
 }
 fn heard(n: host.Node, message: u32, w: u64, mut result: i64) -> bool needs { host.win.All, std.Unsafe } {
-    if message != win.WM_CHAR && message != win.WM_UNICHAR { host.C.VeinTypedMessage(it(n).typing.get(), message); return false }
+    if message != win.WM_CHAR && message != win.WM_UNICHAR { host.win.text.input.message(it(n).typing.get(), message); return false }
     if read_only(n) { return false }
     let words: Vec<u16> = if message == win.WM_CHAR { turn(n, { mut d => host.win.rich.hands.letter(mut d.high, (w & 0xFFFF).to_u16()) }) } else {
         // Any character in one; first it is asked whether that may be.
@@ -136,7 +148,7 @@ fn heard(n: host.Node, message: u32, w: u64, mut result: i64) -> bool needs { ho
     let me = n.keep()
     finish(n)
     if !there(me) { return true }
-    host.C.VeinHidePointer()
+    host.win.text.acts.hide_pointer()
     replace(n, words, .Typing)
     true
 }
@@ -217,12 +229,8 @@ const OPEN: u32 = 17
 const COPY: u32 = 18
 const LEARN: u32 = 19
 const CORRECT: u32 = 100
-/// The word of Windows' own for `PLAIN`, `words::PastePlain`.
-const PASTE_PLAIN: u32 = 24
 
 @derive(Copy) struct MenuAt { node: host.Ref, at: host.Point, by_key: bool }
-/// An entry for `VeinOpenMenu`; one without a title is a line.
-struct Entry { title: str = "", chord: str = "", off: bool = false, number: u32 = 0 }
 fn menu(m: MenuAt) needs { host.win.All, std.Unsafe } {
     let n = m.node.get()
     if n.empty() || n.window().empty() { return }
@@ -236,34 +244,28 @@ fn menu(m: MenuAt) needs { host.win.All, std.Unsafe } {
     })
     let wrong = asked.from < asked.to
     if wrong { asked.corrections = host.win.text.spell.corrections(host.win.term.wide.narrow(asked.word)) }
-    let all: Vec<Entry> = []
+    let all: Vec<host.win.overlay.items.Item> = []
     for e in host.win.rich.hands.entries(if wrong { .Some(asked.corrections.clone()) } else { .None }, !asked.link.is_empty(), host.C.VeinSpeaksIn()) {
         all.push(match e {
-            .Line => Entry {}
-            .Correct { title, which } => Entry { title: title.clone(), number: CORRECT + which.to_u32() }
-            .Learn { title } => Entry { title: title.clone(), number: LEARN }
-            .OpenLink { title } => Entry { title: title.clone(), number: OPEN }
-            .CopyLink { title } => Entry { title: title.clone(), number: COPY }
+            .Line => host.win.overlay.items.line()
+            .Correct { title, which } => host.win.overlay.items.item(title, "", .Call(CORRECT.to_u64() + which))
+            .Learn { title } => host.win.overlay.items.item(title, "", .Call(LEARN.to_u64()))
+            .OpenLink { title } => host.win.overlay.items.item(title, "", .Call(OPEN.to_u64()))
+            .CopyLink { title } => host.win.overlay.items.item(title, "", .Call(COPY.to_u64()))
         })
     }
     turn(n, { mut d => d.menu = asked.clone() })
-    let r = host.C.VeinActEntries(n)
-    let given = r.bytes()
-    usual(mut all, given)
-    let b = host.bytes()
-    b.u32(all.len().to_u32())
-    for e in all { b.u32(if e.title.is_empty() { 1 } else { 0 }); b.str(e.title); b.str(e.chord); b.u32(if e.off { 1 } else { 0 }); b.u32(e.number) }
-    host.C.VeinOpenMenu(n, m.at, m.by_key, b.all(), { n, number => chosen(n, number) })
-}
-/// Those any text has, with another way to paste.
-fn usual(mut all: Vec<Entry>, given: [u8]) needs { host.win.All, std.Unsafe } {
-    let r = host.win.term.bytes.reader(given)
-    for _ in 0..r.u32() {
-        let line = r.u32() == 1
-        let (title, chord, off, number) = (r.str(), r.str(), r.flag(), r.u32())
-        all.push(Entry { title: if line { "" } else { title }, chord, off, number })
-        if number == host.Act_Paste && !line { all.push(Entry { title: host.C.VeinOwnWord(PASTE_PLAIN).rest(), chord: "cmd+shift+v", off, number: PLAIN }) }
+    // Those any text has, with another way to paste.
+    for one in move host.win.text.acts.items(n) {
+        let (pastes, off) = (one.run == .Call(host.Act_Paste.to_u64()), one.off)
+        all.push(move one)
+        if pastes {
+            let plain = host.win.overlay.items.item(host.win.overlay.words.own(.PastePlain, host.C.VeinSpeaksIn()).to_owned(), "cmd+shift+v", .Call(PLAIN.to_u64()))
+            plain.off = off
+            all.push(move plain)
+        }
     }
+    host.win.text.acts.open(n, m.at, m.by_key, all, { n, number => chosen(n, number) })
 }
 fn chosen(n: host.Node, number: u32) needs { host.win.All, std.Unsafe } {
     if number <= host.Act_SelectAll { acts(n, number); return }
@@ -413,11 +415,11 @@ fn hovered(n: host.Node, p: host.Point, on: bool) needs { host.win.All, std.Unsa
         (std.mem.replace(mut d.over_bar, over) != over, over)
     })
     if other { if over { draw_bar(n) } else { show_bar(n) } }
-    if !on { host.C.VeinShowLink(host.NONE, []); hide_grip(n); return }
+    if !on { host.win.text.select.show_link(host.NONE, ""); hide_grip(n); return }
     grip_for(n, p.y)
     if !direct(n, p) { return }
     let link = see(n, { d => if d.link_under(point(p)) is .Some(k) { if d.s.letter(k) is .Some(r) { host.win.rich.hands.tells(r) } else { "" } } else { "" } })
-    host.C.VeinShowLink(n, host.of(link))
+    host.win.text.select.show_link(n, link)
 }
 /// Goes on while the pointer rests outside of what shows.
 fn pull(n: host.Node, p: host.Point) needs { host.win.All, std.Unsafe } {
@@ -489,7 +491,7 @@ fn down(n: host.Node, p: host.win.rich.hands.Press, at: host.Point) -> bool need
         .Text => {}
     }
     if !direct(n, at) { return false }
-    host.C.VeinShowLink(host.NONE, [])
+    host.win.text.select.show_link(host.NONE, "")
     finish(n)
     let does = turn(n, { mut d => d.pressed(p) })
     match does {
