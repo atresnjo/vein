@@ -146,6 +146,7 @@ static void leave(Node *n) {
     focusGone(*n, true);
     n->gone();
     for (size_t i = 0; i < n->extras.size(); i++) n->extras[i].second->gone(*n);
+    paintGone(*n);
     going = before;
     if (n->slot && at(n->slot) == n) put(n->slot, nullptr);
     forgotten(*n);
