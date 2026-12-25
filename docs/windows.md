@@ -712,7 +712,7 @@ meets. Changes are found by comparing the elements with what they were, a moment
 listens. With a modal overlay (`hooks().stage`) only what lies above it is there. The buttons of the title bar are Windows' to list,
 by the style of the window; a maximized window with a backdrop is without that style, and lists them itself (`listsCaption`).
 
-**What the other parts do.** A node that draws a control or words of its own is an `access::Speaks` as well (`access/access.h`):
+**What the other parts do.** A node that draws a control or words of its own has `SpeaksCalls` beside its `NodeCalls` (`host/win/blood.h`):
 
 - `axAbout` says its role, name, value and states; what Blood says of the node counts before that. `axPress`, `axSet`, `axStep`,
   `axSelect` and `axExpand` do what the user asks for. All are asked again each time, so nothing has to be kept up to date.
