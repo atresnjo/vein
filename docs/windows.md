@@ -585,7 +585,7 @@ Written, and tried as [State](#state) says. How each is made:
   views share one folder of data, `WebView2` in the app's. With `decide` a page is stopped and asked about before it goes anywhere;
   a form that is sent and pages in frames wait at their request instead, as they could not be sent again.
 - **`video`, `audio`**: Media Foundation's engine, whose pictures are drawn with the rest. Its controls, the floating window and
-  the full screen are drawn in `video.cpp`, the last two in panels.
+  the full screen are drawn in `video_screen.blood`, the last two in panels.
 - **`camera`**: Media Foundation. A photo is a picture of the running video, up to 1920 by 1080. Codes are read by Windows' own scanner
   in software (`PointOfService`), which knows QR, EAN, UPC, Code 128, Code 39 and ITF; the others are logged as missing.
 - **`map`**: Windows has no map for programs, so tiles are drawn here. They come from OpenStreetMap, whose
