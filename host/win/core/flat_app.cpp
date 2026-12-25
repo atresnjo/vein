@@ -1,5 +1,4 @@
-// The app's look, languages and life are app.blood. This is what it uses in blood.h, and host.h's functions for languages and
-// Reduce Motion, a line each.
+// The app's look, languages and life are app.blood. These are host.h's functions for languages and Reduce Motion, a line each.
 #include "blood.h"
 #include "core.h"
 
@@ -13,11 +12,6 @@ void VeinAppLanguages(OutText *out);
 }
 
 using namespace vein;
-
-extern "C" {
-void VeinRedrawAll() { redrawAll(); }
-void VeinTitleBarsFollow() { titleBarsFollow(); }
-}
 
 namespace vein {
 bool reduceMotion() { return VeinReduceMotion(); }
