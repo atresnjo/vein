@@ -610,8 +610,8 @@ What other parts need to know:
 
 - Editions of Windows without media (N) lack Media Foundation: ask `media::ready()` before calling it, and say `NO_MEDIA`.
 - `keyTo` (`host.h`) is for a view with a window of its own that gets keys: the app's commands hear them first.
-- Fingers and pens on a web page are the page's, from the first touch to the last, so that it can be pinched and hears of touches: `web.cpp`
-  takes them in `hooks().hand`, before `touch/` does. When WebView2 does not take one, it comes as a wheel (`rolls`).
+- Fingers and pens on a web page are the page's, from the first touch to the last, so that it can be pinched and hears of touches:
+  `web_input.blood` takes them in `hooks().hand`, before `touch/` does. When WebView2 does not take one, it comes as a wheel (`rolls`).
 - A map drags (`drags`) and is pinched (`Node::pinch`) by itself; of a video only the time does, and all of its floating window.
 - The display stays on during a video by itself (`PowerSetRequest`).
 - Whoever ran `tools/windows/setup` before WebView2 was a part of it runs it again.

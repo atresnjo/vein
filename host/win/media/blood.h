@@ -2,6 +2,7 @@
 // all of them are Blood.
 #pragma once
 #include "../blood.h"
+#include "../drop/clipboard.h"
 
 namespace vein {
 
@@ -50,6 +51,14 @@ plain::Reader VeinScannerKinds(uint64_t scanner, int32_t *hr);
 /// bytes. S_FALSE when the scanner is not to be had.
 int32_t VeinScannerStart(uint64_t scanner, const uint32_t *kinds, uint64_t count, void (*read)(uint32_t kind, plain::Reader label, IUnknown *data), IUnknown *data);
 void VeinScannerClose(uint64_t scanner);
+
+/// `sys::realPath`: a path without links in it; the same one when there is no such file.
+plain::Reader VeinMediaRealPath(const char *path, uint64_t length);
+/// `sys::moveOver`.
+bool VeinMediaMoveOver(const char *from, uint64_t length, const char *to, uint64_t size);
+/// What a drag holds, for a web page: a copy with its files, its text and its HTML, which the caller releases; null when there is
+/// no memory for it.
+IDataObject *VeinMediaCarried(board::Held *what);
 }
 #pragma clang diagnostic pop
 }
