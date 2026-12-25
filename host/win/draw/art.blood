@@ -1,0 +1,454 @@
+// Adapted from other work and changed; see THIRD_PARTY.md.
+
+/// Shapes, lines, gradients, recordings and words with Direct2D, for canvases, charts and the looks of nodes. All of it is for the UI
+/// thread, while something is drawn. What a function here makes is an `Own`, none where it could not be made.
+namespace host.win.draw.art
+
+// ---- Numbers as Direct2D has them
+
+pub fn point(p: host.win.draw.matrix.Point) -> win.D2D1_POINT_2F { win.D2D1_POINT_2F { x: p.x, y: p.y } }
+pub fn rect(r: host.win.draw.matrix.Rect) -> win.D2D1_RECT_F { win.D2D1_RECT_F { left: r.x, top: r.y, right: r.x + r.w, bottom: r.y + r.h } }
+pub fn matrix(m: host.win.draw.matrix.Matrix) -> win.D2D1_MATRIX_3X2_F { win.D2D1_MATRIX_3X2_F { m11: m.m11, m12: m.m12, m21: m.m21, m22: m.m22, dx: m.dx, dy: m.dy } }
+pub fn color(c: host.win.draw.gradient.Rgba) -> win.D2D1_COLOR_F { win.D2D1_COLOR_F { r: c.r, g: c.g, b: c.b, a: c.a } }
+/// The transform a context has.
+pub fn transform(dc: win.ID2D1DeviceContext) -> host.win.draw.matrix.Matrix needs { host.win.All, std.Unsafe } {
+    let m = win.D2D1_MATRIX_3X2_F {}
+    dc.GetTransform(mut m)
+    host.win.draw.matrix.Matrix { m11: m.m11, m12: m.m12, m21: m.m21, m22: m.m22, dx: m.dx, dy: m.dy }
+}
+pub const NO_GEOMETRY: win.ID2D1Geometry = win.ID2D1Geometry { raw: 0 }
+priv const MOST: f32 = 3.4028234663852886e38
+pub const EVERYWHERE: win.D2D1_RECT_F = win.D2D1_RECT_F { left: -MOST, top: -MOST, right: MOST, bottom: MOST }
+/// Opens a layer with that part of the window, cut by `mask` where there is one. `PopLayer` ends it.
+pub fn layer(dc: win.ID2D1DeviceContext, part: win.D2D1_RECT_F, mask: win.ID2D1Geometry, opacity: f32) needs { host.win.All, std.Unsafe } {
+    dc.PushLayer_2(win.D2D1_LAYER_PARAMETERS1 { contentBounds: part, geometricMask: mask, maskTransform: matrix(host.win.draw.matrix.PLAIN), opacity }, win.ID2D1Layer { raw: 0 })
+}
+
+/// How colors are read: as the app shows now, or as it would in the light (`dark` 0) or the dark (1). One that is `words` shows as `on`,
+/// where that is a color (`Lit`).
+@derive(Copy) pub struct Tone { pub dark: i32 = -1, pub words: host.win.draw.read.Color = host.win.draw.read.NO_COLOR, pub on: host.win.draw.read.Color = host.win.draw.read.NO_COLOR }
+pub fn Tone.of(t: Tone, c: host.win.draw.read.Color) -> host.win.draw.gradient.Rgba needs { host.win.All } {
+    let shown = if (t.on.light != 0 || t.on.dark != 0) && c == t.words { t.on } else { c }
+    let its = host.Color { light: shown.light, dark: shown.dark }
+    if t.dark >= 0 { return host.win.draw.gradient.split(host.C.VeinArgbIn(its, t.dark != 0)) }
+    let now = host.color(its)
+    host.win.draw.gradient.Rgba { r: now.r, g: now.g, b: now.b, a: now.a }
+}
+/// One brush is lent: use it before asking for another.
+pub fn pen(c: host.win.draw.gradient.Rgba) -> win.ID2D1Brush needs { host.win.All } { host.brush(color(c)) }
+
+/// A number for a list of them, which no other list has as good as surely.
+@overflow(wrap) priv fn key(all: [u32]) -> u64 {
+    let h: u64 = 0xcbf2_9ce4_8422_2325
+    for n in all { h = (h ^ n.to_u64()) * 0x0000_0100_0000_01b3; h = h ^ (h >> 32) }
+    h | 1
+}
+
+// ---- Recordings
+
+/// Contexts of the device now that nobody draws with. Recordings inside of others take one each.
+const SPARE: win.Fixed<win.List<win.Strong<win.ID2D1DeviceContext>>> = win.fixed("host.win.draw.art.spare")
+
+/// A context of its own that keeps what is drawn with it, with that transform, at `scale` pixels a point; `recorded` ends it. An effect or a
+/// mask takes from there what would be drawn at the same place.
+pub fn record(scale: f32, at: win.D2D1_MATRIX_3X2_F) -> win.Own<win.ID2D1DeviceContext> needs { host.win.All, std.Unsafe } {
+    let dc = context()
+    let list = win.none<win.ID2D1CommandList>()
+    if dc.empty() || dc.it().CreateCommandList(mut list) < 0 {
+        list.release()
+        dc.release()
+        return win.none()
+    }
+    dc.it().SetTarget(win.ID2D1Image { raw: list.it().raw })
+    list.release()
+    dc.it().SetDpi(96.0 * scale, 96.0 * scale)
+    dc.it().SetTextAntialiasMode(win.D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE)
+    dc.it().SetPrimitiveBlend(win.D2D1_PRIMITIVE_BLEND_SOURCE_OVER)
+    dc.it().BeginDraw()
+    dc.it().SetTransform(at)
+    dc
+}
+priv fn context() -> win.Own<win.ID2D1DeviceContext> needs { host.win.All, std.Unsafe } {
+    let device = host.gfx().d2d
+    let all = SPARE.get()
+    while all.len() > 0 {
+        let last = all.len() - 1
+        let dc = win.own(all.get(last).get())
+        all.remove(last)
+        if of(dc.it(), device) { return dc }
+        dc.release()
+    }
+    let dc = win.none<win.ID2D1DeviceContext>()
+    let _ = device.CreateDeviceContext(win.D2D1_DEVICE_CONTEXT_OPTIONS_NONE, mut dc)
+    dc
+}
+/// Whether a context is that device's: it may be another one by now.
+priv fn of(dc: win.ID2D1DeviceContext, device: win.ID2D1Device) -> bool needs { host.win.All, std.Unsafe } {
+    let its = win.none<win.ID2D1Device>()
+    dc.GetDevice(mut its)
+    let same = its.it().raw == device.raw
+    its.release()
+    same
+}
+/// What was drawn with it, to be drawn again without a transform. The context is another's from here on.
+pub fn recorded(move dc: win.Own<win.ID2D1DeviceContext>) -> win.Own<win.ID2D1CommandList> needs { host.win.All, std.Unsafe } {
+    let target = win.none<win.ID2D1Image>()
+    dc.it().GetTarget(mut target)
+    let list: win.Own<win.ID2D1CommandList> = win.query(target.it())
+    target.release()
+    let hr = dc.it().EndDraw(0, 0)
+    dc.it().SetTarget(win.ID2D1Image { raw: 0 })
+    if of(dc.it(), host.gfx().d2d) && SPARE.get().len() < 8 {
+        let kept = win.strong(dc.it())
+        SPARE.edit({ mut all => all.push(kept) })
+    }
+    dc.release()
+    if hr < 0 || list.empty() || list.it().Close() < 0 { list.release(); return win.none() }
+    list
+}
+
+// ---- Effects and blends
+
+/// An effect with its first input, if there is one.
+pub fn effect(dc: win.ID2D1DeviceContext, id: win.GUID, input: win.ID2D1Image) -> win.Own<win.ID2D1Effect> needs { host.win.All, std.Unsafe } {
+    let e = win.none<win.ID2D1Effect>()
+    if dc.CreateEffect(id, mut e) >= 0 && input.raw != 0 { e.it().SetInput(0, input, 1) }
+    e
+}
+pub fn output(e: win.ID2D1Effect) -> win.Own<win.ID2D1Image> needs { host.win.All, std.Unsafe } {
+    let o = win.none<win.ID2D1Image>()
+    if e.raw != 0 { e.GetOutput(mut o) }
+    o
+}
+/// Sets a property of an effect: a number, or a struct of them.
+pub fn give<T: std.Copy>(e: win.ID2D1Effect, property: u32, move v: T) needs { host.win.All, std.Unsafe } {
+    let size = std.mem.size_of<T>()
+    let c = win.cell(move v)
+    let _ = e.SetValue(property, win.D2D1_PROPERTY_TYPE_UNKNOWN, win.bytes_at(c.at(), size)[..], size.to_u32())
+    c.release()
+}
+@derive(Copy) @repr(C) priv struct Four { a: f32, b: f32, c: f32, d: f32 }
+/// The shadow of an image in a color: its blur is a standard deviation in points of the window, and `by` how far it lies.
+pub fn shadow(dc: win.ID2D1DeviceContext, of: win.ID2D1Image, blur: f32, c: host.win.draw.gradient.Rgba, by: host.win.draw.matrix.Point) -> win.Own<win.ID2D1Image> needs { host.win.All, std.Unsafe } {
+    let soft = effect(dc, win.CLSID_D2D1Shadow, of)
+    defer soft.release()
+    if soft.empty() { return win.none() }
+    give(soft.it(), win.D2D1_SHADOW_PROP_BLUR_STANDARD_DEVIATION, blur)
+    give(soft.it(), win.D2D1_SHADOW_PROP_COLOR, Four { a: c.r, b: c.g, c: c.b, d: c.a })
+    let its = output(soft.it())
+    defer its.release()
+    let moved = effect(dc, win.CLSID_D2D12DAffineTransform, its.it())
+    defer moved.release()
+    if moved.empty() { return win.none() }
+    give(moved.it(), win.D2D1_2DAFFINETRANSFORM_PROP_TRANSFORM_MATRIX, matrix(host.win.draw.matrix.moved(by.x, by.y)))
+    output(moved.it())
+}
+
+priv fn mix_of(m: host.win.draw.filter.Mix) -> u32 {
+    match m {
+        .Multiply => win.D2D1_BLEND_MODE_MULTIPLY, .Screen => win.D2D1_BLEND_MODE_SCREEN, .Overlay => win.D2D1_BLEND_MODE_OVERLAY, .Darken => win.D2D1_BLEND_MODE_DARKEN
+        .Lighten => win.D2D1_BLEND_MODE_LIGHTEN, .ColorDodge => win.D2D1_BLEND_MODE_COLOR_DODGE, .ColorBurn => win.D2D1_BLEND_MODE_COLOR_BURN
+        .SoftLight => win.D2D1_BLEND_MODE_SOFT_LIGHT, .HardLight => win.D2D1_BLEND_MODE_HARD_LIGHT, .Difference => win.D2D1_BLEND_MODE_DIFFERENCE
+        .Exclusion => win.D2D1_BLEND_MODE_EXCLUSION, .Hue => win.D2D1_BLEND_MODE_HUE, .Saturation => win.D2D1_BLEND_MODE_SATURATION, .Color => win.D2D1_BLEND_MODE_COLOR
+        .Luminosity => win.D2D1_BLEND_MODE_LUMINOSITY, .LinearBurn => win.D2D1_BLEND_MODE_LINEAR_BURN
+    }
+}
+pub fn lay_of(l: host.win.draw.filter.Lay) -> u32 {
+    match l {
+        .SourceOver => win.D2D1_COMPOSITE_MODE_SOURCE_OVER, .DestinationOver => win.D2D1_COMPOSITE_MODE_DESTINATION_OVER, .SourceIn => win.D2D1_COMPOSITE_MODE_SOURCE_IN
+        .DestinationIn => win.D2D1_COMPOSITE_MODE_DESTINATION_IN, .SourceOut => win.D2D1_COMPOSITE_MODE_SOURCE_OUT, .DestinationOut => win.D2D1_COMPOSITE_MODE_DESTINATION_OUT
+        .SourceAtop => win.D2D1_COMPOSITE_MODE_SOURCE_ATOP, .DestinationAtop => win.D2D1_COMPOSITE_MODE_DESTINATION_ATOP, .Xor => win.D2D1_COMPOSITE_MODE_XOR
+        .Plus => win.D2D1_COMPOSITE_MODE_PLUS, .SourceCopy => win.D2D1_COMPOSITE_MODE_SOURCE_COPY, .BoundedSourceCopy => win.D2D1_COMPOSITE_MODE_BOUNDED_SOURCE_COPY
+    }
+}
+/// Draws an image that lies in the window's points with one of `Blend` in vein/canvas.blood, 0 for normal: over what the target or the
+/// innermost layer has.
+pub fn blend(dc: win.ID2D1DeviceContext, image: win.ID2D1Image, mode: u32) needs { host.win.All, std.Unsafe } {
+    if image.raw == 0 { return }
+    let lay = win.D2D1_COMPOSITE_MODE_SOURCE_OVER
+    match host.win.draw.filter.blend_in(mode) {
+        .Mixed(mix) => {
+            let six: win.Own<win.ID2D1DeviceContext6> = win.query(dc)
+            let has = !six.empty()
+            if has { six.it().BlendImage(image, mix_of(mix), 0, 0, win.D2D1_INTERPOLATION_MODE_LINEAR) }
+            six.release()
+            if has { return }
+        }
+        .Laid(l) => { lay = lay_of(l) }
+    }
+    dc.DrawImage(image, 0, 0, win.D2D1_INTERPOLATION_MODE_LINEAR, lay)
+}
+
+// ---- What lies below
+
+@derive(Copy) priv struct Copied { dc: win.ID2D1DeviceContext, from: win.Strong<win.ID2D1Bitmap1>, part: win.D2D1_RECT_U, dots: f32, made: win.Strong<win.ID2D1Bitmap1> }
+/// The bits of what was drawn so far where `part` of the window is, in points, grown to whole pixels, and where their corner is. None
+/// where nothing can be read: in a picture, on a sheet above a video. What the layers of nodes around hold is not in it.
+pub fn below(d: host.Draw, part: host.win.draw.matrix.Rect, mut corner: host.Point) -> win.Own<win.ID2D1Bitmap1> needs { host.win.All, std.Unsafe } {
+    if d.picture() || d.window().empty() || d.sheet() > 0 { return win.none() }
+    let target = win.none<win.ID2D1Image>()
+    d.dc().GetTarget(mut target)
+    let from: win.Own<win.ID2D1Bitmap1> = win.query(target.it())
+    defer from.release()
+    target.release()
+    if from.empty() { return win.none() }
+    let all = win.D2D1_SIZE_U {}
+    from.it().GetPixelSize(mut all)
+    let dots = d.scale()
+    let bits = win.D2D1_RECT_U {
+        left: pixel(part.x, dots, all.width), top: pixel(part.y, dots, all.height)
+        right: pixel(part.x + part.w + 1.0, dots, all.width), bottom: pixel(part.y + part.h + 1.0, dots, all.height)
+    }
+    if bits.right <= bits.left || bits.bottom <= bits.top { return win.none() }
+    let box = win.boxed(Copied { dc: d.dc(), from: win.strong(from.it()), part: bits, dots, made: win.strong(win.ID2D1Bitmap1 { raw: 0 }) })
+    host.C.VeinOutside(d, { data => copied(data) }, box.it())
+    let made = win.own(win.unboxed<Copied>(box.it()).made.get())
+    box.release()
+    if !made.empty() { corner = host.Point { x: bits.left.to_f32() / dots, y: bits.top.to_f32() / dots } }
+    made
+}
+priv fn pixel(v: f32, dots: f32, most: u32) -> u32 { (v * dots).max(0.0).min(most.to_f32()).to_u32() }
+priv fn copied(data: win.IUnknown) needs { host.win.All, std.Unsafe } {
+    let c = win.unboxed<Copied>(data)
+    // What was drawn so far has to be in it.
+    if c.dc.Flush(0, 0) < 0 { return }
+    let format = win.D2D1_PIXEL_FORMAT {}
+    c.from.get().GetPixelFormat(mut format)
+    let how = win.D2D1_BITMAP_PROPERTIES1 { pixelFormat: format, dpiX: 96.0 * c.dots, dpiY: 96.0 * c.dots, bitmapOptions: win.D2D1_BITMAP_OPTIONS_NONE }
+    let made = win.none<win.ID2D1Bitmap1>()
+    defer made.release()
+    let size = win.D2D1_SIZE_U { width: c.part.right - c.part.left, height: c.part.bottom - c.part.top }
+    if c.dc.CreateBitmap_2(size, 0, 0, how, mut made) < 0 { return }
+    let part = win.cell(c.part)
+    let hr = made.it().CopyFromBitmap(0, win.ID2D1Bitmap { raw: c.from.get().raw }, part.at())
+    part.release()
+    if hr >= 0 { win.rebox(data, Copied { made: win.strong(made.it()), ..c }) }
+}
+
+// ---- Shapes and lines
+
+/// The shape of a path, through `through` where there is one. An `evenly` filled one is empty where it covers itself twice.
+pub fn shape(t: host.win.draw.trace.Trace, evenly: bool, through: Option<host.win.draw.matrix.Matrix>) -> win.Own<win.ID2D1Geometry> needs { host.win.All, std.Unsafe } {
+    let (g, s) = (win.none<win.ID2D1PathGeometry>(), win.none<win.ID2D1GeometrySink>())
+    if host.gfx().d2dFactory.CreatePathGeometry(mut g) < 0 || g.it().Open(mut s) < 0 { s.release(); g.release(); return win.none() }
+    let to = s.it()
+    to.SetFillMode(if evenly { win.D2D1_FILL_MODE_ALTERNATE } else { win.D2D1_FILL_MODE_WINDING })
+    for p in t.pieces(through) {
+        match p {
+            .Begin(a) => to.BeginFigure(point(a), win.D2D1_FIGURE_BEGIN_FILLED),
+            .Line(a) => to.AddLine(point(a)),
+            .Bezier { a, b, c } => to.AddBezier(win.D2D1_BEZIER_SEGMENT { point1: point(a), point2: point(b), point3: point(c) }),
+            .End(closed) => to.EndFigure(if closed { win.D2D1_FIGURE_END_CLOSED } else { win.D2D1_FIGURE_END_OPEN }),
+        }
+    }
+    let hr = to.Close()
+    s.release()
+    if hr < 0 { g.release(); return win.none() }
+    win.owned(g.give())
+}
+/// Around a shape; nothing for an empty one.
+pub fn bounds(g: win.ID2D1Geometry) -> host.win.draw.matrix.Rect needs { host.win.All, std.Unsafe } {
+    let r = win.D2D1_RECT_F {}
+    if g.raw == 0 || g.GetBounds(0, mut r) < 0 || !(r.right >= r.left) || !(r.bottom >= r.top) { return host.win.draw.matrix.NO_RECT }
+    host.win.draw.matrix.Rect { x: r.left, y: r.top, w: r.right - r.left, h: r.bottom - r.top }
+}
+
+/// The plain styles by their cap and join. They are no device's, and stay.
+const STYLES: win.Fixed<win.Table<win.Strong<win.ID2D1StrokeStyle>>> = win.fixed("host.win.draw.art.styles")
+/// How a line is drawn, for `DrawGeometry`.
+pub fn style(l: host.win.draw.trace.Line) -> win.Own<win.ID2D1StrokeStyle> needs { host.win.All, std.Unsafe } {
+    let s = l.stroke()
+    let k = (s.cap * 3 + s.join + 1).to_u64()
+    if s.plain { if STYLES.get().get(k) is .Some(one) { return win.own(one.get()) } }
+    let cap = if s.cap == 0 { win.D2D1_CAP_STYLE_FLAT } else if s.cap == 1 { win.D2D1_CAP_STYLE_ROUND } else { win.D2D1_CAP_STYLE_SQUARE }
+    let join = if s.join == 0 { win.D2D1_LINE_JOIN_MITER_OR_BEVEL } else if s.join == 1 { win.D2D1_LINE_JOIN_ROUND } else { win.D2D1_LINE_JOIN_BEVEL }
+    let dashed = !s.dashes.is_empty()
+    let how = win.D2D1_STROKE_STYLE_PROPERTIES { startCap: cap, endCap: cap, dashCap: cap, lineJoin: join, miterLimit: s.miter
+        dashStyle: if dashed { win.D2D1_DASH_STYLE_CUSTOM } else { win.D2D1_DASH_STYLE_SOLID }, dashOffset: s.offset }
+    let made = win.none<win.ID2D1StrokeStyle>()
+    let _ = host.gfx().d2dFactory.CreateStrokeStyle(how, if dashed { .Some(s.dashes[..]) } else { .None }, s.dashes.len().to_u32(), mut made)
+    if s.plain && !made.empty() { let kept = win.strong(made.it()); STYLES.edit({ mut all => all.set(k, kept) }) }
+    made
+}
+
+// ---- Gradients
+
+/// Colors along a line, by what is in them. A screen has a few dozen of them, drawn over and over.
+@derive(Copy) priv struct Inks { generation: u32, count: u32, all: win.Table<win.Strong<win.ID2D1GradientStopCollection>> }
+const INKS: win.Fixed<Inks> = win.fixed("host.win.draw.art.inks")
+/// Lent.
+priv fn inks(dc: win.ID2D1DeviceContext, stops: [host.win.draw.gradient.Stop]) -> win.ID2D1GradientStopCollection needs { host.win.All, std.Unsafe } {
+    let generation = host.gfx().generation
+    let kept = INKS.get()
+    if kept.generation != generation || kept.count > 256 { INKS.set(Inks { generation, count: 0, all: win.Table.new() }) }
+    let (all, bits): (Vec<win.D2D1_GRADIENT_STOP>, Vec<u32>) = (Vec.new(), Vec.new())
+    for s in host.win.draw.gradient.collected(stops) {
+        all.push(win.D2D1_GRADIENT_STOP { position: s.at, color: color(s.color) })
+        for v in [s.color.r, s.color.g, s.color.b, s.color.a, s.at] { bits.push(v.to_bits()) }
+    }
+    let k = key(bits[..])
+    if INKS.get().all.get(k) is .Some(one) { return one.get() }
+    let made = win.none<win.ID2D1GradientStopCollection1>()
+    defer made.release()
+    if dc.CreateGradientStopCollection_2(all[..], all.len().to_u32(), win.D2D1_COLOR_SPACE_SRGB, win.D2D1_COLOR_SPACE_SRGB, win.D2D1_BUFFER_PRECISION_8BPC_UNORM,
+        win.D2D1_EXTEND_MODE_CLAMP, win.D2D1_COLOR_INTERPOLATION_MODE_PREMULTIPLIED, mut made) < 0 { return win.ID2D1GradientStopCollection { raw: 0 } }
+    let one = win.ID2D1GradientStopCollection { raw: made.it().raw }
+    let held = win.strong(one)
+    INKS.edit({ mut c => { c.all.set(k, held); c.count += 1 } })
+    one
+}
+
+/// Pictures of conic gradients, the last one drawn first.
+@derive(Copy) priv struct Ring { key: u64, bitmap: win.Strong<win.ID2D1Bitmap1> }
+@derive(Copy) priv struct Rings { generation: u32, all: win.List<Ring> }
+const RINGS: win.Fixed<Rings> = win.fixed("host.win.draw.art.rings")
+/// Lent.
+priv fn ring(dc: win.ID2D1DeviceContext, stops: [host.win.draw.gradient.Stop], middle: host.win.draw.matrix.Point, start: f32, over: host.win.draw.matrix.Rect, scale: f32) -> win.ID2D1Bitmap needs { host.win.All, std.Unsafe } {
+    let generation = host.gfx().generation
+    if RINGS.get().generation != generation { RINGS.set(Rings { generation, all: win.List.new() }) }
+    let k = key(host.win.draw.conic.key(stops, middle, start, over, scale)[..])
+    let all = RINGS.get().all
+    if all.find({ r => r.key == k }) is .Some(i) {
+        let one = all.get(i)
+        if i > 0 {
+            let held = win.own(one.bitmap.get())
+            all.remove(i)
+            RINGS.edit({ mut r => r.all.insert(0, one) })
+            held.release()
+        }
+        return win.ID2D1Bitmap { raw: one.bitmap.get().raw }
+    }
+    let .Some(p) = host.win.draw.conic.picture(stops, middle, start, over, scale) else { return win.ID2D1Bitmap { raw: 0 } }
+    let bits = win.cells(p.bits[..])
+    defer bits.release()
+    let how = win.D2D1_BITMAP_PROPERTIES1 { pixelFormat: win.D2D1_PIXEL_FORMAT { format: win.DXGI_FORMAT_B8G8R8A8_UNORM, alphaMode: win.D2D1_ALPHA_MODE_PREMULTIPLIED }, dpiX: 96.0, dpiY: 96.0 }
+    let made = win.none<win.ID2D1Bitmap1>()
+    defer made.release()
+    if dc.CreateBitmap_2(win.D2D1_SIZE_U { width: p.w, height: p.h }, bits.at(), p.w * 4, how, mut made) < 0 { return win.ID2D1Bitmap { raw: 0 } }
+    let one = Ring { key: k, bitmap: win.strong(made.it()) }
+    RINGS.edit({ mut r => r.all.insert(0, one) })
+    let now = RINGS.get().all
+    if now.len() > host.win.draw.conic.KEPT { now.remove(now.len() - 1) }
+    win.ID2D1Bitmap { raw: made.it().raw }
+}
+
+pub fn brush(dc: win.ID2D1DeviceContext, b: host.win.draw.gradient.Brush) -> win.Own<win.ID2D1Brush> needs { host.win.All, std.Unsafe } {
+    match b {
+        .Nothing => win.none(),
+        .Linear { stops, from, to } => {
+            let along = inks(dc, stops[..])
+            if along.raw == 0 { return win.none() }
+            let made = win.none<win.ID2D1LinearGradientBrush>()
+            let _ = dc.CreateLinearGradientBrush(win.D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES { startPoint: point(from), endPoint: point(to) }, 0, along, mut made)
+            win.owned(made.give())
+        }
+        .Radial { stops, middle, radius } => {
+            let along = inks(dc, stops[..])
+            if along.raw == 0 { return win.none() }
+            let made = win.none<win.ID2D1RadialGradientBrush>()
+            let _ = dc.CreateRadialGradientBrush(win.D2D1_RADIAL_GRADIENT_BRUSH_PROPERTIES { center: point(middle), radiusX: radius, radiusY: radius }, 0, along, mut made)
+            win.owned(made.give())
+        }
+        .Conic { stops, middle, start, over, scale } => {
+            if stops.is_empty() || !(over.w > 0.0) || !(over.h > 0.0) { return win.none() }
+            let bitmap = ring(dc, stops[..], middle, start, over, scale)
+            if bitmap.raw == 0 { return win.none() }
+            let how = win.cell(win.D2D1_BITMAP_BRUSH_PROPERTIES1 { extendModeX: win.D2D1_EXTEND_MODE_CLAMP, extendModeY: win.D2D1_EXTEND_MODE_CLAMP, interpolationMode: win.D2D1_INTERPOLATION_MODE_LINEAR })
+            let made = win.none<win.ID2D1BitmapBrush1>()
+            let hr = dc.CreateBitmapBrush_2(bitmap, how.at(), 0, mut made)
+            how.release()
+            if hr >= 0 { made.it().SetTransform(matrix(host.win.draw.conic.placed(over, scale))) }
+            win.owned(made.give())
+        }
+    }
+}
+/// The brush of a gradient of vein/facet.blood, as `put_gradient` writes it, for a box of that size from 0, 0.
+pub fn ramp(dc: win.ID2D1DeviceContext, r: host.win.draw.gradient.Ramp, box: host.win.draw.matrix.Size, scale: f32) -> win.Own<win.ID2D1Brush> needs { host.win.All, std.Unsafe } {
+    let (now, colors): (Tone, Vec<host.win.draw.gradient.Rgba>) = (Tone {}, Vec.new())
+    for s in r.stops { colors.push(now.of(s.0)) }
+    brush(dc, r.brush(colors[..], box, scale))
+}
+
+// ---- Words
+
+/// One line of words, set as the texts around it are. `lead` is how far in its layout begins.
+@derive(Copy) pub struct Said { pub layout: win.Strong<win.IDWriteTextLayout>, pub width: f32, pub height: f32, lead: f32 }
+@derive(Copy) priv struct Sayings { emptied: f64, count: u32, all: win.Table<Said> }
+const SAYINGS: win.Fixed<Sayings> = win.fixed("host.win.draw.art.sayings")
+
+/// With an ellipsis where it is wider than `most`, unless that is 0. Charts say the same few words in each frame, so they are kept: what
+/// this gives is good until it is asked again.
+pub fn say(words: str, size: f32, weight: u32, mono: bool, most: f32) -> Said needs { host.win.All, std.Unsafe } {
+    let (kept, now) = (SAYINGS.get(), host.now())
+    if kept.count > 1024 || now - kept.emptied > 30000.0 { SAYINGS.set(Sayings { emptied: now, count: 0, all: win.Table.new() }) }
+    let most = if most > 0.0 { most } else { 0.0 }
+    // The app may bring a font of its own at any time.
+    let fonts: u64 = 0
+    let family = host.C.VeinFontFamily([], mono, size, mut fonts).rest()
+    win.owned<win.IDWriteFontCollection>(fonts).release()
+    let (w, f) = (win.key(words), win.key(family))
+    let k = key([size.to_bits(), weight, if mono { 1 } else { 0 }, most.to_bits(), (w >> 32).to_u32(), (w & 0xFFFF_FFFF).to_u32(), (f >> 32).to_u32(), (f & 0xFFFF_FFFF).to_u32()])
+    if SAYINGS.get().all.get(k) is .Some(s) { return s }
+    let base: f32 = 0.0
+    let layout: win.Own<win.IDWriteTextLayout> = win.owned(host.C.VeinArtWords(host.of(words), [], size, weight, mono, if most > 0.0 { most } else { 1000000.0 }, mut base).raw)
+    defer layout.release()
+    let s = measured(layout.it(), words, most)
+    SAYINGS.edit({ mut c => { c.all.set(k, s); c.count += 1 } })
+    s
+}
+priv fn measured(l: win.IDWriteTextLayout, words: str, most: f32) -> Said needs { host.win.All, std.Unsafe } {
+    let m = win.DWRITE_TEXT_METRICS {}
+    if l.raw == 0 || l.GetMetrics(mut m) < 0 { return Said { layout: win.strong(win.IDWriteTextLayout { raw: 0 }), width: 0.0, height: 0.0, lead: 0.0 } }
+    // One that runs from right to left starts at the far end of its room.
+    if host.win.rich.story.runs_back(win.w(words).units()) {
+        if !(most > 0.0) { let _ = l.SetMaxWidth(m.widthIncludingTrailingWhitespace.ceil() + 1.0) }
+        let _ = l.GetMetrics(mut m)
+    }
+    Said { layout: win.strong(l), width: m.widthIncludingTrailingWhitespace, height: m.height, lead: m.left }
+}
+/// Draws them with their top left at `at`.
+pub fn Said.draw(s: Said, dc: win.ID2D1DeviceContext, at: host.win.draw.matrix.Point, ink: host.win.draw.gradient.Rgba) needs { host.win.All, std.Unsafe } {
+    if s.layout.empty() || !(ink.a > 0.0) { return }
+    dc.DrawTextLayout(win.D2D1_POINT_2F { x: at.x - s.lead, y: at.y }, s.layout.get(), pen(ink), win.D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT)
+}
+
+// ---- For the C++ that is left
+
+@export("VeinArtRecord") pub fn c_record(scale: f32, at: u64) -> u64 {
+    provide { std.Unsafe } { provide { host.win.All } { record(scale, win.nth<win.D2D1_MATRIX_3X2_F>(at, 0)).give() } }
+}
+@export("VeinArtRecorded") pub fn c_recorded(dc: u64) -> u64 { provide { std.Unsafe } { provide { host.win.All } { recorded(win.owned(dc)).give() } } }
+@export("VeinArtBelow") pub fn c_below(d: u64, move part: host.Rect, corner: u64) -> u64 { provide { std.Unsafe } { provide { host.win.All } { below_at(host.Draw { raw: d }, part, corner) } } }
+priv fn below_at(d: host.Draw, part: host.Rect, corner: u64) -> u64 needs { host.win.All, std.Unsafe } {
+    let at = host.Point { x: 0.0, y: 0.0 }
+    let b = below(d, host.win.draw.matrix.Rect { x: part.x, y: part.y, w: part.w, h: part.h }, mut at)
+    win.set_at(corner, at)
+    b.give()
+}
+@export("VeinArtBlend") pub fn c_blend(dc: u64, image: u64, mode: u32) {
+    provide { std.Unsafe } { provide { host.win.All } { blend(win.ID2D1DeviceContext { raw: dc }, win.ID2D1Image { raw: image }, mode) } }
+}
+@export("VeinArtLinear") pub fn c_linear(dc: u64, stops: u64, count: u64, move from: host.Point, move to: host.Point) -> u64 {
+    provide { std.Unsafe } { provide { host.win.All } { line_of(win.ID2D1DeviceContext { raw: dc }, stops, count, from, to).give() } }
+}
+priv fn line_of(dc: win.ID2D1DeviceContext, stops: u64, count: u64, from: host.Point, to: host.Point) -> win.Own<win.ID2D1Brush> needs { host.win.All, std.Unsafe } {
+    let all: Vec<host.win.draw.gradient.Stop> = Vec.new()
+    for i in 0..count {
+        let f = win.nth<[f32; 5]>(stops, i)
+        all.push(host.win.draw.gradient.Stop { color: host.win.draw.gradient.Rgba { r: f[0], g: f[1], b: f[2], a: f[3] }, at: f[4] })
+    }
+    brush(dc, host.win.draw.gradient.linear(move all, host.win.draw.matrix.Point { x: from.x, y: from.y }, host.win.draw.matrix.Point { x: to.x, y: to.y }))
+}
+priv fn ramp_at(at: u64, n: u64) -> host.win.draw.gradient.Ramp needs { host.win.All } {
+    let r = host.win.draw.read.Reader { at: 0 }
+    host.win.draw.gradient.read_ramp(mut r, win.bytes_at(at, n)[..])
+}
+@export("VeinArtRamp") pub fn c_ramp(dc: u64, bytes: u64, length: u64, move box: host.Size, scale: f32) -> u64 {
+    provide { std.Unsafe } { provide { host.win.All } { ramp(win.ID2D1DeviceContext { raw: dc }, ramp_at(bytes, length), host.win.draw.matrix.Size { w: box.w, h: box.h }, scale).give() } }
+}
+@export("VeinArtRampCovers") pub fn c_ramp_covers(bytes: u64, length: u64) -> bool { provide { std.Unsafe } { provide { host.win.All } { covers(ramp_at(bytes, length)) } } }
+priv fn covers(r: host.win.draw.gradient.Ramp) -> bool needs { host.win.All } {
+    let now = Tone {}
+    for s in r.stops { if now.of(s.0).a < 1.0 { return false } }
+    true
+}

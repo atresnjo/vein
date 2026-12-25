@@ -1,123 +1,91 @@
-/// Single glyphs of a font, for formulas: by their character, or by the name the font gives them, which DirectWrite does not
-/// tell; glyph_names.blood reads those. canvas.cpp draws them by `drawGlyph` of draw.h. The UI thread.
+/// Single glyphs of a font, for formulas: by their character, or by the name the font gives them (glyph_names.blood).
 namespace host.win.draw.glyph
 
-/// A family as the app names it, and the face of it that is found: `there` when it is the family asked for and not another in
-/// its place. The names of its glyphs are read the first time one is asked for by its name.
-struct Face { key: str, face: u64, there: bool, read: bool, names: Map<str, u16> }
-@derive(Copy) struct Faces { all: host.win.code.kept.Kept<fn(Vec<Face>) -> ()> }
-const FACES: win.Fixed<Faces> = win.fixed("host.win.draw.glyph.faces")
-/// What a glyph is drawn with: a face and its glyph, or the system's fonts in its place (`instead`).
-@derive(Copy) struct Found { face: u64, glyph: u16, there: bool, instead: bool }
-const NOT_FOUND: Found = Found { face: 0, glyph: 0, there: true, instead: false }
+/// A font as one glyph after the other asks for it. `there` when it is the family asked for, and not another in its place. Its names are
+/// read when the first one is asked for, and stay.
+@derive(Copy) struct Face { face: win.Strong<win.IDWriteFontFace>, there: bool, names: host.win.code.kept.Kept<fn(Map<str, u16>) -> ()> }
+const FACES: win.Fixed<win.Table<Face>> = win.fixed("host.win.draw.glyph.faces")
 
-const POST: u32 = 0x74736F70 // `post`, the first letter lowest
-const CFF: u32 = 0x20464643  // `CFF `
-
-/// One glyph of a family with its origin at `at`.
-pub fn draw(dc: win.ID2D1DeviceContext, family: str, name: str, size: f32, at: win.D2D1_POINT_2F, ink: win.D2D1_COLOR_F) needs { host.win.All, std.Unsafe } {
+/// Draws one glyph of a family with its origin at `at`.
+pub fn draw(dc: win.ID2D1DeviceContext, family: str, name: str, size: f32, at: host.win.draw.matrix.Point, ink: host.win.draw.gradient.Rgba) needs { host.win.All, std.Unsafe } {
     if family.is_empty() || name.is_empty() || !(size > 0.0) || ink.a <= 0.0 { return }
-    let from: u64 = 0
-    let called = host.C.VeinFontFamily(host.of(family), false, size, mut from).rest()
-    let fonts: win.Own<win.IDWriteFontCollection> = win.owned(from)
-    defer fonts.release()
-    let key = "$family\n$called"
-    let f = faces().edit({ mut all => found(mut all, key, called, fonts.it(), family, name) })
-    if f.instead { instead(dc, family, name, size, at, ink); return }
-    if f.glyph == 0 {
-        if f.face != 0 && !f.there { host.not_yet("the glyphs of $family, which is not in Windows: put the font in the app's folder `fonts`") }
+    let (k, f) = face(family, size)
+    if f.face.empty() { return }
+    let glyph: u16 = 0
+    if host.win.draw.glyph_names.character(name) is .Some(c) {
+        let found = [0u16]
+        let _ = f.face.get().GetGlyphIndicesW([c], 1, mut found)
+        glyph = found[0]
+        // The system's, for a character the family lacks.
+        if glyph == 0 { plainly(dc, family, name, size, at, ink); return }
+    } else {
+        if f.names.empty() {
+            f.names = host.win.code.kept.of(names_of(f.face.get()))
+            FACES.edit({ mut all => all.set(k, f) })
+        }
+        glyph = f.names.read({ all => all.lookup(name) ?? 0u16 })
+    }
+    if glyph == 0 {
+        if !f.there { host.not_yet("the glyphs of $family, which is not in Windows: put the font in the app's folder `fonts`") }
         return
     }
-    let glyphs = win.cell(f.glyph)
-    defer glyphs.release()
-    let advances = win.cell(0.0f32)
-    defer advances.release()
-    let run = win.DWRITE_GLYPH_RUN { fontFace: win.IDWriteFontFace { raw: f.face }, fontEmSize: size, glyphCount: 1, glyphIndices: glyphs.at(), glyphAdvances: advances.at() }
-    dc.DrawGlyphRun(at, run, host.brush(ink), win.DWRITE_MEASURING_MODE_NATURAL)
+    let (one, advance) = (win.cell(glyph), win.cell(0.0f32))
+    let run = win.DWRITE_GLYPH_RUN { fontFace: f.face.get(), fontEmSize: size, glyphCount: 1, glyphIndices: one.at(), glyphAdvances: advance.at() }
+    dc.DrawGlyphRun(host.win.draw.art.point(at), run, host.win.draw.art.pen(ink), win.DWRITE_MEASURING_MODE_NATURAL)
+    one.release()
+    advance.release()
+}
+fn plainly(dc: win.ID2D1DeviceContext, family: str, name: str, size: f32, at: host.win.draw.matrix.Point, ink: host.win.draw.gradient.Rgba) needs { host.win.All, std.Unsafe } {
+    let base: f32 = 0.0
+    let layout: win.Own<win.IDWriteTextLayout> = win.owned(host.C.VeinArtWords(host.of(name), host.of(family), size, 400, false, 10000.0, mut base).raw)
+    if !layout.empty() {
+        dc.DrawTextLayout(win.D2D1_POINT_2F { x: at.x, y: at.y - base }, layout.it(), host.win.draw.art.pen(ink), win.D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT)
+    }
+    layout.release()
 }
 
-fn faces() -> host.win.code.kept.Kept<fn(Vec<Face>) -> ()> needs { host.win.All, std.Unsafe } {
-    let all = FACES.get().all
-    if !all.empty() { return all }
-    let made = host.win.code.kept.of(Vec.new<Face>())
-    FACES.set(Faces { all: made })
-    made
+/// The font for a family, and where it is kept. One that was not found is looked for again: the app may bring it later.
+fn face(family: str, size: f32) -> (u64, Face) needs { host.win.All, std.Unsafe } {
+    let raw: u64 = 0
+    let name = host.C.VeinFontFamily(host.of(family), false, size, mut raw).rest()
+    let fonts: win.Own<win.IDWriteFontCollection> = win.owned(raw)
+    defer fonts.release()
+    let k = win.key("$family|$name")
+    if FACES.get().get(k) is .Some(f) { if !f.face.empty() { return (k, f) } }
+    if fonts.empty() { let _ = host.gfx().dwrite.GetSystemFontCollection(mut fonts, 0) }
+    let made = opened(fonts.it(), name)
+    defer made.release()
+    let f = Face { face: win.strong(made.it()), there: win.CompareStringOrdinal(win.w(name), -1, win.w(family), -1, 1) == win.CSTR_EQUAL.to_i32(), names: host.win.code.kept.none() }
+    FACES.edit({ mut all => all.set(k, f) })
+    (k, f)
 }
-
-/// The face of `family`, found as `called` in `fonts` (none for the system's), and the glyph in it. A face that is not found is
-/// looked for again the next time.
-fn found(mut all: Vec<Face>, key: str, called: str, fonts: win.IDWriteFontCollection, family: str, name: str) -> Found needs { host.win.All, std.Unsafe } {
-    let i: u64 = 0
-    while i < all.len() && all[i].key != key { i += 1 }
-    if i == all.len() { all.push(Face { key: key.clone(), face: 0, there: false, read: false, names: Map.new() }) }
-    if all[i].face == 0 {
-        all[i].face = face_of(called, fonts)
-        all[i].there = win.CompareStringOrdinal(win.w(called), -1, win.w(family), -1, 1) == win.CSTR_EQUAL.to_i32()
-    }
-    let face = win.IDWriteFontFace { raw: all[i].face }
-    if face.raw == 0 { return NOT_FOUND }
-    let f = Found { face: face.raw, glyph: 0, there: all[i].there, instead: false }
-    if host.win.draw.glyph_names.character(name) is .Some(c) {
-        let glyphs = Vec.filled(1, 0u16)
-        let _ = face.GetGlyphIndicesW([c], 1, mut glyphs)
-        // The system's fonts, for a character the family lacks.
-        if glyphs[0] == 0 { return Found { instead: true, ..f } }
-        return Found { glyph: glyphs[0], ..f }
-    }
-    if !all[i].read {
-        all[i].read = true
-        let names: Map<str, u16> = Map.new()
-        host.win.draw.glyph_names.of_post(table(face, POST), mut names)
-        if names.len() == 0 { host.win.draw.glyph_names.of_cff(table(face, CFF), face.GetGlyphCount().to_u32(), mut names) }
-        all[i].names = names
-    }
-    Found { glyph: all[i].names.lookup(name) ?? 0, ..f }
-}
-
-/// The normal face of a family, to be let go of; 0 for none.
-fn face_of(called: str, fonts: win.IDWriteFontCollection) -> u64 needs { host.win.All, std.Unsafe } {
-    let system = win.none<win.IDWriteFontCollection>()
-    if fonts.raw == 0 { let _ = host.gfx().dwrite.GetSystemFontCollection(mut system, 0) }
-    defer system.release()
-    let all = if fonts.raw == 0 { system.it() } else { fonts }
-    let (index, has) = (0u32, 0i32)
-    if all.FindFamilyName(win.w(called), mut index, mut has) < 0 || has == 0 { return 0 }
-    let family = win.none<win.IDWriteFontFamily>()
-    let hr = all.GetFontFamily(index, mut family)
-    defer family.release()
-    if hr < 0 { return 0 }
-    let font = win.none<win.IDWriteFont>()
-    let matched = family.it().GetFirstMatchingFont(win.DWRITE_FONT_WEIGHT_NORMAL, win.DWRITE_FONT_STRETCH_NORMAL, win.DWRITE_FONT_STYLE_NORMAL, mut font)
-    defer font.release()
-    if matched < 0 { return 0 }
+fn opened(fonts: win.IDWriteFontCollection, name: str) -> win.Own<win.IDWriteFontFace> needs { host.win.All, std.Unsafe } {
     let face = win.none<win.IDWriteFontFace>()
-    if font.it().CreateFontFace(mut face) < 0 { face.release(); return 0 }
-    face.give()
+    let (at, there): (u32, i32) = (0, 0)
+    if fonts.FindFamilyName(win.w(name), mut at, mut there) < 0 || there == 0 { return face }
+    let family = win.none<win.IDWriteFontFamily>()
+    let font = win.none<win.IDWriteFont>()
+    if fonts.GetFontFamily(at, mut family) >= 0 && family.it().GetFirstMatchingFont(win.DWRITE_FONT_WEIGHT_NORMAL, win.DWRITE_FONT_STRETCH_NORMAL, win.DWRITE_FONT_STYLE_NORMAL, mut font) >= 0 {
+        let _ = font.it().CreateFontFace(mut face)
+    }
+    font.release()
+    family.release()
+    face
 }
 
-/// A table of a font, empty where it has none.
+/// `post` and `CFF ` as a table's tag, the first letter in the low byte.
+const POST: u32 = 0x74736F70
+const CFF: u32 = 0x20464643
+fn names_of(face: win.IDWriteFontFace) -> Map<str, u16> needs { host.win.All, std.Unsafe } {
+    let names: Map<str, u16> = Map.new()
+    host.win.draw.glyph_names.of_post(table(face, POST)[..], mut names)
+    if names.len() == 0 { host.win.draw.glyph_names.of_cff(table(face, CFF)[..], face.GetGlyphCount().to_u32(), mut names) }
+    names
+}
 fn table(face: win.IDWriteFontFace, tag: u32) -> Vec<u8> needs { host.win.All, std.Unsafe } {
-    let (bits, size, held, has) = (0u64, 0u32, 0u64, 0i32)
+    let (bits, size, held, has): (u64, u32, u64, i32) = (0, 0, 0, 0)
     if face.TryGetFontTable(tag, mut bits, mut size, mut held, mut has) < 0 || has == 0 { return Vec.new() }
     let all = win.bytes_at(bits, size.to_u64())
     face.ReleaseFontTable(held)
     all
-}
-
-/// The character in the system's fonts, its baseline at `at`.
-fn instead(dc: win.ID2D1DeviceContext, family: str, name: str, size: f32, at: win.D2D1_POINT_2F, ink: win.D2D1_COLOR_F) needs { host.win.All, std.Unsafe } {
-    let base: f32 = 0.0
-    let l = host.C.VeinArtSayIn(host.of(family), host.of(name), size, mut base)
-    if l.raw == 0 { return }
-    dc.DrawTextLayout(win.D2D1_POINT_2F { x: at.x, y: at.y - base }, l, host.brush(ink), win.D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT)
-    win.let_loose(l.raw)
-}
-
-// ---- For canvas.cpp: draw.h
-
-fn text_at(at: u64, n: u64) -> str needs { host.win.All, std.Unsafe } { if at == 0 || n == 0 { "" } else { std.text.from_utf8_lossy(win.bytes_at(at, n)[..]) } }
-@export("VeinArtGlyph") pub fn c_glyph(dc: u64, family: u64, family_length: u64, name: u64, name_length: u64, size: f32, x: f32, y: f32, move ink: win.D2D1_COLOR_F) {
-    provide { std.Unsafe } { provide { host.win.All } {
-        draw(win.ID2D1DeviceContext { raw: dc }, text_at(family, family_length), text_at(name, name_length), size, win.D2D1_POINT_2F { x, y }, ink)
-    } }
 }
