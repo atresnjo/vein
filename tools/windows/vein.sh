@@ -151,6 +151,8 @@ build_windows() {
   seen=""; uses "$app"
   texts
   objs="build/host-windows-$arch"
+  # `vein dev` is a part of the host that --dev names: host/win/core/use/dev.blood, dev_*.blood and dev.cpp.
+  [ -z "$mode" ] || USES="$USES dev"
   kept="$objs/blood$(printf %s "$USES" | tr -s ' ' '\n' | sort | sed '/./s/^/-/' | tr -d '\n')"; mkdir -p "$kept"
   windows_host & host_job=$!
   windows_code || exit 1
@@ -158,13 +160,12 @@ build_windows() {
   # As on the other systems: the host's files, the parts an app names in USES, and the app's own in native/win.
   # The names and lines for the .pdb change nothing in the program.
   flags="$windows_flags -std=c++20 -O2 -gcodeview -gline-tables-only -fdebug-compilation-dir=. -Wall -Ihost -Ihost/win"
-  compile "$objs" host "$flags" host/win/*.cpp $(ls host/win/*/*.cpp | grep -v '/core/dev\.cpp$')
+  compile "$objs" host "$flags" host/win/*.cpp host/win/*/*.cpp
   parts=""; for u in $USES; do parts="$parts host/win/*/use/$u.cpp host/win/*/use/${u}_*.cpp"; done
   compile "$out/use" host "$flags" $parts
   compile "$out/native" "apps/$app" "$flags" "apps/$app"/native/win/*.cpp
   wait $host_job || die "the host's Blood did not compile"
   lists="$objs/list $out/use/list $out/native/list $kept/obj/list"
-  if [ -n "$mode" ]; then compile "$out/live-host" host "$flags" host/win/core/dev.cpp; lists="$lists $out/live-host/list"; fi
   all=$(cat $lists)
 
   windows_resources

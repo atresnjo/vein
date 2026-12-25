@@ -49,29 +49,12 @@ class Window;
 
 // ---- The app
 
-/// Who the app is, from the resource `VEIN` the build puts in its program: a line `KEY=VALUE` each. Without it the
-/// program's name, and `vein.NAME` as the id.
-struct App {
-    std::string id, name, version, build;
-    std::vector<std::string> schemes, languages; // of its links; of its own texts
-    std::vector<std::string> files; // the types of files it opens, as extensions or by Apple's names
-    float width = 1000, height = 680, minWidth = 480, minHeight = 360; // its first window, in points
-};
-const App &app();
-/// Where the app keeps its own files (`VEIN_DATA`, else %LOCALAPPDATA%\\ID), what it may lose, and what came with it.
+/// Where the app keeps its own files: `VEIN_DATA`, else %LOCALAPPDATA%\\ID.
 const std::wstring &dataFolder();
-const std::wstring &cacheFolder();
-const std::wstring &resourceFolder();
-/// A path Blood gives: whole as it is, else among what came with the app.
-std::wstring file(std::string_view path);
 /// Run by `vein run`, which shows what an app logs.
 bool developing();
-/// Runs once on the UI thread, before the first window. When one answers false, the app ends at once.
-void atLaunch(std::function<bool()> fn);
-/// Runs once on the UI thread, when the app ends.
+/// Runs once on the UI thread, when the app ends. Not from a `VEIN_LOAD`.
 void atEnd(std::function<void()> fn);
-/// Ends the app without asking.
-void quit();
 /// Opens a link, a file or a folder as Explorer would. The error, or 0.
 DWORD openOutside(const std::wstring &what);
 
@@ -559,8 +542,6 @@ Key keyFor(std::string_view chord);
 void actOnFront(uint32_t what);
 /// `Cmds.tell` from the host: false when nobody offers the service.
 bool tell(std::string_view service, std::string_view args = {});
-/// Driven by a script: its windows are off the screen, it opens nothing outside and asks nobody.
-bool scripted();
 /// Moves the focus to the next stop of Tab after (before) `from`.
 void focusNext(Node *from, bool forward);
 /// Where on the screen the pointer is: the finger or pen that pressed last, or the mouse once that moved.
@@ -618,8 +599,16 @@ bool scrollBy(Node *n, Point by);
 
 // ---- Registering: call these from a `VEIN_LOAD { ... }` block in your own file
 
-struct Loader { explicit Loader(void (*f)()) { f(); } };
-/// Runs before `main`; registries only, no windows or devices yet. One per file.
+/// Those of all files, in no order.
+struct Loader {
+    explicit Loader(void (*f)()) : load(f) { *last = this; last = &next; }
+    static void run() { for (Loader *l = first; l; l = l->next) l->load(); }
+    void (*load)();
+    Loader *next = nullptr;
+    static inline Loader *first = nullptr, **last = &first;
+};
+/// Runs at the start, when the host's Blood is there, before the `load` of any file in Blood; registries only, no windows or
+/// devices yet. One per file.
 #define VEIN_LOAD static void veinLoad(); static ::vein::Loader veinLoader(veinLoad); static void veinLoad()
 
 /// Facets: `bytes.has()` is false when the node lost it. Called before the node's first frame. One handler per id.
@@ -753,15 +742,11 @@ Hooks &hooks();
 void post(std::function<void()> fn);
 /// Milliseconds on a clock that only goes forward.
 double now();
-/// Timers on the UI thread; `cancel` before the thing they touch goes.
+/// A timer on the UI thread, once.
 using Timer = uint64_t;
 Timer after(uint32_t ms, std::function<void()> fn);
-Timer every(uint32_t ms, std::function<void()> fn);
-void cancel(Timer t);
-/// Calls `tick` before each composition with `now()` until it answers false or is cancelled.
+/// What is called before each composition, by a number: `host.frames` in Blood.
 using Ticket = uint64_t;
-Ticket frames(std::function<bool(double ms)> tick);
-void stopFrames(Ticket t);
 
 // ---- The environment
 
