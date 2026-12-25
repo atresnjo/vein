@@ -93,13 +93,14 @@ sub finish_clang { bad('clang refused what is above'); finish() }
 sub read_dump {
   open my $h, '-|', "$cc -w -fsyntax-only -fno-color-diagnostics -Ihost -Ihost/win -Xclang -ast-dump $_[0]" or die;
   my @st = ([0, { kind => 'top' }]);
-  my ($file, $line, $const, $field) = ('', 0);
+  my ($file, $line, $const, $field) = ('', 0); my @filled;
   while (<$h>) {
     # Most lines are of kinds that do not matter here, but may tell the file and the line of what comes after.
-    next unless /(?:Decl|Attr|Stmt) 0x|line:|\/|value: Int|^[| `-]+(?:DefinitionData|public|private|protected) /;
+    next unless /(?:Decl|Attr|Stmt) 0x|line:|\/|value: Int|^[| `-]+(?:DefinitionData|TemplateArgument|public|private|protected) /;
     if (/^([| `-]+)DefinitionData (.*)/) { my $d = length($1) / 2; for (@st) { $_->[1]{pod} = 1 if $_->[0] == $d - 1 && $_->[1]{kind} eq "rec" && $2 =~ /\bpod\b/ } next }
     if (/value: Int (-?\d+)/) { if ($const) { $T->{neg}{$const->{enum}} = 1 if $1 < 0; $const->{value} //= $1 } elsif ($field) { $field->{bits} //= $1; $field = undef } next }
-    if (/^([| `-]+)(?:public|private|protected) '(?:struct |class )?(.+?)'/) {
+    if (/^([| `-]+)TemplateArgument (?:type|integral) '(.*?)'(?::'(.*)')?$/) { push @{$st[-1][1]{args}}, $3 // $2 if $st[-1][0] == length($1) / 2 - 1 && $st[-1][1]{args}; next }
+    if (/^([| `-]+)(?:public|private|protected) (?=.*<)'.*?':'(.*)'$/ || /^([| `-]+)(?:public|private|protected) '(?:struct |class )?(.+?)'/) {
       my $d = length($1) / 2; pop @st while $st[-1][0] >= $d;
       push @{$st[-1][1]{bases}}, $2 if $st[-1][0] == $d - 1 && $st[-1][1]{kind} eq 'rec';
       next;
@@ -130,8 +131,15 @@ sub read_dump {
     if ($kind eq 'NamespaceDecl' || $kind eq 'LinkageSpecDecl') {
       $n = { kind => 'top', c => $kind eq 'LinkageSpecDecl' && $rest =~ /\bC$/ ? 1 : $up->{c}, ns => $up->{ns} };
       if ($kind eq 'NamespaceDecl') { $rest =~ /(\w+)(?: inline| nested)*$/ and $n->{ns} = ($up->{ns} // '') . "$1::" }
-    } elsif ($kind eq 'CXXRecordDecl') {
-      next if $rest =~ /^implicit /;
+    } elsif ($kind eq 'ClassTemplateDecl') { $n = { kind => 'template', ns => $up->{ns} } if $file =~ m{/winrt/};
+    } elsif ($kind eq 'CXXRecordDecl' || $kind eq 'ClassTemplateSpecializationDecl') {
+      next if $rest =~ /^implicit / || $up->{kind} eq 'template' && $kind eq 'CXXRecordDecl';
+      # WinRT's, as `IAsyncOperation<StorageFile*>`: a template that the headers fill in.
+      if ($kind ne 'CXXRecordDecl') {
+        next unless $file =~ m{/winrt/} && $rest =~ /\bstruct (I[A-Z]\w+) definition/;
+        push @filled, $n = { kind => 'rec', is => 'struct', name => $1, args => [], td => {}, fields => [], methods => [], bases => [], def => 1, file => $file, ns => $up->{ns}, id => $id };
+        push @st, [$d, $n]; next;
+      }
       $rest =~ /\b(struct|class|union)(?: (\w+))?( definition)?$/ or next;
       my ($k, $name, $def) = ($1, $2, $3);
       if (defined $name && $name eq 'definition') { $name = undef; $def = 1 }
@@ -154,6 +162,7 @@ sub read_dump {
     } elsif ($kind eq 'CXXMethodDecl' || $kind eq 'CXXDestructorDecl') {
       next unless $up->{kind} eq 'rec' && $rest =~ /^(?:(?:implicit|constexpr|used|referenced) )*(~?\w+) '(.*?)'(?::'.*?')?(.*)$/;
       my ($name, $type, $more) = ($1, $2, $3);
+      $type =~ s/\b(\w+)\b/$up->{td}{$1} \/\/ $1/ge if $up->{td};
       $n = { kind => "fun", name => $name, type => $type, params => [], virtual => $more =~ m{\bvirtual\b} ? 1 : 0, of => $up };
       push @{$up->{methods}}, $n;
     } elsif ($kind eq 'FunctionDecl') {
@@ -162,14 +171,17 @@ sub read_dump {
       push @{$T->{fun}{$1}}, $n;
     } elsif ($kind eq 'ParmVarDecl' && $up->{kind} eq 'fun') {
       $rest =~ /^(?:(?:used|referenced|invalid) )*(?:(\w+) )?'(.*?)'(?::'(.*?)')?/ or next;
-      $n = { kind => 'param', name => $1, type => $2, at => !$nc || !$bf || $bf eq $file ? [$bf, $bl, $bc] : [$file, $line, $nc, 1] };
+      my ($name, $type) = ($1, $2); my $td = $up->{of} ? $up->{of}{td} : undef;
+      $type =~ s/\b(\w+)\b/$td->{$1} \/\/ $1/ge if $td;
+      $n = { kind => 'param', name => $name, type => $type, at => !$nc || !$bf || $bf eq $file ? [$bf, $bl, $bc] : [$file, $line, $nc, 1] };
       push @{$up->{params}}, $n;
     } elsif ($kind eq 'EnumDecl') {
       $rest =~ /^(?:referenced )?(?:(class|struct) )?(?:(\w+) ?)?(?:'(.*?)')?/ or next;
       $n = { kind => 'enum', name => $2 // "at $file:$line", under => $3, consts => [], file => $file, scoped => $1, ns => $up->{ns} };
       $up->{unnamed} = defined $2 ? undef : $n;
       my $old = $T->{enum}{$n->{name}};
-      $T->{enum}{$n->{name}} = $n unless $old && @{$old->{consts}};
+      $T->{enum}{$n->{name}} = $n unless $old && @{$old->{consts}} && length($old->{ns} // '') <= length($n->{ns} // '');
+      $old = $T->{enum}{"$n->{ns}$n->{name}"} if $n->{ns}; $T->{enum}{"$n->{ns}$n->{name}"} = $n if $n->{ns} && !($old && @{$old->{consts}});
     } elsif ($kind eq 'EnumConstantDecl' && $up->{kind} eq 'enum') {
       $rest =~ /^(?:referenced )?(\w+) / or next;
       $n = $const = { kind => 'const', name => $1, enum => $up->{name}, scoped => $up->{scoped}, ns => $up->{ns} };
@@ -177,8 +189,9 @@ sub read_dump {
       $T->{econst}{$1} //= $n unless $up->{scoped};
     } elsif ($kind eq 'TypedefDecl' || $kind eq 'TypeAliasDecl') {
       $rest =~ /^(?:(?:implicit|referenced) )*(\w+) '(.*?)'(?::'(.*)')?$/ or next;
-      my ($name, $to) = ($1, $2);
-      next if $up->{kind} eq 'rec';
+      my ($name, $to) = ($1, $2); my $all = $3;
+      if ($up->{kind} eq 'rec') { $up->{td}{$name} = $all // $to if $up->{td}; next }
+      $to = $all if $all && $to =~ /</;
       # `typedef struct { … } X`: the struct before it, or the enum, is called X.
       if ($to =~ m{(?:^|[\s:])\Q$name\E$}) {
         my $r = $up->{unnamed};
@@ -195,7 +208,34 @@ sub read_dump {
     push @st, [$d, $n] if $n;
   }
   close $h or finish_clang();
+  # A name that Windows has twice is with WinRT's the longer one: `SpeechRecognition_ISpeechRecognizer`.
+  for my $all ($T->{rec}, $T->{enum}) {
+    for my $full (sort grep { /^ABI::[\w:]+$/ } keys %$all) {
+      my $n = $all->{$full}; my $other = $all->{$n->{name}};
+      next if $n->{cpp} || !$other || $other == $n;
+      for my $x ($n, ($other->{ns} // '') =~ /^ABI::/ ? $other : ()) { $x->{cpp} = "$x->{ns}$x->{name}"; $x->{ns} =~ /(\w+)::$/; $all->{"$1_$x->{name}"} = $x; delete $all->{$x->{name}} if $x == $other; $x->{name} = "$1_$x->{name}" }
+    }
+  }
+  for my $n (@filled) {
+    my $full = "$n->{name}<" . join(',', @{$n->{args}}) . '>';
+    $n->{cpp} = "$n->{ns}$full"; $n->{name} = short($full); $T->{rec}{filled($full)} = $T->{rec}{$n->{name}} = $n;
+  }
 }
+# The one spelling of a filled template, and its name in Blood: `IAsyncOperation_StorageFile`.
+my %filled;
+sub filled { my $s = shift; $filled{$s} //= unnamed($s) =~ s{\s+}{}gr =~ s{^(?:\w+::)+(?=\w+<)}{}r =~ s{,true>}{>}gr }
+sub unnamed { # without typedefs
+  my $s = shift =~ s{\b(?:enum|struct|class) }{}gr;
+  $s =~ s{\b(?:\w+::)*(\w+)\b(?!::)}{my ($all, $n) = ($&, $1); my $to = $T->{td}{$n}; defined $to && $to !~ m(\b\Q$n\E\b) ? unnamed($to) : $all}ge; $s
+}
+my %simple = (unsignedint => 'UINT32', int => 'INT32', unsignedshort => 'UINT16', short => 'INT16', unsignedlonglong => 'UINT64', longlong => 'INT64', unsignedchar => 'BYTE', bool => 'boolean', HSTRING__ => 'HSTRING', _GUID => 'GUID');
+sub short {
+  my $s = filled(shift); $s =~ s/[*&]+$//; $s =~ /^(\w+)<(.*)>$/ or return $simple{$s} // ($T->{rec}{$s} // $T->{enum}{$s} // {})->{name} // $s =~ s/.*:://r;
+  my ($n, $in, $deep, @a) = ($1, $2, 0, '');
+  for my $c (split //, $in) { $deep++ if $c eq '<'; $deep-- if $c eq '>'; if ($c eq ',' && !$deep) { push @a, '' } else { $a[-1] .= $c } }
+  $n eq 'AggregateType' ? short($a[0]) : join '_', $n, map { short($_) } @a
+}
+sub base { my $b = shift; $T->{rec}{$b =~ /</ ? filled($b) : $b} // $T->{rec}{$b =~ s/.*:://r} }
 
 # What the header has before a parameter: `_In_opt_`, `/* [out] */`. Clang does not keep it.
 my %lines;
@@ -235,7 +275,7 @@ my %num = (void => 'void', bool => 'bool', char => 'u8', 'signed char' => 'i8', 
   __int64 => 'i64', 'unsigned __int64' => 'u64', float => 'f32', double => 'f64', uint64_t => 'u64', size_t => 'u64', __size_t => 'u64');
 my %size = (bool => 1, u8 => 1, i8 => 1, u16 => 2, i16 => 2, u32 => 4, i32 => 4, f32 => 4, u64 => 8, i64 => 8, f64 => 8);
 
-sub polymorphic { my $r = shift; return $r->{poly} if exists $r->{poly}; $r->{poly} = 0; $r->{poly} = (grep { $_->{virtual} } @{$r->{methods}}) || (grep { my $b = $T->{rec}{$_ =~ s/.*:://r}; $b && polymorphic($b) } @{$r->{bases}}) ? 1 : 0 }
+sub polymorphic { my $r = shift; return $r->{poly} if exists $r->{poly}; $r->{poly} = 0; $r->{poly} = (grep { $_->{virtual} } @{$r->{methods}}) || (grep { my $b = base($_); $b && polymorphic($b) } @{$r->{bases}}) ? 1 : 0 }
 sub ty {
   my ($s, $first) = @_;
   $s =~ s/__attribute__\(\(.*?\)\)|\b(?:volatile|__unaligned|__restrict|noexcept)\b//g;
@@ -250,14 +290,15 @@ sub ty {
   }
   $s =~ s/\bconst\b//g; $s =~ s/^\s*(?:struct|union|enum|class)\s+//; $s =~ s/^\s+|\s+$//g;
   return { k => 'num', b => $num{$s} } if $num{$s};
+  if ($s =~ /</) { my $r = base($s); return $r ? { k => 'iface', name => $r->{name}, rec => $r } : { k => 'opaque', name => $s } }
   my $full = $s; $s =~ s/.*:://;
   my $name = $first // $s;
   my $r = $T->{rec}{$full} // $T->{rec}{"vein::$full"} // $T->{rec}{$s};
   if ($r && ($r->{def} || ($T->{td}{$s} // $s) =~ m{^(?:struct |union |class )?\Q$s\E$})) { return { k => $r->{def} ? polymorphic($r) ? 'iface' : 'struct' : 'opaque', name => $r->{name}, rec => $r } }
-  if (my $e = $T->{enum}{$s}) {
+  if (my $e = $T->{enum}{$full} // $T->{enum}{$s}) {
     my $u = $e->{under} ? ty($e->{under})->{b} : 'i32';
     $u = 'u32' if $u eq 'i32' && !$T->{neg}{$s};
-    return { k => 'num', b => $u, enum => $s };
+    return { k => 'num', b => $u, enum => $e->{name} };
   }
   if (my $d = $T->{td}{$s}) {
     return { k => "opaque", name => $s } if $d =~ m{(?:^|::|\s)\Q$s\E(?:<.*)?$};
@@ -392,6 +433,14 @@ sub host_plan {
 
 # How a call is made: for each parameter the type in the wrapper (`w`), in the op (`o`), and what is passed (`a`).
 my %told;
+# What WinRT's methods write to is not marked in the headers, but is always the same: a pointer is for what comes out, and
+# after `UINT32 fooLength` it is an array, which only methods that get or read fill.
+sub by_custom {
+  my ($p, $i, $what) = @_; my $t = $p->[$i]{t}; my $n = $p->[$i]{name} // '';
+  return { none => 1 } if $t->{k} ne 'ptr' || $t->{to}{k} eq 'iface' || $t->{const};
+  return { out => 1 } unless $i && $p->[$i - 1]{t}{k} eq 'num' && (($p->[$i - 1]{name} // '') eq "${n}Length" || $n eq 'value' && $p->[$i - 1]{name} =~ /^(?:capacity|count)$/);
+  $t->{to}{k} ne 'num' ? { none => 1 } : $what =~ /\.(?:Get|Read)/ ? { many => 1, out => 1 } : { many => 1, in => 1 }
+}
 sub plan {
   my ($what, $type, $params, $com) = @_;
   return host_plan($what, $type, $params) if $pass eq 'host';
@@ -407,17 +456,20 @@ sub plan {
     push @iid, $i if $t->{k} eq 'ptr' && is_guid($t->{to}) && ($p[$i]{name} // '') =~ /iid/i;
     push @void, $i if $t->{k} eq 'ptr' && $t->{to}{k} eq 'ptr' && ($t->{to}{to}{b} // '') eq 'void' || $t->{k} eq 'ptr' && @iid && $iid[-1] == $i - 1 && $t->{to}{k} eq 'ptr' && $t->{to}{to}{k} eq 'iface' && bt($t->{to}{to}) =~ /IUnknown$/;
   }
+  my $new = $what =~ /^(\w+)\./ && $T->{rec}{$1} && winrt($T->{rec}{$1});
   my ($iid, $void) = @iid && @void ? ($iid[-1], $void[-1]) : (-1, -1);
   my %used;
   for my $i (0 .. $#p) {
     my ($q, $t) = ($p[$i], $p[$i]{t});
     my $n = nm($q->{name} // 'a' . $i); $n .= '_' while $used{$n}++;
-    my $m = $q->{at} ? meaning($q) : { none => 1 };
+    my $m = $new ? by_custom(\@p, $i, $what) : $q->{at} ? meaning($q) : { none => 1 };
     my $e = { n => $n, t => $t, m => $m };
     my ($w, $o, $a);
     if ($address{"$what.$n"}) { $told{"$what.$n"} = 1 }
     elsif ($i == $iid) { $c->{generic} = 1; push @{$c->{pre}}, "let .Some($n) = I.lineage(0) else { return FAILED }"; ($o, $a) = ("${P}GUID", $n) }
     elsif ($i == $void) { ($w, $o, $a) = ("mut $n: ${P}Own<I>", 'mut u64', 'mut raw'); push @{$c->{pre}}, 'let raw: u64 = 0'; push @{$c->{post}}, "$n.put(raw)" }
+    elsif ($com && ($t->{b} // '') eq 'HSTRING') { ($w, $o, $a) = ("$n: str", 'u64', "text$i.raw"); push @{$c->{pre}}, "let text$i = hstring($n)"; push @{$c->{post}}, "drop_hstring(text$i)" }
+    elsif ($com && $t->{k} eq 'ptr' && ($t->{to}{b} // '') eq 'HSTRING' && $m->{out} && !$m->{many}) { ($w, $o, $a) = ("mut $n: str", 'mut HSTRING', "mut text$i"); push @{$c->{pre}}, "let text$i = HSTRING { raw: 0 }"; push @{$c->{post}}, "$n = text_taken(text$i)" }
     elsif ($t->{k} eq 'struct') { whole($t, $what); my $b = bt($t); ($w, $o, $a) = ("$n: $b", "move $b", "move $n") }
     elsif ($t->{k} eq 'ptr') {
       my $to = $t->{to}; my $k = $to->{k};
@@ -431,7 +483,7 @@ sub plan {
       }
       elsif ($k eq 'ptr' && $to->{to}{k} eq 'iface' && $m->{many} && !$m->{out} && !$m->{opt}) { my $b = bt($to->{to}); ($w, $o, $a) = ("$n: [$b]", "\@ptr [$b]", $n) }
       elsif ($k eq 'ptr' && $m->{out} && !$m->{opt} && !$m->{many}) { ($w, $o, $a) = ("mut $n: u64", 'mut u64', "mut $n") }
-      elsif (is_text($to) && ($in || $m->{in} && !$m->{out}) && !($m->{many} && !$m->{ended} && !$m->{opt})) { ($w, $o, $a) = ("$n: ${P}Wide", 'u64', "$n.at()") }
+      elsif (is_text($to) && ($in || $m->{in} && !$m->{out}) && !($m->{many} && !$m->{ended} && !$m->{opt})) { ($w, $o, $a) = ("$n: ${P}Wide", 'u64', "$n.lent_at()") }
       elsif ($k eq 'num' && $to->{b} eq 'u8' && $in && ($t->{td} // '') =~ /STR$/ && !$m->{opt} && !$m->{many}) { ($w, $o, $a) = ("$n: std.ffi.CStr", 'std.ffi.CStr', $n) }
       elsif ($flat && $k ne 'iface' && $m->{opt} && $m->{many} && !$m->{out} && !($m->{bytes} && $k ne 'num')) { my $b = bt($to); ($w, $o, $a) = ("$n: Option<[$b]>", "\@ptr Option<[$b]>", $n) }
       elsif (!$flat || $m->{opt} || $m->{none} && !$t->{ref} || $m->{unique} && $k ne 'struct') {}
@@ -449,6 +501,7 @@ sub plan {
     @$e{qw(w o a)} = ($w, $o, $a);
     push @{$c->{p}}, $e;
   }
+  handle('HSTRING') if grep { /text\d/ } @{$c->{pre}};
   my $r = ty($ret);
   $c->{r} = $r;
   whole($r, $what);
@@ -517,8 +570,10 @@ sub function {
 
 # ---- Interfaces
 
-sub chain { my $r = shift; my @c; while ($r) { unshift @c, $r; my $b = $r->{bases}[0]; $r = $b ? $T->{rec}{$b =~ s/.*:://r} : undef } @c }
+sub chain { my $r = shift; my @c; while ($r) { unshift @c, $r; my $b = $r->{bases}[0]; $r = $b ? base($b) : undef } @c }
 sub args_of { my $t = shift; my ($r, @a) = fn_type($t); my $s = join ',', @a; $s =~ s/\b(?:struct|enum|class|union) |\w+:://g; $s =~ s/\s+//g; $s }
+# WinRT's interfaces have no two methods with one name.
+sub winrt { my $r = shift; ($r->{file} // '') =~ m{/winrt/(?i:windows\.)} }
 sub named_methods { # of an interface with those it inherits: each has its name in Blood
   my $r = shift;
   return $r->{named} if $r->{named};
@@ -527,7 +582,7 @@ sub named_methods { # of an interface with those it inherits: each has its name 
     next if $b->{name} eq 'IUnknown';
     for my $m (@{$b->{methods}}) {
       next unless $m->{virtual};
-      my $key = "$m->{name}(" . args_of($m->{type});
+      my $key = "$m->{name}(" . (winrt($b) ? '' : args_of($m->{type}));
       next if grep { $_->{key} eq $key } @m;
       my $k = ++$n{$m->{name}};
       my $name = $m->{name} =~ /^~/ ? 'destroy' : $m->{name};
@@ -544,19 +599,21 @@ sub plan_methods {
   }
 }
 my %tables;
+# What of it has a name: not the part a template shares.
+sub lineage { grep { $_->{name} !~ m{_impl(?:_|$)} } chain(shift) }
 sub com { grep { $_->{name} eq 'IUnknown' } chain(shift) }
 sub write_iface {
   my $r = shift; my $n = $r->{name};
   my $P = $pass eq 'host' ? 'win.' : '';
   my $slots = $tables{$n} or do { bad("$n: clang told no table"); return };
   my (@line, $k);
-  if (com($r)) { for my $b (reverse chain($r)) { my $i = $k++ // 0; push @line, "$i => .Some(" . ($b->{name} eq 'IUnknown' ? "${P}IUNKNOWN" : "IID_$b->{name}") . ')'; } push @line, '_ => .None' }
+  if (com($r)) { for my $b (reverse lineage($r)) { my $i = $k++ // 0; push @line, "$i => .Some(" . ($b->{name} eq 'IUnknown' ? "${P}IUNKNOWN" : "IID_$b->{name}") . ')'; } push @line, '_ => .None' }
   my $t = "\@derive(Copy, Eq) \@repr(transparent) pub struct $n { pub raw: u64 }\nimpl win.Interface for $n {\n    fn at(raw: u64) -> $n { $n { raw } }\n    fn address(me: $n) -> u64 { me.raw }\n"
     . "    fn name() -> std.ffi.CStr { c\"$n\" }\n    fn slots() -> u64 { " . @$slots . " }\n    fn lineage(n: u64) -> Option<win.GUID> { " . (@line ? 'match n { ' . join(', ', @line) . ' }' : '.None') . " }\n}\n";
   if ($full{$n} || $made{$n}) {
     my %at; for my $i (0 .. $#$slots) { $at{$slots->[$i]} //= $i }
     for my $x (@{named_methods($r)}) {
-      next if $x->{m}{name} =~ /^~/;
+      next if $x->{m}{name} =~ /^~/ || $x->{of} eq 'IInspectable' && $n ne $x->{of};
       my $c = $x->{plan} or next;
       my $i = $at{$x->{key}}; defined $i or do { bad("$n.$x->{m}{name}: not in the table"); next };
       my $by = $c->{r}{k} eq 'struct'; # what C++ methods return whole goes through an address
@@ -599,7 +656,15 @@ sub write_made {
     my $ret = $x->{out} ? 'u64' : $x->{plan}{ret} || '()';
     $t .= "    fn $x->{as}(t: $n, f: (" . join(', ', $n, $x->{out} // (), @{$x->{in}}) . ") -> $ret) = \"vein_slot_$i\";\n";
   }
-  $text{made}{$n} = "$t}\n";
+  $t .= "}\n";
+  # What hears one of WinRT's events, or that an operation is over: one function and its state.
+  my ($hears) = grep { $_->{m}{name} eq 'Invoke' } @{named_methods($r)};
+  if ($hears && winrt($r) && !grep { $_->{name} eq 'IInspectable' } chain($r)) {
+    my @a = map { "a$_" } 0 .. $#{$hears->{in}};
+    $text{code}{$n} = "    fn $n(f: (" . join(', ', $n, @{$hears->{in}}) . ") -> i32) -> u64 = \"vein_function\";\n";
+    $t .= "\@inline pub fn $n.of<T: std.Copy>(move state: T, f: (" . join(', ', 'T', @{$hears->{in}}) . ") -> ()) -> Own<$n> needs { Rt, Basis, Code, std.Unsafe } { delegate<$n, T>(Code.$n({ " . join(', ', 'me', @a) . " => { f(" . join(', ', 'delegate_state<T>(me.raw)', @a) . "); 0 } }), move state) }\n";
+  }
+  $text{made}{$n} = $t;
 }
 
 # ---- Structs
@@ -614,7 +679,7 @@ sub c_size { # size and alignment in C, by the rules; what clang says is checked
 sub rec_size {
   my ($r, $free) = @_; # `free`: as if it were not packed
   my ($at, $align) = (0, 1); my ($bits, $unit) = (0, 0); my $most = 0;
-  for my $f (map({ { rec => $T->{rec}{s/.*:://r} } } @{$r->{bases}}), @{$r->{fields}}) {
+  for my $f (map({ { rec => base($_) } } @{$r->{bases}}), @{$r->{fields}}) {
     my ($s, $a) = $f->{rec} ? rec_size($f->{rec}, $free) : c_size(ty($f->{type}));
     $a = $r->{pack} if $r->{pack} && !$free && $a > $r->{pack};
     if ($f->{bits}) { if ($unit == $s && $bits + $f->{bits} <= $s * 8) { $bits += $f->{bits}; next } ($unit, $bits) = ($s, $f->{bits}) } else { $unit = 0 }
@@ -634,7 +699,7 @@ sub flat { # the fields that Blood gets, each with its path in C
     if (!$pick) { my $most = 0; for (grep { !$_->{bits} } @f) { my ($s) = $_->{rec} ? rec_size($_->{rec}) : c_size(ty($_->{type})); $s += .5 unless $_->{rec}; ($pick, $most) = ($_, $s) if $s > $most } }
     @f = $pick // ();
   }
-  my @o = map { flat($T->{rec}{s/.*:://r}, $parts, $path) } @{$r->{bases}};
+  my @o = map { flat(base($_), $parts, $path) } @{$r->{bases}};
   for my $f (@f) {
     if ($f->{bits}) { push @o, { bits => ty($f->{type}), names => [] } unless @o && $o[-1]{bits}; push @{$o[-1]{names}}, ($f->{name} // 'none') . " $f->{bits}"; next }
     if ($f->{rec}) { push @o, flat($f->{rec}, $parts, defined $f->{name} ? "$path$f->{name}." : $path); next }
@@ -724,36 +789,37 @@ sub probe {
     my ($n, $c, $t) = @$_;
     if ($t->{k} eq 'num') { push @t, $t->{b} =~ /^f/ ? "extern const double v_$n = (double)($c);\n" : "extern const long long v_$n = (long long)($c);\n" }
     elsif ($t->{k} eq 'handle' || $t->{number}) { push @t, "extern const unsigned long long v_$n = (unsigned long long)($c);\n" }
+    elsif ($n =~ /^RuntimeClass_/) { push @t, "extern const wchar_t *const v_$n = $c;\n" }
     elsif ($t->{k} eq 'ptr') { push @t, 'extern const ' . ($t->{to}{b} eq 'u16' ? 'wchar_t' : 'char') . " v_$n\[] = $c;\n" }
     elsif ($t->{k} eq 'struct') { push @t, "extern const $t->{rec}{name} *const v_$n = &$c;\n" }
     else { bad("$n: a value of a kind that Blood cannot have") }
   }
   for (grep { $_->[0] eq 'struct' } @order) {
     my ($k, $n, $r) = @$_;
-    my $c = ($r->{ns} // "") . ($r->{ns} || $pass eq "host" ? $r->{name} : $n);
+    my $c = $r->{cpp} // ($r->{ns} // "") . ($r->{ns} || $pass eq "host" ? $r->{name} : $n);
     push @t, "extern const unsigned z_$n\[] = { " . join(', ', "sizeof($c)", map { $_->{bits} ? () : "offsetof($c, $_->{path})" } @{$r->{flat}}) . " };\n";
   }
   push @t, "}\n";
-  for my $n (sort keys %iface) { my $r = $iface{$n}; my $c = ($r->{ns} // '') . $n; push @t, "struct T_$n : $c { T_$n(); }; T_$n\::T_$n() {}\n" }
+  for my $n (sort keys %iface) { my $r = $iface{$n}; my $c = $r->{cpp} // ($r->{ns} // '') . $n; push @t, "struct T_$n : $c { T_$n(); }; T_$n\::T_$n() {}\n" }
   put_file("$pass-values.cpp", join '', @t);
   open my $h, '-|', "$cc -w -fno-color-diagnostics -Ihost -Ihost/win $pch -O1 -S -emit-llvm -Xclang -fdump-vtable-layouts -o $out/$pass.ll $out/$pass-values.cpp" or die;
-  my $in;
+  my ($in, $now);
   while (<$h>) {
-    if (/^VFTable for .*'(.+)' \(\d+ entr/) { $in = $1 =~ /^T_(\w+)$/ ? $tables{$1} ? undef : ($tables{$1} = []) : undef; next }
+    if (/^VFTable for .*'(.+)' \(\d+ entr/) { my $n = $1 =~ /^T_(\w+)$/ ? $1 : ''; $in = $n && !$tables{$n} ? $tables{$n} = [] : undef; $now = $in && winrt($iface{$n}); next }
     next unless $in;
     if (/^\s+\d+ \| (.*)/) {
       my $s = $1; next if $s =~ / RTTI$/;
       if ($s =~ /::~/) { push @$in, ('~') x 1; next }
       $s =~ s/ \[.*\]$//; $s =~ s/ const$//;
       $s =~ /::(\w+)(\((?:[^()]++|(?2))*\))$/ or do { push @$in, $s; next };
-      push @$in, "$1(" . args_of("void $2");
+      push @$in, "$1(" . ($now ? '' : args_of("void $2"));
     } elsif (/^\s*$/) { $in = undef }
   }
   close $h or finish_clang();
   for my $n (keys %tables) { my ($d) = grep { $_->{m}{name} =~ /^~/ } @{named_methods($iface{$n})}; $_ eq '~' and $_ = $d->{key} // '~' for @{$tables{$n}} }
   my (%v, %g);
   open $h, '<', "$out/$pass.ll" or die;
-  while (<$h>) { if (/^\@v_(\w+) = .*?constant (.*?)(?:, align \d+)?$/) { $v{$1} = $2 } elsif (/^\@z_(\w+) = .*?constant (.*)/) { my ($n, $s) = ($1, $2); my @o = $s =~ /\bi32 (-?\d+)/g; @o = (0) x $1 if !@o && $s =~ /\[(\d+) x/; $offsets{$n} = \@o } elsif (/^\@(\w+) = .*?constant (%\S+ .*)/) { $g{$1} = $2 } }
+  while (<$h>) { if (/^\@v_(\w+) = .*?constant (.*?)(?:, align \d+)?$/) { $v{$1} = $2 } elsif (/^\@z_(\w+) = .*?constant (.*)/) { my ($n, $s) = ($1, $2); my @o = $s =~ /\bi32 (-?\d+)/g; @o = (0) x $1 if !@o && $s =~ /\[(\d+) x/; $offsets{$n} = \@o } elsif (/^\@(\w+) = .*?constant ((?:%|\[).*)/ || /^\@"\?(\w+)\@\@\S+ = .*?constant (.*)/) { $g{$1} = $2 } }
   close $h;
   for (@values) {
     my ($n, $c, $t) = @$_;
@@ -769,6 +835,7 @@ sub probe {
       next;
     }
     defined $s or do { bad("$n: clang told no value"); next };
+    $s = $g{$n} // '' if $n =~ /^RuntimeClass_/;
     if ($t->{k} eq 'ptr' && !$t->{number}) { $text{constants}{$n} = "pub const $n: str = " . (text_ir($s, $t->{to}{b} eq 'u16') // do { bad("$n: not a text"); next }) . "\n"; next }
     if ($s =~ /^double (.*)/) { my $d = $1; $d = $d =~ /^0x(\w+)/ ? unpack('d>', pack 'H*', $1) : $d + 0; $d = sprintf '%.9g', $d; $d .= '.0' unless $d =~ /[.e]/; $d =~ s/e/.0e/ if $d !~ /\./; $text{constants}{$n} = "pub const $n: f32 = $d\n"; next }
     $s =~ /^i64 (-?\d+)$/ or do { bad("$n: not a constant"); next };
@@ -807,7 +874,7 @@ sub want {
   if (my $c = $T->{econst}{$n}) { value($n, ($c->{ns} // '') . $n, ty($c->{enum}) // { k => 'num', b => $T->{neg}{$c->{enum}} ? 'i32' : 'u32' }, $w->{as}); return }
   if ($v //= $T->{var}{$n}) {
     my $t = ty($v);
-    if ($t->{k} eq 'arr') { $t = { k => 'ptr', to => $t->{of} } }
+    if ($t->{k} eq 'arr') { $t = { k => 'ptr', to => $t->{of}, const => $v =~ m{\bconst\b} } }
     # `MAKEINTRESOURCE(1)` is a number in the clothes of a text.
     $t = { %$t, number => 1 } if $t->{k} eq 'fn' || $t->{k} eq 'ptr' && (!$t->{const} || !is_text($t->{to}) && ($t->{to}{b} // '') ne 'u8');
     struct($t->{rec}) if $t->{k} eq 'struct';
@@ -831,7 +898,9 @@ sub run_pass {
   while ($i < @order) {
     my ($k, $n, $r) = @{$order[$i++]};
     if ($k eq 'struct') { $r->{flat} = [flat($r, $parts{$r->{name}} // [], '')]; for (grep { $_->{t} } @{$r->{flat}}) { bt($_->{t}); callback($_->{t}{fnptr}, $_->{t}{s}) if $_->{t}{fnptr} && $pass eq 'win' } }
-    if ($k eq 'iface') { for my $b (chain($r)) { next if $b->{name} eq 'IUnknown'; next unless com($r); next if !own($b); $b->{uuid} ? ($text{iids}{$b->{name}} = "pub const IID_$b->{name}: " . ($pass eq 'host' ? 'win.' : '') . 'GUID = ' . ($pass eq 'host' ? 'win.' : '') . guid($b->{uuid}) . "\n") : bad("$b->{name} has no GUID in the headers") } }
+    # What a template gives is there whole: it has no name in the list that one would look for.
+    if ($k eq 'iface' && $r->{args}) { $full{$n} = 1; plan_methods($r) }
+    if ($k eq 'iface') { for my $b (lineage($r)) { next if $b->{name} eq 'IUnknown'; next unless com($r); next if !own($b); $b->{uuid} ? ($text{iids}{$b->{name}} = "pub const IID_$b->{name}: " . ($pass eq 'host' ? 'win.' : '') . 'GUID = ' . ($pass eq 'host' ? 'win.' : '') . guid($b->{uuid}) . "\n") : bad("$b->{name} has no GUID in the headers") } }
   }
   finish();
   probe();

@@ -104,7 +104,7 @@ std::vector<float> readNumbers(Reader &r) {
 
 // ---- The effect
 
-/// What the head in hlsl.cpp reads. Places are in pixels.
+/// What the head in hlsl.blood reads. Places are in pixels.
 struct Built {
     float turn[4], move[4], back[4], from[4];
     float w, h, time, scale;
