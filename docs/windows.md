@@ -41,7 +41,7 @@ Windows' emulation, and all its pages open. `bin/vein check gallery --windows` p
 | Exchange | Text with Notepad, files with the Explorer | Edge and Word |
 | Settings | Dark mode, contrast themes, the text size, the scale, while it runs | |
 | Interruptions | Win+Ctrl+Shift+B | Sleep, the lock screen, Remote Desktop |
-| Screen readers | Narrator: controls, menus, tables, trees, both editors | NVDA, Accessibility Insights |
+| Screen readers | Narrator: controls, menus, tables, trees, both editors, the title bar | NVDA, Accessibility Insights |
 | Desktop | Notification area, recent files, notices, links, a second start, hot keys, starting at login | |
 | Media | The pages media and system; without a device, sound and microphone say so | Sound, camera, microphone, dictation, the place |
 | Terminal | PowerShell and `cmd`; closing while a program runs | `pwsh`, `wsl`, a program that fills the screen |
@@ -50,7 +50,6 @@ Windows' emulation, and all its pages open. `bin/vein check gallery --windows` p
 
 **Known faults**:
 
-- With a translucent window that is maximized, screen readers do not find its three buttons.
 - In a contrast theme, a fill that is only a shade of the background disappears, such as the chosen page in the Gallery's list.
 - A formula in selected text keeps its dark letters. The Mac does the same.
 
@@ -694,7 +693,8 @@ element and how it is called. Facets 2 and 180 to 188 with the patterns their ro
 Selection and its items, Value, RangeValue, Scroll and its items, Grid, Table and their cells, Text. Events 2800 to 2802,
 `access-focus`, `announce`, live regions, the source `assist`, and the script's `ax FILE`, an outline of what a screen reader
 meets. Changes are found by comparing the elements with what they were, a moment after each batch, and only while somebody
-listens. With a modal overlay (`hooks().stage`) only what lies above it is there.
+listens. With a modal overlay (`hooks().stage`) only what lies above it is there. The buttons of the title bar are Windows' to list,
+by the style of the window; a maximized window with a backdrop is without that style, and lists them itself (`listsCaption`).
 
 **What the other parts do.** A node that draws a control or words of its own is an `access::Speaks` as well (`access/access.h`):
 

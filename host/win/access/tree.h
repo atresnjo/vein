@@ -44,6 +44,12 @@ constexpr uint64_t CHOOSING = HOLDING & ~(bit(R_ROW) | bit(R_GROUP) | bit(R_PANE
 /// Parts from here on are the actions of `View.access_actions`: buttons of their own in what offers them, as UI
 /// Automation has no other way to list them.
 static const uint32_t ACTION = 0x80000000;
+/// Parts of a window's root: minimize, maximize and close, where Windows does not list them itself.
+static const uint32_t CAPTION = 0x7FFFFFF0, CAPTIONS = 3;
+/// The app draws the buttons of its own title bar, and a screen reader finds them where Windows' would be, by the style of the
+/// window. One without that style, as a maximized one with a backdrop is, lists them as its own.
+bool listsCaption(Window &w);
+inline bool isCaption(uint32_t part) { return part >= CAPTION && part < CAPTION + CAPTIONS; }
 
 /// An element: a node or a part of it. Without a node it is none, or the window itself.
 struct At {
@@ -52,13 +58,21 @@ struct At {
     explicit operator bool() const { return node; }
     bool operator==(const At &o) const { return node == o.node && part == o.part; }
 };
+/// One of the buttons, by the id of the window's root, which has no slot to be found by.
+At captionAt(uint64_t root, uint32_t part);
 /// One that is safe to keep.
 struct Key {
     uint64_t id = 0;
     uint32_t slot = 0, part = 0;
     Key() = default;
     Key(const At &a) : id(a.node ? a.node->id : 0), slot(a.node ? a.node->slot : 0), part(a.part) {}
-    At get() const { Ref r; r.slot = slot; r.id = id; Node *n = r.get(); return n ? At{n, part} : At{}; }
+    At get() const {
+        if (isCaption(part)) return captionAt(id, part);
+        Ref r;
+        r.slot = slot; r.id = id;
+        Node *n = r.get();
+        return n ? At{n, part} : At{};
+    }
     bool operator==(const Key &o) const { return id == o.id && part == o.part; }
     bool operator<(const Key &o) const { return id != o.id ? id < o.id : part < o.part; }
 };

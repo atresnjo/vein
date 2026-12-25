@@ -20,6 +20,7 @@ struct Handle {
         a = key.get();
         w = a ? a.node->window() : nullptr;
         if (!w || hiddenIn(a.node)) return false;
+        if (isCaption(a.part)) return listsCaption(*w);
         if (a.part >= ACTION) { const Said *s = saidOf(a.node); return s && a.part - ACTION < s->actions.size(); }
         return true;
     }

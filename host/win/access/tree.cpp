@@ -64,9 +64,30 @@ uint32_t roleOf(Node *n) {
     return roleWith(n, s, own);
 }
 
+bool listsCaption(Window &w) { return w.titleButtons() > 0 && !(GetWindowLongPtrW(w.hwnd(), GWL_STYLE) & WS_SYSMENU); }
+static UINT commandOf(Window &w, uint32_t part) { return part == CAPTION ? SC_MINIMIZE : part > CAPTION + 1 ? SC_CLOSE : IsZoomed(w.hwnd()) ? SC_RESTORE : SC_MAXIMIZE; }
+static About captionOf(Window &w, uint32_t part) {
+    About b;
+    b.role = R_BUTTON;
+    b.presses = true;
+    const UINT id = commandOf(w, part);
+    const HMENU menu = GetSystemMenu(w.hwnd(), FALSE);
+    const LONG_PTR style = GetWindowLongPtrW(w.hwnd(), GWL_STYLE);
+    b.disabled = id == SC_CLOSE ? GetMenuState(menu, id, MF_BYCOMMAND) & MF_GRAYED : !(style & (id == SC_MINIMIZE ? WS_MINIMIZEBOX : WS_MAXIMIZEBOX));
+    // What the window's menu calls it, in the user's language, without its keys: "Mi&nimize", "&Close\tAlt+F4", "閉じる(&C)".
+    wchar_t text[128] = {};
+    GetMenuStringW(menu, id, text, int(std::size(text)), MF_BYCOMMAND);
+    std::wstring name(text, wcscspn(text, L"\t"));
+    if (const size_t at = name.find(L"(&"); at != std::wstring::npos) name.erase(at, name.find(L')', at) - at + 1);
+    std::erase(name, L'&');
+    b.name = narrow(name);
+    return b;
+}
+
 About about(At a) {
     About b;
     if (!a.node) return b;
+    if (isCaption(a.part)) return a.node->window() ? captionOf(*a.node->window(), a.part) : b;
     const Said *s = saidOf(a.node);
     if (a.part >= ACTION) {
         const uint32_t i = a.part - ACTION;
@@ -258,6 +279,7 @@ std::vector<At> childrenOf(Window &w) {
     std::vector<At> all;
     Node *root = w.root(), *first;
     if (!root || !usable(w, first)) return all;
+    if (listsCaption(w)) for (uint32_t i = 0; i < CAPTIONS; i++) all.push_back({root, CAPTION + i});
     bool on = !first;
     Node *bar = w.toolbar();
     if (bar && on) add(bar, all);
@@ -391,6 +413,7 @@ void remember(Window &w) {
     roots()[root->id] = root;
 }
 Window *windowOf(uint64_t root) { auto i = roots().find(root); return i == roots().end() ? nullptr : i->second->host; }
+At captionAt(uint64_t root, uint32_t part) { Window *w = windowOf(root); return w ? At{w->root(), part} : At{}; }
 std::vector<Window *> known() {
     std::vector<Window *> found;
     for (auto &[id, root] : roots()) if (root->host) found.push_back(root->host);
@@ -450,6 +473,10 @@ Rect placeIn(Node *n, Rect r) {
     return {l, t, right - l, b - t};
 }
 static Rect ownPlace(At a) {
+    if (Window *w = isCaption(a.part) ? a.node->window() : nullptr) {
+        const float one = w->titleButtons() / CAPTIONS;
+        return {w->size().w - w->titleButtons() + float(a.part - CAPTION) * one, 0, one, w->titleBar()};
+    }
     if (a.part && a.part < ACTION) if (Speaks *k = speaker(a.node)) return k->axPlace(a.part);
     return {0, 0, a.node->frame.w, a.node->frame.h};
 }
@@ -491,6 +518,7 @@ static At at(Node *n, Point p) {
     return n->parent && isElement(n) ? At{n, 0} : At{};
 }
 At elementUnder(Window &w, Point p) {
+    if (w.root() && listsCaption(w)) for (uint32_t i = 0; i < CAPTIONS; i++) if (const At b{w.root(), CAPTION + i}; ownPlace(b).contains(p)) return b;
     At a = w.root() ? at(w.root(), p) : At{};
     Node *first;
     if (!a || !usable(w, first)) return {};
@@ -516,6 +544,10 @@ bool asked() { return askedDeep > 0; }
 bool press(At a, uint32_t mods) {
     if (!a.node || about(a).disabled) return false;
     Asking on;
+    if (isCaption(a.part)) {
+        Window *w = a.node->window();
+        return w && PostMessageW(w->hwnd(), WM_SYSCOMMAND, commandOf(*w, a.part), 0);
+    }
     if (a.part >= ACTION) {
         const Said *s = saidOf(a.node);
         if (!s || a.part - ACTION >= s->actions.size()) return false;
