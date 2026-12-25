@@ -29,6 +29,8 @@ sub kept { my ($n, $from, $make) = @_;
 # ---- The list
 
 my (%list, $pass, $lib);
+my %address; # arguments that the list wants as an address
+
 $list{$_} = { include => [], define => [], want => [] } for qw(win host);
 $pass = 'win';
 open my $f, '<', 'win/api/list' or die "bind: no win/api/list\n";
@@ -40,8 +42,10 @@ while (<$f>) {
   my ($dll, @names) = ('', split ' ');
   if ($names[0] =~ s/^\?//) { $dll = pop @names; shift @names if $names[0] eq '' }
   for (@names) {
-    /^(\+?)([\w:]+?)(?:\(([\w,]+)\))?(?::([iuf]\d\d))?$/ or do { bad("$at: what is `$_`?"); next };
-    push @{$list{$pass}{want}}, { name => $2, made => $1, parts => [split /,/, $3 // ''], as => $4, dll => $dll, lib => $lib, at => $at };
+    /^(\+?)([\w:]+?)(?:\(([\w,.:]+)\))?(?::([iuf]\d\d))?$/ or do { bad("$at: what is `$_`?"); next };
+    my $w = { name => $2, made => $1, as => $4, dll => $dll, lib => $lib, at => $at }; my @in = split /,/, $3 // '';
+    $w->{parts} = [grep { !/:/ } @in]; push @{$list{$pass}{want}}, $w;
+    $address{"$w->{name}." . s/:u64$//r} = $at for grep { /:/ } @in;
   }
 }
 close $f;
@@ -102,7 +106,7 @@ sub read_dump {
     }
     /^([| `-]+)([A-Z]\w+) (0x[0-9a-f]+) (?:(?:prev|parent|first) 0x[0-9a-f]+ )*<(.*)$/ or next;
     my ($d, $kind, $id, $rest) = (length($1) / 2, $2, $3, $4);
-    my ($bf, $bl, $bc);
+    my ($bf, $bl, $bc, $nc); # where it begins, and the column of its name
     my $ended;
     for my $n (0 .. 2) {
       $rest =~ s/^(?:, )?($LOC)// or last;
@@ -110,7 +114,7 @@ sub read_dump {
       if ($l =~ /^col:(\d+)/) { ($bf, $bl, $bc) = ($file, $line, $1) unless $n }
       elsif ($l =~ /^line:(\d+):(\d+)/) { $line = $1; ($bf, $bl, $bc) = ($file, $line, $2) unless $n }
       elsif ($l =~ /^(.*):(\d+):(\d+)$/) { ($file, $line) = ($1, $2); ($bf, $bl, $bc) = ($file, $line, $3) unless $n }
-      last if $ended;
+      if ($ended) { ($nc) = $l =~ /:(\d+)$/; last }
       $ended = $rest =~ s{^> ?}{};
     }
     next unless $kind =~ /Decl$|^UuidAttr$|^MaxFieldAlignmentAttr$|^CompoundStmt$/;
@@ -158,7 +162,7 @@ sub read_dump {
       push @{$T->{fun}{$1}}, $n;
     } elsif ($kind eq 'ParmVarDecl' && $up->{kind} eq 'fun') {
       $rest =~ /^(?:(?:used|referenced|invalid) )*(?:(\w+) )?'(.*?)'(?::'(.*?)')?/ or next;
-      $n = { kind => 'param', name => $1, type => $2, at => [$bf, $bl, $bc] };
+      $n = { kind => 'param', name => $1, type => $2, at => !$nc || !$bf || $bf eq $file ? [$bf, $bl, $bc] : [$file, $line, $nc, 1] };
       push @{$up->{params}}, $n;
     } elsif ($kind eq 'EnumDecl') {
       $rest =~ /^(?:referenced )?(?:(class|struct) )?(?:(\w+) ?)?(?:'(.*?)')?/ or next;
@@ -197,11 +201,13 @@ sub read_dump {
 my %lines;
 sub notes {
   my $p = shift;
-  my ($file, $line, $col) = @{$p->{at}};
+  my ($file, $line, $col, $name) = @{$p->{at}};
   return '' unless $file && -f $file;
   my $l = $lines{$file} //= do { open my $h, '<', $file or die "bind: $file: $!\n"; [<$h>] };
   my $s = join('', @{$l}[($line > 6 ? $line - 6 : 0) .. $line - 2]) . substr($l->[$line - 1], 0, $col - 1);
   $s =~ s/[ \t\r\n]+/ /g;
+  # One that begins with a macro, as CONST, begins where that is written. There what is before the name is read, without the type.
+  if ($name) { 1 while $s =~ s/(?:\s+|[*&<>:]|\b(?!_|IN\b|OUT\b)\w+)$// }
   my $all = '';
   while ($s =~ s/(\b_\w+(\((?:[^()]++|(?2))*\))?|\/\*(?:(?!\*\/).)*\*\/|\bCONST|\bconst|\bIN|\bOUT|\bTHIS_) *$//) { $all = "$1 $all" }
   $all
@@ -385,6 +391,7 @@ sub host_plan {
 }
 
 # How a call is made: for each parameter the type in the wrapper (`w`), in the op (`o`), and what is passed (`a`).
+my %told;
 sub plan {
   my ($what, $type, $params, $com) = @_;
   return host_plan($what, $type, $params) if $pass eq 'host';
@@ -408,7 +415,8 @@ sub plan {
     my $m = $q->{at} ? meaning($q) : { none => 1 };
     my $e = { n => $n, t => $t, m => $m };
     my ($w, $o, $a);
-    if ($i == $iid) { $c->{generic} = 1; push @{$c->{pre}}, "let .Some($n) = I.lineage(0) else { return FAILED }"; ($o, $a) = ("${P}GUID", $n) }
+    if ($address{"$what.$n"}) { $told{"$what.$n"} = 1 }
+    elsif ($i == $iid) { $c->{generic} = 1; push @{$c->{pre}}, "let .Some($n) = I.lineage(0) else { return FAILED }"; ($o, $a) = ("${P}GUID", $n) }
     elsif ($i == $void) { ($w, $o, $a) = ("mut $n: ${P}Own<I>", 'mut u64', 'mut raw'); push @{$c->{pre}}, 'let raw: u64 = 0'; push @{$c->{post}}, "$n.put(raw)" }
     elsif ($t->{k} eq 'struct') { whole($t, $what); my $b = bt($t); ($w, $o, $a) = ("$n: $b", "move $b", "move $n") }
     elsif ($t->{k} eq 'ptr') {
@@ -532,7 +540,7 @@ sub plan_methods {
   my $r = shift;
   for my $x (@{named_methods($r)}) {
     next if $x->{m}{name} =~ /^~/;
-    $x->{plan} //= $x->{m}{plan} //= plan("$r->{name}.$x->{m}{name}", $x->{m}{type}, $x->{m}{params}, 1);
+    $x->{plan} //= $x->{m}{plan} //= plan("$x->{of}.$x->{m}{name}", $x->{m}{type}, $x->{m}{params}, 1);
   }
 }
 my %tables;
@@ -873,6 +881,8 @@ my $host = kept('host', $host_from, sub {
 $made_files{'host/win/api.blood'} = $host->{file}; my @host_needs = @{$host->{needs}};
 push @{$list{win}{want}}, map { { name => $_, made => '', parts => [], dll => '', at => 'the host' } } grep { my $n = $_; !grep { $_->{name} eq $n } @{$list{win}{want}} } @host_needs;
 run_pass('win');
+$told{$_} or bad("$address{$_}: there is no $_") for sort keys %address;
+finish();
 
 # ---- Which library has a function
 

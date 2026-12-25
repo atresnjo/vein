@@ -155,7 +155,16 @@ fn enter(me: win.IDropTarget, data: win.IDataObject, at: win.POINTL, effect: win
 - A method that **returns a struct** gets the place for it as the first argument after `me` and answers that address, on both
   processors: the generated signatures have it so.
 - `KIND.edit` inside an `edit` of the same object ends the app. Do not call Windows in an edit; it may call back.
+- **Declarations that were wrong.** Direct2D's and some others said that an argument is one struct where Windows takes several of them, or
+  none. Several are a list now: `AddLines`, `AddBeziers`, `CreateGradientStopCollection`, `SetValue` of an effect, `LoadPixelShader`,
+  `WaitForMultipleObjects`, and `DrawTextW`, which takes units: `DrawTextW(units, n, …)` in place of `win.w(…)`. One that may be missing is
+  an address, 0 for none: the rects of `DrawBitmap`, a brush's properties, `InvalidateRect`, `SetFileTime`. For one that is there:
+  `let r = win.cell(rect)`, then `r.at()`. The dashes of `CreateStrokeStyle` are `.None` or `.Some([…])`. The compiler names each place.
+- What Windows writes to after the call, or reads while something lives, is an address too: `WinHttpReadData` and `WinHttpWriteData`,
+  `GetOverlappedResult`, `IWICStream.InitializeFromMemory`. The memory has to be there for as long.
+- Two states of the same name (`win.kind`, `win.fixed`, `host.side`) are refused by the build. A lock may have the name of what it guards.
 - `LINE.edit(…)` and `LINE.in_box(…)` change what several threads share. `load` runs before `VeinHookInstead` is asked.
+- `host.thread` for a loop on a thread of its own; `VeinAppTrap`, `VeinAppTrapMessage` and `VeinAppThreadLeave` for who runs code of the app's.
 - Interfaces that are not COM's (`IXAudio2VoiceCallback`) work the same, without `AddRef`: hold the `Own` while they are in use.
 
 ## Callbacks, threads and timers
@@ -168,6 +177,7 @@ A window procedure, a timer or a hook is `win.Code.` and the name of its type: `
 | `host.work(state, { s => … })` | on a thread of Windows' pool |
 | `host.after(seconds, state, { s => … })`, `host.every(…)` | on the UI thread, once later or again and again, until `host.cancel` |
 | `host.apart(state, { s => … })` | on a thread of its own with a COM apartment, for what waits long |
+| `host.thread("vein.frames", 256 << 10, state, { s => … })` | on an ordinary thread of its own without COM, for a loop that waits for the system |
 | `win.lock("name").with({ … })` | a `Fixed` that several threads use |
 
 `state` is a `Copy` struct (or a number): no `Vec`, `str` or `Map`. What needs those lies on the heap, in a `Kept`
@@ -180,6 +190,13 @@ safely to where it is used. The closures capture nothing.
 - `load` runs before everything else, also before COM and the UI thread's messages, so that it can answer for `VeinHookInstead`: it
   registers, and makes nothing of Windows'. What the app needs at its start is made in `host.at_launch`.
 - An object that Windows calls on several threads locks what it shares. `KIND.agile()` says that it may be called on any thread.
+- **A thread's memory** needs no care. Each runtime of Blood, the host's and the app's, gives back what it had for a thread when that
+  thread ends, also for one that used both, and for one that Windows made.
+- **The app's Blood** is reached by the C names it exports (`vein_open`, `vein_send`, `vein_take`), in an `extern service`. What it has of
+  its runtime has the same names as the host's own, so those are `host.C.VeinAppTrap()`, `VeinAppTrapMessage()` and `VeinAppThreadLeave()`: a trap
+  in the app's code is not one of the host's, and the call answers 0. Ask on the same thread, right after the call. The last one gives
+  the thread's memory back before it ends, for one that lies idle. A thread that runs code of the app's has 8 MB of stack.
+- **A loop on a thread** has a way out, or Blood refuses it: `if win.WaitForSingleObject(s.wanted, win.INFINITE) != 0 { break }`.
 
 ### Callbacks on threads of Windows'
 
@@ -217,6 +234,9 @@ a `let`. Where Windows wants no address in asynchronous use, the argument is a `
 - **A trap** (an index out of range, an overflow) ends the app, as a crash of the C++ does, also in a function that Windows calls. The
   message on the screen, the log and the crash report say what it was and in which function, not on which line: `bounds_check in
   host.win.drop.drop.over: index 900 out of bounds for len 2`. The report has the stack, with what called it.
+- **Memory written where it should not be** shows long after. Windows' page heap stops the program at that very place, and the crash
+  report names it. In a terminal of an administrator, under `HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Image File Execution Options`,
+  a key with the program's name (`Gallery.exe`) and two numbers in it: `GlobalFlag` 0x02000000 and `PageHeapFlags` 3. Take the key away after.
 - **C++ exceptions** must not come up through Blood. A C++ function that Blood calls catches its own.
 
 ## The rest of the host, seen from Blood
@@ -277,7 +297,18 @@ fn looked(n: host.Node, bytes: host.Reader) needs { host.win.All, std.Unsafe } {
 ```
 
 `find` gives an `Option`, `edit` makes the state from zeros where there is none, `drop` takes it away. It goes with the node. In C++ this
-was an `Extra`. The `Extra`s that C++ still has are not seen from Blood: whoever moves one gives the C++ that reads it an export.
+was an `Extra`. The `Extra`s that C++ still has are not seen from Blood.
+
+**An `Extra` or a `Decor` moves with all that reads it.** Nearly every one is declared in the only file that says `n->get<T>()`, and goes with
+that file. Where some of its readers stay C++ for a while, they get **one export for the whole of it**, not one for each field:
+
+```cpp
+struct Kept { float shown; bool open; };              // a plain struct, in the part's blood.h; `@derive(Copy) @repr(C)` in Blood
+extern "C" bool VeinKept(const Node *n, Kept *out);   // false where there is none: `if (Kept k; VeinKept(n, &k)) …`
+```
+
+What C++ wrote into it (`n->ensure<T>().open = true`) becomes a function that says what is meant, `VeinKeptOpen(n)`: the Blood behind it
+changes the state and does what follows from it. `Lit` is the one that parts share: `VeinNodeLit` and `VeinNodeSetLit`.
 
 ### Drawing
 
@@ -521,6 +552,27 @@ extern "C" IUnknown *VeinTextSet(const WordsGiven *w, float width, float height,
 
 What it gives back is a class with methods, so `Page` stays as a thin class: a `Com<IUnknown>`, the fields others read, filled from `PageSeen`, and
 a line for each method. Blood that sets a text calls the Blood function and never makes a `Page`.
+
+## How `Node` and `host.h` go
+
+`Node`, `Window`, `Decor` and `Extra` stay C++ until nobody derives from them. Their functions need not wait for that.
+
+1. **Now.** The core's files move like others: painting, the pointer, the focus, windows. The nodes they walk over are C++ objects. Blood
+   reads their fields where they are (`n.frame()`), and calls what a node does through `host.its()`, whoever made the node.
+2. **Each part** turns its classes into objects with `host.NodeCalls` and `host.DecorCalls`, and its `Extra`s into a `host.Side`. A class that
+   others derive from keeps its thin header until they have moved, see above. This prints what is left:
+   `grep -rnE '(class|struct) \w+.*: *(public )?(Node|Decor|Extra)\b' host/win`
+3. **When that prints only** `host/win/blood.h` and `host/win/core`, there is one kind of node, `BloodNode`: fields, and the `NodeCalls` of the
+   object that made it. Then `Node` is no class any more but a struct of Blood's, `@repr(C)`, with the same fields and `calls` among them.
+   `host.its().draw(n, d)` becomes `n.calls().draw(n, d)`, inside of `node.blood`. `extras` and `decors` become one list of what
+   `VeinNodeSide` keeps now. The same for `Window`, which only the core's `Win`
+   derives from.
+4. **No part changes for that.** What a part writes, `n.frame()`, `n.redraw()`, `n.children()`, stays, and only its body in `node.blood` becomes
+   another. A `host.C.VeinNode…` that is called by its name is then an export of Blood's with that name.
+5. **`host.h` goes** with the last C++ that includes it. What has to stay C++ gets a small header with the C functions it calls, and sees a
+   `Node *` that it cannot look into.
+
+So never keep the offset of a field, or a `Node *` as something else than a `host.Node`: `node.blood` is the only file that knows where things lie.
 
 ## One file moves
 
