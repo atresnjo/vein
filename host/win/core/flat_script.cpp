@@ -19,7 +19,6 @@ void VeinSayPlainly(const char *text, uint64_t length) { sayPlainly(std::string(
 bool VeinQuitting() { return quitting(); }
 Window *VeinMainWindow() { return mainWindow(); }
 bool VeinWindowShows(const Window *w) { Win *one = w ? winOf(w->hwnd()) : nullptr; return one && one->visible; }
-void VeinForgetClicks() { forgetClicks(); }
 plain::Reader VeinWindowPicture(Window *w) { Win *one = w ? winOf(w->hwnd()) : nullptr; return lend(one ? picture(*one) : std::string()); }
 
 bool VeinScriptVerb(const uint8_t *words, uint64_t length) {
