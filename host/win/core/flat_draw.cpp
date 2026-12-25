@@ -21,8 +21,9 @@ SAME(vein::Draw, vein::DrawGiven, paper); SAME(vein::Draw, vein::DrawGiven, shee
 
 namespace vein {
 extern "C" {
-// The same as in ../blood.h, written so that tools/windows/exports.pl can read it.
+// Exports of draw.blood that only these call.
 Gfx const *VeinGfx();
+ID2D1SolidColorBrush *VeinBrush(const D2D1_COLOR_F *c);
 }
 }
 
@@ -49,12 +50,4 @@ bool VeinWinWantsGlass(Window *w) { Win &one = *static_cast<Win *>(w); one.paint
 namespace vein {
 const Gfx &gfx() { return *VeinGfx(); }
 ID2D1SolidColorBrush *brush(D2D1_COLOR_F c) { return VeinBrush(&c); }
-void enter(Draw &d, const D2D1_LAYER_PARAMETERS1 &how) { VeinEnterLayer(&d, &how); }
-void enter(Draw &d, const D2D1_RECT_F &clip) { VeinEnterClip(&d, &clip); }
-void leave(Draw &d) { VeinLeave(&d); }
-/// The function goes as the data: Blood only hands it back, during the call.
-void outside(Draw &d, const std::function<void()> &fn) { VeinOutside(&d, [](IUnknown *f) { (*reinterpret_cast<const std::function<void()> *>(f))(); }, reinterpret_cast<IUnknown *>(const_cast<std::function<void()> *>(&fn))); }
-bool punch(Draw &d, Node &n) { return VeinPunch(&d, &n); }
-Com<ID2D1Image> picture(Node &n) { Com<ID2D1Image> p; p.Attach(VeinPicture(&n)); return p; }
-void drawForPaper(ID2D1DeviceContext *dc, Window &w) { VeinDrawForPaper(dc, &w); }
 }

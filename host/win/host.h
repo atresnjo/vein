@@ -124,25 +124,6 @@ struct Rect {
 };
 using Matrix = D2D1_MATRIX_3X2_F;
 
-// ---- Colors
-
-/// Whether the app shows dark now: the app's own choice, else the user's.
-bool dark();
-/// Whether the user has a contrast theme on. The system colors are its own then, and what a part draws with others takes
-/// `contrastColor`: COLOR_WINDOW, COLOR_WINDOWTEXT, COLOR_BTNFACE, COLOR_BTNTEXT, COLOR_HIGHLIGHT, COLOR_HIGHLIGHTTEXT,
-/// COLOR_GRAYTEXT, COLOR_HOTLIGHT, as 0xAARRGGBB.
-bool contrast();
-uint32_t contrastColor(int which);
-/// Whether Windows lets anything shine through now: the user's choice, and not while the battery is spared.
-bool translucent();
-/// A color as it shows now (light or dark, a system color, a mix), as 0xAARRGGBB; 0 for clear.
-uint32_t argb(VeinColor c);
-/// The same as it would show in the light or the dark, for a picture that is not drawn for the screen.
-uint32_t argb(VeinColor c, bool dark);
-/// The same for Direct2D, not premultiplied.
-D2D1_COLOR_F color(VeinColor c);
-inline bool clear(VeinColor c) { return (argb(c) >> 24) == 0; }
-
 // ---- Devices
 
 /// One set for the process, made on the UI thread. After a device loss they are made again and `generation` grows:
@@ -175,14 +156,6 @@ struct Draw {
     // The core's: which sheet of the window this is for, -1 for all of it, and how many layers it is pushed into.
     int sheet = -1, layers = 0;
 };
-
-/// Layers and clips that stay open while a node's children draw, for `Decor::push` and `pop`; the last one opened is left
-/// first. Opened by hand, one would keep what lies in it from being read by a material or a shader.
-void enter(Draw &, const D2D1_LAYER_PARAMETERS1 &);
-void enter(Draw &, const D2D1_RECT_F &clip);
-void leave(Draw &);
-/// Does this with those that are open closed, so that the window's picture has all that was drawn so far.
-void outside(Draw &, const std::function<void()> &);
 
 /// Where a node that composes a visual of its own is, for that visual: in window pixels.
 struct Placement {
@@ -236,7 +209,6 @@ enum { P_DOWN = 1, P_MOVE = 2, P_UP = 4, P_CANCEL = 8, P_HOVER = 16, P_WHEEL = 3
 /// Modifier bits as Blood reads them with a pointer: Shift 1, Ctrl 2 (Command on the Mac), Alt 4. Keys also know the
 /// Windows key.
 enum { M_SHIFT = 1, M_CTRL = 2, M_ALT = 4, M_WIN = 8 };
-uint32_t mods();
 
 /// A pointer event on a node that handles the pointer itself, in its own points.
 struct Press {
@@ -258,8 +230,6 @@ struct Key {
     bool down, repeat;
     uint32_t mods;
     std::string chord;
-    /// Whether it is what `chord` in the app's writing means here: "cmd+shift+n".
-    bool is(std::string_view chord) const;
 };
 
 /// How the focus came: by the app or a click, or by Tab and Shift+Tab, which select what is in a field.
@@ -281,8 +251,6 @@ struct Ref {
 /// the horizontal (rx) and the vertical axis (ry), flat as on the Mac. Then motion's: skewed by kx, ky degrees before all
 /// that, and `back`, by which it is gone, for the eye and the pointer, while it is turned away.
 struct Pose { float x = 0, y = 0, sx = 1, sy = 1, turn = 0, ox = 0.5f, oy = 0.5f, rx = 0, ry = 0, kx = 0, ky = 0; bool back = false; };
-/// What a pose does to something of that size: skewed, scaled, turned about y, about x, made flat, turned, moved.
-Matrix poseMatrix(const Pose &p, Size size);
 
 enum { S_HOVERED = 1, S_PRESSED = 2, S_FOCUSED = 4, S_WITHIN = 8 };
 /// What the root of an overlay is, for the keyboard: nothing under it can be used, or it is never gone into.
@@ -392,15 +360,7 @@ public:
     Window *window() const;
     /// It draws again before the next composition, with all in it: how it looks, where it is or what is in it changed.
     void redraw();
-    /// Its points to its window's, through the transforms and scroll offsets around it, and back.
-    Matrix toWindow() const;
-    Point local(Point inWindow) const;
-    /// Its shape with its corners, `inset` points inside its frame, at 0, 0.
-    Com<ID2D1Geometry> outline(float inset = 0) const;
-    bool rounded() const;
     bool live() const; // still in its slot
-    /// The node around it: where a kind that floats is described, else its parent.
-    Node *outward() const;
 
     template <class T> T *get() const {
         for (auto &e : extras) if (e.first == key<T>()) return static_cast<T *>(e.second.get());
@@ -436,17 +396,6 @@ inline Ref::Ref(const Node *n) : slot(n ? n->slot : 0), id(n ? n->id : 0) {}
 Node *at(uint32_t slot);
 /// The end of a node that answered `leaves`: it hears `gone` with all that is in it and is destroyed, once nothing uses it.
 void release(Node &n);
-/// What `n` with all that is in it draws, in its own points from 0, 0 on, without its place, transform and opacity.
-/// A recording: it can be drawn at any scale, for as long as the bitmaps in it live and `gfx().generation` stays the same.
-/// Null when it could not be made. Visuals of other devices are not in it.
-Com<ID2D1Image> picture(Node &n);
-/// A rectangle with round corners as nodes have them: top left, top right, bottom right, bottom left; `smooth` for continuous.
-Com<ID2D1Geometry> shape(Rect r, const float corners[4], bool smooth);
-/// Its frame and transform, to the parent's points: where it belongs, and where it is drawn now, on the way there too.
-Matrix placeOf(const Node &n);
-Matrix drawnAt(const Node &n);
-/// Whether what the host lays out in `n` runs from right to left: its facet 420, else as the app does.
-bool rightToLeft(const Node *n = nullptr);
 /// Puts a node the host made itself, or one that floats, in another one. One without a slot stays above those with one.
 void putIn(Node *n, Node *to);
 /// Gives a node the host made itself a slot, for one that lies among those with one and not above them. Its events still go
@@ -454,20 +403,8 @@ void putIn(Node *n, Node *to);
 void seat(Node *n);
 /// Takes a node the host made itself out of the tree, with what is in it, and destroys it once nothing uses it.
 void putAway(Node *n);
-/// Whether `n` is `around` or in it, going on from what floats to where it is described.
-bool isIn(const Node *n, const Node *around);
-/// What a press at `p` of a window would be for, or null.
-Node *under(Window &w, Point p);
-/// The part of a node that the ones around it leave to be seen, in points of its window; empty when there is none.
-Rect seenOf(const Node &n);
-/// The color the look of a box around `n` gives its words and symbols now (facet 1); false when none does.
-bool tint(const Node *n, VeinColor &out);
-/// Makes the shape of `n` a hole in what its window drew so far, through which the backdrop Windows draws behind the window
-/// shows. For drawing only. False where there is none to show: then `n` is filled with a color.
-bool punch(Draw &d, Node &n);
 /// A brush of the shared device context, in this color until the next call. For drawing only, on the UI thread.
 ID2D1SolidColorBrush *brush(D2D1_COLOR_F c);
-inline ID2D1SolidColorBrush *brush(VeinColor c) { return brush(color(c)); }
 
 // ---- Windows
 
@@ -514,21 +451,7 @@ public:
     /// its size. Never while operations are applied.
     virtual void setToolbar(Node *bar, float height = 0) = 0;
     virtual Node *toolbar() const = 0;
-    static Window *of(HWND h);
 };
-/// Draws what a window shows for paper, in the light look and as words where there are words, with the transform `dc` has.
-/// `dc` is one of `gfx().d2d`, between its BeginDraw and EndDraw. On the UI thread.
-void drawForPaper(ID2D1DeviceContext *dc, Window &w);
-/// The open windows, the app's first one first, and their panels.
-const std::vector<Window *> &windows();
-/// The window the user is in, else the first one. Never a panel.
-Window *front();
-/// The innermost node that `wanted` says yes to of those at `p`, a point of the window. What takes a press hides what is
-/// behind it, as it does for the pointer.
-Node *under(Window &w, Point p, const std::function<bool(Node &)> &wanted);
-/// `w`, or for a panel the window it came from in the end. Null for a panel of its own.
-Window *hostOf(Window *w);
-
 /// A panel: a window without a frame over another. The pointer goes through wherever nothing in it takes a press, and through
 /// all of it when it is `aside`. It gets the keyboard by `focus` or `SetFocus`, never by a press. `frosted` has Windows
 /// draw acrylic, round corners and a shadow, to the panel's edges; otherwise, and where Windows has no acrylic now, it is
@@ -536,85 +459,27 @@ Window *hostOf(Window *w);
 Window *openPanel(Window *over, bool aside, bool frosted);
 /// `to` in pixels of the screen, at `scale` pixels per point; shows it when it was not.
 void placePanel(Window *panel, const RECT &to, float scale);
-/// Its acrylic, corners and shadow go at once, for they cannot fade: what is in it has a color of its own from here on.
-void thawPanel(Window *panel);
 /// Takes it off the screen, until it is placed again.
 void hidePanel(Window *panel);
 /// It is gone after this. Nodes of Blood's in it have to be out of it already.
 void closePanel(Window *panel);
 
-/// What an app wrote with `View.command`: a shortcut, and an entry of `menu` when that is not empty.
-struct Shortcut { uint32_t slot; std::string menu, title, chord; bool off; };
-std::vector<Shortcut> shortcuts();
-/// What has the focus in `w`, and then what is around it, hears a key as if it came after `hooks().key`. True when used.
-bool keyToFocus(Window &w, const Key &k);
-/// A key that a view with a window of its own in `w` got (a web page), for the app's commands and all that hears keys here.
-/// True when something used it; then the view leaves it alone.
-bool keyTo(Window &w, UINT vk, UINT scan, bool down, bool repeat);
-/// The same for a chord nobody pressed: "cmd+c".
-bool chordToFocus(Window &w, std::string_view chord);
-/// The key a chord is typed with on this keyboard; its `vk` is 0 when there is none.
-Key keyFor(std::string_view chord);
-/// `window act` of desktop/window.blood on the window in front: 0 minimize, 2 zoom, 3 full screen, 5 to the front, 8 close.
-void actOnFront(uint32_t what);
 /// `Cmds.tell` from the host: false when nobody offers the service.
 bool tell(std::string_view service, std::string_view args = {});
 /// Driven by a script: its windows are off the screen, it opens nothing outside and asks nobody.
 bool scripted();
-/// Moves the focus to the next stop of Tab after (before) `from`.
-void focusNext(Node *from, bool forward);
-/// Where on the screen the pointer is: the finger or pen that pressed last, or the mouse once that moved.
-POINT pointerAt();
-/// `cursor` or `systemCursor` of a node answers something else now.
-void cursorChanged(Node *n);
-/// It takes the keyboard: by itself, or because Blood gave it a focus facet.
-bool canFocus(Node &n);
-/// What is outside of it does not show.
-bool clips(const Node &n);
 
 // ---- Scrolling
 
 bool isScroll(const Node *n);
-/// The scroll view around `n`, `n` included.
-Node *scrollAround(Node *n);
 /// Where a scroll view is, from the top left of its content. `at` goes from `-inset` (left, top, right, bottom) to what the
 /// content has more than the view, with the inset there.
 struct Scrolled { Point at; Size content, view; float inset[4]; float zoom = 1; };
 Scrolled scrolled(Node *scroll);
-/// The same place as Blood counts it: x from the side its content starts from.
-Point scrolledAlong(Node *scroll);
-/// Which way it scrolls: x, y.
-std::pair<bool, bool> scrollWays(Node *scroll);
-/// The children of `n` as they are read. A long list keeps its rows in any order, for the views of those that left go to the
-/// ones that come: in a scroll view the places decide.
-std::vector<Node *> inReadingOrder(Node *n);
 /// Goes there, or as far as it can.
 void scrollTo(Node *scroll, Point to, bool animated);
 /// How a scroll view may be moved, facet 12 and its snapping.
 enum { SCROLL_STIFF = 4, SCROLL_LOCKED = 16, SCROLL_REFRESH = 128, SCROLL_REFRESHING = 256 };
-struct Scrolls { uint32_t flags = 0, dismiss = 0; float slows = 0; bool snaps = false; };
-Scrolls scrolls(Node *scroll);
-/// Holds it to be moved by `scrollPlace`, past its ends too. That ends, and `lost` runs, once it is moved by anything else.
-void scrollHold(Node *scroll, std::function<void()> lost);
-void scrollPlace(Node *scroll, Point to);
-/// It is itself again, within its ends.
-void scrollFree(Node *scroll);
-/// Where it rests when it would stop at `to`, having begun at `from`: within its ends, at one of its stops if it has some.
-Point scrollRest(Node *scroll, Point to, Point from);
-/// Room over its content beside the inset Blood gave, for what shows there. It does not move for it.
-void scrollRoom(Node *scroll, float top);
-/// Its content at a scale, the content's point `of` where `in` is in the view, or as near as that goes. Smaller than the view
-/// it is in the middle when it `centers`, counted as `wide` when that is not 0; else at its start. Null ends it.
-struct Zoomed { float scale = 1, wide = 0; bool centers = false; };
-void scrollZoom(Node *scroll, const Zoomed *z, Point of, Point in);
-/// It sticks to the edge of the scroll view it is in (facet 211).
-bool isSticky(const Node &n);
-/// Has the scroll views around `n` show it.
-void scrollIntoView(Node *n);
-/// The same for a part of it, in its own points.
-void showPart(Node *n, Rect part);
-/// Moves the innermost scroll view around `n`, itself included, that can go that way. False when none could.
-bool scrollBy(Node *n, Point by);
 
 // ---- Registering: call these from a `VEIN_LOAD { ... }` block in your own file
 
@@ -762,18 +627,5 @@ void cancel(Timer t);
 using Ticket = uint64_t;
 Ticket frames(std::function<bool(double ms)> tick);
 void stopFrames(Ticket t);
-
-// ---- The environment
-
-bool reduceMotion();
-/// The size of text the user chose, 1 to 2.25, for text a part sizes itself.
-float textScale();
-/// The language the app set (`i18n.set_language`), empty while it follows the user's; the user's locale as a BCP 47
-/// tag; the languages to show texts in, the best first.
-const std::string &language();
-/// The language of the host's own words, as vein/own.blood counts them.
-uint32_t speaks();
-std::string localeTag();
-std::vector<std::string> languages();
 
 } // namespace vein

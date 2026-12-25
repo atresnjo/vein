@@ -175,12 +175,6 @@ void VeinQuit() { quit(); }
 uint32_t VeinOpenOutside(const char *what, uint64_t length) { return openOutside(wide(view(what, length))); }
 void VeinNotYet(const char *what, uint64_t length) { notYet(view(what, length)); }
 
-// ---- Colors. The devices are draw.blood's
-
-uint32_t VeinArgb(VeinColor c) { return argb(c); }
-uint32_t VeinArgbIn(VeinColor c, bool dark) { return argb(c, dark); }
-D2D1_COLOR_F VeinColorNow(VeinColor c) { return color(c); }
-
 // ---- Nodes. What a node is and does by itself is node.blood's
 
 Node *VeinAt(uint32_t slot) { return at(slot); }
@@ -192,12 +186,8 @@ bool VeinNodeWay(const Node *n, bool rests, Matrix *out) { const auto &m = rests
 void VeinNodeSetWay(Node *n, bool rests, const Matrix *m) { (rests ? n->rests : n->way) = *m; }
 void VeinNodeEndWay(Node *n, bool rests) { (rests ? n->rests : n->way).reset(); }
 void VeinNodeRedraw(Node *n) { n->redraw(); }
-Matrix VeinNodeToWindow(const Node *n) { return n->toWindow(); }
 bool VeinNodeLive(const Node *n) { return n->live(); }
 void VeinRelease(Node *n) { release(*n); }
-Matrix VeinPoseMatrix(const Pose *p, plain::Size size) { return poseMatrix(*p, size); }
-Matrix VeinPlaceOf(const Node *n) { return placeOf(*n); }
-Matrix VeinDrawnAt(const Node *n) { return drawnAt(*n); }
 void VeinPutIn(Node *n, Node *to) { putIn(n, to); }
 void VeinSeat(Node *n) { seat(n); }
 void VeinPutAway(Node *n) { putAway(n); }
@@ -212,7 +202,6 @@ void VeinWindowRedraw(Window *w) { w->redraw(); }
 Node *VeinWindowFocused(const Window *w) { return w->focused(); }
 void VeinWindowFocus(Window *w, Node *n, uint32_t how) { w->focus(n, Focused(how)); }
 void VeinWindowSeeThrough(Window *w, bool on) { w->seeThrough(on); }
-IDCompositionVisual *VeinWindowLayer(Window *w) { return w->layer(); }
 POINT VeinWindowScreen(const Window *w, plain::Point p) { return w->screen(p); }
 plain::Point VeinWindowFromScreen(const Window *w, POINT p) { return plain::of(w->fromScreen(p)); }
 bool VeinWindowPanel(const Window *w) { return w->panel(); }
@@ -223,16 +212,10 @@ bool VeinWindowActive(const Window *w) { return w->active(); }
 float VeinWindowTitleBar(const Window *w) { return w->titleBar(); }
 float VeinWindowTitleButtons(const Window *w) { return w->titleButtons(); }
 Node *VeinWindowToolbar(const Window *w) { return w->toolbar(); }
-Window *const *VeinWindows(uint32_t *count) { const auto &all = windows(); *count = uint32_t(all.size()); return all.data(); }
 
 // ---- Keys. The pointer and fingers are pointer.blood's
 
 plain::Reader VeinKeyChord(const Key *k) { return readerOf(k->chord); }
-const Key *VeinKey(uint32_t vk, uint32_t scan, bool down, bool repeat, uint32_t mods, const char *chord, uint64_t length) {
-    static Key k;
-    k = {vk, scan, down, repeat, mods, std::string(view(chord, length))};
-    return &k;
-}
 bool VeinTell(const char *service, uint64_t length, const uint8_t *args, uint64_t size) { return tell(view(service, length), view(args, size)); }
 
 // ---- Registering
@@ -353,10 +336,5 @@ void VeinCancel(Timer t) { cancel(t); }
 Ticket VeinFrames(bool (*f)(double, IUnknown *), IUnknown *data) { return frames(held<bool, double>(f, data)); }
 void VeinStopFrames(Ticket t) { stopFrames(t); }
 
-// ---- The environment
-
-plain::Reader VeinLanguage() { return lend(language()); }
-plain::Reader VeinLocaleTag() { return lend(localeTag()); }
-plain::Reader VeinLanguages() { return lend(languages()); }
 }
 }

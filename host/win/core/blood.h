@@ -24,8 +24,6 @@ double VeinRefreshes();
 /// Writes to where the log goes, without its "vein: ".
 void VeinSayPlainly(const char *text, uint64_t length);
 bool VeinQuitting();
-/// The app's first window, null before it is there.
-Window *VeinMainWindow();
 /// Whether a window of the core's was shown, even when it is minimized now.
 bool VeinWindowShows(const Window *w);
 /// Does the verb of a script that was registered with `onVerb` or `host.on_verb`; false when none has that name. `words` is a
@@ -50,17 +48,6 @@ uint64_t VeinCodeNow();
 uint64_t VeinCodeWork(uint64_t code, const uint8_t *said, uint64_t length);
 /// Events are heard again after a trap, so what they name has to stay.
 bool VeinCodeKept();
-
-// ---- scroll.blood
-
-/// Calls `f(data)`: a callback `void (*)(IUnknown *)` that C++ handed over with its state, kept as a number.
-void VeinRunHeld(uint64_t f, IUnknown *data);
-
-// ---- app.blood
-
-/// Draws every window again, when the app chose to look light or dark; and their title bars follow.
-void VeinRedrawAll();
-void VeinTitleBarsFollow();
 
 // ---- pointer.blood
 
@@ -172,7 +159,5 @@ bool VeinWinWantsGlass(Window *w);
 
 /// Whether a decoration leaves `p`, a point of the node's own, to be met: a cut or a hole answers no.
 bool VeinDecorReaches(Decor *decor, Node *n, plain::Point p);
-/// Calls `f(n, data)`: a function `bool (*)(Node *, IUnknown *)` that C++ handed over with its data, kept as a number.
-bool VeinRunWanted(uint64_t f, Node *n, IUnknown *data);
 }
 }

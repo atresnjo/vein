@@ -6,9 +6,14 @@
 
 namespace vein {
 extern "C" {
-// Exports of window.blood that only C++ calls. Those that Blood calls too are in ../blood.h and blood.h.
-uint32_t VeinWindowCount();
-Window *VeinWindowAt(uint32_t i);
+// Exports of window.blood that only C++ calls.
+Window *VeinMainWindow();
+Window *VeinWindowOf(HWND h);
+Window *VeinOpenPanel(Window *over, bool aside, bool frosted);
+void VeinPlacePanel(Window *panel, const RECT *to, float scale);
+void VeinHidePanel(Window *panel);
+void VeinClosePanel(Window *panel);
+void VeinWindowSetToolbar(Window *w, Node *bar, float height);
 void VeinEnvironment(OutText *out);
 bool VeinWindowRender(Window *w);
 plain::Rect VeinWindowStrip(const Window *w);
@@ -66,27 +71,13 @@ bool VeinObjectHeard() { return bool(hooks().object); }
 }
 
 namespace vein {
-/// A copy of window.blood's list, made again at each call, for C++ that goes through a vector.
-const std::vector<Window *> &windows() {
-    static std::vector<Window *> all;
-    all.resize(VeinWindowCount());
-    for (size_t i = 0; i < all.size(); i++) all[i] = VeinWindowAt(uint32_t(i));
-    return all;
-}
-Window *Window::of(HWND h) { return VeinWindowOf(h); }
 Win *winOf(HWND h) { return static_cast<Win *>(VeinWindowOf(h)); }
-Window *hostOf(Window *w) { return VeinHostOf(w); }
-Win *hostWin(Win *w) { return static_cast<Win *>(VeinHostOf(w)); }
-Window *front() { return VeinFront(); }
 Win *mainWindow() { return static_cast<Win *>(VeinMainWindow()); }
 std::string environment() { std::string s; VeinEnvironment(out(s)); return s; }
-float textScale() { return VeinTextScale(); }
 Window *openPanel(Window *over, bool aside, bool frosted) { return VeinOpenPanel(over, aside, frosted); }
 void placePanel(Window *panel, const RECT &to, float scale) { VeinPlacePanel(panel, &to, scale); }
-void thawPanel(Window *panel) { VeinThawPanel(panel); }
 void hidePanel(Window *panel) { VeinHidePanel(panel); }
 void closePanel(Window *panel) { VeinClosePanel(panel); }
-void actOnFront(uint32_t what) { VeinActOnFront(what); }
 
 bool Win::render() { return VeinWindowRender(this); }
 Rect Win::strip() const { const plain::Rect r = VeinWindowStrip(this); return {r.x, r.y, r.w, r.h}; }

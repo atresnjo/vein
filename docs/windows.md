@@ -68,11 +68,11 @@ Every `.cpp` in `host/win/*/` is compiled into the app. A file names the librari
 | `host/win/host.h` | the contract: nodes, drawing, input, registering, threads, the app |
 | `host/win/core/main.cpp` | `wWinMain`, the message loop, timers, `post`, the frame clock, the app's name and folders, the log |
 | `host/win/core/loop.cpp` | the conversation with Blood: events in, operations out; slots; what the parts registered |
-| `host/win/core/node.blood`, `color.blood`, `draw.blood` | boxes, their looks and hit testing; colors; devices and drawing the tree (`flat_node.cpp` and `flat_draw.cpp` have the methods of `Node` and host.h's functions for them, a line each) |
+| `host/win/core/node.blood`, `color.blood`, `draw.blood` | boxes, their looks and hit testing; colors; devices and drawing the tree (`flat_node.cpp` and `flat_draw.cpp` have what the C++ that is left calls of them, a line each) |
 | `host/win/core/paint.blood` | what a window shows: which part is drawn again, and the sheets around visuals of other devices (`Painter` of `core.h` holds a window's; `flat_paint.cpp` has what it asks of the C++, and `Node`'s destructor) |
-| `host/win/core/window.blood` | windows, their title bar, places, full screen, panels, screens, the environment (`flat_window.cpp` has host.h's functions for windows and what Blood reads of a `Win`, a line each) |
-| `host/win/core/pointer.blood`, `focus.blood`, `keys.blood`, `scroll.blood` | the mouse, fingers and pens; focus and Tab; keys and shortcuts; scroll views and their bars (`flat_pointer.cpp`, `flat_focus.cpp` and `flat_scroll.cpp` have host.h's functions for them, a line each) |
-| `host/win/core/app.blood`, `work.blood`, `script.blood` | appearance, languages, the app's life (`flat_app.cpp` has host.h's functions for languages, a line each); `Cmds.work`; `VEIN_SCRIPT` and its verbs (`flat_script.cpp` keeps those that parts add with `onVerb`) |
+| `host/win/core/window.blood` | windows, their title bar, places, full screen, panels, screens, the environment (`flat_window.cpp` has what the C++ that is left calls, and what Blood reads of a `Win`, a line each) |
+| `host/win/core/pointer.blood`, `focus.blood`, `keys.blood`, `scroll.blood` | the mouse, fingers and pens; focus and Tab; keys and shortcuts; scroll views and their bars (`flat_pointer.cpp` and `flat_focus.cpp` have what they ask of the C++, `flat_scroll.cpp` what the C++ calls of them) |
+| `host/win/core/app.blood`, `work.blood`, `script.blood` | appearance, languages, the app's life; `Cmds.work`; `VEIN_SCRIPT` and its verbs (`flat_script.cpp` keeps those that parts add with `onVerb`) |
 | `host/win/core/monitor.blood`, `crash.cpp` | the performance monitor and its panel; what is left of an app that crashed |
 | `host/win/core/core.h` | what these files share. Other folders use `host.h` alone |
 | `host/win/text/` | In Blood: `layout.blood` sets, measures and draws every text, with `style.blood` and `cut.blood`; `text.blood` is the text node and what Blood asks while it lays out; `fonts.blood`; `edit.blood` with `editor.blood` and `bounds.blood` has the letters, selection, undo and keys of a text that is edited; `input.blood` is the store of input methods; `field.blood` fields and areas, their paragraphs `sheet.blood`; `select.blood` selecting text nobody types in; `acts.blood` the menu of texts; `spell.blood` misspelled words; `attached.blood` pictures among words. What C++ of other parts still uses: `layout.h` (words, styles and pages, `flat_layout.cpp`), `input.h` for the loop, `field.h` (a node that is a `text::Acts`) |
@@ -159,14 +159,14 @@ between is drawn into it, for a filter or a mask to take. So a part draws with `
 `node->outline(inset)` is its shape with its corners, for decorations, clips and hit testing to agree. `drawn` is where it is
 drawn, which differs from `frame` on the way to a new one; `state` has `S_HOVERED`, `S_PRESSED`, `S_FOCUSED` and
 `S_WITHIN`; `fade` is a share of its opacity for what comes and goes; at 0 it takes no press either. Text and symbols ask
-`tint(node, color)` for the color a pressed or hovered box around them gives.
+`tint(node)` of `core/node.blood` for the color a pressed or hovered box around them gives.
 
 What another device draws (a web page, video) is a composition visual: the node returns it from `visual()`, the core puts it in
 the window and calls `placed(Placement)` after each frame that moved it. It covers what is drawn before it. What comes later in
 the tree and lies over it is drawn into another sheet above it, as large as the window, and so is the border of a box around it,
 or a decoration whose `tops` says so. Round corners of the boxes around it are cut by the core.
 
-**Backdrop.** Windows draws Mica or acrylic behind a whole window. A `K_MATERIAL` is a hole through which it shows; `punch(d, node)`
+**Backdrop.** Windows draws Mica or acrylic behind a whole window. A `K_MATERIAL` is a hole through which it shows; `punch(d, node)` of `core/draw.blood`
 makes one for a decoration. Inside a node that is translucent or cut to round corners, or above a video, there is none, and it is
 a plain color.
 
@@ -179,8 +179,8 @@ objects stay good. `brush(color)` is one shared brush: set, used at once, never 
 
 - **Points.** Blood speaks points, y down, from the top left of the parent's inside. `window->scale()` is pixels per point.
   The process is aware of the DPI of each monitor. A window that comes to another one gets a surface of the new DPI, and Blood
-  the new size. `Node::local`, `toWindow` and `Window::screen` turn one kind of point into another.
-- **Colors.** `argb(c)` and `color(c)` resolve a `VeinColor` for how the app shows now: light or dark, a system color, a mix. A
+  the new size. `n.local(p)`, `n.to_window()` and `w.screen(p)` turn one kind of point into another.
+- **Colors.** `host.win.core.color.shown(c)` and `host.color(c)` resolve a color for how the app shows now: light or dark, a system color, a mix. A
   part that keeps a resolved one compares it in `draw`.
 - **Blood lays out on the main thread and asks the host while it does**: for text the functions in `text/text.blood`, for a
   component the `size` given to `onNative`. What is measured is what is drawn: both go through `text::set`.
@@ -194,10 +194,10 @@ objects stay good. `brush(color)` is one shared brush: set, used at once, never 
 - **Leaving.** `Node::leaves` (or `hooks().leaves`) may keep a removed node until `release`: it is drawn as before, `leaving` is
   set, and it hears `gone` only then. Blood gives its slot to another at once, so it has one of the host's own from then on.
   What is kept by a slot has to go by `node->slot` or a `Ref`, not by a number written down before.
-- **Motion.** `frames(tick)` calls before each composition while it answers true. Respect `reduceMotion()`. `way` stands in for
-  the matrix of the pose while it is drawn, `rests` for the pointer; `poseMatrix` is the matrix of a pose.
-- **Pictures.** `picture(node)` records what a node with all in it draws, for a cross-fade or a drag.
-- **Paper.** `drawForPaper(dc, window)` draws a window for a printer, always light. `Draw::paper` is set then: leave out what only
+- **Motion.** `frames(tick)` calls before each composition while it answers true. Respect `reduce_motion()` of `core/app.blood`. `way` stands in for
+  the matrix of the pose while it is drawn, `rests` for the pointer; `matrix` of `core/pose.blood` is the matrix of a pose.
+- **Pictures.** `picture(node)` of `core/draw.blood` records what a node with all in it draws, for a cross-fade or a drag.
+- **Paper.** `for_paper(dc, window)` there draws a window for a printer, always light. `Draw::paper` is set then: leave out what only
   makes sense on a screen, as the core does with scroll bars, shadows, focus rings and materials.
 
 ## What Blood hears
@@ -426,8 +426,8 @@ context menu of `F_MENU`, `bar.blood` the menu bar and the reading of described 
   `DETACH`, in a *panel*, and it leaves from there with its own motion. `around(node)` finds it, `top_modal(window)` the
   one that lets nothing under it be used, and `cover` is its backdrop: what an effect that takes the whole overlay along needs.
   They are placed before each frame of their window (`hooks().drawing`), so nobody has to say that an anchor moved.
-- **Panels** (`openPanel`, `placePanel`, `closePanel` in `host.h`) are windows without a frame. They are in `windows()`, and
-  `panel()` tells them from real ones; `front()` and `hostOf` answer the real one. Presses do not activate them; `focus` of a node in
+- **Panels** (`open_panel`, `place_panel`, `close_panel` in `core/window.blood`) are windows without a frame. They are in `host.windows()`, and
+  `w.panel()` tells them from real ones; `host.front()` and `host_of` answer the real one. Presses do not activate them; `focus` of a node in
   them gives them the keyboard, and the window they belong to goes on looking active. Tab, `outward()` and slides
   go across them. `hooks().closing` says that a window goes, for what floats over it.
 - **Material.** A panel has Windows' own acrylic, corners (8 or 4 points) and shadow. Within a window it is what lies below, blurred
@@ -493,11 +493,11 @@ What other parts need to know, all in `host.h`:
   them in `hooks().hand`, before any of this.
 - **A text** is known by `types()` or the text cursor (`cursor` 2). A finger that rests on it presses with two `clicks`, and once lifted,
   without having moved, with the right button, for its menu.
-- `pointerAt()` is where the user pressed last, by finger too. `GetCursorPos` is where the mouse was left.
+- `pointer_at()` of `core/pointer.blood` is where the user pressed last, by finger too. `GetCursorPos` is where the mouse was left.
 - `hooks().message` gets `WM_LBUTTONDOWN`, `WM_MOUSEMOVE` and `WM_LBUTTONUP` for the first finger as well: who answers true to the first gets
   the others, and nothing below is pressed.
-- `pressTaken()` ends a press for a drag that a part takes over; `askMenu(node)` asks for a context menu.
-- **Scroll views**: `scrollHold` and `scrollPlace` move one past its ends, `scrollRoom` gives it room at the top, `scrollZoom` its scale.
+- `press_taken()` there ends a press for a drag that a part takes over; `ask_menu(node)` asks for a context menu.
+- **Scroll views** (`core/scroll.blood`): `hold` and `place_held` move one past its ends, `room` gives it room at the top, `zoom_to` its scale.
 
 Left out: refreshing with the mouse or a touchpad, for Windows does not say when fingers leave a touchpad; handles at the ends of a
 selection; the pressure and tilt of a pen, which Blood has no events for.
@@ -624,7 +624,7 @@ Written, and tried as [State](#state) says. How each is made:
 What other parts need to know:
 
 - Editions of Windows without media (N) lack Media Foundation: ask `media::ready()` before calling it, and say `NO_MEDIA`.
-- `keyTo` (`host.h`) is for a view with a window of its own that gets keys: the app's commands hear them first.
+- `key_to` (`core/keys.blood`) is for a view with a window of its own that gets keys: the app's commands hear them first.
 - Fingers and pens on a web page are the page's, from the first touch to the last, so that it can be pinched and hears of touches:
   `web_input.blood` takes them in `hooks().hand`, before `touch/` does. When WebView2 does not take one, it comes as a wheel (`rolls`).
 - A map drags (`drags`) and is pinched (`Node::pinch`) by itself; of a video only the time does, and all of its floating window.
@@ -654,7 +654,7 @@ What other parts build on, all in `host/win/controls/`:
 - **Panels** (`flyout.blood`): one at a time, for what is no menu. The keyboard stays with the control, and its keys go to the panel first.
 - **Typing** (`entry.blood`): a line in a control, with input methods, undo and the clipboard; the control hands its events on.
 
-The core has for it, and for others: `contrast()` and `contrastColor`, `textScale()`, `hooks().unused` (a key that nothing took: Return for the
+The core has for it, and for others: `contrast()` and `contrast_color` (`color.blood`), `text_scale()` (`window.blood`), `hooks().unused` (a key that nothing took: Return for the
 main button), and `seat` (a slot for a node of the host's own, so that it lies among Blood's and not above them). In a contrast theme a box
 filled with `FILL` gets a line around it (`core/look.blood`), as these themes have no second shade. Fills that an app mixes itself stay as they are.
 
@@ -691,7 +691,7 @@ events 3500 to 3506 and 5600.
 
 What other parts build on:
 
-- **`Window::setToolbar`** (core) lays a node of the host's along the top of a window. `titleBar()` counts it in the first window, and `titleButtons()`
+- **`set_toolbar`** (`core/window.blood`) lays a node of the host's along the top of a window. `titleBar()` counts it in the first window, and `titleButtons()`
   is what the window's buttons take of its end. In a view's window Blood's nodes are in a page of their own below it, so `WindowNode::inside()` is not `root()`.
 
 Without a meaning here, as on the Mac: what `Page` says of a bar, `Split.front`, `Tabs.sidebar` and `minimize`, `Item.place`, `alone` and `always`.

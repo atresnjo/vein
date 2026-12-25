@@ -370,8 +370,9 @@ rest of the host. What a report says of the app it is told at the start, by `Vei
 
 ## The rest of the host, seen from Blood
 
-What is still C++ is there in two layers. `host.C.Vein…` are the functions of `host/win/blood.h`, one for nearly everything
-`host.h` has. `host/win/node.blood` and `host/win/blood.blood` make of them what you use:
+What is Blood already is called by its name: `host.win.core.scroll.around(n)`, `host.win.core.app.reduce_motion()`,
+`host.win.core.color.dark()`, `host.win.core.window.open_panel(…)`. What is still C++ is there in two layers. `host.C.Vein…` are the functions of
+`host/win/blood.h`: only what no Blood has. `host/win/node.blood` and `host/win/blood.blood` make of them what you use:
 
 | | |
 |---|---|
@@ -451,7 +452,7 @@ fn draw(me: host.NodeCalls, n: host.Node, d: host.Draw) needs { host.win.All, st
 
 - `host.color` turns a color of the app's into what it is now, light or dark. `host.brush` lends one brush: use it before you ask for
   another. Nothing is made anew for a frame.
-- Layers and clips go through `host.C.VeinEnterLayer`, `VeinEnterClip` and `VeinLeave`, which must pair.
+- Layers and clips go through `enter_layer`, `enter_clip` and `leave` of `host.win.core.draw`, which must pair.
 - Pictures, shadows and gradients that cost something to make are kept in the state as `win.Strong`. `host.gfx().generation` tells when
   the device is another one and they have to be made again.
 
