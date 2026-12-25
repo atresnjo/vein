@@ -858,10 +858,12 @@ final class VeinCode extends View implements VeinFieldConnection.Listener, VeinF
     }
     /** Keeps the end of the text, and the caret, above the keyboard. */
     private void avoid() {
-        float now = keyboardOver();
+        float now = keyboardOver(), was = over;
         if (now == over) return;
         over = now;
         fit();
+        // Covered less, after the page brought it up: what it scrolled for the keyboard comes back.
+        if (now < was) sy = Math.max(0, Math.min(sy - (was - now), maxY()));
         float[] k = caretAt(f.head);
         if (over > 0 && k != null && k[1] + k[3] > sy + seenH()) sy = Math.max(0, Math.min(k[1] + k[3] + f.pad - seenH(), maxY()));
         invalidate();
@@ -869,9 +871,11 @@ final class VeinCode extends View implements VeinFieldConnection.Listener, VeinF
         tellSeen();
     }
     private final ViewTreeObserver.OnGlobalLayoutListener laid = this::avoid;
-    @Override protected void onAttachedToWindow() { super.onAttachedToWindow(); getViewTreeObserver().addOnGlobalLayoutListener(laid); }
+    private final ViewTreeObserver.OnScrollChangedListener moved = this::avoid; // a scroll view around it brought it above the keyboard
+    @Override protected void onAttachedToWindow() { super.onAttachedToWindow(); getViewTreeObserver().addOnGlobalLayoutListener(laid); getViewTreeObserver().addOnScrollChangedListener(moved); }
     @Override protected void onDetachedFromWindow() {
         getViewTreeObserver().removeOnGlobalLayoutListener(laid);
+        getViewTreeObserver().removeOnScrollChangedListener(moved);
         stopBlink();
         hideHandles();
         if (menu != null) menu.finish();
