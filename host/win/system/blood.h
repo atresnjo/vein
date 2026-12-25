@@ -43,10 +43,6 @@ uint32_t VeinOwnMessage();
 // settings_win.blood
 /// Makes the queue of file work, so that the app waits for it at its end before what others keep then.
 void VeinDiskReady();
-/// `f` in the queue of the secrets, one after the other; the app waits for it at its end. `VeinVaultReady` makes the queue,
-/// on the UI thread, before another thread uses it.
-void VeinVault(void (*f)(uint64_t data), uint64_t data);
-void VeinVaultReady();
 /// `sys::aside`: on a thread of Windows' pool that may wait long, with COM there.
 void VeinAside(void (*f)(uint64_t data), uint64_t data);
 
