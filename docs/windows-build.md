@@ -93,6 +93,8 @@ extern service Disk {
 }
 ```
 
+- The app's `package.blood` has to allow the names: `ffi: .Some { value: Ffi { symbols: ["vein_*", "counter_*"] } }`. `Disk` then goes into the
+  `needs` of what calls it, and into the `provide` around `vein.send`.
 - Only plain types cross: numbers, addresses, structs. No C++ exception may leave such a function.
 - **These files see nothing of the host**: no header of it is on the include path, and none is meant for them. They cannot add a native view, a
   service, a source, a facet or a verb of a script; those are the host's own, in Blood, in `host/win`.
