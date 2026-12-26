@@ -20,6 +20,7 @@ linux_settings() {
   printf 'app=%s\nname=%s\nid=%s\nversion=%s\nbuild=%s\n' "$app" "$NAME" "$ID" "$VERSION" "$BUILD"
   printf 'width=%s\nheight=%s\nmin_width=%s\nmin_height=%s\nschemes=%s\n' "$WIDTH" "$HEIGHT" "$MIN_WIDTH" "$MIN_HEIGHT" "$SCHEMES"
   if [ -f "$out/languages" ]; then printf 'languages=%s\n' "$(paste -s -d ' ' "$out/languages")"; fi
+  [ -z "${LINUX_PDF:-}" ] || printf 'pdf=%s\n' "$LINUX_PDF"
   printf 'files=%s\n' "$(linux_files | awk '{ for (i = 2; i <= NF; i++) printf "%s%s", n++ ? " " : "", $i }')"
 }
 
