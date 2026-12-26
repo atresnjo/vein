@@ -167,8 +167,15 @@ An AppImage would be one file instead, but it would have to bring GTK and all be
 of others in front of the app and FUSE 2, which Ubuntu 24.04 does not install. The archive is only the app.
 
 Both add the app to the menus with its icon, its links (`SCHEMES`) and its types of files (`CFBundleDocumentTypes` in `PLIST`), and have the licences of
-what is in them. Icons are made of `icon.png` without other programs. The `.deb` of an app with `NSFaceIDUsageDescription` in `PLIST` also tells polkit
-that the app may ask for the user's password, with those words; nobody can say that for one person's archive. In `apps/NAME/vein.conf`:
+what is in them. Icons are made of `icon.png` without other programs.
+
+An app with `NSFaceIDUsageDescription` in `PLIST` may ask for the user's password (`confirm` in `system/settings.blood`). polkit does that only for an
+app it has a file of in `/usr/share/polkit-1/actions`. The `.deb` puts it there. The archive installs for one person, who may not: `./install` says the
+one command an administrator types for it, `sudo install -m 644 ~/.local/share/gallery-app/current/polkit/ID.policy /usr/share/polkit-1/actions/`, and
+until then `confirm` answers "unsupported". `./install --remove` leaves that file, which `sudo rm` takes away. There is no `.rpm`; who makes one puts
+the same file in the same place.
+
+In `apps/NAME/vein.conf`:
 
 | Setting | |
 |---|---|

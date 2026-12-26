@@ -48,3 +48,8 @@ mv "$new" "$to/$own"; ln -s "$own" "$to/.current-$$"; mv -fT "$to/.current-$$" "
 rm -f "$to/next" "$to/trial" "$to/refused"; sync -f "$to" 2>/dev/null || sync
 "$to/$own/install" --entries
 echo "$name is installed; it is in your menus, and in a terminal it is $package."
+# What a person alone cannot install, and the app does without: docs/linux-build.md.
+if [ -f "$here/polkit/$id.policy" ] && [ ! -e "/usr/share/polkit-1/actions/$id.policy" ]; then
+  echo "It can ask for your password, to be sure that it is you, once an administrator allows it:"
+  echo "  sudo install -m 644 '$to/current/polkit/$id.policy' /usr/share/polkit-1/actions/"
+fi

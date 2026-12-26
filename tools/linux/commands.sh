@@ -36,15 +36,15 @@ linux_metainfo() {
 }
 
 # What polkit has to know to ask for the user's password when the app wants to be sure that it is them (`confirm` in system/settings.blood):
-# only a package of the system can say it. The app says so, and why, as for Face ID.
-linux_policy() { # DIR
+# only the system's administrator can say it, and a package they install. The app says so, and why, as for Face ID.
+linux_policy() { # DIR, which gets ID.policy
   why=$(printf %s "$PLIST" | perl -0ne 'print $1 if m{<key>NSFaceIDUsageDescription</key>\s*<string>(.*?)</string>}s'); [ -n "$why" ] || return 0
-  mkdir -p "$1/polkit-1/actions"
+  mkdir -p "$1"
   {
     printf '<?xml version="1.0" encoding="UTF-8"?>\n<!DOCTYPE policyconfig PUBLIC "-//freedesktop//DTD PolicyKit Policy Configuration 1.0//EN" "http://www.freedesktop.org/standards/PolicyKit/1/policyconfig.dtd">\n<policyconfig>\n'
     printf '  <action id="%s.confirm">\n    <description>%s</description>\n    <message>%s</message>\n    <icon_name>%s</icon_name>\n' "$ID" "$(xml "$NAME")" "$why" "$ID"
     printf '    <defaults><allow_any>no</allow_any><allow_inactive>no</allow_inactive><allow_active>auth_self</allow_active></defaults>\n  </action>\n</policyconfig>\n'
-  } > "$1/polkit-1/actions/$ID.policy"
+  } > "$1/$ID.policy"
 }
 
 # DIR: what lies in /usr/share of a system, or ~/.local/share of a person. PROGRAM is what the menus start.
@@ -91,7 +91,7 @@ package_linux() {
   root="$out/package"; rm -rf "$root"; mkdir -p "$root/deb/usr/lib/$pkg" "$root/deb/usr/bin" "$root/control" "$root/tar"
   cp -R "$bundle/." "$root/deb/usr/lib/$pkg/"; find "$root" -name .DS_Store -exec rm {} +
   ln -s "../lib/$pkg/$NAME" "$root/deb/usr/bin/$pkg"
-  linux_share "$root/deb/usr/share" "/usr/lib/$pkg/$NAME"; linux_policy "$root/deb/usr/share"
+  linux_share "$root/deb/usr/share" "/usr/lib/$pkg/$NAME"; linux_policy "$root/deb/usr/share/polkit-1/actions"
   linux_licenses "$root/deb/usr/share/doc/$pkg/licenses"
   { printf 'Format: https://www.debian.org/doc/packaging-manuals/copyright-format/1.0/\nUpstream-Name: %s\nComment: %s, Vein, Blood and what is in them: the texts are in /usr/share/doc/%s/licenses.\n' "$NAME" "$NAME" "$pkg"; } > "$root/deb/usr/share/doc/$pkg/copyright"
   # The version of a package begins with a digit.
@@ -104,7 +104,7 @@ package_linux() {
   perl tools/linux/pack.pl deb "$root/control" "$root/deb" "$out/${pkg}_${VERSION}_$deb.deb" || die "the .deb could not be packed"
   # For the archive: the app's folder as it is, what the menus need beside it, and the installer.
   cp -R "$bundle" "$root/tar/app"; find "$root/tar" -name .DS_Store -exec rm {} +
-  linux_share "$root/tar/share" "@PROGRAM@"; linux_licenses "$root/tar/licenses"
+  linux_share "$root/tar/share" "@PROGRAM@"; linux_policy "$root/tar/polkit"; linux_licenses "$root/tar/licenses"
   sed "s|@ID@|$ID|g; s|@PACKAGE@|$pkg|g; s|@VERSION@|$VERSION|g" tools/linux/install.sh > "$root/tar/install"; printf '%s\n' "$NAME" > "$root/tar/name"; chmod +x "$root/tar/install"
   perl tools/linux/pack.pl tar "$root/tar" "$out/$pkg-$VERSION-linux-$arch.tar.gz" "$pkg-$VERSION" || die "the archive could not be packed"
   rm -rf "$root"
