@@ -50,7 +50,9 @@ few instructions in their place that load it at the first call. Ask `vein_has_we
 | `host/linux/script.blood` | `VEIN_SCRIPT`, which `bin/vein check` drives an app with; a part adds a verb with `script.on_verb` | build |
 | `host/linux/window.blood` | the main window, windows of `View.window` (facet 17, `ON_WINDOW`), `window act`, `place` and `rect`, full screen | core |
 | `host/linux/pointer.blood` | presses, taps, double clicks, drags, holds, hovering, cursors; `ON_POINTER` (facets 5, 14, 16, 110, 111, 401) | core |
-| `host/linux/scroll.blood` | scroll views: the wheel, the touchpad and its glide, `OP_SCROLL_TO`, the bar, `EV_SCROLL` | core |
+| `host/linux/scroll.blood` | scroll views: the wheel, the touchpad and its glide, `OP_SCROLL_TO`, the service `scroll`, stops, insets and the rest of facet 12, headers that stick (211), the bar, `EV_SCROLL`, what the keyboard focuses brought into sight | core |
+| `host/linux/swipe.blood` | rows that slide sideways under two fingers to show their actions (facet 212, `ON_SWIPE`) | core |
+| `host/linux/inside.blood`, `gesture.blood` | a press or the focus anywhere inside a container (facets 640, 641); pinch and turn (112, 113) | core |
 | `host/linux/keys.blood`, `focus.blood` | shortcuts (facets 4 and 400, Ctrl as the main key), typed text, Tab, focus stops and traps (facet 3), `ON_FOCUS` | core |
 | `host/linux/looks.blood` | tells `draw/box.blood` when the pointer or the focus changed what state a node is in | core |
 | `host/linux/color.blood`, `look.blood`, `env.blood` | vein's system colors as Adwaita has them; light or dark, the text scale and less motion from the desktop; the environment's bytes | core |
