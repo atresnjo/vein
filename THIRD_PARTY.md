@@ -5,15 +5,17 @@ app made with Vein contains the parts it uses, so whoever ships one probably has
 
 | What | Where | From | License |
 |---|---|---|---|
-| Parts of the code, see [below](#nsh) | files in `vein/`, `plot/`, `base/` and `host/win/` | [nsh](https://github.com/longbridge/nsh) | Apache License 2.0 |
+| Parts of the code, see [below](#nsh) | files in `vein/`, `plot/`, `base/`, `host/android/`, `tools/android/` and `host/win/` | [nsh](https://github.com/longbridge/nsh) | Apache License 2.0 |
 | Emoji, their groups, versions and skin tones | `base/emoji.blood`, written by `tools/emoji` | [emojibase-data](https://github.com/milesj/emojibase) 18.0 | MIT |
 | Names and keywords of the emoji | `base/emoji.blood` | [Unicode CLDR](https://cldr.unicode.org) | Unicode License v3 |
 | Rules for plural forms | `i18n/words.blood` | [Unicode CLDR](https://cldr.unicode.org) | Unicode License v3 |
 | HTML's named characters | `base/md_entities.blood` | [WHATWG HTML Standard](https://html.spec.whatwg.org/multipage/named-characters.html) | BSD 3-Clause |
-| Measures of the font STIX Two Math; the font itself is not here, but builds of Windows apps with formulas carry the Mac's copy of it | `base/math_font.blood`, written by `tools/math_font` | [STIX Fonts](https://github.com/stipub/stixfonts) 2.13 | SIL Open Font License 1.1 |
+| Measures of the font STIX Two Math; builds of Windows apps with formulas carry the Mac's copy of the font, those of Android apps the one below | `base/math_font.blood`, written by `tools/math_font` | [STIX Fonts](https://github.com/stipub/stixfonts) 2.13 | SIL Open Font License 1.1 |
+| The font STIX Two Math, unchanged (release 2.13 b171), for formulas on Android, which lacks it; it goes into the `.apk` of an app that names it | `host/android/draw/math/STIXTwoMath-Regular.otf`, with `OFL.txt` | [STIX Fonts](https://github.com/stipub/stixfonts) 2.13 b171 | SIL Open Font License 1.1 |
 | The loader of WebView2, in Windows apps that show web pages. It is not in this repository: `tools/windows/setup` fetches it | `host/win/media/use/web.blood` | [Microsoft.Web.WebView2](https://www.nuget.org/packages/Microsoft.Web.WebView2) 1.0.4443.33 | BSD 3-Clause |
-| ThumbHash | `host/shared/image_hash.blood`, `host/win/picture/hash_pixels.blood` | [ThumbHash](https://github.com/evanw/thumbhash) | MIT |
-| BlurHash | `host/shared/image_hash.blood`, `host/win/picture/hash_pixels.blood` | [BlurHash](https://github.com/woltapp/blurhash) | MIT |
+| ThumbHash | `host/shared/image_hash.blood`, `host/win/picture/hash_pixels.blood`, `host/android/java/io/github/atresnjo/vein/VeinImageHash.java` | [ThumbHash](https://github.com/evanw/thumbhash) | MIT |
+| BlurHash | `host/shared/image_hash.blood`, `host/win/picture/hash_pixels.blood`, `host/android/java/io/github/atresnjo/vein/VeinImageHash.java` | [BlurHash](https://github.com/woltapp/blurhash) | MIT |
+| Paths of the symbols on Android | `host/android/java/io/github/atresnjo/vein/VeinImageSymbols.java`, `host/android/draw/symbols/extra_paths.txt` | [Fluent UI System Icons](https://github.com/microsoft/fluentui-system-icons) | MIT |
 | Paths of symbols Windows has no sign for | `host/win/picture/symbol_paths.blood` | [Fluent UI System Icons](https://github.com/microsoft/fluentui-system-icons) | MIT |
 | Ticks of a scale | `plot/scale.blood` | [d3-array](https://github.com/d3/d3-array) | ISC |
 | Squarified treemap | `plot/tree.blood` | [d3-hierarchy](https://github.com/d3/d3-hierarchy) | ISC |
@@ -31,12 +33,18 @@ The Gallery loads sample pictures, sounds and videos from the web while it runs.
 ## nsh
 
 Parts of Vein are translated from nsh (https://github.com/longbridge/nsh), Copyright 2026 Longbridge, Apache License 2.0.
-They were translated and changed: to Blood, and for the Windows host to C++. They are in these files:
+They were translated and changed: to Blood, for Android to Java and the shell, and for the Windows host to C++. They are in these files:
 
 `vein/motion.blood`, `plot/flow.blood`, `plot/tree.blood`, `base/md_stream.blood`, `base/diff.blood`,
 `base/diff_patch.blood`, `base/code_edit.blood`, `base/code_text.blood`, `base/languages.blood`, `base/syntax.blood`,
 `base/grid.blood`, `base/color.blood`, `base/pagination.blood`, `base/emoji.blood`, `base/rich_history.blood`,
 `base/rich_step.blood`, `base/rich_schema.blood`, `base/rich_rules.blood`,
+`host/android/java/io/github/atresnjo/vein/VeinBox.java`,
+`host/android/java/io/github/atresnjo/vein/VeinActivity.java`, `host/android/java/io/github/atresnjo/vein/VeinSystemAsk.java`,
+`host/android/java/io/github/atresnjo/vein/VeinTextHandle.java`, `host/android/java/io/github/atresnjo/vein/VeinFieldEntry.java`,
+`host/android/java/io/github/atresnjo/vein/VeinFieldConnection.java`, `host/android/java/io/github/atresnjo/vein/VeinSystemFiles.java`,
+`host/android/java/io/github/atresnjo/vein/VeinImageBlur.java`,
+`tools/android/vein.sh`, `tools/android/commands.sh`,
 `host/win/core/window.blood`, `host/win/core/paint.blood`,
 `host/win/drop/board.blood`, `host/win/drop/carry.blood`, `host/win/drop/drop.blood`,
 `host/win/drop/formats.blood`,
@@ -289,6 +297,10 @@ For shadcn/ui:
 For Tailwind CSS:
 
     Copyright (c) Tailwind Labs, Inc.
+
+For Fluent UI System Icons:
+
+    Copyright (c) 2020 Microsoft Corporation
 
 For Visual Studio Code:
 

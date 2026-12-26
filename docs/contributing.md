@@ -1,7 +1,8 @@
 # Changing Vein
 
 For whoever adds to Vein itself. The [README](../README.md) tells how to make an app with it, and
-[How the host works](blood-host.md) has the details of the native half, and [the Windows host in Blood](windows-blood-host.md) those of Windows.
+[How the host works](blood-host.md) has the details of the native half, [the Windows host in Blood](windows-blood-host.md) those of Windows,
+and [Vein on Android](android.md) those of Android, where most of the host is Java.
 
 Everything is [Blood](https://blood-lang.org), also the hosts for the Mac, iOS and [Windows](windows.md). An app has a `State`, a `Msg`, `view(s, mut v)` and
 `on(mut s, msg, mut c)`, as `apps/counter` shows.
@@ -79,6 +80,7 @@ bin/vein host                   # checks the host for every system and runs its 
 bin/vein build gallery          # finds what a check does not, such as a missing symbol
 bin/vein build gallery --ios
 bin/vein build gallery --windows   # after a change to host/win, also with --x64
+bin/vein build gallery --android   # after a change to host/android, jvm or what vein/ asks of a host
 bin/vein test                   # logic without a window; tests are in *_tests.blood beside the code, and
                                 # vein.Probe tests an interface there (docs/ui-tests.md)
 bin/vein check                  # the Gallery off the screen, page by page; --ios for the simulator

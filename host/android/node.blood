@@ -1,0 +1,210 @@
+/// The nodes on screen, by slot: their views, which the Java layer makes, and what is known of them to draw them again
+/// when the look turns light or dark.
+namespace host.android.node
+
+/// `view`: the node's view, or the holder of a kind of its own. `gone`: a `Hooks.slot` that hears that the node went,
+/// of its component or source. `fg`: the color of its text. `x` to `h`: its frame in points.
+@derive(Copy) pub struct Node {
+    pub view: jvm.Global, pub kind: u32, pub parent: u32, pub gone: u64
+    pub paint: host.Paint, pub painted: bool, pub fg: host.Color, pub inked: bool
+    pub x: f32, pub y: f32, pub w: f32, pub h: f32
+}
+const NODES: jvm.Table<Node> = jvm.table("android.node.all")
+
+pub fn at(slot: u32) -> Node needs { host.android.All, std.Unsafe } { NODES.at(slot.to_u64()) }
+pub fn edit<R>(slot: u32, f: (mut Node) -> R) -> R needs { host.android.All, std.Unsafe } { NODES.edit(slot.to_u64(), f) }
+pub fn count() -> u64 needs { host.android.All, std.Unsafe } { NODES.len() }
+/// The node's view; null for slot 0, a gone one, and a source.
+pub fn view(slot: u32) -> Option<jvm.Obj> needs { host.android.All, std.Unsafe } { if slot == 0 { .None } else { NODES.at(slot.to_u64()).view.get() } }
+/// The slot's node goes, its views stay where Java has them: `remove` took them out. What its views and source
+/// tell from now on reaches nobody, also once the slot is another node's (`Vein.went`).
+pub fn forget(slot: u32) needs { host.android.All, std.Unsafe } {
+    went(slot)
+    let n = at(slot)
+    if n.gone != 0 { host.android.Run.slot(n.gone, slot) }
+    jvm.let_go(n.view)
+    NODES.clear(slot.to_u64())
+}
+/// Ends the slot's generation in Java: the tickets taken for it (`Vein.ticket`) tell nothing any more.
+fn went(slot: u32) needs { host.android.All, std.Unsafe } {
+    jvm.static_v(host.android.vein(), host.android.java().went, [jvm.uint(slot)][..])
+}
+/// Tells Java the slot of a view a part made, so that `remove` finds it.
+fn mark(slot: u32, v: Option<jvm.Obj>) needs { host.android.All, std.Unsafe } {
+    if !(v is .None) { jvm.static_v(host.android.vein(), host.android.java().mark, [jvm.obj(v), jvm.uint(slot)][..]) }
+}
+/// Keeps `v` as the slot's view.
+pub fn put(slot: u32, kind: u32, parent: u32, v: Option<jvm.Obj>) needs { host.android.All, std.Unsafe } {
+    let kept = jvm.keep(v)
+    let old = at(slot).view
+    jvm.let_go(old)
+    edit(slot, { mut n => n.view = kept; n.kind = kind; n.parent = parent; n.gone = 0; n.painted = false; n.inked = false })
+}
+
+// --- Operations
+
+/// A plain box, made by the Java layer: `Vein.make` knows boxes (0), texts (1) and scroll views (2).
+pub const BOX: i32 = 0
+pub const TEXT: i32 = 1
+pub const SCROLL: i32 = 2
+pub fn make(class: i32, slot: u32) -> Option<jvm.Obj> needs { host.android.All, std.Unsafe } {
+    let j = host.android.java()
+    jvm.static_o(host.android.vein(), j.make, [jvm.int(class), jvm.uint(slot)][..])
+}
+
+/// `OP_CREATE`: a node of `kind` in `parent`, 0 for the root.
+pub fn create(slot: u32, kind: u32, parent: u32) needs { host.android.All, std.Unsafe } {
+    let maker = host.android.plug.kind(kind)
+    if maker != 0 {
+        // The maker may ask `at(slot)` for the parent: an overlay's anchor, a menu's owner.
+        edit(slot, { mut n => n.kind = kind; n.parent = parent })
+        let v = host.android.Run.kind(maker, slot, kind)
+        mark(slot, v)
+        put(slot, kind, parent, v)
+        if kind < host.android.K_FLOATING { add(parent, v) }
+        return
+    }
+    if kind == host.android.K_LISTEN { put(slot, kind, parent, .None); return }
+    if kind == host.K_TEXT { host.android.text.untyped(slot) }
+    let class = if kind == host.K_TEXT { TEXT } else if kind == host.K_SCROLL { SCROLL } else { BOX }
+    let v = make(class, slot)
+    put(slot, kind, parent, v)
+    if kind >= host.android.K_FLOATING {
+        // A sheet, an overlay, a window or a menu that nobody shows: a box out of sight, so that what is in it has a place.
+        host.android.plug.not_yet("kind $kind")
+        return
+    }
+    if !(kind == host.android.K_BOX || kind == host.K_TEXT || kind == host.K_SCROLL || kind == host.K_MATERIAL) { host.android.plug.not_yet("kind $kind") }
+    add(parent, v)
+}
+/// `OP_NATIVE`: a component by name.
+pub fn native(slot: u32, parent: u32, name: str, at: u64, n: u32) needs { host.android.All, std.Unsafe } {
+    let r = host.Reader { at, end: at + n.to_u64() }
+    let .Some(c) = host.android.plug.find_native(name) else {
+        host.android.plug.not_yet("component $name")
+        let v = make(BOX, slot)
+        put(slot, host.android.K_NATIVE, parent, v)
+        add(parent, v)
+        return
+    }
+    let v = host.android.Run.made(c.made, slot, r)
+    mark(slot, v)
+    put(slot, host.android.K_NATIVE, parent, v)
+    edit(slot, { mut s => s.gone = c.gone })
+    setter(slot, c.set)
+    add(parent, v)
+    if c.set != 0 { host.android.Run.set(c.set, slot, v, r) }
+}
+/// `OP_NATIVE_SET`: new arguments of a component.
+pub fn native_set(slot: u32, at: u64, n: u32) needs { host.android.All, std.Unsafe } {
+    // The component is known by what made its node: find it again by the name kept with it.
+    let set = SETS.at(slot.to_u64()).code
+    if set != 0 { host.android.Run.set(set, slot, view(slot), host.Reader { at, end: at + n.to_u64() }) }
+}
+@derive(Copy) struct Code { code: u64 }
+const SETS: jvm.Table<Code> = jvm.table("android.node.sets")
+/// Remembers what hears new arguments of the slot's component.
+pub fn setter(slot: u32, code: u64) needs { host.android.All, std.Unsafe } { SETS.edit(slot.to_u64(), { mut c => c.code = code }) }
+
+/// `OP_LISTEN`: a source starts, or starts again with other arguments.
+pub fn listen(slot: u32, name: str, args: u64, n: u32) needs { host.android.All, std.Unsafe } {
+    let was = at(slot)
+    // With other arguments it is another source: what the one before still tells is not heard.
+    if was.gone != 0 { went(slot); host.android.Run.slot(was.gone, slot) }
+    edit(slot, { mut s => s.kind = host.android.K_LISTEN; s.gone = 0 })
+    let .Some(src) = host.android.plug.find_source(name) else { host.android.plug.not_yet("source $name"); return }
+    edit(slot, { mut s => s.gone = src.gone })
+    host.android.Run.source(src.start, slot, host.Reader { at: args, end: args + n.to_u64() })
+}
+
+/// Puts `v` into the view of `parent`, the root for 0.
+pub fn add(parent: u32, v: Option<jvm.Obj>) needs { host.android.All, std.Unsafe } {
+    if v is .None { return }
+    let j = host.android.java()
+    jvm.static_v(host.android.vein(), j.add, [jvm.obj(view(parent)), jvm.obj(v)][..])
+}
+
+/// `OP_REMOVE`: the node and what is in it. Java takes the view out and answers the slots of all views in it, which go too.
+pub fn remove(slot: u32) needs { host.android.All, std.Unsafe } {
+    host.android.plug.removing(slot)
+    let n = at(slot)
+    let v = n.view.get()
+    if v is .None { forget(slot); return }
+    let j = host.android.java()
+    let slots = jvm.static_o(host.android.vein(), j.remove, [jvm.obj(v)][..])
+    let all = ints(slots)
+    for s in all { if s != slot && s != 0 { forget(s) } }
+    forget(slot)
+    SETS.clear(slot.to_u64())
+}
+/// The numbers of an `int[]`.
+fn ints(a: Option<jvm.Obj>) -> Vec<u32> needs { host.android.All, std.Unsafe } {
+    let all = jvm.ints_of(a)
+    let out: Vec<u32> = Vec.with_capacity(all.len())
+    for n in all { out.push(n.to_u32()) }
+    out
+}
+
+/// `OP_ORDER`: the children of `slot`, in this order, `n` slots at `at`.
+pub fn order(slot: u32, at: u64, n: u32) needs { host.android.All, std.Unsafe } {
+    let j = host.android.java()
+    let kids = jvm.objects(host.android.java().view_class.get(), n.to_u64())
+    for i in 0..n.to_u64() {
+        let s = std.ffi.Ptr.from_raw<u32>(at + i * 4).read()
+        jvm.set_at(kids, i, view(s))
+    }
+    jvm.static_v(host.android.vein(), j.order, [jvm.obj(view(slot)), jvm.obj(kids)][..])
+}
+
+/// `OP_FRAME`: where the node is in its parent, in points, which Java takes in pixels. Each edge is rounded by itself,
+/// so that boxes side by side meet.
+pub fn frame(slot: u32, x: f32, y: f32, w: f32, h: f32) needs { host.android.All, std.Unsafe } { frame_moving(slot, x, y, w, h, false) }
+/// The same, `moves` when Blood asked for the frame to travel: motion may take it, and draws it from then on.
+pub fn frame_moving(slot: u32, x: f32, y: f32, w: f32, h: f32, moves: bool) needs { host.android.All, std.Unsafe } {
+    let taken = host.android.plug.framing(slot, x, y, w, h, moves)
+    edit(slot, { mut n => n.x = x; n.y = y; n.w = w; n.h = h })
+    if taken { return }
+    let v = view(slot)
+    if v is .None { return }
+    let d = host.android.env.density()
+    let (l, t, r, b) = (px(x, d), px(y, d), px(x + w, d), px(y + h, d))
+    jvm.static_v(host.android.vein(), host.android.java().frame, [jvm.obj(v), jvm.int(l), jvm.int(t), jvm.int(r), jvm.int(b)][..])
+}
+pub fn px(points: f32, density: f32) -> i32 { let p = points * density; if p != p { 0 } else { std.f32.round(p).to_i32() } }
+
+/// `OP_PAINT`.
+pub fn paint(slot: u32, p: host.Paint) needs { host.android.All, std.Unsafe } {
+    edit(slot, { mut n => n.paint = p; n.painted = true })
+    show_paint(slot, p)
+    host.android.plug.painted(slot)
+}
+fn show_paint(slot: u32, p: host.Paint) needs { host.android.All, std.Unsafe } {
+    let v = view(slot)
+    if v is .None { return }
+    let d = host.android.env.density()
+    jvm.static_v(host.android.vein(), host.android.java().paint, [
+        jvm.obj(v), argb(p.bg), argb(p.hover), argb(p.border), jvm.float(p.border_width * d), jvm.float(p.radius * d), jvm.float(p.opacity), jvm.uint(p.flags),
+    ][..])
+}
+
+/// `OP_CONTENT`: the size of what a scroll view scrolls, in points.
+pub fn content(slot: u32, w: f32, h: f32) needs { host.android.All, std.Unsafe } {
+    let v = view(slot)
+    if v is .None { return }
+    let d = host.android.env.density()
+    jvm.static_v(host.android.vein(), host.android.java().content, [jvm.obj(v), jvm.int(px(w, d)), jvm.int(px(h, d))][..])
+}
+
+/// The look turned light or dark: every fill, border and text takes its other color.
+pub fn recolor() needs { host.android.All, std.Unsafe } {
+    for i in 1..count() {
+        let n = NODES.at(i)
+        if n.view.is_none() { continue }
+        jvm.frame(8, { =>
+            if n.painted { show_paint(i.to_u32(), n.paint); host.android.plug.painted(i.to_u32()) }
+            if n.inked { host.android.text.ink(i.to_u32(), n.fg) }
+        })
+    }
+    host.android.draw.relook()
+}
+fn argb(c: host.Color) -> u64 needs { host.android.All, std.Unsafe } { jvm.uint(host.android.color.argb(c)) }

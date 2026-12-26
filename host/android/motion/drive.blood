@@ -1,0 +1,487 @@
+/// What a clock, a scroll view or a drag moves (facet 15, vein/motion.blood): one timeline of keyframes, asked for its
+/// place at each frame. Scroll views are found by the id of their node (facet 413); drags are followed without being
+/// taken from who has the finger (`VeinGesture.follow`).
+namespace host.android.motion.drive
+
+const BY_TIME: u32 = 0
+const BY_SCROLL_X: u32 = 1
+const BY_SCROLL_Y: u32 = 2
+const BY_DRAG_X: u32 = 3
+const ENDLESS: f64 = 1e30
+const MARKS: u64 = 16
+const SNAPS: u64 = 16
+
+/// One place of the timeline; `k` is the clock of the way to the next.
+@derive(Copy) struct Mark {
+    at: f64 = 0.0, pose: host.android.motion.moves.Pose = host.android.motion.moves.Pose {}, opacity: f64 = 1.0
+    bg: host.Color = host.Color { light: 0, dark: 0 }, border: host.Color = host.Color { light: 0, dark: 0 }
+    curve: host.android.motion.clock.Way = host.android.motion.clock.Way {}, k: host.android.motion.clock.Clock = host.android.motion.clock.Clock {}
+}
+/// A place to stop at, and how far or how fast a drag has to go to be let on to it.
+@derive(Copy) struct Snap { at: f64 = 0.0, share: f64 = 0.0, speed: f64 = 0.0 }
+/// Something with a speed after `t` seconds of friction, bouncing between two walls.
+@derive(Copy) struct Slide { from: f64 = 0.0, speed: f64 = 0.0, rate: f64 = 0.0, low: f64 = 0.0, high: f64 = 0.0, bounce: f64 = 0.0 }
+
+/// Times in seconds, places in points. `at`: the input shown, or where it goes; NaN while there is none. `base`, `when`,
+/// `speed`: where the finger took hold, and the finger. `on`: the slot of the scroll view it follows. `ride`: how it goes
+/// by itself, 1 by a spring and 2 gliding, since `ride_began` for `ride_secs`.
+@derive(Copy) struct Drive {
+    used: bool = false, owner: u32 = 0, next_free: u32 = 0
+    source: u32 = 0, mirrored: bool = false, mask: u32 = 0, secs: f64 = 1.0, delay: f64 = 0.0, passes: u32 = 1, order: u32 = 0, begin: f64 = 0.0
+    name: u64 = 0, rest: f64 = 0.0, glides: bool = false, keep: f64 = 0.998, low: f64 = 0.0, high: f64 = 0.0, bounce: f64 = 0.0, every: f64 = 0.0
+    snaps: [Snap; 16] = [Snap {}; 16], snap_count: u64 = 0
+    marks: [Mark; 16] = [Mark {}; 16], mark_count: u64 = 0
+    bound: bool = false, dragging: bool = false, deaf: bool = false
+    asked: f64 = 0.0, at: f64 = 0.0, base: f64 = 0.0, when: f64 = 0.0, speed: f64 = 0.0
+    on: u32 = 0
+    ride: u32 = 0, ride_began: f64 = 0.0, ride_secs: f64 = 0.0
+    r_from: f64 = 0.0, r_way: f64 = 0.0, r_least: f64 = 0.0, r_most: f64 = 0.0, r_k: host.android.motion.clock.Clock = host.android.motion.clock.Clock {}
+    g: Slide = Slide {}
+    follow: u32 = 0
+}
+const DRIVES: jvm.Table<Drive> = jvm.table("android.motion.drive.all")
+@derive(Copy) struct Count { n: u32, free: u32, follows: u32 }
+const COUNT: jvm.Fixed<Count> = jvm.fixed("android.motion.drive.count")
+
+fn get(i: u32) -> Drive needs { host.android.All, std.Unsafe } { DRIVES.at(i.to_u64()) }
+fn put(i: u32, d: Drive) needs { host.android.All, std.Unsafe } { DRIVES.edit(i.to_u64(), { mut s => s = d }) }
+fn java() -> host.android.motion.java.Java needs { host.android.All, std.Unsafe } { host.android.motion.java.get() }
+fn now() -> f64 needs { host.android.All, std.Unsafe } { host.android.motion.clock.now() / 1000.0 }
+fn drags(d: Drive) -> bool { d.source >= BY_DRAG_X }
+fn nan() -> f64 { 0.0 / 0.0 }
+fn mix(a: f64, b: f64, t: f64) -> f64 { a + (b - a) * t }
+fn num(mut r: host.Reader) -> f64 needs { std.Unsafe } { let v = host.android.plug.float(mut r).to_f64(); if v != v { 0.0 } else { v } }
+
+// ---- What the app says
+
+/// Facet 15 for the state `owner`, whose drive is `had`: the drive it has now, 0 for none. One that a scroll view or a
+/// finger moves keeps going, with what the app says now.
+pub fn take(owner: u32, had: u32, r: host.Reader) -> u32 needs { host.android.All, std.Unsafe } {
+    let some = r.at != 0 && r.at < r.end
+    if some && had != 0 {
+        let d = get(had)
+        if d.source != BY_TIME && read(mut d, r) { put(had, d); return had }
+    }
+    if had != 0 { drop(had) }
+    if !some { return 0 }
+    let a = r
+    let by = host.android.plug.int(mut a)
+    let d = Drive {}
+    d.used = true
+    d.owner = owner
+    d.source = by & 15
+    d.mirrored = by & 16 != 0
+    d.at = nan()
+    if !read(mut d, r) { return 0 }
+    let c = COUNT.get()
+    let i = if c.free != 0 { c.free } else { c.n + 1 }
+    let was = get(i)
+    COUNT.edit({ mut k => if k.free == i { k.free = was.next_free } else { k.n = i } })
+    put(i, d)
+    i
+}
+/// Takes what the app says now. False when that is of another kind.
+fn read(mut d: Drive, r: host.Reader) -> bool needs { host.android.All, std.Unsafe } {
+    let a = r
+    if host.android.plug.int(mut a) != d.source | (if d.mirrored { 16 } else { 0 }) { return false }
+    d.mask = host.android.plug.int(mut a)
+    d.secs = num(mut a); d.delay = num(mut a)
+    d.passes = host.android.plug.int(mut a); d.order = host.android.plug.int(mut a)
+    let _run = host.android.plug.int(mut a) // another one makes other bytes, and so a new drive
+    let low = host.android.plug.int(mut a).to_u64()
+    d.name = low | host.android.plug.int(mut a).to_u64() << 32
+    let _tick = host.android.plug.int(mut a) // the tick that is felt on iOS
+    let _at = num(mut a)
+    d.rest = num(mut a)
+    d.glides = host.android.plug.flag(mut a)
+    d.keep = num(mut a)
+    let (x, y) = (num(mut a), num(mut a))
+    d.low = x.min(y); d.high = x.max(y)
+    d.bounce = num(mut a).max(0.0).min(1.0)
+    d.every = num(mut a)
+    let n = host.android.plug.int(mut a).to_u64()
+    d.snap_count = 0
+    for _ in 0..n {
+        if a.at >= a.end { break }
+        let s = Snap { at: num(mut a), share: num(mut a), speed: num(mut a) }
+        if d.snap_count < SNAPS { d.snaps[d.snap_count] = s; d.snap_count += 1 }
+    }
+    let m = host.android.plug.int(mut a).to_u64()
+    let count: u64 = 0
+    let marks: [Mark; 16] = [Mark {}; 16]
+    for _ in 0..m {
+        if a.at >= a.end { break }
+        let k = Mark {}
+        k.at = num(mut a)
+        k.pose = host.android.motion.moves.read_pose(mut a)
+        k.opacity = num(mut a)
+        k.bg = host.android.plug.color(mut a)
+        k.border = host.android.plug.color(mut a)
+        k.curve = host.android.motion.clock.read(mut a)
+        k.k = host.android.motion.clock.of(k.curve, 0.0)
+        if k.curve.kind != host.android.motion.clock.SPRING { k.k.secs = 1.0 }
+        if count < MARKS { marks[count] = k; count += 1 }
+    }
+    if count < 2 { return false }
+    d.marks = marks
+    d.mark_count = count
+    true
+}
+pub fn drop(i: u32) needs { host.android.All, std.Unsafe } {
+    let d = get(i)
+    if !d.used { return }
+    halt(i)
+    let free = COUNT.get().free
+    let gone = Drive {}
+    gone.next_free = free
+    put(i, gone)
+    COUNT.edit({ mut c => c.free = i })
+}
+pub fn mask(i: u32) -> u32 needs { host.android.All, std.Unsafe } { if i == 0 { 0 } else { get(i).mask } }
+
+// ---- Where it is
+
+fn slide(g: Slide, t: f64) -> (f64, f64) {
+    let (x, v, past): (f64, f64, f64) = (g.from, g.speed, 0.0)
+    for _ in 0..16 {
+        if v.abs() < 0.5 { break }
+        let stop = x + v / g.rate
+        let wall = stop.max(g.low).min(g.high)
+        let left = t - past
+        let secs = if wall == stop { std.f64.ln(v.abs() / 0.5) / g.rate } else { -std.f64.ln(1.0 - (wall - x) * g.rate / v) / g.rate }
+        if left < secs { return (x + v / g.rate * (1.0 - std.f64.exp(-g.rate * left)), past) }
+        past += secs
+        v = if wall == stop { 0.0 } else { -(v - (wall - x) * g.rate) * g.bounce }
+        x = wall
+    }
+    (x, past)
+}
+fn ridden(d: Drive, gone: f64) -> f64 {
+    if d.ride == 2 { let (x, _) = slide(d.g, gone); return x }
+    (d.r_from + d.r_way * host.android.motion.clock.at(d.r_k, gone)).min(d.r_most).max(d.r_least)
+}
+/// The input at `t`, and its speed in points a second.
+fn input(d: Drive, t: f64) -> (f64, f64) {
+    if d.source == BY_TIME {
+        let n = ((t - d.begin) / d.secs.max(0.001)).max(0.0)
+        let pass = n.floor()
+        let part = n - pass
+        if d.passes > 0 && n >= d.passes.to_f64() { pass = d.passes.to_f64() - 1.0; part = 1.0 }
+        if d.order >= 2 && pass.rem_euclid(2.0) != 0.0 { part = 1.0 - part }
+        let (first, last) = (d.marks[0].at, d.marks[d.mark_count - 1].at)
+        return (mix(first, last, if d.order & 1 != 0 { 1.0 - part } else { part }), 0.0)
+    }
+    if d.ride == 0 || t >= d.ride_began + d.ride_secs { return (d.at, 0.0) }
+    let gone = (t - d.ride_began).max(0.0)
+    let here = ridden(d, gone)
+    (here, (ridden(d, (gone + 0.001).min(d.ride_secs)) - here) / 0.001)
+}
+fn input_x(d: Drive, t: f64) -> f64 { let (x, _) = input(d, t); x }
+pub fn input_at(i: u32, t: f64) -> f64 needs { host.android.All, std.Unsafe } { if i == 0 { nan() } else { input_x(get(i), t) } }
+
+/// What a drive makes of its node at a moment.
+@derive(Copy) pub struct Driven {
+    pub applies: bool = false, pub moves: bool = false, pub pose: host.android.motion.moves.Pose = host.android.motion.moves.Pose {}
+    pub opacity: f64 = 1.0, pub bg: u32 = 0, pub border: u32 = 0
+}
+fn value(d: Drive, x: f64) -> Driven needs { host.android.All, std.Unsafe } {
+    let i: u64 = 1
+    while i < d.mark_count - 1 && x > d.marks[i].at { i += 1 }
+    let (a, b) = (d.marks[i - 1], d.marks[i])
+    let t = if b.at > a.at { ((x - a.at) / (b.at - a.at)).max(0.0).min(1.0) } else if x >= b.at { 1.0 } else { 0.0 }
+    if a.curve.kind != host.android.motion.clock.LINEAR && t > 0.0 && t < 1.0 { t = host.android.motion.clock.at(a.k, a.k.secs * t) }
+    let out = Driven {}
+    out.pose = host.android.motion.moves.blend(a.pose, b.pose, t)
+    out.opacity = mix(a.opacity, b.opacity, t).max(0.0).min(1.0)
+    if d.mask & host.android.motion.clock.COLOR != 0 {
+        let c = t.max(0.0).min(1.0).to_f32()
+        out.bg = host.android.color.blend(host.android.color.argb(a.bg), host.android.color.argb(b.bg), c)
+        out.border = host.android.color.blend(host.android.color.argb(a.border), host.android.color.argb(b.border), c)
+    }
+    out
+}
+/// Its look at `t`, with Reduce Motion as the user has it: `applies` is false while it has no input.
+pub fn look(i: u32, t: f64, reduced: bool) -> Driven needs { host.android.All, std.Unsafe } {
+    if i == 0 { return Driven {} }
+    let d = get(i)
+    if !d.used || !d.bound { return Driven {} }
+    let x = input_x(d, t)
+    if x != x { return Driven {} }
+    let out = value(d, x)
+    out.applies = true
+    out.moves = d.mask & host.android.motion.clock.TRANSFORM != 0
+    // With Reduce Motion a drag still follows the finger. The clock goes to its last pose at once; loops and scrolling
+    // do not move.
+    if out.moves && reduced && !drags(d) {
+        if d.source != BY_TIME || d.passes == 0 { out.moves = false } else {
+            let (back, returns) = (d.order & 1 != 0, d.order >= 2 && d.passes % 2 == 0)
+            out.pose = if back != returns { d.marks[0].pose } else { d.marks[d.mark_count - 1].pose }
+        }
+    }
+    out
+}
+/// Seconds until it rests, 0 for what never does.
+pub fn left(i: u32, t: f64) -> f64 needs { host.android.All, std.Unsafe } {
+    if i == 0 { return 0.0 }
+    let d = get(i)
+    if d.ride != 0 { return (d.ride_began + d.ride_secs - t).max(0.0) }
+    if d.source != BY_TIME || d.passes == 0 { return 0.0 }
+    let all = if host.android.motion.clock.reduced() && d.mask == host.android.motion.clock.TRANSFORM { 0.0 } else { d.secs * d.passes.to_f64() }
+    (d.begin + all - t).max(0.0)
+}
+/// It changes by itself at `t`.
+pub fn runs(i: u32, t: f64) -> bool needs { host.android.All, std.Unsafe } {
+    if i == 0 { return false }
+    let d = get(i)
+    if !d.used || !d.bound { return false }
+    if d.source == BY_TIME && d.passes == 0 { return !(host.android.motion.clock.reduced() && d.mask == host.android.motion.clock.TRANSFORM) }
+    left(i, t) > 0.0
+}
+
+// ---- Going by itself
+
+/// It goes to `to`, by itself for `takes` seconds when it rides; the node belongs where it ends as soon as it leaves,
+/// so that it can be pressed there.
+fn go(i: u32, mut d: Drive, to: f64, takes: f64) needs { host.android.All, std.Unsafe } {
+    let o = d.owner
+    if host.android.motion.clock.reduced() && (to - d.at).abs() > 0.01 {
+        d.ride = 0
+        host.android.motion.moves.dissolve_slot(host.android.motion.moves.slot_of(o))
+    } else if takes > 0.0 { d.ride_began = now(); d.ride_secs = takes } else { d.ride = 0 }
+    d.at = to
+    put(i, d)
+    host.android.motion.moves.drove(o, true, true, to, false)
+    host.android.motion.moves.wake_index(o)
+    host.android.motion.moves.watch(o)
+}
+fn spring(i: u32, mut d: Drive, to: f64, fast: f64, least: f64, most: f64) needs { host.android.All, std.Unsafe } {
+    let own = host.android.motion.moves.way_of(d.owner)
+    let w = host.android.motion.clock.paced(if own.what != 0 { own } else { host.android.motion.clock.SPRINGY })
+    let from = d.at
+    let way = to - from
+    if !host.android.motion.clock.lasts(w) || (way.abs() < 0.01 && fast.abs() < 1.0) { d.ride = 0; go(i, mut d, to, 0.0); return }
+    if way.abs() < 0.01 { way = if fast < 0.0 { -0.01 } else { 0.01 } }
+    let k = host.android.motion.clock.of(w, fast / way)
+    d.ride = 1
+    d.r_from = from; d.r_way = way; d.r_k = k; d.r_least = least; d.r_most = most
+    go(i, mut d, to, k.secs.min(10.0))
+}
+/// Where a drag let go at `x` with some speed stops, when friction would take it to `far`.
+fn rest_for(d: Drive, x: f64, fast: f64, far: f64) -> f64 {
+    let wanted = far.max(d.low).min(d.high)
+    let (best, least) = (wanted, ENDLESS)
+    for i in 0..d.snap_count {
+        let s = d.snaps[i]
+        if s.share > 0.0 {
+            // It says itself when a drag is let on to it from the stop beside it, on the side the drag is on.
+            let (found, beside): (bool, f64) = (false, 0.0)
+            for j in 0..d.snap_count {
+                let o = d.snaps[j]
+                if (o.at - s.at) * (x - s.at) > 0.0 && !(found && (beside - s.at).abs() <= (o.at - s.at).abs()) { found = true; beside = o.at }
+            }
+            if found {
+                let way = (x - beside) / (s.at - beside)
+                if way >= s.share || (way > 0.0 && s.speed > 0.0 && fast * (s.at - beside) > 0.0 && fast.abs() >= s.speed) { return s.at.max(d.low).min(d.high) }
+                continue
+            }
+        }
+        let at = s.at.max(d.low).min(d.high)
+        if (at - wanted).abs() < least { least = (at - wanted).abs(); best = at }
+    }
+    if d.every > 0.0 {
+        let at = (std.f64.round(wanted / d.every) * d.every).max(d.low).min(d.high)
+        if (at - wanted).abs() < least { best = at }
+    }
+    best
+}
+fn let_go(i: u32, mut d: Drive) needs { host.android.All, std.Unsafe } {
+    if !d.dragging { return }
+    d.dragging = false
+    let fast = if now() - d.when < 0.1 { d.speed } else { 0.0 }
+    let from = d.at
+    if !d.glides { spring(i, mut d, d.rest, fast, -ENDLESS, ENDLESS); return }
+    let rate = -std.f64.ln(d.keep.max(0.5).min(0.9999)) * 1000.0
+    if d.snap_count > 0 || d.every > 0.0 || from < d.low || from > d.high {
+        // Never past the limits, unless it was dragged there.
+        let to = rest_for(d, from, fast, from + fast / rate)
+        spring(i, mut d, to, fast, d.low.min(from), d.high.max(from))
+        return
+    }
+    d.g = Slide { from, speed: fast, rate, low: d.low, high: d.high, bounce: d.bounce }
+    let (to, takes) = slide(d.g, ENDLESS)
+    d.ride = 2
+    go(i, mut d, to, takes)
+}
+
+// ---- What moves it
+
+/// The input is `x` now, or the finger let go.
+fn heard_input(i: u32, x: f64, released: bool) needs { host.android.All, std.Unsafe } {
+    let d = get(i)
+    if !d.used || d.deaf { return }
+    if released { let_go(i, mut d); return }
+    if drags(d) {
+        let t = now()
+        if !d.dragging {
+            // Caught on its way: it goes on from there.
+            d.at = input_x(d, t)
+            d.base = d.at
+            d.ride = 0
+            d.dragging = true
+            d.speed = 0.0
+            d.when = t
+            put(i, d)
+            host.android.motion.moves.drove(d.owner, false, false, 0.0, true)
+            host.android.motion.moves.watch(d.owner)
+            d = get(i)
+        }
+        let to = d.base + (if d.mirrored && d.source == BY_DRAG_X { -x } else { x })
+        let gap = t - d.when
+        if gap > 0.0 { d.speed = if gap < 0.1 { mix(d.speed, (to - d.at) / gap, 0.7) } else { 0.0 } }
+        d.when = t
+        d.at = to
+    } else { d.at = x }
+    put(i, d)
+    host.android.motion.moves.wake_index(d.owner)
+}
+/// Finds what moves it: the finger on its node, or the scroll view around it or by its id.
+fn attach(i: u32) needs { host.android.All, std.Unsafe } {
+    let d = get(i)
+    if d.deaf { return }
+    let v = host.android.motion.moves.view_at(d.owner)
+    if drags(d) {
+        if d.follow == 0 {
+            let id = COUNT.edit({ mut c => c.follows += 1; c.follows })
+            DRIVES.edit(i.to_u64(), { mut s => s.follow = id })
+            FOLLOW.edit(id.to_u64() % 4096, { mut f => f.drive = i; f.id = id })
+            jvm.static_v(host.android.motion.java.gesture(), java().follow, [jvm.obj(v), jvm.uint(id), jvm.bool(d.source == BY_DRAG_X)][..])
+        }
+        return
+    }
+    let on = if d.name != 0 { named(d.name) } else { host.android.motion.scroll.around(v) }
+    let at = nan()
+    if on != 0 {
+        let (x, y) = host.android.motion.scroll.offset(on)
+        at = if d.source == BY_SCROLL_X { x } else { y }
+    }
+    DRIVES.edit(i.to_u64(), { mut s => s.on = on; s.at = at })
+    host.android.motion.moves.wake_index(d.owner)
+}
+@derive(Copy) struct Follow { id: u32, drive: u32 }
+const FOLLOW: jvm.Table<Follow> = jvm.table("android.motion.drive.follow")
+fn halt(i: u32) needs { host.android.All, std.Unsafe } {
+    let d = get(i)
+    if d.follow == 0 { return }
+    jvm.static_v(host.android.motion.java.gesture(), java().unfollow, [jvm.uint(d.follow)][..])
+    FOLLOW.clear(d.follow.to_u64() % 4096)
+    DRIVES.edit(i.to_u64(), { mut s => s.follow = 0 })
+}
+/// Its node leaves: it stays where it is.
+pub fn deafen(i: u32) needs { host.android.All, std.Unsafe } {
+    let d = get(i)
+    if d.source == BY_TIME { return }
+    DRIVES.edit(i.to_u64(), { mut s => s.deaf = true })
+    halt(i)
+}
+/// After the batch that changed its node.
+pub fn bind(i: u32) needs { host.android.All, std.Unsafe } {
+    let d = get(i)
+    if !d.used || d.deaf { return }
+    if !d.bound {
+        d.bound = true
+        d.begin = now() + d.delay.max(0.0)
+        if drags(d) { d.at = d.rest; d.asked = d.rest }
+        put(i, d)
+        if d.source == BY_TIME { if d.passes > 0 { host.android.motion.moves.drove(d.owner, true, false, 0.0, false) }; return }
+        attach(i)
+        return
+    }
+    if d.source == BY_TIME { return }
+    if !drags(d) { attach(i); return }
+    if d.dragging { return }
+    let t = now()
+    let (here, fast) = input(d, t)
+    if d.ride != 0 && t >= d.ride_began + d.ride_secs { d.ride = 0 }
+    // The app kept where it came to rest, or sends it elsewhere.
+    if d.rest == d.asked { put(i, d); return }
+    d.asked = d.rest
+    if (d.rest - d.at).abs() <= 0.01 { put(i, d); return }
+    d.at = here
+    spring(i, mut d, d.rest, fast, -ENDLESS, ENDLESS)
+}
+/// Its app heard where it rests: kept elsewhere, it goes back.
+pub fn heard(i: u32) needs { host.android.All, std.Unsafe } {
+    let d = get(i)
+    if !d.used || !d.bound || d.deaf || !drags(d) || d.dragging || (d.rest - d.at).abs() <= 0.01 { return }
+    d.asked = d.rest
+    spring(i, mut d, d.rest, 0.0, -ENDLESS, ENDLESS)
+}
+
+// ---- Scroll views, and those by the id of their node
+
+@derive(Copy) struct Called { id: u64 }
+const CALLED: jvm.Table<Called> = jvm.table("android.motion.drive.called")
+/// The slot of the scroll view or list with this id (`View.scroll_id`), 0 while there is none.
+pub fn named(id: u64) -> u32 needs { host.android.All, std.Unsafe } {
+    let n = CALLED.len()
+    for s in 1..n {
+        if CALLED.at(s).id != id { continue }
+        let node = host.android.node.at(s.to_u32())
+        // One in a list goes by another id with another item; one that went has no view.
+        if !node.view.is_none() && node.kind == host.K_SCROLL { return s.to_u32() }
+    }
+    0
+}
+fn called(slot: u32, r: host.Reader) needs { host.android.All, std.Unsafe } {
+    if r.at == 0 || r.at >= r.end { CALLED.clear(slot.to_u64()); host.android.draw.scroll_named(slot, 0); return }
+    let a = r
+    let low = host.android.plug.int(mut a).to_u64()
+    let id = low | host.android.plug.int(mut a).to_u64() << 32
+    CALLED.edit(slot.to_u64(), { mut c => c.id = id })
+    host.android.draw.scroll_named(slot, id)
+}
+/// The scroll views a drive follows may come later than the drive, change and go: after every batch they are looked
+/// for again.
+pub fn look_again_now() needs { host.android.All, std.Unsafe } {
+    let n = COUNT.get().n
+    for k in 1..(n + 1) {
+        let d = get(k)
+        if d.used && d.bound && !d.deaf && d.name != 0 && !drags(d) && d.source != BY_TIME { attach(k) }
+    }
+}
+/// A scroll view moved: what follows it moves at once, in the frame that is about to be drawn.
+fn scrolled(slot: u32, x: f64, y: f64) needs { host.android.All, std.Unsafe } {
+    let n = COUNT.get().n
+    for k in 1..(n + 1) {
+        let d = get(k)
+        if !d.used || !d.bound || drags(d) || d.source == BY_TIME || d.on != slot { continue }
+        heard_input(k, if d.source == BY_SCROLL_X { x } else { y }, false)
+        host.android.motion.moves.step_now(d.owner)
+    }
+}
+/// A finger dragged a node that a drive follows `by` points, or let go.
+fn followed(id: u32, by: f64, released: bool) needs { host.android.All, std.Unsafe } {
+    let f = FOLLOW.at(id.to_u64() % 4096)
+    if f.id != id || f.drive == 0 { return }
+    heard_input(f.drive, by, released)
+}
+
+/// What `VeinMotion.heard` tells: 1 a scroll view's place (x, y in points), 2 a drag that a drive follows (`by`, and
+/// whether it was let go), 3 the user's settings.
+fn told(what: i32, slot: i32, a: f32, b: f32) needs { host.android.All, std.Unsafe } {
+    if what == 1 { scrolled(slot.to_u32(), a.to_f64(), b.to_f64()); return }
+    if what == 2 { followed(slot.to_u32(), a.to_f64(), b != 0.0); return }
+    if what == 4 { host.android.motion.looks.ink_again(slot.to_u32()); return }
+    if what == 3 {
+        host.android.motion.clock.forget()
+        let n = COUNT.get().n
+        for k in 1..(n + 1) { let d = get(k); if d.used { host.android.motion.moves.wake_index(d.owner) } }
+    }
+}
+
+pub fn load() needs { host.android.All, std.Unsafe } {
+    host.android.plug.on_facet(413, host.android.Hooks.facet({ slot, _v, move r => called(slot, r) }))
+    jvm.register(host.android.motion.java.motion(), [
+        jvm.native(c"heard", c"(IIFF[B)V", jvm.Natives.v_iiffo({ env, _cls, what, slot, a, b, _body => jvm.enter(env); told(what, slot, a, b) })),
+    ][..])
+}

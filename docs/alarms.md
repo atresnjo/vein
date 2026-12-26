@@ -67,7 +67,7 @@ The same notifications as before iOS 26, with the same limits. A Mac rings no al
 ## Android
 
 The functions fit `AlarmManager.setAlarmClock`: one alarm by id, an exact time, repeats and snoozes that the app sets
-again itself. Nothing of it is built yet.
+again itself. Nothing of it is built yet: every call answers `.Unsupported`, and `alarm_way` says `.Unavailable`.
 
 ## Tried
 

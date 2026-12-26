@@ -154,3 +154,7 @@ Controls), and make a profile.
 The app's Swift files, `native.swift` and `system.ask_swift` work on the Mac too. Extensions are for the iPhone only so far. What a Mac
 app would need: the build for the Mac into `Contents/PlugIns`, the App Sandbox entitlement, without which macOS takes no extension, and a
 group whose name begins with the team, so a signature with a team in development as well.
+
+## On Android
+
+None of it. An app that has extensions or Swift builds and runs without them: [Vein on Android](android.md) says what its calls answer.

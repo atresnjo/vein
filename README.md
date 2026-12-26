@@ -21,9 +21,10 @@ What differs:
 - An app is pure Blood, compiled to machine code. No JavaScript engine runs it, and there is no bridge to one.
 - The host, the part that talks to UIKit and AppKit, is Blood too. There is no Objective-C in it, and Swift only in two
   small files, which are built only for an app with [alarms](docs/alarms.md) or with [Swift of its own](docs/extensions.md).
-- It runs on iPhone, Mac and Windows 11, not on Android. The [Windows part](docs/windows.md) is new: it has run in a virtual
-  machine, and on no real PC yet. There Vein draws the controls itself, after those of Windows 11. The host is
-  Blood too, but for the file that reports a crash.
+- It runs on iPhone, Mac and Windows 11. Apps build for Android too, and the Gallery has run on the Android emulator
+  (Android 15 and 9), not yet on a phone; see [Vein on Android](docs/android.md). The [Windows part](docs/windows.md) is
+  new: it has run in a virtual machine, and on no real PC yet. There Vein draws the controls itself, after those of
+  Windows 11. The host is Blood too, but for the file that reports a crash.
 - Vein draws some things itself: charts, drawings, formulas, the code editor's text, and on the Mac also plain text.
 - It is young, and there are far fewer libraries.
 
@@ -155,6 +156,7 @@ one line in `apps/gallery/checks`: its name, `:`, and texts it shows, between `|
 - [Views from right to left](docs/direction.md)
 - [Notifications](docs/notifications.md)
 - [How the host works](docs/blood-host.md)
+- [Vein on Android](docs/android.md): the plan, and what is built so far
 - [Changing Vein](docs/contributing.md)
 
 ## Credits
