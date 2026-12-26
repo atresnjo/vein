@@ -96,6 +96,8 @@ The entitlement is written for you.
 | A file | `system.write(mut c, "group:today.json", bytes, .Kept)` and all others of `system/files.blood` | `group.write("today.json", bytes)`, `group.read`, `group.remove` |
 | The other side changed something | `system.on_shared(mut v, .Read)` | iOS starts it when it has to |
 
+On the Mac, where there are no extensions, the app's side works the same and keeps it for itself.
+
 Swift reads the same with `UserDefaults(suiteName:)`; the name of the group is `VeinGroup` in `Info.plist`.
 
 ## Swift in the app
