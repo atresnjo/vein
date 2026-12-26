@@ -1,4 +1,4 @@
-// The host's only file that is not Blood. AlarmKit is offered to Swift alone: no Objective-C class, no C function.
+// One of the host's two files that are not Blood. AlarmKit is offered to Swift alone: no Objective-C class, no C function.
 // bin/vein builds and links it only for an app that names `alarms` in USES. host/shared/system/use/alarms.blood finds
 // the class by its name and does all the rest; without it, or before iOS 26, alarms are notifications.
 import ActivityKit
