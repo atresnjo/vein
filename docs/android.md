@@ -12,7 +12,7 @@ read together before that, and what only a phone can confirm.
 
 ## How Blood gets there
 
-**Blood 0.0.19 builds for Android itself.** `blood build PKG --emit cdylib --target android-arm64` compiles with the NDK's
+**Blood 0.0.23, which Vein is pinned to, builds for Android itself.** `blood build PKG --emit cdylib --target android-arm64` compiles with the NDK's
 clang for API 28 and links an ELF shared library with 16 KB pages, as Android 15 wants. Blood finds the NDK by
 `ANDROID_NDK_HOME`. It has no other Android target: no x86_64, and no static library for Android. Emulators on a Mac
 with Apple silicon are arm64, so that is no loss for now.
@@ -27,7 +27,7 @@ An app is **two shared libraries**, as it is two static libraries on Apple:
 - Each has a runtime of its own, hidden inside, as on Apple. `--rt-prefix` gives each runtime's few exported names a
   prefix of their own, so that neither takes the other's: the app's are `vein_app_thread_leave`, `vein_app_last_trap_code`
   and so on.
-- The app's library needs the seven `vein_host_*` functions of `vein/layout.blood`; the linker finds them in
+- The app's library needs the eight `vein_host_*` functions of `vein/layout.blood`; the linker finds them in
   `libveinhost.so`, which becomes its `NEEDED`. Blood lets no package name linker flags, so `bin/vein` hands clang
   `-L… -lveinhost` through `CCC_OVERRIDE_OPTIONS`, as it already does for apps on Blood's `ui`.
 - The host finds the app's functions with `dlopen("libveinapp.so")` and `dlsym`, once Java loaded both
@@ -377,6 +377,9 @@ A part that has something to rest registers a `VeinLife.Life` with `VeinLife.on`
   one string, and `VeinTextSet.lay`, a `StaticLayout` (no padding, simple breaks, no hyphens). `vein_host_measure`,
   `vein_host_measure_words` and `vein_host_measure_base` build and lay out the same way `VeinText` does when it draws,
   and answer pixels, which the host turns into points and rounds up.
+- **A text that surely fits one line is not laid out for its height** (`Sizes.one_line` in `vein/layout.blood`):
+  `vein_host_char` tells the width of a character and, for 0, how high a line of the font is, both by the same layout. All
+  lines of a font are equally high here: the `StaticLayout` is not told to grow for letters that another font lends.
 - **The bytes go to Java as Blood wrote them**: the UTF-8 of the text, the runs of `View.words` (with a `Type` that says
   so) or the bolder spans of plain text (28 bytes each), and the `Type` of facet 10. Java reads them in
   `VeinTextSet.In`. Before they go, `host/android/text.blood` resolves every color in them for both looks (`both`), so
@@ -1268,7 +1271,7 @@ builds `bin/vein host` and `bin/vein build gallery --android`, and both Apple bu
 
 | Function | Owner |
 |---|---|
-| `vein_host_measure`, `vein_host_measure_words`, `vein_host_measure_base` (plain text) | A0 |
+| `vein_host_measure`, `vein_host_measure_words`, `vein_host_measure_base` (plain text), `vein_host_char` | A0 |
 | the same for runs and `Type`; `vein_host_stand`, `vein_host_place`, `vein_host_font` | A1 |
 | `vein_host_measure_native` | A0, with each component's `size` |
 | `JNI_OnLoad`, the natives of `Vein`, `vein_open` / `vein_send` / `vein_take`, traps | A0 |
@@ -1386,6 +1389,27 @@ leaving a thread: `llvm-nm -D` finds it in `libveinhost.so`, beside the app's `v
 - **`host`** and **`name`**: an app on its own has nobody around it; no part of Vein asks for `name`.
 - **Cookies after the app ends**: the jar lives while the app runs; the cache stays.
 - **The app's own look** (`appear`) changes Vein's views and the bars; the system's own dialogs keep the system's.
+
+### Parts of Vein that are not on Android yet
+
+An app that uses them builds and runs here all the same. The build leaves out `GROUP`, `extensions/` and `swift/` of the
+app, and names in `USES` that only Apple's systems know (`alarms`, `time-sensitive`) ask Android for nothing. The log says
+`not on Android yet: …` once for each name.
+
+| What | What the app gets on Android |
+|---|---|
+| Alarms and timers ([alarms.md](alarms.md)) | every call answers `.Unsupported`; `permission` and `alarm_way` say `.Unavailable`, `alarms` is empty; `on_alarm` never tells |
+| `get_notices` | answers `.Unsupported`; `notices` is empty |
+| `Notice.picture`, `badge` and `importance` | the notice shows without them: a `.Passive` one sounds as any other (`silent` works), and `mobile.badge` sets the number of the notices shown after it |
+| `mobile.push_buttons` | nothing happens, as with all of push |
+| `mobile.open_notice_settings` | the app's page in the settings, as `open_settings`; its notifications are one press further |
+| `set_shared`, `get_shared`, `on_shared` ([extensions.md](extensions.md)) | nothing is kept; `get_shared` answers `.Unsupported`, `settings` is empty; `on_shared` never tells |
+| Files under `group:` | a place in the app's own folder: what the app writes there it can read, and nobody else |
+| `native.swift` | an empty box: of the size its style gives, else without any |
+| `ask_swift` | answers `.Unsupported` |
+| Tests of the interface ([ui-tests.md](ui-tests.md)) | run on the Mac, with `platform: .Android` in the window's `Env` as an Android app sees itself |
+
+An app that has something else to offer asks for `v.env.platform == .Android`, or reads the answer.
 
 ### What has not been tried, in A7
 
