@@ -99,7 +99,7 @@ pub fn on(mut s: State, move msg: Msg, mut _c: vein.Cmds<Msg>) {
 `vein.conf` in the app's folder has its name, ID, version and window size. Two more are for what the system guards:
 
 - `USES` names the parts the app needs: `video`, `web`, `map`, `camera`, `microphone`, `photos`, `location`, `speech`,
-  `push`, `motion`.
+  `push`, `time-sensitive`, `motion`.
 - `PLIST` is XML for `Info.plist`, such as the text the system shows when it asks for the camera. Windows takes the types of
   files the app opens from its `CFBundleDocumentTypes`.
 
@@ -137,6 +137,7 @@ one line in `apps/gallery/checks`: its name, `:`, and texts it shows, between `|
 - [An app in another app](docs/embedding.md)
 - [Texts in several languages](docs/translations.md)
 - [Views from right to left](docs/direction.md)
+- [Notifications](docs/notifications.md)
 - [How the host works](docs/blood-host.md)
 - [Changing Vein](docs/contributing.md)
 
