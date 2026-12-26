@@ -1,0 +1,333 @@
+/// Alarms and timers, system's alarms.blood. From iOS 26 they are AlarmKit's, through the one Swift file
+/// (ios/system/use/alarms.swift), found by its class; before, on the Mac, and with `VEIN_ALARMS=notices`, they are
+/// notifications, whose answers system's notices.blood hands on. What the app said of each, by its name, is kept in
+/// the user's defaults: AlarmKit gives back states, not titles.
+namespace host.shared.system.use.alarms
+
+const RANG: u32 = 0
+const STOPPED: u32 = 1
+const SNOOZED: u32 = 2
+/// Of the requests of one alarm as notifications: 0 the only one, 1 to 7 a weekday, 8 the snoozed.
+const SNOOZE: u64 = 8
+
+/// The state of each AlarmKit alarm by its id, as it was last.
+const WAS: objc.Fixed<objc.Strong> = objc.fixed("shared.system.use.alarms.was")
+
+pub fn part() needs { host.side.All, std.Unsafe } {
+    WAS.set(objc.strong(objc.make(apple.NSMutableDictionary())))
+    host.C.VeinOnMail(objc.lit(c"alarm"))
+    host.C.VeinAtLaunch(objc.many(objc.Many.v({ => start() })))
+    host.C.VeinOnCall(objc.lit(c"alarm.permission"), objc.many(host.Make.vkd({ request, move a => permission(request, a) })))
+    host.C.VeinOnCall(objc.lit(c"alarm.set"), objc.many(host.Make.vkd({ request, move a => set(request, a) })))
+    host.C.VeinOnCall(objc.lit(c"alarm.list"), objc.many(host.Make.vkd({ request, move _a => list(request) })))
+    host.C.VeinOnCall(objc.lit(c"alarm.act"), objc.many(host.Make.vkd({ request, move a => act(request, a) })))
+}
+
+/// AlarmKit's class, or nil where alarms are notifications.
+fn kit() -> Option<objc.Id> needs { host.side.All, std.Unsafe } {
+    let forced = apple.Foundation.object_for_key(apple.Foundation.environment(apple.Foundation.process_info(apple.NSProcessInfo())), objc.lit(c"VEIN_ALARMS"))
+    if objc.words(forced) == "notices" { .None } else { host.side.alarms.kit() }
+}
+/// The notification center, or nil outside a bundle.
+fn center() -> Option<objc.Id> needs { host.side.All } {
+    if apple.Foundation.bundle_identifier(apple.Foundation.main_bundle(apple.NSBundle())) is .None { .None } else { apple.UserNotifications.current_notification_center(apple.UNUserNotificationCenter()) }
+}
+fn now() -> f64 needs { host.side.All } { apple.Foundation.time_interval_since1970(apple.Foundation.date(apple.NSDate())) }
+
+fn start() needs { host.side.All, std.Unsafe } {
+    // At once, on the main thread where notices.blood posts it: a snooze is set again before the system may suspend the app.
+    let _ = apple.Foundation.add_observer_for_name_object_queue_using_block(apple.Foundation.default_center(apple.NSNotificationCenter()), objc.lit(c"VeinAlarmNotice"), .None, .None, objc.many(objc.Many.vo({ n => noticed(apple.Foundation.object(n)) })))
+    if !(kit() is .None) { host.side.alarms.watch(objc.many(objc.Many.vo({ all => changed(all) }))) }
+}
+/// Of an alarm this app no longer keeps, nothing is told.
+fn mail(kind: u32, name: Option<objc.Id>) needs { host.side.All, std.Unsafe } {
+    if name is .None { return }
+    let d = host.C.VeinBytes()
+    host.C.VwU32(d, kind)
+    host.C.VwStr(d, name)
+    host.C.VeinMail(objc.lit(c"alarm"), d)
+}
+
+// ---- What is kept: by name, "a" the bytes the app sent, "due" when a timer ends, "left" what a paused one has left
+
+fn defaults() -> Option<objc.Id> needs { host.side.All } { apple.Foundation.standard_user_defaults(apple.NSUserDefaults()) }
+fn kept() -> Option<objc.Id> needs { host.side.All, std.Unsafe } {
+    let all = apple.Foundation.object_for_key(defaults(), objc.lit(c"VeinAlarms"))
+    if all is .None { objc.make(apple.NSMutableDictionary()) } else { objc.own(apple.Foundation.mutable_copy(all)) }
+}
+fn keep(all: Option<objc.Id>) needs { host.side.All, std.Unsafe } { apple.Foundation.set_object_for_key(defaults(), all, objc.lit(c"VeinAlarms")) }
+fn record(name: Option<objc.Id>) -> Option<objc.Id> needs { host.side.All, std.Unsafe } {
+    let r = apple.Foundation.object_for_key(kept(), name)
+    if r is .None { objc.make(apple.NSMutableDictionary()) } else { objc.own(apple.Foundation.mutable_copy(r)) }
+}
+fn put(name: Option<objc.Id>, r: Option<objc.Id>) needs { host.side.All, std.Unsafe } { let all = kept(); apple.Foundation.set_object_for_key(all, r, name); keep(all) }
+fn forget(name: Option<objc.Id>) needs { host.side.All, std.Unsafe } { let all = kept(); apple.Foundation.remove_object_for_key(all, name); keep(all) }
+fn number(r: Option<objc.Id>, key: std.ffi.CStr) -> f64 needs { host.side.All, std.Unsafe } { apple.Foundation.double_value(apple.Foundation.object_for_key(r, objc.lit(key))) }
+fn set_number(r: Option<objc.Id>, key: std.ffi.CStr, n: f64) needs { host.side.All, std.Unsafe } {
+    if n > 0.0 { apple.Foundation.set_object_for_key(r, apple.Foundation.number_with_double(apple.NSNumber(), n), objc.lit(key)) } else { apple.Foundation.remove_object_for_key(r, objc.lit(key)) }
+}
+
+/// An alarm as the app said it, in the order of system's alarms.blood.
+@derive(Copy) struct Alarm {
+    priv title: objc.Strong, priv stop: objc.Strong, priv again: objc.Strong, priv sound: objc.Strong
+    priv clock: u32, priv days: u32, priv at: f64, priv seconds: u32, priv snooze: u32
+}
+fn read(args: host.Reader) -> Alarm needs { host.side.All, std.Unsafe } {
+    let a = args
+    let (title, stop, again, sound) = (host.C.VrStr(mut a), host.C.VrStr(mut a), host.C.VrStr(mut a), host.C.VrStr(mut a))
+    let hour = host.C.VrU32(mut a)
+    let clock = hour * 60 + host.C.VrU32(mut a)
+    let days = host.C.VrU32(mut a)
+    let at = host.C.VrU32(mut a).to_u64()
+    at = at | host.C.VrU32(mut a).to_u64() << 32
+    let seconds = host.C.VrU32(mut a)
+    Alarm { title: objc.strong(title), stop: objc.strong(stop), again: objc.strong(again), sound: objc.strong(sound), clock, days, at: at.to_f64() / 1000.0, seconds, snooze: host.C.VrU32(mut a) }
+}
+fn kept_alarm(r: Option<objc.Id>) -> Alarm needs { host.side.All, std.Unsafe } {
+    let d = objc.hold(apple.Foundation.object_for_key(r, objc.lit(c"a")))
+    let at = apple.Foundation.bytes(d)
+    read(host.Reader { at, end: at + apple.Foundation.length(d) })
+}
+
+/// The AlarmKit id of a name: always the same one.
+fn uuid(name: Option<objc.Id>) -> Option<objc.Id> needs { host.side.All, std.Unsafe } {
+    let (a, b): (u64, u64) = (0xcbf29ce484222325, 0x84222325cbf29ce4)
+    for c in std.bytes.of_str(objc.words(name))[..] { a = (a ^ c.to_u64()).wrapping_mul(0x100000001b3); b = (b ^ c.to_u64()).wrapping_mul(0x100000001b3) }
+    let (digits, hex) = ("0123456789ABCDEF", "")
+    for i in 0..32u64 {
+        let n = if i < 16 { a >> (60 - i * 4) } else { b >> (60 - (i - 16) * 4) }
+        if i == 8 || i == 12 || i == 16 || i == 20 { hex.push("-") }
+        hex.push(digits[(n & 15)..(n & 15) + 1])
+    }
+    objc.ns(hex)
+}
+/// The name whose AlarmKit id this is, or nil.
+fn named(id: Option<objc.Id>) -> Option<objc.Id> needs { host.side.All, std.Unsafe } {
+    let names = apple.Foundation.all_keys(kept())
+    for i in 0..apple.Foundation.count(names) { let n = apple.Foundation.object_at_index(names, i); if apple.Foundation.is_equal(uuid(n), id) { return n } }
+    .None
+}
+
+// ---- Calls
+
+fn permission(request: u32, args: host.Reader) needs { host.side.All, std.Unsafe } {
+    let a = args
+    let ask = host.C.VrBool(mut a)
+    if !(kit() is .None) {
+        if !ask || host.side.alarms.allowed() != 0 { allowed(request, host.side.alarms.allowed(), 1); return }
+        host.side.alarms.ask(objc.once(objc.Once.vi({ n => allowed(request, n, 1) })))
+        return
+    }
+    if center() is .None { host.C.VeinReply(request, host.UNSUPPORTED, .None); return }
+    if !ask { settled(request); return }
+    apple.UserNotifications.request_authorization_with_options_completion_handler(center(), apple.UNAuthorizationOptionAlert | apple.UNAuthorizationOptionSound, objc.once(objc.Once.vbo({ _ok, _e => settled(request) })))
+}
+fn settled(request: u32) needs { host.side.All, std.Unsafe } {
+    apple.UserNotifications.get_notification_settings_with_completion_handler(center(), objc.once(objc.Once.vo({ s => notified(request, apple.UserNotifications.authorization_status(s)) })))
+}
+fn notified(request: u32, how: i64) needs { host.side.All, std.Unsafe } {
+    allowed(request, if how == apple.UNAuthorizationStatusNotDetermined { 0 } else if how == apple.UNAuthorizationStatusDenied { 1 } else { 2 }, 2)
+}
+/// 0 not asked, 1 denied, 2 allowed; then 1 for AlarmKit, 2 for notifications.
+fn allowed(request: u32, n: i64, way: u32) needs { host.side.All } {
+    let d = host.C.VeinBytes()
+    host.C.VwU32(d, n.to_u32())
+    host.C.VwU32(d, way)
+    host.C.VeinAnswer(request, host.DONE, d)
+}
+
+fn set(request: u32, args: host.Reader) needs { host.side.All, std.Unsafe } {
+    let a = args
+    let name = host.C.VrStr(mut a)
+    if apple.Foundation.length(name) == 0 { host.C.VeinAnswerWords(request, host.FAILED, objc.lit(c"an alarm needs a name")); return }
+    if kit() is .None && center() is .None { host.C.VeinReply(request, host.UNSUPPORTED, .None); return }
+    let it = read(a)
+    let r = objc.make(apple.NSMutableDictionary())
+    apple.Foundation.set_object_for_key(r, apple.Foundation.data_with_bytes_length(apple.NSData(), a.at, a.end - a.at), objc.lit(c"a"))
+    set_number(r, c"due", if it.seconds > 0 { now() + it.seconds.to_f64() } else { 0.0 })
+    put(name, r)
+    if kit() is .None { ring(request, name, it, it.seconds.to_f64()); return }
+    let words = host.shared.system.small.both(host.shared.system.small.both(host.shared.system.small.both(host.shared.system.small.one(it.title.get()), it.stop.get()), it.again.get()), it.sound.get())
+    let kept_name = objc.strong(name)
+    host.side.alarms.schedule(uuid(name), words, it.clock.to_i64(), it.days.to_i64(), it.snooze.to_f64(), it.at, it.seconds.to_f64(), objc.once(objc.Once.vo({ e => scheduled(request, kept_name.get(), e) })))
+}
+fn scheduled(request: u32, name: Option<objc.Id>, e: Option<objc.Id>) needs { host.side.All, std.Unsafe } {
+    if e is .None { host.C.VeinAnswer(request, host.DONE, .None); return }
+    forget(name)
+    host.C.VeinAnswerWords(request, host.FAILED, e)
+}
+
+/// 0 waits, 1 counts down, 2 paused, 3 rings; as notifications what waits and what is paused.
+fn list(request: u32) needs { host.side.All, std.Unsafe } {
+    if !(kit() is .None) { listed(request, host.side.alarms.all(), .None); return }
+    if center() is .None { host.C.VeinReply(request, host.UNSUPPORTED, .None); return }
+    apple.UserNotifications.get_pending_notification_requests_with_completion_handler(center(), objc.once(objc.Once.vc({ all => waiting(request, objc.strong(objc.at(all))) })))
+}
+fn waiting(request: u32, all: objc.Strong) needs { host.side.All, std.Unsafe } {
+    let names = objc.make(apple.NSMutableDictionary())
+    let pending = all.get()
+    for i in 0..apple.Foundation.count(pending) {
+        let n = apple.Foundation.object_for_key(apple.UserNotifications.user_info(apple.UserNotifications.content(apple.Foundation.object_at_index(pending, i))), objc.lit(c"vein.alarm"))
+        if !(n is .None) { apple.Foundation.set_object_for_key(names, apple.Foundation.number_with_integer(apple.NSNumber(), 0), n) }
+    }
+    let kept_names = objc.strong(names)
+    objc.on_main(objc.Once.v({ => listed(request, .None, kept_names.get()) }))
+}
+/// Each kept alarm with a state, by its AlarmKit id in `states` or its name in `names`; those without one are gone.
+fn listed(request: u32, states: Option<objc.Id>, names: Option<objc.Id>) needs { host.side.All, std.Unsafe } {
+    let (all, d, at) = (kept(), objc.make(apple.NSMutableData()), now())
+    let keys = apple.Foundation.all_keys(all)
+    let n: u32 = 0
+    for i in 0..apple.Foundation.count(keys) {
+        let name = apple.Foundation.object_at_index(keys, i)
+        let r = apple.Foundation.object_for_key(all, name)
+        let state = if states is .None { apple.Foundation.object_for_key(names, name) } else { apple.Foundation.object_for_key(states, uuid(name)) }
+        let left = number(r, c"left")
+        if state is .None && left == 0.0 { apple.Foundation.remove_object_for_key(all, name); continue }
+        n += 1
+        host.C.VwStr(d, name)
+        // As notifications: a timer that runs counts down, one with time left is paused.
+        host.C.VwU32(d, if !(states is .None) { apple.Foundation.integer_value(state).to_u32() } else if left > 0.0 { 2 } else if number(r, c"due") > at { 1 } else { 0 })
+        let due = (number(r, c"due") * 1000.0).to_u64()
+        host.C.VwU32(d, (due & 0xffffffff).to_u32())
+        host.C.VwU32(d, (due >> 32).to_u32())
+        host.C.VwU32(d, (if left > 0.0 { left } else { std.f64.max(number(r, c"due") - at, 0.0) }).to_u32())
+        host.C.VwData(d, apple.Foundation.object_for_key(r, objc.lit(c"a")))
+    }
+    keep(all)
+    let out = host.C.VeinBytes()
+    host.C.VwU32(out, n)
+    apple.Foundation.append_data(out, d)
+    host.C.VeinAnswer(request, host.DONE, out)
+}
+
+/// 0 cancel, 1 stop, 2 pause, 3 resume.
+fn act(request: u32, args: host.Reader) needs { host.side.All, std.Unsafe } {
+    let a = args
+    let name = host.C.VrStr(mut a)
+    let what = host.C.VrU32(mut a)
+    let r = record(name)
+    if apple.Foundation.count(r) == 0 { host.C.VeinAnswerWords(request, host.NOTHING, objc.lit(c"no such alarm")); return }
+    let it = kept_alarm(r)
+    let left = if what == 2 { std.f64.max(number(r, c"due") - now(), 0.0) } else { number(r, c"left") }
+    if what == 2 && it.seconds == 0 && kit() is .None { host.C.VeinAnswerWords(request, host.UNSUPPORTED, objc.lit(c"only timers pause")); return }
+    if !(kit() is .None) {
+        let e = host.side.alarms.act(uuid(name), what.to_i64())
+        if !(e is .None) { host.C.VeinAnswerWords(request, host.FAILED, e); return }
+    } else if what < 2 {
+        let center_ = center()
+        apple.UserNotifications.remove_delivered_notifications_with_identifiers(center_, ids(name))
+        apple.UserNotifications.remove_pending_notification_requests_with_identifiers(center_, if what == 0 { ids(name) } else { host.shared.system.small.one(id(name, SNOOZE)) })
+    } else if what == 2 { apple.UserNotifications.remove_pending_notification_requests_with_identifiers(center(), ids(name)) }
+    if what == 0 { forget(name) }
+    else if what >= 2 {
+        set_number(r, c"left", if what == 2 { left } else { 0.0 })
+        if what == 3 && left > 0.0 { set_number(r, c"due", now() + left) }
+        put(name, r)
+    }
+    if what == 3 && kit() is .None && left > 0.0 { ring(request, name, it, left); return }
+    host.C.VeinAnswer(request, host.DONE, .None)
+}
+
+// ---- AlarmKit's alarms change
+
+fn changed(all: Option<objc.Id>) needs { host.side.All, std.Unsafe } {
+    let was = WAS.get().get()
+    let ids_ = apple.Foundation.all_keys(was)
+    for i in 0..apple.Foundation.count(ids_) {
+        let id = apple.Foundation.object_at_index(ids_, i)
+        if apple.Foundation.integer_value(apple.Foundation.object_for_key(was, id)) != 3 { continue }
+        let now_ = apple.Foundation.object_for_key(all, id)
+        if now_ is .None || apple.Foundation.integer_value(now_) != 3 { mail(if apple.Foundation.integer_value(now_) == 1 { SNOOZED } else { STOPPED }, named(id)) }
+    }
+    let ids_now = apple.Foundation.all_keys(all)
+    for i in 0..apple.Foundation.count(ids_now) {
+        let id = apple.Foundation.object_at_index(ids_now, i)
+        let before = apple.Foundation.object_for_key(was, id)
+        if apple.Foundation.integer_value(apple.Foundation.object_for_key(all, id)) == 3 && (before is .None || apple.Foundation.integer_value(before) != 3) { mail(RANG, named(id)) }
+    }
+    WAS.set(objc.strong(objc.own(apple.Foundation.mutable_copy(all))))
+}
+
+// ---- As notifications
+
+fn id(name: Option<objc.Id>, k: u64) -> Option<objc.Id> needs { host.side.All, std.Unsafe } { objc.ns("vein.alarm.${objc.words(name)}.${k}") }
+fn ids(name: Option<objc.Id>) -> Option<objc.Id> needs { host.side.All, std.Unsafe } {
+    let all = objc.make(apple.NSMutableArray())
+    for k in 0..SNOOZE + 1 { apple.Foundation.add_object(all, id(name, k)) }
+    all
+}
+
+/// The requests of an alarm, in place of those it had; a timer rings in `left` seconds.
+fn ring(request: u32, name: Option<objc.Id>, it: Alarm, left: f64) needs { host.side.All, std.Unsafe } {
+    let c = objc.make(apple.UNMutableNotificationContent())
+    apple.UserNotifications.set_title(c, it.title.get())
+    apple.UserNotifications.set_sound(c, if apple.Foundation.length(it.sound.get()) > 0 { apple.UserNotifications.sound_named(apple.UNNotificationSound(), it.sound.get()) } else { apple.UserNotifications.default_sound(apple.UNNotificationSound()) })
+    // Through a Focus only with the entitlement com.apple.developer.usernotifications.time-sensitive.
+    apple.UserNotifications.set_interruption_level(c, apple.UNInterruptionLevelTimeSensitive)
+    let info = objc.make(apple.NSMutableDictionary())
+    apple.Foundation.set_object_for_key(info, name, objc.lit(c"vein.alarm"))
+    apple.Foundation.set_object_for_key(info, apple.Foundation.number_with_unsigned_int(apple.NSNumber(), it.snooze), objc.lit(c"vein.snooze"))
+    apple.UserNotifications.set_user_info(c, info)
+    let category = objc.ns("vein.alarm.${objc.words(it.stop.get())}|${it.snooze}|${objc.words(it.again.get())}")
+    apple.UserNotifications.set_category_identifier(c, category)
+    let actions = objc.make(apple.NSMutableArray())
+    if it.snooze > 0 { apple.Foundation.add_object(actions, apple.UserNotifications.action_with_identifier_title_options(apple.UNNotificationAction(), objc.lit(c"vein.snooze"), it.again.get(), 0)) }
+    apple.Foundation.add_object(actions, apple.UserNotifications.action_with_identifier_title_options(apple.UNNotificationAction(), objc.lit(c"vein.stop"), it.stop.get(), apple.UNNotificationActionOptionDestructive))
+    let mine = apple.UserNotifications.category_with_identifier_actions_intent_identifiers_options(apple.UNNotificationCategory(), category, actions, objc.make(apple.NSArray()), apple.UNNotificationCategoryOptionCustomDismissAction.to_i64())
+    let triggers = objc.make(apple.NSMutableArray())
+    let keys = objc.make(apple.NSMutableArray())
+    if left > 0.0 || it.at > 0.0 {
+        let wait = if left > 0.0 { left } else { it.at - now() }
+        if wait <= 0.0 { host.C.VeinAnswerWords(request, host.FAILED, objc.lit(c"that time is past")); return }
+        apple.Foundation.add_object(triggers, apple.UserNotifications.trigger_with_time_interval_repeats(apple.UNTimeIntervalNotificationTrigger(), wait, false))
+        apple.Foundation.add_object(keys, id(name, 0))
+    } else {
+        for d in 0..8u64 {
+            if (d == 0) != (it.days == 0) || (d > 0 && it.days & (1u32 << (d - 1).to_u32()) == 0) { continue }
+            let parts = objc.make(apple.NSDateComponents())
+            apple.Foundation.set_hour(parts, (it.clock / 60).to_i64())
+            apple.Foundation.set_minute(parts, (it.clock % 60).to_i64())
+            if d > 0 { apple.Foundation.set_weekday(parts, d.to_i64()) }
+            apple.Foundation.add_object(triggers, apple.UserNotifications.trigger_with_date_matching_components_repeats(apple.UNCalendarNotificationTrigger(), parts, d > 0))
+            apple.Foundation.add_object(keys, id(name, d))
+        }
+    }
+    apple.UserNotifications.remove_pending_notification_requests_with_identifiers(center(), ids(name))
+    let all = objc.make(apple.NSMutableArray())
+    for i in 0..apple.Foundation.count(triggers) {
+        apple.Foundation.add_object(all, apple.UserNotifications.request_with_identifier_content_trigger(apple.UNNotificationRequest(), apple.Foundation.object_at_index(keys, i), c, apple.Foundation.object_at_index(triggers, i)))
+    }
+    let (kept_all, kept_mine) = (objc.strong(all), objc.strong(mine))
+    // Buttons belong to a category, and those of others must stay known.
+    apple.UserNotifications.get_notification_categories_with_completion_handler(center(), objc.once(objc.Once.vc({ known => categories(request, kept_all, kept_mine, objc.strong(objc.at(known))) })))
+}
+fn categories(request: u32, all: objc.Strong, mine: objc.Strong, known: objc.Strong) needs { host.side.All, std.Unsafe } { objc.on_main(objc.Once.v({ => add(request, all.get(), mine.get(), known.get()) })) }
+fn add(request: u32, all: Option<objc.Id>, mine: Option<objc.Id>, known: Option<objc.Id>) needs { host.side.All, std.Unsafe } {
+    let set = objc.make(apple.NSMutableDictionary())
+    let before = apple.Foundation.all_objects(known)
+    for i in 0..apple.Foundation.count(before) { let c = apple.Foundation.object_at_index(before, i); apple.Foundation.set_object_for_key(set, c, apple.UserNotifications.identifier(c)) }
+    apple.Foundation.set_object_for_key(set, mine, apple.UserNotifications.identifier(mine))
+    apple.UserNotifications.set_notification_categories(center(), apple.Foundation.set_with_array(apple.NSSet(), apple.Foundation.all_values(set)))
+    let n = apple.Foundation.count(all)
+    for i in 0..n {
+        let last = i + 1 == n
+        apple.UserNotifications.add_notification_request_with_completion_handler(center(), apple.Foundation.object_at_index(all, i), objc.once(objc.Once.vo({ e => if last { added(request, e) } })))
+    }
+}
+fn added(request: u32, e: Option<objc.Id>) needs { host.side.All, std.Unsafe } { if request != 0 { host.C.VeinEnd(request, e) } }
+
+/// An alarm's notification shows while the app is in front, or the user answered it.
+fn noticed(o: Option<objc.Id>) needs { host.side.All, std.Unsafe } {
+    let answer = objc.is_kind(o, apple.UNNotificationResponse())
+    let n = if answer { apple.UserNotifications.notification(o) } else { o }
+    let c = apple.UserNotifications.content(apple.UserNotifications.request(n))
+    let name = objc.hold(apple.Foundation.object_for_key(apple.UserNotifications.user_info(c), objc.lit(c"vein.alarm")))
+    if !answer { mail(RANG, name); return }
+    apple.UserNotifications.remove_delivered_notifications_with_identifiers(center(), ids(name))
+    if !apple.Foundation.is_equal(apple.UserNotifications.action_identifier(o), objc.lit(c"vein.snooze")) { mail(STOPPED, name); return }
+    let wait = apple.Foundation.double_value(apple.Foundation.object_for_key(apple.UserNotifications.user_info(c), objc.lit(c"vein.snooze")))
+    let q = apple.UserNotifications.request_with_identifier_content_trigger(apple.UNNotificationRequest(), id(name, SNOOZE), c, apple.UserNotifications.trigger_with_time_interval_repeats(apple.UNTimeIntervalNotificationTrigger(), std.f64.max(wait, 1.0), false))
+    apple.UserNotifications.add_notification_request_with_completion_handler(center(), q, objc.once(objc.Once.vo({ _e => {} })))
+    mail(SNOOZED, name)
+}
