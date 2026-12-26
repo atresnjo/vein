@@ -1,0 +1,708 @@
+/// Programs that run beside the app and what they write, for `system.spawn` (system/process.blood): with pipes, or in a pseudo
+/// terminal of their own. Each has a session of its own, so that all it starts can be found and ended with it, and a guard
+/// that ends it when the app is gone. As host/mac/process.blood does it, but on GLib's main loop instead of queues.
+///
+/// `posix_spawn` starts them, so nothing of Blood ever runs in a forked copy of the app, where no lock and no memory is safe.
+/// What they write is read when nothing else waits (`lib.PRIORITY_IDLE`): input and frames come first, and a program that
+/// writes fast waits in its pipe until the app had the piece before.
+namespace host.linux.term.process
+
+const ON_STARTED: u32 = 6750
+const ON_OUTPUT: u32 = 6751
+const ON_ERRORS: u32 = 6752
+const ON_ENDED: u32 = 6753
+const ON_LOST: u32 = 6754
+const ON_BEHIND: u32 = 6755
+const MOST: u64 = 32
+const PIECE: u64 = 262144
+const LINE: u64 = 8388608
+const WAITING: u64 = 1048576
+const GRACE: u32 = 250
+
+const SIGHUP: i32 = 1
+const SIGKILL: i32 = 9
+const SIGPIPE: i32 = 13
+const SIGTERM: i32 = 15
+const SIGCONT: i32 = 18
+const TIOCSWINSZ: u64 = 0x5414
+const F_DUPFD_CLOEXEC: i32 = 1030
+const IUTF8: u32 = 0x4000
+
+/// What is known of a program, at its place among `MOST`. `gen` tells the one that is there now from those before, whose
+/// timers may still come. `into` is what it reads, `out` and `err` what it writes; a terminal has `out` only. `watch`,
+/// `flows` and `writer` are GLib's sources; `parked`: its source stopped, which may be only for another size.
+@derive(Copy) struct Prog {
+    used: bool, gen: u32, slot: u32, gone: bool,
+    tty: bool, lines: bool, takes: bool, timeout: u32, cols: u16, rows: u16,
+    pid: i32, pidfd: i32, guard: i32, leash: i32,
+    into: i32, out: i32, err: i32,
+    watch: u32, out_source: u32, err_source: u32, writer: u32,
+    out_over: bool, err_over: bool, ends: bool, dead: bool, ending: bool, done: bool, last: bool,
+    why: u32,
+}
+const PROGS: gtk.Table<Prog> = gtk.table("linux.term.process.all")
+/// By slot: the place of its program, and 1 more; and of one whose source stopped.
+@derive(Copy) struct Place { at: u64 }
+const BY_SLOT: gtk.Table<Place> = gtk.table("linux.term.process.slots")
+const PARKED: gtk.Table<Place> = gtk.table("linux.term.process.parked")
+@derive(Copy) struct Gens { n: u32 }
+const GENS: gtk.Fixed<Gens> = gtk.fixed("linux.term.process.gens")
+
+/// What does not fit in a `Prog`, at its place: its name, the arguments that make it the same program, what waits to be
+/// written to it, the lines of each flow that have not ended, and why it ended.
+fn name_of(i: u64) -> gtk.Buffer { gtk.buffer("linux.term.process.$i.name") }
+fn same_of(i: u64) -> gtk.Buffer { gtk.buffer("linux.term.process.$i.same") }
+fn waiting_of(i: u64) -> gtk.Buffer { gtk.buffer("linux.term.process.$i.waiting") }
+fn rest_of(i: u64, flow: u64) -> gtk.Buffer { gtk.buffer("linux.term.process.$i.rest$flow") }
+fn words_of(i: u64) -> gtk.Buffer { gtk.buffer("linux.term.process.$i.words") }
+fn text_of(b: gtk.Buffer) -> str needs { host.linux.All, std.Unsafe } { host.linux.plug.words(b.at(), b.len()) }
+fn put_text(b: gtk.Buffer, s: str) needs { host.linux.All, std.Unsafe } { b.clear(); let t: [u8] = s; b.push(t) }
+
+pub fn load() needs { host.linux.All, std.Unsafe } {
+    // A program that went away must not end the app when it is written to: that is EPIPE here. Programs get the default again.
+    let _ = host.linux.term.lib.Sys.signal(SIGPIPE, 1) // SIG_IGN
+    host.linux.plug.on_source("program", host.linux.plug.Source {
+        start: host.linux.Hooks.source({ slot, move r => start(slot, r) }),
+        gone: host.linux.Hooks.slot({ slot => stopped(slot) }),
+    })
+    host.linux.plug.on_call("program.write", host.linux.Hooks.call({ _request, move r => asked(r, 0) }))
+    host.linux.plug.on_call("program.end", host.linux.Hooks.call({ _request, move r => asked(r, 1) }))
+    host.linux.plug.on_call("program.signal", host.linux.Hooks.call({ _request, move r => asked(r, 2) }))
+    host.linux.plug.on_call("program.stop", host.linux.Hooks.call({ _request, move r => asked(r, 3) }))
+}
+
+// --- Which program
+
+fn at(i: u64) -> Prog needs { host.linux.All, std.Unsafe } { PROGS.at(i) }
+fn edit(i: u64, f: (mut Prog) -> ()) needs { host.linux.All, std.Unsafe } { PROGS.edit(i, f) }
+/// What a timer or a source of GLib gets to find its program again: the place, which flow, and the program's number.
+fn data(i: u64, flow: u64) -> u64 needs { host.linux.All, std.Unsafe } { (at(i).gen.to_u64() << 16) | (flow << 8) | i }
+/// The place a `data` is for, while that program is still there.
+fn alive(d: u64) -> Option<u64> needs { host.linux.All, std.Unsafe } {
+    let i = d & 0xFF
+    if i >= MOST { return .None }
+    let p = at(i)
+    if p.used && p.gen.to_u64() == (d >> 16) { .Some(i) } else { .None }
+}
+fn flow_of(d: u64) -> u64 { (d >> 8) & 0xFF }
+
+/// The one a call is for, the last of that name that someone listens to.
+fn named(name: str) -> Option<u64> needs { host.linux.All, std.Unsafe } {
+    let (found, best): (Option<u64>, u32) = (.None, 0)
+    for i in 0..MOST {
+        let p = at(i)
+        if !p.used || p.gone || p.gen < best { continue }
+        if text_of(name_of(i)) == name { found = .Some(i); best = p.gen }
+    }
+    found
+}
+
+fn asked(args: host.Reader, what: u32) needs { host.linux.All, std.Unsafe } {
+    let r = args
+    let .Some(i) = named(host.linux.plug.text(mut r)) else { return }
+    match what {
+        0 => { let (a, n) = host.linux.plug.run(mut r); put(i, a, n.to_u64()) }
+        1 => end_input(i)
+        2 => signal(i, host.linux.plug.int(mut r).to_i32())
+        _ => end(i, host.DONE.to_u32(), "")
+    }
+}
+
+// --- Its source starts and stops
+
+fn clamped(n: u32) -> u16 { std.num.min(std.num.max(n, 1), 65535).to_u16() }
+
+/// Bytes: columns and rows of its terminal; then whether it has one, its name, the command, its arguments, folder and
+/// environment, whether it comes in lines and can be written to, its time, and the number it runs for.
+fn start(slot: u32, args: host.Reader) needs { host.linux.All, std.Unsafe } {
+    let r = args
+    let (cols, rows) = (clamped(host.linux.plug.int(mut r)), clamped(host.linux.plug.int(mut r)))
+    let (from, to) = (r.at, if r.at < r.end { r.end } else { r.at })
+    let parked = PARKED.at(slot.to_u64()).at
+    if parked != 0 {
+        PARKED.clear(slot.to_u64())
+        let b = parked - 1
+        let p = at(b)
+        let s = same_of(b)
+        if p.used && !p.gone && s.len() == to - from && same_bytes(s.at(), from, to - from) {
+            BY_SLOT.edit(slot.to_u64(), { mut x => x.at = b + 1 })
+            resize(b, cols, rows)
+            return
+        }
+        stop(b)
+    }
+    let tty = host.linux.plug.flag(mut r)
+    let name = host.linux.plug.text(mut r)
+    let command = host.linux.plug.text(mut r)
+    let list: Vec<str> = []
+    for _ in 0..host.linux.plug.int(mut r) { list.push(host.linux.plug.text(mut r)) }
+    let cwd = host.linux.plug.text(mut r)
+    let env: Vec<(str, str)> = []
+    for _ in 0..host.linux.plug.int(mut r) { let n = host.linux.plug.text(mut r); env.push((n, host.linux.plug.text(mut r))) }
+    let (lines, takes) = (host.linux.plug.flag(mut r), host.linux.plug.flag(mut r))
+    let timeout = host.linux.plug.int(mut r)
+    let free = free_place()
+    let .Some(i) = free else {
+        lost_slot(slot, host.FAILED.to_u32(), "32 programs run already")
+        return
+    }
+    let gen = GENS.edit({ mut g => g.n += 1; g.n })
+    PROGS.clear(i)
+    edit(i, { mut p =>
+        p.used = true; p.gen = gen; p.slot = slot; p.tty = tty; p.lines = lines; p.takes = takes; p.timeout = timeout
+        p.cols = cols; p.rows = rows; p.pidfd = -1; p.leash = -1; p.into = -1; p.out = -1; p.err = -1
+        p.out_over = false; p.err_over = tty
+    })
+    put_text(name_of(i), name)
+    same_of(i).clear(); same_of(i).push_at(from, to - from)
+    waiting_of(i).clear(); rest_of(i, 0).clear(); rest_of(i, 1).clear(); words_of(i).clear()
+    BY_SLOT.edit(slot.to_u64(), { mut x => x.at = i + 1 })
+    spawn(i, command, list, cwd, env)
+}
+fn same_bytes(a: u64, b: u64, n: u64) -> bool needs { std.Unsafe } {
+    for k in 0..n { if std.ffi.Ptr.from_raw<u8>(a + k).read() != std.ffi.Ptr.from_raw<u8>(b + k).read() { return false } }
+    true
+}
+fn free_place() -> Option<u64> needs { host.linux.All, std.Unsafe } {
+    for i in 0..MOST { if !at(i).used { return .Some(i) } }
+    .None
+}
+
+/// Its source stopped. That may be only for another size, so it goes on until the batch is in.
+fn stopped(slot: u32) needs { host.linux.All, std.Unsafe } {
+    let b = BY_SLOT.at(slot.to_u64()).at
+    if b == 0 { return }
+    BY_SLOT.clear(slot.to_u64())
+    PARKED.edit(slot.to_u64(), { mut x => x.at = b })
+    host.linux.plug.after_commit(host.linux.Hooks.slot({ s => left(s) }), slot)
+}
+fn left(slot: u32) needs { host.linux.All, std.Unsafe } {
+    let b = PARKED.at(slot.to_u64()).at
+    if b == 0 { return }
+    PARKED.clear(slot.to_u64())
+    stop(b - 1)
+}
+/// Nobody listens to it any more: it is asked to end.
+fn stop(i: u64) needs { host.linux.All, std.Unsafe } {
+    if !at(i).used { return }
+    edit(i, { mut p => p.gone = true })
+    end(i, host.CANCELLED.to_u32(), "")
+}
+
+// --- Telling the app
+
+fn tell(i: u64, code: u32, body: [u8]) needs { host.linux.All, std.Unsafe } {
+    let p = at(i)
+    if p.used && !p.gone { host.linux.loop.emit(p.slot, code, 0.0, body) }
+}
+fn put_str(mut o: std.bytes.Bytes, s: str) {
+    let b: [u8] = s
+    o.push_u32_le(b.len().to_u32())
+    o.push_bytes(b)
+    while o.len() % 4 != 0 { o.push_byte(0) }
+}
+fn lost_body(why: u32, words: str) -> std.bytes.Bytes {
+    let d = std.bytes.Bytes.new()
+    d.push_u32_le(why)
+    put_str(mut d, words)
+    d
+}
+fn lost_slot(slot: u32, why: u32, words: str) needs { host.linux.All, std.Unsafe } {
+    let d = lost_body(why, words)
+    host.linux.loop.emit(slot, ON_LOST, 0.0, d.view_of())
+}
+/// It did not start: the place is free again.
+fn lost(i: u64, why: u32, words: str) needs { host.linux.All, std.Unsafe } {
+    let p = at(i)
+    edit(i, { mut q => q.used = false; q.done = true })
+    if BY_SLOT.at(p.slot.to_u64()).at == i + 1 { BY_SLOT.clear(p.slot.to_u64()) }
+    if p.gone { return }
+    let d = lost_body(why, words)
+    host.linux.loop.emit(p.slot, ON_LOST, 0.0, d.view_of())
+}
+fn lost_to(i: u64, error: i32, what: str) needs { host.linux.All, std.Unsafe } {
+    let why = if error == host.linux.term.lib.ENOENT || error == host.linux.term.lib.ENOTDIR { host.NOTHING } else if error == host.linux.term.lib.EACCES || error == host.linux.term.lib.EPERM { host.DENIED } else { host.FAILED }
+    lost(i, why.to_u32(), "$what: ${host.linux.term.lib.error_words(error)}")
+}
+
+// --- Starting
+
+/// Texts for C, kept until `free`.
+struct Strings { all: Vec<u64> }
+fn Strings.add(mut s: Strings, t: str) -> u64 needs { host.linux.All, std.Unsafe } { let at = gtk.GLib.g_strdup(gtk.z(t)); s.all.push(at); at }
+/// The addresses of `list` with a 0 after them, for `argv`.
+fn Strings.list(mut s: Strings, list: [u64]) -> u64 needs { host.linux.All, std.Unsafe } {
+    let at = gtk.Rt.calloc(list.len() + 1, 8)
+    for k in 0..list.len() { gtk.put_u64(at + k * 8, list[k]) }
+    s.all.push(at)
+    at
+}
+fn Strings.free(s: Strings) needs { host.linux.All, std.Unsafe } { for at in s.all { gtk.GLib.g_free(at) } }
+
+/// The user's own shell, as the system knows it.
+fn shell() -> str needs { host.linux.All, std.Unsafe } {
+    let me = host.linux.term.lib.Sys.getpwuid(host.linux.term.lib.Sys.getuid())
+    if me != 0 {
+        let s = gtk.c_text(std.ffi.Ptr.from_raw<u64>(me + 40).read()) // pw_shell
+        if s.len() > 0 { return s }
+    }
+    let v = gtk.variable("SHELL")
+    if v.len() > 0 { v } else { "/bin/sh" }
+}
+/// The file of a command in `path`, and why there is none.
+fn find(command: str, path: str) -> (str, i32) needs { host.linux.All, std.Unsafe } {
+    if command.contains("/") { return (command.clone(), 0) }
+    let error = host.linux.term.lib.ENOENT
+    for folder in path.split(":") {
+        if !folder.starts_with("/") { continue }
+        let file = "$folder/$command"
+        if host.linux.term.lib.Loop.g_file_test(gtk.z(file), 1) == 0 { continue } // G_FILE_TEST_IS_REGULAR
+        if host.linux.term.lib.Sys.access(gtk.z(file), 1) == 0 { return (file, 0) } // X_OK
+        error = host.linux.term.lib.EACCES
+    }
+    (command.clone(), error)
+}
+fn base_name(path: str) -> str {
+    let parts = path.split("/")
+    if parts.len() == 0 { path.clone() } else { parts[parts.len() - 1].clone() }
+}
+fn shut(fd: i32) needs { host.linux.All, std.Unsafe } { if fd >= 0 { let _ = host.linux.term.lib.Sys.close(fd) } }
+fn nonblocking(fd: i32) needs { host.linux.All, std.Unsafe } {
+    let flags = host.linux.term.lib.Sys.fcntl(fd, host.linux.term.lib.F_GETFL, 0)
+    let _ = host.linux.term.lib.Sys.fcntl(fd, host.linux.term.lib.F_SETFL, flags | host.linux.term.lib.O_NONBLOCK)
+}
+/// The two ends of a pipe that no program gets by itself; -1 for none.
+fn joined() -> (i32, i32) needs { host.linux.All, std.Unsafe } {
+    let ends = Vec.filled(2, -1i32)
+    if host.linux.term.lib.Sys.pipe2(mut ends, host.linux.term.lib.O_CLOEXEC) != 0 { return (-1, -1) }
+    (ends[0], ends[1])
+}
+/// How `posix_spawn` starts something: what to do with its files, its attributes, and the sets of signals.
+@derive(Copy) struct How { files: u64, attributes: u64, sets: u64 }
+fn how(flags: i16) -> How needs { host.linux.All, std.Unsafe } {
+    let h = How { files: gtk.Rt.calloc(1, 256), attributes: gtk.Rt.calloc(1, 512), sets: gtk.Rt.calloc(1, 256) }
+    let _ = host.linux.term.lib.Sys.posix_spawn_file_actions_init(h.files)
+    let _ = host.linux.term.lib.Sys.posix_spawnattr_init(h.attributes)
+    // Every signal does what it does by default, and none is held back.
+    gtk.put_u64(h.sets, 0xFFFF_FFFF_FFFF_FFFF)
+    let _ = host.linux.term.lib.Sys.posix_spawnattr_setsigdefault(h.attributes, h.sets)
+    let _ = host.linux.term.lib.Sys.posix_spawnattr_setsigmask(h.attributes, h.sets + 128)
+    let _ = host.linux.term.lib.Sys.posix_spawnattr_setflags(h.attributes, flags)
+    h
+}
+fn How.done(h: How) needs { host.linux.All, std.Unsafe } {
+    let _ = host.linux.term.lib.Sys.posix_spawn_file_actions_destroy(h.files)
+    let _ = host.linux.term.lib.Sys.posix_spawnattr_destroy(h.attributes)
+    gtk.Rt.free(h.files); gtk.Rt.free(h.attributes); gtk.Rt.free(h.sets)
+}
+const NEW_SESSION: i16 = 0x008C // POSIX_SPAWN_SETSID, POSIX_SPAWN_SETSIGDEF and POSIX_SPAWN_SETSIGMASK
+
+/// The environment it gets: the app's, with what a terminal needs, and the app's own names over it.
+fn surroundings(tty: bool, env: Vec<(str, str)>) -> u64 needs { host.linux.All, std.Unsafe } {
+    let e = host.linux.term.lib.Loop.g_get_environ()
+    if host.linux.term.lib.Loop.g_environ_getenv(e, gtk.z("PATH")) == 0 { e = host.linux.term.lib.Loop.g_environ_setenv(e, gtk.z("PATH"), gtk.z("/usr/local/bin:/usr/bin:/bin"), 1) }
+    if tty {
+        e = host.linux.term.lib.Loop.g_environ_setenv(e, gtk.z("TERM"), gtk.z("xterm-256color"), 1)
+        e = host.linux.term.lib.Loop.g_environ_setenv(e, gtk.z("COLORTERM"), gtk.z("truecolor"), 1)
+        if host.linux.term.lib.Loop.g_environ_getenv(e, gtk.z("LANG")) == 0 { e = host.linux.term.lib.Loop.g_environ_setenv(e, gtk.z("LANG"), gtk.z("C.UTF-8"), 1) }
+        for name in ["COLUMNS", "LINES", "TERM_PROGRAM", "TERM_PROGRAM_VERSION", "VTE_VERSION"] { e = host.linux.term.lib.Loop.g_environ_unsetenv(e, gtk.z(name)) }
+    }
+    for pair in env {
+        if pair.0.len() > 0 && !pair.0.contains("=") { e = host.linux.term.lib.Loop.g_environ_setenv(e, gtk.z(pair.0), gtk.z(pair.1), 1) }
+    }
+    e
+}
+
+fn spawn(i: u64, command: str, args: Vec<str>, cwd: str, env: Vec<(str, str)>) needs { host.linux.All, std.Unsafe } {
+    let p = at(i)
+    let envp = surroundings(p.tty, env)
+    let path_now = gtk.c_text(host.linux.term.lib.Loop.g_environ_getenv(envp, gtk.z("PATH")))
+    let (first, file) = (command.clone(), command.clone())
+    if command.len() > 0 {
+        let (found, error) = find(command, path_now)
+        if error != 0 { gtk.GLib.g_strfreev(envp); lost_to(i, error, command); return }
+        file = found
+    } else {
+        file = shell()
+        first = "-${base_name(file)}" // a login shell
+    }
+    let named_folder = cwd.len() > 0
+    let folder = if named_folder { cwd.clone() } else { gtk.c_text(host.linux.term.lib.Loop.g_get_home_dir()) }
+    let s = Strings { all: [] }
+    let argv: Vec<u64> = [s.add(first)]
+    for a in args { argv.push(s.add(a)) }
+    let (path, place) = (s.add(file), s.add(folder))
+
+    // What the program has of each, and what stays here.
+    let (in_, in_here, out, out_here, err, err_here) = (-1i32, -1i32, -1i32, -1i32, -1i32, -1i32)
+    let (ok, h) = (false, how(NEW_SESSION))
+    if p.tty {
+        out_here = host.linux.term.lib.Sys.posix_openpt(host.linux.term.lib.O_RDWR | host.linux.term.lib.O_NOCTTY | host.linux.term.lib.O_CLOEXEC)
+        let name = gtk.Rt.calloc(1, 128)
+        s.all.push(name)
+        ok = out_here >= 0 && host.linux.term.lib.Sys.grantpt(out_here) == 0 && host.linux.term.lib.Sys.unlockpt(out_here) == 0
+            && host.linux.term.lib.Sys.ptsname_r(out_here, name, 128) == 0
+        if ok {
+            winsize(out_here, p.cols, p.rows)
+            let t = gtk.Rt.calloc(1, 128)
+            if host.linux.term.lib.Sys.tcgetattr(out_here, t) == 0 { gtk.put_u32(t, gtk.read_u32(t) | IUTF8); let _ = host.linux.term.lib.Sys.tcsetattr(out_here, 0, t) }
+            gtk.Rt.free(t)
+            in_here = host.linux.term.lib.Sys.fcntl(out_here, F_DUPFD_CLOEXEC, 0)
+            ok = in_here >= 0
+            // The first terminal that a new session opens is its own.
+            let _ = host.linux.term.lib.Sys.posix_spawn_file_actions_addopen(h.files, 0, name, host.linux.term.lib.O_RDWR, 0)
+            let _ = host.linux.term.lib.Sys.posix_spawn_file_actions_adddup2(h.files, 0, 1)
+            let _ = host.linux.term.lib.Sys.posix_spawn_file_actions_adddup2(h.files, 0, 2)
+        }
+    } else {
+        let (a, b) = joined()
+        out_here = a
+        out = b
+        ok = a >= 0
+        if ok { let (c, d) = joined(); err_here = c; err = d; ok = c >= 0 }
+        if ok && p.takes { let (e, f) = joined(); in_ = e; in_here = f; ok = e >= 0 }
+        else if ok { in_ = host.linux.term.lib.Sys.open(gtk.z("/dev/null"), host.linux.term.lib.O_CLOEXEC, 0); ok = in_ >= 0 }
+        if ok {
+            let _ = host.linux.term.lib.Sys.posix_spawn_file_actions_adddup2(h.files, in_, 0)
+            let _ = host.linux.term.lib.Sys.posix_spawn_file_actions_adddup2(h.files, out, 1)
+            let _ = host.linux.term.lib.Sys.posix_spawn_file_actions_adddup2(h.files, err, 2)
+        }
+    }
+    let (why, pid) = (if ok { 0 } else { host.linux.term.lib.errno() }, 0i32)
+    if ok {
+        let _ = host.linux.term.lib.Sys.posix_spawn_file_actions_addclosefrom_np(h.files, 3)
+        let _ = host.linux.term.lib.Sys.posix_spawn_file_actions_addchdir_np(h.files, place)
+        why = host.linux.term.lib.Sys.posix_spawn(mut pid, path, h.files, h.attributes, s.list(argv), envp)
+    }
+    h.done()
+    s.free()
+    gtk.GLib.g_strfreev(envp)
+    shut(in_)
+    shut(out)
+    shut(err)
+    if !ok || why != 0 {
+        shut(in_here)
+        shut(out_here)
+        shut(err_here)
+        let blames_folder = named_folder && host.linux.term.lib.Loop.g_file_test(gtk.z(folder), 4) == 0 // G_FILE_TEST_IS_DIR
+        lost_to(i, why, if blames_folder { folder } else { file })
+        return
+    }
+    edit(i, { mut q => q.pid = pid; q.into = in_here; q.out = out_here; q.err = err_here })
+    guard(i)
+    let d = std.bytes.Bytes.new()
+    d.push_u32_le(pid.to_u32())
+    listen(i)
+    tell(i, ON_STARTED, d.view_of())
+}
+
+/// Watches its end, what it writes, and its time.
+fn listen(i: u64) needs { host.linux.All, std.Unsafe } {
+    let p = at(i)
+    let fd = host.linux.term.lib.Sys.pidfd_open(p.pid, 0)
+    if fd >= 0 {
+        let w = host.linux.term.lib.Loop.g_unix_fd_add_full(host.linux.term.lib.PRIORITY_DEFAULT, fd, host.linux.term.lib.G_IO_IN, gtk.Fn.i_iku({ _fd, _c, d => ended_now(d) }), data(i, 0), 0)
+        edit(i, { mut q => q.pidfd = fd; q.watch = w })
+    } else {
+        // A kernel older than 5.3: it is asked after.
+        let _ = gtk.GLib.g_timeout_add(100, gtk.Fn.i_u({ d => asked_ended(d) }), data(i, 0))
+    }
+    if p.into >= 0 { nonblocking(p.into) }
+    follow(i, 0)
+    if !p.tty { follow(i, 1) }
+    if p.timeout != 0 { let _ = gtk.GLib.g_timeout_add(p.timeout, gtk.Fn.i_u({ d => timed_out(d) }), data(i, 0)) }
+    // It may have ended before it was watched.
+    if has_ended(p.pid) { exited(i) }
+}
+fn timed_out(d: u64) -> i32 needs { host.linux.All, std.Unsafe } {
+    if alive(d) is .Some(i) { end(i, host.TIMED_OUT.to_u32(), "its time was over") }
+    0
+}
+/// Whether it ended, without reaping it: its number stays its own until all is over.
+fn has_ended(pid: i32) -> bool needs { host.linux.All, std.Unsafe } {
+    let info = gtk.Rt.calloc(1, 128) // siginfo_t, the number at 16
+    let ok = host.linux.term.lib.Sys.waitid(1, pid.to_u32(), info, 0x01000005) == 0 && std.ffi.Ptr.from_raw<i32>(info + 16).read() == pid // P_PID; WEXITED | WNOHANG | WNOWAIT
+    gtk.Rt.free(info)
+    ok
+}
+fn ended_now(d: u64) -> i32 needs { host.linux.All, std.Unsafe } {
+    if alive(d) is .Some(i) { exited(i) }
+    1
+}
+fn asked_ended(d: u64) -> i32 needs { host.linux.All, std.Unsafe } {
+    let .Some(i) = alive(d) else { return 0 }
+    if at(i).dead { return 0 }
+    if has_ended(at(i).pid) { exited(i); return 0 }
+    1
+}
+
+/// When the app dies its end of the pipe closes, and the guard ends the program; "x" lets it go.
+fn guard(i: u64) needs { host.linux.All, std.Unsafe } {
+    let p = at(i)
+    let (theirs, ours) = joined()
+    if theirs < 0 { return }
+    let h = how(NEW_SESSION)
+    let _ = host.linux.term.lib.Sys.posix_spawn_file_actions_adddup2(h.files, theirs, 0)
+    let _ = host.linux.term.lib.Sys.posix_spawn_file_actions_addclosefrom_np(h.files, 3)
+    let s = Strings { all: [] }
+    let script = "read -r x; [ \"$$x\" ] && exit; pkill -9 -s \"$$1\" 2>/dev/null; kill -9 -- \"-$$1\" 2>/dev/null"
+    let argv = [s.add("sh"), s.add("-c"), s.add(script), s.add("sh"), s.add("${p.pid}")]
+    let nothing: [u64; 0] = []
+    let pid = 0i32
+    if host.linux.term.lib.Sys.posix_spawn(mut pid, s.add("/bin/sh"), h.files, h.attributes, s.list(argv), s.list(nothing)) != 0 { shut(ours) }
+    else { edit(i, { mut q => q.guard = pid; q.leash = ours }) }
+    shut(theirs)
+    h.done()
+    s.free()
+}
+
+// --- What it writes
+
+fn follow(i: u64, flow: u64) needs { host.linux.All, std.Unsafe } {
+    let p = at(i)
+    let fd = if flow == 0 { p.out } else { p.err }
+    if fd < 0 { return }
+    nonblocking(fd)
+    let src = host.linux.term.lib.Loop.g_unix_fd_add_full(host.linux.term.lib.PRIORITY_IDLE, fd, host.linux.term.lib.G_IO_IN | host.linux.term.lib.G_IO_HUP | host.linux.term.lib.G_IO_ERR,
+        gtk.Fn.i_iku({ _fd, _c, d => readable(d) }), data(i, flow), 0)
+    edit(i, { mut q => if flow == 0 { q.out_source = src } else { q.err_source = src } })
+}
+fn readable(d: u64) -> i32 needs { host.linux.All, std.Unsafe } {
+    if alive(d) is .Some(i) { take(i, flow_of(d)) }
+    1 // its source is removed by name, never by what it answers
+}
+fn over(p: Prog, flow: u64) -> bool { if flow == 0 { p.out_over } else { p.err_over } }
+const PIECES: gtk.Buffer = gtk.buffer("linux.term.process.piece")
+/// Takes a piece; the next is taken once the app had it, when nothing else waits.
+fn take(i: u64, flow: u64) needs { host.linux.All, std.Unsafe } {
+    let p = at(i)
+    if over(p, flow) { return }
+    let fd = if flow == 0 { p.out } else { p.err }
+    let buf = PIECES.room(PIECE)
+    let (n, ends) = (0u64, false)
+    while n < PIECE {
+        let got = host.linux.term.lib.Sys.read(fd, buf + n, PIECE - n)
+        if got > 0 { n += got.to_u64(); continue }
+        let e = if got < 0 { host.linux.term.lib.errno() } else { 0 }
+        if e == host.linux.term.lib.EINTR { continue }
+        // A terminal nobody writes to any more fails (EIO). After the program's end only what is there already counts.
+        ends = got == 0 || e != host.linux.term.lib.EAGAIN || (p.dead && p.last)
+        break
+    }
+    let body = if p.lines { split(i, flow, buf, n, ends) } else { gtk.copied(buf, n) }
+    if ends {
+        let src = if flow == 0 { p.out_source } else { p.err_source }
+        edit(i, { mut q => if flow == 0 { q.out_over = true; q.out_source = 0; q.out = -1 } else { q.err_over = true; q.err_source = 0; q.err = -1 } })
+        if src != 0 { let _ = gtk.GLib.g_source_remove(src) }
+        shut(fd)
+    }
+    if body.len() > 0 { tell(i, if flow == 0 { ON_OUTPUT } else { ON_ERRORS }, body[..]) }
+    // The app may have done anything meanwhile, also with this place.
+    if ends && at(i).used && at(i).gen == p.gen { settle(i) }
+}
+/// The lines that are whole now, each with its length.
+fn split(i: u64, flow: u64, at_: u64, n: u64, ends: bool) -> Vec<u8> needs { host.linux.All, std.Unsafe } {
+    let (body, rest, from) = (std.bytes.Bytes.new(), rest_of(i, flow), 0u64)
+    while from < n {
+        let stop = host.linux.term.lib.Sys.memchr(at_ + from, 10, n - from)
+        let to = if stop != 0 { stop - at_ } else { n }
+        if rest.len() + to - from > LINE { rest.clear(); end(i, host.FAILED.to_u32(), "a line is longer than 8 MiB"); return std.bytes.Bytes.into_vec(body) }
+        rest.push_at(at_ + from, to - from)
+        from = to + 1
+        if stop != 0 { line(rest, mut body) }
+    }
+    if ends && rest.len() > 0 { line(rest, mut body) }
+    std.bytes.Bytes.into_vec(body)
+}
+fn line(rest: gtk.Buffer, mut body: std.bytes.Bytes) needs { host.linux.All, std.Unsafe } {
+    let n = rest.len()
+    if n > 0 && std.ffi.Ptr.from_raw<u8>(rest.at() + n - 1).read() == 13 { n -= 1 }
+    body.push_u32_le(n.to_u32())
+    body.push_bytes(gtk.copied(rest.at(), n)[..])
+    while body.len() % 4 != 0 { body.push_byte(0) }
+    rest.clear()
+}
+
+// --- What it reads
+
+fn put(i: u64, from: u64, n: u64) needs { host.linux.All, std.Unsafe } {
+    let p = at(i)
+    if p.into < 0 || p.ends || p.dead { return }
+    let w = waiting_of(i)
+    if w.len() + n > WAITING { tell(i, ON_BEHIND, []); return }
+    w.push_at(from, n)
+    flush(i)
+}
+fn end_input(i: u64) needs { host.linux.All, std.Unsafe } {
+    let p = at(i)
+    if p.into < 0 || p.ends { return }
+    if p.tty { let end_of_text: [u8; 1] = [4]; let w = waiting_of(i); w.push(end_of_text[..]); flush(i); return }
+    edit(i, { mut q => q.ends = true })
+    flush(i)
+}
+fn writable(d: u64) -> i32 needs { host.linux.All, std.Unsafe } {
+    if alive(d) is .Some(i) { flush(i) }
+    1
+}
+fn flush(i: u64) needs { host.linux.All, std.Unsafe } {
+    let p = at(i)
+    if p.into < 0 { return }
+    let w = waiting_of(i)
+    let (base, all, n, broken) = (w.at(), w.len(), 0u64, false)
+    while n < all {
+        let done = host.linux.term.lib.Sys.write(p.into, base + n, all - n)
+        if done > 0 { n += done.to_u64(); continue }
+        let e = if done < 0 { host.linux.term.lib.errno() } else { 0 }
+        if e == host.linux.term.lib.EINTR { continue }
+        broken = e != host.linux.term.lib.EAGAIN
+        break
+    }
+    if n > 0 {
+        let left = gtk.copied(base + n, all - n)
+        w.clear()
+        w.push(left[..])
+    }
+    let more = n < all
+    if broken || (p.ends && !more) { close_input(i); return }
+    if more && p.writer == 0 {
+        let src = host.linux.term.lib.Loop.g_unix_fd_add_full(host.linux.term.lib.PRIORITY_DEFAULT, p.into, host.linux.term.lib.G_IO_OUT | host.linux.term.lib.G_IO_ERR, gtk.Fn.i_iku({ _fd, _c, d => writable(d) }), data(i, 0), 0)
+        edit(i, { mut q => q.writer = src })
+    } else if !more && p.writer != 0 {
+        edit(i, { mut q => q.writer = 0 })
+        let _ = gtk.GLib.g_source_remove(p.writer)
+    }
+}
+fn close_input(i: u64) needs { host.linux.All, std.Unsafe } {
+    let p = at(i)
+    if p.into < 0 { return }
+    edit(i, { mut q => q.into = -1; q.writer = 0 })
+    waiting_of(i).clear()
+    if p.writer != 0 { let _ = gtk.GLib.g_source_remove(p.writer) }
+    shut(p.into)
+}
+/// Winsize: rows, columns, and no pixels.
+fn winsize(fd: i32, cols: u16, rows: u16) needs { host.linux.All, std.Unsafe } {
+    let ws = gtk.Rt.calloc(1, 8)
+    gtk.put_u32(ws, rows.to_u32() | (cols.to_u32() << 16))
+    let _ = host.linux.term.lib.Sys.ioctl(fd, TIOCSWINSZ, ws)
+    gtk.Rt.free(ws)
+}
+fn resize(i: u64, cols: u16, rows: u16) needs { host.linux.All, std.Unsafe } {
+    let p = at(i)
+    if !p.tty || p.into < 0 || (p.cols == cols && p.rows == rows) { return }
+    edit(i, { mut q => q.cols = cols; q.rows = rows })
+    // The terminal tells what runs in front of it with SIGWINCH.
+    winsize(p.into, cols, rows)
+}
+
+// --- Ending
+
+/// The numbers of `system.Signal` are the Mac's; those that differ here.
+fn linux_signal(n: i32) -> i32 { match n { 17 => 19, 19 => 18, 30 => 10, 31 => 12, _ => n } }
+fn signal(i: u64, sig: i32) needs { host.linux.All, std.Unsafe } {
+    let p = at(i)
+    if p.pid == 0 || p.dead { return }
+    // In a terminal the keys reach what runs in front, and so does this.
+    let front = if p.tty && p.into >= 0 { host.linux.term.lib.Sys.tcgetpgrp(p.into) } else { 0 }
+    let _ = host.linux.term.lib.Sys.kill(0 - (if front > 1 { front } else { p.pid }), linux_signal(sig))
+}
+
+/// Sends a signal to every process of a session. Answers how many there were.
+fn session_kill(session: i32, sig: i32) -> u32 needs { host.linux.All, std.Unsafe } {
+    let dir = host.linux.term.lib.Sys.opendir(gtk.z("/proc"))
+    if dir == 0 { return if host.linux.term.lib.Sys.kill(0 - session, sig) == 0 { 1 } else { 0 } }
+    let n: u32 = 0
+    loop {
+        let e = host.linux.term.lib.Sys.readdir(dir)
+        if e == 0 { break }
+        // `struct dirent` has its name at 19.
+        let pid: i32 = 0
+        let k: u64 = 0
+        loop {
+            let c = std.ffi.Ptr.from_raw<u8>(e + 19 + k).read()
+            if c == 0 { break }
+            if c < 48 || c > 57 { pid = 0; break }
+            pid = pid * 10 + (c - 48).to_i32()
+            k += 1
+            if k > 9 { pid = 0; break }
+        }
+        if pid > 1 && host.linux.term.lib.Sys.getsid(pid) == session && host.linux.term.lib.Sys.kill(pid, sig) == 0 { n += 1 }
+    }
+    let _ = host.linux.term.lib.Sys.closedir(dir)
+    n
+}
+/// Ends a session at once, also what it started in the meantime.
+fn session_end(session: i32) needs { host.linux.All, std.Unsafe } { for _ in 0..10 { if session_kill(session, SIGKILL) == 0 { return } } }
+
+/// Asks all it started to end, and makes them after a while.
+fn end(i: u64, why: u32, words: str) needs { host.linux.All, std.Unsafe } {
+    let p = at(i)
+    if !p.used || p.done || p.ending { return }
+    if !p.dead { edit(i, { mut q => q.why = why }); put_text(words_of(i), words) }
+    wind(i)
+}
+fn wind(i: u64) needs { host.linux.All, std.Unsafe } {
+    let p = at(i)
+    if p.ending || p.pid == 0 { return }
+    edit(i, { mut q => q.ending = true })
+    let _ = session_kill(p.pid, SIGTERM)
+    if p.tty { let _ = session_kill(p.pid, SIGHUP) } // shells do not listen to the other
+    let _ = session_kill(p.pid, SIGCONT)
+    let _ = gtk.GLib.g_timeout_add(GRACE, gtk.Fn.i_u({ d => forced(d) }), data(i, 0))
+}
+fn forced(d: u64) -> i32 needs { host.linux.All, std.Unsafe } {
+    let .Some(i) = alive(d) else { return 0 }
+    if at(i).done { return 0 }
+    session_end(at(i).pid)
+    edit(i, { mut q => q.last = true })
+    if at(i).dead { read_all(i) } // else `exited` comes
+    0
+}
+fn read_all(i: u64) needs { host.linux.All, std.Unsafe } {
+    let g = at(i).gen
+    take(i, 0)
+    if at(i).used && at(i).gen == g { take(i, 1) }
+}
+/// It is not reaped before all is over, so that its number stays its own.
+fn exited(i: u64) needs { host.linux.All, std.Unsafe } {
+    let p = at(i)
+    if p.dead { return }
+    edit(i, { mut q => q.dead = true; q.watch = 0; q.pidfd = -1 })
+    if p.watch != 0 { let _ = gtk.GLib.g_source_remove(p.watch) }
+    shut(p.pidfd)
+    wind(i)
+    if at(i).last { read_all(i) }
+    settle(i)
+}
+fn reap(pid: i32) -> i32 needs { host.linux.All, std.Unsafe } {
+    let status = 0i32
+    while host.linux.term.lib.Sys.waitpid(pid, mut status, 0) < 0 && host.linux.term.lib.errno() == host.linux.term.lib.EINTR {}
+    status
+}
+fn settle(i: u64) needs { host.linux.All, std.Unsafe } {
+    let p = at(i)
+    if !p.used || !p.dead || p.done || !p.out_over || !p.err_over { return }
+    edit(i, { mut q => q.done = true })
+    close_input(i)
+    session_end(p.pid)
+    let status = reap(p.pid)
+    if p.leash >= 0 {
+        let let_go: [u8; 2] = [120, 10]
+        let _ = gtk.Rt.write(p.leash, let_go[..])
+        shut(p.leash)
+    }
+    // GLib reaps the guard once it read that.
+    if p.guard != 0 { let _ = gtk.GLib.g_child_watch_add(p.guard, gtk.Fn.v_iiu({ _pid, _status, _d => {} }), 0) }
+    let low = status & 0x7f
+    let sig = if low != 0 && low != 0x7f { low } else { 0 }
+    let d = std.bytes.Bytes.new()
+    d.push_u32_le(if sig == 0 { 1 } else { 0 })
+    d.push_u32_le(if sig == 0 { ((status >> 8) & 0xff).to_u32() } else { 0 })
+    put_str(mut d, if sig > 0 && sig < 65 { "SIG${gtk.c_text(host.linux.term.lib.Sys.sigabbrev_np(sig))}" } else { "" })
+    d.push_u32_le(p.why)
+    put_str(mut d, text_of(words_of(i)))
+    let (slot, gone) = (p.slot, p.gone)
+    edit(i, { mut q => q.used = false })
+    if BY_SLOT.at(slot.to_u64()).at == i + 1 { BY_SLOT.clear(slot.to_u64()) }
+    if !gone { host.linux.loop.emit(slot, ON_ENDED, 0.0, d.view_of()) }
+}
