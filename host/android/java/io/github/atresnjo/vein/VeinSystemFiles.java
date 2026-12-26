@@ -100,8 +100,9 @@ public final class VeinSystemFiles extends ContentProvider {
         File f = fileFor(uri);
         if (f == null || !f.isFile()) throw new FileNotFoundException(uri.toString());
         if ("r".equals(mode)) return ParcelFileDescriptor.open(f, ParcelFileDescriptor.MODE_READ_ONLY);
-        File parent = f.getParentFile();
-        if (parent == null || !parent.getPath().equals(outputs(getContext()).getPath())) throw new FileNotFoundException(uri.toString());
+        // Only the folder of files for other apps to write; `f` is made whole, and the app's folder is a link to another.
+        File parent = f.getParentFile(), outputs = servable(getContext(), new File(outputs(getContext()), "x"));
+        if (parent == null || outputs == null || !parent.equals(outputs.getParentFile())) throw new FileNotFoundException(uri.toString());
         return ParcelFileDescriptor.open(f, ParcelFileDescriptor.parseMode(mode));
     }
     @Override public Uri insert(Uri uri, ContentValues values) { throw new UnsupportedOperationException(); }
