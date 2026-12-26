@@ -17,15 +17,18 @@ stage_linux() {
     find "$1/host/win" -type f | while IFS= read -r f; do grep -qxF "${f#"$1/"}" tools/linux/shared 2>/dev/null || rm "$f"; done
   fi
   [ ! -f tools/linux/shared ] || rsync -a --files-from=tools/linux/shared ./ "$1/"
+  # `win.Held`, which shared files of Windows derive: win/held.blood alone, as a package `win` of its own.
+  mkdir -p "$1/win"; rsync -a win/held.blood "$1/win/"
+  printf 'Package {\n    name: "win"\n    version: "0.1.0"\n    batches: [Batch { name: "win", include: ["win/held.blood"] }]\n}\n' > "$1/win/package.new"; put "$1/win/package.new" "$1/win/package.blood"
   for f in "$1"/host/*.blood; do case $f in */load.blood | */consts.blood | */package.blood) ;; *) [ ! -e "$f" ] || rm "$f" ;; esac; done
   {
     printf '/// `host` for Linux, put together by bin/vein: see docs/linux.md.\nPackage {\n    name: "host"\n    version: "0.1.0"\n'
-    printf '    deps: [Dep { name: "gtk", allow_ffi: true }]\n    ffi: .Some { value: Ffi { symbols: ["*", "@indirect"] } }\n'
+    printf '    deps: [Dep { name: "gtk", allow_ffi: true }, Dep { name: "win" }]\n    ffi: .Some { value: Ffi { symbols: ["*", "@indirect"] } }\n'
     printf '    batches: [Batch { name: "host", include: ["host/*.blood", "host/**/*.blood"] }]\n}\n'
   } > "$1/host/package.new"; put "$1/host/package.new" "$1/host/package.blood"
   { printf 'namespace host\n\n// Written by bin/vein from host/shared/api.blood: the numbers the host and vein/ share.\n\n'; grep '^pub const' host/shared/api.blood; } > "$1/host/consts.new"
   put "$1/host/consts.new" "$1/host/consts.blood"
-  echo 'Workspace { members: ["host", "gtk"] }' > "$1/workspace.new"; put "$1/workspace.new" "$1/workspace.blood"
+  echo 'Workspace { members: ["host", "gtk", "win"] }' > "$1/workspace.new"; put "$1/workspace.new" "$1/workspace.blood"
   {
     printf 'namespace host\n\n// Written by bin/vein: the `load` of every file of the host, host/linux/base.blood first.\n'
     printf 'pub fn load() needs { host.linux.All, std.Unsafe } {\n    if !gtk.first("host") { return }\n'
