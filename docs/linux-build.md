@@ -193,7 +193,7 @@ In `apps/NAME/vein.conf`:
 | Setting | |
 |---|---|
 | `LINUX_PACKAGE` | the package's name; the app's folder unless said |
-| `LINUX_MAKER` | who made it: `Ann Example <ann@example.com>` |
+| `LINUX_MAKER` | who made it: `'Ann Example <ann@example.com>'`. Every app names its own; without it the package names nobody, and `package` says so |
 | `LINUX_ABOUT` | what it is, in a line |
 | `LINUX_PDF` | `poppler`: pages of PDFs show as pictures, by Poppler where it is installed (`libpoppler-glib8t64`). It is under the GPL, so an app has to ask for it |
 
