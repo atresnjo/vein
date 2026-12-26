@@ -3,7 +3,9 @@
 # The functions each library of tools/linux/libs has, in build/linux-ARCH/symbols, for late.pl.
 linux_symbols() {
   symbols="build/linux-$arch/symbols"; mkdir -p "$symbols"
-  if [ -f "$symbols/libs" ] && cmp -s tools/linux/libs "$symbols/libs" && [ -z "$(find "$libs/libgtk-4.so.1" "$libs/libc.so.6" -newer "$symbols/libs")" ]; then return; fi
+  # A sysroot that was fetched again has the dates of its packages, but for `made-of`.
+  made=$sysroot/made-of; [ -f "$made" ] || made=
+  if [ -f "$symbols/libs" ] && cmp -s tools/linux/libs "$symbols/libs" && [ -z "$(find "$libs/libgtk-4.so.1" "$libs/libc.so.6" $made -newer "$symbols/libs")" ]; then return; fi
   for so in $(awk '$1 == "with" || $1 == "use" { print $2 }' tools/linux/libs); do
     # One that this machine lacks has none, and what calls it does not link.
     if [ -e "$libs/$so" ]; then "$nm" -D --defined-only --format=posix "$libs/$so" > "$symbols/$so" || return 1; else : > "$symbols/$so"; fi
