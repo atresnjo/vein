@@ -1,20 +1,20 @@
 # Vein on Android
 
 The plan for Vein on Android phones, and the contract for whoever writes a part of it. A Vein app shows real Android
-views there, as it shows real UIKit and AppKit views on Apple's systems. Most of the Android host is Java: about 35,600
-lines in 126 files, against about 5,600 lines of Blood in `host/android` and 700 in `jvm/`.
+views there, as it shows real UIKit and AppKit views on Apple's systems. Most of the Android host is Java: about 36,000
+lines in 127 files, against about 5,600 lines of Blood in `host/android` and 700 in `jvm/`.
 [Why most of it is Java](#why-most-of-it-is-java) says why.
 
-`bin/vein build gallery --android` makes `build/gallery-android/Gallery.apk`, 8.5 MB. **The Gallery has run on an
+`bin/vein build gallery --android` makes `build/gallery-android/Gallery.apk`, 8.6 MB. **The Gallery has run on an
 emulator**, Android 15 and Android 9, and not yet on a real phone: [the runs on an emulator](#the-runs-on-an-emulator)
 say what was tried, what was fixed and what is still open. [The closing pass](#the-closing-pass) says how the parts were
 read together before that, and what only a phone can confirm.
 
 ## How Blood gets there
 
-**Blood 0.0.23, which Vein is pinned to, builds for Android itself.** `blood build PKG --emit cdylib --target android-arm64` compiles with the NDK's
-clang for API 28 and links an ELF shared library with 16 KB pages, as Android 15 wants. Blood finds the NDK by
-`ANDROID_NDK_HOME`. It has no other Android target: no x86_64, and no static library for Android. Emulators on a Mac
+**Blood 0.0.23, the version Vein is pinned to, builds for Android itself.** `blood build PKG --emit cdylib --target
+android-arm64` compiles with the NDK's clang for API 28 and links an ELF shared library with 16 KB pages, as Android 15
+wants. Blood finds the NDK by `ANDROID_NDK_HOME`. It has no other Android target: no x86_64, and no static library for Android. Emulators on a Mac
 with Apple silicon are arm64, so that is no loss for now.
 
 An app is **two shared libraries**, as it is two static libraries on Apple:
@@ -38,7 +38,7 @@ An app is **two shared libraries**, as it is two static libraries on Apple:
   `bin/vein` has the NDK's assembler make (`ground.o`), as `-sectcreate` makes them on the Mac. Blood has no globals.
 - `liblog` for the log and `libandroid` are linked to the host. Nothing else of C is in it.
 
-The Gallery's libraries: `libveinapp.so` 6.5 MB, `libveinhost.so` 0.2 MB, AArch64, `DYN`, segments aligned to 16 KB,
+The Gallery's libraries: `libveinapp.so` 6.5 MB, `libveinhost.so` 0.6 MB, AArch64, `DYN`, segments aligned to 16 KB,
 API 28 in `.note.android.ident`. Built from nothing in about 20 seconds, again in a few.
 
 ## Tools and the build
@@ -165,7 +165,7 @@ as on Apple.
 
 ### Why most of it is Java
 
-Counted on 2026-12-25: 126 Java files with about 35,600 lines (2,351 of them `VeinImageSymbols.java`, which
+Counted on 2026-12-26: 127 Java files with about 36,000 lines (2,351 of them `VeinImageSymbols.java`, which
 `host/android/draw/symbols/make.py` writes), and 72 Blood files under `host/android` with about 5,600 lines, besides the
 700 of `jvm/`. On Apple the host is nearly all Blood; on Android it is the other way round, for these reasons:
 
@@ -1518,8 +1518,8 @@ dark mode, font scale and display size, and 9 over a few rounds of all pages; se
 
 ## The runs on an emulator
 
-The Gallery has run on the Android emulator of a Mac with Apple silicon, without a window, four times: first on
-2026-12-25, then three more rounds on 2026-12-26. Not on a real phone yet.
+The Gallery has run on the Android emulator of a Mac with Apple silicon, without a window, five times: first on
+2026-12-25, then four more rounds on 2026-12-26. Not on a real phone yet.
 
 - **Android 15** (API 35): the image `system-images;android-35;default;arm64-v8a`, plain AOSP, without Google's apps:
   every ARM64 image with Google APIs from Android 10 on comes under a licence of its own, the Android SDK ARM DBT licence,
@@ -1554,11 +1554,11 @@ Tried by finger and keyboard on Android 15, and where said on Android 9:
 
 - The start: both libraries load, `JNI_OnLoad` registers everything, the host finds the app's library by its name, and
   the first frame shows. JNI from Blood with CheckJNI on gave no complaint, on either version.
-- All 37 pages open one after the other in one process, in light and dark, and none crashes, on Android 15 and on
-  Android 9. Visited again and again in one process (35 of the pages, four rounds), the views Android counts stay at 189
+- All pages, 40 since the fifth run, open one after the other in one process, and none crashes, on Android 15 and on
+  Android 9. The first 37 were also seen in light and dark. Visited again and again in one process (35 of the pages, four rounds), the views Android counts stay at 189
   and the global references at 2,131 after each round; the memory in use levels off (147.8, 150.4, 151.4 and 151.7 MB
   after the rounds).
-- On Android 9, a short run: all 37 pages, and a list inside the lists page taking the finger, scrolling and pulled
+- On Android 9, a short run: all pages, and a list inside the lists page taking the finger, scrolling and pulled
   to refresh while the page stays.
 - Rotation, dark mode, the font scale and the display size changed while it runs; going to the background with the home
   key or a notice and coming back, with the page as it was; a new start after Android ended the process.
@@ -1656,14 +1656,21 @@ In the fourth round:
 - the Gallery's sound was not found on Android 9, which keeps the system's sounds in `/system`: it tries there when
   `/product` has none (`apps/gallery/system.blood`).
 
+In the fifth run, after `main` was merged in with Blood 0.0.23, parts of the host, notifications, alarms and extensions:
+
+- the app's library needed `vein_host_char`, which layout asks for the height of a line since then: see
+  [text and its measuring](#text-and-its-measuring);
+- a list inside a scrolling page lost the finger to the page for good once a toast, a dialog or a sheet had been shown:
+  their layers stay over the window, and the search for the views under the finger ended in them. A layer, an overlay
+  and a sheet now say whether a touch there is theirs (`VeinGesture.Covers`). The first pull that stretched the page
+  instead of refreshing its list, seen once on Android 9 before, was most likely this;
+- the pages for alarms, notifications and rows, and Tally, an app with extensions and Swift, were used on Android 15: what
+  is [not on Android yet](#parts-of-vein-that-are-not-on-android-yet) answers as listed there, and nothing crashes.
+
 ### What is still open
 
 - Android's own player takes no HLS in fMP4 parts, and stops its media server on the TS variant of Apple's advanced
   sample: see [what Android has no counterpart for, in A7](#what-android-has-no-counterpart-for-in-a7).
-- Once on Android 9, the first pull inside the lists page right after it opened stretched the page's edge instead of
-  refreshing the list. Not seen again in eight more tries, five of them from a fresh start and three after other pages,
-  and the code shows no state at a page's first opening that would cause it. A page takes such a drag itself only when
-  it is still moving as the finger goes down: a press stops a moving scroll view, and that one keeps the drag.
 - The back gesture's preview shrinks the page of a stack, but not its bar.
 - A map pinched to a zoom between two of its levels shows the tiles of the lower level, enlarged.
 
