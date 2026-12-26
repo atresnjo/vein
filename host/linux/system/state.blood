@@ -1,0 +1,127 @@
+/// What changes while the app runs: the battery (`system.on_power`), and whether the app is in front, waking up or about to quit
+/// (`system.on_life`).
+namespace host.linux.system.state
+
+// ---- Power
+
+fn battery() -> host.linux.system.kit.Peer { host.linux.system.kit.Peer { bus: 1, name: "org.freedesktop.UPower", path: "/org/freedesktop/UPower/devices/DisplayDevice", face: "org.freedesktop.UPower.Device" } }
+fn changes() -> host.linux.system.kit.Peer { host.linux.system.kit.Peer { bus: 1, name: battery().name, path: battery().path, face: "org.freedesktop.DBus.Properties" } }
+const UNKNOWN: u32 = 0
+const ON_BATTERY: u32 = 1
+const CHARGING: u32 = 2
+const FULL: u32 = 3
+
+fn number(name: str) -> i64 needs { host.linux.All, std.Unsafe } { let v = host.linux.system.kit.property(battery(), name); let n = host.linux.system.kit.number_in(v); host.linux.system.kit.unref(v); n }
+/// From UPower, which counts all batteries as one.
+fn charge() -> (f32, u32) needs { host.linux.All, std.Unsafe } {
+    let there = host.linux.system.kit.property(battery(), "IsPresent")
+    if there is .None { return from_kernel() }
+    let has = host.linux.system.kit.number_in(there) != 0
+    host.linux.system.kit.unref(there)
+    if !has || number("Type") != 2 { return (-1.0, UNKNOWN) }
+    let level = number("Percentage").to_f32() / 100.0
+    (level, match number("State") { 1 | 5 => CHARGING, 2 | 3 | 6 => ON_BATTERY, 4 => FULL, _ => UNKNOWN })
+}
+fn word(path: str) -> str needs { host.linux.All, std.Unsafe } {
+    let k = host.linux.system.kit.Kept { at: 0, len: 0 }
+    if host.linux.system.files.read(path, mut k) != 0 { "" } else { k.took().trim() }
+}
+/// Without UPower: the kernel's own word, of the first battery that is the computer's.
+fn from_kernel() -> (f32, u32) needs { host.linux.All, std.Unsafe } {
+    let e = 0i32
+    for name in host.linux.system.files.names("/sys/class/power_supply", mut e) {
+        let at = "/sys/class/power_supply/$name"
+        if word("$at/type") != "Battery" || word("$at/scope") == "Device" { continue }
+        let level = (std.num.parse_u64(word("$at/capacity")) ?? 0).to_f32() / 100.0
+        return (level, match word("$at/status") { "Charging" => CHARGING, "Discharging" => ON_BATTERY, "Full" | "Not charging" => FULL, _ => UNKNOWN })
+    }
+    (-1.0, UNKNOWN)
+}
+fn power(into: u64) needs { host.linux.All, std.Unsafe } {
+    let (level, charge) = charge()
+    let b = std.bytes.Bytes.new()
+    b.push_u32_le(level.to_bits()); b.push_u32_le(charge)
+    let m = gtk.GLib.g_power_profile_monitor_dup_default()
+    host.linux.system.kit.put_flag(mut b, gtk.GLib.g_power_profile_monitor_get_power_saver_enabled(m) != 0)
+    gtk.GLib.g_object_unref(m)
+    b.push_u32_le(0)
+    host.linux.system.kit.give(into, b.view_of())
+}
+fn follow_power(_name: u64) needs { host.linux.All, std.Unsafe } {
+    let _ = host.linux.system.kit.on_signal(changes(), "PropertiesChanged", gtk.Fn.v_uuuuuuu({ _c, _s, _p, _i, _n, _v, _d => host.linux.system.kit.changed("power") }), 0)
+    // The monitor is GLib's one, and stays.
+    let _ = gtk.connect(gtk.GLib.g_power_profile_monitor_dup_default(), "notify::power-saver-enabled", gtk.Fn.v_uuu({ _m, _what, _d => host.linux.system.kit.changed("power") }), 0)
+    let there = host.linux.system.kit.property(battery(), "IsPresent")
+    if there is .None && from_kernel().0 >= 0.0 { let _ = gtk.GLib.g_timeout_add(60000, gtk.Fn.i_u({ _d => { host.linux.system.kit.changed("power"); 1 } }), 0) }
+    host.linux.system.kit.unref(there)
+}
+
+// ---- Life
+
+const ACTIVE: u32 = 3240
+const INACTIVE: u32 = 3241
+const BACKGROUND: u32 = 3242
+const WOKE: u32 = 3243
+const QUITTING: u32 = 3244
+fn login() -> host.linux.system.kit.Peer { host.linux.system.kit.Peer { bus: 1, name: "org.freedesktop.login1", path: "/org/freedesktop/login1", face: "org.freedesktop.login1.Manager" } }
+
+/// `last`: what the listeners know.
+@derive(Copy) struct Life { following: bool, last: u32, looking: bool }
+const LIFE: gtk.Fixed<Life> = gtk.fixed("linux.system.state.life")
+
+/// In front when one of the windows has the keyboard; in the background when the user sees none of them.
+fn life() -> u32 needs { host.linux.All, std.Unsafe } {
+    let all = gtk.Gtk.gtk_window_get_toplevels()
+    let now = BACKGROUND
+    for i in 0..gtk.GLib.g_list_model_get_n_items(all) {
+        let w = gtk.GLib.g_list_model_get_item(all, i)
+        let seen = gtk.Gtk.gtk_widget_get_mapped(w) != 0 && gtk.Gtk.gtk_window_is_suspended(w) == 0
+        if seen && now == BACKGROUND { now = INACTIVE }
+        if seen && gtk.Gtk.gtk_window_is_active(w) != 0 { now = ACTIVE }
+        gtk.GLib.g_object_unref(w)
+    }
+    now
+}
+/// Between two windows of the app none is active for a moment, which is no news.
+fn look() needs { host.linux.All, std.Unsafe } {
+    if LIFE.get().looking { return }
+    LIFE.edit({ mut l => l.looking = true })
+    let _ = gtk.GLib.g_timeout_add(50, gtk.Fn.i_u({ _d => {
+        LIFE.edit({ mut l => l.looking = false })
+        let now = life()
+        if LIFE.get().last != now { LIFE.edit({ mut l => l.last = now }); host.linux.system.kit.tell("life", now, []) }
+        0
+    } }), 0)
+}
+fn follow_window(w: Option<gtk.Obj>) needs { host.linux.All, std.Unsafe } {
+    for what in ["notify::is-active", "notify::suspended"] { let _ = gtk.connect(w, what, gtk.Fn.v_uuu({ _w, _p, _d => look() }), 0) }
+    for what in ["map", "unmap"] { let _ = gtk.connect(w, what, gtk.Fn.v_uu({ _w, _d => look() }), 0) }
+}
+fn follow_life() needs { host.linux.All, std.Unsafe } {
+    if LIFE.get().following { return }
+    LIFE.edit({ mut l => l.following = true })
+    let all = gtk.Gtk.gtk_window_get_toplevels()
+    for i in 0..gtk.GLib.g_list_model_get_n_items(all) { let w = gtk.GLib.g_list_model_get_item(all, i); follow_window(w); gtk.GLib.g_object_unref(w) }
+    let _ = gtk.connect(all, "items-changed", gtk.Fn.v_ukkku({ all, at, _gone, added, _d => {
+        for i in at..at + added { let w = gtk.GLib.g_list_model_get_item(gtk.at(all), i); follow_window(w); gtk.GLib.g_object_unref(w) }
+        look()
+    } }), 0)
+    // `true` before the computer sleeps, `false` when it woke.
+    let _ = host.linux.system.kit.on_signal(login(), "PrepareForSleep", gtk.Fn.v_uuuuuuu({ _c, _s, _p, _i, _n, v, _d => if host.linux.system.kit.number_at(gtk.at(v), 0) == 0 { host.linux.system.kit.tell("life", WOKE, []) } }), 0)
+}
+fn listen(slot: u32) needs { host.linux.All, std.Unsafe } {
+    follow_life()
+    host.linux.system.kit.hears("life", slot)
+    let now = life()
+    LIFE.edit({ mut l => l.last = now })
+    host.linux.loop.emit(slot, now, 0.0, [])
+}
+/// The app ends: it may still save.
+pub fn quitting() needs { host.linux.All, std.Unsafe } { host.linux.system.kit.tell("life", QUITTING, []) }
+
+pub fn load() needs { host.linux.All, std.Unsafe } {
+    host.linux.system.kit.on_state("power", gtk.Fn.v_u({ into => power(into) }), gtk.Fn.v_u({ name => follow_power(name) }))
+    host.linux.plug.on_call("power", host.linux.Hooks.call({ request, move _r => host.linux.system.kit.answer_state("power", request) }))
+    host.linux.plug.on_source("power", host.linux.plug.Source { start: host.linux.Hooks.source({ slot, move _r => host.linux.system.kit.hear_state("power", slot) }), gone: host.linux.Hooks.slot({ slot => host.linux.system.kit.unhears("power", slot) }) })
+    host.linux.plug.on_source("life", host.linux.plug.Source { start: host.linux.Hooks.source({ slot, move _r => listen(slot) }), gone: host.linux.Hooks.slot({ slot => host.linux.system.kit.unhears("life", slot) }) })
+}
