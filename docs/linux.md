@@ -360,11 +360,11 @@ controls, which code was seen before, and all of a map but its drawing (`tools/l
 | What | How | Where it is missing |
 |---|---|---|
 | `web` | WebKitGTK 6. With `decide` a page is stopped and asked about before it goes anywhere; one in a frame is asked about as the page itself, as WebKit does not tell them apart. Pages keep their data in the app's folder | without WebKitGTK the view says so |
-| `video`, `audio` | GStreamer. The controls are widgets of GTK's; the whole screen and the small window are windows of the app | Wayland lets no program keep the small window in front. H.264 and AAC need `gstreamer1.0-libav` or a plugin like it: without one the view says which kind of media is missing |
+| `video`, `audio` | GStreamer. The screen stays on while a picture moves, as with `mobile.awake`: by `org.freedesktop.ScreenSaver`, else the portal's `Inhibit`. The controls are widgets of GTK's; the whole screen and the small window are windows of the app | Wayland lets no program keep the small window in front. H.264 and AAC need `gstreamer1.0-libav` or a plugin like it: without one the view says which kind of media is missing |
 | Sounds | GStreamer, kept in memory once loaded | |
 | `recorder` | AAC in an M4A file; it is finished if the app ends meanwhile | without an encoder for AAC |
 | `camera` | the desktop's portal, which asks the user, then PipeWire; outside of a sandbox, where the portal does not give it, what GStreamer finds itself. A photo is a picture of the running video. Codes are read by GStreamer's ZXing or ZBar plugin | the portal does not say which camera is which: `front` does nothing there; no torch |
-| `map` | tiles, drawn here, as on Windows: from OpenStreetMap, or from a server that the app names in `resources/maps.txt` ([windows.md](windows.md#12-web-video-sound-recording)). They are kept for two months and asked for again after two weeks. An app with many users names a server of its own | satellite pictures without a server for them. A screen reader hears of the map, not yet of its markers |
+| `map` | tiles, drawn here, as on Windows: from OpenStreetMap, or from a server that the app names in `resources/maps.txt`; see [Maps](#maps). A screen reader finds a button for each marker, which chooses it, and a link for who made the map: buttons of GTK's that show nothing (`Piece` in `map.blood`), there only while somebody listens. Of more than 200 markers it is those in sight | satellite pictures without a server for them |
 | The place | the portal, else GeoClue. All who listen share one search, as the portal of Ubuntu 24.04 tells only an app's first. GNOME has the place switched off at first: the answer is `Denied`, with words that say so, and `mobile.ask` tries again | |
 | The voice | speech-dispatcher, which the desktop's screen reader speaks with too, by its own lines over its socket; it is started when it does not run. It gets one sentence after the other, for it cannot hold one: `hold_speech` stops at once and goes on with the sentence it was in. Voices have ids that begin with `speechd:` | without speech-dispatcher |
 | Speech understood, motion, the photo library, a phone's camera and scanner | | everywhere: `Unsupported` |
@@ -374,3 +374,27 @@ that have no AppArmor profile. The host looks first and says so in the view. Onl
 
 A widget of a component's own goes with its node; what has to be finished as the app ends, such as a recording, registers with `plug.at_end`.
 In the box: `videotestsrc` of PipeWire is a camera, `/etc/geolocation` a place, and what sounds can be recorded from `silent.monitor`.
+
+### Maps
+
+Without `resources/maps.txt` the tiles come from OpenStreetMap, under its [tile usage policy](https://operations.osmfoundation.org/policies/tiles/).
+What it asks for, the host does:
+
+- The User-Agent names the app: `NAME/VERSION (ID)`, from its `vein.conf`. Give the app a name and an id of its own.
+- "© OpenStreetMap contributors" is always in the corner and opens the page about it.
+- Only what is in sight is loaded, at most six at a time, the middle first, and nothing ahead; a server that fails is asked ever less often.
+- Pictures lie in the app's cache (`maps`), each with a note of what its server said: they are used as long as `Cache-Control` or `Expires` allow,
+  a week if it says nothing, and then asked for with `If-None-Match` and `If-Modified-Since`. Without a network the old ones show. What was not
+  asked for in two months is deleted.
+
+**That server is a gift, not a service: an app with many users must name its own**, one it runs or pays for. So must one that loads maps for later, which
+the policy forbids there. The file is the same as on Windows and Android:
+
+```
+standard=https://tiles.example.com/{z}/{x}/{y}.png
+standard.by=© Example
+standard.link=https://example.com/about
+standard.most=18
+```
+
+The kinds are `standard`, `muted`, `satellite` and `hybrid`, also with `.dark` behind.
