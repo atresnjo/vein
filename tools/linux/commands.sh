@@ -35,6 +35,18 @@ linux_metainfo() {
   printf '  <description><p>%s</p></description>\n  <launchable type="desktop-id">%s.desktop</launchable>\n  <content_rating type="oars-1.1"/>\n  <releases><release version="%s" date="%s"/></releases>\n</component>\n' "$(xml "${LINUX_ABOUT:-$NAME}")" "$ID" "$VERSION" "$(perl -MPOSIX=strftime -e 'print strftime "%Y-%m-%d", gmtime($ENV{SOURCE_DATE_EPOCH} || time)')"
 }
 
+# What polkit has to know to ask for the user's password when the app wants to be sure that it is them (`confirm` in system/settings.blood):
+# only a package of the system can say it. The app says so, and why, as for Face ID.
+linux_policy() { # DIR
+  why=$(printf %s "$PLIST" | perl -0ne 'print $1 if m{<key>NSFaceIDUsageDescription</key>\s*<string>(.*?)</string>}s'); [ -n "$why" ] || return 0
+  mkdir -p "$1/polkit-1/actions"
+  {
+    printf '<?xml version="1.0" encoding="UTF-8"?>\n<!DOCTYPE policyconfig PUBLIC "-//freedesktop//DTD PolicyKit Policy Configuration 1.0//EN" "http://www.freedesktop.org/standards/PolicyKit/1/policyconfig.dtd">\n<policyconfig>\n'
+    printf '  <action id="%s.confirm">\n    <description>%s</description>\n    <message>%s</message>\n    <icon_name>%s</icon_name>\n' "$ID" "$(xml "$NAME")" "$why" "$ID"
+    printf '    <defaults><allow_any>no</allow_any><allow_inactive>no</allow_inactive><allow_active>auth_self</allow_active></defaults>\n  </action>\n</policyconfig>\n'
+  } > "$1/polkit-1/actions/$ID.policy"
+}
+
 # DIR: what lies in /usr/share of a system, or ~/.local/share of a person. PROGRAM is what the menus start.
 linux_share() { # DIR PROGRAM
   mkdir -p "$1/applications" "$1/metainfo"
@@ -67,6 +79,7 @@ linux_needs() {
 linux_likes() {
   { while read -r so; do awk -v so="$so" '$2 == so { print $3 }' tools/linux/libs; done < "$out/link/late.used"
     ! grep -q gstreamer "$out/link/late.used" || printf 'gstreamer1.0-plugins-base\ngstreamer1.0-plugins-good\ngstreamer1.0-plugins-bad\ngstreamer1.0-libav\n'
+    case $PLIST in *NSFaceIDUsageDescription*) echo polkitd ;; esac
     echo xdg-desktop-portal; } | LC_ALL=C sort -u | paste -s -d , - | sed 's/,/, /g'
 }
 
@@ -78,7 +91,7 @@ package_linux() {
   root="$out/package"; rm -rf "$root"; mkdir -p "$root/deb/usr/lib/$pkg" "$root/deb/usr/bin" "$root/control" "$root/tar"
   cp -R "$bundle/." "$root/deb/usr/lib/$pkg/"; find "$root" -name .DS_Store -exec rm {} +
   ln -s "../lib/$pkg/$NAME" "$root/deb/usr/bin/$pkg"
-  linux_share "$root/deb/usr/share" "/usr/lib/$pkg/$NAME"
+  linux_share "$root/deb/usr/share" "/usr/lib/$pkg/$NAME"; linux_policy "$root/deb/usr/share"
   linux_licenses "$root/deb/usr/share/doc/$pkg/licenses"
   { printf 'Format: https://www.debian.org/doc/packaging-manuals/copyright-format/1.0/\nUpstream-Name: %s\nComment: %s, Vein, Blood and what is in them: the texts are in /usr/share/doc/%s/licenses.\n' "$NAME" "$NAME" "$pkg"; } > "$root/deb/usr/share/doc/$pkg/copyright"
   # The version of a package begins with a digit.
