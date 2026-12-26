@@ -1,0 +1,304 @@
+/// How the rows of a terminal are drawn on Linux: Pango finds the fonts and shapes the letters, and each character is put at its
+/// own cells as GSK text nodes, whatever its font thinks, as host/win/term/rows.blood has it. Rows of ASCII take their letters
+/// from a table made once for each face; others are shaped, with the fonts that have their characters. What a row is drawn with
+/// is kept by its place in `Rows`, so that a row that only moved costs nothing, and rows that went let theirs go.
+namespace host.linux.term.ink
+
+/// The 95 characters of ASCII from the blank on.
+const ASCII: str = " !\"#$$%&'()*+,-./0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^_`abcdefghijklmnopqrstuvwxyz{|}~"
+const SCALE: f32 = 1024.0
+const TEXT: gtk.Buffer = gtk.buffer("linux.term.ink.text")
+
+/// The fonts of a terminal in its four faces (plain, bold, italic, both), and what its rows are drawn with.
+pub struct Font {
+    pub families: str = "", pub size: f32 = 0.0, pub dots: f32 = 0.0,
+    context: u64 = 0,
+    faces: [u64; 4] = [0u64; 4],
+    /// For each face the font its ASCII is in, with the glyphs and their widths, 95 each; 0 when they need more than one font.
+    fonts: [u64; 4] = [0u64; 4],
+    glyphs: Vec<u32> = [], widths: Vec<i32> = [],
+    pub metrics: host.win.term.rows.Metrics = host.win.term.rows.Metrics {},
+    /// Render nodes of rows by their place in `Rows`, drawn with `look`.
+    nodes: Map<u32, Vec<u64>> = Map.new(),
+    look: u64 = 0,
+    /// What is composed, laid out, and where each of its units begins in its UTF-8.
+    layout: u64 = 0, open: Vec<u8> = [], open_at: Vec<u32> = [],
+}
+pub fn none() -> Font { Font {} }
+pub fn Font.has(f: Font) -> bool { f.faces[0] != 0 }
+
+/// Lets go of everything.
+pub fn Font.release(mut f: Font) needs { host.linux.All, std.Unsafe } {
+    f.clear()
+    for k in 0..4 {
+        if f.faces[k] != 0 { host.linux.text.lib.Lib.pango_font_description_free(f.faces[k]); f.faces[k] = 0 }
+        if f.fonts[k] != 0 { host.linux.text.lib.Lib.g_object_unref(f.fonts[k]); f.fonts[k] = 0 }
+    }
+    if f.layout != 0 { host.linux.text.lib.Lib.g_object_unref(f.layout); f.layout = 0 }
+    if f.context != 0 { host.linux.text.lib.Lib.g_object_unref(f.context); f.context = 0 }
+    f.glyphs.clear()
+    f.widths.clear()
+}
+/// Forgets what rows were drawn with.
+pub fn Font.clear(mut f: Font) needs { host.linux.All, std.Unsafe } {
+    f.nodes.for_each({ _, all => for n in all { host.linux.term.lib.Ui.gsk_render_node_unref(n) } })
+    f.nodes.clear()
+}
+/// The rows at these places went.
+pub fn Font.forget(mut f: Font, gone: [u32]) needs { host.linux.All, std.Unsafe } {
+    for at in gone { if f.nodes.remove(at) is .Some(all) { for n in all { host.linux.term.lib.Ui.gsk_render_node_unref(n) } } }
+}
+/// Rows are drawn otherwise from now on: other colors, another place for the first column.
+pub fn Font.looks(mut f: Font, look: u64) needs { host.linux.All, std.Unsafe } { if look != f.look { f.clear(); f.look = look } }
+
+/// The font for these families, "" for the system's for code, at `size` points with `dots` pixels in a point. Whether there is one.
+pub fn Font.make(mut f: Font, families: str, size: f32, dots: f32) -> bool needs { host.linux.All, std.Unsafe } {
+    if f.has() && f.families == families && f.size == size && f.dots == dots { return true }
+    f.release()
+    let family = host.linux.text.fonts.with({ mut e => host.linux.text.fonts.families(e, families, true) })
+    let options = host.linux.text.lib.Lib.cairo_font_options_create()
+    host.linux.text.lib.Lib.cairo_font_options_set_antialias(options, 2) // gray
+    host.linux.text.lib.Lib.cairo_font_options_set_hint_style(options, 2) // slight
+    host.linux.text.lib.Lib.cairo_font_options_set_hint_metrics(options, 2) // off: cells are worked out here
+    let c = host.linux.text.lib.Lib.pango_font_map_create_context(host.linux.text.lib.Lib.pango_cairo_font_map_get_default())
+    host.linux.text.lib.Lib.pango_cairo_context_set_font_options(c, options)
+    host.linux.text.lib.Lib.pango_context_set_round_glyph_positions(c, 0)
+    host.linux.text.lib.Lib.pango_context_set_language(c, host.linux.text.lib.Lib.pango_language_get_default())
+    host.linux.text.lib.Lib.pango_context_set_base_dir(c, host.linux.text.lib.DIRECTION_LTR)
+    f.context = c
+    for k in 0..4u64 {
+        let d = host.linux.text.lib.Lib.pango_font_description_new()
+        host.linux.text.lib.Lib.pango_font_description_set_family(d, gtk.z(family))
+        host.linux.text.lib.Lib.pango_font_description_set_absolute_size(d, (size * SCALE).to_f64())
+        host.linux.text.lib.Lib.pango_font_description_set_weight(d, if k & 1 != 0 { 700 } else { 400 })
+        host.linux.text.lib.Lib.pango_font_description_set_style(d, if k & 2 != 0 { host.linux.text.lib.STYLE_ITALIC } else { 0 })
+        f.faces[k] = d
+    }
+    f.glyphs = Vec.filled(4 * 95, 0u32)
+    f.widths = Vec.filled(4 * 95, 0i32)
+    for k in 0..4u64 { f.ascii(k) }
+    let m = host.linux.text.lib.Lib.pango_context_get_metrics(c, f.faces[0], 0)
+    let up = host.linux.text.lib.Lib.pango_font_metrics_get_ascent(m).to_f32() / SCALE
+    let down = host.linux.text.lib.Lib.pango_font_metrics_get_descent(m).to_f32() / SCALE
+    let strike = host.linux.term.lib.Ui.pango_font_metrics_get_strikethrough_position(m).to_f32() / SCALE
+    let digit = host.linux.text.lib.Lib.pango_font_metrics_get_approximate_digit_width(m).to_f32() / SCALE
+    host.linux.text.lib.Lib.pango_font_metrics_unref(m)
+    // As wide as an "M", in whole pixels, so that lines drawn with letters meet and every letter looks the same in every column.
+    let em = if f.fonts[0] != 0 { f.widths[45].to_f32() / SCALE } else { digit }
+    let cell = std.f32.max(std.f32.round(std.f32.max(em, 1.0) * dots), 1.0) / dots
+    f.metrics = host.win.term.rows.Metrics { cell, ascent: up, descent: down, middle: if strike > 0.0 { strike } else { up * 0.3 } }
+    f.families = families.clone()
+    f.size = size
+    f.dots = dots
+    true
+}
+/// The glyphs of ASCII in face `k`, when one font has them all.
+fn Font.ascii(mut f: Font, k: u64) needs { host.linux.All, std.Unsafe } {
+    TEXT.clear()
+    let b: [u8] = ASCII
+    TEXT.push(b)
+    let attrs = host.linux.text.lib.Lib.pango_attr_list_new()
+    host.linux.text.lib.Lib.pango_attr_list_insert(attrs, host.linux.term.lib.Ui.pango_attr_font_desc_new(f.faces[k]))
+    let items = host.linux.term.lib.Ui.pango_itemize(f.context, TEXT.at(), 0, 95, attrs, 0)
+    if items != 0 && word(items + 8) == 0 {
+        let item = word(items)
+        let gs = host.linux.term.lib.Ui.pango_glyph_string_new()
+        host.linux.term.lib.Ui.pango_shape(TEXT.at(), 95, item + 16, gs)
+        if int(gs) == 95 {
+            let infos = word(gs + 8)
+            for i in 0..95u64 {
+                f.glyphs[k * 95 + i] = gtk.read_u32(infos + i * 20)
+                f.widths[k * 95 + i] = int(infos + i * 20 + 4)
+            }
+            f.fonts[k] = host.linux.term.lib.Ui.g_object_ref(word(item + 32))
+        }
+        host.linux.term.lib.Ui.pango_glyph_string_free(gs)
+    }
+    free_items(items)
+    host.linux.text.lib.Lib.pango_attr_list_unref(attrs)
+}
+fn free_items(items: u64) needs { host.linux.All, std.Unsafe } {
+    let l = items
+    while l != 0 { host.linux.term.lib.Ui.pango_item_free(word(l)); l = word(l + 8) }
+    if items != 0 { host.linux.term.lib.Ui.g_list_free(items) }
+}
+fn word(at: u64) -> u64 needs { std.Unsafe } { std.ffi.Ptr.from_raw<u64>(at).read() }
+fn int(at: u64) -> i32 needs { std.Unsafe } { std.ffi.Ptr.from_raw<i32>(at).read() }
+fn put_int(at: u64, v: i32) needs { std.Unsafe } { std.ffi.MutPtr.from_raw<i32>(at).write(v) }
+
+/// Draws the letters of the row at place `at` of `rows`, from the top left of the row: `x0` is where its first column begins and
+/// `base` its baseline. `ink` is the color of a run's letters; none for those that do not show.
+pub fn Font.row(mut f: Font, s: u64, at: u32, row: host.win.term.rows.Row, x0: f32, base: f32, ink: (host.win.term.rows.Cells) -> Option<gtk.Rgba>) needs { host.linux.All, std.Unsafe } {
+    if f.nodes.get_view(at) is .None {
+        let made = f.nodes_of(row, x0, base, ink)
+        f.nodes.insert(at, made)
+    }
+    if f.nodes.get_view(at) is .Some(all) { for i in 0..all.len() { host.linux.term.lib.Ui.gtk_snapshot_append_node(s, all[i]) } }
+}
+fn Font.nodes_of(mut f: Font, row: host.win.term.rows.Row, x0: f32, base: f32, ink: (host.win.term.rows.Cells) -> Option<gtk.Rgba>) -> Vec<u64> needs { host.linux.All, std.Unsafe } {
+    let all: Vec<u64> = []
+    let cell = f.metrics.cell
+    let unit = std.f32.round(cell * SCALE).to_i32()
+    // For each unit of the row's text its column and how many cells it has, for rows that are not all ASCII.
+    let (cols, wides): (Vec<u32>, Vec<u32>) = ([], [])
+    if row.units.len() > 0 {
+        let x: u32 = 0
+        for u in row.units {
+            let n = u.to_u32() >> 1
+            let w = 1 + (u.to_u32() & 1)
+            for _ in 0..n { cols.push(x); wides.push(w) }
+            x += w
+        }
+    }
+    for r in 0..row.runs.len() {
+        let c = row.runs[r]
+        if c.style & host.win.term.rows.HIDDEN != 0 { continue }
+        let .Some(color) = ink(c) else { continue }
+        let face = c.face().to_u64()
+        if row.units.len() == 0 && f.fonts[face] != 0 {
+            let from = c.at.to_u64()
+            let end = std.num.min(from + c.count.to_u64(), row.text.len())
+            if end <= from { continue }
+            let any = false
+            for k in from..end { let ch = row.text[k]; if ch > 32 && ch < 127 { any = true } }
+            if !any { continue }
+            let n = end - from
+            let gs = host.linux.term.lib.Ui.pango_glyph_string_new()
+            host.linux.term.lib.Ui.pango_glyph_string_set_size(gs, n.to_i32())
+            let (infos, clusters) = (word(gs + 8), word(gs + 16))
+            for k in 0..n {
+                let ch = row.text[from + k]
+                let i = if ch > 32 && ch < 127 { (ch - 32).to_u64() } else { 0 }
+                let natural = f.widths[face * 95 + i]
+                let g = infos + k * 20
+                gtk.put_u32(g, f.glyphs[face * 95 + i])
+                put_int(g + 4, unit)
+                put_int(g + 8, (unit - natural) / 2)
+                put_int(g + 12, 0)
+                gtk.put_u32(g + 16, 1)
+                put_int(clusters + k * 4, k.to_i32())
+            }
+            text_node(mut all, f.fonts[face], gs, color, x0 + from.to_f32() * cell, base)
+            host.linux.term.lib.Ui.pango_glyph_string_free(gs)
+        } else {
+            f.shaped(mut all, row, c, face, cols, wides, unit, color, x0, base)
+        }
+    }
+    all
+}
+fn text_node(mut all: Vec<u64>, font: u64, gs: u64, color: gtk.Rgba, x: f32, y: f32) needs { host.linux.All, std.Unsafe } {
+    let k: [gtk.Rgba; 1] = [color]
+    let p: [gtk.Point; 1] = [gtk.Point { x, y }]
+    let n = host.linux.term.lib.Ui.gsk_text_node_new(font, gs, k[..], p[..])
+    if n != 0 { all.push(n) }
+}
+/// A run with more than ASCII: laid out by Pango with the fonts that have its characters, and each set of glyphs put in the
+/// middle of its cells.
+fn Font.shaped(mut f: Font, mut all: Vec<u64>, row: host.win.term.rows.Row, c: host.win.term.rows.Cells, face: u64, cols: [u32], wides: [u32], unit: i32, color: gtk.Rgba, x0: f32, base: f32) needs { host.linux.All, std.Unsafe } {
+    let (a, b) = (row.units_at(c.at).to_u64(), row.units_at(c.end()).to_u64())
+    if b <= a { return }
+    let shows = false
+    for k in a..b { if row.text[k] != 32 { shows = true } }
+    if !shows { return }
+    // Its UTF-8, and for each byte the unit it belongs to.
+    let (bytes, of): (Vec<u8>, Vec<u32>) = ([], [])
+    let k = a
+    while k < b {
+        let (ch, n) = host.win.term.wide.at(row.text.view_of(), k)
+        let s = std.text.from_scalar(ch)
+        let sb: [u8] = s
+        for x in sb { bytes.push(x); of.push(k.to_u32()) }
+        k += n
+    }
+    TEXT.clear()
+    TEXT.push(bytes[..])
+    let base_at = TEXT.at()
+    let attrs = host.linux.text.lib.Lib.pango_attr_list_new()
+    host.linux.text.lib.Lib.pango_attr_list_insert(attrs, host.linux.term.lib.Ui.pango_attr_font_desc_new(f.faces[face]))
+    let items = host.linux.term.lib.Ui.pango_itemize(f.context, base_at, 0, bytes.len().to_i32(), attrs, 0)
+    let l = items
+    while l != 0 {
+        let item = word(l)
+        l = word(l + 8)
+        let (off, len) = (int(item), int(item + 4))
+        if len <= 0 { continue }
+        let gs = host.linux.term.lib.Ui.pango_glyph_string_new()
+        host.linux.term.lib.Ui.pango_shape(base_at + off.to_u64(), len, item + 16, gs)
+        let n = std.num.max(int(gs), 0).to_u64()
+        let (infos, clusters) = (word(gs + 8), word(gs + 16))
+        // For each glyph the column of its character, and how many cells that has.
+        let (at_col, at_wide): (Vec<u32>, Vec<u32>) = (Vec.with_capacity(n), Vec.with_capacity(n))
+        for g in 0..n {
+            let byte = std.num.min((off + int(clusters + g * 4)).to_u64(), of.len() - 1)
+            let u = of[byte].to_u64()
+            if u < cols.len() { at_col.push(cols[u]); at_wide.push(wides[u]) } else { at_col.push((c.at.to_u64() + u - a).to_u32()); at_wide.push(1) }
+        }
+        let (pen, g): (i32, u64) = (0, 0)
+        while g < n {
+            let (col, wide) = (at_col[g], at_wide[g])
+            let h = g + 1
+            while h < n && at_col[h] == col { h += 1 }
+            let width: i32 = 0
+            for j in g..h { width += int(infos + j * 20 + 4) }
+            let shift = col.to_i32() * unit + (wide.to_i32() * unit - width) / 2 - pen
+            for j in g..h {
+                put_int(infos + j * 20 + 8, int(infos + j * 20 + 8) + shift)
+                pen += int(infos + j * 20 + 4)
+            }
+            g = h
+        }
+        text_node(mut all, word(item + 32), gs, color, x0, base)
+        host.linux.term.lib.Ui.pango_glyph_string_free(gs)
+    }
+    free_items(items)
+    host.linux.text.lib.Lib.pango_attr_list_unref(attrs)
+}
+
+// What an input method composes, laid out in the plain face
+
+/// Lays out what is composed.
+pub fn Font.lay(mut f: Font, text: [u16]) needs { host.linux.All, std.Unsafe } {
+    if f.layout == 0 {
+        f.layout = host.linux.text.lib.Lib.pango_layout_new(f.context)
+        host.linux.text.lib.Lib.pango_layout_set_font_description(f.layout, f.faces[0])
+    }
+    f.open.clear()
+    f.open_at.clear()
+    let k: u64 = 0
+    while k < text.len() {
+        let (ch, n) = host.win.term.wide.at(text, k)
+        for _ in 0..n { f.open_at.push(f.open.len().to_u32()) }
+        let s = std.text.from_scalar(ch)
+        let sb: [u8] = s
+        f.open.push_bytes(sb)
+        k += n
+    }
+    f.open_at.push(f.open.len().to_u32())
+    host.linux.text.lib.Lib.pango_layout_set_text(f.layout, f.open[..], f.open.len().to_i32())
+}
+/// How wide it is laid out.
+pub fn Font.wide(f: Font) -> f32 needs { host.linux.All, std.Unsafe } {
+    if f.layout == 0 { return 0.0 }
+    let (w, h) = (0i32, 0i32)
+    host.linux.term.lib.Ui.pango_layout_get_size(f.layout, mut w, mut h)
+    w.to_f32() / SCALE
+}
+/// Where one of its places is.
+pub fn Font.x_of(f: Font, place: u32) -> f32 needs { host.linux.All, std.Unsafe } {
+    if f.layout == 0 || f.open_at.len() == 0 { return 0.0 }
+    let i = std.num.min(place.to_u64(), f.open_at.len() - 1)
+    let r = host.linux.text.lib.Box {}
+    host.linux.text.lib.Lib.pango_layout_index_to_pos(f.layout, f.open_at[i].to_i32(), mut r)
+    r.x.to_f32() / SCALE
+}
+/// Draws it from `x`, its baseline at `base`.
+pub fn Font.draw_open(f: Font, s: u64, x: f32, base: f32, color: gtk.Rgba) needs { host.linux.All, std.Unsafe } {
+    if f.layout == 0 { return }
+    let up = f.metrics.ascent
+    gtk.Gtk.gtk_snapshot_save(gtk.at(s))
+    let p: [gtk.Point; 1] = [gtk.Point { x, y: base - up }]
+    gtk.Gtk.gtk_snapshot_translate(gtk.at(s), p[..])
+    let k: [gtk.Rgba; 1] = [color]
+    host.linux.term.lib.Ui.gtk_snapshot_append_layout(s, f.layout, k[..])
+    gtk.Gtk.gtk_snapshot_restore(gtk.at(s))
+}

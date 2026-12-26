@@ -1,0 +1,624 @@
+/// The node of a terminal, `term` with facet 570, on Linux: a `VeinView` that draws its rows (ink.blood) and takes the keys, the
+/// pointer, the wheel and what an input method composes. What it shows and does is host/win/term/term.blood, which the hosts share;
+/// the screen itself is Blood's, base/term.blood. As host/win/term/term_win.blood, with GTK's ways in place of Windows':
+///
+/// - The keys are the terminal's before the app's shortcuts (`host.linux.keys.on_own`): Ctrl+C goes to the program, unless
+///   something is selected; Ctrl+Shift+C and Ctrl+Shift+V copy and paste, as do Ctrl+Insert and Shift+Insert. Ctrl+V goes to the
+///   program, as in the terminals of Linux. Shift+Page Up and Page Down scroll what is kept.
+/// - What is selected is the primary selection too, and the middle button pastes that, as on Linux.
+///
+/// Each function here opens the terminal, copies out what is to be told, and tells it by `did`. The app may answer with another
+/// screen at once, or take the node away: then `did` is false, and nothing is to be touched any more.
+namespace host.linux.term.view
+
+/// What lies on the heap.
+struct All { t: host.win.term.term.Term, f: host.linux.term.ink.Font }
+const ALL_KEY: std.hot.BoxKey<All> = std.hot.box_key<All>()
+impl host.win.code.kept.Content for All { fn key() -> std.hot.BoxKey<All> { ALL_KEY } }
+
+/// A terminal by its slot. `gen` tells it from one before in the same slot, whose timers may still come. `glides` is GTK's
+/// callback of frames while it is on its way, `fades` lets the bar go, `pulls` scrolls while the pointer rests beyond an edge.
+@derive(Copy) struct Held {
+    here: host.win.code.kept.Kept<fn(All) -> ()>, widget: u64, im: u64, gen: u32,
+    waits: bool, soon: bool, glides: u32, fades: u32, pulls: u32,
+    // The press before, to count clicks with, and where this one began.
+    last_time: i64, last_x: f32, last_y: f32, clicks: u32, button: u32, start_x: f32, start_y: f32,
+}
+const TERMS: gtk.Table<Held> = gtk.table("linux.term.view.all")
+@derive(Copy) struct Gens { n: u32 }
+const GENS: gtk.Fixed<Gens> = gtk.fixed("linux.term.view.gens")
+
+const FACET_LOOK: u32 = 570
+/// GTK's own: how far apart and how soon two clicks are one double click.
+const DOUBLE_TIME: i64 = 400000
+const DOUBLE_SLOP: f32 = 5.0
+
+pub fn load() needs { host.linux.All, std.Unsafe } {
+    host.linux.plug.on_native("term", host.linux.plug.Component {
+        made: host.linux.Hooks.made({ slot, move r => made(slot, r) }),
+        set: host.linux.Hooks.set({ slot, _v, move r => args(slot, r) }),
+        size: 0,
+        gone: host.linux.Hooks.slot({ slot => gone(slot) }),
+    })
+    host.linux.plug.on_facet(FACET_LOOK, host.linux.Hooks.facet({ slot, _v, move r => look(slot, r) }))
+}
+
+// ---- Which terminal
+
+fn data(slot: u32) -> u64 needs { host.linux.All, std.Unsafe } { (TERMS.at(slot.to_u64()).gen.to_u64() << 32) | slot.to_u64() }
+/// The slot of a `data`, while that terminal is still there.
+fn alive(d: u64) -> Option<u32> needs { host.linux.All, std.Unsafe } {
+    let slot = (d & 0xFFFF_FFFF).to_u32()
+    let h = TERMS.at(slot.to_u64())
+    if h.gen != 0 && h.gen.to_u64() == (d >> 32) { .Some(slot) } else { .None }
+}
+fn held(slot: u32) -> Held needs { host.linux.All, std.Unsafe } { TERMS.at(slot.to_u64()) }
+fn hold(slot: u32, f: (mut Held) -> ()) needs { host.linux.All, std.Unsafe } { TERMS.edit(slot.to_u64(), f) }
+fn here(slot: u32) -> host.win.code.kept.Kept<fn(All) -> ()> needs { host.linux.All, std.Unsafe } { held(slot).here }
+fn widget(slot: u32) -> Option<gtk.Obj> needs { host.linux.All, std.Unsafe } { gtk.at(held(slot).widget) }
+/// Milliseconds, as the terminal counts them.
+fn now() -> f64 needs { host.linux.All, std.Unsafe } { gtk.GLib.g_get_monotonic_time().to_f64() / 1000.0 }
+
+// ---- It comes and goes
+
+fn made(slot: u32, _r: host.Reader) -> Option<gtk.Obj> needs { host.linux.All, std.Unsafe } {
+    let v = host.linux.view.make(slot)
+    gtk.Gtk.gtk_widget_set_focusable(v, 1)
+    let gen = GENS.edit({ mut g => g.n += 1; g.n })
+    let here = host.win.code.kept.of(All { t: host.win.term.term.new(), f: host.linux.term.ink.none() })
+    let im = host.linux.term.lib.Ui.gtk_im_multicontext_new()
+    host.linux.term.lib.Ui.gtk_im_context_set_client_widget(im, gtk.raw(v))
+    TERMS.clear(slot.to_u64())
+    hold(slot, { mut h => h.here = here; h.widget = gtk.raw(v); h.im = im; h.gen = gen })
+    let d = data(slot)
+    host.linux.view.on_draw(slot, host.linux.Hooks.draw({ s, _view, snapshot, w, h => draw(s, snapshot, w, h) }))
+
+    let keys = gtk.Gtk.gtk_event_controller_key_new()
+    host.linux.term.lib.Ui.gtk_event_controller_key_set_im_context(gtk.raw(keys), im)
+    let _ = gtk.connect(keys, "key-pressed", gtk.Fn.i_ukkku({ c, keyval, keycode, state, d => if key(d, gtk.at(c), keyval, keycode, state) { 1 } else { 0 } }), d)
+    gtk.Gtk.gtk_widget_add_controller(v, keys)
+    let _ = gtk.connect(gtk.at(im), "commit", gtk.Fn.v_uuu({ _im, text, d => committed_text(d, text) }), d)
+    let _ = gtk.connect(gtk.at(im), "preedit-changed", gtk.Fn.v_uu({ _im, d => preedit(d) }), d)
+    let focus = gtk.at(host.linux.term.lib.Ui.gtk_event_controller_focus_new())
+    let _ = gtk.connect(focus, "enter", gtk.Fn.v_uu({ _c, d => focused(d, true) }), d)
+    let _ = gtk.connect(focus, "leave", gtk.Fn.v_uu({ _c, d => focused(d, false) }), d)
+    gtk.Gtk.gtk_widget_add_controller(v, focus)
+
+    let drag = gtk.Gtk.gtk_gesture_drag_new()
+    gtk.Gtk.gtk_gesture_single_set_button(drag, 0)
+    let _ = gtk.connect(drag, "drag-begin", gtk.Fn.v_uddu({ g, x, y, d => began(d, g, x.to_f32(), y.to_f32()) }), d)
+    let _ = gtk.connect(drag, "drag-update", gtk.Fn.v_uddu({ g, x, y, d => dragged(d, g, x.to_f32(), y.to_f32(), false) }), d)
+    let _ = gtk.connect(drag, "drag-end", gtk.Fn.v_uddu({ g, x, y, d => dragged(d, g, x.to_f32(), y.to_f32(), true) }), d)
+    gtk.Gtk.gtk_widget_add_controller(v, drag)
+    let motion = gtk.Gtk.gtk_event_controller_motion_new()
+    let _ = gtk.connect(motion, "motion", gtk.Fn.v_uddu({ _c, x, y, d => hovered(d, x.to_f32(), y.to_f32(), false) }), d)
+    let _ = gtk.connect(motion, "leave", gtk.Fn.v_uu({ _c, d => hovered(d, 0.0, 0.0, true) }), d)
+    gtk.Gtk.gtk_widget_add_controller(v, motion)
+    let wheel = gtk.Gtk.gtk_event_controller_scroll_new(1) // vertical
+    let _ = gtk.connect(wheel, "scroll", gtk.Fn.i_uddu({ c, dx, dy, d => wheeled(d, gtk.at(c), dx.to_f32(), dy.to_f32()) }), d)
+    gtk.Gtk.gtk_widget_add_controller(v, wheel)
+
+    host.linux.keys.on_own(slot, host.linux.Hooks.key({ s, keyval, keycode, state => takes(s, keyval, keycode, state) }))
+    gtk.Gtk.gtk_widget_set_cursor_from_name(v, gtk.z("text"))
+    v
+}
+/// It leaves for good. From here on nothing is told.
+fn gone(slot: u32) needs { host.linux.All, std.Unsafe } {
+    let h = held(slot)
+    if h.gen == 0 { return }
+    host.linux.keys.on_own(slot, 0)
+    host.linux.view.on_draw(slot, 0)
+    if h.glides != 0 { host.linux.term.lib.Ui.gtk_widget_remove_tick_callback(h.widget, h.glides) }
+    if h.fades != 0 { let _ = gtk.GLib.g_source_remove(h.fades) }
+    if h.pulls != 0 { let _ = gtk.GLib.g_source_remove(h.pulls) }
+    host.linux.term.lib.Ui.gtk_im_context_set_client_widget(h.im, 0)
+    gtk.GLib.g_object_unref(gtk.at(h.im))
+    TERMS.clear(slot.to_u64())
+    let all = h.here.take()
+    all.f.release()
+}
+
+// ---- Telling the app
+
+/// After each change of the terminal: does what is due because of it, and tells the app `e`. False when the app took the node away.
+fn did(slot: u32, move e: Option<host.win.term.term.Event>) -> bool needs { host.linux.All, std.Unsafe } {
+    let h = held(slot)
+    if h.gen == 0 { return false }
+    let (due, active, glides, pulls) = h.here.edit({ mut a => (a.t.due(), a.t.active, a.t.gliding, a.t.pulls) })
+    if due.redraw { host.linux.node.redraw(slot) }
+    if due.placed && active { place_im(slot) }
+    if due.fades {
+        if h.fades != 0 { let _ = gtk.GLib.g_source_remove(h.fades) }
+        let id = gtk.GLib.g_timeout_add(host.win.term.term.FADES, gtk.Fn.i_u({ d => faded(d) }), data(slot))
+        hold(slot, { mut k => k.fades = id })
+    }
+    if glides != (h.glides != 0) {
+        if h.glides != 0 { host.linux.term.lib.Ui.gtk_widget_remove_tick_callback(h.widget, h.glides) }
+        let id = if glides { gtk.Gtk.gtk_widget_add_tick_callback(widget(slot), gtk.Fn.i_uuu({ _w, _clock, d => glide(d) }), data(slot), 0) } else { 0 }
+        hold(slot, { mut k => k.glides = id })
+    }
+    if pulls != (h.pulls != 0) {
+        if h.pulls != 0 { let _ = gtk.GLib.g_source_remove(h.pulls) }
+        let id = if pulls { gtk.GLib.g_timeout_add(host.win.term.term.PULLS, gtk.Fn.i_u({ d => pull(d) }), data(slot)) } else { 0 }
+        hold(slot, { mut k => k.pulls = id })
+    }
+    let .Some(ev) = e else { return true }
+    let gen = h.gen
+    host.linux.loop.emit(slot, ev.code, 0.0, ev.body.view_of())
+    held(slot).gen == gen
+}
+
+fn faded(d: u64) -> i32 needs { host.linux.All, std.Unsafe } {
+    if alive(d) is .Some(slot) { hold(slot, { mut h => h.fades = 0 }); host.linux.node.redraw(slot) }
+    0
+}
+/// One frame on its way to where the wheel sent it. Whether there are more.
+fn glide(d: u64) -> i32 needs { host.linux.All, std.Unsafe } {
+    let .Some(slot) = alive(d) else { return 0 }
+    let t = now()
+    let (e, on) = here(slot).edit({ mut a => let e = a.t.glide(t); (e, a.t.gliding) })
+    if !on { hold(slot, { mut h => h.glides = 0 }) }
+    let _ = did(slot, move e)
+    if on { 1 } else { 0 }
+}
+fn pull(d: u64) -> i32 needs { host.linux.All, std.Unsafe } {
+    let .Some(slot) = alive(d) else { return 0 }
+    let t = now()
+    match here(slot).edit({ mut a => a.t.pull(t) }) {
+        .None => { let _ = did(slot, .None) },
+        .Some(e) => if did(slot, move e) { let e = here(slot).read({ a => a.t.pulled() }); let _ = did(slot, .Some(e)) },
+    }
+    1 // `did` ends it by its number
+}
+
+// ---- What Blood says
+
+fn args(slot: u32, r: host.Reader) needs { host.linux.All, std.Unsafe } {
+    if held(slot).gen == 0 { return }
+    let bytes = gtk.copied(r.at, if r.end > r.at { r.end - r.at } else { 0 })
+    here(slot).edit({ mut a => a.t.set(bytes[..]) })
+    later(slot)
+}
+fn look(slot: u32, r: host.Reader) needs { host.linux.All, std.Unsafe } {
+    if held(slot).gen == 0 || r.at == 0 || r.at >= r.end { return }
+    let facet = gtk.copied(r.at, r.end - r.at)
+    here(slot).edit({ mut a => a.t.look(facet[..]) })
+    let _ = did(slot, .None)
+    later(slot)
+}
+/// Once all of the batch is there.
+fn later(slot: u32) needs { host.linux.All, std.Unsafe } {
+    let h = held(slot)
+    if h.waits { return }
+    hold(slot, { mut k => k.waits = true })
+    host.linux.plug.after_commit(host.linux.Hooks.slot({ s => committed(s) }), slot)
+}
+fn committed(slot: u32) needs { host.linux.All, std.Unsafe } {
+    if held(slot).gen == 0 { return }
+    hold(slot, { mut k => k.waits = false })
+    settle(slot)
+}
+/// When GTK is idle: the node has another size, and no batch came with it.
+fn soon(slot: u32) needs { host.linux.All, std.Unsafe } {
+    if held(slot).soon { return }
+    hold(slot, { mut k => k.soon = true })
+    let _ = gtk.GLib.g_idle_add(gtk.Fn.i_u({ d => if alive(d) is .Some(s) { hold(s, { mut k => k.soon = false }); settle(s) }; 0 }), data(slot))
+}
+/// Shows what came with the last batch.
+fn settle(slot: u32) needs { host.linux.All, std.Unsafe } {
+    let n = host.linux.node.at(slot)
+    let dots = host.linux.env.density()
+    let (was, font, fits, had) = here(slot).edit({ mut a =>
+        let was = a.t.settle()
+        a.f.forget(a.t.rows.gone[..])
+        let _ = a.t.room(n.w, n.h)
+        let font = a.t.has_room() && a.f.make(a.t.families, a.t.size, dots)
+        let fits: Option<(u32, u32)> = if font { a.t.fit(a.f.metrics, dots) } else { .None }
+        (was, font, fits, a.t.cols != 0)
+    })
+    if font {
+        if fits is .Some(room) {
+            // Where it is scrolled to has to be known before the lines wrap anew.
+            if had { let e = here(slot).edit({ mut a => a.t.tell_seen(true) }); if !did(slot, move e) { return } }
+            let e = here(slot).edit({ mut a => a.t.resize(room.0, room.1) })
+            if !did(slot, .Some(e)) { return }
+        }
+        let e = here(slot).edit({ mut a => a.t.fitted() })
+        if !did(slot, move e) { return }
+    }
+    host.linux.node.redraw(slot)
+    let (selected, active) = here(slot).read({ a => (a.t.selected(was), a.t.active) })
+    if selected { primary(slot) }
+    if active { place_im(slot) }
+}
+
+// ---- Drawing
+
+fn draw(slot: u32, snapshot: Option<gtk.Obj>, w: f32, h: f32) needs { host.linux.All, std.Unsafe } {
+    let k = held(slot)
+    if k.gen == 0 { return }
+    let n = host.linux.node.at(slot)
+    if k.here.read({ a => a.t.w != n.w || a.t.h != n.h }) { soon(slot) }
+    let (t, dots, dark) = (now(), host.linux.env.density(), host.linux.env.dark())
+    let at: [gtk.Point; 1] = [gtk.Point { x: 0.0, y: 0.0 }]
+    let off = gtk.Point { x: 0.0, y: 0.0 }
+    let v = gtk.at(k.widget)
+    let _ = gtk.Gtk.gtk_widget_compute_point(v, gtk.Gtk.gtk_widget_get_native(v), at[..], mut off)
+    let s = gtk.raw(snapshot)
+    k.here.edit({ mut a => if a.f.has() && a.t.showing > 0.0 { paint(mut a, s, t, dots, off, dark, n.paint.radius, w, h) } })
+}
+fn paint(mut a: All, s: u64, now: f64, dots: f32, off: gtk.Point, dark: bool, radius: f32, w: f32, h: f32) needs { host.linux.All, std.Unsafe } {
+    a.t.open(dots, off.x, off.y)
+    let snap = gtk.at(s)
+    let port = a.t.port()
+    if radius > 0.0 { let rr: [gtk.RoundedRect; 1] = [gtk.rounded(gtk.Rect { x: 0.0, y: 0.0, w, h }, radius)]; gtk.Gtk.gtk_snapshot_push_rounded_clip(snap, rr[..]) }
+    let clip: [gtk.Rect; 1] = [gtk.Rect { x: 0.0, y: port, w: a.t.w, h: a.t.showing }]
+    gtk.Gtk.gtk_snapshot_push_clip(snap, clip[..])
+    let colors = a.t.colors
+    let x0 = a.t.left + a.t.nudge
+    a.f.looks(look_of(colors, dark, x0, a.t.base, a.f.metrics.cell))
+    let blocks: Vec<host.win.term.term.Block> = []
+    let (from, to) = a.t.shown()
+    for i in from..to {
+        let (y, end) = a.t.band(i)
+        a.t.under(i, y, end, false, mut blocks)
+        fill(snap, colors, mut blocks)
+        gtk.Gtk.gtk_snapshot_save(snap)
+        let p: [gtk.Point; 1] = [gtk.Point { x: 0.0, y }]
+        gtk.Gtk.gtk_snapshot_translate(snap, p[..])
+        a.f.row(s, a.t.rows.shown[i], a.t.rows.at(i), x0, a.t.base, { c => tint(colors, c.ink(), c.style & host.win.term.rows.DIM != 0) })
+        gtk.Gtk.gtk_snapshot_restore(snap)
+        a.t.rules(i, y, mut blocks)
+        fill(snap, colors, mut blocks)
+    }
+    if a.t.composing.open() { composed(mut a, snap, colors) } else { cursor_on(a.t, snap, colors, dots) }
+    gtk.Gtk.gtk_snapshot_pop(snap)
+    if radius > 0.0 { gtk.Gtk.gtk_snapshot_pop(snap) }
+    if a.t.bar(now) is .Some(r) {
+        let c = if dark { gtk.Rgba { r: 1.0, g: 1.0, b: 1.0, a: 0.54 } } else { gtk.Rgba { r: 0.0, g: 0.0, b: 0.0, a: 0.45 } }
+        let b = gtk.Rect { x: r.x, y: r.y, w: r.w, h: r.h }
+        let rr: [gtk.RoundedRect; 1] = [gtk.rounded(b, r.w / 2.0)]
+        gtk.Gtk.gtk_snapshot_push_rounded_clip(snap, rr[..])
+        let k: [gtk.Rgba; 1] = [c]
+        let at: [gtk.Rect; 1] = [b]
+        gtk.Gtk.gtk_snapshot_append_color(snap, k[..], at[..])
+        gtk.Gtk.gtk_snapshot_pop(snap)
+    }
+}
+/// What the rows were drawn with, as one number: when it changes they are drawn anew.
+fn look_of(colors: [host.win.term.term.Color; 20], dark: bool, x0: f32, base: f32, cell: f32) -> u64 {
+    let b = std.bytes.Bytes.new()
+    b.push_u32_le(if dark { 1 } else { 0 })
+    b.push_u32_le(x0.to_bits()); b.push_u32_le(base.to_bits()); b.push_u32_le(cell.to_bits())
+    for c in colors { b.push_u32_le(c.light); b.push_u32_le(c.dark) }
+    std.hash.wyhash(b.view_of(), 0x7465_726d)
+}
+/// A color as it shows now; none when it is clear.
+fn tint(colors: [host.win.term.term.Color; 20], s: host.win.term.rows.Shade, dim: bool) -> Option<gtk.Rgba> needs { host.linux.All, std.Unsafe } {
+    let c = match s {
+        .Own(i) => host.linux.color.rgba(host.Color { light: colors[i].light, dark: colors[i].dark }),
+        .Rgb(n) => gtk.rgba(0xFF00_0000 | n),
+    }
+    if c.a == 0.0 { return .None }
+    if dim { c.a *= host.win.term.term.DIMMED }
+    .Some(c)
+}
+/// Fills them, and has none left.
+fn fill(s: Option<gtk.Obj>, colors: [host.win.term.term.Color; 20], mut blocks: Vec<host.win.term.term.Block>) needs { host.linux.All, std.Unsafe } {
+    for b in blocks {
+        if tint(colors, b.shade, b.dim) is .Some(c) {
+            let k: [gtk.Rgba; 1] = [c]
+            let at: [gtk.Rect; 1] = [gtk.Rect { x: b.left, y: b.top, w: b.right - b.left, h: b.bottom - b.top }]
+            gtk.Gtk.gtk_snapshot_append_color(s, k[..], at[..])
+        }
+    }
+    blocks.clear()
+}
+fn cursor_on(t: host.win.term.term.Term, s: Option<gtk.Obj>, colors: [host.win.term.term.Color; 20], dots: f32) needs { host.linux.All, std.Unsafe } {
+    let .Some((b, outline)) = t.cursor() else { return }
+    let .Some(c) = tint(colors, b.shade, false) else { return }
+    let at = gtk.Rect { x: b.left, y: b.top, w: b.right - b.left, h: b.bottom - b.top }
+    if outline {
+        let rr: [gtk.RoundedRect; 1] = [gtk.rounded(at, 0.0)]
+        let one = 1.0 / dots
+        let widths: [f32; 4] = [one, one, one, one]
+        let k: [gtk.Rgba; 4] = [c, c, c, c]
+        gtk.Gtk.gtk_snapshot_append_border(s, rr[..], widths[..], k[..])
+    } else {
+        let k: [gtk.Rgba; 1] = [c]
+        let r: [gtk.Rect; 1] = [at]
+        gtk.Gtk.gtk_snapshot_append_color(s, k[..], r[..])
+    }
+}
+fn composed(mut a: All, s: Option<gtk.Obj>, colors: [host.win.term.term.Color; 20]) needs { host.linux.All, std.Unsafe } {
+    a.f.lay(a.t.composing.shown())
+    let on = a.t.composed_on(a.f.wide())
+    let blocks: Vec<host.win.term.term.Block> = [host.win.term.term.Block { left: on.x, top: on.y, right: on.x + on.w, bottom: on.y + on.h, shade: .Own(host.win.term.rows.BACK) }]
+    fill(s, colors, mut blocks)
+    let .Some(c) = tint(colors, .Own(host.win.term.rows.TEXT), false) else { return }
+    a.f.draw_open(gtk.raw(s), on.x, on.y + a.t.base, c)
+    a.t.composed_rules(on, { p => a.f.x_of(p) }, mut blocks)
+    fill(s, colors, mut blocks)
+}
+
+// ---- The keyboard
+
+/// The keys held, as the terminal counts them.
+fn mods_of(state: u32) -> u32 {
+    (if state & gtk.SHIFT_MASK != 0 { host.win.term.keys.SHIFT } else { 0 }) | (if state & gtk.CONTROL_MASK != 0 { host.win.term.keys.CTRL } else { 0 })
+        | (if state & gtk.ALT_MASK != 0 { host.win.term.keys.ALT } else { 0 }) | (if state & gtk.SUPER_MASK != 0 { host.win.term.keys.WIN } else { 0 })
+}
+/// A key without text by its name in chords, and the number Windows has for it, which host/win/term/keys.blood asks by.
+fn named(keyval: u32) -> (str, u32) {
+    if keyval >= 0xffbe && keyval <= 0xffc9 { return ("f${keyval - 0xffbe + 1}", 0x70 + keyval - 0xffbe) }
+    match keyval {
+        0xff08 => ("delete", 0x08), 0xff09 | 0xfe20 => ("tab", 0x09), 0xff0d | 0xff8d => ("return", 0x0D), 0xff1b => ("esc", 0x1B),
+        0x20 => ("space", 0x20), 0xff55 | 0xff9a => ("pageup", 0x21), 0xff56 | 0xff9b => ("pagedown", 0x22), 0xff57 | 0xff9c => ("end", 0x23),
+        0xff50 | 0xff95 => ("home", 0x24), 0xff51 | 0xff96 => ("left", 0x25), 0xff52 | 0xff97 => ("up", 0x26), 0xff53 | 0xff98 => ("right", 0x27),
+        0xff54 | 0xff99 => ("down", 0x28), 0xff63 | 0xff9e => ("insert", 0x2D), 0xffff | 0xff9f => ("forward", 0x2E), 0xff67 => ("menu", 0x5D),
+        _ => ("", 0),
+    }
+}
+fn prefix(mods: u32) -> str {
+    let s = ""
+    if mods & host.win.term.keys.CTRL != 0 { s.push("ctrl+") }
+    if mods & host.win.term.keys.ALT != 0 { s.push("alt+") }
+    if mods & host.win.term.keys.SHIFT != 0 { s.push("shift+") }
+    s
+}
+fn char_of(keyval: u32) -> u32 needs { host.linux.All, std.Unsafe } { gtk.Gtk.gdk_keyval_to_unicode(keyval) }
+/// What the key writes on the keyboard's layout `group` with `state`; 0 for nothing.
+fn translated(keycode: u32, state: u32, group: i32) -> u32 needs { host.linux.All, std.Unsafe } {
+    let k: u32 = 0
+    if gtk.Gtk.gdk_display_translate_key(gtk.Gtk.gdk_display_get_default(), keycode, state, group, mut k, 0, 0, 0) == 0 { return 0 }
+    gtk.Gtk.gdk_keyval_to_unicode(gtk.Gtk.gdk_keyval_to_lower(k))
+}
+fn one(c: u32) -> str { std.text.from_scalar(c) }
+/// A key that went down, as host/win/term/keys.blood asks of it: its number, the keys held, its chord, and all the chords it is.
+struct Pressed { vk: u32, mods: u32, chord: str, ways: Vec<str>, text: bool }
+fn pressed(c: Option<gtk.Obj>, keyval: u32, keycode: u32, state: u32) -> Pressed needs { host.linux.All, std.Unsafe } {
+    let mods = mods_of(state)
+    let (name, vk) = named(keyval)
+    if name.len() > 0 {
+        let chord = "${prefix(mods)}$name"
+        return Pressed { vk, mods, chord: chord.clone(), ways: [chord], text: false }
+    }
+    let ch = char_of(keyval)
+    let low = gtk.Gtk.gdk_keyval_to_unicode(gtk.Gtk.gdk_keyval_to_lower(keyval))
+    if ch < 32 || ch == 0x7f { return Pressed { vk: 0, mods, chord: "", ways: [], text: false } }
+    let letter = low >= 97 && low <= 122
+    let chord = "${prefix(mods)}${one(low)}"
+    let ways: Vec<str> = [chord.clone()]
+    let group = if c is .None { 0 } else { gtk.Gtk.gtk_event_controller_key_get_group(c).to_i32() }
+    if mods & host.win.term.keys.SHIFT != 0 {
+        ways.push("${prefix(mods & ~host.win.term.keys.SHIFT)}${one(ch)}")
+        let plain = translated(keycode, 0, group)
+        if plain >= 32 { ways.push("${prefix(mods)}${one(plain)}") }
+    }
+    if low > 0x7f && mods & (host.win.term.keys.CTRL | host.win.term.keys.ALT) != 0 {
+        let latin = translated(keycode, state & gtk.SHIFT_MASK, 0)
+        if latin >= 32 && latin < 0x80 { ways.push("${prefix(mods)}${one(latin)}") }
+    }
+    Pressed { vk: if letter { 0x41 + low - 97 } else { 0 }, mods, chord, ways, text: mods & (host.win.term.keys.CTRL | host.win.term.keys.ALT | host.win.term.keys.WIN) == 0 }
+}
+fn Pressed.is(p: Pressed, chord: str) -> bool { for w in p.ways { if w == chord { return true } }; false }
+/// What it does here: Linux's in place of Windows' where they differ.
+fn Pressed.does(p: Pressed, selects: bool) -> host.win.term.keys.Does {
+    // Ctrl+V is the program's, which takes the next key as it is.
+    if p.mods == host.win.term.keys.CTRL && p.is("ctrl+v") { return .Send("ctrl+v") }
+    host.win.term.keys.does(p.vk, p.mods, p.chord, selects, { s => p.is(s) })
+}
+fn scrolls(p: Pressed) -> bool { p.mods == host.win.term.keys.SHIFT && (p.vk == 0x21 || p.vk == 0x22 || p.vk == 0x23 || p.vk == 0x24) }
+
+/// Asked before the app's shortcuts: whether the terminal takes the key, which then goes on to its widget.
+fn takes(slot: u32, keyval: u32, keycode: u32, state: u32) -> bool needs { host.linux.All, std.Unsafe } {
+    let h = held(slot)
+    if h.gen == 0 { return false }
+    let p = pressed(.None, keyval, keycode, state)
+    let (selects, open) = h.here.read({ a => (a.t.selects(), a.t.composing.open()) })
+    open || p.text || scrolls(p) || !(p.does(selects) is .Nothing)
+}
+/// A key that the input method did not take.
+fn key(d: u64, c: Option<gtk.Obj>, keyval: u32, keycode: u32, state: u32) -> bool needs { host.linux.All, std.Unsafe } {
+    let .Some(slot) = alive(d) else { return false }
+    let p = pressed(c, keyval, keycode, state)
+    if scrolls(p) {
+        let t = now()
+        let e = here(slot).edit({ mut a =>
+            let page = std.f32.max(a.t.showing - a.t.row, a.t.row)
+            let to = if p.vk == 0x21 { a.t.scroll - page } else if p.vk == 0x22 { a.t.scroll + page } else if p.vk == 0x24 { 0.0 } else { a.t.most() }
+            a.t.scroll_to(to, false, t)
+        })
+        let _ = did(slot, move e)
+        return true
+    }
+    let selects = here(slot).read({ a => a.t.selects() })
+    match p.does(selects) {
+        .Nothing => return false,
+        .Menu => return false,
+        .Copy { once } => {
+            finish(slot)
+            if copy(slot) && once {
+                // Then the next one interrupts.
+                let e = here(slot).read({ a => a.t.pick(a.t.now.line, a.t.now.col, a.t.now.line, a.t.now.col) })
+                let _ = did(slot, .Some(e))
+            }
+        },
+        .Paste => { finish(slot); paste(slot, false) },
+        .All => { finish(slot); let _ = did(slot, .Some(host.win.term.term.event(host.win.term.term.PICKED_ALL))) },
+        .Send(name) => { finish(slot); let _ = did(slot, host.win.term.term.say(host.win.term.term.KEY, name)) },
+    }
+    true
+}
+/// What is being composed is dropped: the input method starts anew.
+fn finish(slot: u32) needs { host.linux.All, std.Unsafe } {
+    let open = here(slot).edit({ mut a => let o = a.t.composing.open(); a.t.composing = host.win.term.compose.none(); o })
+    if open { host.linux.term.lib.Ui.gtk_im_context_reset(held(slot).im); host.linux.node.redraw(slot) }
+}
+fn committed_text(d: u64, at: u64) needs { host.linux.All, std.Unsafe } {
+    let .Some(slot) = alive(d) else { return }
+    let text = gtk.c_text(at)
+    here(slot).edit({ mut a => a.t.composing = host.win.term.compose.none() })
+    let _ = did(slot, host.win.term.term.say(host.win.term.term.TYPED, text))
+}
+fn preedit(d: u64) needs { host.linux.All, std.Unsafe } {
+    let .Some(slot) = alive(d) else { return }
+    let (at, cursor) = (0u64, 0i32)
+    host.linux.term.lib.Ui.gtk_im_context_get_preedit_string(held(slot).im, mut at, 0, mut cursor)
+    let text = gtk.c_text(at)
+    gtk.GLib.g_free(at)
+    let units = host.win.term.wide.of(text)
+    // GTK counts the cursor in characters.
+    let (caret, k, chars): (u32, u64, i32) = (0, 0, 0)
+    while k < units.len() && chars < cursor { let (_, n) = host.win.term.wide.at(units.view_of(), k); k += n; chars += 1 }
+    caret = k.to_u32()
+    let e = here(slot).edit({ mut a => a.t.compose(0, 0xFFFF_FFFF, units.view_of(), caret, caret, true, 0, []) })
+    let _ = did(slot, move e)
+    place_im(slot)
+}
+fn focused(d: u64, on: bool) needs { host.linux.All, std.Unsafe } {
+    let .Some(slot) = alive(d) else { return }
+    if on { host.linux.term.lib.Ui.gtk_im_context_focus_in(held(slot).im) } else { host.linux.term.lib.Ui.gtk_im_context_focus_out(held(slot).im) }
+    if !on { finish(slot) }
+    here(slot).edit({ mut a => a.t.focus(on) })
+    let _ = did(slot, .None)
+    if on { place_im(slot) }
+}
+/// The input method shows what it offers at the cursor.
+fn place_im(slot: u32) needs { host.linux.All, std.Unsafe } {
+    let h = held(slot)
+    if h.gen == 0 { return }
+    let r = h.here.edit({ mut a => caret_box(mut a) })
+    let b: [host.linux.term.lib.Box; 1] = [host.linux.term.lib.Box { x: r.x.to_i32(), y: r.y.to_i32(), w: std.num.max(r.w.to_i32(), 1), h: std.num.max(r.h.to_i32(), 1) }]
+    host.linux.term.lib.Ui.gtk_im_context_set_cursor_location(h.im, b[..])
+}
+
+/// Where the caret is, or what is composed, in the node's points.
+fn caret_box(mut a: All) -> host.win.term.term.Rect needs { host.linux.All, std.Unsafe } {
+    if !a.f.has() { return host.win.term.term.Rect {} }
+    let to = a.t.composing.to
+    if a.t.composing.open() { a.f.lay(a.t.composing.shown()) }
+    let wide = a.f.wide()
+    a.t.composed_box(to, to, wide, { p => a.f.x_of(p) })
+}
+
+// ---- The pointer
+
+fn press(slot: u32, phase: u32, x: f32, y: f32, button: u32, clicks: u32, mods: u32) -> host.win.term.term.Pressed needs { host.linux.All, std.Unsafe } {
+    let q = host.win.term.term.Press { phase, at: host.win.term.term.Point { x, y }, button, clicks, mods }
+    let (t, own, still) = (now(), host.linux.node.at(slot).paint.flags & host.F_MENU != 0, host.linux.env.reduce_motion())
+    here(slot).edit({ mut a => a.t.press(q, t, own, still, { => 3 }) })
+}
+/// What a press came to: whether it was the terminal's.
+fn pressed_on(slot: u32, phase: u32, x: f32, y: f32, button: u32, clicks: u32, mods: u32) -> bool needs { host.linux.All, std.Unsafe } {
+    match press(slot, phase, x, y, button, clicks, mods) {
+        .Other => { let _ = did(slot, .None); false },
+        .Used(e) => { let _ = did(slot, move e); true },
+        .Down => {
+            finish(slot)
+            let q = host.win.term.term.Press { phase, at: host.win.term.term.Point { x, y }, button, clicks, mods }
+            let e = here(slot).edit({ mut a => a.t.down(q) })
+            let _ = did(slot, move e)
+            true
+        },
+        .Moved(e) => { if did(slot, .Some(e)) { here(slot).edit({ mut a => a.t.beyond() }); let _ = did(slot, .None) }; true },
+        .Menu(_) => { let _ = did(slot, .None); true },
+    }
+}
+fn began(d: u64, g: u64, x: f32, y: f32) needs { host.linux.All, std.Unsafe } {
+    let .Some(slot) = alive(d) else { return }
+    let gesture = gtk.at(g)
+    let b = gtk.Gtk.gtk_gesture_single_get_current_button(gesture)
+    let button: u32 = if b == 1 { 0 } else if b == 3 { 1 } else if b == 2 { 2 } else { 3 }
+    let mods = host.linux.pointer.mods_of(gtk.Gtk.gtk_event_controller_get_current_event_state(gesture))
+    let time = gtk.GLib.g_get_monotonic_time()
+    let h = held(slot)
+    let near = std.f32.abs(x - h.last_x) <= DOUBLE_SLOP && std.f32.abs(y - h.last_y) <= DOUBLE_SLOP
+    let clicks = if near && h.button == button && time - h.last_time <= DOUBLE_TIME { std.num.min(h.clicks + 1, 3) } else { 1 }
+    hold(slot, { mut k => k.last_time = time; k.last_x = x; k.last_y = y; k.clicks = clicks; k.button = button; k.start_x = x; k.start_y = y })
+    if button == 2 {
+        // The middle button pastes what is selected anywhere, as on Linux.
+        let _ = host.linux.term.lib.Ui.gtk_gesture_set_state(g, 1) // claimed
+        paste(slot, true)
+        return
+    }
+    let _ = host.linux.focus.give(slot, false)
+    if !(alive(d) is .Some(_)) { return }
+    let ours = pressed_on(slot, 1, x, y, button, clicks, mods) // P_DOWN
+    let _ = host.linux.term.lib.Ui.gtk_gesture_set_state(g, if ours { 1 } else { 2 }) // claimed, or denied
+}
+fn dragged(d: u64, g: u64, dx: f32, dy: f32, up: bool) needs { host.linux.All, std.Unsafe } {
+    let .Some(slot) = alive(d) else { return }
+    let h = held(slot)
+    if h.button == 2 { return }
+    let mods = host.linux.pointer.mods_of(gtk.Gtk.gtk_event_controller_get_current_event_state(gtk.at(g)))
+    let _ = pressed_on(slot, if up { 4 } else { 2 }, h.start_x + dx, h.start_y + dy, h.button, h.clicks, mods) // P_UP, P_MOVE
+}
+fn hovered(d: u64, x: f32, y: f32, leaves: bool) needs { host.linux.All, std.Unsafe } {
+    let .Some(slot) = alive(d) else { return }
+    let _ = pressed_on(slot, if leaves { 64 } else { 16 }, x, y, 0, 0, 0) // P_LEAVE, P_HOVER
+    let t = now()
+    let bar = !leaves && here(slot).read({ a => a.t.over_bar(host.win.term.term.Point { x, y }, t) })
+    gtk.Gtk.gtk_widget_set_cursor_from_name(widget(slot), gtk.z(if bar { "default" } else { "text" }))
+}
+/// Whether the wheel was the terminal's; else it scrolls what is around it.
+fn wheeled(d: u64, c: Option<gtk.Obj>, dx: f32, dy: f32) -> i32 needs { host.linux.All, std.Unsafe } {
+    let .Some(slot) = alive(d) else { return 0 }
+    let fine = gtk.Gtk.gtk_event_controller_scroll_get_unit(c) == 1 // GDK_SCROLL_UNIT_SURFACE: a touchpad
+    let mods = host.linux.pointer.mods_of(gtk.Gtk.gtk_event_controller_get_current_event_state(c))
+    let row = here(slot).read({ a => a.t.row })
+    let q = host.win.term.term.Press {
+        phase: 32, at: host.win.term.term.Point {}, mods, // P_WHEEL
+        down: if fine { 0.0 - dy } else { 0.0 - dy * 3.0 * row }, raw: std.f32.round(0.0 - dy * 120.0).to_i32(), hand: fine,
+    }
+    let (t, still) = (now(), host.linux.env.reduce_motion())
+    match here(slot).edit({ mut a => a.t.press(q, t, false, still, { => 3 }) }) {
+        .Used(e) => { let _ = did(slot, move e); 1 },
+        _ => 0,
+    }
+}
+
+// ---- The clipboard and the primary selection
+
+/// These answer whether the node is still there.
+fn copy(slot: u32) -> bool needs { host.linux.All, std.Unsafe } {
+    if !here(slot).read({ a => a.t.selects() }) { return true }
+    did(slot, .Some(host.win.term.term.event(host.win.term.term.COPIED)))
+}
+/// What is selected is the primary selection, which the middle button pastes elsewhere.
+fn primary(slot: u32) needs { host.linux.All, std.Unsafe } {
+    let text = here(slot).edit({ mut a =>
+        if !a.t.selects() { "" } else {
+            let (from, to) = a.t.selection()
+            let all = a.t.text()
+            host.win.term.wide.narrow(all[std.num.min(from.to_u64(), all.len())..std.num.min(to.to_u64(), all.len())])
+        }
+    })
+    if text.is_empty() { return }
+    host.linux.term.lib.Ui.gdk_clipboard_set_text(host.linux.term.lib.Ui.gtk_widget_get_primary_clipboard(held(slot).widget), gtk.z(text))
+}
+/// Pastes the clipboard, or the primary selection.
+fn paste(slot: u32, primary: bool) needs { host.linux.All, std.Unsafe } {
+    let w = held(slot).widget
+    let board = if primary { host.linux.term.lib.Ui.gtk_widget_get_primary_clipboard(w) } else { host.linux.term.lib.Ui.gtk_widget_get_clipboard(w) }
+    host.linux.term.lib.Ui.gdk_clipboard_read_text_async(board, 0, gtk.Fn.v_uuu({ board, result, d => pasted(d, board, result) }), data(slot))
+}
+fn pasted(d: u64, board: u64, result: u64) needs { host.linux.All, std.Unsafe } {
+    let at = host.linux.term.lib.Ui.gdk_clipboard_read_text_finish(board, result, 0)
+    if at == 0 { return }
+    let text = gtk.c_text(at)
+    gtk.GLib.g_free(at)
+    let .Some(slot) = alive(d) else { return }
+    let _ = did(slot, host.win.term.term.say(host.win.term.term.PASTED, text))
+}
+
+/// What is dropped on it is typed: paths as a shell has them, or the text. Whether the node is still there.
+pub fn put_in(slot: u32, text: str) -> bool needs { host.linux.All, std.Unsafe } {
+    if held(slot).gen == 0 || text.is_empty() { return false }
+    finish(slot)
+    let ok = did(slot, host.win.term.term.say(host.win.term.term.PASTED, text))
+    if ok { let _ = host.linux.focus.give(slot, false) }
+    ok
+}
+/// Whether a slot is a terminal's.
+pub fn is_terminal(slot: u32) -> bool needs { host.linux.All, std.Unsafe } { held(slot).gen != 0 }
