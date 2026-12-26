@@ -1,0 +1,478 @@
+/// Fields and areas (`K_FIELD`, `K_AREA`) as GTK's own: a field of one line is a `GtkText`, an area a `GtkTextView` in a
+/// `GtkScrolledWindow`. GTK does the typing, selecting, the clipboard, undo and the system's input methods through its
+/// `GtkIMContext`; this keeps what is typed and what the app wants in step, gives them the look of facets 10, 616 and
+/// 171, and tells the app what facet 173 asks: the value (`EV_TEXT`), Return (`EV_SUBMIT`), the caret, the focus and
+/// composing. GTK counts places in characters, the app in bytes of the value. On the UI thread.
+namespace host.linux.text.field
+
+const FACET_INPUT: u32 = 171
+const FACET_SELECT: u32 = 172
+const FACET_HEAR: u32 = 173
+const ON_EDIT: u32 = 2701
+const ON_CARET: u32 = 2702
+const ON_COMPOSE: u32 = 2704
+const I_PLAIN: u32 = 1
+const I_SECURE: u32 = 2
+const I_READ_ONLY: u32 = 4
+const I_NO_CORRECTIONS: u32 = 8
+const I_SELECT_ALL: u32 = 16
+const I_NO_CARET: u32 = 32
+const HEAR_CARET: u32 = 1
+const HEAR_EDIT: u32 = 4
+const HEAR_COMPOSE: u32 = 8
+
+/// What facet 171 says, as far as GTK can do it, and the room around the words.
+@derive(Copy) struct Asks {
+    flags: u32 = 0, keyboard: u32 = 0, returns: u32 = 0, fill: u32 = 0, enter: u32 = 0, longest: u32 = 0
+    l: f32 = 0.0, t: f32 = 0.0, r: f32 = 0.0, b: f32 = 0.0
+    caret: host.Color = host.Color { light: 0, dark: 0 }, selection: host.Color = host.Color { light: 0, dark: 0 }, hint: host.Color = host.Color { light: 0, dark: 0 }
+    told: bool = false
+}
+
+/// A field or an area. `outer` is the widget in the tree, `edit` the one typed in (the same for a field), `buffer` an
+/// area's. `value` is what both sides know, `hint` the placeholder; `quiet` while the host itself changes the widget.
+struct Field {
+    outer: u64 = 0, edit: u64 = 0, buffer: u64 = 0, line: bool = true
+    value: Vec<u8> = [], hint: Vec<u8> = []
+    given: host.Text = host.Text { size: 0.0, weight: 0, mono: 0, fg: host.Color { light: 0, dark: 0 }, align: 0, lines: 0, text: 0, text_len: 0, data: 0, data_len: 0 }
+    asks: Asks = Asks {}
+    hears: u32 = 0
+    want: bool = false, want_from: u32 = 0, want_to: u32 = 0
+    quiet: bool = false
+    composing: bool = false
+    focused: bool = false
+    told: Vec<u8> = []
+    css: str = ""
+}
+
+struct All { fields: Map<u32, Field> = Map.new(), provider: u64 = 0 }
+@derive(Copy) struct Anchor { raw: u64 }
+const ALL: gtk.Fixed<Anchor> = gtk.fixed("linux.text.field.all")
+
+@inline fn with<R>(f: (mut All) -> R) -> R needs { host.linux.All, std.Unsafe } {
+    let a = ALL.get().raw
+    if a == 0 { a = std.hot.box_new(All {}); ALL.set(Anchor { raw: a }) }
+    let all: All = std.hot.box_take(a)
+    let r = f(mut all)
+    std.hot.box_put(a, move all)
+    r
+}
+fn has(slot: u32) -> bool needs { host.linux.All, std.Unsafe } { with({ mut all => !(all.fields.get_view(slot) is .None) }) }
+@inline fn turn<R>(slot: u32, f: (mut Field) -> R) -> R needs { host.linux.All, std.Unsafe } {
+    with({ mut all =>
+        let key: u32 = slot + 0
+        let s: Field = match all.fields.remove(key) { .Some(x) => x, .None => Field {} }
+        let r = f(mut s)
+        all.fields.insert(key, move s)
+        r
+    })
+}
+
+pub fn load() needs { host.linux.All, std.Unsafe } {
+    host.linux.plug.on_kind(host.K_FIELD, host.linux.Hooks.kind({ slot, _kind => made(slot, true) }))
+    host.linux.plug.on_kind(host.K_AREA, host.linux.Hooks.kind({ slot, _kind => made(slot, false) }))
+    host.linux.plug.on_text(host.K_FIELD, host.linux.Hooks.text({ slot, _view, move t => texted(slot, t) }))
+    host.linux.plug.on_text(host.K_AREA, host.linux.Hooks.text({ slot, _view, move t => texted(slot, t) }))
+    host.linux.plug.on_value(host.K_FIELD, host.linux.Hooks.value({ slot, _view, _value, off => disabled(slot, off) }))
+    host.linux.plug.on_value(host.K_AREA, host.linux.Hooks.value({ slot, _view, _value, off => disabled(slot, off) }))
+    host.linux.plug.on_facet(FACET_INPUT, host.linux.Hooks.facet({ slot, _view, move r => asked(slot, r) }))
+    host.linux.plug.on_facet(FACET_SELECT, host.linux.Hooks.facet({ slot, _view, move r => wanted(slot, r) }))
+    host.linux.plug.on_facet(FACET_HEAR, host.linux.Hooks.facet({ slot, _view, move r => hear(slot, r) }))
+}
+
+// ---- Places: characters for GTK, bytes for the app
+
+fn chars_before(text: [u8], byte: u32) -> u32 {
+    let n: u32 = 0
+    let end = std.num.min(byte.to_u64(), text.len())
+    for i in 0..end { if text[i] & 0xC0 != 0x80 { n += 1 } }
+    n
+}
+fn byte_of(text: [u8], chars: i32) -> u32 {
+    let left = std.num.max(chars, 0)
+    let i: u64 = 0
+    while i < text.len() {
+        if text[i] & 0xC0 != 0x80 {
+            if left == 0 { return i.to_u32() }
+            left -= 1
+        }
+        i += 1
+    }
+    text.len().to_u32()
+}
+fn zero(b: [u8]) -> Vec<u8> { let z = b.to_vec(); z.push(0); z }
+
+// ---- Making them
+
+const ITER: u64 = 80
+
+fn connect(o: u64, name: str, handler: u64, data: u64) needs { host.linux.text.lib.Lib } {
+    let _ = host.linux.text.lib.Lib.g_signal_connect_data(o, gtk.z(name), handler, data, 0, 0)
+}
+
+fn made(slot: u32, line: bool) -> Option<gtk.Obj> needs { host.linux.All, std.Unsafe } {
+    let data = slot.to_u64()
+    let (outer, edit, buffer) = {
+        if line {
+            let t = host.linux.text.lib.Lib.gtk_text_new()
+            connect(t, "changed", gtk.Fn.v_uu({ _e, d => changed(d.to_u32()) }), data)
+            connect(t, "activate", gtk.Fn.v_uu({ _e, d => submitted(d.to_u32()) }), data)
+            connect(t, "notify::cursor-position", gtk.Fn.v_uuu({ _o, _p, d => moved(d.to_u32()) }), data)
+            connect(t, "notify::selection-bound", gtk.Fn.v_uuu({ _o, _p, d => moved(d.to_u32()) }), data)
+            connect(t, "preedit-changed", gtk.Fn.v_uuu({ _o, said, d => composed(d.to_u32(), said) }), data)
+            host.linux.text.lib.Lib.gtk_editable_set_enable_undo(t, 1)
+            host.linux.text.lib.Lib.gtk_widget_set_valign(t, 0)
+            (t, t, 0u64)
+        } else {
+            let s = host.linux.text.lib.Lib.gtk_scrolled_window_new()
+            let v = host.linux.text.lib.Lib.gtk_text_view_new()
+            host.linux.text.lib.Lib.gtk_scrolled_window_set_child(s, v)
+            // Never sideways; up and down when the text is taller than the area.
+            host.linux.text.lib.Lib.gtk_scrolled_window_set_policy(s, 2, 0)
+            host.linux.text.lib.Lib.gtk_text_view_set_wrap_mode(v, 3)
+            host.linux.text.lib.Lib.gtk_text_view_set_accepts_tab(v, 0)
+            let b = host.linux.text.lib.Lib.gtk_text_view_get_buffer(v)
+            host.linux.text.lib.Lib.gtk_text_buffer_set_enable_undo(b, 1)
+            connect(b, "changed", gtk.Fn.v_uu({ _b, d => changed(d.to_u32()) }), data)
+            connect(b, "notify::cursor-position", gtk.Fn.v_uuu({ _o, _p, d => moved(d.to_u32()) }), data)
+            connect(b, "notify::has-selection", gtk.Fn.v_uuu({ _o, _p, d => moved(d.to_u32()) }), data)
+            connect(v, "preedit-changed", gtk.Fn.v_uuu({ _o, said, d => composed(d.to_u32(), said) }), data)
+            // Return is the app's to say: before GTK's own handler, after the input method had it.
+            let keys = host.linux.text.lib.Lib.gtk_event_controller_key_new()
+            host.linux.text.lib.Lib.gtk_event_controller_set_propagation_phase(keys, 1)
+            connect(keys, "key-pressed", gtk.Fn.i_uuuuu({ c, key, _code, mods, d => area_key(c, d.to_u32(), key & 0xFFFF_FFFF, mods & 0xFFFF_FFFF) }), data)
+            host.linux.text.lib.Lib.gtk_widget_add_controller(v, keys)
+            (s, v, b)
+        }
+    }
+    let focus = host.linux.text.lib.Lib.gtk_event_controller_focus_new()
+    connect(focus, "enter", gtk.Fn.v_uu({ _c, d => focused(d.to_u32(), true) }), data)
+    connect(focus, "leave", gtk.Fn.v_uu({ _c, d => focused(d.to_u32(), false) }), data)
+    host.linux.text.lib.Lib.gtk_widget_add_controller(edit, focus)
+    host.linux.text.lib.Lib.g_object_set_data(edit, gtk.z("vein-slot"), data + 1)
+    turn(slot, { mut f => f = Field { outer, edit, buffer, line } })
+    restyle(slot)
+    gtk.at(outer)
+}
+
+// ---- What the app says
+
+fn texted(slot: u32, t: host.Text) needs { host.linux.All, std.Unsafe } {
+    let value = if t.text == 0 { Vec.new() } else { gtk.copied(t.text, t.text_len.to_u64()) }
+    let hint = if t.data == 0 { Vec.new() } else { gtk.copied(t.data, t.data_len.to_u64()) }
+    let given = t
+    given.text = 0
+    given.data = 0
+    let (news, hinted) = turn(slot, { mut f =>
+        let news = f.value != value
+        let hinted = f.hint != hint
+        f.value = value.clone()
+        f.hint = hint.clone()
+        f.given = given
+        (news, hinted)
+    })
+    if news { put_value(slot, value[..]) }
+    if hinted { put_hint(slot, hint[..]) }
+    restyle(slot)
+}
+
+/// What the widget says now.
+fn shown(f: Field) -> Vec<u8> needs { host.linux.text.lib.Lib, std.Unsafe } {
+    if f.line { return host.linux.text.lib.copy_c(host.linux.text.lib.Lib.gtk_editable_get_text(f.edit)) }
+    let (a, b) = (host.linux.text.lib.Lib.malloc(ITER), host.linux.text.lib.Lib.malloc(ITER))
+    host.linux.text.lib.Lib.gtk_text_buffer_get_start_iter(f.buffer, a)
+    host.linux.text.lib.Lib.gtk_text_buffer_get_end_iter(f.buffer, b)
+    let at = host.linux.text.lib.Lib.gtk_text_buffer_get_text(f.buffer, a, b, 1)
+    let got = host.linux.text.lib.copy_c(at)
+    host.linux.text.lib.Lib.g_free(at)
+    host.linux.text.lib.Lib.free(a)
+    host.linux.text.lib.Lib.free(b)
+    got
+}
+
+/// The app's value in the widget, unless it says that already; the caret stays where it was, as far as there is text.
+fn put_value(slot: u32, value: [u8]) needs { host.linux.All, std.Unsafe } {
+    let f = turn(slot, { mut f => f.quiet = true; f.clone() })
+    if shown(f) != value {
+        let (from, to) = selection(f)
+        if f.line { host.linux.text.lib.Lib.gtk_editable_set_text(f.edit, zero(value)[..]) }
+        else {
+            // What the app sets is not undone by the user.
+            host.linux.text.lib.Lib.gtk_text_buffer_begin_irreversible_action(f.buffer)
+            host.linux.text.lib.Lib.gtk_text_buffer_set_text(f.buffer, value, value.len().to_i32())
+            host.linux.text.lib.Lib.gtk_text_buffer_end_irreversible_action(f.buffer)
+        }
+        let n = chars_before(value, value.len().to_u32()).to_i32()
+        select_chars(f, std.num.min(from, n), std.num.min(to, n))
+    }
+    turn(slot, { mut f => f.quiet = false })
+}
+
+fn put_hint(slot: u32, hint: [u8]) needs { host.linux.All, std.Unsafe } {
+    let f = turn(slot, { mut f => f.clone() })
+    if f.line { host.linux.text.lib.Lib.gtk_text_set_placeholder_text(f.edit, zero(hint)[..]) }
+}
+
+fn disabled(slot: u32, off: bool) needs { host.linux.All, std.Unsafe } {
+    let f = turn(slot, { mut f => f.clone() })
+    host.linux.text.lib.Lib.gtk_widget_set_sensitive(f.outer, if off { 0 } else { 1 })
+}
+
+fn color_at(b: [u8], at: u64) -> host.Color { host.Color { light: u32_at(b, at), dark: u32_at(b, at + 4) } }
+fn u32_at(b: [u8], at: u64) -> u32 { if at + 4 <= b.len() { b[at].to_u32() | (b[at + 1].to_u32() << 8) | (b[at + 2].to_u32() << 16) | (b[at + 3].to_u32() << 24) } else { 0 } }
+fn f32_at(b: [u8], at: u64) -> f32 { std.f32.from_bits(u32_at(b, at)) }
+
+fn asked(slot: u32, r: host.Reader) needs { host.linux.All, std.Unsafe } {
+    if !has(slot) { return }
+    let b = if r.at == 0 || r.end <= r.at { Vec.new() } else { gtk.copied(r.at, r.end - r.at) }
+    let a = Asks {}
+    if b.len() >= 72 {
+        a = Asks {
+            flags: u32_at(b[..], 0), keyboard: u32_at(b[..], 4), returns: u32_at(b[..], 8), fill: u32_at(b[..], 16), enter: u32_at(b[..], 20), longest: u32_at(b[..], 24),
+            l: f32_at(b[..], 32), t: f32_at(b[..], 36), r: f32_at(b[..], 40), b: f32_at(b[..], 44),
+            caret: color_at(b[..], 48), selection: color_at(b[..], 56), hint: color_at(b[..], 64), told: true,
+        }
+    }
+    let f = turn(slot, { mut f => f.asks = a; f.clone() })
+    let secret = a.flags & I_SECURE != 0 || a.fill == 3 || a.fill == 4
+    let read_only = a.flags & I_READ_ONLY != 0
+    let purpose = purpose(a, secret)
+    // GTK_INPUT_HINT_NO_SPELLCHECK 2, SPELLCHECK 1, PRIVATE 1024
+    let hints: u32 = (if a.flags & I_NO_CORRECTIONS != 0 { 2 } else if !f.line { 1 } else { 0 }) | (if secret { 1024 } else { 0 })
+    if f.line {
+        host.linux.text.lib.Lib.gtk_text_set_visibility(f.edit, if secret { 0 } else { 1 })
+        if secret { host.linux.text.lib.Lib.gtk_text_set_invisible_char(f.edit, 0x2022) }
+        host.linux.text.lib.Lib.gtk_text_set_input_purpose(f.edit, purpose)
+        host.linux.text.lib.Lib.gtk_text_set_input_hints(f.edit, hints)
+        host.linux.text.lib.Lib.gtk_text_set_max_length(f.edit, a.longest.to_i32())
+        host.linux.text.lib.Lib.gtk_editable_set_editable(f.edit, if read_only { 0 } else { 1 })
+    } else {
+        host.linux.text.lib.Lib.gtk_text_view_set_input_purpose(f.edit, purpose)
+        host.linux.text.lib.Lib.gtk_text_view_set_input_hints(f.edit, hints)
+        host.linux.text.lib.Lib.gtk_text_view_set_editable(f.edit, if read_only { 0 } else { 1 })
+        host.linux.text.lib.Lib.gtk_text_view_set_cursor_visible(f.edit, if a.flags & I_NO_CARET != 0 || read_only { 0 } else { 1 })
+        host.linux.text.lib.Lib.gtk_text_view_set_left_margin(f.edit, a.l.to_i32())
+        host.linux.text.lib.Lib.gtk_text_view_set_right_margin(f.edit, a.r.to_i32())
+        host.linux.text.lib.Lib.gtk_text_view_set_top_margin(f.edit, a.t.to_i32())
+        host.linux.text.lib.Lib.gtk_text_view_set_bottom_margin(f.edit, a.b.to_i32())
+    }
+    restyle(slot)
+}
+/// `GtkInputPurpose`: free 0, alpha 1, digits 2, number 3, phone 4, url 5, email 6, name 7, password 8, pin 9.
+fn purpose(a: Asks, secret: bool) -> u32 {
+    if secret { return if a.keyboard == 3 { 9 } else { 8 } }
+    match a.keyboard { 1 => 6, 2 => 5, 3 => 2, 4 => 3, 5 => 3, 6 => 4, _ => if a.fill >= 8 && a.fill <= 12 { 7 } else { 0 } }
+}
+
+fn wanted(slot: u32, r: host.Reader) needs { host.linux.All, std.Unsafe } {
+    if !has(slot) { return }
+    let on = r.end > r.at
+    let q = r
+    let x = host.linux.plug.int(mut q)
+    let y = host.linux.plug.int(mut q)
+    turn(slot, { mut f => f.want = on; f.want_from = std.num.min(x, y); f.want_to = std.num.max(x, y) })
+    if on { select_wanted(slot) }
+}
+fn select_wanted(slot: u32) needs { host.linux.All, std.Unsafe } {
+    let f = turn(slot, { mut f => f.quiet = true; f.clone() })
+    let v = shown(f)
+    select_chars(f, chars_before(v[..], f.want_from).to_i32(), chars_before(v[..], f.want_to).to_i32())
+    turn(slot, { mut f => f.quiet = false })
+}
+
+fn hear(slot: u32, r: host.Reader) needs { host.linux.All, std.Unsafe } {
+    if !has(slot) { return }
+    let q = r
+    let n = if r.end > r.at { host.linux.plug.int(mut q) } else { 0 }
+    turn(slot, { mut f => f.hears = n; f.told.clear() })
+}
+
+// ---- The look
+
+fn css_color(argb: u32) -> str {
+    let a = (argb >> 24).to_f32() / 255.0
+    "rgba(${(argb >> 16) & 255}, ${(argb >> 8) & 255}, ${argb & 255}, $a)"
+}
+
+/// Facets 10, 616 and 171 and the text's own font, as CSS for the field's widgets. A plain one has no frame of its own.
+pub fn restyle(slot: u32) needs { host.linux.All, std.Unsafe } {
+    if !has(slot) { return }
+    let style = host.linux.text.text.style_of(slot)
+    let (pl, pt, pr, pb) = host.linux.text.text.pad_of(slot)
+    let f = turn(slot, { mut f => f.clone() })
+    let t = f.given
+    let size = (if t.size > 0.0 { t.size } else { host.linux.text.style.PLAIN_SIZE }) * style.scale
+    let family = host.linux.text.fonts.with({ mut e => host.linux.text.fonts.families(e, style.family, t.mono != 0 || style.flags & host.linux.text.style.T_MONO != 0) })
+    let fg = host.linux.color.argb(t.fg)
+    let a = f.asks
+    let plain = a.flags & I_PLAIN != 0
+    let name = "vein-field-$slot"
+    let css = "#$name, #$name text { font-family: $family; font-size: ${size}px; font-weight: ${host.linux.text.fonts.heft(t.weight)}; "
+    if style.flags & host.linux.text.style.T_ITALIC != 0 { css.push("font-style: italic; ") }
+    if style.spacing != 0.0 { css.push("letter-spacing: ${style.spacing * style.scale}px; ") }
+    if (fg >> 24) != 0 { css.push("color: ${css_color(fg)}; ") }
+    let caret = host.linux.color.argb(a.caret)
+    if (caret >> 24) != 0 { css.push("caret-color: ${css_color(caret)}; ") }
+    css.push("min-height: 0; min-width: 0; margin: 0; outline: none; box-shadow: none; ")
+    if plain || !f.line {
+        css.push("background: none; border: none; ")
+        if f.line { css.push("padding: ${a.t + pt}px ${a.r + pr}px ${a.b + pb}px ${a.l + pl}px; ") } else { css.push("padding: 0; ") }
+    } else {
+        // The system's look: GNOME's field, in the light or the dark.
+        let dark = host.linux.env.dark()
+        css.push("padding: 0 9px; border-radius: 6px; ")
+        css.push(if dark { "background-color: rgba(255, 255, 255, 0.08); border: 1px solid rgba(255, 255, 255, 0.12); " } else { "background-color: #ffffff; border: 1px solid rgba(0, 0, 0, 0.15); " })
+    }
+    css.push("}\n")
+    let sel = host.linux.color.argb(a.selection)
+    if (sel >> 24) != 0 { css.push("#$name selection, #$name text selection { background-color: ${css_color(sel)}; }\n") }
+    let hint = host.linux.color.argb(a.hint)
+    if (hint >> 24) != 0 { css.push("#$name placeholder { color: ${css_color(hint)}; opacity: 1; }\n") }
+    if !f.line && !plain {
+        let dark = host.linux.env.dark()
+        css.push("#$name-outer { border-radius: 6px; ")
+        css.push(if dark { "background-color: rgba(255, 255, 255, 0.08); border: 1px solid rgba(255, 255, 255, 0.12); }\n" } else { "background-color: #ffffff; border: 1px solid rgba(0, 0, 0, 0.15); }\n" })
+    }
+    if css == f.css { return }
+    turn(slot, { mut f => f.css = css.clone() })
+    host.linux.text.lib.Lib.gtk_widget_set_name(f.edit, gtk.z(name)[..])
+    if !f.line { host.linux.text.lib.Lib.gtk_widget_set_name(f.outer, gtk.z("$name-outer")[..]) }
+    let align: f32 = if t.align == 1 || t.align == 4 { 0.5 } else if t.align == 2 || t.align == 5 { 1.0 } else { 0.0 }
+    if f.line { host.linux.text.lib.Lib.gtk_editable_set_alignment(f.edit, align) }
+    else { host.linux.text.lib.Lib.gtk_text_view_set_justification(f.edit, if align == 0.5 { 2 } else if align == 1.0 { 1 } else { 0 }) }
+    reload()
+}
+
+/// All fields' CSS as one provider of the display's, made again when one changed.
+fn reload() needs { host.linux.All, std.Unsafe } {
+    let (p, all) = with({ mut a =>
+        let text = ""
+        a.fields.for_each({ _, f => text.push(f.css) })
+        (a.provider, text)
+    })
+    let provider = p
+    if provider == 0 {
+        provider = host.linux.text.lib.Lib.gtk_css_provider_new()
+        // GTK_STYLE_PROVIDER_PRIORITY_APPLICATION, above the theme.
+        host.linux.text.lib.Lib.gtk_style_context_add_provider_for_display(host.linux.text.lib.Lib.gdk_display_get_default(), provider, 600)
+        with({ mut a => a.provider = provider })
+    }
+    host.linux.text.lib.Lib.gtk_css_provider_load_from_string(provider, zero(all)[..])
+}
+
+// ---- What GTK says
+
+/// The selection in characters, lesser first; the caret twice.
+fn selection(f: Field) -> (i32, i32) needs { host.linux.text.lib.Lib, std.Unsafe } {
+    if f.line {
+        let (a, b): (i32, i32) = (0, 0)
+        if host.linux.text.lib.Lib.gtk_editable_get_selection_bounds(f.edit, mut a, mut b) == 0 {
+            let p = host.linux.text.lib.Lib.gtk_editable_get_position(f.edit)
+            return (p, p)
+        }
+        return (std.num.min(a, b), std.num.max(a, b))
+    }
+    let (i, j) = (host.linux.text.lib.Lib.malloc(ITER), host.linux.text.lib.Lib.malloc(ITER))
+    let any = host.linux.text.lib.Lib.gtk_text_buffer_get_selection_bounds(f.buffer, i, j) != 0
+    if !any { host.linux.text.lib.Lib.gtk_text_buffer_get_iter_at_mark(f.buffer, i, host.linux.text.lib.Lib.gtk_text_buffer_get_insert(f.buffer)) }
+    let a = host.linux.text.lib.Lib.gtk_text_iter_get_offset(i)
+    let b = if any { host.linux.text.lib.Lib.gtk_text_iter_get_offset(j) } else { a }
+    host.linux.text.lib.Lib.free(i)
+    host.linux.text.lib.Lib.free(j)
+    (std.num.min(a, b), std.num.max(a, b))
+}
+fn select_chars(f: Field, from: i32, to: i32) needs { host.linux.text.lib.Lib, std.Unsafe } {
+    if f.line { host.linux.text.lib.Lib.gtk_editable_select_region(f.edit, from, to); return }
+    let (i, j) = (host.linux.text.lib.Lib.malloc(ITER), host.linux.text.lib.Lib.malloc(ITER))
+    host.linux.text.lib.Lib.gtk_text_buffer_get_iter_at_offset(f.buffer, i, to)
+    host.linux.text.lib.Lib.gtk_text_buffer_get_iter_at_offset(f.buffer, j, from)
+    host.linux.text.lib.Lib.gtk_text_buffer_select_range(f.buffer, i, j)
+    host.linux.text.lib.Lib.free(i)
+    host.linux.text.lib.Lib.free(j)
+}
+
+/// The user changed the text: the app hears the value.
+fn changed(slot: u32) needs { host.linux.All, std.Unsafe } {
+    let (quiet, value) = turn(slot, { mut f =>
+        if f.quiet { return (true, Vec.new<u8>()) }
+        let v = shown(f)
+        f.value = v.clone()
+        (false, v)
+    })
+    if quiet { return }
+    host.linux.loop.event(host.EV_TEXT, slot, 0.0, 0.0, value[..])
+    moved(slot)
+}
+fn submitted(slot: u32) needs { host.linux.All, std.Unsafe } { host.linux.loop.tell(host.EV_SUBMIT, slot) }
+
+/// The caret or the selection moved: the app hears it when it asked to.
+fn moved(slot: u32) needs { host.linux.All, std.Unsafe } {
+    let body = turn(slot, { mut f =>
+        if f.quiet || f.hears & HEAR_CARET == 0 { return Vec.new<u8>() }
+        let v = shown(f)
+        let (a, b) = selection(f)
+        let (x, y, h) = caret_box(f, b)
+        let w = host.linux.text.lib.Lib.gtk_widget_get_width(f.outer).to_f32()
+        let out = std.bytes.Bytes.new()
+        out.push_u32_le(byte_of(v[..], a)); out.push_u32_le(byte_of(v[..], b))
+        out.push_u32_le(x.to_bits()); out.push_u32_le(y.to_bits()); out.push_u32_le(h.to_bits()); out.push_u32_le(w.to_bits())
+        let bytes = std.bytes.Bytes.into_vec(move out)
+        if bytes == f.told { return Vec.new<u8>() }
+        f.told = bytes.clone()
+        bytes
+    
+    })
+    if body.len() > 0 { host.linux.loop.emit(slot, ON_CARET, 0.0, body[..]) }
+}
+/// The caret's box at a place, in the widget: x, top, height.
+fn caret_box(f: Field, at: i32) -> (f32, f32, f32) needs { host.linux.text.lib.Lib, std.Unsafe } {
+    if f.line {
+        let (strong, weak) = (host.linux.text.lib.Area {}, host.linux.text.lib.Area {})
+        host.linux.text.lib.Lib.gtk_text_compute_cursor_extents(f.edit, std.num.max(at, 0).to_u64(), mut strong, mut weak)
+        return (strong.x, strong.y, strong.h)
+    }
+    let i = host.linux.text.lib.Lib.malloc(ITER)
+    host.linux.text.lib.Lib.gtk_text_buffer_get_iter_at_offset(f.buffer, i, at)
+    let r = host.linux.text.lib.Box {}
+    host.linux.text.lib.Lib.gtk_text_view_get_iter_location(f.edit, i, mut r)
+    host.linux.text.lib.Lib.free(i)
+    let (x, y): (i32, i32) = (0, 0)
+    // GTK_TEXT_WINDOW_WIDGET
+    host.linux.text.lib.Lib.gtk_text_view_buffer_to_window_coords(f.edit, 1, r.x, r.y, mut x, mut y)
+    (x.to_f32(), y.to_f32(), r.h.to_f32())
+}
+
+fn focused(slot: u32, on: bool) needs { host.linux.All, std.Unsafe } {
+    let (tell, select_all, want) = turn(slot, { mut f => f.focused = on; f.told.clear(); (f.hears & HEAR_EDIT != 0, f.asks.flags & I_SELECT_ALL != 0, f.want) })
+    if on && want { select_wanted(slot) }
+    else if on && select_all {
+        let f = turn(slot, { mut f => f.clone() })
+        select_chars(f, 0, -1)
+    }
+    if tell { host.linux.loop.emit(slot, ON_EDIT, if on { 1.0 } else { 0.0 }, []) }
+    if on { moved(slot) }
+}
+
+fn composed(slot: u32, said: u64) needs { host.linux.All, std.Unsafe } {
+    let now = said != 0 && std.ffi.Ptr.from_raw<u8>(said).read() != 0
+    let tell = turn(slot, { mut f => let news = f.composing != now; f.composing = now; news && f.hears & HEAR_COMPOSE != 0 })
+    if tell { host.linux.loop.emit(slot, ON_COMPOSE, if now { 1.0 } else { 0.0 }, []) }
+}
+
+/// Return in an area: a line break, or the app's submit, as `Input.enter` says. Shift or Alt with it always breaks.
+fn area_key(_c: u64, slot: u32, key: u64, mods: u64) -> i32 needs { host.linux.All, std.Unsafe } {
+    if key != 0xff0d && key != 0xff8d { return 0 }
+    let (enter, composing) = turn(slot, { mut f => (f.asks.enter, f.composing) })
+    if composing { return 0 }
+    let m = mods.to_u32()
+    let ctrl = m & gtk.CONTROL_MASK != 0
+    let breaks = m & (gtk.SHIFT_MASK | gtk.ALT_MASK) != 0
+    // 0 auto and 3 newline break; 4 command submits with Ctrl; 1 submit and 2 leave submit.
+    let submit = if enter == 4 { ctrl } else { !breaks && (enter == 1 || enter == 2) }
+    if !submit { return 0 }
+    submitted(slot)
+    1
+}
+
+/// The value as the user left it, for a field that the app asks about.
+pub fn value_of(slot: u32) -> Vec<u8> needs { host.linux.All, std.Unsafe } { turn(slot, { mut f => f.value.clone() }) }
