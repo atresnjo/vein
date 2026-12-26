@@ -1,0 +1,381 @@
+/// Files of the app and of the user, for system/files.blood and `Cmds.save`: which file a path names, and the work on it, which
+/// happens on the disk's thread (kit.blood) in the order it was asked for.
+///
+/// | A path | lies in |
+/// |---|---|
+/// | `notes/today.txt` | `$XDG_DATA_HOME/ID`, else `~/.local/share/ID` |
+/// | `cache:…` | `$XDG_CACHE_HOME/ID`, else `~/.cache/ID` |
+/// | `temp:…` | `/tmp/ID-USER`, which only the user may read |
+/// | `documents:…` | the user's folder for documents |
+/// | `app:…` | `resources` beside the program |
+/// | `/…` | there: a path from a dialog |
+///
+/// `VEIN_DATA`, for trying something out, takes the place of the app's folders for data, settings and the cache.
+namespace host.linux.system.files
+
+pub const ENOENT: i32 = 2
+const EEXIST: i32 = 17
+const EXDEV: i32 = 18
+const ENOTDIR: i32 = 20
+const EISDIR: i32 = 21
+const EINVAL: i32 = 22
+const EINTR: i32 = 4
+const O_WRITE: i32 = 1
+const O_CREAT: i32 = 0o100
+const O_EXCL: i32 = 0o200
+const O_APPEND: i32 = 0o2000
+const O_CLOEXEC: i32 = 0o2000000
+
+// ---- Which file a path names
+
+pub fn id() -> str needs { host.linux.All, std.Unsafe } {
+    let id = host.linux.about.value("id")
+    if id.is_empty() || id.contains("/") || id.starts_with(".") { "vein-app" } else { id }
+}
+fn own_folder() -> str needs { host.linux.All, std.Unsafe } { gtk.variable("VEIN_DATA") }
+/// The app's own folder.
+pub fn data() -> str needs { host.linux.All, std.Unsafe } {
+    let own = own_folder()
+    if own.is_empty() { "${gtk.c_text(gtk.GLib.g_get_user_data_dir())}/${id()}" } else { own }
+}
+pub fn cache() -> str needs { host.linux.All, std.Unsafe } {
+    let own = own_folder()
+    if own.is_empty() { "${gtk.c_text(gtk.GLib.g_get_user_cache_dir())}/${id()}" } else { "$own/cache" }
+}
+/// Where the settings and what else the app keeps by name lie.
+pub fn config() -> str needs { host.linux.All, std.Unsafe } {
+    let own = own_folder()
+    if own.is_empty() { "${gtk.c_text(gtk.GLib.g_get_user_config_dir())}/${id()}" } else { own }
+}
+/// Made here, for the user alone. Should somebody else have made one of that name before, the cache takes its place.
+fn temp() -> str needs { host.linux.All, std.Unsafe } {
+    let at = "${gtk.c_text(gtk.GLib.g_get_tmp_dir())}/${id()}-${gtk.Rt.getuid()}"
+    let _ = gtk.Rt.mkdir(gtk.z(at), 0o700)
+    let f = look(at)
+    if f.kind == FOLDER && f.owner == gtk.Rt.getuid() && f.mode & 0o077 == 0 { at } else { "${cache()}/temp" }
+}
+fn documents() -> str needs { host.linux.All, std.Unsafe } {
+    let at = gtk.c_text(gtk.GLib.g_get_user_special_dir(1)) // G_USER_DIRECTORY_DOCUMENTS
+    if at.is_empty() { "${home()}/Documents" } else { at }
+}
+pub fn home() -> str needs { host.linux.All, std.Unsafe } { gtk.c_text(gtk.GLib.g_get_home_dir()) }
+
+/// The whole path of a file that Blood names, or none when it leads out of its place.
+pub fn find(path: str) -> Option<str> needs { host.linux.All, std.Unsafe } {
+    if path.starts_with("/") { return .Some(path.clone()) }
+    let colon = path.find(":") catch { NotFound { .. } => { return inside(data(), path) } }
+    let rest = path[colon + 1..path.len()].clone()
+    match path[0..colon] {
+        "cache" => inside(cache(), rest),
+        "temp" => inside(temp(), rest),
+        "documents" => inside(documents(), rest),
+        "app" => inside("${host.linux.about.folder()}/resources", rest),
+        _ => .None,
+    }
+}
+/// `rest` in `place`, without `.` and `..`; none when it would leave.
+fn inside(place: str, rest: str) -> Option<str> {
+    let parts: Vec<str> = []
+    for one in rest.split("/") {
+        if one.is_empty() || one == "." { continue }
+        if one == ".." { if parts.is_empty() { return .None }; parts.truncate(parts.len() - 1); continue }
+        parts.push(one.clone())
+    }
+    if parts.is_empty() { .Some(place.clone()) } else { .Some("$place/${std.text.join(parts, "/")}") }
+}
+pub fn outside(path: str) -> host.linux.system.kit.Outcome { host.linux.system.kit.wrong(host.linux.system.kit.DENIED, "outside the app's folders: $path") }
+
+pub fn folder_of(path: str) -> str { let cut = path.rfind("/") catch { NotFound { .. } => { return "" } }; if cut == 0 { "/" } else { path[0..cut].clone() } }
+pub fn name_of(path: str) -> str { let cut = path.rfind("/") catch { NotFound { .. } => { return path.clone() } }; path[cut + 1..path.len()].clone() }
+
+// ---- The disk. All of this may run on its thread; an answer that is a number is 0 or an `errno`.
+
+pub const NONE: u32 = 0
+pub const FILE: u32 = 1
+pub const FOLDER: u32 = 2
+pub const LINK: u32 = 3
+pub const OTHER: u32 = 4
+@derive(Copy) pub struct Found { pub kind: u32, pub mode: u32, pub owner: u32, pub size: u64, pub changed_ms: u64 }
+/// What is at a path; a link is one, and not what it leads to.
+pub fn look(path: str) -> Found needs { host.linux.All, std.Unsafe } { stat(path, 0x100) } // AT_SYMLINK_NOFOLLOW
+/// What is there after all links.
+pub fn look_through(path: str) -> Found needs { host.linux.All, std.Unsafe } { stat(path, 0) }
+fn stat(path: str, flags: i32) -> Found needs { host.linux.All, std.Unsafe } {
+    // `struct statx`: st_uid at 20, mode at 28, size at 40, when it was written at 112. The same on every processor.
+    let b: [u64; 32] = [0; 32]
+    if gtk.Rt.statx(-100, gtk.z(path), flags, 0x7ff, mut b) != 0 { return Found { kind: NONE, mode: 0, owner: 0, size: 0, changed_ms: 0 } }
+    let mode = (b[3] >> 32).to_u32() & 0xffff
+    let kind = match mode & 0o170000 { 0o100000 => FILE, 0o040000 => FOLDER, 0o120000 => LINK, _ => OTHER }
+    Found { kind, mode: mode & 0o7777, owner: (b[2] >> 32).to_u32(), size: b[5], changed_ms: b[14] * 1000 + (b[15] & 0xffff_ffff) / 1000000 }
+}
+fn failed() -> i32 needs { host.linux.All, std.Unsafe } { host.linux.system.kit.errno() }
+/// The folder and those it lies in, for the user alone.
+pub fn make_folder(path: str) -> i32 needs { host.linux.All, std.Unsafe } {
+    if gtk.GLib.g_mkdir_with_parents(gtk.z(path), 0o700) == 0 { 0 } else { failed() }
+}
+
+/// All of a file. Who gets the bytes frees them.
+pub fn read(path: str, mut into: host.linux.system.kit.Kept) -> i32 needs { host.linux.All, std.Unsafe } {
+    let f = gtk.Rt.open(gtk.z(path), O_CLOEXEC, 0)
+    if f < 0 { return failed() }
+    let room = look_through(path).size + 1
+    let (at, n, e) = (gtk.Rt.malloc(room), 0u64, 0i32)
+    loop {
+        if n == room { room = room * 2 + 65536; at = gtk.Rt.realloc(at, room) }
+        let got = gtk.Rt.read_at(f, at + n, room - n)
+        if got > 0 { n += got.to_u64(); continue }
+        if got < 0 { e = failed(); if e == EINTR { e = 0; continue } }
+        break
+    }
+    let _ = gtk.Rt.close(f)
+    if e != 0 { gtk.Rt.free(at) } else { into = host.linux.system.kit.Kept { at, len: n } }
+    e
+}
+fn write_all(f: i32, at: u64, n: u64) -> i32 needs { host.linux.All, std.Unsafe } {
+    let done: u64 = 0
+    while done < n {
+        let wrote = gtk.Rt.write_at(f, at + done, n - done)
+        if wrote >= 0 { done += wrote.to_u64(); continue }
+        let e = failed()
+        if e != EINTR { return e }
+    }
+    0
+}
+/// A new file's name beside `path`, until it is whole.
+pub fn beside(path: str) -> str needs { host.linux.All, std.Unsafe } {
+    "${folder_of(path)}/.vein-${gtk.Rt.getpid()}-${gtk.GLib.g_random_int()}"
+}
+/// Where to write so that a link to a file stays one.
+fn real(path: str) -> str needs { host.linux.All, std.Unsafe } {
+    if look(path).kind != LINK { return path.clone() }
+    let at = host.linux.system.kit.took(gtk.Rt.realpath(gtk.z(path), 0))
+    if at.is_empty() { path.clone() } else { at }
+}
+/// Writes the file, or adds to it, and makes the folders it lies in. Others see the old one or the new one, never half.
+pub fn write(path: str, b: host.linux.system.kit.Kept, add: bool) -> i32 needs { host.linux.All, std.Unsafe } {
+    let to = real(path)
+    let e = make_folder(folder_of(to))
+    if e != 0 { return e }
+    let was = look_through(to)
+    if was.kind == FOLDER { return EISDIR }
+    // What is no file, such as a terminal, is written as it is.
+    if add || was.kind == OTHER {
+        let f = gtk.Rt.open(gtk.z(to), O_WRITE | O_CREAT | O_APPEND | O_CLOEXEC, 0o666)
+        if f < 0 { return failed() }
+        let e = write_all(f, b.at, b.len)
+        let _ = gtk.Rt.close(f)
+        return e
+    }
+    if was.kind == FILE && gtk.Rt.access(gtk.z(to), 2) != 0 { return failed() } // a rename would replace one that may not be written
+    let new = beside(to)
+    let f = gtk.Rt.open(gtk.z(new), O_WRITE | O_CREAT | O_EXCL | O_CLOEXEC, 0o666)
+    if f < 0 { return failed() }
+    let e = write_all(f, b.at, b.len)
+    if e == 0 && was.kind == FILE { let _ = gtk.Rt.fchmod(f, was.mode) }
+    if e == 0 && gtk.Rt.fsync(f) != 0 { e = failed(); if e == EINVAL { e = 0 } }
+    let _ = gtk.Rt.close(f)
+    if e == 0 { e = rename(new, to) }
+    if e != 0 { let _ = gtk.Rt.unlink(gtk.z(new)) }
+    e
+}
+pub fn rename(from: str, to: str) -> i32 needs { host.linux.All, std.Unsafe } { if gtk.Rt.rename(gtk.z(from), gtk.z(to)) == 0 { 0 } else { failed() } }
+
+/// The names in a folder, in the order of the alphabet.
+pub fn names(folder: str, mut e: i32) -> Vec<str> needs { host.linux.All, std.Unsafe } {
+    let all: Vec<str> = []
+    let d = gtk.Rt.opendir(gtk.z(folder))
+    if d == 0 { e = failed(); return all }
+    loop {
+        let one = gtk.Rt.readdir(d)
+        if one == 0 { break }
+        let name = gtk.c_text(one + 19)
+        if name != "." && name != ".." { all.push(name) }
+    }
+    let _ = gtk.Rt.closedir(d)
+    all.sort()
+    all
+}
+/// A file, a link, or a folder with all in it.
+pub fn delete(path: str) -> i32 needs { host.linux.All, std.Unsafe } {
+    if look(path).kind != FOLDER { return if gtk.Rt.unlink(gtk.z(path)) == 0 { 0 } else { failed() } }
+    let e = 0i32
+    for name in names(path, mut e) { let one = delete("$path/$name"); if e == 0 { e = one } }
+    if e != 0 { return e }
+    if gtk.Rt.rmdir(gtk.z(path)) == 0 { 0 } else { failed() }
+}
+/// In place of a file that is there already; a folder is not replaced.
+pub fn copy(from: str, to: str) -> i32 needs { host.linux.All, std.Unsafe } {
+    let f = look(from)
+    if f.kind == NONE { return ENOENT }
+    if look_through(to).kind == FOLDER { return EEXIST }
+    if to.starts_with("$from/") { return EINVAL }
+    let e = make_folder(folder_of(to))
+    if e != 0 { return e }
+    copy_one(from, to, f)
+}
+fn copy_one(from: str, to: str, f: Found) -> i32 needs { host.linux.All, std.Unsafe } {
+    if f.kind == FOLDER {
+        if gtk.Rt.mkdir(gtk.z(to), f.mode | 0o700) != 0 { return failed() }
+        let e = 0i32
+        for name in names(from, mut e) { if e == 0 { e = copy_one("$from/$name", "$to/$name", look("$from/$name")) } }
+        return e
+    }
+    if f.kind == LINK {
+        let at = host.linux.system.kit.took(gtk.GLib.g_file_read_link(gtk.z(from), 0))
+        let new = beside(to)
+        if gtk.Rt.symlink(gtk.z(at), gtk.z(new)) != 0 { return failed() }
+        return rename(new, to)
+    }
+    if f.kind != FILE { return EINVAL }
+    let a = gtk.Rt.open(gtk.z(from), O_CLOEXEC, 0)
+    if a < 0 { return failed() }
+    let new = beside(to)
+    let b = gtk.Rt.open(gtk.z(new), O_WRITE | O_CREAT | O_EXCL | O_CLOEXEC, 0o600)
+    if b < 0 { let e = failed(); let _ = gtk.Rt.close(a); return e }
+    let (room, e) = (gtk.Rt.malloc(1048576), 0i32)
+    loop {
+        let got = gtk.Rt.read_at(a, room, 1048576)
+        if got < 0 { e = failed(); if e == EINTR { e = 0; continue } }
+        if got <= 0 || e != 0 { break }
+        e = write_all(b, room, got.to_u64())
+        if e != 0 { break }
+    }
+    gtk.Rt.free(room)
+    if e == 0 && gtk.Rt.fchmod(b, f.mode) != 0 { e = failed() }
+    if e == 0 && gtk.Rt.fsync(b) != 0 { e = failed() }
+    let _ = gtk.Rt.close(a)
+    let _ = gtk.Rt.close(b)
+    if e == 0 { e = rename(new, to) }
+    if e != 0 { let _ = gtk.Rt.unlink(gtk.z(new)) }
+    e
+}
+pub fn move_to(from: str, to: str) -> i32 needs { host.linux.All, std.Unsafe } {
+    if look(from).kind == NONE { return ENOENT }
+    let e = make_folder(folder_of(to))
+    if e != 0 { return e }
+    e = rename(from, to)
+    if e != EXDEV { return e }
+    e = copy(from, to)
+    if e == 0 { delete(from) } else { e }
+}
+
+// ---- What Blood asks for
+
+const READ: u32 = 0
+const WRITE: u32 = 1
+const DELETE: u32 = 2
+const MAKE: u32 = 3
+const MOVE: u32 = 4
+const LIST: u32 = 5
+const SAVE: u32 = 6
+/// What one call wants, and then what it found: `out` or an `errno`.
+@derive(Copy) struct Job {
+    what: u32, request: u32, flag: bool, error: i32
+    path: host.linux.system.kit.Kept, to: host.linux.system.kit.Kept, body: host.linux.system.kit.Kept, out: host.linux.system.kit.Kept
+}
+fn nothing() -> host.linux.system.kit.Kept { host.linux.system.kit.Kept { at: 0, len: 0 } }
+fn job(what: u32, request: u32, path: str) -> Job needs { host.linux.All, std.Unsafe } {
+    Job { what, request, flag: false, error: 0, path: host.linux.system.kit.keep_text(path), to: nothing(), body: nothing(), out: nothing() }
+}
+fn start(j: Job) needs { host.linux.All, std.Unsafe } { host.linux.system.kit.on_disk(gtk.Fn.v_u({ at => work(at) }), host.linux.system.kit.packed(j)) }
+
+/// On the disk's thread.
+fn work(at: u64) needs { host.linux.All, std.Unsafe } {
+    let j = host.linux.system.kit.look<Job>(at)
+    let path = j.path.text()
+    match j.what {
+        READ => { let out = nothing(); j.error = read(path, mut out); j.out = out }
+        WRITE => { j.error = write(path, j.body, j.flag); if j.error == 0 { j.out = host.linux.system.kit.keep_text(path) } }
+        SAVE => { j.error = write(path, j.body, false) }
+        DELETE => { j.error = delete(path) }
+        MAKE => { j.error = make_folder(path) }
+        MOVE => { let to = j.to.text(); j.error = if j.flag { copy(path, to) } else { move_to(path, to) } }
+        _ => { let e = 0i32; let b = listed(path, j.flag, mut e); j.error = e; if e == 0 { j.out = host.linux.system.kit.keep(b[..]) } }
+    }
+    std.ffi.MutPtr.from_raw<Job>(at).write(j)
+    host.linux.system.kit.on_main(gtk.Fn.i_u({ at => done(at) }), at)
+}
+fn done(at: u64) -> i32 needs { host.linux.All, std.Unsafe } {
+    let j = host.linux.system.kit.unpacked<Job>(at)
+    let (path, out) = (j.path.took(), j.out.bytes())
+    j.to.free(); j.body.free(); j.out.free()
+    if j.what == SAVE {
+        if j.error != 0 { host.log("could not save ${name_of(path)}: ${host.linux.system.kit.of_errno(j.error, "").words}") }
+    } else if j.error == 0 { host.linux.loop.reply(j.request, 0, out[..]) }
+    else { host.linux.system.kit.answer(j.request, host.linux.system.kit.of_errno(j.error, path)) }
+    0
+}
+/// What `file.list` answers: all in a folder, or the one at the path.
+fn listed(path: str, all: bool, mut e: i32) -> Vec<u8> needs { host.linux.All, std.Unsafe } {
+    let b = std.bytes.Bytes.new()
+    if all { for name in names(path, mut e) { let f = look("$path/$name"); if f.kind != NONE { entry(mut b, name, f) } } }
+    else { let f = look(path); if f.kind == NONE { e = ENOENT } else { entry(mut b, name_of(path), f) } }
+    std.bytes.Bytes.into_vec(move b)
+}
+fn entry(mut b: std.bytes.Bytes, name: str, f: Found) {
+    b.push_u32_le(if f.kind == FOLDER { 1 } else if f.kind == LINK { 2 } else { 0 })
+    b.push_u64_le(if f.kind == FOLDER { 0 } else { f.size })
+    b.push_u64_le(f.changed_ms)
+    host.linux.system.kit.put(mut b, name)
+}
+
+/// The whole path, or none after it answered why not.
+fn wanted(request: u32, path: str) -> Option<str> needs { host.linux.All, std.Unsafe } {
+    let f = find(path)
+    if f is .None { host.linux.system.kit.answer(request, outside(path)) }
+    f
+}
+fn simple(what: u32, request: u32, args: host.Reader) needs { host.linux.All, std.Unsafe } {
+    let a = args
+    let .Some(path) = wanted(request, host.linux.plug.text(mut a)) else { return }
+    start(job(what, request, path))
+}
+fn asked_write(request: u32, args: host.Reader) needs { host.linux.All, std.Unsafe } {
+    let a = args
+    let .Some(path) = wanted(request, host.linux.plug.text(mut a)) else { return }
+    let j = job(WRITE, request, path)
+    j.flag = host.linux.plug.flag(mut a)
+    let (at, n) = host.linux.plug.run(mut a)
+    j.body = copied(at, n)
+    start(j)
+}
+fn copied(at: u64, n: u32) -> host.linux.system.kit.Kept needs { host.linux.All, std.Unsafe } {
+    if n == 0 { return nothing() }
+    let to = gtk.Rt.malloc(n.to_u64())
+    let _ = gtk.Rt.memcpy(to, at, n.to_u64())
+    host.linux.system.kit.Kept { at: to, len: n.to_u64() }
+}
+fn asked_move(request: u32, args: host.Reader) needs { host.linux.All, std.Unsafe } {
+    let a = args
+    let .Some(path) = wanted(request, host.linux.plug.text(mut a)) else { return }
+    let .Some(to) = wanted(request, host.linux.plug.text(mut a)) else { return }
+    let j = job(MOVE, request, path)
+    j.to = host.linux.system.kit.keep_text(to)
+    j.flag = host.linux.plug.flag(mut a)
+    start(j)
+}
+fn asked_list(request: u32, args: host.Reader) needs { host.linux.All, std.Unsafe } {
+    let a = args
+    let .Some(path) = wanted(request, host.linux.plug.text(mut a)) else { return }
+    let j = job(LIST, request, path)
+    j.flag = host.linux.plug.flag(mut a)
+    start(j)
+}
+
+/// A file of `Cmds.save`, by the last part of its name.
+fn saved(name: str) -> str needs { host.linux.All, std.Unsafe } { "${data()}/${name_of(name)}" }
+pub fn load_saved(request: u32, name: str) needs { host.linux.All, std.Unsafe } { start(job(READ, request, saved(name))) }
+pub fn save(name: str, body: [u8]) needs { host.linux.All, std.Unsafe } {
+    let j = job(SAVE, 0, saved(name))
+    j.body = host.linux.system.kit.keep(body)
+    start(j)
+}
+
+pub fn load() needs { host.linux.All, std.Unsafe } {
+    host.linux.plug.on_call("file.read", host.linux.Hooks.call({ request, move r => simple(READ, request, r) }))
+    host.linux.plug.on_call("file.write", host.linux.Hooks.call({ request, move r => asked_write(request, r) }))
+    host.linux.plug.on_call("file.delete", host.linux.Hooks.call({ request, move r => simple(DELETE, request, r) }))
+    host.linux.plug.on_call("file.folder", host.linux.Hooks.call({ request, move r => simple(MAKE, request, r) }))
+    host.linux.plug.on_call("file.move", host.linux.Hooks.call({ request, move r => asked_move(request, r) }))
+    host.linux.plug.on_call("file.list", host.linux.Hooks.call({ request, move r => asked_list(request, r) }))
+}
