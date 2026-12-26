@@ -1,0 +1,206 @@
+/// The services about pictures: `image.headers`, `image.prefetch`, `image.size` and `image.clear` for those that are shown, and for others
+/// `picture.shrink`, which makes one smaller, `picture.kind`, which tells what one is, and `picture`, which draws a canvas into a file.
+/// shrink.blood of host/win/picture has their limits, words and answers.
+namespace host.linux.picture.services
+
+/// Who waits for a download: a request, for the picture's size or only for its end.
+@derive(Copy) struct Waiter { request: u32, size: bool }
+/// What a call asks of the bench, a thread that takes one picture after the other, for each may take 256 MB. `what`: 0 made smaller, 1 what it
+/// is, 2 the pixels of a canvas as a file, 3 its size. `path`: a file to read, else `bytes`; `to`: a file to write. Then the answer.
+struct Job {
+    request: u32, what: u32, path: str, bytes: Vec<u8>, w: u32, h: u32, format: u32, quality: f32, scale: f32, to: str,
+    status: i32, body: Vec<u8>,
+}
+const JOB_KEY: std.hot.BoxKey<Job> = std.hot.box_key<Job>()
+impl host.win.code.kept.Content for Job { fn key() -> std.hot.BoxKey<Job> { JOB_KEY } }
+struct Waiting { all: Map<str, Vec<Waiter>> }
+const WAITING_KEY: std.hot.BoxKey<Waiting> = std.hot.box_key<Waiting>()
+impl host.win.code.kept.Content for Waiting { fn key() -> std.hot.BoxKey<Waiting> { WAITING_KEY } }
+/// `lined`: jobs on the bench or before it.
+@derive(Copy) struct State { waiting: host.win.code.kept.Kept<fn(Waiting) -> ()>, bench: u64, lined: u64 }
+const STATE: gtk.Fixed<State> = gtk.fixed("linux.picture.services")
+
+const DONE: i32 = 0
+const DENIED: i32 = 3
+const FAILED: i32 = 7
+
+pub fn load() needs { host.linux.All, std.Unsafe } {
+    let waiting = host.win.code.kept.of(Waiting { all: Map.new() })
+    STATE.set(State { waiting, bench: 0, lined: 0 })
+    host.linux.plug.on_call("image.headers", host.linux.Hooks.call({ request, move r => headers(request, r) }))
+    host.linux.plug.on_call("image.prefetch", host.linux.Hooks.call({ request, move r => bytes_for(request, false, r) }))
+    host.linux.plug.on_call("image.size", host.linux.Hooks.call({ request, move r => bytes_for(request, true, r) }))
+    host.linux.plug.on_call("image.clear", host.linux.Hooks.call({ request, move r => clear(request, r) }))
+    host.linux.plug.on_call("picture.shrink", host.linux.Hooks.call({ request, move r => shrink(request, r) }))
+    host.linux.plug.on_call("picture.kind", host.linux.Hooks.call({ request, move r => kind(request, r) }))
+    host.linux.plug.on_call("picture", host.linux.Hooks.call({ request, move r => paint(request, r) }))
+}
+
+// ---- Those that are shown
+
+fn headers(request: u32, args: host.Reader) needs { host.linux.All, std.Unsafe } {
+    let r = args
+    let site = host.linux.picture.web.site_of(host.linux.plug.text(mut r))
+    let all: Vec<(str, str)> = []
+    let n = r.u32()
+    while n > 0 && r.at < r.end { let name = host.linux.plug.text(mut r); all.push((name, host.linux.plug.text(mut r))); n -= 1 }
+    if !site.is_empty() && host.linux.picture.web.set_headers(site, all) { host.linux.picture.image.site_changed(site) }
+    host.linux.loop.reply(request, 0, [])
+}
+fn clear(request: u32, args: host.Reader) needs { host.linux.All, std.Unsafe } {
+    let r = args
+    host.linux.picture.loading.trim()
+    if r.flag() { host.linux.picture.web.clear_disk() }
+    host.linux.loop.reply(request, 0, [])
+}
+fn bytes_for(request: u32, size: bool, args: host.Reader) needs { host.linux.All, std.Unsafe } {
+    let r = args
+    let (src, bytes) = host.linux.picture.loading.read_source(mut r)
+    if src.kind == 1 {
+        if host.linux.picture.loading.downloaded(src) is .Some(b) { have(Waiter { request, size }, b, 1.0); return }
+        let name = host.linux.picture.loading.bring(src)
+        STATE.get().waiting.edit({ mut w =>
+            let all = w.all.remove(name) ?? []
+            all.push(Waiter { request, size })
+            w.all.insert(name.clone(), move all)
+        })
+        return
+    }
+    let (got, scale, why) = host.linux.picture.loading.bytes_of(src, bytes[..], host.linux.env.density())
+    if got is .Some(b) { have(Waiter { request, size }, b, scale) } else { host.linux.loop.reply_text(request, 1, why) }
+}
+fn have(w: Waiter, move bytes: Vec<u8>, scale: f32) needs { host.linux.All, std.Unsafe } {
+    if !w.size { host.linux.loop.reply(w.request, 0, []); return }
+    let j = job(w.request, 3)
+    j.bytes = bytes
+    j.scale = scale
+    push(move j)
+}
+/// Whether a call waits for a download of this name.
+pub fn waits(name: str) -> bool needs { host.linux.All, std.Unsafe } { STATE.get().waiting.read({ w => w.all.contains_str(name) }) }
+/// A download is over; `why` when it failed.
+pub fn came(name: str, bytes: [u8], why: str) needs { host.linux.All, std.Unsafe } {
+    let all = STATE.get().waiting.edit({ mut w => w.all.remove(name) }) ?? []
+    for w in all { if bytes.is_empty() { host.linux.loop.reply_text(w.request, 1, why) } else { have(w, bytes.to_vec(), 1.0) } }
+}
+
+// ---- The bench
+
+fn job(request: u32, what: u32) -> Job { Job { request, what, path: "", bytes: [], w: 0, h: 0, format: 0, quality: 0.0, scale: 1.0, to: "", status: DONE, body: [] } }
+fn push(move j: Job) needs { host.linux.All, std.Unsafe } {
+    if STATE.get().bench == 0 {
+        let made = host.linux.picture.api.Pixbuf.g_thread_pool_new(gtk.Fn.v_uu({ box, _ => work(box) }), 0, 1, 0, 0)
+        STATE.edit({ mut s => s.bench = made })
+    }
+    STATE.edit({ mut s => s.lined += 1 })
+    let _ = host.linux.picture.api.Pixbuf.g_thread_pool_push(STATE.get().bench, host.win.code.kept.passed(j).raw(), 0)
+}
+fn work(box: u64) needs { host.linux.All, std.Unsafe } {
+    let j = host.win.code.kept.at<Job>(box).take()
+    let (status, body) = answer(j)
+    let done = job(j.request, j.what)
+    done.status = status
+    done.body = body
+    let _ = gtk.GLib.g_idle_add(gtk.Fn.i_u({ box => worked(box); 0 }), host.win.code.kept.passed(done).raw())
+}
+fn worked(box: u64) needs { host.linux.All, std.Unsafe } {
+    let j = host.win.code.kept.at<Job>(box).take()
+    STATE.edit({ mut s => s.lined -= 1 })
+    host.linux.loop.reply(j.request, j.status, j.body[..])
+}
+fn said(status: i32, words: str) -> (i32, Vec<u8>) { let b: [u8] = words; (status, b.to_vec()) }
+fn answer(j: Job) -> (i32, Vec<u8>) needs { host.linux.All, std.Unsafe } {
+    if j.what == 2 {
+        let p = host.win.picture.pixels.Pixels { w: j.w.to_u64(), h: j.h.to_u64(), bits: j.bytes.clone() }
+        let file = host.linux.picture.decode.encoded(p, j.format == host.win.picture.shrink.JPEG, j.quality)
+        return if file.is_empty() { said(FAILED, host.win.picture.shrink.NOT_ENCODED) } else { (DONE, file) }
+    }
+    let bytes = j.bytes.clone()
+    if !j.path.is_empty() {
+        let (all, _) = host.linux.picture.files.read(j.path)
+        let .Some(b) = all else { return said(if host.linux.picture.files.is_there(j.path) { FAILED } else { 1 }, host.win.picture.shrink.NOT_READ) }
+        bytes = b
+    }
+    if j.what == 3 {
+        let s = host.linux.picture.decode.measure(bytes[..])
+        if s.w <= 0.0 { return said(1, host.win.picture.file.UNREADABLE) }
+        let b = std.bytes.Bytes.new()
+        b.push_u32_le(s.w.to_bits()); b.push_u32_le(s.h.to_bits()); b.push_u32_le(j.scale.to_bits())
+        return (DONE, std.bytes.Bytes.into_vec(b))
+    }
+    if bytes.len() > host.win.picture.shrink.MOST_BYTES { return said(FAILED, host.win.picture.shrink.too_large(bytes.len())) }
+    if bytes.is_empty() { return said(FAILED, host.win.picture.file.NO_BYTES) }
+    let .Some(head) = host.linux.picture.decode.head(bytes[..]) else { return said(FAILED, host.win.picture.file.NOT_READABLE) }
+    if j.what == 1 { return (DONE, host.win.picture.shrink.kind_answer(head.w, head.h, head.frames, head.moves, head.mime, head.extension)) }
+    let most = host.win.picture.shrink.most_pixels(head.lossy)
+    if head.w * head.h > most { return said(FAILED, host.win.picture.shrink.too_many_pixels(head.w, head.h, most)) }
+    let (w, h) = host.win.picture.fit.shrunk(head.w, head.h, host.win.picture.shrink.part(head.w, head.h, j.w.to_u64(), j.h.to_u64()))
+    let .Some(p) = host.linux.picture.decode.smaller(bytes[..], w, h) else { return said(FAILED, host.win.picture.file.CUT_SHORT) }
+    let format = host.win.picture.shrink.final_format(j.format, host.win.picture.pixels.opaque(p))
+    if format == host.win.picture.shrink.HEIC { return said(4, host.win.picture.shrink.NO_HEIC) }
+    let file = host.linux.picture.decode.encoded(p, format == host.win.picture.shrink.JPEG, host.win.picture.shrink.quality_of(j.quality))
+    if file.is_empty() { return said(FAILED, host.win.picture.shrink.NOT_ENCODED) }
+    let writes = !j.to.is_empty()
+    if writes && !host.linux.picture.files.write(j.to, file[..]) { return said(FAILED, host.win.picture.shrink.NOT_WRITTEN) }
+    (DONE, host.win.picture.shrink.shrunk_answer(p.w, p.h, format, file[..], writes))
+}
+
+// ---- Those that are not shown
+
+/// The picture a call names, a file or bytes; false when the call is answered already.
+fn taken(mut j: Job, mut r: host.Reader) -> bool needs { host.linux.All, std.Unsafe } {
+    let is_file = r.flag()
+    if is_file {
+        let name = host.linux.plug.text(mut r)
+        j.path = host.linux.picture.files.whole(name)
+        if j.path.is_empty() { host.linux.loop.reply_text(j.request, DENIED, host.win.picture.shrink.outside(name)); return false }
+    } else { j.bytes = host.linux.plug.bytes(mut r) }
+    if STATE.get().lined >= host.win.picture.shrink.MOST_WAITING { host.linux.loop.reply_text(j.request, FAILED, host.win.picture.shrink.busy()); return false }
+    true
+}
+fn shrink(request: u32, args: host.Reader) needs { host.linux.All, std.Unsafe } {
+    let (r, j) = (args, job(request, 0))
+    if !taken(mut j, mut r) { return }
+    j.w = r.u32()
+    j.h = r.u32()
+    j.format = host.win.picture.shrink.format_of(r.u32())
+    j.quality = r.f32()
+    let to = host.linux.plug.text(mut r)
+    if !to.is_empty() {
+        j.to = host.linux.picture.files.whole(to)
+        if j.to.is_empty() { host.linux.loop.reply_text(request, DENIED, host.win.picture.shrink.outside(to)); return }
+    }
+    push(move j)
+}
+fn kind(request: u32, args: host.Reader) needs { host.linux.All, std.Unsafe } {
+    let (r, j) = (args, job(request, 1))
+    if taken(mut j, mut r) { push(move j) }
+}
+/// A canvas of so many points, drawn here and made a file on the bench.
+fn paint(request: u32, args: host.Reader) needs { host.linux.All, std.Unsafe } {
+    let r = args
+    let (w, h, scale, dark, jpeg, quality) = (r.f32(), r.f32(), r.f32(), r.flag(), r.flag(), r.f32())
+    if scale == 0.0 { scale = host.linux.env.density() }
+    let (across, down) = match host.win.picture.shrink.canvas_pixels(w, h, scale) {
+        .Ok(n) => n,
+        .Err(words) => { host.linux.loop.reply_text(request, FAILED, words); return }
+    }
+    if STATE.get().lined >= host.win.picture.shrink.MOST_DRAWN { host.linux.loop.reply_text(request, FAILED, host.win.picture.shrink.drawing_busy()); return }
+    let ops = host.linux.plug.bytes(mut r)
+    let s = host.linux.draw.api.Cairo.cairo_image_surface_create(host.linux.draw.api.ARGB32, across.to_i32(), down.to_i32())
+    let c = host.linux.draw.api.Cairo.cairo_create(s)
+    host.linux.draw.api.Cairo.cairo_scale(c, scale.to_f64(), scale.to_f64())
+    let tone = host.linux.draw.tone.Tone { dark, palette: host.linux.color.palette() }
+    host.linux.draw.canvas.draw(c, ops[..], scale, tone) { name, size, dots => host.linux.picture.shown.surface(0, name, size, dots) }
+    host.linux.draw.api.Cairo.cairo_destroy(c)
+    let t = host.linux.picture.decode.texture_of_surface(s)
+    let p = host.linux.picture.decode.pixels(t)
+    host.linux.draw.api.Glib.g_object_unref(t)
+    let j = job(request, 2)
+    j.w = across.to_u32()
+    j.h = down.to_u32()
+    j.format = if jpeg { host.win.picture.shrink.JPEG } else { host.win.picture.shrink.PNG }
+    j.quality = quality
+    j.bytes = p.bits.clone()
+    push(move j)
+}
