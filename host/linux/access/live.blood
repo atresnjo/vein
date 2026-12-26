@@ -1,0 +1,103 @@
+/// What a screen reader hears without asking (`announce`, and live regions, which tree.blood finds), where it is sent
+/// (`access-focus`), and what the desktop says of the user: the source `assist`.
+namespace host.linux.access.live
+
+struct All { watchers: host.win.access.Watchers = host.win.access.Watchers {}, said: Set<str> = Set.new(), going: u64 = 0 }
+@derive(Copy) struct Anchor { raw: u64 }
+const ALL: gtk.Fixed<Anchor> = gtk.fixed("linux.access.live.all")
+@inline fn with<R>(f: (mut All) -> R) -> R needs { host.linux.All, std.Unsafe } {
+    let a = ALL.get().raw
+    if a == 0 { a = std.hot.box_new(All {}); ALL.set(Anchor { raw: a }) }
+    let all: All = std.hot.box_take(a)
+    let r = f(mut all)
+    std.hot.box_put(a, move all)
+    r
+}
+@derive(Copy) struct Now { bus: u64, reads: bool }
+const NOW: gtk.Fixed<Now> = gtk.fixed("linux.access.live.now")
+
+pub fn load() needs { host.linux.All, std.Unsafe } {
+    host.linux.plug.on_call("announce", host.linux.Hooks.call({ _request, move r => announce(r) }))
+    host.linux.plug.on_call("access-focus", host.linux.Hooks.call({ _request, move r => go(r) }))
+    host.linux.plug.on_source("assist", host.linux.plug.Source {
+        start: host.linux.Hooks.source({ slot, move _r => watch(slot) })
+        gone: host.linux.Hooks.slot({ slot => with({ mut all => all.watchers.stop(slot) }) })
+    })
+}
+
+// ---- Read aloud
+
+fn announce(r: host.Reader) needs { host.linux.All, std.Unsafe } {
+    let q = r
+    let text = host.linux.plug.text(mut q)
+    let urgent = host.linux.plug.flag(mut q)
+    if !host.linux.access.tree.listening() || text.is_empty() { return }
+    with({ mut all => all.said.insert(text.clone()) })
+    say(text, urgent)
+    host.linux.access.tree.changed()
+}
+/// Has the screen reader read it: now, over what it reads, when it is urgent.
+pub fn say(text: str, urgent: bool) needs { host.linux.All, std.Unsafe } { gtk.Gtk.gtk_accessible_announce(host.linux.window.window(), gtk.z(text), if urgent { 2 } else { 1 }) }
+/// What was announced since this was asked last: a live region does not say it again.
+pub fn just_said() -> Set<str> needs { host.linux.All, std.Unsafe } { with({ mut all => std.mem.take(mut all.said) }) }
+
+/// `access-focus`: the screen reader goes to a node. GTK sends it only with the keyboard's focus; to a node that takes no keys it
+/// cannot go before GTK 4.18, so what the node is called is read.
+fn go(r: host.Reader) needs { host.linux.All, std.Unsafe } {
+    let q = r
+    let low = host.linux.plug.int(mut q).to_u64()
+    let tag = low | (host.linux.plug.int(mut q).to_u64() << 32)
+    with({ mut all => all.going = tag })
+    host.linux.plug.after_commit(host.linux.Hooks.slot({ _ => gone_to() }), 0)
+}
+fn gone_to() needs { host.linux.All, std.Unsafe } {
+    let tag = with({ mut all => all.going })
+    if host.linux.access.tree.tagged(tag) is .Some(slot) {
+        if host.linux.focus.focusable(slot) { host.linux.focus.set(slot) }
+        else if host.linux.access.tree.listening() { host.linux.access.tree.read_out(slot) }
+    }
+}
+
+// ---- The user's settings
+
+/// Asks whether a screen reader runs, and hears when one starts. After `gtk_init`.
+pub fn begin() needs { host.linux.All, std.Unsafe } {
+    let bus = gtk.GLib.g_bus_get_sync(2, .None, 0) // G_BUS_TYPE_SESSION
+    if bus is .None { return }
+    NOW.edit({ mut n => n.bus = gtk.raw(bus) })
+    let _ = gtk.GLib.g_dbus_connection_signal_subscribe(bus, gtk.z("org.a11y.Bus"), gtk.z("org.freedesktop.DBus.Properties"), gtk.z("PropertiesChanged"),
+        gtk.z("/org/a11y/bus"), 0, 0, gtk.Fn.v_uuuuuuu({ _c, _s, _p, _i, _n, _params, _d => listeners() }), 0, 0)
+    listeners()
+}
+fn listeners() needs { host.linux.All, std.Unsafe } {
+    let reads = status("ScreenReaderEnabled")
+    NOW.edit({ mut n => n.reads = reads })
+    if reads || status("IsEnabled") { host.linux.access.tree.listen() }
+    settings()
+}
+/// A property of `org.a11y.Status`. Nothing is started to answer it.
+fn status(name: str) -> bool needs { host.linux.All, std.Unsafe } {
+    let parts: [u64; 2] = [gtk.raw(gtk.GLib.g_variant_new_string(gtk.z("org.a11y.Status"))), gtk.raw(gtk.GLib.g_variant_new_string(gtk.z(name)))]
+    let args = gtk.GLib.g_variant_new_tuple(parts[..], 2)
+    let reply = gtk.GLib.g_dbus_connection_call_sync(gtk.at(NOW.get().bus), gtk.z("org.a11y.Bus"), gtk.z("/org/a11y/bus"), gtk.z("org.freedesktop.DBus.Properties"), gtk.z("Get"),
+        args, .None, 1, 500, .None, 0) // G_DBUS_CALL_FLAGS_NO_AUTO_START
+    if reply is .None { return false }
+    let outer = gtk.GLib.g_variant_get_child_value(reply, 0)
+    let v = gtk.GLib.g_variant_get_variant(outer)
+    let on = gtk.c_text(gtk.GLib.g_variant_get_type_string(v)) == "b" && gtk.GLib.g_variant_get_boolean(v) != 0
+    gtk.GLib.g_variant_unref(v)
+    gtk.GLib.g_variant_unref(outer)
+    gtk.GLib.g_variant_unref(reply)
+    on
+}
+
+fn watch(slot: u32) needs { host.linux.All, std.Unsafe } {
+    with({ mut all => all.watchers.watch(slot) })
+    host.linux.plug.after_commit(host.linux.Hooks.slot({ _ => settings() }), 0)
+}
+/// The desktop's settings may have changed: the app hears what they are now.
+pub fn settings() needs { host.linux.All, std.Unsafe } {
+    let percent = std.f32.round(host.linux.env.text_scale() * 100.0).to_u32()
+    let now = host.win.access.assist_bytes(NOW.get().reads, host.linux.env.reduce_motion(), host.linux.look.contrast(), percent)
+    for slot in with({ mut all => all.watchers.changed(now[..]) }) { host.linux.loop.emit(slot, host.win.access.ON_ASSIST, 0.0, now[..]) }
+}
