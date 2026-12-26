@@ -99,14 +99,15 @@ pub fn on(mut s: State, move msg: Msg, mut _c: vein.Cmds<Msg>) {
 
 `vein.conf` in the app's folder has its name, ID, version and window size. Two more are for what the system guards:
 
-- `USES` names the parts the app needs of those the system guards: `video`, `web`, `map`, `camera`, `microphone`, `photos`,
-  `location`, `speech`, `push`, `motion`, `alarms`. On the Mac and iOS the build warns of one the app seems to use but does not
-  name. Of the other parts of the host, such as controls of the system, editors and services, an app has those its code
-  uses, by itself.
+- `USES` names the parts the app needs: `video`, `web`, `map`, `camera`, `microphone`, `photos`, `location`, `speech`,
+  `push`, `motion`, `alarms`.
 - `PLIST` is XML for `Info.plist`, such as the text the system shows when it asks for the camera. Windows takes the types of
   files the app opens from its `CFBundleDocumentTypes`.
 
 `apps/gallery/vein.conf` uses both.
+
+On the Mac and iOS the build warns of a part for `USES` that the app seems to use but does not name. Of the other parts of the
+host, such as controls of the system, editors and services, an app has those its code uses, by itself.
 
 ## Tests and checks
 
