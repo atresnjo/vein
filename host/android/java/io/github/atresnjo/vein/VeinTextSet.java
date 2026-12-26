@@ -90,10 +90,12 @@ final class VeinTextSet {
     static int pick(int light, int dark, boolean isDark) { return isDark ? dark : light; }
 
     /** The size in pixels of text of `size` points, 0 being the body's, which follows the user's font scale. */
-    static float px(float size, Type y, Look l) {
+    static float px(float size, Type y, Look l) { return (size > 0 ? size : BODY) * grown(size, y, l) * l.density; }
+    /** How much larger a text is drawn: by the app's scale, or for text in the body's size that the app did not scale,
+     *  by the user's font scale. Runs of a set size among its words grow as much, so that they keep their sizes to it. */
+    static float grown(float size, Type y, Look l) {
         float scale = y == null ? 1 : y.scale;
-        if (size > 0) return size * scale * l.density;
-        return BODY * (scale != 1 ? scale : l.textScale) * l.density;
+        return size > 0 || scale != 1 ? scale : l.textScale;
     }
 
     // ---- UTF-8 to the string Java has, with where each byte went
@@ -397,7 +399,7 @@ final class VeinTextSet {
     private static void runs(Words w, In r, Decoded d, Type y, Look l, int slot) {
         int[] g = new int[2];
         int x = Spanned.SPAN_EXCLUSIVE_EXCLUSIVE;
-        float scale = y.scale, dp = l.density;
+        float scale = y.scale, dp = l.density, grows = grown(l.size, y, l);
         Paint.FontMetricsInt base = w.paint.getFontMetricsInt();
         Rect xb = new Rect();
         w.paint.getTextBounds("x", 0, 1, xb);
@@ -439,9 +441,9 @@ final class VeinTextSet {
                 int allFlags = own | y.flags;
                 String fams = named ? family : (allFlags & T_MONO) != 0 ? "" : y.family;
                 android.graphics.Typeface face = VeinTextFonts.face(fams, weight != 0 ? weight : l.weight, (allFlags & T_ITALIC) != 0, (allFlags & T_MONO) != 0 || l.mono && !named);
-                w.text.setSpan(new Face(face, rsize > 0 ? rsize * scale * dp : 0, spacing != 0 ? spacing * scale * dp : Float.NaN, features(allFlags)), g[0], g[1], x);
+                w.text.setSpan(new Face(face, rsize > 0 ? rsize * grows * dp : 0, spacing != 0 ? spacing * grows * dp : Float.NaN, features(allFlags)), g[0], g[1], x);
             } else if (spacing != 0) {
-                w.text.setSpan(new Face(null, 0, spacing * scale * dp, null), g[0], g[1], x);
+                w.text.setSpan(new Face(null, 0, spacing * grows * dp, null), g[0], g[1], x);
             }
             if (fgL != 0 || fgD != 0) w.text.setSpan(new Ink(fgL, fgD, l.dark), g[0], g[1], x);
             if (bgL != 0 || bgD != 0) { w.text.setSpan(new Box(bgL, bgD, radius * dp), g[0], g[1], x); w.boxed = true; }
@@ -451,12 +453,12 @@ final class VeinTextSet {
                 TextPaint tp = new TextPaint(w.paint);
                 for (Face f : w.text.getSpans(g[0], g[1], Face.class)) f.updateMeasureState(tp);
                 Paint.FontMetricsInt fm = tp.getFontMetricsInt();
-                w.text.setSpan(new Rise(Math.round(rise * scale * dp), fm.ascent, fm.descent), g[0], g[1], x);
+                w.text.setSpan(new Rise(Math.round(rise * grows * dp), fm.ascent, fm.descent), g[0], g[1], x);
             }
             if (pic != null) {
-                float rs = rsize > 0 ? rsize * scale * dp : size;
-                int high = ph > 0 ? Math.round(ph * scale * dp) : Math.round(rs);
-                int wide = pw > 0 ? Math.round(pw * scale * dp) : VeinTextPictures.wideFor(pic, high);
+                float rs = rsize > 0 ? rsize * grows * dp : size;
+                int high = ph > 0 ? Math.round(ph * grows * dp) : Math.round(rs);
+                int wide = pw > 0 ? Math.round(pw * grows * dp) : VeinTextPictures.wideFor(pic, high);
                 w.text.setSpan(new Picture(pic, wide, high, Math.round((rs * 0.7f - high) / 2f)), g[0], g[1], x);
             }
             if (!link.isEmpty()) { w.text.setSpan(new Link(link), g[0], g[1], x); w.linked = true; }
