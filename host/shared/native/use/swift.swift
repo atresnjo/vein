@@ -44,7 +44,6 @@ private typealias Hosting = UIHostingController<Shown>
 @objc(VeinSwiftView) private final class VeinSwiftView: Plain {
     private let said = Said()
     private var hosting: Hosting?
-    private static var rulers: [String: (said: Said, hosting: Hosting)] = [:]
 
     private static func hosting(_ said: Said) -> Hosting {
         let c = Hosting(rootView: Shown(said: said))
@@ -86,10 +85,11 @@ private typealias Hosting = UIHostingController<Shown>
     /// How large it is when its style leaves that open, at most `width` wide. One that takes any height gets 300.
     @objc(swiftFit:text:width:) static func fit(_ name: String, text: String, width: Double) -> CGSize {
         _ = Vein.filled
-        let ruler = rulers[name] ?? { let s = Said(); s.name = name; return (s, hosting(s)) }()
-        rulers[name] = ruler
-        if ruler.said.text != text { ruler.said.text = text }
-        let s = ruler.hosting.sizeThatFits(in: CGSize(width: width, height: .greatestFiniteMagnitude))
+        // A copy that is gone right after: one kept would still measure the text before, and would run `onAppear` as if it was shown.
+        let said = Said()
+        said.name = name
+        said.text = text
+        let s = hosting(said).sizeThatFits(in: CGSize(width: width, height: .greatestFiniteMagnitude))
         return CGSize(width: min(s.width, width), height: s.height < 100_000 ? s.height : 300)
     }
     /// `done` gets the answer and nil, or what went wrong.
