@@ -71,7 +71,7 @@ run_linux() {
 }
 script_linux() {
   build_linux >/dev/null; linux_place
-  VEIN_SCRIPT=$script exec $within $desk "$bundle/$NAME"
+  VEIN_SCRIPT=$script VEIN_HAND="tools/linux/act $kind" exec $within $desk "$bundle/$NAME"
 }
 # The tests, on Linux itself.
 test_linux() {

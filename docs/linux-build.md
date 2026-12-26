@@ -10,6 +10,7 @@ bin/vein run gallery --linux            # builds it and opens it: on this Linux'
 bin/vein script gallery my.script --linux
 bin/vein host --linux                   # checks the host's Blood
 bin/vein test --linux                   # the tests, on Linux
+bin/vein check gallery --linux          # every page of the Gallery, on Wayland, X11 and right to left
 bin/vein package gallery --linux        # a .deb and a .tar.gz
 bin/vein doctor gallery --linux         # is all there that this needs?
 ```
@@ -28,7 +29,7 @@ tools/linux/box --arm64 sysroot         # the system's headers and libraries, to
 tools/linux/box --x64 sysroot
 ```
 
-- `--mount` names the folder your checkouts are in; only that is seen inside. Any Docker or Podman that runs already does as well, and is taken first.
+- `--mount` names the folder your checkouts are in; only that is seen inside. Any Docker or Podman does as well, and is taken when there is no machine `vein`.
 - `--activate=false` leaves your own Docker as it is. The tools find the machine `vein` by themselves; for `docker` commands of your own set
   `DOCKER_CONTEXT=colima-vein`.
 - x64 runs under Apple's Rosetta there. `softwareupdate --install-rosetta` installs it where it is missing.
@@ -82,6 +83,16 @@ what a desktop has: a D-Bus of its own, settings, the portals, an open keyring (
 nobody, and a sound server without a loudspeaker. There is no graphics card: OpenGL and Vulkan are drawn by the processor (Mesa).
 
 What goes wrong at the start is in `$XDG_RUNTIME_DIR/vein-wayland/log`, or `vein-x11`.
+
+## Checking an app
+
+`bin/vein check APP --linux` opens every page that `apps/APP/checks` names, does its steps, and compares what the app shows, on Wayland, on X11 and right to
+left: about two minutes. It fails with the pages and steps where the app crashed, hung, complained or lacks a text, and with all that is `not on Linux yet`.
+
+The steps are a script (`VEIN_SCRIPT`), which the app carries out itself (`host/linux/script.blood`); `bin/vein script APP FILE --linux` runs one of yours.
+Taps on named controls go straight into the app, as on the other systems. Nothing else is pretended: keys, clicks, pulls and pictures come from
+`tools/linux/act` over the display server, and `ax FILE` writes the accessibility tree as a screen reader gets it, over AT-SPI. `act tree FILE` does the
+same by hand.
 
 ## Blood for Linux
 
