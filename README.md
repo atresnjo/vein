@@ -19,7 +19,8 @@ What is alike:
 What differs:
 
 - An app is pure Blood, compiled to machine code. No JavaScript engine runs it, and there is no bridge to one.
-- The host, the part that talks to UIKit and AppKit, is Blood too. There is no Objective-C or Swift in it.
+- The host, the part that talks to UIKit and AppKit, is Blood too. There is no Objective-C in it, and Swift only in one small
+  file for [alarms](docs/alarms.md), which only an app that uses them builds.
 - It runs on iPhone, Mac and Windows 11, not on Android. The [Windows part](docs/windows.md) is new: it has run in a virtual
   machine, and on no real PC yet. There Vein draws the controls itself, after those of Windows 11. The host is
   Blood too, but for the file that reports a crash.
@@ -100,7 +101,7 @@ pub fn on(mut s: State, move msg: Msg, mut _c: vein.Cmds<Msg>) {
 `vein.conf` in the app's folder has its name, ID, version and window size. Two more are for what the system guards:
 
 - `USES` names the parts the app needs: `video`, `web`, `map`, `camera`, `microphone`, `photos`, `location`, `speech`,
-  `push`, `motion`.
+  `push`, `motion`, `alarms`.
 - `PLIST` is XML for `Info.plist`, such as the text the system shows when it asks for the camera. Windows takes the types of
   files the app opens from its `CFBundleDocumentTypes`.
 
