@@ -257,10 +257,16 @@ final class VeinGesture implements View.OnTouchListener {
     }
     /** A text whose link was pressed: the text has the finger (A1's `VeinText`). */
     private static View linked;
+    /** A box or a scroll view hears its touches here, those a view inside it takes too: its touch listener would
+     *  hear only those that nothing inside takes. */
+    static void dispatching(ViewGroup g, MotionEvent e) {
+        java.util.function.Consumer<MotionEvent> other = besides(g);
+        if (other != null) other.accept(e);
+    }
     @Override public boolean onTouch(View v, MotionEvent e) {
         java.util.function.Consumer<MotionEvent> other = besides(v);
         if (other == null) return ours(v) ? mine(v, e) : false;
-        other.accept(e);
+        if (!(v instanceof ViewGroup)) other.accept(e);
         if (!ours(v)) { v.onTouchEvent(e); return true; }
         // What has nothing for this still hears the whole touch, for the other: the view does with it what it would.
         if (mine(v, e)) return true;

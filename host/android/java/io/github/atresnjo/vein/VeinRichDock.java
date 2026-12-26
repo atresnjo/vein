@@ -83,9 +83,9 @@ final class VeinRichDock {
         private void begin() {
             if (!live || held || last == null) return;
             held = true;
-            // The list around it no longer scrolls with this finger.
-            ViewParent p = v.getParent();
-            if (p != null) p.requestDisallowInterceptTouchEvent(true);
+            // Neither the list of tabs nor what is around it scrolls with this finger any more.
+            if (v instanceof android.view.ViewGroup) ((android.view.ViewGroup) v).requestDisallowInterceptTouchEvent(true);
+            else if (v.getParent() != null) v.getParent().requestDisallowInterceptTouchEvent(true);
             // A mouse begins as it presses, and its click still chooses the tab.
             if (!pointer) { untapUnder(); v.performHapticFeedback(android.view.HapticFeedbackConstants.LONG_PRESS); }
             tell(1, last);
