@@ -19,7 +19,108 @@ pub fn fill(table: u64) needs { host.linux.All, std.Unsafe } {
 /// No attributes: two lists that end at once.
 fn none(names: u64, values: u64) needs { host.linux.All, std.Unsafe } { gtk.put_u64(names, gtk.GLib.g_malloc0(8)); gtk.put_u64(values, gtk.GLib.g_malloc0(8)) }
 
-fn text_of(w: u64) -> Vec<u8> needs { host.linux.All, std.Unsafe } { let s = host.linux.text.reads.words(host.linux.view.slot_of(gtk.at(w))); let b: [u8] = s; b.to_vec() }
+// ---- A view that draws its own text
+
+/// `text` in bytes, and the places in it, too: where a selection began, and the caret.
+struct Reading { text: Vec<u8> = [], anchor: u32 = 0, caret: u32 = 0, locked: bool = false }
+struct All {
+    /// What such a view said last, by slot, and what is answered while GTK tells of what is no longer there.
+    told: Map<u32, Reading> = Map.new()
+    given: Option<Reading> = .None, before: Option<Reading> = .None
+}
+@derive(Copy) struct Anchor { raw: u64 }
+const ALL: gtk.Fixed<Anchor> = gtk.fixed("linux.access.words.all")
+/// Nothing in `f` may call GTK.
+@inline fn with<R>(f: (mut All) -> R) -> R needs { host.linux.All, std.Unsafe } {
+    let a = ALL.get().raw
+    if a == 0 { a = std.hot.box_new(All {}); ALL.set(Anchor { raw: a }) }
+    let all: All = std.hot.box_take(a)
+    let r = f(mut all)
+    std.hot.box_put(a, move all)
+    r
+}
+@derive(Copy) struct Reader { code: u64, role: i32 }
+const READERS: gtk.Table<Reader> = gtk.table("linux.access.readers")
+/// `GTK_ACCESSIBLE_ROLE_TERMINAL`.
+pub const ROLE_TERMINAL: i32 = 84
+
+/// `code`, a `Hooks.slot`, answers with `read` what the slot's view shows, whenever somebody reads it and after each batch: for a view
+/// made by `view.make_text` that draws a text of its own. `role` is `shape.ROLE_FIELD` or `ROLE_TERMINAL`.
+pub fn reads(slot: u32, role: i32, code: u64) needs { host.linux.All, std.Unsafe } { READERS.edit(slot.to_u64(), { mut r => r.code = code; r.role = role }) }
+/// The text, in UTF-8. The places are bytes in it. `locked`: it cannot be changed.
+pub fn read(move text: Vec<u8>, anchor: u32, caret: u32, locked: bool) needs { host.linux.All, std.Unsafe } { with({ mut all => all.given = .Some(Reading { text: move text, anchor, caret, locked }) }) }
+/// The same for a text in UTF-16.
+pub fn read_units(text: [u16], anchor: u32, caret: u32, locked: bool) needs { host.linux.All, std.Unsafe } {
+    let out: Vec<u8> = []
+    let (a, c) = (0u64, 0u64)
+    for i in 0..text.len() {
+        if i == anchor.to_u64() { a = out.len() }
+        if i == caret.to_u64() { c = out.len() }
+        let u = text[i].to_u32()
+        if u & 0xFC00 == 0xDC00 { continue }
+        let n = if u & 0xFC00 == 0xD800 { if i + 1 < text.len() { 0x10000 + ((u & 0x3FF) << 10) + (text[i + 1].to_u32() & 0x3FF) } else { 0xFFFDu32 } } else { u }
+        if n < 0x80 { out.push(n.to_u8()) }
+        else if n < 0x800 { out.push((0xC0 | (n >> 6)).to_u8()); out.push((0x80 | (n & 63)).to_u8()) }
+        else if n < 0x10000 { out.push((0xE0 | (n >> 12)).to_u8()); out.push((0x80 | ((n >> 6) & 63)).to_u8()); out.push((0x80 | (n & 63)).to_u8()) }
+        else { out.push((0xF0 | (n >> 18)).to_u8()); out.push((0x80 | ((n >> 12) & 63)).to_u8()); out.push((0x80 | ((n >> 6) & 63)).to_u8()); out.push((0x80 | (n & 63)).to_u8()) }
+    }
+    if anchor.to_u64() >= text.len() { a = out.len() }
+    if caret.to_u64() >= text.len() { c = out.len() }
+    read(move out, a.to_u32(), c.to_u32(), locked)
+}
+/// The role such a view has, 0 for any other.
+pub fn role(slot: u32) -> i32 needs { host.linux.All, std.Unsafe } { let r = READERS.at(slot.to_u64()); if r.code == 0 { 0 } else { r.role } }
+pub fn gone(slot: u32) needs { host.linux.All, std.Unsafe } { READERS.clear(slot.to_u64()); with({ mut all => let _ = all.told.remove(slot + 0) }) }
+
+fn ask(slot: u32) -> Reading needs { host.linux.All, std.Unsafe } {
+    with({ mut all => all.given = .None })
+    host.linux.Run.slot(READERS.at(slot.to_u64()).code, slot)
+    with({ mut all => match std.mem.take(mut all.given) { .Some(r) => r, .None => Reading {} } })
+}
+fn reading(slot: u32) -> Reading needs { host.linux.All, std.Unsafe } {
+    if with({ mut all => match all.before { .Some(_) => true, .None => false } }) { return with({ mut all => match all.before { .Some(b) => copy(b), .None => Reading {} } }) }
+    if role(slot) != 0 { return ask(slot) }
+    let s = host.linux.text.reads.words(slot)
+    let b: [u8] = s
+    let (from, to) = host.linux.text.reads.selection(slot)
+    Reading { text: b.to_vec(), anchor: from, caret: to, locked: true }
+}
+fn copy(r: Reading) -> Reading { let b: [u8] = r.text; Reading { text: b.to_vec(), anchor: r.anchor, caret: r.caret, locked: r.locked } }
+
+/// After a batch: tells what of the slot's own text came, went or was selected since. Whether it cannot be changed.
+pub fn changed(slot: u32, w: Option<gtk.Obj>) -> bool needs { host.linux.All, std.Unsafe } {
+    let is = ask(slot)
+    let locked = is.locked
+    let was = with({ mut all => all.told.remove(slot + 0) })
+    with({ mut all => all.told.insert(slot + 0, copy(is)) })
+    let .Some(old) = was else { return locked }
+    let (from, to, new_to) = differs(old.text[..], is.text[..])
+    let (moved, selected) = (old.caret != is.caret, (old.anchor != old.caret || is.anchor != is.caret) && (old.anchor != is.anchor || old.caret != is.caret))
+    if to > from {
+        let (a, b) = (chars(old.text[..], from), chars(old.text[..], to))
+        with({ mut all => all.before = .Some(move old) })
+        gtk.Gtk.gtk_accessible_text_update_contents(w, 1, a, b) // GTK_ACCESSIBLE_TEXT_CONTENT_CHANGE_REMOVE
+        with({ mut all => all.before = .None })
+    }
+    if new_to > from { gtk.Gtk.gtk_accessible_text_update_contents(w, 0, chars(is.text[..], from), chars(is.text[..], new_to)) }
+    if moved { gtk.Gtk.gtk_accessible_text_update_caret_position(w) }
+    if selected { gtk.Gtk.gtk_accessible_text_update_selection_bound(w) }
+    locked
+}
+/// Where two texts begin to differ, and where that ends in the first and in the second: between characters.
+fn differs(a: [u8], b: [u8]) -> (u64, u64, u64) {
+    let from: u64 = 0
+    while from < a.len() && from < b.len() && a[from] == b[from] { from += 1 }
+    let same: u64 = 0
+    while same < a.len() - from && same < b.len() - from && a[a.len() - 1 - same] == b[b.len() - 1 - same] { same += 1 }
+    while from > 0 && ((from < a.len() && a[from] & 0xC0 == 0x80) || (from < b.len() && b[from] & 0xC0 == 0x80)) { from -= 1 }
+    while same > 0 && (a[a.len() - same] & 0xC0 == 0x80 || b[b.len() - same] & 0xC0 == 0x80) { same -= 1 }
+    (from, a.len() - same, b.len() - same)
+}
+
+// ---- What GTK asks
+
+fn text_of(w: u64) -> Vec<u8> needs { host.linux.All, std.Unsafe } { reading(host.linux.view.slot_of(gtk.at(w))).text }
 
 /// The byte where character `n` begins, the end when there are fewer.
 fn byte_at(b: [u8], n: u32) -> u64 {
@@ -37,16 +138,18 @@ fn piece(b: [u8], from: u64, to: u64) -> u64 needs { host.linux.All, std.Unsafe 
 }
 fn part(w: u64, from: u32, to: u32) -> u64 needs { host.linux.All, std.Unsafe } { let b = text_of(w); piece(b[..], byte_at(b[..], from), byte_at(b[..], to)) }
 
-/// The character, word, sentence, line or paragraph at a place (`GtkAccessibleTextGranularity`, 0 to 4). A text node's lines
-/// are its paragraphs here.
+/// The character, word, sentence, line or paragraph at a place (`GtkAccessibleTextGranularity`, 0 to 4).
 fn around(w: u64, at: u32, by: u32, from: u64, to: u64) -> u64 needs { host.linux.All, std.Unsafe } {
     let b = text_of(w)
-    let (x, y) = bounds(b[..], byte_at(b[..], at), by)
+    let place = byte_at(b[..], at)
+    let (x, y) = if by == 3 && role(host.linux.view.slot_of(gtk.at(w))) == 0 { line(host.linux.view.slot_of(gtk.at(w)), place) } else { bounds(b[..], place, by) }
     gtk.put_u32(from, chars(b[..], x))
     gtk.put_u32(to, chars(b[..], y))
     piece(b[..], x, y)
 }
-/// Whether a line ends at `i`, or a sentence, at the blank after its full stop.
+/// The lines of a text node are those it is set in, of any other text those that end with a break.
+fn line(slot: u32, at: u64) -> (u64, u64) needs { host.linux.All, std.Unsafe } { let (from, to) = host.linux.text.reads.line(slot, at.to_u32()); (from.to_u64(), to.to_u64()) }
+/// Whether a paragraph ends at `i`, or a sentence, at the blank after its full stop.
 fn ends(b: [u8], i: u64, sentence: bool) -> bool { b[i] == 10 || (sentence && blank(b[i]) && i > 0 && (b[i - 1] == 46 || b[i - 1] == 33 || b[i - 1] == 63)) }
 fn blank(c: u8) -> bool { c == 32 || c == 9 || c == 10 || c == 13 }
 fn bounds(b: [u8], at: u64, by: u32) -> (u64, u64) {
@@ -71,22 +174,17 @@ fn bounds(b: [u8], at: u64, by: u32) -> (u64, u64) {
     (x, std.num.min(y + 1, n))
 }
 
-fn caret(w: u64) -> u32 needs { host.linux.All, std.Unsafe } {
-    let b = text_of(w)
-    let (_, to) = host.linux.text.reads.selection(host.linux.view.slot_of(gtk.at(w)))
-    chars(b[..], to.to_u64())
-}
+fn caret(w: u64) -> u32 needs { host.linux.All, std.Unsafe } { let r = reading(host.linux.view.slot_of(gtk.at(w))); chars(r.text[..], r.caret.to_u64()) }
 /// One range of two `gsize`: where it begins and how long it is.
 fn selection(w: u64, n: u64, ranges: u64) -> i32 needs { host.linux.All, std.Unsafe } {
-    let b = text_of(w)
-    let (from, to) = host.linux.text.reads.selection(host.linux.view.slot_of(gtk.at(w)))
+    let is = reading(host.linux.view.slot_of(gtk.at(w)))
     gtk.put_u64(n, 0)
     gtk.put_u64(ranges, 0)
-    if to <= from { return 0 }
+    if is.anchor == is.caret { return 0 }
+    let (a, b) = (chars(is.text[..], is.anchor.to_u64()), chars(is.text[..], is.caret.to_u64()))
     let r = gtk.GLib.g_malloc0(16)
-    let first = chars(b[..], from.to_u64())
-    gtk.put_u64(r, first.to_u64())
-    gtk.put_u64(r + 8, (chars(b[..], to.to_u64()) - first).to_u64())
+    gtk.put_u64(r, std.num.min(a, b).to_u64())
+    gtk.put_u64(r + 8, (std.num.max(a, b) - std.num.min(a, b)).to_u64())
     gtk.put_u64(n, 1)
     gtk.put_u64(ranges, r)
     1
@@ -100,4 +198,17 @@ test "a word goes with the blanks after it, a sentence with its full stop" {
     assert bounds(b, 1, 2) == (0, 9)
     assert bounds(b, 16, 3) == (15, 19)
     assert bounds(b, 19, 0) == (19, 19)
+}
+
+test "what a text lost and got is found between characters" {
+    let a: [u8] = "one two"
+    let b: [u8] = "one more two"
+    assert differs(a, b) == (4, 4, 9)
+    assert differs(b, a) == (4, 9, 4)
+    let c: [u8] = "né"
+    let d: [u8] = "nè"
+    assert differs(c, d) == (1, 3, 3)
+    let e: [u8] = "aa"
+    let f: [u8] = "aaa"
+    assert differs(e, f) == (2, 2, 3)
 }
