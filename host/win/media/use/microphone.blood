@@ -1,0 +1,265 @@
+/// Recording the microphone into an M4A file: `recorder` of native/media.blood, and `allow.microphone`.
+namespace host.win.media.use.microphone
+
+/// The bytes of AAC a second for a `quality`: 0 low, 1 medium, 2 high.
+pub fn rate(quality: u32) -> u32 { if quality == 0 { 12000 } else if quality == 2 { 24000 } else { 16000 } }
+
+/// How loud it is: the mean power since it was told last, as an amplitude from 0 to 1.
+pub struct Level { priv sum: f64 = 0.0, priv count: u64 = 0, priv told: i64 = 0 }
+
+/// Takes 16-bit samples in, of all channels alike.
+pub fn Level.hear(mut l: Level, samples: [u8]) {
+    l.sum += power(samples).to_f64()
+    l.count += samples.len() / 2
+}
+/// The squares of the samples together: whole numbers, which no buffer is long enough to overflow.
+@overflow(wrap) priv fn power(samples: [u8]) -> u64 {
+    let sum: u64 = 0
+    for i in 0..samples.len() / 2 {
+        let one = std.bytes.load_i16_le(samples, i * 2).to_i64()
+        sum += (one * one).to_u64()
+    }
+    sum
+}
+
+/// The level at `at`, when `every` milliseconds went by since the last one. Times are in units of 100 nanoseconds; an
+/// `every` of 0 is never.
+@overflow(wrap) pub fn Level.due(mut l: Level, at: i64, every: u32) -> Option<f32> {
+    if every == 0 || l.count == 0 || at - l.told < every.to_i64() * 10000 { return .None }
+    let level = (l.sum / l.count.to_f64()).sqrt() / 32768.0
+    l = Level { told: at }
+    .Some(std.f64.min(1.0, level).to_f32())
+}
+
+// ---- One recording, on a thread of its own
+
+/// What a recording is told when it begins. `stop` and `ended` are events: to end it, and that its file is whole.
+@derive(Copy, win.Held) struct Take { view: host.Ref, path: win.Text, quality: u32, every: u32, stop: win.HANDLE, ended: win.HANDLE }
+const TAKE: win.Kind<Take> = win.kind("host.win.media.use.microphone.take")
+/// `before` may be finishing the same file.
+@derive(Copy, win.Held) struct Begin { take: win.Strong<win.IUnknown>, before: win.Strong<win.IUnknown> }
+
+/// All that are not known to have ended, for the end of the app.
+const TAKES: win.Fixed<win.List<win.Strong<win.IUnknown>>> = win.fixed("host.win.media.use.microphone.takes")
+
+const STREAM: u32 = win.MF_SOURCE_READER_FIRST_AUDIO_STREAM
+fn no_attributes() -> win.IMFAttributes { win.IMFAttributes { raw: 0 } }
+
+fn is_set(event: win.HANDLE) -> bool needs { host.win.All, std.Unsafe } { win.WaitForSingleObject(event, 0) == win.WAIT_OBJECT_0 }
+fn closed(take: win.IUnknown) needs { host.win.All, std.Unsafe } {
+    let t = TAKE.state(take)
+    let _ = win.CloseHandle(t.stop)
+    let _ = win.CloseHandle(t.ended)
+}
+fn broke(t: Take, what: str, code: i32) needs { host.win.All, std.Unsafe } { failed(t, "$what: ${host.win.media.media.said(code)}") }
+fn failed(t: Take, why: str) needs { host.win.All, std.Unsafe } { host.win.media.media.tell(t.view, host.win.media.media.ON_MEDIA_FAIL, 0.0, host.of(why)) }
+
+fn begun(at: u64) -> u32 needs { host.win.All, std.Unsafe } {
+    let box: win.Own<win.IUnknown> = win.owned(at)
+    defer box.release()
+    let b = win.unboxed<Begin>(box.it())
+    if !b.before.empty() { let _ = win.WaitForSingleObject(TAKE.state(b.before.get()).ended, win.INFINITE) }
+    let t = TAKE.state(b.take.get())
+    let hr = win.CoInitializeEx(0, win.COINIT_MULTITHREADED)
+    if !is_set(t.stop) { run(t) }
+    if hr >= 0 { win.CoUninitialize() }
+    let _ = win.SetEvent(t.ended)
+    0
+}
+fn run(t: Take) needs { host.win.All, std.Unsafe } {
+    let source = win.none<win.IMFMediaSource>()
+    defer source.release()
+    device(mut source) catch { win.Failed { code } => { broke(t, "there is no microphone", code); return } }
+    record(t, source.it())
+    let _ = source.it().Shutdown()
+}
+/// Windows' own microphone.
+fn device(mut source: win.Own<win.IMFMediaSource>) needs { host.win.All, std.Unsafe } fails { win.Failed } {
+    let which = win.none<win.IMFAttributes>()
+    defer which.release()
+    win.check(win.MFCreateAttributes(mut which, 2))?
+    let _ = which.it().SetGUID(win.MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE, win.MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_AUDCAP_GUID)
+    let _ = which.it().SetUINT32(win.MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_AUDCAP_ROLE, win.eConsole)
+    win.check(win.MFCreateDeviceSource(which.it(), mut source))?
+}
+fn open_reader(source: win.IMFMediaSource, mut reader: win.Own<win.IMFSourceReader>, mut got: win.Own<win.IMFMediaType>) needs { host.win.All, std.Unsafe } fails { win.Failed } {
+    win.check(win.MFCreateSourceReaderFromMediaSource(source, no_attributes(), mut reader))?
+    // 16-bit samples: one channel at 44.1 kHz, or as the microphone has them when they cannot be made so here.
+    if ask(reader.it(), true)? < 0 { win.check(ask(reader.it(), false)?)? }
+    win.check(reader.it().GetCurrentMediaType(STREAM, mut got))?
+}
+/// What the reader says to samples like that.
+fn ask(reader: win.IMFSourceReader, plain: bool) -> i32 needs { host.win.All, std.Unsafe } fails { win.Failed } {
+    let pcm = win.none<win.IMFMediaType>()
+    defer pcm.release()
+    win.check(win.MFCreateMediaType(mut pcm))?
+    let p = pcm.it()
+    let _ = p.SetGUID(win.MF_MT_MAJOR_TYPE, win.MFMediaType_Audio)
+    let _ = p.SetGUID(win.MF_MT_SUBTYPE, win.MFAudioFormat_PCM)
+    let _ = p.SetUINT32(win.MF_MT_AUDIO_BITS_PER_SAMPLE, 16)
+    if plain {
+        let _ = p.SetUINT32(win.MF_MT_AUDIO_SAMPLES_PER_SECOND, 44100)
+        let _ = p.SetUINT32(win.MF_MT_AUDIO_NUM_CHANNELS, 1)
+        let _ = p.SetUINT32(win.MF_MT_AUDIO_BLOCK_ALIGNMENT, 2)
+        let _ = p.SetUINT32(win.MF_MT_AUDIO_AVG_BYTES_PER_SECOND, 88200)
+    }
+    reader.SetCurrentMediaType(STREAM, 0, p)
+}
+fn open_writer(t: Take, from: win.IMFMediaType, mut writer: win.Own<win.IMFSinkWriter>) -> u32 needs { host.win.All, std.Unsafe } fails { win.Failed } {
+    let how = win.none<win.IMFAttributes>()
+    defer how.release()
+    win.check(win.MFCreateAttributes(mut how, 1))?
+    let _ = how.it().SetGUID(win.MF_TRANSCODE_CONTAINERTYPE, win.MFTranscodeContainerType_MPEG4)
+    let aac = win.none<win.IMFMediaType>()
+    defer aac.release()
+    win.check(win.MFCreateMediaType(mut aac))?
+    let a = aac.it()
+    let _ = a.SetGUID(win.MF_MT_MAJOR_TYPE, win.MFMediaType_Audio)
+    let _ = a.SetGUID(win.MF_MT_SUBTYPE, win.MFAudioFormat_AAC)
+    let _ = a.SetUINT32(win.MF_MT_AUDIO_BITS_PER_SAMPLE, 16)
+    let _ = a.SetUINT32(win.MF_MT_AUDIO_SAMPLES_PER_SECOND, 44100)
+    let _ = a.SetUINT32(win.MF_MT_AUDIO_NUM_CHANNELS, 1)
+    let _ = a.SetUINT32(win.MF_MT_AUDIO_AVG_BYTES_PER_SECOND, rate(t.quality))
+    win.check(win.MFCreateSinkWriterFromURL(win.w(t.path.get()), win.IMFByteStream { raw: 0 }, how.it(), mut writer))?
+    let out = 0u32
+    win.check(writer.it().AddStream(a, mut out))?
+    win.check(writer.it().SetInputMediaType(out, from, no_attributes()))?
+    win.check(writer.it().BeginWriting())?
+    out
+}
+fn record(t: Take, source: win.IMFMediaSource) needs { host.win.All, std.Unsafe } {
+    let reader = win.none<win.IMFSourceReader>()
+    defer reader.release()
+    let got = win.none<win.IMFMediaType>()
+    defer got.release()
+    open_reader(source, mut reader, mut got) catch { win.Failed { code } => { broke(t, "the microphone cannot be read", code); return } }
+    let writer = win.none<win.IMFSinkWriter>()
+    let out = open_writer(t, got.it(), mut writer) catch { win.Failed { code } => { broke(t, "the recording did not start", code); writer.release(); return } }
+    let length = write(t, reader.it(), writer.it(), out)
+    // Without a single sample there is nothing that could be finished.
+    let hr = if length is .Some(_) { writer.it().Finalize() } else { 0 }
+    writer.release()
+    match length {
+        .None => { let _ = win.DeleteFileW(win.w(t.path.get())) }
+        .Some(at) => if hr >= 0 { host.win.media.media.tell(t.view, host.win.media.media.ON_RECORD_DONE, seconds(at), t.path.bytes()[..]) } else { broke(t, "the recording could not be finished", hr) }
+    }
+}
+fn seconds(at: i64) -> f32 { (at.to_f64() / 10000000.0).to_f32() }
+/// Until it is stopped or something breaks: how long it is, none without a sample.
+fn write(t: Take, reader: win.IMFSourceReader, writer: win.IMFSinkWriter, out: u32) -> Option<i64> needs { host.win.All, std.Unsafe } {
+    let (first, at): (Option<i64>, i64) = (.None, 0)
+    let level = Level {}
+    let flags = win.cell(0u32)
+    defer flags.release()
+    let time = win.cell(0i64)
+    defer time.release()
+    while !is_set(t.stop) {
+        let s = win.none<win.IMFSample>()
+        defer s.release()
+        let hr = reader.ReadSample(STREAM, 0, 0, flags.at(), time.at(), mut s)
+        if hr < 0 { broke(t, "the microphone stopped", hr); break }
+        if flags.get() & (win.MF_SOURCE_READERF_ERROR | win.MF_SOURCE_READERF_ENDOFSTREAM) != 0 { failed(t, "the microphone went away"); break }
+        if s.empty() { continue }
+        let start = first ?? time.get()
+        first = .Some(start)
+        let _ = s.it().SetSampleTime(time.get() - start)
+        let length = 0i64
+        let _ = s.it().GetSampleDuration(mut length)
+        at = time.get() - start + length
+        if t.every != 0 {
+            hear(s.it(), mut level)
+            if level.due(at, t.every) is .Some(is) {
+                let b = host.bytes()
+                b.f32(seconds(at))
+                host.win.media.media.tell(t.view, host.win.media.media.ON_RECORD_LEVEL, is, b.all())
+            }
+        }
+        let hr = writer.WriteSample(out, s.it())
+        if hr < 0 { broke(t, "the recording could not be written", hr); break }
+    }
+    if first is .Some(_) { .Some(at) } else { .None }
+}
+fn hear(s: win.IMFSample, mut level: Level) needs { host.win.All, std.Unsafe } {
+    let b = win.none<win.IMFMediaBuffer>()
+    defer b.release()
+    if s.ConvertToContiguousBuffer(mut b) < 0 { return }
+    let n = win.cell(0u32)
+    defer n.release()
+    let bytes = 0u64
+    if b.it().Lock(mut bytes, 0, n.at()) < 0 { return }
+    level.hear(win.bytes_at(bytes, n.get().to_u64())[..])
+    let _ = b.it().Unlock()
+}
+
+// ---- The component
+
+/// `take` is what is recorded now, `last` the one that began last, which may still be finishing its file.
+@derive(Copy, win.Held) struct Recorder { path: win.Text, quality: u32, every: u32, on: bool, take: win.Strong<win.IUnknown>, last: win.Strong<win.IUnknown> }
+const RECORDER: win.Kind<Recorder> = win.kind("host.win.media.use.microphone.recorder")
+
+fn set(me: host.NodeCalls, n: host.Node, args: host.Reader) needs { host.win.All, std.Unsafe } {
+    let r = args
+    let path = r.str()
+    let (now, quality, every) = (r.flag(), r.u32(), r.u32())
+    let file = win.kept(host.win.media.media.path_of(path))
+    let was = RECORDER.state(me).on
+    RECORDER.edit(me, { mut s => s.path = file; s.quality = quality; s.every = every; s.on = now })
+    if now && !was { start(me, n) } else if !now && was { stop(me) }
+}
+@derive(Copy, win.Held) struct Refused { view: host.Ref, why: win.Text }
+fn refuse(n: host.Node, why: str) needs { host.win.All, std.Unsafe } { host.after_commit(Refused { view: n.keep(), why: win.kept(why) }, { r => refused(r) }) }
+fn refused(r: Refused) needs { host.win.All, std.Unsafe } { host.win.media.media.tell(r.view, host.win.media.media.ON_MEDIA_FAIL, 0.0, r.why.bytes()[..]) }
+
+fn start(me: host.NodeCalls, n: host.Node) needs { host.win.All, std.Unsafe } {
+    let s = RECORDER.state(me)
+    if !host.win.media.media.may(host.win.media.media.privacy("microphone")) { refuse(n, "the microphone is not allowed"); return }
+    if s.path.empty() || !host.win.system.files.make_folder(host.win.system.files.folder_of(s.path.get())) { refuse(n, "the recording needs a file"); return }
+    if !host.win.media.media.ready() { refuse(n, host.win.media.media.no_media()); return }
+    let take: win.Own<win.IUnknown> = TAKE.make()
+    defer take.release()
+    let (stop, ended) = (win.CreateEventW(0, 1, 0, win.no_text()), win.CreateEventW(0, 1, 0, win.no_text()))
+    let view = n.keep()
+    TAKE.edit(take.it(), { mut t => t.view = view; t.path = s.path; t.quality = s.quality; t.every = s.every; t.stop = stop; t.ended = ended })
+    let it = win.strong(take.it())
+    RECORDER.edit(me, { mut s => s.take = it; s.last = it })
+    known(it)
+    let begin = win.boxed(Begin { take: it, before: s.last }).give()
+    let thread = win.CreateThread(0, 0, win.Code.LPTHREAD_START_ROUTINE({ at => begun(at) }), begin, 0, 0)
+    if thread.raw == 0 { win.let_loose(begin); let _ = win.SetEvent(ended) } else { let _ = win.CloseHandle(thread) }
+}
+fn known(take: win.Strong<win.IUnknown>) needs { host.win.All, std.Unsafe } {
+    let all = TAKES.get()
+    let i = all.len()
+    while i > 0 { i -= 1; if is_set(TAKE.state(all.get(i).get()).ended) { all.remove(i) } }
+    TAKES.edit({ mut all => all.push(take) })
+}
+/// The thread tells of the file once it is whole.
+fn stop(me: host.NodeCalls) needs { host.win.All, std.Unsafe } {
+    let take = RECORDER.state(me).take
+    if take.empty() { return }
+    let _ = win.SetEvent(TAKE.state(take.get()).stop)
+    RECORDER.edit(me, { mut s => s.take = win.strong(win.IUnknown { raw: 0 }) })
+}
+/// What is still recorded becomes a whole file before the app is gone.
+fn finish() needs { host.win.All, std.Unsafe } {
+    let all = TAKES.get()
+    for i in 0..all.len() { let _ = win.SetEvent(TAKE.state(all.get(i).get()).stop) }
+    for i in 0..all.len() { let _ = win.WaitForSingleObject(TAKE.state(all.get(i).get()).ended, 3000) }
+}
+
+pub fn load() needs { host.win.All, std.Unsafe } {
+    TAKE.begin()
+    let t: win.IUnknown = TAKE.face()
+    win.Basis.last(t.raw, { me => closed(win.IUnknown { raw: me }) })
+    TAKE.done()
+    RECORDER.begin()
+    let r: host.NodeCalls = RECORDER.face()
+    host.NodeCalls_on.args(r, { me, n, move args => set(me, n, args) })
+    host.NodeCalls_on.gone(r, { me, _ => stop(me) })
+    win.like(r, host.plain())
+    RECORDER.done()
+    host.on_sized("recorder", { => host.made(RECORDER) }, { move _, _ => host.Size { w: 0.0, h: 0.0 } })
+    // Windows asks nobody for a program that comes from no store: its settings say yes or no for all of them.
+    host.on_call("allow.microphone", { request, move _ => host.win.media.media.allowed(request, host.win.media.media.privacy("microphone")) })
+    host.at_end({ => finish() })
+}

@@ -1,0 +1,389 @@
+// Adapted from other work and changed; see THIRD_PARTY.md.
+/// The share sheet. Windows does not always say how one ended, so what it says is taken when it comes, and else the share is
+/// over once the user is back in the window: the windows are looked at every `LOOK` milliseconds. All on the main thread, but where
+/// a function says otherwise.
+namespace host.win.system.dialogs_share
+
+pub const LOOK: u32 = 250
+/// Looks until the sheet has to have asked what is shared.
+pub const ASKED: u32 = 12
+/// Looks back in the window after the user left it.
+pub const BACK: u32 = 4
+/// Looks when the user never left it.
+pub const STAYED: u32 = 8
+/// Ten minutes away.
+pub const MOST: u32 = 2400
+
+/// How a share ended, for the app.
+pub enum End {
+    /// With the name of what the user shared with, which may be empty.
+    Done(str)
+    Cancelled
+    Failed(str)
+}
+
+/// Why there is no share at all, before a sheet opens.
+pub fn refused(text: str, link: str, files: u64) -> Option<End> {
+    if text.is_empty() && link.is_empty() && files == 0 { .Some(.Failed("nothing to share")) } else { .None }
+}
+pub const NO_WINDOW: str = "no window to share from"
+pub const NOT_OPENED: str = "the share sheet did not open"
+pub const NOT_SHARED: str = "a file could not be shared"
+
+/// What is known of the sheet that is open. The app that was chosen, `with`, comes each time: "" for none.
+@derive(Copy) pub struct Sheet {
+    /// It asked what is shared.
+    pub asked: bool
+    /// Windows let go of what was shared.
+    pub destroyed: bool
+    priv looks: u32
+    priv back: u32
+    priv left: bool
+}
+
+pub fn sheet() -> Sheet { Sheet { asked: false, destroyed: false, looks: 0, back: 0, left: false } }
+
+/// Over without a word on how: shared when an app was chosen.
+pub fn settled(with: str) -> End { if with.is_empty() { .Cancelled } else { .Done(with.clone()) } }
+
+/// Windows says it was shared, with the id of the app when it knows it.
+pub fn completed(with: str, id: str) -> End { .Done(if with.is_empty() { id.clone() } else { with.clone() }) }
+
+/// Where the window shared from is.
+@derive(Copy, Eq) pub enum Window { Gone, Behind, Front }
+
+/// A look at the windows: how the share ended, or nothing yet.
+pub fn Sheet.look(mut s: Sheet, w: Window, with: str) -> Option<End> {
+    if s.destroyed || w is .Gone { return .Some(settled(with)) }
+    s.looks += 1
+    if !s.asked && s.looks >= ASKED { return .Some(.Failed(NOT_OPENED)) }
+    if w is .Front {
+        s.back += 1
+        if (s.left && s.back >= BACK) || (!s.left && s.asked && s.looks >= STAYED) { return .Some(settled(with)) }
+    } else {
+        s.left = true
+        s.back = 0
+    }
+    if s.looks >= MOST { .Some(settled(with)) } else { .None }
+}
+
+/// The sheet does not open without a title: the one given when it has more than white space, else the window's, else the
+/// app's name.
+pub fn title(given: str, window: str, app: str) -> str {
+    for c in given.chars() { if c != 32 && c != 9 && c != 13 && c != 10 { return given.clone() } }
+    if window.is_empty() { app.clone() } else { window.clone() }
+}
+
+/// The text with a link that is no link to Windows on a line of its own.
+pub fn with_link(text: str, link: str) -> str { if text.is_empty() { link.clone() } else { "$text\n$link" } }
+
+/// Whether a link with this scheme, as Windows reads it, is shared as a web link; others are links into an app.
+pub fn is_web(scheme: str) -> bool { scheme == "http" || scheme == "https" }
+
+// ---- The sheet
+
+/// What to share. Files are whole paths.
+pub struct Sharing { pub text: str = "", pub link: str = "", pub title: str = "", pub files: Vec<str> = [] }
+
+/// The one that is open, by a number that nobody has twice: what Windows tells of one that is gone finds nothing.
+@derive(Copy, win.Held) struct Open {
+    text: win.Text, link: win.Text, title: win.Text, items: win.List<win.Strong<win.IStorageItem>>
+    /// The request that is answered, when there is one.
+    answers: bool, request: u32
+    window: win.HWND, over: bool, sheet: Sheet, with: win.Text, timer: u64
+    manager: win.Strong<win.IDataTransferManager>, package: win.Strong<win.IDataPackage>
+    asks: win.EventRegistrationToken, chooses: win.EventRegistrationToken
+    ends: win.EventRegistrationToken, cancels: win.EventRegistrationToken, goes: win.EventRegistrationToken
+}
+const ALL: win.Fixed<win.Table<Open>> = win.fixed("host.win.system.dialogs_share.all")
+const NOW: win.Fixed<u64> = win.fixed("host.win.system.dialogs_share.now")
+const LAST: win.Fixed<u64> = win.fixed("host.win.system.dialogs_share.last")
+
+/// Opens the share sheet over that window, none for the one the user is in. There is one at a time: another takes its place.
+/// `request` hears how it ended, with the name of what the user shared with, or with why it failed.
+pub fn share(over: win.HWND, what: Sharing, request: Option<u32>) needs { host.win.All, std.Unsafe } {
+    let before = NOW.get()
+    if before != 0 { end(before, .Cancelled) }
+    if refused(what.text, what.link, what.files.len()) is .Some(e) { tell(request, e); return }
+    if host.win.core.main.scripted() { tell(request, .Cancelled); return }
+    let number = LAST.edit({ mut n => n += 1; n })
+    let (none, answers) = (win.EventRegistrationToken {}, if request is .Some(r) { r } else { 0 })
+    let open = Open {
+        text: win.kept(what.text), link: win.kept(what.link), title: win.kept(what.title), items: win.List.new()
+        answers: request.is_some(), request: answers
+        window: over, over: false, sheet: sheet(), with: win.kept(""), timer: 0
+        manager: win.strong(win.IDataTransferManager { raw: 0 }), package: win.strong(win.IDataPackage { raw: 0 })
+        asks: none, chooses: none, ends: none, cancels: none, goes: none
+    }
+    ALL.edit({ mut all => all.set(number, open) })
+    NOW.set(number)
+    let found = Found { number, files: win.List.new(), items: win.List.new(), wrong: win.kept("") }
+    if what.files.is_empty() { host.later(found, { f => came(f) }); return }
+    for f in what.files { found.files.push(win.kept(f)) }
+    // Finding files waits for the system, which a thread with windows may not.
+    host.win.media.media.aside(found, { f => find(f) })
+}
+fn tell(request: Option<u32>, e: End) needs { host.win.All, std.Unsafe } {
+    let .Some(r) = request else { return }
+    match e {
+        .Done(with) => host.reply(r, 0, host.of(with))
+        .Cancelled => host.reply(r, host.win.system.outcome.Outcome.Cancelled.code(), [])
+        .Failed(why) => host.reply(r, host.win.system.outcome.Outcome.Failed.code(), host.of(why))
+    }
+}
+
+/// The files of one, and why there are none.
+@derive(Copy, win.Held) struct Found { number: u64, files: win.List<win.Text>, items: win.List<win.Strong<win.IStorageItem>>, wrong: win.Text }
+/// On a thread of the pool.
+fn find(f: Found) needs { host.win.All, std.Unsafe } {
+    let got = f
+    for i in 0..f.files.len() {
+        let item = item_of(f.files.get(i).get()) catch { win.Failed { code } => {
+            let why = words(code)
+            got.wrong = win.kept(if why.is_empty() { NOT_SHARED } else { why })
+            break
+        } }
+        got.items.push(win.strong(item.it()))
+        item.release()
+    }
+    host.later(got, { f => came(f) })
+}
+fn item_of(path: str) -> win.Own<win.IStorageItem> needs { host.win.All, std.Unsafe } fails { win.Failed } {
+    let is = win.GetFileAttributesW(win.w(host.win.system.files.long(path)))
+    if is != win.INVALID_FILE_ATTRIBUTES && is & win.FILE_ATTRIBUTE_DIRECTORY != 0 { return folder_of(path)? }
+    let all: win.Own<win.IStorageFileStatics> = win.factory(win.RuntimeClass_Windows_Storage_StorageFile)?
+    defer all.release()
+    let op = win.none<win.IAsyncOperation_StorageFile>()
+    defer op.release()
+    win.check(all.it().GetFileFromPathAsync(path, mut op))?
+    win.wait(op.it())?
+    let one = win.none<win.IStorageFile>()
+    defer one.release()
+    win.check(op.it().GetResults(mut one))?
+    win.query(one.it())
+}
+fn folder_of(path: str) -> win.Own<win.IStorageItem> needs { host.win.All, std.Unsafe } fails { win.Failed } {
+    let all: win.Own<win.IStorageFolderStatics> = win.factory(win.RuntimeClass_Windows_Storage_StorageFolder)?
+    defer all.release()
+    let op = win.none<win.IAsyncOperation_StorageFolder>()
+    defer op.release()
+    win.check(all.it().GetFolderFromPathAsync(path, mut op))?
+    win.wait(op.it())?
+    let one = win.none<win.IStorageFolder>()
+    defer one.release()
+    win.check(op.it().GetResults(mut one))?
+    win.query(one.it())
+}
+/// Right after the call that failed, on its thread.
+fn words(code: i32) -> str needs { host.win.All, std.Unsafe } { win.reason(code) }
+
+fn came(f: Found) needs { host.win.All, std.Unsafe } {
+    let .Some(o) = ALL.get().get(f.number) else { return }
+    if o.over { return }
+    if !f.wrong.empty() { end(f.number, .Failed(f.wrong.get())); return }
+    let window = if o.window.raw != 0 && win.IsWindowVisible(o.window) != 0 { o.window } else { host.win.system.common.owner() }
+    if window.raw == 0 { end(f.number, .Failed(NO_WINDOW)); return }
+    ALL.edit({ mut all => all.edit(f.number, { mut o => o.window = window; o.items = f.items }) })
+    open(f.number, window) catch { win.Failed { code } => {
+        let why = words(code)
+        if host.win.system.outcome.of(win.unsigned(code)) != .Unsupported { end(f.number, .Failed(why)); return }
+        over(f.number)
+        if o.answers { host.reply(o.request, host.win.system.outcome.Outcome.Unsupported.code(), host.of(why)) }
+    } }
+}
+fn open(number: u64, window: win.HWND) needs { host.win.All, std.Unsafe } fails { win.Failed } {
+    let by: win.Own<win.IDataTransferManagerInterop> = win.factory(win.RuntimeClass_Windows_ApplicationModel_DataTransfer_DataTransferManager)?
+    defer by.release()
+    let manager = win.none<win.IDataTransferManager>()
+    defer manager.release()
+    win.check(by.it().GetForWindow(window, mut manager))?
+    let it = win.strong(manager.it())
+    ALL.edit({ mut all => all.edit(number, { mut o => o.manager = it }) })
+    let token = win.EventRegistrationToken {}
+    let asks = win.ITypedEventHandler_DataTransferManager_DataRequestedEventArgs.of(number, { number, _, e => asked(number, e) })
+    defer asks.release()
+    win.check(manager.it().add_DataRequested(asks.it(), mut token))?
+    ALL.edit({ mut all => all.edit(number, { mut o => o.asks = token }) })
+    let chooses = win.ITypedEventHandler_DataTransferManager_TargetApplicationChosenEventArgs.of(number, { number, _, e => chosen(number, e) })
+    defer chooses.release()
+    win.check(manager.it().add_TargetApplicationChosen(chooses.it(), mut token))?
+    ALL.edit({ mut all => all.edit(number, { mut o => o.chooses = token }) })
+    let timer = host.every(LOOK.to_f64() / 1000.0, number, { mut number => look(number) })
+    ALL.edit({ mut all => all.edit(number, { mut o => o.timer = timer }) })
+    win.check(by.it().ShowShareUIForWindow(window))?
+}
+
+/// Once; what comes later is nothing.
+fn end(number: u64, e: End) needs { host.win.All, std.Unsafe } {
+    let .Some(o) = ALL.get().get(number) else { return }
+    if o.over { return }
+    over(number)
+    tell(if o.answers { .Some(o.request) } else { .None }, e)
+}
+fn over(number: u64) needs { host.win.All, std.Unsafe } {
+    let .Some(o) = ALL.get().get(number) else { return }
+    host.cancel(o.timer)
+    ALL.edit({ mut all => all.edit(number, { mut o => o.over = true; o.timer = 0 }) })
+    if NOW.get() == number { NOW.set(0) }
+    // The system may still be calling its handlers.
+    host.later(number, { number => let_go(number) })
+}
+fn let_go(number: u64) needs { host.win.All, std.Unsafe } {
+    let .Some(o) = ALL.get().get(number) else { return }
+    let (manager, package) = (win.own(o.manager.get()), win.own(o.package.get()))
+    defer manager.release()
+    defer package.release()
+    ALL.get().remove(number)
+    if !manager.empty() {
+        if o.asks.value != 0 { let _ = manager.it().remove_DataRequested(o.asks) }
+        if o.chooses.value != 0 { let _ = manager.it().remove_TargetApplicationChosen(o.chooses) }
+    }
+    if package.empty() { return }
+    let (done, stopped): (win.Own<win.IDataPackage3>, win.Own<win.IDataPackage4>) = (win.query(package.it()), win.query(package.it()))
+    defer done.release()
+    defer stopped.release()
+    if o.ends.value != 0 { let _ = done.it().remove_ShareCompleted(o.ends) }
+    if o.cancels.value != 0 { let _ = stopped.it().remove_ShareCanceled(o.cancels) }
+    if o.goes.value != 0 { let _ = package.it().remove_Destroyed(o.goes) }
+}
+
+fn look(number: u64) needs { host.win.All, std.Unsafe } {
+    let .Some(o) = ALL.get().get(number) else { return }
+    if o.over { return }
+    let where_ = if win.IsWindow(o.window) == 0 { Window.Gone } else if win.GetForegroundWindow() == o.window { Window.Front } else { Window.Behind }
+    let s = o.sheet
+    let ended = s.look(where_, o.with.get())
+    ALL.edit({ mut all => all.edit(number, { mut o => o.sheet = s }) })
+    if ended is .Some(e) { end(number, e) }
+}
+
+// ---- What Windows asks and tells
+
+@derive(Copy, win.Held) struct News { number: u64, text: win.Text }
+fn chosen(number: u64, e: win.ITargetApplicationChosenEventArgs) needs { host.win.All, std.Unsafe } {
+    let name = ""
+    if e.get_ApplicationName(mut name) < 0 || name.is_empty() { return }
+    host.later(News { number, text: win.kept(name) }, { n => with(n) })
+}
+fn with(n: News) needs { host.win.All, std.Unsafe } { if ALL.get().has(n.number) { ALL.edit({ mut all => all.edit(n.number, { mut o => o.with = n.text }) }) } }
+
+/// During the call that opens the sheet, or soon after.
+fn asked(number: u64, e: win.IDataRequestedEventArgs) needs { host.win.All, std.Unsafe } {
+    let .Some(o) = ALL.get().get(number) else { return }
+    let request = win.none<win.IDataRequest>()
+    defer request.release()
+    if e.get_Request(mut request) < 0 { return }
+    fill(number, o, request.it()) catch { win.Failed { code } => {
+        let why = words(code)
+        let _ = request.it().FailWithDisplayText(why)
+        host.later(News { number, text: win.kept(why) }, { n => end(n.number, .Failed(n.text.get())) })
+    } }
+}
+fn fill(number: u64, o: Open, request: win.IDataRequest) needs { host.win.All, std.Unsafe } fails { win.Failed } {
+    let d = win.none<win.IDataPackage>()
+    defer d.release()
+    win.check(request.get_Data(mut d))?
+    let about = win.none<win.IDataPackagePropertySet>()
+    defer about.release()
+    win.check(d.it().get_Properties(mut about))?
+    win.check(about.it().put_Title(title(o.title.get(), host.win.system.dialogs.text_of(o.window), host.app_name())))?
+    let (text, link) = (o.text.get(), o.link.get())
+    if !link.is_empty() { put_link(d.it(), link) catch { win.Failed { .. } => { text = with_link(text, link) } } }
+    if !text.is_empty() { win.check(d.it().SetText(text))? }
+    if o.items.len() > 0 {
+        let items: win.Own<win.IIterable_IStorageItem> = ITEMS.make()
+        defer items.release()
+        let all = o.items
+        ITEMS.edit(items.it(), { mut w => w.all = all })
+        win.check(d.it().SetStorageItems(items.it(), 1))?
+    }
+    // These come on threads of the system's.
+    let it = win.strong(d.it())
+    ALL.edit({ mut all => all.edit(number, { mut o => o.package = it }) })
+    let (done, stopped): (win.Own<win.IDataPackage3>, win.Own<win.IDataPackage4>) = (win.query(d.it()), win.query(d.it()))
+    defer done.release()
+    defer stopped.release()
+    let token = win.EventRegistrationToken {}
+    let ends = win.ITypedEventHandler_DataPackage_ShareCompletedEventArgs.of(number, { number, _, e => shared(number, e) })
+    defer ends.release()
+    win.check(done.it().add_ShareCompleted(ends.it(), mut token))?
+    ALL.edit({ mut all => all.edit(number, { mut o => o.ends = token }) })
+    let cancels = win.ITypedEventHandler_DataPackage_IInspectable.of(number, { number, _, _ => host.later(number, { number => end(number, .Cancelled) }) })
+    defer cancels.release()
+    win.check(stopped.it().add_ShareCanceled(cancels.it(), mut token))?
+    ALL.edit({ mut all => all.edit(number, { mut o => o.cancels = token }) })
+    let goes = win.ITypedEventHandler_DataPackage_IInspectable.of(number, { number, _, _ => host.later(number, { number => gone(number) }) })
+    defer goes.release()
+    win.check(d.it().add_Destroyed(goes.it(), mut token))?
+    ALL.edit({ mut all => all.edit(number, { mut o => o.goes = token; o.sheet.asked = true }) })
+}
+fn put_link(d: win.IDataPackage, link: str) needs { host.win.All, std.Unsafe } fails { win.Failed } {
+    let makes: win.Own<win.IUriRuntimeClassFactory> = win.factory(win.RuntimeClass_Windows_Foundation_Uri)?
+    defer makes.release()
+    let to = win.none<win.IUriRuntimeClass>()
+    defer to.release()
+    win.check(makes.it().CreateUri(link, mut to))?
+    let scheme = ""
+    win.check(to.it().get_SchemeName(mut scheme))?
+    let more: win.Own<win.IDataPackage2> = win.query(d)
+    defer more.release()
+    win.check(if is_web(scheme) { more.it().SetWebLink(to.it()) } else { more.it().SetApplicationLink(to.it()) })?
+}
+/// Set after the last look, so that a word on how it ended had its time to come first.
+fn gone(number: u64) needs { host.win.All, std.Unsafe } { if ALL.get().has(number) { ALL.edit({ mut all => all.edit(number, { mut o => o.sheet.destroyed = true }) }) } }
+fn shared(number: u64, e: win.IShareCompletedEventArgs) needs { host.win.All, std.Unsafe } {
+    let (id, target) = ("", win.none<win.IShareTargetInfo>())
+    defer target.release()
+    if e.get_ShareTarget(mut target) >= 0 && !target.empty() { let _ = target.it().get_AppUserModelId(mut id) }
+    host.later(News { number, text: win.kept(id) }, { n => done(n) })
+}
+fn done(n: News) needs { host.win.All, std.Unsafe } {
+    let .Some(o) = ALL.get().get(n.number) else { return }
+    end(n.number, completed(o.with.get(), n.text.get()))
+}
+
+// ---- The files, as Windows reads a list
+
+@derive(Copy, win.Held) struct Walk { all: win.List<win.Strong<win.IStorageItem>>, at: u64 }
+const ITEMS: win.Kind<Walk> = win.kind("host.win.system.dialogs_share.items")
+const READER: win.Kind<Walk> = win.kind("host.win.system.dialogs_share.reader")
+
+fn first(me: win.IIterable_IStorageItem, out: win.OutObject) -> i32 needs { host.win.All, std.Unsafe } {
+    let (all, one): (win.List<win.Strong<win.IStorageItem>>, win.Own<win.IIterator_IStorageItem>) = (ITEMS.state(me).all, READER.make())
+    READER.edit(one.it(), { mut w => w.all = all })
+    out.give(one)
+    win.S_OK
+}
+fn there(w: Walk) -> u8 needs { host.win.All, std.Unsafe } { if w.at < w.all.len() { 1 } else { 0 } }
+fn current(me: win.IIterator_IStorageItem, out: win.OutObject) -> i32 needs { host.win.All, std.Unsafe } {
+    let w = READER.state(me)
+    if w.at >= w.all.len() { out.none(); return win.E_BOUNDS }
+    out.give(win.own(w.all.get(w.at).get()))
+    win.S_OK
+}
+fn many(me: win.IIterator_IStorageItem, room: u32, to: u64) -> u32 needs { host.win.All, std.Unsafe } {
+    let w = READER.state(me)
+    let count = std.num.min(room.to_u64(), w.all.len() - std.num.min(w.at, w.all.len()))
+    for i in 0..count { win.OutObject { raw: to + i * 8 }.give(win.own(w.all.get(w.at + i).get())) }
+    READER.edit(me, { mut w => w.at += count })
+    count.to_u32()
+}
+
+pub fn load() needs { host.win.All, std.Unsafe } {
+    ITEMS.begin()
+    let t: win.IIterable_IStorageItem = ITEMS.face()
+    win.IIterable_IStorageItem_on.First(t, { me, out => first(me, out) })
+    win.rest(t)
+    ITEMS.agile()
+    ITEMS.done()
+    READER.begin()
+    let r: win.IIterator_IStorageItem = READER.face()
+    win.IIterator_IStorageItem_on.get_Current(r, { me, out => current(me, out) })
+    win.IIterator_IStorageItem_on.get_HasCurrent(r, { me, out => { out.set(there(READER.state(me))); win.S_OK } })
+    win.IIterator_IStorageItem_on.MoveNext(r, { me, out => { out.set(there(READER.edit(me, { mut w => w.at += 1; w }))); win.S_OK } })
+    win.IIterator_IStorageItem_on.GetMany(r, { me, room, to, out => { out.set(many(me, room, to)); win.S_OK } })
+    win.rest(r)
+    READER.agile()
+    READER.done()
+}
+

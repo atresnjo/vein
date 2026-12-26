@@ -1,0 +1,184 @@
+/// Who signed a program, as Windows sees it, and whether a new version may take the place of the one that runs.
+/// Windows' WinVerifyTrust looks at the signature; what it says comes here.
+namespace host.win.update.trust
+
+/// `Unsigned`: no signature. `Refused`: one that does not hold, or could not be looked at.
+@derive(Copy, Eq) pub enum Trust { Unsigned, Refused, Trusted }
+
+/// The names in the certificate that signed: common name, organization and country.
+@derive(Eq) pub struct Cert { name: str = "", firm: str = "", country: str = "" }
+
+/// `cert` is empty unless Windows trusts the signature. The names have to come exactly as Windows gives them: one that
+/// cannot be turned into text without a loss makes the signer `Refused`.
+@derive(Eq) pub struct Signer { trust: Trust = .Unsigned, cert: Cert = Cert {} }
+
+// What WinVerifyTrust answers.
+pub const NO_SIGNATURE: u32 = 0x800B_0100 // TRUST_E_NOSIGNATURE
+pub const SUBJECT_FORM_UNKNOWN: u32 = 0x800B_0003 // TRUST_E_SUBJECT_FORM_UNKNOWN
+pub const PROVIDER_UNKNOWN: u32 = 0x800B_0001 // TRUST_E_PROVIDER_UNKNOWN
+pub const REVOCATION_FAILURE: u32 = 0x800B_010E // CERT_E_REVOCATION_FAILURE
+pub const REVOCATION_OFFLINE: u32 = 0x8009_2013 // CRYPT_E_REVOCATION_OFFLINE
+pub const NO_REVOCATION_CHECK: u32 = 0x8009_2012 // CRYPT_E_NO_REVOCATION_CHECK
+
+/// Whether a check that asked if a certificate was taken back is made again without asking: when nobody could be
+/// asked. One that is known to be taken back is refused with another code.
+pub fn ask_again(e: u32) -> bool { e == REVOCATION_FAILURE || e == REVOCATION_OFFLINE || e == NO_REVOCATION_CHECK }
+
+/// The signer, from the last check: `e` is what WinVerifyTrust returned, `why` the thread's last error after it, and
+/// `cert` the names of the signer's certificate when Windows found one.
+pub fn judged(e: u32, why: u32, cert: Option<Cert>) -> Signer {
+    if e == 0 {
+        if cert is .Some(c) { return Signer { trust: .Trusted, cert: c.clone() } }
+        return Signer { trust: .Refused }
+    }
+    // Windows also says there is no signature when it could not look; then `why` says something else.
+    if e == SUBJECT_FORM_UNKNOWN || e == PROVIDER_UNKNOWN { return Signer {} }
+    if e == NO_SIGNATURE && (why == NO_SIGNATURE || why == SUBJECT_FORM_UNKNOWN || why == PROVIDER_UNKNOWN) { return Signer {} }
+    Signer { trust: .Refused }
+}
+
+/// Whether a program signed by `theirs` may take the place of this one, signed by `ours`: both by the same maker, by
+/// all of Windows' names for it. When this one has no signature, the new one needs none either; the feed's signature
+/// is what counts then. A signature that does not hold is refused always.
+pub fn by_our_maker(theirs: Signer, ours: Signer) -> bool {
+    if theirs.trust == .Refused || ours.trust == .Refused { return false }
+    if ours.trust == .Unsigned { return true }
+    theirs.trust == .Trusted && theirs.cert == ours.cert && ours.cert.name != ""
+}
+
+/// Who Windows' list of apps names as the publisher: the firm, else the name. Nobody without a signature it trusts.
+pub fn publisher(s: Signer) -> Option<str> {
+    if s.trust != .Trusted { return .None }
+    .Some(if s.cert.firm != "" { s.cert.firm.clone() } else { s.cert.name.clone() })
+}
+
+// ---- What Windows says of a program
+
+/// Whether the program at `path` may take the place of this one; see `by_our_maker`.
+pub fn ours(path: [u16]) -> bool needs { host.win.All, std.Unsafe } {
+    let theirs = signer_of(path)
+    by_our_maker(theirs, signer_of(program()[..]))
+}
+
+/// Who signed the program at `path`. Windows is asked whether a certificate was taken back, all the way up, and asked again
+/// without that when nobody could say.
+pub fn signer_of(path: [u16]) -> Signer needs { host.win.All, std.Unsafe } {
+    let at = long_units(path)
+    let first = verify(at[..], true)
+    let last = if ask_again(first.e) { verify(at[..], false) } else { first }
+    let found: Option<Cert> = match last.names { .Read(c) => .Some(c.clone()), _ => .None }
+    let who = judged(last.e, last.why, found)
+    if who.trust == .Refused && !unsigned(last.e) {
+        let program = std.utf16.utf16_to_utf8_lossy(name_units(path))
+        if last.names is .Lossy { host.log("the names in the signature of $program cannot be read as they are") }
+        host.log("the signature of $program does not hold: ${host.win.system.common.words(last.e)}")
+    }
+    who
+}
+
+/// What `judged` takes as a signature that is missing, and logs nothing of.
+fn unsigned(e: u32) -> bool { e == NO_SIGNATURE || e == SUBJECT_FORM_UNKNOWN || e == PROVIDER_UNKNOWN }
+
+/// The names in the certificate of a signature Windows trusts.
+enum Names { Missing, Lossy, Read(Cert) }
+struct Checked { e: u32, why: u32, names: Names }
+
+/// `INVALID_HANDLE_VALUE`: Windows asks nobody.
+const NOBODY: win.HWND = win.HWND { raw: 0xffff_ffff_ffff_ffff }
+
+/// `WINTRUST_ACTION_GENERIC_VERIFY_V2`, which win/api cannot have: softpub.h makes it of braces.
+const GENERIC_VERIFY_V2: win.GUID = win.GUID { a: 0x00aac56b, b: 0xcd44, c: 0x11d0, d: [0x8c, 0xc2, 0x00, 0xc0, 0x4f, 0xc2, 0x95, 0xee] }
+
+/// One check by WinVerifyTrust. `path` ends with a zero.
+fn verify(path: [u16], revoked: bool) -> Checked needs { host.win.All, std.Unsafe } {
+    let at = win.cells(path)
+    defer at.release()
+    let file = win.cell(win.WINTRUST_FILE_INFO { cbStruct: win.size_WINTRUST_FILE_INFO, pcwszFilePath: at.at() })
+    defer file.release()
+    let data = win.cell(win.WINTRUST_DATA {
+        cbStruct: win.size_WINTRUST_DATA,
+        dwUIChoice: win.WTD_UI_NONE,
+        fdwRevocationChecks: if revoked { win.WTD_REVOKE_WHOLECHAIN } else { win.WTD_REVOKE_NONE },
+        dwUnionChoice: win.WTD_CHOICE_FILE,
+        pFile: file.at(),
+        dwStateAction: win.WTD_STATEACTION_VERIFY,
+        dwProvFlags: win.WTD_DISABLE_MD2_MD4 | (if revoked { win.WTD_REVOCATION_CHECK_CHAIN_EXCLUDE_ROOT } else { win.WTD_REVOCATION_CHECK_NONE }),
+    })
+    defer data.release()
+    let how = win.cell(GENERIC_VERIFY_V2)
+    defer how.release()
+    let e = win.unsigned(win.WinVerifyTrust(NOBODY, how.at(), data.at()))
+    let why = win.Rt.GetLastError()
+    let names = if e == 0 { names_in(data.get().hWVTStateData) } else { Names.Missing }
+    let closing = data.get()
+    closing.dwStateAction = win.WTD_STATEACTION_CLOSE
+    win.set_at(data.at(), closing)
+    let _ = win.WinVerifyTrust(NOBODY, how.at(), data.at())
+    Checked { e, why, names: move names }
+}
+
+fn names_in(state: win.HANDLE) -> Names needs { host.win.All, std.Unsafe } {
+    let data = win.WTHelperProvDataFromStateData(state)
+    let signer = if data == 0 { 0u64 } else { win.WTHelperGetProvSignerFromChain(data, 0, 0, 0) }
+    let cert = if signer == 0 { 0u64 } else { win.WTHelperGetProvCertFromChain(signer, 0) }
+    if cert == 0 { return .Missing }
+    let context = win.get_at<win.CRYPT_PROVIDER_CERT>(cert).pCert
+    if context == 0 { return .Missing }
+    let (.Some(name), .Some(firm), .Some(country)) = (name_in(context, "2.5.4.3"), name_in(context, "2.5.4.10"), name_in(context, "2.5.4.6")) else { return .Lossy }
+    .Read(Cert { name: move name, firm: move firm, country: move country })
+}
+
+/// One name of the subject, by the object identifier of its kind; nothing when it is not text without a loss.
+/// `c` is the address of the certificate's `CERT_CONTEXT`.
+fn name_in(c: u64, oid: str) -> Option<str> needs { host.win.All, std.Unsafe } {
+    let which = std.bytes.of_str(oid)
+    which.push(0u8)
+    let kind = win.cells_of_bytes(which[..])
+    defer kind.release()
+    let n = win.CertGetNameStringW(c, win.CERT_NAME_ATTR_TYPE, 0, kind.at(), 0, 0)
+    let room = win.Rt.calloc(n.to_u64() + 1, 2)
+    defer win.Rt.free(room)
+    let _ = win.CertGetNameStringW(c, win.CERT_NAME_ATTR_TYPE, 0, kind.at(), room, n)
+    exact(win.units_at(room, n.to_u64())[..])
+}
+
+/// The path of this program, as Windows has it.
+fn program() -> Vec<u16> needs { host.win.All, std.Unsafe } {
+    let size: u32 = 260
+    loop {
+        let room = Vec.filled(size.to_u64(), 0u16)
+        let n = win.GetModuleFileNameW(win.HMODULE { raw: 0 }, mut room, size)
+        if n < size { room.truncate(n.to_u64()); return room }
+        size *= 2
+    }
+}
+
+/// A text Windows wrote, without the zeros at its end; nothing when it cannot be turned into text without a loss, as
+/// half of a pair of surrogates.
+pub fn exact(units: [u16]) -> Option<str> {
+    let n = units.len()
+    while n > 0 && units[n - 1] == 0 { n -= 1 }
+    try { .Some(std.utf16.utf16_to_utf8_strict(units[0..n])?) } catch { std.Malformed { .. } => .None }
+}
+
+/// The path with `\\?\` before it when it is too long without, `\\?\UNC\` for a server's; with a zero at
+/// the end. In UTF-16 as it came, so that no other file is looked at.
+pub fn long_units(p: [u16]) -> Vec<u16> {
+    let stroke: u16 = 92
+    let out: Vec<u16> = Vec.new()
+    let from: u64 = 0
+    if p.len() >= 248 && !(p.len() >= 4 && p[0] == stroke && p[1] == stroke && p[2] == 63 && p[3] == stroke) {
+        for u in [stroke, stroke, 63, stroke] { out.push(u) }
+        if p[0] == stroke && p[1] == stroke { for u in [85u16, 78, 67] { out.push(u) }; from = 1 }
+    }
+    for i in from..p.len() { out.push(p[i]) }
+    out.push(0)
+    out
+}
+
+/// The last part of a path.
+pub fn name_units(p: [u16]) -> [u16] {
+    let i = p.len()
+    while i > 0 && p[i - 1] != 92 && p[i - 1] != 47 { i -= 1 }
+    p[i..p.len()]
+}

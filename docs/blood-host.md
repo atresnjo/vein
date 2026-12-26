@@ -31,7 +31,7 @@ because it is there.
 
 | | |
 |---|---|
-| `bin/vein host` | checks all Blood of the host for both systems, in about a second. Run it all the time |
+| `bin/vein host` | checks all Blood of the host for every system, and runs the tests of the one for Windows, in some seconds. Run it all the time |
 | `bin/vein build gallery`, `bin/vein build gallery --ios` | the check does not find everything: a missing C symbol only shows here |
 | `bin/vein test` | the tests of `vein`, `base`, Trunk and Pulse |
 | `bin/vein check`, `bin/vein check --ios` | the Gallery off the screen, page by page, with the checks of methods and messages; see the README |

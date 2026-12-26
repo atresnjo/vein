@@ -1,0 +1,256 @@
+/// The rows of a terminal: the bytes of base/term_view.blood, where the columns are in them, and which letters go where. It
+/// follows host/shared/term.blood: every character starts at its own cell, whatever its font thinks, and what a font has another
+/// width for is put in the middle of its cells.
+namespace host.win.term.rows
+
+/// Cells that look the same. A color is 0 for the terminal's own, or has a number or red, green and blue.
+@derive(Copy, Eq) @repr(C) pub struct Cells { pub at: u32, pub count: u32, pub fg: u32, pub bg: u32, pub style: u32 }
+const CELLS: u64 = 20
+pub const BOLD: u32 = 1
+pub const DIM: u32 = 2
+pub const ITALIC: u32 = 4
+pub const UNDER: u32 = 8
+pub const INVERSE: u32 = 16
+pub const HIDDEN: u32 = 32
+pub const STRIKE: u32 = 64
+
+@overflow(wrap) pub fn Cells.end(c: Cells) -> u32 { c.at + c.count }
+/// Which of the four faces they have: plain, bold, italic, both.
+pub fn Cells.face(c: Cells) -> u32 { (if c.style & BOLD != 0 { 1 } else { 0 }) | (if c.style & ITALIC != 0 { 2 } else { 0 }) }
+/// The color of their letters and lines, and what is behind them; nothing when that is what is behind all of it.
+pub fn Cells.ink(c: Cells) -> Shade { if c.style & INVERSE != 0 { shade(c.bg, BACK) } else { shade(c.fg, TEXT) } }
+pub fn Cells.back(c: Cells) -> Option<Shade> {
+    if c.style & INVERSE != 0 { return .Some(shade(c.fg, TEXT)) }
+    if c.bg == 0 { .None } else { .Some(shade(c.bg, TEXT)) }
+}
+
+// Colors
+
+/// The places in a terminal's colors; from ANSI on the 16 that have numbers.
+pub const TEXT: u32 = 0
+pub const BACK: u32 = 1
+pub const CURSOR: u32 = 2
+pub const SELECTION: u32 = 3
+pub const ANSI: u32 = 4
+
+/// A color of a row: a place in the terminal's colors, which may be clear and then draws nothing, or what a program made up, as
+/// 0xRRGGBB.
+@derive(Copy, Eq) pub enum Shade { Own(u32), Rgb(u32) }
+
+/// `own` is what stands for 0.
+pub fn shade(packed: u32, own: u32) -> Shade {
+    let (kind, n) = (packed >> 24, packed & 0xFF)
+    if kind == 1 && n < 16 { return .Own(ANSI + n) }
+    if kind == 0 { return .Own(own) }
+    if kind != 1 { return .Rgb(packed & 0xFFFFFF) }
+    if n >= 232 { return .Rgb((8 + 10 * (n - 232)) * 0x010101) }
+    let v = n - 16
+    .Rgb((level(v / 36) << 16) | (level(v / 6 % 6) << 8) | level(v % 6))
+}
+priv fn level(x: u32) -> u32 { if x == 0 { 0 } else { 55 + 40 * x } }
+
+// A row
+
+pub struct Row {
+    pub runs: Vec<Cells>,
+    /// Without the blanks at its end.
+    pub text: Vec<u16>,
+    /// For each cell with text how many units it has, doubled, and 1 more for a wide one. Empty when each is one letter.
+    pub units: Vec<u8>,
+}
+
+/// Its bytes as `TermRow.write` has them. What is cut short is left out.
+pub fn read(body: [u8]) -> Row {
+    let r = host.win.term.bytes.reader(body)
+    let n = r.u32().to_u64()
+    if body.len() < 4 || n > (body.len() - 4) / CELLS { n = 0 }
+    let runs: Vec<Cells> = Vec.with_capacity(n)
+    for _ in 0..n { runs.push(Cells { at: r.u32(), count: r.u32(), fg: r.u32(), bg: r.u32(), style: r.u32() }) }
+    let text = host.win.term.wide.of(r.str())
+    let units: Vec<u8> = []
+    if !r.flag() {
+        n = r.u32().to_u64()
+        if r.at <= body.len() && n <= body.len() - r.at { units.push_bytes(body[r.at..r.at + n]) }
+    }
+    Row { runs, text, units }
+}
+/// How many units are before a column, and the column that a unit is in.
+pub fn Row.units_at(r: Row, col: u32) -> u32 {
+    let all = r.text.len().to_u32()
+    if r.units.len() == 0 { return std.num.min(col, all) }
+    let (n, x): (u32, u32) = (0, 0)
+    for u in r.units { if x >= col { break }; n += u.to_u32() >> 1; x += cells(u) }
+    std.num.min(n, all)
+}
+pub fn Row.col_at(r: Row, unit: u32) -> u32 {
+    if r.units.len() == 0 { return std.num.min(unit, r.text.len().to_u32()) }
+    let (n, x): (u32, u32) = (0, 0)
+    for u in r.units { n += u.to_u32() >> 1; if n > unit { break }; x += cells(u) }
+    x
+}
+/// How many cells the letter at a column has.
+pub fn Row.wide_at(r: Row, col: u32) -> u32 {
+    let x: u32 = 0
+    for u in r.units {
+        if x == col { return cells(u) }
+        x += cells(u)
+        if x > col { break }
+    }
+    1
+}
+priv fn cells(unit: u8) -> u32 { 1 + (unit.to_u32() & 1) }
+
+// The rows that are known
+
+/// Rows that look the same are one and keep what they are drawn with, wherever they go.
+pub struct Rows {
+    /// The place in `all` of each row that is known, from the first on.
+    pub shown: Vec<u32>,
+    /// Those that look different. A row stays at its place; places that no row has are used again.
+    pub all: Vec<Row>,
+    /// The places whose rows went with the last `take`: what they were drawn with can go.
+    pub gone: Vec<u32>,
+    known: Map<Vec<u8>, u32>, // by all that makes them look as they do
+    free: Vec<u32>,
+}
+pub fn none() -> Rows { Rows { shown: [], all: [], gone: [], known: Map.new(), free: [] } }
+pub fn Rows.len(rows: Rows) -> u32 { rows.shown.len().to_u32() }
+/// The row at a place of `shown`.
+pub fn Rows.at(rows: Rows, i: u32) -> view Row { rows.all[rows.shown[i]] }
+
+/// Reads `count` rows, or as many as there are. Whether any is another one than before.
+pub fn Rows.take(mut rows: Rows, mut r: host.win.term.bytes.Reader, count: u32) -> bool {
+    let next: Vec<u32> = Vec.with_capacity(rows.shown.len())
+    let i: u32 = 0
+    while i < count && r.more() {
+        let (from, to) = r.span()
+        next.push(rows.place(r.from[from..to]))
+        i += 1
+    }
+    let other = !std.slice.eq(next, rows.shown)
+    rows.shown = next
+    rows.gone.clear()
+    if other { rows.sweep() }
+    other
+}
+priv fn Rows.place(mut rows: Rows, body: [u8]) -> u32 {
+    if rows.known.index_of_slice_opt(body) is .Some(k) { return rows.known.values_view()[k] }
+    let row = read(body)
+    // Not one that went just now, which `take` compares with.
+    let at = rows.free.try_pop() ?? rows.all.len().to_u32()
+    if at == rows.all.len() { rows.all.push(row) } else { rows.all[at] = row }
+    rows.known.insert(body.to_vec(), at)
+    at
+}
+/// Forgets the rows that are not shown any more.
+priv fn Rows.sweep(mut rows: Rows) {
+    let shown = Vec.filled(rows.all.len(), false)
+    for at in rows.shown { shown[at] = true }
+    let gone: Vec<u32> = []
+    rows.known.retain { _, at => if !shown[at] { gone.push(at) }; shown[at] }
+    for at in gone { rows.all[at] = Row { runs: [], text: [], units: [] }; rows.free.push(at) }
+    rows.gone = gone
+}
+
+// The font
+
+/// The cells of a font, in points: as wide as an "M", in whole pixels.
+@derive(Copy, Eq) pub struct Metrics { pub cell: f32 = 0.0, pub ascent: f32 = 0.0, pub descent: f32 = 0.0, pub middle: f32 = 0.0 }
+/// From what the plain face says in its own units, `em` of them in the size: how far its letters go up and down, how high its
+/// small letters are, and how wide its "M" is. `dots` are the pixels in a point.
+pub fn measure(points: f32, dots: f32, em: u32, ascent: u32, descent: u32, small: u32, m: u32) -> Metrics {
+    let unit = points / (if em != 0 { em } else { 2048 }).to_f32()
+    // In whole pixels, so that lines drawn with letters meet and every letter looks the same in every column.
+    let cell = std.num.max((m.to_f32() * unit * dots).round(), 1.0) / dots
+    // `middle` is that of its small letters, above the baseline.
+    Metrics { cell, ascent: ascent.to_f32() * unit, descent: descent.to_f32() * unit, middle: small.to_f32() * unit / 2.0 }
+}
+
+// Its letters
+
+/// By how much a letter is moved from the start of its row: along it, and up from the baseline. As `DWRITE_GLYPH_OFFSET`.
+@derive(Copy, Eq) @repr(C) pub struct Offset { pub along: f32, pub up: f32 }
+/// Letters of one stretch, ready to be drawn from `x` on the baseline. `steps` go from one to the next; with `moved` they are 0
+/// and each has its own place.
+pub struct Ink { pub run: u32, pub glyphs: Vec<u16>, pub steps: Vec<f32>, pub moved: Vec<Offset>, pub x: f32 }
+
+/// The letters of a run in a row where each cell is one of ASCII. `glyphs` are the 95 of its face from the blank on. Nothing
+/// when there are only blanks.
+pub fn Row.ascii(r: Row, run: u32, glyphs: [u16], cell: f32) -> Option<Ink> {
+    let c = r.runs[run]
+    let end = std.num.min(c.at.to_u64() + c.count.to_u64(), r.text.len())
+    if end <= c.at { return .None }
+    let from = c.at.to_u64()
+    let any = false
+    let all: Vec<u16> = Vec.with_capacity(end - from)
+    for ch in r.text.view_of()[from..end] {
+        let shows = ch > ' ' && ch <= '~'
+        any = any || shows
+        all.push(glyphs[if shows { ch - ' ' } else { 0 }])
+    }
+    if !any { return .None }
+    .Some(Ink { run, steps: Vec.filled(all.len(), cell), glyphs: all, moved: [], x: c.at.to_f32() * cell })
+}
+
+/// A run in any other row, whose text DirectWrite lays out: from where to where that is in the row, and for each of its units
+/// the column and how many cells.
+pub struct Stretch { pub run: u32, pub from: u32, pub to: u32, cols: Vec<u32>, wides: Vec<u32> }
+/// Nothing when there are only blanks.
+pub fn Row.stretch(r: Row, run: u32) -> Option<Stretch> {
+    let c = r.runs[run]
+    let stop = c.end()
+    let (from, to) = (r.units_at(c.at), r.units_at(stop))
+    if to <= from || r.text.view_of()[from..to].all({ u => u == ' ' }) { return .None }
+    let n = (to - from).to_u64()
+    let (cols, wides): (Vec<u32>, Vec<u32>) = (Vec.with_capacity(n), Vec.with_capacity(n))
+    let x: u32 = 0
+    for u in r.units {
+        if x >= stop { break }
+        if x >= c.at { for _ in 0..(u >> 1) { if cols.len() < n { cols.push(x); wides.push(cells(u)) } } }
+        x += cells(u)
+    }
+    while cols.len() < n { cols.push(c.at); wides.push(1) }
+    .Some(Stretch { run, from, to, cols, wides })
+}
+
+/// What DirectWrite hands to `DrawGlyphRun`: `at` is where its text begins in the stretch, `clusters` has for each unit of that
+/// its first glyph. `steps` and `moved` may be empty. `back`: it runs from the right, which the cells do not.
+pub struct Glyphs { pub at: u32, pub clusters: [u16], pub glyphs: [u16], pub steps: [f32], pub moved: [Offset], pub back: bool }
+/// A letter that is a picture, an emoji's: its text in the stretch, and where it is drawn from.
+@derive(Copy, Eq) pub struct Picture { pub from: u32, pub to: u32, pub x: f32 }
+
+/// Takes each set of letters to its own cells. In a font with colors they are `pictures`, each of which is laid out by itself.
+pub fn Stretch.set(s: Stretch, g: Glyphs, cell: f32, colored: bool, mut pictures: Vec<Picture>) -> Option<Ink> {
+    let (n, count, base) = (g.clusters.len(), g.glyphs.len(), g.at.to_u64())
+    if count == 0 || n == 0 || base + n > s.cols.len() { return .None }
+    let glyphs: Vec<u16> = Vec.with_capacity(if colored { 0 } else { count })
+    let moved: Vec<Offset> = Vec.with_capacity(if colored { 0 } else { count })
+    let a: u64 = 0
+    while a < n {
+        // All that belongs to one cell, which may be several clusters: a letter and the marks a font has no place for.
+        let col = s.cols[base + a]
+        let b = a + 1
+        while b < n && (s.cols[base + b] == col || g.clusters[b] == g.clusters[a]) { b += 1 }
+        let first = g.clusters[a].to_u64()
+        let last = if b < n { std.num.min(g.clusters[b].to_u64(), count) } else { count }
+        let width: f32 = 0.0
+        for i in first..last { width += g.step(i) }
+        let spare = s.wides[base + a].to_f32() * cell - width
+        let left = col.to_f32() * cell + (if spare.abs() > 0.01 { spare / 2.0 } else { 0.0 })
+        if colored { pictures.push(Picture { from: (base + a).to_u32(), to: (base + b).to_u32(), x: left }) }
+        else {
+            let x = if g.back { left + width } else { left }
+            for i in first..last {
+                if g.back { x -= g.step(i) }
+                let o = if i < g.moved.len() { g.moved[i] } else { Offset { along: 0.0, up: 0.0 } }
+                glyphs.push(g.glyphs[i])
+                moved.push(Offset { along: x + (if g.back { -o.along } else { o.along }), up: o.up })
+                if !g.back { x += g.step(i) }
+            }
+        }
+        a = b
+    }
+    if glyphs.len() == 0 { return .None }
+    .Some(Ink { run: s.run, steps: Vec.filled(glyphs.len(), 0.0), glyphs, moved, x: 0.0 })
+}
+priv fn Glyphs.step(g: Glyphs, i: u64) -> f32 { if i < g.steps.len() { g.steps[i] } else { 0.0 } }

@@ -1,0 +1,93 @@
+// Adapted from other work and changed; see THIRD_PARTY.md.
+//
+/// Reading and writing a pipe without waiting, on a thread that waits for several things at once.
+namespace host.win.term.process_pipe
+
+/// One end of a pipe, and the one call that is on its way in it. Until that has ended Windows writes to its `OVERLAPPED` and to
+/// what it reads into, and reads what it writes: they have a place of their own, which `close` gives back when nothing is on its way.
+/// All zeros is one that is closed.
+pub struct End {
+    pipe: win.HANDLE = win.HANDLE { raw: 0 }
+    pub event: win.HANDLE = win.HANDLE { raw: 0 }
+    /// Where the `OVERLAPPED` is; after it `room` bytes.
+    at: u64 = 0
+    room: u64 = 0
+    busy: bool = false
+}
+const HEAD: u64 = 32
+
+/// `pipe` is its own from now on.
+pub fn open(move pipe: host.win.term.launch_win.Held, room: u64) -> End needs { host.win.All, std.Unsafe } {
+    End { pipe: pipe.give(), event: win.CreateEventW(0, 1, 0, win.no_text()), at: win.Rt.calloc(1, HEAD + room), room }
+}
+pub fn End.close(mut e: End) needs { host.win.All, std.Unsafe } {
+    if e.pipe.raw == 0 { return }
+    if e.busy {
+        let _ = win.CancelIoEx(e.pipe, e.at)
+        let _ = e.done()
+    }
+    host.win.term.launch_win.shut(e.pipe)
+    host.win.term.launch_win.shut(e.event)
+    win.Rt.free(e.at)
+    e = End {}
+}
+
+/// Before a call.
+fn End.fresh(e: End) needs { host.win.All, std.Unsafe } {
+    win.set_at<win.OVERLAPPED>(e.at, win.OVERLAPPED { hEvent: e.event })
+    let _ = win.ResetEvent(e.event)
+}
+/// After it: whether it is on its way, or done already, which the event tells as well.
+fn on_its_way(ok: i32) -> bool needs { host.win.All, std.Unsafe } { ok != 0 || win.Rt.GetLastError() == win.ERROR_IO_PENDING }
+/// Waits until the call has ended: how many bytes, none when it failed.
+fn End.done(mut e: End) -> Option<u32> needs { host.win.All, std.Unsafe } {
+    let _ = win.WaitForSingleObject(e.event, win.INFINITE)
+    e.busy = false
+    let n: u32 = 0
+    if win.GetOverlappedResult(e.pipe, e.at, mut n, 0) == 0 { .None } else { .Some(n) }
+}
+
+/// Has the next piece come. False when there is no more.
+pub fn End.ask(mut e: End) -> bool needs { host.win.All, std.Unsafe } {
+    if e.pipe.raw == 0 || e.event.raw == 0 { return false }
+    if e.busy { return true }
+    e.fresh()
+    e.busy = on_its_way(win.ReadFile(e.pipe, e.at + HEAD, e.room.to_u32(), 0, e.at))
+    e.busy
+}
+/// How much is there to be read.
+fn End.waiting(e: End) -> u32 needs { host.win.All, std.Unsafe } {
+    let there = win.cell(0u32)
+    defer there.release()
+    if win.PeekNamedPipe(e.pipe, 0, 0, 0, there.at(), 0) == 0 { 0 } else { there.get() }
+}
+/// The piece that was asked for is there, or something for one that was not.
+pub fn End.has(e: End) -> bool needs { host.win.All, std.Unsafe } {
+    e.pipe.raw != 0 && ((e.busy && win.WaitForSingleObject(e.event, 0) == win.WAIT_OBJECT_0) || e.waiting() != 0)
+}
+/// After the event: what came, with all that is there already, and whether there is no more.
+pub fn End.take(mut e: End) -> (Vec<u8>, bool) needs { host.win.All, std.Unsafe } {
+    let .Some(first) = e.done() else { return ([], true) }
+    let n = first.to_u64()
+    while n < e.room {
+        let there = std.num.min(e.waiting().to_u64(), e.room - n)
+        if there == 0 { break }
+        e.fresh()
+        if !on_its_way(win.ReadFile(e.pipe, e.at + HEAD + n, there.to_u32(), 0, e.at)) { return (win.bytes_at(e.at + HEAD, n), true) }
+        let .Some(more) = e.done() else { return (win.bytes_at(e.at + HEAD, n), true) }
+        n += more.to_u64()
+    }
+    (win.bytes_at(e.at + HEAD, n), false)
+}
+
+/// Writes as much of it as has room. False when nobody reads it any more.
+pub fn End.write(mut e: End, bytes: [u8]) -> bool needs { host.win.All, std.Unsafe } {
+    if e.pipe.raw == 0 || e.event.raw == 0 || e.busy { return false }
+    let n = std.num.min(bytes.len(), e.room)
+    win.put_bytes(e.at + HEAD, bytes[..n])
+    e.fresh()
+    e.busy = on_its_way(win.WriteFile(e.pipe, e.at + HEAD, n.to_u32(), 0, e.at))
+    e.busy
+}
+/// After the event: how much was written, none when that failed.
+pub fn End.wrote(mut e: End) -> Option<u64> needs { host.win.All, std.Unsafe } { match e.done() { .Some(n) => .Some(n.to_u64()), .None => .None } }

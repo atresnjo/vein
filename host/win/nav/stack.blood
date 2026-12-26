@@ -1,0 +1,454 @@
+/// `navstack` and `navpage`: a stack of pages of which the top one shows. The others are hidden and keep where they are. A page
+/// that Blood takes away stays, by `leaves`, until it has moved out of sight, and is let go then. What shows, comes and goes is told
+/// by pages.blood, which knows a page by its id.
+namespace host.win.nav.stack
+
+@derive(Copy, win.Held) pub struct Inner {
+    pages: host.win.nav.pages.Stack
+    /// While one page moves for another: its frames, when they began, 0 before the first one, how it moves and along which curve.
+    ticket: u64, began: f64
+    how: host.win.nav.pages.Move, way: host.win.motion.clock.Way
+    /// What lies over both then.
+    flight: host.Ref
+    /// The shader that is to change them is being asked.
+    starts: bool
+}
+pub const STACK: win.Kind<Inner> = win.kind("host.win.nav.stack")
+
+/// `of` is the stack around it, from its first arguments on.
+@derive(Copy, win.Held) struct Leaf { of: host.Ref, flags: u32, title: win.Text }
+const PAGE: win.Kind<Leaf> = win.kind("host.win.nav.page")
+
+/// What grows out of the element with the same name on the other page: facet 460.
+@derive(Copy, win.Held) struct Twin { name: win.Text }
+const TWIN: host.Side<Twin> = host.side("host.win.nav.twin")
+
+/// The one that was used last, for the keys while nothing has them.
+const RECENT: win.Fixed<host.Ref> = win.fixed("host.win.nav.stack.recent")
+const SWIPE: win.Fixed<host.win.nav.pages.Swipe> = win.fixed("host.win.nav.stack.swipe")
+
+pub fn load() needs { host.win.All, std.Unsafe } {
+    STACK.begin()
+    let t: host.NodeCalls = STACK.face()
+    host.NodeCalls_on.args(t, { me, n, move r => set(me, n, r) })
+    host.NodeCalls_on.gone(t, { me, n => gone(me, n) })
+    host.NodeCalls_on.rolls(t, { me, _ => rolls(me) })
+    host.NodeCalls_on.press(t, { me, n, p => press(me, n, p) })
+    win.like(t, host.plain())
+    STACK.done()
+    host.on_native("navstack", { => made() })
+
+    PAGE.begin()
+    let p: host.NodeCalls = PAGE.face()
+    host.win.nav.room.methods(p)
+    host.NodeCalls_on.args(p, { me, n, move r => set_page(me, n, r) })
+    host.NodeCalls_on.leaves(p, { _, n => leaves(n) })
+    host.NodeCalls_on.gone(p, { _, n => page_gone(n) })
+    win.like(p, host.plain())
+    let s: host.SpeaksCalls = PAGE.face()
+    host.SpeaksCalls_on.axAbout(s, { me, _, _, mut says, texts => about(me, mut says, texts) })
+    win.like(s, host.win.access.speakers.plain())
+    PAGE.done()
+    host.on_native("navpage", { => host.made(PAGE) })
+
+    FLIGHT.begin()
+    let f: host.NodeCalls = FLIGHT.face()
+    host.NodeCalls_on.draw(f, { me, _, d => draw_flight(me, d) })
+    host.NodeCalls_on.reach(f, { _, _ => 0.0 })
+    win.like(f, host.plain())
+    FLIGHT.done()
+
+    host.on_facet(460, { _, n, move bytes => twin(n, bytes) })
+    host.win.core.hooks.on_message({ w, message, a, b, mut result => heard(w, message, a, b, mut result) })
+    host.win.core.hooks.on_pointer({ w, phase, move _, under => pointed(w, phase, under) })
+    host.win.core.hooks.on_unused({ w, k => unused(w, k) })
+}
+
+// ---- The stack
+
+fn made() -> host.Node needs { host.win.All, std.Unsafe } {
+    let n = host.made(STACK)
+    n.set_clip(1)
+    STACK.edit(n.calls(), { mut s => s.pages = host.win.nav.pages.Stack.new() })
+    n
+}
+fn set(me: host.NodeCalls, n: host.Node, args: host.Reader) needs { host.win.All, std.Unsafe } {
+    let r = args
+    let (flags, depth) = (r.u32(), r.u32())
+    STACK.edit(me, { mut s => s.pages.hear(flags, depth) })
+    host.win.nav.room.begin(n)
+    host.win.nav.room.changed(n)
+}
+fn gone(me: host.NodeCalls, n: host.Node) needs { host.win.All, std.Unsafe } {
+    host.stop_frames(STACK.edit(me, { mut s => let t = s.ticket; s.ticket = 0; t }))
+    host.win.nav.room.end(n)
+}
+pub fn arrange(n: host.Node) needs { host.win.All, std.Unsafe } {
+    let f = n.frame()
+    let top = host.win.nav.room.covered(n)
+    for r in host.win.nav.room.kept(host.win.nav.room.rooms(n, PAGE)) {
+        let p = r.get()
+        if !p.empty() { host.win.nav.room.give(p, host.Rect { x: 0.0, y: 0.0, w: f.w, h: f.h }, top) }
+    }
+}
+/// The page with this id in it, also one on its way out, which has another slot by then. None for 0.
+fn page(n: host.Node, id: u64) -> host.Node needs { host.win.All, std.Unsafe } {
+    if id != 0 { for c in n.children() { if c.id() == id { return c } } }
+    host.NONE
+}
+/// Whether one sees how its pages move.
+fn seen(n: host.Node) -> bool needs { host.win.All, std.Unsafe } {
+    let w = n.window()
+    !w.empty() && w.open() && host.win.nav.room.shows(n)
+}
+
+/// Another page may be on top now.
+pub fn settle(n: host.Node) needs { host.win.All, std.Unsafe } {
+    let me = n.calls()
+    let all = host.win.nav.room.rooms(n, PAGE)
+    let known: Vec<host.win.nav.pages.Page> = []
+    for p in all { known.push(leaf(p)) }
+    let sight = seen(n) && n.frame().w > 0.0
+    let .Some(turn) = STACK.edit(me, { mut s => s.pages.next(known[..], sight) }) else {
+        let s = STACK.state(me).pages
+        for p in all { host.win.nav.room.show(p, s.shows(p.id())) }
+        return
+    }
+    finish(n)
+    STACK.edit(me, { mut s => s.pages.turn(turn) })
+    let now = STACK.state(me).pages
+    let (to, was) = (page(n, now.comes), page(n, now.goes))
+    for p in all { if p != to && p != was { host.win.nav.room.show(p, false) } }
+    if !to.empty() { host.win.nav.room.show(to, true) }
+    if !was.empty() {
+        if host.win.nav.room.shows(n) { RECENT.set(n.keep()) }
+        host.win.nav.room.unfocus(was)
+    }
+    if !to.empty() && !was.empty() {
+        // The page that belongs above is drawn after the other.
+        let _ = if turn.back { was.move_over(to) } else { to.move_over(was) }
+        if sight { start(n, turn, to, was) }
+    }
+    let (stack, comes, goes) = (n.keep(), to.keep(), if was.empty() || was.leaving() { host.NONE.keep() } else { was.keep() })
+    moved(comes, 0.0, false)
+    moved(goes, 0.0, true)
+    let still = stack.get()
+    if still.empty() { return }
+    let s = STACK.state(me)
+    if s.ticket == 0 && !s.pages.passes { finish(still) }
+}
+/// Tells a page that it begins to move, 0, or that it is there, 1.
+fn moved(p: host.Ref, state: f32, leaving: bool) needs { host.win.All, std.Unsafe } {
+    let n = p.get()
+    if n.empty() { return }
+    let b = host.bytes()
+    b.u32(if leaving { 1 } else { 0 })
+    n.emit(host.win.nav.room.ON_MOVED, state, b.all())
+}
+
+fn start(n: host.Node, t: host.win.nav.pages.Turn, to: host.Node, was: host.Node) needs { host.win.All, std.Unsafe } {
+    let me = n.calls()
+    let above = if t.back { was } else { to }
+    if host.win.draw.effect.passes(above) {
+        STACK.edit(me, { mut s => s.pages.passes = true; s.starts = true })
+        // From a picture of the page that goes, alone, to the one that comes.
+        host.win.draw.effect.pass(above, n, [to], t.back, true)
+        if STACK.edit(me, { mut s => s.starts = false; s.pages.passes }) { host.win.nav.room.show(was, false) }
+        return
+    }
+    let calm = host.win.core.app.reduce_motion()
+    let .Some(way) = t.how.glide(t.back, calm) else { return }
+    let how = t.how.shown(calm)
+    let flight = if how == .Shared { flies(n, was, to) } else { host.NONE.keep() }
+    STACK.edit(me, { mut s => s.how = how; s.way = way; s.flight = flight; s.began = 0.0 })
+    step(n, 0.0)
+    // The node itself, not a `Ref`: one that leaves gets another slot, and it moves until it is gone, which ends this.
+    let ticket = host.frames(n, { ms, n => tick(n, ms) })
+    STACK.edit(me, { mut s => s.ticket = ticket })
+}
+/// The shader is done, or there was nothing for it to do: effect.blood says so.
+pub fn passed(n: host.Node) needs { host.win.All, std.Unsafe } {
+    let ends = STACK.edit(n.calls(), { mut s => let on = s.pages.passes; s.pages.passes = false; on && !s.starts })
+    if ends { finish(n) }
+}
+fn tick(n: host.Node, ms: f64) -> bool needs { host.win.All, std.Unsafe } {
+    let s = STACK.edit(n.calls(), { mut s => if s.began == 0.0 { s.began = ms }; s })
+    let t = (ms - s.began) / 1000.0
+    if t < s.way.secs && s.pages.comes != 0 && s.pages.goes != 0 { step(n, t); return true }
+    STACK.edit(n.calls(), { mut s => s.ticket = 0 })
+    finish(n)
+    false
+}
+/// Both pages where they are `t` seconds on their way.
+fn step(n: host.Node, t: f64) needs { host.win.All, std.Unsafe } {
+    let s = STACK.state(n.calls())
+    let e = host.win.motion.clock.share(s.way, t).to_f32()
+    let flight = s.flight.get()
+    if !flight.empty() { FLIGHT.edit(flight.calls(), { mut f => f.at = e }); flight.redraw() }
+    let (to, was) = (page(n, s.pages.comes), page(n, s.pages.goes))
+    if to.empty() || was.empty() { return }
+    let above = (if s.pages.back { was } else { to }).paint()
+    let covers = above.opacity >= 1.0 && host.win.core.color.shown(above.bg) >> 24 == 255
+    let (a, b) = s.how.poses(s.pages.back, e, n.frame().w, n.rtl(), covers)
+    pose(to, a)
+    pose(was, b)
+}
+fn pose(p: host.Node, to: host.win.nav.pages.Pose) needs { host.win.All, std.Unsafe } {
+    let r = p.frame()
+    p.put_drawn(host.Rect { x: r.x + to.x, y: r.y + to.y, ..r })
+    p.set_fade(to.fade)
+    p.redraw()
+}
+/// Both are where they belong, and what Blood took away goes. Nothing when none is on its way.
+fn finish(n: host.Node) needs { host.win.All, std.Unsafe } {
+    let s = STACK.edit(n.calls(), { mut s => let before = s; let _ = s.pages.done(); s.ticket = 0; s.flight = host.Ref { slot: 0, id: 0 }; before })
+    host.stop_frames(s.ticket)
+    if s.pages.passes { host.win.draw.effect.end(n) }
+    let flight = s.flight.get()
+    if !flight.empty() { land(flight); host.win.core.loop.put_away(flight) }
+    let (a, b) = (page(n, s.pages.comes), page(n, s.pages.goes))
+    if a.empty() && b.empty() { return }
+    let (came, went) = (a.keep(), if b.empty() || b.leaving() { host.NONE.keep() } else { b.keep() })
+    let rests = host.win.nav.pages.Pose {}
+    if !a.empty() { pose(a, rests) }
+    if !b.empty() {
+        pose(b, rests)
+        let top = if s.pages.top is .Some(p) { p.id } else { 0 }
+        if b.leaving() { host.win.core.loop.release(b) } else if b.id() != top { host.win.nav.room.show(b, false) }
+    }
+    n.redraw()
+    moved(came, 1.0, false)
+    moved(went, 1.0, true)
+}
+
+// ---- A page
+
+fn leaf(p: host.Node) -> host.win.nav.pages.Page needs { host.win.All, std.Unsafe } { host.win.nav.pages.Page.of(p.id(), PAGE.state(p.calls()).flags) }
+/// The stack a page is in, or was in until now.
+fn stack_of(p: host.Node) -> host.Node needs { host.win.All, std.Unsafe } {
+    let around = p.parent()
+    if around.has(STACK) { around } else { PAGE.state(p.calls()).of.get() }
+}
+/// The id of the page that shows, or comes, in the stack around this one. None for what is no such page.
+pub fn top_of(n: host.Node) -> Option<u64> needs { host.win.All, std.Unsafe } {
+    if !n.has(PAGE) { return .None }
+    let around = stack_of(n)
+    if around.empty() { return .None }
+    .Some(if STACK.state(around.calls()).pages.top is .Some(p) { p.id } else { 0 })
+}
+fn set_page(me: host.NodeCalls, n: host.Node, args: host.Reader) needs { host.win.All, std.Unsafe } {
+    let r = args
+    host.win.nav.room.set_index(n, r.u32())
+    let flags = r.u32()
+    // Colors for hosts that draw a bar.
+    for _ in 0..3 { let _ = r.color() }
+    let title = win.kept(r.str())
+    PAGE.edit(me, { mut s => s.flags = flags; s.title = title })
+    let around = n.parent()
+    if PAGE.state(me).of.id == 0 && around.has(STACK) {
+        let of = around.keep()
+        PAGE.edit(me, { mut s => s.of = of })
+        n.set_hidden(true)
+    }
+    host.win.nav.room.changed(around)
+}
+/// It stays for its way out where it was on top and one sees it.
+fn leaves(p: host.Node) -> bool needs { host.win.All, std.Unsafe } {
+    let n = stack_of(p)
+    if n.empty() { return host.plain().leaves(p) }
+    host.win.nav.room.changed(n)
+    if STACK.state(n.calls()).pages.changes(p.id()) { finish(n) }
+    let (it, sight) = (leaf(p), seen(n))
+    STACK.edit(n.calls(), { mut s => s.pages.keeps(it, sight) }) || host.plain().leaves(p)
+}
+fn page_gone(p: host.Node) needs { host.win.All, std.Unsafe } {
+    let (n, id) = (stack_of(p), p.id())
+    if !n.empty() { STACK.edit(n.calls(), { mut s => s.pages.forget(id) }) }
+}
+fn about(me: host.SpeaksCalls, mut says: host.Says, texts: host.About) needs { host.win.All, std.Unsafe } {
+    says.role = host.win.access.R_PANE
+    texts.say(host.ABOUT_NAME, PAGE.state(me).title.get())
+}
+
+// ---- Elements that go from one page to the other
+
+@derive(Copy, win.Held) struct Pair { from: win.Strong<win.ID2D1Image>, to: win.Strong<win.ID2D1Image>, begin: host.Rect, end: host.Rect }
+/// What lies over both pages meanwhile. `covered` is what the pictures stand for: it is not seen until they are there.
+@derive(Copy, win.Held) struct Flight { pairs: win.List<Pair>, covered: win.List<host.Ref>, at: f32, generation: u32 }
+const FLIGHT: win.Kind<Flight> = win.kind("host.win.nav.flight")
+
+fn twin(n: host.Node, bytes: host.Reader) needs { host.win.All, std.Unsafe } {
+    if n.empty() { return }
+    if !bytes.has() { TWIN.drop(n); return }
+    let r = bytes
+    TWIN.set(n, Twin { name: win.kept(r.str()) })
+}
+fn named(n: host.Node, mut names: Vec<str>, mut all: Vec<host.Node>) needs { host.win.All, std.Unsafe } {
+    if n.hidden() { return }
+    let f = n.frame()
+    if TWIN.find(n) is .Some(t) { if f.w > 0.0 && f.h > 0.0 { names.push(t.name.get()); all.push(n) } }
+    for c in host.its().inside(n).children() { named(c, mut names, mut all) }
+}
+/// Puts it over the stack, with the elements that both pages have.
+fn flies(n: host.Node, from: host.Node, to: host.Node) -> host.Ref needs { host.win.All, std.Unsafe } {
+    let flight = host.made(FLIGHT)
+    let generation = host.gfx().generation
+    FLIGHT.edit(flight.calls(), { mut f => f.generation = generation })
+    let (old_names, old): (Vec<str>, Vec<host.Node>) = ([], [])
+    let (new_names, new): (Vec<str>, Vec<host.Node>) = ([], [])
+    named(from, mut old_names, mut old)
+    named(to, mut new_names, mut new)
+    for both in host.win.nav.pages.pairs(old_names[..], new_names[..]) { fly(n, flight, old[both.0], new[both.1]) }
+    host.win.core.loop.attach(flight, n)
+    let f = n.frame()
+    host.plain().setFrame(flight, host.Rect { x: 0.0, y: 0.0, w: f.w, h: f.h }, false)
+    flight.keep()
+}
+fn fly(n: host.Node, flight: host.Node, a: host.Node, b: host.Node) needs { host.win.All, std.Unsafe } {
+    if host.win.core.node.seen_of(a).w <= 0.0 && host.win.core.node.seen_of(b).w <= 0.0 { return }
+    let from: win.Own<win.ID2D1Image> = host.win.core.draw.picture(a)
+    defer from.release()
+    let to: win.Own<win.ID2D1Image> = host.win.core.draw.picture(b)
+    defer to.release()
+    if from.empty() || to.empty() { return }
+    let p = Pair { from: win.strong(from.it()), to: win.strong(to.it()), begin: place(n, a), end: place(n, b) }
+    let (x, y) = (a.keep(), b.keep())
+    FLIGHT.edit(flight.calls(), { mut f => f.pairs.push(p); f.covered.push(x); f.covered.push(y) })
+    for one in [a, b] { one.set_fade(0.0); one.redraw() }
+}
+/// Where an element is in the stack. A picture is as large as that, wherever it stands turned or scaled.
+fn place(n: host.Node, of: host.Node) -> host.Rect needs { host.win.All, std.Unsafe } {
+    let (m, f) = (of.to_window(), of.frame())
+    let a = n.local(host.Point { x: m.dx, y: m.dy })
+    let b = n.local(host.Point { x: f.w * m.m11 + f.h * m.m21 + m.dx, y: f.w * m.m12 + f.h * m.m22 + m.dy })
+    host.Rect { x: a.x.min(b.x), y: a.y.min(b.y), w: (b.x - a.x).abs(), h: (b.y - a.y).abs() }
+}
+/// The elements themselves are seen again.
+fn land(flight: host.Node) needs { host.win.All, std.Unsafe } {
+    let all = FLIGHT.state(flight.calls()).covered
+    for i in 0..all.len() {
+        let n = all.get(i).get()
+        if !n.empty() { n.set_fade(1.0); n.redraw() }
+    }
+}
+const FAR: f32 = 3.4028235e38
+fn draw_flight(me: host.NodeCalls, d: host.Draw) needs { host.win.All, std.Unsafe } {
+    let s = FLIGHT.state(me)
+    if s.generation != host.gfx().generation { return }
+    for i in 0..s.pairs.len() {
+        let p = s.pairs.get(i)
+        let at = host.win.nav.pages.flown(p.begin, p.end, s.at)
+        // The new one comes over the old one, so that nothing shows through halfway.
+        picture(d, p.from.get(), p.begin, at, 1.0)
+        picture(d, p.to.get(), p.end, at, s.at)
+    }
+    d.dc().SetTransform(d.at())
+}
+fn picture(d: host.Draw, of: win.ID2D1Image, own: host.Rect, r: host.Rect, much: f32) needs { host.win.All, std.Unsafe } {
+    if much <= 0.0 || own.w <= 0.0 || own.h <= 0.0 { return }
+    let (x, y, m) = (r.w / own.w, r.h / own.h, d.at())
+    d.dc().SetTransform(win.D2D1_MATRIX_3X2_F {
+        m11: x * m.m11, m12: x * m.m12, m21: y * m.m21, m22: y * m.m22,
+        dx: r.x * m.m11 + r.y * m.m21 + m.dx, dy: r.x * m.m12 + r.y * m.m22 + m.dy
+    })
+    if much >= 1.0 { whole(d, of); return }
+    host.win.core.draw.enter_layer(d, win.D2D1_LAYER_PARAMETERS1 {
+        contentBounds: win.D2D1_RECT_F { left: -FAR, top: -FAR, right: FAR, bottom: FAR }, maskAntialiasMode: win.D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+        maskTransform: win.D2D1_MATRIX_3X2_F { m11: 1.0, m22: 1.0 }, opacity: much
+    })
+    whole(d, of)
+    host.win.core.draw.leave(d)
+}
+/// All of a picture, at 0, 0.
+fn whole(d: host.Draw, of: win.ID2D1Image) needs { host.win.All, std.Unsafe } { d.dc().DrawImage(of, 0, 0, win.D2D1_INTERPOLATION_MODE_LINEAR, win.D2D1_COMPOSITE_MODE_SOURCE_OVER) }
+
+// ---- Back: a button of the mouse, a key, fingers
+
+fn go_back(n: host.Node) needs { host.win.All, std.Unsafe } {
+    let .Some(back) = STACK.state(n.calls()).pages.asks() else { return }
+    match back {
+        .Pop(stay) => n.emit(host.win.nav.room.ON_POP, stay.to_f32(), []),
+        .Ask => n.emit(host.win.nav.room.ON_BACK, 0.0, []),
+    }
+}
+/// The innermost one around `n` that can go back, or none.
+fn back_from(n: host.Node) -> host.Node needs { host.win.All, std.Unsafe } {
+    let at = n
+    while !at.empty() {
+        if at.has(STACK) && !at.leaving() && STACK.state(at.calls()).pages.can() { return at }
+        at = at.outward()
+    }
+    host.NONE
+}
+/// The one for a key or a button of the keyboard: it shows in the window, or none.
+fn meant(w: host.Window, from: host.Node) -> host.Node needs { host.win.All, std.Unsafe } {
+    let n = back_from(from)
+    if !n.empty() && n.window() == w && host.win.nav.room.shows(n) { n } else { host.NONE }
+}
+
+/// Fingers that swipe to where pages go, and nothing in it takes that: over the screen, or over a touchpad.
+fn rolls(me: host.NodeCalls) -> u32 needs { host.win.All, std.Unsafe } { let s = STACK.state(me).pages; if s.can() && s.swipes { 1 } else { 0 } }
+fn press(me: host.NodeCalls, n: host.Node, p: host.Press) -> bool needs { host.win.All, std.Unsafe } {
+    if p.phase != host.P_WHEEL || rolls(me) == 0 { return false }
+    let (id, ms, rtl) = (n.id(), host.now(), n.rtl())
+    match SWIPE.edit({ mut s => s.over(id, p.hand != 0, p.wheel[0], p.delta.x, ms, rtl) }) {
+        .Not => false,
+        .Takes => true,
+        .Back => { go_back(n); true }
+    }
+}
+
+/// The 16 bits from `at` on, with their sign.
+fn short(v: i64, at: i64) -> i32 { let x = (v >> at & 0xFFFF).to_i32(); if x < 0x8000 { x } else { x - 0x10000 } }
+fn heard(w: host.Window, message: u32, a: u64, b: i64, mut result: i64) -> bool needs { host.win.All, std.Unsafe } {
+    let high = (a >> 16 & 0xFFFF).to_i64()
+    match message {
+        win.WM_MOUSEWHEEL | win.WM_MOUSEHWHEEL => {
+            let down: Option<i32> = if message == win.WM_MOUSEWHEEL { .Some(short(high, 0)) } else { .None }
+            let ms = host.now()
+            SWIPE.edit({ mut s => s.wheel(down, ms) })
+            false
+        }
+        win.WM_XBUTTONDOWN | win.WM_XBUTTONDBLCLK => {
+            // A press beside a menu, or what a control opened, only closes that.
+            if high != win.XBUTTON1.to_i64() || host.win.overlay.menu.is_open() || host.win.controls.flyout.is_open() { return false }
+            let dots = w.scale()
+            let p = host.Point { x: short(b, 0).to_f32() / dots, y: short(b, 16).to_f32() / dots }
+            went_back(back_from(host.under_where(w, p, 0u32, { n, _ => n.has(STACK) })), mut result)
+        }
+        win.WM_APPCOMMAND => {
+            // The upper bits say which device it comes from.
+            if b >> 16 & 0xFFF != win.APPCOMMAND_BROWSER_BACKWARD.to_i64() || host.win.overlay.menu.is_open() { return false }
+            let f = w.focused()
+            went_back(meant(w, if f.empty() { RECENT.get().get() } else { f }), mut result)
+        }
+        _ => false,
+    }
+}
+fn went_back(n: host.Node, mut result: i64) -> bool needs { host.win.All, std.Unsafe } {
+    if n.empty() { return false }
+    result = 1
+    go_back(n)
+    true
+}
+fn pointed(w: host.Window, phase: u32, under: host.Node) needs { host.win.All, std.Unsafe } {
+    if phase != host.P_DOWN { return }
+    SWIPE.edit({ mut s => s.end() })
+    // A toolbar is for what lies below it.
+    let bar = host.win.core.window.toolbar(w)
+    if !under.empty() && !bar.empty() && under.is_in(bar) { return }
+    let n = under
+    while !n.empty() && !n.has(STACK) { n = n.outward() }
+    RECENT.set(n.keep())
+}
+/// Blood hears Escape and Alt+Left itself while the keyboard is with something in the stack.
+fn unused(w: host.Window, k: host.Key) -> bool needs { host.win.All, std.Unsafe } {
+    if !host.win.nav.pages.goes_back(k.vk(), k.mods(), k.down(), k.repeat()) || !w.focused().empty() { return false }
+    // A button for it comes first.
+    if k.vk() == host.win.controls.keys.ESCAPE && host.win.controls.control.escapes(w) { return false }
+    let n = meant(w, RECENT.get().get())
+    let stage = host.win.nav.room.stage(w)
+    if n.empty() || (!stage.empty() && !n.is_in(stage)) { return false }
+    go_back(n)
+    true
+}

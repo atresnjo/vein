@@ -1,0 +1,271 @@
+/// What pictures from the web decide without Windows: sites and their headers, the queue's order, what a server's
+/// words mean for keeping an answer, the files kept on the disk, and addresses that have their bytes in themselves.
+namespace host.win.picture.web
+
+pub const MOST_BODY: u64 = 536870912
+/// Bytes kept on the disk, and the most of one answer.
+pub const MOST_KEPT: u64 = 268435456
+pub const LARGEST_KEPT: u64 = 33554432
+/// When more is kept, the oldest go until no more than this is.
+pub const KEPT_AFTER: u64 = MOST_KEPT / 10 * 9
+pub const AT_ONCE: u64 = 32
+pub const PER_SITE: u64 = 6
+pub const REDIRECTS: u64 = 20
+/// The folder of the kept answers, in the app's cache folder.
+pub const FOLDER: str = "images"
+
+pub const NOT_URL: str = "This is not a URL."
+pub const EMPTY: str = "The response was empty."
+
+/// Scheme, host and port, as the address of a site.
+pub fn site(scheme: str, host: str, port: u64) -> str { "$scheme://$host:$port" }
+
+/// Whether a site's headers change: `had` as they were written, when it had any; `all` as they are written now, and whether
+/// there are any of them.
+pub fn differs(had: Option<Vec<u8>>, all: [u8], any: bool) -> bool {
+    let .Some(h) = had else { return any }
+    if h.len() != all.len() { return true }
+    for i in 0..all.len() { if h[i] != all[i] { return true } }
+    false
+}
+
+/// Seconds since 1970 of a time as Windows counts it, in tenths of microseconds since 1601; 0 for what is before.
+pub fn since_1970(n: u64) -> u64 { if n < 116444736000000000 { 0 } else { (n - 116444736000000000) / 10000000 } }
+
+/// An answer kept on the disk, with what its server said of it.
+pub struct Kept {
+    url: str
+    /// ETag, and Last-Modified.
+    tag: str
+    changed: str
+    /// It is fresh to then, in seconds since 1970.
+    until: u64
+    /// It is no good without asking, even when the network fails.
+    strict: bool
+    body: Vec<u8>
+}
+
+const MARK: u64 = 0x31504956 // "VIP1"
+
+fn put32(mut b: Vec<u8>, n: u64) { for i in 0..4u64 { b.push((n >> (8 * i) & 255).to_u8()) } }
+fn put_str(mut b: Vec<u8>, s: str) {
+    let t: [u8] = s
+    put32(mut b, t.len())
+    b.push_bytes(t)
+    while b.len() % 4 != 0 { b.push(0) }
+}
+
+/// Its file: a mark, the address, what the server said, and the bytes.
+pub fn Kept.file(k: Kept) -> Vec<u8> {
+    let b: Vec<u8> = Vec.with_capacity(k.body.len() + k.url.len() + 64)
+    put32(mut b, MARK)
+    put_str(mut b, k.url)
+    put_str(mut b, k.tag)
+    put_str(mut b, k.changed)
+    put32(mut b, k.until & 0xFFFFFFFF)
+    put32(mut b, k.until >> 32)
+    put32(mut b, if k.strict { 1 } else { 0 })
+    b.push_bytes(k.body)
+    b
+}
+
+/// Reads as the host's `Reader` does: a number past the end is 0 and still counts, a text that does not fit is empty.
+@derive(Copy) struct Cursor { at: u64 }
+fn take32(f: [u8], mut c: Cursor) -> u64 {
+    let v = if c.at + 4 <= f.len() { host.win.picture.file.low(f, c.at, 4) } else { 0 }
+    c.at += 4
+    v
+}
+fn take_str(f: [u8], mut c: Cursor) -> str {
+    let n = take32(f, mut c)
+    if c.at > f.len() || n > f.len() - c.at { return "" }
+    let s = std.text.from_utf8_slice(f[c.at..c.at + n]) ?? ""
+    c.at += (n + 3) / 4 * 4
+    s
+}
+
+/// What a file holds for `url`; nothing when it is another's, damaged, or has no bytes.
+pub fn kept_of(f: [u8], url: str) -> Option<Kept> {
+    let c = Cursor { at: 0 }
+    if take32(f, mut c) != MARK { return .None }
+    let (u, tag, changed) = (take_str(f, mut c), take_str(f, mut c), take_str(f, mut c))
+    let until = take32(f, mut c) | take32(f, mut c) << 32
+    let strict = take32(f, mut c) != 0
+    if u != url || c.at >= f.len() { return .None }
+    let body: Vec<u8> = Vec.with_capacity(f.len() - c.at)
+    body.push_bytes(f[c.at..])
+    .Some(Kept { url: u, tag, changed, until, strict, body })
+}
+
+/// The name of the file kept for `url`: 40 hex digits of its SHA-256.
+pub fn name_of(url: str) -> str {
+    let sum = std.crypto.sha256(url)
+    let hex: [u8] = "0123456789abcdef"
+    let b = std.bytes.Bytes.with_capacity(40)
+    for i in 0..20u64 {
+        b.push_byte(hex[(sum[i] >> 4).to_u64()])
+        b.push_byte(hex[(sum[i] & 15).to_u64()])
+    }
+    b.to_str() ?? ""
+}
+
+/// A file on the disk: its size, and when it was used last.
+@derive(Copy) pub struct Lying { size: u64, used: u64 }
+/// The order they go in when too much is kept: the longest unused first.
+pub fn oldest_first(all: [Lying]) -> Vec<u64> {
+    let order: Vec<u64> = Vec.new()
+    for i in 0..all.len() { order.push(i) }
+    order.sort_by { a, b => all[a].used.cmp(all[b].used) }
+    order
+}
+
+fn says(words: str, word: str) -> bool { words.contains(word) }
+
+/// A number of `Cache-Control`, as `max-age=60`, alone or among others.
+pub fn number(all: str, name: str) -> Option<u64> {
+    let b: [u8] = all
+    let n: [u8] = name
+    let at: u64 = 0
+    while at < b.len() {
+        let to = at
+        while to < b.len() && b[to] != ',' { to += 1 }
+        let s = at
+        while s < to && b[s] == ' ' { s += 1 }
+        if to - s > n.len() && host.win.picture.file.begins(b[s..to], name, 0) && b[s + n.len()] == '=' {
+            let v: u64 = 0
+            for i in (s + n.len() + 1)..to {
+                if b[i] == '"' { continue }
+                if b[i] < '0' || b[i] > '9' { break }
+                v = std.num.min(v * 10 + (b[i] - '0').to_u64(), 1u64 << 31)
+            }
+            return .Some(v)
+        }
+        at = to + 1
+    }
+    .None
+}
+
+/// What a server said of an answer, as far as keeping it goes. Dates are in seconds since 1970, nothing when they are
+/// missing or cannot be read.
+pub struct Said {
+    /// Cache-Control, without its case.
+    control: str = ""
+    age: str = ""
+    expires: str = ""
+    sent: Option<u64> = .None
+    expires_at: Option<u64> = .None
+    modified_at: Option<u64> = .None
+}
+
+/// It has to be asked for again before each use, even when the network fails.
+pub fn is_strict(control: str) -> bool { says(control, "no-cache") || says(control, "must-revalidate") }
+
+/// To when an answer is as good as a new one, `now` in seconds since 1970; 0 for not at all.
+pub fn fresh_until(s: Said, now: u64) -> u64 {
+    let sent = s.sent ?? now
+    if says(s.control, "no-cache") { return 0 }
+    let age: u64 = 0
+    let a: [u8] = s.age
+    for c in a { if c >= '0' && c <= '9' { age = std.num.min(age * 10 + (c - '0').to_u64(), 1u64 << 31) } }
+    if number(s.control, "max-age") is .Some(n) { return if n > age { now + n - age } else { 0 } }
+    if !s.expires.is_empty() {
+        return if s.expires_at is .Some(e) { if e > sent { now + (e - sent) } else { 0 } } else { 0 }
+    }
+    // It does not say: a tenth of the time it has been the same, a week at most.
+    if s.modified_at is .Some(c) { if sent > c { return now + std.num.min((sent - c) / 10, 604800u64) } }
+    0
+}
+
+/// Whether an answer may be kept: not what a site gives only to those with its headers, nor what is behind a password.
+pub fn may_keep(headers: u32, user: str) -> bool { headers == 0 && user.is_empty() }
+
+/// Whether an answer of `status` is worth keeping: when it may be, when it is the same for everyone (`vary` without its
+/// case), and when there is a way to use it again.
+pub fn worth_keeping(status: u32, control: str, vary: str, size: u64, until: u64, tag: str, changed: str) -> bool {
+    status == 200 && !says(control, "no-store") && !says(vary, "*") && !says(vary, "cookie") && size <= LARGEST_KEPT && (until > 0 || !tag.is_empty() || !changed.is_empty())
+}
+
+pub fn is_redirect(status: u32) -> bool { status == 301 || status == 302 || status == 303 || status == 307 || status == 308 }
+/// A redirect of a site with headers is followed by hand, `hops` of them so far with this one, never from a safe place
+/// to an open one.
+pub fn may_follow(hops: u64, from_secure: bool, to_secure: bool) -> bool { hops <= REDIRECTS && (to_secure || !from_secure) }
+
+/// What an answer comes to, once no redirect is followed.
+@derive(Eq) pub enum Outcome {
+    /// What is kept is good again: with the server's new words.
+    Refreshed
+    /// What is kept stands in.
+    Stale
+    Failed { why: str }
+    Body
+}
+/// `failed` says why when the server did not answer; `kept` whether what is kept is strict, when something is.
+pub fn outcome(status: u32, failed: Option<str>, kept: Option<bool>, empty: bool) -> Outcome {
+    let down = failed.is_some()
+    if kept.is_some() && !down && status == 304 { return .Refreshed }
+    // A kept copy stands in when the network fails, unless the server said it must not.
+    if kept == .Some(false) && (down || status >= 500) { return .Stale }
+    if failed is .Some(why) { return .Failed { why: why.clone() } }
+    if status >= 300 { return .Failed { why: "HTTP $status" } }
+    if empty { return .Failed { why: EMPTY } }
+    .Body
+}
+
+/// A download in the queue.
+pub struct Queued { going: bool, urgent: bool, site: str }
+/// Which of the queue start now, the urgent first, each in its turn: 32 at once, 6 for a site.
+pub fn starting(all: [Queued]) -> Vec<u64> {
+    let busy: Map<str, u64> = Map.new()
+    let count: u64 = 0
+    for q in all {
+        if q.going {
+            busy.insert(q.site.clone(), (busy.lookup(q.site) ?? 0) + 1)
+            count += 1
+        }
+    }
+    let out: Vec<u64> = Vec.new()
+    for urgent in [true, false] {
+        for i in 0..all.len() {
+            if count >= AT_ONCE { return out }
+            let q = all[i]
+            let n = busy.lookup(q.site) ?? 0
+            if q.going || q.urgent != urgent || n >= PER_SITE { continue }
+            busy.insert(q.site.clone(), n + 1)
+            count += 1
+            out.push(i)
+        }
+    }
+    out
+}
+
+/// Whether an address has its bytes in itself.
+pub fn is_data(url: str) -> bool {
+    let b: [u8] = url
+    b.len() >= 5 && host.win.picture.file.lower(b[0]) == 'd' && host.win.picture.file.lower(b[1]) == 'a' && host.win.picture.file.lower(b[2]) == 't'
+        && host.win.picture.file.lower(b[3]) == 'a' && b[4] == ':'
+}
+
+fn hex_digit(c: u8) -> u64 {
+    let l = host.win.picture.file.lower(c)
+    if c >= '0' && c <= '9' { (c - '0').to_u64() } else if l >= 'a' && l <= 'f' { (l - 'a').to_u64() + 10 } else { 16 }
+}
+
+/// The bytes of a `data:` address, escaped or in base64; empty when it has none.
+pub fn data_bytes(url: str) -> Vec<u8> {
+    let b: [u8] = url
+    let out: Vec<u8> = Vec.new()
+    let comma = b.len()
+    for i in 0..b.len() { if b[i] == ',' { comma = i; break } }
+    if comma == b.len() { return out }
+    let i = comma + 1
+    while i < b.len() {
+        if b[i] == '%' && i + 2 < b.len() && hex_digit(b[i + 1]) < 16 && hex_digit(b[i + 2]) < 16 {
+            out.push((hex_digit(b[i + 1]) * 16 + hex_digit(b[i + 2])).to_u8())
+            i += 3
+        } else {
+            out.push(b[i])
+            i += 1
+        }
+    }
+    if host.win.picture.file.lowered(url[0..comma]).contains(";base64") { host.win.picture.hash.unbase64(out) } else { out }
+}

@@ -1,0 +1,192 @@
+/// What makes the app an installed one, and its removal, as data for Windows to carry out: its entry in Windows' list
+/// of apps, what is taken away with it, and the arguments the installer and Windows' settings start it with. All of it
+/// is the user's own (HKEY_CURRENT_USER), so nobody has to be an administrator.
+namespace host.win.update.setup
+
+/// Below HKEY_CURRENT_USER.
+pub const CLASSES: str = "Software\\Classes\\"
+pub const CURRENT: str = "Software\\Microsoft\\Windows\\CurrentVersion\\"
+
+// The arguments of the host's own, first on the command line. `QUIET`, last, has it ask and show nothing.
+pub const INSTALL: str = "--vein-install"
+pub const UNINSTALL: str = "--vein-uninstall"
+pub const REMOVE: str = "--vein-remove"
+pub const QUIET: str = "--quiet"
+
+/// What the program was started for, instead of being the app.
+@derive(Eq) pub enum Command {
+    /// By the installer, once the files are in place: make the entries.
+    Install
+    /// By Windows' settings: start a copy of this program elsewhere that removes the app.
+    Uninstall { quiet: bool }
+    /// That copy: wait for the process `before` to end, then remove the app in `folder`.
+    Remove { before: u32, folder: str, quiet: bool }
+}
+
+/// The command in `args`, those after the program's name. None for the app.
+pub fn command(args: [str]) -> Option<Command> {
+    if args.is_empty() { return .None }
+    let quiet = args[args.len() - 1] == QUIET
+    if args[0] == INSTALL { return .Some(.Install) }
+    if args[0] == UNINSTALL { return .Some(.Uninstall { quiet }) }
+    if args[0] == REMOVE && args.len() > 2 { return .Some(.Remove { before: number(args[1]), folder: args[2].clone(), quiet }) }
+    .None
+}
+/// The digits at the start, as Windows' `wcstoul` reads them.
+priv fn number(s: str) -> u32 {
+    let n: u64 = 0
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c < '0' || c > '9' { break }
+        n = std.num.min(n * 10 + (c - '0').to_u64(), 0xFFFF_FFFF)
+    }
+    n.to_u32()
+}
+
+/// The arguments of the copy that removes the app, for the process `pid` and the app's `folder`.
+pub fn remove_args(pid: u32, folder: str, quiet: bool) -> str { "${REMOVE} ${pid} \"${folder}\"${if quiet { " ${QUIET}" } else { "" }}" }
+
+/// The folder in the one for temporary files that the copy runs in, from a unique name.
+pub fn spare(unique: str) -> str {
+    "vein-${unique[0..unique.floor_char_boundary(std.num.min(8u64, unique.len()))]}"
+}
+
+/// What the copy has the command prompt do when it ended, from the folder for temporary files: take its folder `mine`
+/// away. None when it does not run from a folder of `spare`.
+pub fn cleanup(mine: str) -> Option<str> {
+    if !mine.starts_with("vein-") { return .None }
+    .Some("/d /c ping -n 4 127.0.0.1 >nul & rd /s /q ${mine}")
+}
+
+// ---- Windows' list of apps
+
+/// The key of the app's entry.
+pub fn entry_key(id: str) -> str { "${CURRENT}Uninstall\\${id}" }
+
+/// The version Windows shows: with the build after it when that says something more.
+pub fn shown_version(version: str, build: str) -> str {
+    if build == "" || build == version { version.clone() } else { "${version} (${build})" }
+}
+
+/// A value of a key: text (REG_SZ) or a number (REG_DWORD).
+@derive(Eq) pub enum Value { Text(str), Number(u32) }
+@derive(Eq) pub struct Put { name: str, value: Value }
+
+/// What the entry says. `exe` is the program's whole path; `day` the date of today; `size` the bytes of the app's
+/// folder; `publisher` that of `trust.publisher`.
+pub struct Installed { name: str, version: str, build: str, exe: str, folder: str, year: u32, month: u32, day: u32, size: u64, publisher: Option<str> }
+
+/// The values of the entry, in the order they are written. Whichever fails, the others are written all the same.
+pub fn entry(i: Installed) -> Vec<Put> {
+    let exe = "\"${i.exe}\""
+    let all: Vec<Put> = [
+        Put { name: "DisplayName", value: .Text(i.name.clone()) },
+        Put { name: "DisplayVersion", value: .Text(shown_version(i.version, i.build)) },
+        Put { name: "DisplayIcon", value: .Text("${exe},0") },
+    ]
+    if i.publisher is .Some(p) { all.push(Put { name: "Publisher", value: .Text(p.clone()) }) }
+    all.push(Put { name: "InstallLocation", value: .Text(i.folder.clone()) })
+    all.push(Put { name: "InstallDate", value: .Text("${digits(i.year, 4)}${digits(i.month, 2)}${digits(i.day, 2)}") })
+    all.push(Put { name: "UninstallString", value: .Text("${exe} ${UNINSTALL}") })
+    all.push(Put { name: "QuietUninstallString", value: .Text("${exe} ${UNINSTALL} ${QUIET}") })
+    all.push(Put { name: "EstimatedSize", value: .Number((i.size / 1024 & 0xFFFF_FFFF).to_u32()) })
+    all.push(Put { name: "NoModify", value: .Number(1) })
+    all.push(Put { name: "NoRepair", value: .Number(1) })
+    all
+}
+priv fn digits(n: u32, width: u64) -> str {
+    let s = "${n}"
+    while s.len() < width { s = "0${s}" }
+    s
+}
+
+/// Whether the entry is written again as the app starts: it was installed in this `folder` (`same` tells, as Windows
+/// compares paths), and shows another version than `version`, that of `shown_version`.
+pub fn stale(location: Option<str>, same: bool, shown: Option<str>, version: str) -> bool {
+    if location.is_none() || !same { return false }
+    if shown is .Some(s) { return s != version }
+    true
+}
+
+// ---- Removal
+
+/// What is taken away. Keys are below HKEY_CURRENT_USER.
+@derive(Eq) pub enum Act {
+    /// A key with all below it.
+    DropKey(str)
+    /// A value of a key.
+    DropValue { key: str, name: str }
+    /// The app's jump list, by its id.
+    DropJumps(str)
+    /// The app's link in the Start menu: `<name>.lnk` in the user's folder of programs.
+    DropShortcut(str)
+    /// Tell the shell that types of files changed.
+    Associations
+    /// A file, or a folder with all in it; what is in use stays, and the removal is not complete.
+    Erase(str)
+    /// What updates of processes that ended left in the folder (`swap.owner`).
+    Tidy(str)
+    /// The folder, when nothing else is in it.
+    Empty(str)
+}
+
+/// The app as its resource `VEIN` has it.
+pub struct App { id: str, name: str, schemes: Vec<str> }
+
+/// What the app and the installation wrote into the registry, where it names the program at `exe`: the keys that open
+/// its schemes and its type of files, its notices, its start at login, its jump list, link and entry. `read` gives
+/// the text of a value of a key ("" names its default value), None when it is not there.
+pub fn forget(app: App, exe: str, read: (str, str) -> Option<str>) -> Vec<Act> {
+    let acts: Vec<Act> = []
+    for scheme in app.schemes {
+        let key = "${CLASSES}${scheme}"
+        if scheme != "" && names(read("${key}\\shell\\open\\command", ""), exe) { acts.push(.DropKey(key)) }
+    }
+    let kind = "${app.id}.file"
+    if names(read("${CLASSES}${kind}\\shell\\open\\command", ""), exe) {
+        let types = read("${CLASSES}${kind}", "VeinTypes") ?? ""
+        for ext in types.split(" ") {
+            if ext != "" { acts.push(.DropValue { key: "${CLASSES}.${ext}\\OpenWithProgids", name: kind.clone() }) }
+        }
+        acts.push(.DropKey("${CLASSES}${kind}"))
+    }
+    let notices = "${CLASSES}AppUserModelId\\${app.id}"
+    if read(notices, "CustomActivator") is .Some(activator) {
+        if utf16_len(activator) == 38 && activator.starts_with("{") { acts.push(.DropKey("${CLASSES}CLSID\\${activator}")) }
+    }
+    acts.push(.DropKey(notices))
+    let run = "${CURRENT}Run"
+    if names(read(run, app.id), exe) {
+        acts.push(.DropValue { key: run, name: app.id.clone() })
+        acts.push(.DropValue { key: "${CURRENT}Explorer\\StartupApproved\\Run", name: app.id.clone() })
+    }
+    acts.push(.DropJumps(app.id.clone()))
+    acts.push(.DropShortcut("${app.name}.lnk"))
+    acts.push(.DropKey(entry_key(app.id)))
+    acts.push(.Associations)
+    acts
+}
+/// Whether a command starts the program at `exe`.
+priv fn names(command: Option<str>, exe: str) -> bool {
+    let .Some(c) = command else { return false }
+    c.starts_with("\"${exe}\"") || c == exe
+}
+priv fn utf16_len(s: str) -> u64 {
+    let n: u64 = 0
+    for c in s.chars() { n += if c > 0xFFFF { 2 } else { 1 } }
+    n
+}
+
+/// Whether the folder the copy was given is the app's: the program of this name in it has this app's id.
+pub fn is_ours(found: str, id: str) -> bool { found == id }
+
+/// After `forget`: the app's files in `folder`, whose program is `program`, and with `data` what it saved in `saved`.
+/// Only what the app is goes, and the folder when nothing else is in it.
+pub fn erase(folder: str, program: str, data: bool, saved: str) -> Vec<Act> {
+    let acts: Vec<Act> = [.Erase("${folder}\\${program}"), .Erase("${folder}\\resources"), .Tidy(folder.clone()), .Empty(folder.clone())]
+    if data { acts.push(.Erase(saved.clone())) }
+    acts
+}
+
+/// The exit code of `--vein-install`, `--vein-uninstall` and `--vein-remove`: 0 when all of it was done.
+pub fn exit_code(done: bool) -> u32 { if done { 0 } else { 1 } }

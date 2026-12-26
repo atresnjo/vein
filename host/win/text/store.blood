@@ -1,0 +1,541 @@
+/// The heart of the text store that input methods, dictation, the emoji panel and the touch keyboard work through on
+/// Windows (an `ITextStoreACP` of the Text Services Framework), without Windows: a copy of the text around the caret
+/// that they read and change while they hold a lock, and what they did, handed on as one `Composed` step once they let
+/// go. The COM object around it passes in what the framework said, and does what the answers say.
+///
+/// Places are UTF-16 units. Those of the store (ACPs) count from `base`; those of `Shown`, `Composed` and `Clause`
+/// count in the whole text. Answers carry the HRESULT the method returns, as its bits.
+namespace host.win.text.store
+
+pub const S_OK: u32 = 0
+pub const E_INVALIDARG: u32 = 0x8007_0057
+pub const E_UNEXPECTED: u32 = 0x8000_FFFF
+pub const TS_E_INVALIDPOS: u32 = 0x8004_0200
+pub const TS_E_NOLOCK: u32 = 0x8004_0201
+pub const TS_E_NOSELECTION: u32 = 0x8004_0205
+pub const TS_E_NOLAYOUT: u32 = 0x8004_0206
+pub const TS_E_INVALIDPOINT: u32 = 0x8004_0207
+pub const TS_E_SYNCHRONOUS: u32 = 0x8004_0208
+pub const TS_E_READONLY: u32 = 0x8004_0209
+pub const TS_S_ASYNC: u32 = 0x0004_0300
+
+/// `TS_LF_*`: how a lock is asked for and held.
+pub const LF_SYNC: u32 = 1
+pub const LF_READ: u32 = 2
+pub const LF_READWRITE: u32 = 6
+/// `TS_AS_*`: what the framework's sink wants to hear of.
+pub const AS_TEXT_CHANGE: u32 = 1
+pub const AS_SEL_CHANGE: u32 = 2
+pub const AS_LAYOUT_CHANGE: u32 = 4
+pub const AS_STATUS_CHANGE: u32 = 0x10
+/// `TS_SD_READONLY` of the dynamic flags, and the static flags it always has (`TS_SS_NOHIDDENTEXT`).
+pub const SD_READONLY: u32 = 1
+pub const SS_FLAGS: u32 = 8
+pub const DEFAULT_SELECTION: u32 = 0xFFFF_FFFF
+/// `TS_AE_*`: the end of a selection the caret is at.
+pub const AE_START: u32 = 1
+pub const AE_END: u32 = 2
+/// `TS_IAS_*` of InsertTextAtSelection.
+pub const IAS_NOQUERY: u32 = 1
+pub const IAS_QUERYONLY: u32 = 2
+/// `GXFPF_NEAREST` of GetACPFromPoint.
+pub const NEAREST: u32 = 2
+/// More than this many units and only the paragraphs of the selection are shown.
+pub const LONG_TEXT: u64 = 65536
+
+/// What may go in: everything; letters only, for one that hides them; or nothing.
+@derive(Copy, Eq) pub enum Takes { All, Letters, Nothing }
+/// The line an input method wants under a clause.
+@derive(Copy, Eq) pub enum Line { None, Solid, Dotted, Dashed, Wavy }
+@derive(Copy) pub struct Color { pub r: f32, pub g: f32, pub b: f32 }
+/// A part of what is being composed, and how it should look; `bold` for the one being converted.
+@derive(Copy, win.Held) pub struct Clause {
+    pub at: u32, pub length: u32, pub line: Line = .Dotted, pub bold: bool = false,
+    pub ink: Option<Color> = .None, pub back: Option<Color> = .None, pub rule: Option<Color> = .None
+}
+/// One step of an input method: `length` units at `at` become `text`; then the selection is `from`..`to` with the caret
+/// at `to`, and while `composing` the `count` units from `start` are not final yet.
+pub struct Composed {
+    pub at: u32 = 0, pub length: u32 = 0, pub text: Vec<u16> = [], pub from: u32 = 0, pub to: u32 = 0,
+    pub composing: bool = false, pub start: u32 = 0, pub count: u32 = 0, pub clauses: Vec<Clause> = []
+}
+/// What the text shows input methods: all of it, or the paragraphs around the selection when there is much, from
+/// `base` on; and the selection in the whole, the caret at `from` when `backwards`.
+pub struct Shown { pub text: Vec<u16>, pub base: u32 = 0, pub from: u32 = 0, pub to: u32 = 0, pub backwards: bool = false }
+@derive(Copy) pub struct Rect { pub x: f32 = 0.0, pub y: f32 = 0.0, pub w: f32 = 0.0, pub h: f32 = 0.0 }
+
+/// What an editor of `value` shows input methods, the selection from `anchor` to `caret`: dots for each unit of a
+/// secret one, and of a long one only the paragraphs the selection lies in.
+pub fn Shown.of(value: [u16], anchor: u32, caret: u32, secret: bool) -> Shown {
+    let (from, to) = (std.num.min(anchor, caret), std.num.max(anchor, caret))
+    if secret { return Shown { text: Vec.filled(value.len(), 0x25CFu16), from, to, backwards: caret < anchor } }
+    if value.len() <= LONG_TEXT { return Shown { text: copy(value, 0, value.len()), from, to, backwards: caret < anchor } }
+    let (a, _) = host.win.text.bounds.paragraph(value, from)
+    let (_, b) = host.win.text.bounds.paragraph(value, to)
+    Shown { text: copy(value, a.to_u64(), b.to_u64()), base: a, from, to, backwards: caret < anchor }
+}
+
+/// What to do with RequestLock.
+@derive(Copy, Eq) pub enum Ask {
+    /// Return `hr`.
+    Refuse { hr: u32 },
+    /// Return S_OK with `session` as its out value.
+    Answer { session: u32 },
+    /// Grant the lock now: `hold`, the sink's OnLockGranted, `release`, which may ask for another; then `flush` and,
+    /// when `late`, `sync`. The session's value is what the first OnLockGranted returned.
+    Grant { how: u32 }
+}
+/// What GetSelection gives: one selection (`got` 1) or none.
+@derive(Copy) pub struct Selection { pub hr: u32, pub start: u32 = 0, pub end: u32 = 0, pub ase: u32 = AE_END, pub got: u32 = 0 }
+/// What GetText gives: `n` units of the store from `at` (copied when there is room and a buffer, as one plain run),
+/// and where to go on.
+@derive(Copy) pub struct Span { pub hr: u32, pub at: u32 = 0, pub n: u32 = 0, pub next: i32 = 0 }
+/// Two places, as QueryInsert, GetEndACP (`to`), InsertTextAtSelection asked only (`from`, `to`) and GetTextExt (in the
+/// whole) give them.
+@derive(Copy) pub struct Places { pub hr: u32, pub from: i32 = 0, pub to: i32 = 0 }
+/// A `TS_TEXTCHANGE`.
+@derive(Copy, Eq) pub struct TextChange { pub start: i32, pub old_end: i32, pub new_end: i32 }
+/// What SetText and InsertTextAtSelection did; `a`..`b` is what went in, for the out values when `tells`.
+@derive(Copy) pub struct Written { pub hr: u32, pub change: TextChange = TextChange { start: 0, old_end: 0, new_end: 0 }, pub a: i32 = 0, pub b: i32 = 0, pub tells: bool = false }
+/// The attributes input methods ask for that the store answers (others are left out): GUID_PROP_INPUTSCOPE as an
+/// ITfInputScope (VT_UNKNOWN), TSATTRID_Text_VerticalWriting as VT_BOOL false, TSATTRID_Text_Orientation as VT_I4 0.
+@derive(Copy, Eq, win.Held) pub enum Attr { Scope, Vertical, Orientation, Other }
+/// What the sink is to hear after the text said something: OnTextChange(0, `text`), OnSelectionChange,
+/// OnLayoutChange(TS_LC_CHANGE, view), in that order.
+@derive(Copy) pub struct Notes { pub text: Option<TextChange> = .None, pub selection: bool = false, pub layout: bool = false }
+/// What screen readers hear of a composition (access::composes): `text`, at `at` for `count` in the whole, the clause
+/// being converted, and whether it is final now.
+pub struct Spoken { pub text: Vec<u16>, pub at: u32, pub count: u32, pub target: (u32, u32), pub done: bool }
+/// What a flush has the text do (`type`), and screen readers say.
+pub struct Flushed { pub step: Composed, pub spoken: Option<Spoken> }
+
+/// The display attribute of a part (TF_DISPLAYATTRIBUTE): its line style (TF_LS_*), fBoldLine, bAttr (TF_ATTR_*), and
+/// its colors as COLORREFs, those of TF_CT_SYSCOLOR already looked up and none for TF_CT_NONE.
+@derive(Copy) pub struct Look { pub style: u32, pub bold_line: bool, pub attr: i32, pub ink: Option<u32>, pub back: Option<u32>, pub rule: Option<u32> }
+/// A COLORREF (0x00BBGGRR) as a color.
+pub fn color_of(cr: u32) -> Color {
+    Color { r: (cr & 0xFF).to_f32() / 255.0, g: ((cr >> 8) & 0xFF).to_f32() / 255.0, b: ((cr >> 16) & 0xFF).to_f32() / 255.0 }
+}
+fn color(c: Option<u32>) -> Option<Color> { if c is .Some(cr) { .Some(color_of(cr)) } else { .None } }
+/// The clause for a part with a look, at a place of the whole.
+pub fn clause_of(l: Look, at: u32, length: u32) -> Clause {
+    let line = match l.style { 1 => Line.Solid, 2 => Line.Dotted, 3 => Line.Dashed, 4 => Line.Wavy, _ => Line.None }
+    // TF_ATTR_TARGET_CONVERTED and TF_ATTR_TARGET_NOTCONVERTED: what the input method works on now.
+    let bold = l.bold_line || l.attr == 1 || l.attr == 3
+    Clause { at, length, line, bold, ink: color(l.ink), back: color(l.back), rule: color(l.rule) }
+}
+fn alike(a: [Clause], b: [Clause]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if a[i].at != b[i].at || a[i].length != b[i].length || a[i].line != b[i].line || a[i].bold != b[i].bold { return false }
+    }
+    true
+}
+
+/// The store of one text.
+pub struct Store {
+    // The copy the framework works on, places from `base` on, and what the text last said or was told.
+    priv text: Vec<u16>, priv was: Vec<u16>, priv base: u32, priv from: u32, priv to: u32, priv was_from: u32, priv was_to: u32,
+    priv backwards: bool,
+    priv lock: u32, priv pending: u32, priv late: bool,
+    priv advised: bool, priv wants: u32,
+    priv composing: bool, priv clauses: Vec<Clause>, priv restyled: bool,
+    priv told: bool, priv told_at: u32, priv told_count: u32,
+    priv asked: Vec<Attr>, priv last: Rect, priv client: bool
+}
+
+pub fn Store.new() -> Store {
+    Store {
+        text: [], was: [], base: 0, from: 0, to: 0, was_from: 0, was_to: 0, backwards: false, lock: 0, pending: 0, late: false,
+        advised: false, wants: 0, composing: false, clauses: [], restyled: false, told: false, told_at: 0, told_count: 0,
+        asked: [], last: Rect {}, client: true
+    }
+}
+/// The text is gone; the framework may learn it later.
+pub fn Store.close(mut s: Store) { s.client = false }
+pub fn Store.size(s: Store) -> u32 { s.text.len().to_u32() }
+/// `n` units of the copy the framework works on, from `at` (what GetText copies out).
+pub fn Store.units(s: Store, at: u32, n: u32) -> Vec<u16> { copy(s.text.view_of(), at.to_u64(), at.to_u64() + n.to_u64()) }
+pub fn Store.base(s: Store) -> u32 { s.base }
+pub fn Store.locked(s: Store) -> bool { s.lock != 0 }
+pub fn Store.reads(s: Store) -> bool { s.lock & LF_READ != 0 }
+pub fn Store.writes(s: Store) -> bool { s.lock & LF_READWRITE == LF_READWRITE }
+/// Something is being composed (the framework gave a composition view).
+pub fn Store.composing(s: Store) -> bool { s.composing }
+/// The framework changed the copy and the text has not taken it yet: nothing of the layout is known for it.
+pub fn Store.dirty(s: Store) -> bool { s.text != s.was }
+/// The dynamic status flags (GetStatus, OnStatusChange).
+pub fn status(t: Takes) -> u32 { if t == .Nothing { SD_READONLY } else { 0 } }
+/// The value of GUID_COMPARTMENT_KEYBOARD_DISABLED: input methods leave a text alone that takes less than all.
+pub fn Store.keyboard_off(s: Store, t: Takes) -> bool { s.client && t != .All }
+
+// ---- The sink
+
+/// AdviseSink took a sink (or the same one again) with this mask.
+pub fn Store.advise(mut s: Store, mask: u32) { s.advised = true; s.wants = mask }
+pub fn Store.unadvise(mut s: Store) { s.advised = false; s.wants = 0 }
+fn Store.hears(s: Store, what: u32) -> bool { s.advised && s.wants & what != 0 }
+/// Whether the sink is to hear OnStatusChange, after `takes` changed.
+pub fn Store.status_note(s: Store) -> bool { s.hears(AS_STATUS_CHANGE) }
+
+// ---- The lock
+
+pub fn Store.request(mut s: Store, flags: u32) -> Ask {
+    if !s.advised || !s.client { return .Refuse { hr: E_UNEXPECTED } }
+    if s.lock != 0 {
+        if flags & LF_SYNC != 0 { return .Answer { session: TS_E_SYNCHRONOUS } }
+        s.pending |= flags & LF_READWRITE
+        return .Answer { session: TS_S_ASYNC }
+    }
+    .Grant { how: flags & LF_READWRITE }
+}
+/// The lock is held while OnLockGranted runs; the framework calls the methods below from inside it.
+pub fn Store.hold(mut s: Store, how: u32) { s.lock = how }
+/// OnLockGranted returned: the lock asked for meanwhile, to grant next, or 0.
+pub fn Store.release(mut s: Store) -> u32 {
+    s.lock = 0
+    let p = s.pending
+    s.pending = 0
+    p
+}
+/// Whether the text said something while the lock was held, which `sync` takes now.
+pub fn Store.late(mut s: Store) -> bool {
+    let l = s.late
+    s.late = false
+    l
+}
+
+// ---- What the text says
+
+/// Takes over the text as it is (when the store is opened).
+pub fn Store.take(mut s: Store, move shown: Shown) {
+    let n = shown.text.len().to_u32()
+    s.base = shown.base
+    s.from = std.num.min(shown.from - std.num.min(shown.from, shown.base), n)
+    s.to = std.num.min(shown.to - std.num.min(shown.to, shown.base), n)
+    s.backwards = shown.backwards
+    s.was_from = s.from
+    s.was_to = s.to
+    s.was = shown.text.clone()
+    s.text = shown.text
+}
+/// Takes over the text as it is now, and says what the sink is to hear of how it differs from what that knows. While
+/// the lock is held this waits for it to go.
+pub fn Store.sync(mut s: Store, move shown: Shown) -> Notes {
+    if !s.client { return Notes {} }
+    if s.lock != 0 { s.late = true; return Notes {} }
+    let same = shown.base == s.base
+    let caret = if shown.to < shown.base { s.text.len().to_u32() } else { std.num.min(shown.to - shown.base, s.text.len().to_u32()) }
+    let c = if same { host.win.text.editor.difference(s.text.view_of(), shown.text.view_of(), caret) } else { host.win.text.editor.Change { at: 0, length: s.text.len().to_u32(), with: shown.text.clone() } }
+    let words = c.length > 0 || !c.with.is_empty()
+    let chosen = !same || shown.from != s.base + s.from || shown.to != s.base + s.to
+    s.take(move shown)
+    if !words && !chosen || !s.advised { return Notes {} }
+    let n = Notes {}
+    if words && s.hears(AS_TEXT_CHANGE) {
+        let at = c.at.to_i32()
+        n.text = .Some(TextChange { start: at, old_end: at + c.length.to_i32(), new_end: at + c.with.len().to_i32() })
+    }
+    n.selection = chosen && s.hears(AS_SEL_CHANGE)
+    n.layout = s.placed()
+    n
+}
+/// Whether the sink is to hear OnLayoutChange now that the text moved on the screen.
+pub fn Store.placed(s: Store) -> bool { s.lock == 0 && s.client && s.hears(AS_LAYOUT_CHANGE) }
+/// Something around it scrolled or was laid out: whether the text's box is somewhere else, which the sink hears.
+pub fn Store.follow(mut s: Store, now: Rect) -> bool {
+    if !s.client || s.lock != 0 { return false }
+    if now.x == s.last.x && now.y == s.last.y && now.w == s.last.w && now.h == s.last.h { return false }
+    s.last = now
+    s.placed()
+}
+
+// ---- ITextStoreACP
+
+pub fn Store.selection(s: Store, index: u32, count: u32) -> Selection {
+    if !s.reads() { return Selection { hr: TS_E_NOLOCK } }
+    if index != 0 && index != DEFAULT_SELECTION { return Selection { hr: TS_E_NOSELECTION } }
+    if count == 0 { return Selection { hr: S_OK } }
+    Selection { hr: S_OK, start: s.from, end: s.to, ase: if s.backwards { AE_START } else { AE_END }, got: 1 }
+}
+pub fn Store.select(mut s: Store, count: u32, start: i32, end: i32, ase: u32) -> u32 {
+    if count == 0 { return E_INVALIDARG }
+    if !s.writes() { return TS_E_NOLOCK }
+    if start < 0 || end < start || end > s.size().to_i32() { return TS_E_INVALIDPOS }
+    s.from = start.to_u32()
+    s.to = end.to_u32()
+    s.backwards = ase == AE_START && s.from != s.to
+    S_OK
+}
+/// The end of a range, where -1 is the end of the store.
+fn Store.end_of(s: Store, b: i32) -> i32 { if b == -1 { s.size().to_i32() } else { b } }
+fn Store.within(s: Store, a: i32, b: i32) -> bool { a >= 0 && b >= a && b <= s.size().to_i32() }
+pub fn Store.read(s: Store, a: i32, b: i32, room: u32) -> Span {
+    if !s.reads() { return Span { hr: TS_E_NOLOCK } }
+    let end = s.end_of(b)
+    if !s.within(a, end) { return Span { hr: TS_E_INVALIDPOS } }
+    let n = (end - a).to_u32()
+    if room > 0 { n = std.num.min(n, room) }
+    Span { hr: S_OK, at: a.to_u32(), n, next: a + n.to_i32() }
+}
+pub fn Store.write(mut s: Store, a: i32, b: i32, with: [u16], t: Takes) -> Written {
+    if !s.writes() { return Written { hr: TS_E_NOLOCK } }
+    let end = s.end_of(b)
+    if !s.within(a, end) { return Written { hr: TS_E_INVALIDPOS } }
+    if status(t) & SD_READONLY != 0 { return Written { hr: TS_E_READONLY } }
+    s.put(a.to_u32(), end.to_u32(), with)
+    Written { hr: S_OK, change: TextChange { start: a, old_end: end, new_end: a + with.len().to_i32() } }
+}
+pub fn Store.insert(mut s: Store, flags: u32, with: [u16], t: Takes) -> Written {
+    let (was, end) = (s.from.to_i32(), s.to.to_i32())
+    if flags & IAS_QUERYONLY != 0 {
+        if !s.reads() { return Written { hr: TS_E_NOLOCK } }
+        return Written { hr: S_OK, a: was, b: end, tells: true }
+    }
+    if !s.writes() { return Written { hr: TS_E_NOLOCK } }
+    if status(t) & SD_READONLY != 0 { return Written { hr: TS_E_READONLY } }
+    s.put(s.from, s.to, with)
+    let n = with.len().to_i32()
+    Written { hr: S_OK, change: TextChange { start: was, old_end: end, new_end: was + n }, a: was, b: was + n, tells: flags & IAS_NOQUERY == 0 }
+}
+/// QueryInsert: a place out of the store is an argument of the wrong kind here, not a position.
+pub fn Store.query_insert(s: Store, a: i32, b: i32) -> Places {
+    if !s.within(a, b) { return Places { hr: E_INVALIDARG } }
+    Places { hr: S_OK, from: a, to: b }
+}
+pub fn Store.end(s: Store) -> Places {
+    if !s.reads() { return Places { hr: TS_E_NOLOCK } }
+    Places { hr: S_OK, to: s.size().to_i32() }
+}
+/// GetTextExt: the stretch of the whole text to ask the box of.
+pub fn Store.extent(s: Store, a: i32, b: i32) -> Places {
+    if !s.reads() { return Places { hr: TS_E_NOLOCK } }
+    let end = s.end_of(b)
+    if !s.within(a, end) { return Places { hr: TS_E_INVALIDPOS } }
+    // Answered again once the lock is gone; the framework asks again then.
+    if !s.client || s.dirty() { return Places { hr: TS_E_NOLAYOUT } }
+    Places { hr: S_OK, from: (s.base + a.to_u32()).to_i32(), to: (s.base + end.to_u32()).to_i32() }
+}
+/// Whether the box of a stretch is cut off by the text's own.
+pub fn clipped(one: Rect, all: Rect) -> bool { one.x < all.x || one.y < all.y || one.x + one.w > all.x + all.w || one.y + one.h > all.y + all.h }
+/// GetACPFromPoint before the place is looked up: whether the point can have one; `inside` the text's box.
+pub fn Store.can_hit(s: Store, window: bool, inside: bool, flags: u32) -> u32 {
+    if !window || !s.client || s.dirty() { return TS_E_NOLAYOUT }
+    if !inside && flags & NEAREST == 0 { return TS_E_INVALIDPOINT }
+    S_OK
+}
+/// GetACPFromPoint with the place of the whole nearest to the point.
+pub fn Store.hit(s: Store, place: u32) -> Places {
+    if place < s.base || place > s.base + s.size() { return Places { hr: TS_E_INVALIDPOINT } }
+    Places { hr: S_OK, from: (place - s.base).to_i32() }
+}
+
+/// RequestSupportedAttrs and RequestAttrsAtPosition.
+pub fn Store.ask(mut s: Store, all: [Attr]) {
+    s.asked.clear()
+    for a in all { if a != .Other { s.asked.push(a) } }
+}
+/// RequestAttrsTransitioningAtPosition: none.
+pub fn Store.unask(mut s: Store) { s.asked.clear() }
+/// RetrieveRequestedAttrs: what to answer, at most `room` of them, in order.
+pub fn Store.retrieve(mut s: Store, room: u32) -> Vec<Attr> {
+    let all: Vec<Attr> = []
+    for a in s.asked { if all.len() < room.to_u64() { all.push(a) } }
+    s.asked.clear()
+    all
+}
+
+fn Store.put(mut s: Store, a: u32, b: u32, with: [u16]) {
+    let t: Vec<u16> = Vec.with_capacity(s.text.len() - (b - a).to_u64() + with.len())
+    for i in 0..a.to_u64() { t.push(s.text[i]) }
+    for c in with { t.push(c) }
+    for i in b.to_u64()..s.text.len() { t.push(s.text[i]) }
+    s.text = t
+    s.from = a + with.len().to_u32()
+    s.to = s.from
+    s.backwards = false
+}
+
+// ---- What is composed
+
+/// A range of an ITfRangeACP (GetExtent; 0, 0 when that fails) within the store.
+pub fn Store.clamp(s: Store, at: i32, n: i32) -> (u32, u32) {
+    let size = s.size().to_i32()
+    let a = std.num.clamp(at, 0, size)
+    (a.to_u32(), std.num.clamp(n, 0, size - a).to_u32())
+}
+/// The clause of a part of what is composed, none for an empty part.
+pub fn Store.clause(s: Store, l: Look, at: i32, n: i32) -> Option<Clause> {
+    let (a, length) = s.clamp(at, n)
+    if length == 0 { return .None }
+    .Some(clause_of(l, s.base + a, length))
+}
+/// OnStartComposition: whether it may begin.
+pub fn Store.start(mut s: Store, t: Takes) -> bool {
+    let ok = s.client && t == .All && !s.composing
+    if ok { s.composing = true; s.clauses.clear() }
+    ok
+}
+/// OnEndComposition: whether to `flush` now.
+pub fn Store.stop(mut s: Store) -> bool {
+    s.composing = false
+    s.clauses.clear()
+    s.lock == 0
+}
+/// OnEndEdit, with the clauses of what is composed now (none when nothing is): whether to `flush` now.
+pub fn Store.restyle(mut s: Store, move now: Vec<Clause>) -> bool {
+    if alike(now.view_of(), s.clauses.view_of()) { return false }
+    s.clauses = now
+    s.restyled = true
+    s.lock == 0
+}
+
+/// What changed while the lock was held, as one step for the text, or none when nothing did. `view` is the extent of
+/// the composition view's range, read while composing. After the text took the step, `sync` with what it shows.
+pub fn Store.flush(mut s: Store, view: (i32, i32)) -> Option<Flushed> {
+    if !s.client { return .None }
+    let c = Composed {}
+    if s.composing {
+        let (at, n) = s.clamp(view.0, view.1)
+        c.composing = true
+        c.start = s.base + at
+        c.count = n
+        c.clauses = s.clauses.clone()
+    }
+    let d = host.win.text.editor.difference(s.was.view_of(), s.text.view_of(), s.was_to)
+    if d.length == 0 && d.with.is_empty() && s.from == s.was_from && s.to == s.was_to && !s.restyled
+        && c.composing == s.told && c.start == s.told_at && c.count == s.told_count { return .None }
+    s.restyled = false
+    let spoken: Option<Spoken> = .None
+    if c.composing || s.told {
+        // What is final is what stands where it was composed.
+        let at = if c.composing { c.start } else { s.told_at }
+        let n = if c.composing { c.count } else {
+            let left = s.told_count.to_i64() - d.length.to_i64() + d.with.len().to_i64()
+            if left > 0 { left.to_u32() } else { 0 }
+        }
+        let (target, found) = ((0u32, 0u32), false)
+        for k in c.clauses { if k.bold && !found { target = (k.at, k.length); found = true } }
+        let from = std.num.min((at - std.num.min(at, s.base)).to_u64(), s.text.len())
+        spoken = .Some(Spoken { text: copy(s.text.view_of(), from, std.num.min(from + n.to_u64(), s.text.len())), at, count: n, target, done: !c.composing })
+    }
+    s.told = c.composing
+    s.told_at = c.start
+    s.told_count = c.count
+    s.was = s.text.clone()
+    s.was_from = s.from
+    s.was_to = s.to
+    c.at = s.base + d.at
+    c.length = d.length
+    c.text = d.with
+    c.from = s.base + (if s.backwards { s.to } else { s.from })
+    c.to = s.base + (if s.backwards { s.from } else { s.to })
+    .Some(Flushed { step: c, spoken })
+}
+
+// ---- For a state that holds no lists
+
+/// The values of a store besides its texts and lists, for a state that keeps those apart (an object of the bridge's): `plain`
+/// takes them out, `of` puts a store together again.
+@derive(Copy) pub struct Plain {
+    pub base: u32, pub from: u32, pub to: u32, pub was_from: u32, pub was_to: u32, pub backwards: bool,
+    pub lock: u32, pub pending: u32, pub late: bool, pub advised: bool, pub wants: u32,
+    pub composing: bool, pub restyled: bool, pub told: bool, pub told_at: u32, pub told_count: u32, pub last: Rect, pub client: bool
+}
+pub fn Store.plain(s: Store) -> Plain {
+    Plain {
+        base: s.base, from: s.from, to: s.to, was_from: s.was_from, was_to: s.was_to, backwards: s.backwards, lock: s.lock,
+        pending: s.pending, late: s.late, advised: s.advised, wants: s.wants, composing: s.composing, restyled: s.restyled,
+        told: s.told, told_at: s.told_at, told_count: s.told_count, last: s.last, client: s.client
+    }
+}
+/// The copy the framework works on; what the text last said or was told; the clauses of what is composed; the attributes
+/// asked for.
+pub fn Store.working(s: Store) -> [u16] { s.text.view_of() }
+pub fn Store.known(s: Store) -> [u16] { s.was.view_of() }
+pub fn Store.styled(s: Store) -> [Clause] { s.clauses.view_of() }
+pub fn Store.attrs(s: Store) -> [Attr] { s.asked.view_of() }
+pub fn Store.of(p: Plain, move text: Vec<u16>, move was: Vec<u16>, move clauses: Vec<Clause>, move asked: Vec<Attr>) -> Store {
+    Store {
+        text, was, base: p.base, from: p.from, to: p.to, was_from: p.was_from, was_to: p.was_to, backwards: p.backwards,
+        lock: p.lock, pending: p.pending, late: p.late, advised: p.advised, wants: p.wants, composing: p.composing, clauses,
+        restyled: p.restyled, told: p.told, told_at: p.told_at, told_count: p.told_count, asked, last: p.last, client: p.client
+    }
+}
+
+fn copy(s: [u16], a: u64, b: u64) -> Vec<u16> {
+    let t: Vec<u16> = Vec.with_capacity(b - a)
+    for i in a..b { t.push(s[i]) }
+    t
+}
+
+// ---- For scripts: what an input method would do
+
+/// Where a played composition is, when one is. All zeros is `Player.new()`.
+@derive(Copy) pub struct Player { priv on: bool, priv at: u32, priv count: u32 }
+/// One step of a script: `text` in place of what was composed, else of the selection and `back` units in front of it,
+/// with the caret `caret` units into it; `unmark` makes what was composed final as it is.
+pub struct Play { pub text: Vec<u16>, pub caret: u32, pub back: u32, pub composing: bool, pub unmark: bool }
+pub const END: u32 = 0xFFFF_FFFF
+
+pub fn Player.new() -> Player { Player { on: false, at: 0, count: 0 } }
+/// No text has the focus.
+pub fn Player.lost(mut p: Player) { p.on = false }
+/// The steps of a verb: `mark eral 0` composed text with the caret before it, `unmark`, `markover several 3 3` over the
+/// last letters typed, `commit text`, `predict e ral` a key in place of the guess and the rest of the guess behind the
+/// caret. Each step goes to the text with the focus after the one before, with what it shows then.
+pub fn plays(words: [str]) -> Vec<Play> {
+    let all: Vec<Play> = []
+    if words.is_empty() { return all }
+    let verb = words[0]
+    if verb == "mark" { all.push(Play { text: word(words, 1), caret: number(words, 2, END), back: 0, composing: true, unmark: false }) }
+    else if verb == "unmark" { all.push(Play { text: [], caret: END, back: 0, composing: false, unmark: true }) }
+    else if verb == "markover" { all.push(Play { text: word(words, 1), caret: number(words, 2, END), back: number(words, 3, 0), composing: true, unmark: false }) }
+    else if verb == "commit" { all.push(Play { text: word(words, 1), caret: END, back: 0, composing: false, unmark: false }) }
+    else if verb == "predict" {
+        all.push(Play { text: word(words, 1), caret: END, back: 0, composing: false, unmark: false })
+        if words.len() > 2 { all.push(Play { text: word(words, 2), caret: 0, back: 0, composing: true, unmark: false }) }
+    }
+    all
+}
+fn word(w: [str], i: u64) -> Vec<u16> { if i < w.len() { utf16(w[i]) } else { [] } }
+/// As C's atoi, and none below 0.
+fn number(w: [str], i: u64, other: u32) -> u32 {
+    if i >= w.len() { return other }
+    let s = w[i].trim()
+    let (n, at, minus) = (0u64, 0u64, false)
+    if s.len() > 0 && (s.byte(0) == 45 || s.byte(0) == 43) { minus = s.byte(0) == 45; at = 1 }
+    while at < s.len() && s.byte(at) >= 48 && s.byte(at) <= 57 && n < 0x8000_0000 { n = n * 10 + (s.byte(at) - 48).to_u64(); at += 1 }
+    if minus || n >= 0x8000_0000 { 0 } else { n.to_u32() }
+}
+fn utf16(s: str) -> Vec<u16> {
+    let out: Vec<u16> = []
+    for c in s.chars() {
+        if c >= 0x10000 { out.push((0xD7C0 + (c >> 10)).to_u16()); out.push((0xDC00 + (c & 0x3FF)).to_u16()) } else { out.push(c.to_u16()) }
+    }
+    out
+}
+/// The step for the text, which shows `now`; none when there is nothing to make final.
+pub fn Player.play(mut p: Player, now: Shown, move step: Play) -> Option<Composed> {
+    let s = step.text
+    if step.unmark {
+        if !p.on { return .None }
+        let a = std.num.min((p.at - std.num.min(p.at, now.base)).to_u64(), now.text.len())
+        s = copy(now.text.view_of(), a, std.num.min(a + p.count.to_u64(), now.text.len()))
+    }
+    let (low, high) = (std.num.min(now.from, now.to), std.num.max(now.from, now.to))
+    let n = s.len().to_u32()
+    let c = Composed {}
+    let caret = if step.unmark { END } else { step.caret }
+    if p.on && (p.at + p.count).to_u64() <= now.base.to_u64() + now.text.len() { c.at = p.at; c.length = p.count }
+    else { c.at = low - std.num.min(step.back, low); c.length = high - c.at }
+    c.from = c.at + std.num.min(caret, n)
+    c.to = c.from
+    c.composing = step.composing && !step.unmark
+    if c.composing { c.start = c.at; c.count = n; c.clauses.push(Clause { at: c.at, length: n }) }
+    p.on = c.composing
+    p.at = c.at
+    p.count = n
+    c.text = s
+    .Some(c)
+}
