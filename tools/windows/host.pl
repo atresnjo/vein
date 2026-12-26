@@ -24,9 +24,9 @@ for (@lines) {
   if (/^define|^\@/) {
     my $mine = s/\bdllexport //;
     if ($mine && /\@(\w+)\((.*)\)/) { my ($name, $takes) = ($1, $2); push @wrong, [$name, $1 + 1] while $takes =~ /\bptr readonly %p(\d+)\b(?!_)/g }
-    # A definition that others could see, with a name that may be the app's as well.
+    # A definition that others could see, with a name that may be the app's as well. Of a `weak_odr` one the linker keeps one.
     die "$from defines $1, which tools/windows/host.pl does not know\n"
-      if !$mine && !/^(?:define|\@\S+ =) (?:private|internal|available_externally|external)\b/ && /^(?:define[^\@]*)?\@"?((?!host\.)[^\s("]+)/;
+      if !$mine && !/^(?:define|\@\S+ =) (?:private|internal|available_externally|external|weak_odr)\b/ && /^(?:define[^\@]*)?\@"?((?!host\.)[^\s("]+)/;
     if (/^define/) { $in_callback = /\@"?host\.__blood_cb_blood\$(?!std[_.])[^_]*_([\w.]+?)(?:_[0-9a-f]{8,})?\$/ ? $1 : "" }
   }
   # Each is counted from here to where its one way out begins; Blood counts the exports itself.
