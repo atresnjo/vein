@@ -4,22 +4,38 @@
 /// left and the width. A thin bar shows where it stands while it moves, as GTK's own overlay scrollbars do.
 namespace host.linux.scroll
 
-/// `x`, `y`: how far the content is moved up and left. `cw`, `ch`: the content's size (`OP_CONTENT`). `glide_*`: where
-/// `OP_SCROLL_TO` glides to, and from when. `shown`: when it last moved, for the bar.
+/// `x`, `y`: how far the content is moved up and left. `cw`, `ch`: the content's size (`OP_CONTENT`). `glide_*`: where a
+/// glide goes, from where and since when, `follows` when it goes to the bottom, which may move on the way. `shown`: when
+/// it last moved, for the bar. Facet 12: `flags` (`PAGING` and the others), `snap` (the distance between stops), `align`
+/// (where a stop is in the view: 0 the start, 1 the middle, 2 the end), and the insets around the content.
 @derive(Copy) pub struct Scroll {
     pub x: f32, pub y: f32, pub cw: f32, pub ch: f32
-    gliding: bool, glide_from: f32, glide_to: f32, glide_start: i64, shown: i64
+    gliding: bool, from_x: f32, from_y: f32, to_x: f32, to_y: f32, glide_start: i64, follows: bool, shown: i64
+    pub flags: u32, snap: f32, align: u32, left: f32, top: f32, right: f32, bottom: f32
+    start_x: f32, start_y: f32, rest_timer: u32
 }
 const ALL: gtk.Table<Scroll> = gtk.table("linux.scroll.all")
 
+/// Facet 12, as vein/list.blood writes it.
+pub const PAGING: u32 = 1
+pub const ONE_STOP: u32 = 2
+pub const STIFF: u32 = 4
+pub const BARE: u32 = 8
+pub const LOCKED: u32 = 16
+
 /// The scroll view that a touchpad's gesture began on, and how fast it went when the fingers left, in points a second.
-@derive(Copy) struct Fling { slot: u32, vx: f32, vy: f32, last: i64, ticking: bool, bar_timer: u32, gesture: bool }
+/// `decided`: whether the gesture's first move said if it slides a row (`swiping`, facet 212) or scrolls.
+@derive(Copy) struct Fling { slot: u32, vx: f32, vy: f32, last: i64, ticking: bool, bar_timer: u32, gesture: bool, decided: bool, swiping: u32 }
 const FLING: gtk.Fixed<Fling> = gtk.fixed("linux.scroll.fling")
 
 /// Points a notch of a wheel moves: three lines.
 const NOTCH: f32 = 48.0
 /// How long the bar stays after the last move, in microseconds.
 const BAR: i64 = 900000
+/// How long a glide takes, in microseconds.
+const GLIDE: i64 = 250000
+/// A scroll comes to rest this long after the last move of the wheel, in milliseconds, and goes to its stop then.
+const REST: u32 = 160
 
 pub fn at(slot: u32) -> Scroll needs { host.linux.All, std.Unsafe } { ALL.at(slot.to_u64()) }
 /// A scroll view was made for the slot.
@@ -29,28 +45,42 @@ pub fn made(slot: u32, v: Option<gtk.Obj>) needs { host.linux.All, std.Unsafe } 
 }
 /// The slot's node went.
 pub fn gone(slot: u32) needs { host.linux.All, std.Unsafe } {
+    let s = at(slot)
+    if s.rest_timer != 0 { let _ = gtk.GLib.g_source_remove(s.rest_timer) }
     ALL.clear(slot.to_u64())
+    STICKY.clear(slot.to_u64())
     if FLING.get().slot == slot { FLING.edit({ mut f => f.slot = 0 }) }
 }
-/// `OP_CONTENT`: the size of what is in it. What it showed stays where it can.
+/// `OP_CONTENT`: the size of what is in it. What it showed stays where it can; a glide to the bottom follows it.
 pub fn content(slot: u32, w: f32, h: f32) needs { host.linux.All, std.Unsafe } {
     ALL.edit(slot.to_u64(), { mut s => s.cw = w; s.ch = h })
     let s = at(slot)
+    if s.gliding && s.follows { let (_, my) = most(slot); ALL.edit(slot.to_u64(), { mut k => k.to_y = my }) }
     let _ = put(slot, s.x, s.y, false)
 }
 
-/// How far it can move: the content less the view.
+/// The least it can be scrolled to: its insets before the content.
+fn least(slot: u32) -> (f32, f32) needs { host.linux.All, std.Unsafe } { let s = at(slot); (-s.left, -s.top) }
+/// The most: the content and its insets after it, less the view.
 fn most(slot: u32) -> (f32, f32) needs { host.linux.All, std.Unsafe } {
     let n = host.linux.node.at(slot)
     let s = at(slot)
-    (if s.cw > n.w { s.cw - n.w } else { 0.0 }, if s.ch > n.h { s.ch - n.h } else { 0.0 })
+    let w = if s.cw > n.w + 0.5 { s.cw } else { n.w }
+    let h = if s.ch > n.h { s.ch } else { n.h }
+    ((w - n.w + s.right).max(-s.left), (h - n.h + s.bottom).max(-s.top))
 }
-fn clamp(v: f32, top: f32) -> f32 { if v < 0.0 { 0.0 } else if v > top { top } else { v } }
+fn within(v: f32, lo: f32, hi: f32) -> f32 { if v < lo { lo } else if v > hi { hi } else { v } }
+/// Which ways it scrolls: x, y.
+pub fn ways(slot: u32) -> (bool, bool) needs { host.linux.All, std.Unsafe } {
+    let (a, b) = (least(slot), most(slot))
+    (b.0 > a.0 + 0.5, b.1 > a.1 + 0.5)
+}
 
 /// Moves the content to `x`, `y`, as far as it goes, and tells the app when `tell`. True when it moved.
 fn put(slot: u32, x: f32, y: f32, tell: bool) -> bool needs { host.linux.All, std.Unsafe } {
+    let (lx, ly) = least(slot)
     let (mx, my) = most(slot)
-    let (nx, ny) = (clamp(x, mx), clamp(y, my))
+    let (nx, ny) = (within(x, lx, mx), within(y, ly, my))
     let s = at(slot)
     if nx == s.x && ny == s.y { return false }
     let now = gtk.GLib.g_get_monotonic_time()
@@ -64,6 +94,180 @@ fn put(slot: u32, x: f32, y: f32, tell: bool) -> bool needs { host.linux.All, st
     host.linux.pointer.hovered_again()
     true
 }
+
+// ---- Stops
+
+/// The distance between stops along one way, 0 when it rests anywhere: `snap`, or the view's size when it pages.
+fn step(slot: u32, across: bool) -> f32 needs { host.linux.All, std.Unsafe } {
+    let s = at(slot)
+    let n = host.linux.node.at(slot)
+    if s.flags & PAGING != 0 && s.snap <= 0.0 { if across { n.w } else { n.h } } else { s.snap }
+}
+/// The stop nearest `p`; with one stop at a time, no further than the next one from `start`.
+fn stop_near(slot: u32, p: f32, start: f32, across: bool) -> f32 needs { host.linux.All, std.Unsafe } {
+    let st = step(slot, across)
+    if st <= 0.0 { return p }
+    let s = at(slot)
+    let n = host.linux.node.at(slot)
+    let all = if across { n.w } else { n.h }
+    let lead = if s.align == 1 { (all - st) / 2.0 } else if s.align == 2 { all - st } else { 0.0 }
+    let k = std.f32.round((p + lead) / st)
+    if s.flags & ONE_STOP != 0 {
+        let was = std.f32.round((start + lead) / st)
+        k = within(k, was - 1.0, was + 1.0)
+    }
+    k * st - lead
+}
+/// After the wheel or a glide stopped: on to the nearest stop, if it has stops.
+fn rest(slot: u32) needs { host.linux.All, std.Unsafe } {
+    if step(slot, false) <= 0.0 && step(slot, true) <= 0.0 { return }
+    let s = at(slot)
+    let (x, y) = ways(slot)
+    let tx = if x { stop_near(slot, s.x, s.start_x, true) } else { s.x }
+    let ty = if y { stop_near(slot, s.y, s.start_y, false) } else { s.y }
+    if tx != s.x || ty != s.y { glide(slot, tx, ty, false) }
+}
+/// The wheel moved it: it rests once the wheel has been still a while.
+fn rest_later(slot: u32) needs { host.linux.All, std.Unsafe } {
+    if step(slot, false) <= 0.0 && step(slot, true) <= 0.0 { return }
+    let s = at(slot)
+    if s.rest_timer != 0 { let _ = gtk.GLib.g_source_remove(s.rest_timer) }
+    else { ALL.edit(slot.to_u64(), { mut k => k.start_x = s.x; k.start_y = s.y }) }
+    let id = gtk.GLib.g_timeout_add(REST, gtk.Fn.i_u({ d => rested(d.to_u32()) }), slot.to_u64())
+    ALL.edit(slot.to_u64(), { mut k => k.rest_timer = id })
+}
+fn rested(slot: u32) -> i32 needs { host.linux.All, std.Unsafe } {
+    ALL.edit(slot.to_u64(), { mut k => k.rest_timer = 0 })
+    if FLING.get().ticking && FLING.get().slot == slot { return 0 } // the glide rests when it ends
+    rest(slot)
+    0
+}
+
+// ---- What Blood asks: facet 12, OP_SCROLL_TO and the service "scroll"
+
+/// Facet 12: flags, snap, align, the insets left, top, right, bottom, how the keyboard goes, how fast it slows.
+fn options(slot: u32, r: host.Reader) needs { host.linux.All, std.Unsafe } {
+    let a = r
+    if r.at == 0 || r.at >= r.end {
+        ALL.edit(slot.to_u64(), { mut k => k.flags = 0; k.snap = 0.0; k.align = 0; k.left = 0.0; k.top = 0.0; k.right = 0.0; k.bottom = 0.0 })
+    } else {
+        let flags = host.linux.plug.int(mut a)
+        let snap = host.linux.plug.float(mut a)
+        let align = host.linux.plug.int(mut a)
+        let (l, t, rt, b) = (host.linux.plug.float(mut a), host.linux.plug.float(mut a), host.linux.plug.float(mut a), host.linux.plug.float(mut a))
+        ALL.edit(slot.to_u64(), { mut k => k.flags = flags; k.snap = snap; k.align = align; k.left = l; k.top = t; k.right = rt; k.bottom = b })
+    }
+    let s = at(slot)
+    let _ = put(slot, s.x, s.y, false)
+}
+
+/// Glides to `x`, `y` in a quarter of a second, or goes there at once when motion is reduced; `follows` keeps it
+/// heading for the bottom while the content grows.
+fn glide(slot: u32, x: f32, y: f32, follows: bool) needs { host.linux.All, std.Unsafe } {
+    let s = at(slot)
+    if host.linux.env.reduce_motion() { ALL.edit(slot.to_u64(), { mut k => k.gliding = false }); let _ = put(slot, x, y, true); return }
+    let now = gtk.GLib.g_get_monotonic_time()
+    ALL.edit(slot.to_u64(), { mut k => k.gliding = true; k.from_x = s.x; k.from_y = s.y; k.to_x = x; k.to_y = y; k.glide_start = now; k.follows = follows })
+    FLING.edit({ mut f => f.slot = slot; f.vx = 0.0; f.vy = 0.0 })
+    tick_soon(slot)
+}
+fn go(slot: u32, x: f32, y: f32) needs { host.linux.All, std.Unsafe } {
+    ALL.edit(slot.to_u64(), { mut k => k.gliding = false })
+    if FLING.get().slot == slot { FLING.edit({ mut f => f.vx = 0.0; f.vy = 0.0 }) }
+    let _ = put(slot, x, y, true)
+}
+
+/// `OP_SCROLL_TO`: the content's top moves to `y`, gliding when `animated`.
+pub fn to(slot: u32, y: f32, animated: bool) needs { host.linux.All, std.Unsafe } {
+    let s = at(slot)
+    if animated { glide(slot, s.x, y, false) } else { go(slot, s.x, y) }
+}
+
+/// The service "scroll": slot, what, x, y, animated. `what` 0 moves by x, y; 1 goes to x, y; 2 to the bottom; 3 to the
+/// end sideways; 4 sends a glide that is on its way to x, y instead, and does nothing without one.
+fn asked(r: host.Reader) needs { host.linux.All, std.Unsafe } {
+    let a = r
+    let slot = host.linux.plug.int(mut a)
+    let what = host.linux.plug.int(mut a)
+    let (x, y) = (host.linux.plug.float(mut a), host.linux.plug.float(mut a))
+    let animated = host.linux.plug.flag(mut a)
+    if host.linux.node.at(slot).kind != host.K_SCROLL { return }
+    let s = at(slot)
+    let (tx, ty, follows) = match what {
+        0 => if s.gliding { (s.to_x + x, s.to_y + y, false) } else { (s.x + x, s.y + y, false) },
+        1 => (x, y, false),
+        2 => (s.x, most(slot).1, true),
+        3 => (most(slot).0, s.y, false),
+        4 => { if !s.gliding { return }; (x, y, false) },
+        _ => return,
+    }
+    if animated || (what == 4 && s.gliding) { glide(slot, tx, ty, follows) } else { go(slot, tx, ty) }
+}
+
+// ---- Headers that stick (facet 211)
+
+/// Whether a child of a scroll view sticks to the start of what shows, and whether its list runs sideways.
+@derive(Copy) struct Sticky { on: bool, side: bool, pin: f32 }
+const STICKY: gtk.Table<Sticky> = gtk.table("linux.scroll.sticky")
+fn sticks(slot: u32, r: host.Reader) needs { host.linux.All, std.Unsafe } {
+    let a = r
+    if r.at == 0 || r.at >= r.end { STICKY.clear(slot.to_u64()) } else {
+        let side = host.linux.plug.flag(mut a)
+        STICKY.edit(slot.to_u64(), { mut k => k.on = true; k.side = side })
+    }
+    let p = host.linux.node.at(slot).parent
+    gtk.Gtk.gtk_widget_queue_allocate(host.linux.node.view(p))
+}
+pub fn sticky(slot: u32) -> bool needs { host.linux.All, std.Unsafe } { STICKY.at(slot.to_u64()).on }
+/// Works out where the sticky children of scroll view `slot`, whose view is `w`, are pinned now: before they are placed.
+pub fn pin_heads(slot: u32, w: Option<gtk.Obj>) needs { host.linux.All, std.Unsafe } {
+    let heads: Vec<u32> = Vec.new()
+    let c = gtk.Gtk.gtk_widget_get_first_child(w)
+    while !(c is .None) {
+        let k = host.linux.view.slot_of(c)
+        if k != 0 && sticky(k) { heads.push(k) }
+        c = gtk.Gtk.gtk_widget_get_next_sibling(c)
+    }
+    if heads.len() == 0 { return }
+    let all = pins(slot, heads[..])
+    for i in 0..heads.len() { let by = all[i]; STICKY.edit(heads[i].to_u64(), { mut k => k.pin = by }) }
+}
+/// How far a node is moved from its frame by the core: a header pinned, a row slid to show its actions.
+pub fn shift(slot: u32) -> (f32, f32) needs { host.linux.All, std.Unsafe } {
+    let k = STICKY.at(slot.to_u64())
+    let swipe = host.linux.swipe.shift(slot)
+    if !k.on { return (swipe, 0.0) }
+    if k.side { (k.pin + swipe, 0.0) } else { (swipe, k.pin) }
+}
+
+/// The slot's node went: it sticks no more.
+pub fn unstick(slot: u32) needs { host.linux.All, std.Unsafe } { STICKY.clear(slot.to_u64()) }
+pub fn sticks_sideways(slot: u32) -> bool needs { host.linux.All, std.Unsafe } { STICKY.at(slot.to_u64()).side }
+
+/// How far each sticky child of scroll view `slot` is moved to stay at the start of what shows, between its own place
+/// and the next header's: the slots and their shifts, in the order of `heads`.
+pub fn pins(slot: u32, heads: [u32]) -> Vec<f32> needs { host.linux.All, std.Unsafe } {
+    let s = at(slot)
+    let starts: Vec<(f32, u64)> = []
+    for i in 0..heads.len() {
+        let n = host.linux.node.at(heads[i])
+        starts.push((if STICKY.at(heads[i].to_u64()).side { n.x } else { n.y }, i))
+    }
+    starts.sort_by { a, b => if a.0 < b.0 { .Less } else if a.0 > b.0 { .Greater } else { a.1.cmp(b.1) } }
+    let out: Vec<f32> = []
+    for _ in 0..heads.len() { out.push(0.0) }
+    for j in 0..starts.len() {
+        let (own, i) = starts[j]
+        let side = STICKY.at(heads[i].to_u64()).side
+        let n = host.linux.node.at(heads[i])
+        let size = if side { n.w } else { n.h }
+        let next: f32 = if j + 1 < starts.len() { starts[j + 1].0 } else { 1e30 }
+        let top = if side { s.x } else { s.y }
+        out[i] = own.max(top.min(next - size)) - own
+    }
+    out
+}
+
 /// `EV_SCROLL`: the top and the height seen, the left and the width in the body.
 fn told(slot: u32) needs { host.linux.All, std.Unsafe } {
     let s = at(slot)
@@ -73,15 +277,6 @@ fn told(slot: u32) needs { host.linux.All, std.Unsafe } {
     host.linux.loop.event(host.EV_SCROLL, slot, s.y, n.h, b.view_of())
 }
 
-/// `OP_SCROLL_TO`: the content's top moves to `y`, gliding when `animated`.
-pub fn to(slot: u32, y: f32, animated: bool) needs { host.linux.All, std.Unsafe } {
-    let s = at(slot)
-    if !animated || host.linux.env.reduce_motion() { ALL.edit(slot.to_u64(), { mut k => k.gliding = false }); let _ = put(slot, s.x, y, true); return }
-    let now = gtk.GLib.g_get_monotonic_time()
-    ALL.edit(slot.to_u64(), { mut k => k.gliding = true; k.glide_from = s.y; k.glide_to = y; k.glide_start = now })
-    FLING.edit({ mut f => f.slot = slot; f.vx = 0.0; f.vy = 0.0 })
-    tick_soon(slot)
-}
 
 /// Moves the scroll views around `slot` as little as they must for all of it to be seen: what the keyboard focuses.
 pub fn reveal(slot: u32) needs { host.linux.All, std.Unsafe } {
@@ -122,8 +317,13 @@ pub fn attach(root: Option<gtk.Obj>) needs { host.linux.All, std.Unsafe } {
 }
 
 /// Fingers came down on the touchpad: what they scroll stays the same until they leave, and a glide stops.
-fn began() needs { host.linux.All, std.Unsafe } { FLING.edit({ mut f => f.slot = 0; f.vx = 0.0; f.vy = 0.0; f.gesture = true }) }
-fn ended() needs { host.linux.All, std.Unsafe } { FLING.edit({ mut f => f.gesture = false }) }
+fn began() needs { host.linux.All, std.Unsafe } { FLING.edit({ mut f => f.slot = 0; f.vx = 0.0; f.vy = 0.0; f.gesture = true; f.decided = false; f.swiping = 0 }) }
+fn ended() needs { host.linux.All, std.Unsafe } {
+    if FLING.get().swiping != 0 { host.linux.swipe.settle() }
+    FLING.edit({ mut f => f.gesture = false; f.swiping = 0; f.decided = false })
+    let slot = FLING.get().slot
+    if slot != 0 { rest_later(slot) } // a glide that follows rests where it ends instead
+}
 
 /// A turn of the wheel or a move of fingers on the touchpad: GTK's deltas go down and right, in notches or in points.
 fn wheel(c: Option<gtk.Obj>, gdx: f32, gdy: f32) -> i32 needs { host.linux.All, std.Unsafe } {
@@ -132,8 +332,17 @@ fn wheel(c: Option<gtk.Obj>, gdx: f32, gdy: f32) -> i32 needs { host.linux.All, 
     let sideways = state & gtk.SHIFT_MASK != 0 && gdx == 0.0
     let (dx, dy) = if sideways { (gdy * k, 0.0f32) } else { (gdx * k, gdy * k) }
     let (root, x, y) = host.linux.pointer.place()
+    // Fingers that begin sideways over a row with actions slide the row, until they leave.
+    let f = FLING.get()
+    if f.gesture && !f.decided && (gdx != 0.0 || gdy != 0.0) {
+        let row: u32 = 0
+        if gdx.abs() > gdy.abs() * 1.5 { for s in host.linux.pointer.under(root, x, y) { if row == 0 && host.linux.swipe.has(s) { row = s } } }
+        FLING.edit({ mut g => g.decided = true; g.swiping = row })
+    }
+    let swiping = FLING.get().swiping
+    if swiping != 0 { let _ = host.linux.swipe.slide(swiping, gdx * k); return 1 }
     let held = if FLING.get().gesture { FLING.get().slot } else { 0 }
-    if held != 0 && host.linux.node.at(held).kind == host.K_SCROLL {
+    if held != 0 && host.linux.node.at(held).kind == host.K_SCROLL && at(held).flags & LOCKED == 0 {
         if put(held, at(held).x + dx, at(held).y + dy, true) { return 1 }
     }
     for s in host.linux.pointer.under(root, x, y) {
@@ -144,10 +353,12 @@ fn wheel(c: Option<gtk.Obj>, gdx: f32, gdy: f32) -> i32 needs { host.linux.All, 
             host.linux.pointer.send(s, host.linux.pointer.WHEEL, root, x, y, -dx, -dy)
             return 1
         }
-        if state & gtk.CONTROL_MASK == 0 && host.linux.node.at(s).kind == host.K_SCROLL {
+        if state & gtk.CONTROL_MASK == 0 && host.linux.node.at(s).kind == host.K_SCROLL && at(s).flags & LOCKED == 0 {
+            if at(s).rest_timer == 0 { ALL.edit(s.to_u64(), { mut q => q.start_x = q.x; q.start_y = q.y }) }
             ALL.edit(s.to_u64(), { mut q => q.gliding = false })
             if put(s, at(s).x + dx, at(s).y + dy, true) {
                 FLING.edit({ mut f => f.slot = s })
+                if !FLING.get().gesture { rest_later(s) }
                 return 1
             }
         }
@@ -170,6 +381,11 @@ fn tick_soon(slot: u32) needs { host.linux.All, std.Unsafe } {
     FLING.edit({ mut g => g.ticking = true; g.last = gtk.GLib.g_get_monotonic_time() })
     let _ = gtk.Gtk.gtk_widget_add_tick_callback(v, gtk.Fn.i_uuu({ _w, _clock, _d => tick() }), 0, 0)
 }
+/// The glide after the fingers ended: to the nearest stop now.
+fn stop_fling(slot: u32) needs { host.linux.All, std.Unsafe } {
+    FLING.edit({ mut g => g.ticking = false; g.vx = 0.0; g.vy = 0.0 })
+    rest(slot)
+}
 /// One frame of a glide: `OP_SCROLL_TO` eases out in a quarter of a second; a fling slows by its friction.
 fn tick() -> i32 needs { host.linux.All, std.Unsafe } {
     let f = FLING.get()
@@ -179,19 +395,19 @@ fn tick() -> i32 needs { host.linux.All, std.Unsafe } {
     if f.slot == 0 { FLING.edit({ mut g => g.ticking = false }); return 0 }
     let s = at(f.slot)
     if s.gliding {
-        let t = (now - s.glide_start).to_f32() / 250000.0
+        let t = (now - s.glide_start).to_f32() / GLIDE.to_f32()
         let done = t >= 1.0
         let e = if done { 1.0 } else { 1.0 - (1.0 - t) * (1.0 - t) * (1.0 - t) }
-        let _ = put(f.slot, s.x, s.glide_from + (s.glide_to - s.glide_from) * e, true)
+        let _ = put(f.slot, s.from_x + (s.to_x - s.from_x) * e, s.from_y + (s.to_y - s.from_y) * e, true)
         if done { ALL.edit(f.slot.to_u64(), { mut k => k.gliding = false }); FLING.edit({ mut g => g.ticking = false }); return 0 }
         return 1
     }
     let speed = std.f32.sqrt(f.vx * f.vx + f.vy * f.vy)
-    if speed < 20.0 { FLING.edit({ mut g => g.ticking = false; g.vx = 0.0; g.vy = 0.0 }); return 0 }
+    if speed < 20.0 { stop_fling(f.slot); return 0 }
     let moved = put(f.slot, s.x + f.vx * dt, s.y + f.vy * dt, true)
     let slow = std.f32.exp(-4.0 * dt)
     FLING.edit({ mut g => g.vx = g.vx * slow; g.vy = g.vy * slow })
-    if !moved { FLING.edit({ mut g => g.ticking = false; g.vx = 0.0; g.vy = 0.0 }); return 0 }
+    if !moved { stop_fling(f.slot); return 0 }
     1
 }
 
@@ -220,7 +436,7 @@ fn fade() -> i32 needs { host.linux.All, std.Unsafe } {
 /// Draws where the content stands as a thin bar at the right and the bottom, over what is in the view.
 pub fn draw_bar(slot: u32, s: Option<gtk.Obj>, w: f32, h: f32) needs { host.linux.All, std.Unsafe } {
     let k = at(slot)
-    if k.shown == 0 { return }
+    if k.shown == 0 || k.flags & BARE != 0 { return }
     let age = gtk.GLib.g_get_monotonic_time() - k.shown
     if age > BAR + 300000 { return }
     let alpha = if age < BAR { 1.0 } else { 1.0 - (age - BAR).to_f32() / 300000.0 }
@@ -228,12 +444,12 @@ pub fn draw_bar(slot: u32, s: Option<gtk.Obj>, w: f32, h: f32) needs { host.linu
     let thick: f32 = 6.0
     if k.ch > h && h > 0.0 {
         let len = (h * h / k.ch).max(24.0)
-        let top = (h - len) * k.y / (k.ch - h)
+        let top = (h - len) * within(k.y / (k.ch - h), 0.0, 1.0)
         rounded_bar(s, gtk.Rect { x: w - thick - 2.0, y: top, w: thick, h: len }, ink)
     }
     if k.cw > w && w > 0.0 {
         let len = (w * w / k.cw).max(24.0)
-        let left = (w - len) * k.x / (k.cw - w)
+        let left = (w - len) * within(k.x / (k.cw - w), 0.0, 1.0)
         rounded_bar(s, gtk.Rect { x: left, y: h - thick - 2.0, w: len, h: thick }, ink)
     }
 }
@@ -244,4 +460,10 @@ fn rounded_bar(s: Option<gtk.Obj>, r: gtk.Rect, ink: gtk.Rgba) needs { host.linu
     gtk.Gtk.gtk_snapshot_push_rounded_clip(s, rr[..])
     gtk.Gtk.gtk_snapshot_append_color(s, c[..], b[..])
     gtk.Gtk.gtk_snapshot_pop(s)
+}
+
+pub fn load() needs { host.linux.All, std.Unsafe } {
+    host.linux.plug.on_facet(12, host.linux.Hooks.facet({ slot, _v, move r => options(slot, r) }))
+    host.linux.plug.on_facet(211, host.linux.Hooks.facet({ slot, _v, move r => sticks(slot, r) }))
+    host.linux.plug.on_call("scroll", host.linux.Hooks.call({ _request, move r => asked(r) }))
 }

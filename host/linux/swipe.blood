@@ -1,0 +1,231 @@
+/// Rows that slide sideways to show actions (facet 212), by two fingers on a touchpad as on a Mac. Leading actions show
+/// at the start as the row slides on, trailing ones at the end; the first of each side is at its edge. Let go past half of
+/// them and they stay open; a press on one uses it (`ON_SWIPE`, b its position, leading then trailing), a press anywhere
+/// else closes them. A full swipe uses the edge action at once, where the app allows it.
+namespace host.linux.swipe
+
+const ON_SWIPE: u32 = 3101
+
+/// The row that slides, how far (more than 0 shows the leading actions), and where it glides to when let go.
+@derive(Copy) struct Open { slot: u32, by: f32, to: f32, held: bool, gliding: bool, timer: u32 }
+const OPEN: gtk.Fixed<Open> = gtk.fixed("linux.swipe.open")
+/// Whether a slot has actions.
+@derive(Copy) struct Has { on: bool }
+const HAS: gtk.Table<Has> = gtk.table("linux.swipe.has")
+fn bytes_of(slot: u32) -> gtk.Buffer { gtk.buffer("linux.swipe.$slot") }
+
+/// One action as facet 212 has it.
+struct Action { lead: bool, color: host.Color, full: bool, title: str }
+fn actions(slot: u32) -> Vec<Action> needs { host.linux.All, std.Unsafe } {
+    let out: Vec<Action> = Vec.new()
+    let b = bytes_of(slot)
+    if b.len() == 0 { return out }
+    let r = host.Reader { at: b.at(), end: b.at() + b.len() }
+    let n = host.linux.plug.int(mut r)
+    for _ in 0..n {
+        let lead = host.linux.plug.int(mut r) == 0
+        let color = host.linux.plug.color(mut r)
+        let full = host.linux.plug.flag(mut r)
+        let said = host.linux.plug.text(mut r)
+        let bar = said.find("|") ?? said.len()
+        let title = if bar < said.len() { said[bar + 1..].clone() } else { said.clone() }
+        out.push(Action { lead, color, full, title })
+    }
+    out
+}
+
+fn facet(slot: u32, r: host.Reader) needs { host.linux.All, std.Unsafe } {
+    let b = bytes_of(slot)
+    b.clear()
+    if r.at == 0 || r.at >= r.end { HAS.clear(slot.to_u64()); if OPEN.get().slot == slot { close_now() }; return }
+    b.push_at(r.at, r.end - r.at)
+    HAS.edit(slot.to_u64(), { mut h => h.on = true })
+}
+pub fn has(slot: u32) -> bool needs { host.linux.All, std.Unsafe } { HAS.at(slot.to_u64()).on }
+
+/// How far the slot's row is slid now, for its place.
+pub fn shift(slot: u32) -> f32 needs { host.linux.All, std.Unsafe } { let o = OPEN.get(); if o.slot == slot { o.by } else { 0.0 } }
+
+/// The width of each side's actions: the widest title and some room, at least a finger's breadth.
+fn width_of(w: Option<gtk.Obj>, a: Action) -> f32 needs { host.linux.All, std.Unsafe } {
+    let layout = gtk.Gtk.gtk_widget_create_pango_layout(w, gtk.z(a.title))
+    let (pw, ph) = (0i32, 0i32)
+    gtk.Pango.pango_layout_get_pixel_size(layout, mut pw, mut ph)
+    gtk.GLib.g_object_unref(layout)
+    (pw.to_f32() + 28.0).max(74.0)
+}
+fn side_width(slot: u32, lead: bool) -> f32 needs { host.linux.All, std.Unsafe } {
+    let v = host.linux.node.view(slot)
+    let total: f32 = 0.0
+    for a in actions(slot) { if a.lead == lead { total += width_of(v, a) } }
+    total
+}
+
+// ---- Sliding
+
+/// Fingers moved sideways by `dx` (GTK's: to the right is more) over `slot`'s row. True when it slid.
+pub fn slide(slot: u32, dx: f32) -> bool needs { host.linux.All, std.Unsafe } {
+    let o = OPEN.get()
+    if o.slot != slot && o.slot != 0 { close_now() }
+    let by = (if o.slot == slot { o.by } else { 0.0 }) - dx
+    let (lead, trail) = (side_width(slot, true), side_width(slot, false))
+    let row = host.linux.node.at(slot).w
+    // As far as the actions reach, or the whole row where a full swipe is allowed; a little more with resistance.
+    let most_lead = if full_edge(slot, true) { row } else { lead + 24.0 }
+    let most_trail = if full_edge(slot, false) { row } else { trail + 24.0 }
+    by = if lead == 0.0 && by > 0.0 { 0.0 } else if trail == 0.0 && by < 0.0 { 0.0 } else { by.min(most_lead).max(-most_trail) }
+    stop_timer()
+    OPEN.set(Open { slot, by, to: by, held: true, gliding: false, timer: 0 })
+    moved(slot)
+    true
+}
+fn full_edge(slot: u32, lead: bool) -> bool needs { host.linux.All, std.Unsafe } {
+    for a in actions(slot) { if a.lead == lead { return a.full } }
+    false
+}
+/// The fingers left: open, closed, or the edge action used by a full swipe.
+pub fn settle() needs { host.linux.All, std.Unsafe } {
+    let o = OPEN.get()
+    if o.slot == 0 || !o.held { return }
+    let slot = o.slot
+    let lead = o.by > 0.0
+    let side = side_width(slot, lead)
+    let row = host.linux.node.at(slot).w
+    if full_edge(slot, lead) && o.by.abs() > row * 0.6 {
+        use_action(slot, if lead { 0 } else { leading_count(slot) })
+        glide_to(0.0)
+        return
+    }
+    glide_to(if o.by.abs() > side / 2.0 { if lead { side } else { -side } } else { 0.0 })
+}
+fn leading_count(slot: u32) -> u64 needs { host.linux.All, std.Unsafe } {
+    let n: u64 = 0
+    for a in actions(slot) { if a.lead { n += 1 } }
+    n
+}
+fn use_action(slot: u32, i: u64) needs { host.linux.All, std.Unsafe } { host.linux.loop.emit(slot, ON_SWIPE, i.to_f32(), []) }
+
+fn glide_to(to: f32) needs { host.linux.All, std.Unsafe } {
+    stop_timer()
+    OPEN.edit({ mut o => o.to = to; o.held = false; o.gliding = true })
+    if host.linux.env.reduce_motion() { step_glide(1.0); return }
+    let id = gtk.GLib.g_timeout_add(16, gtk.Fn.i_u({ _d => tick() }), 0)
+    OPEN.edit({ mut o => o.timer = id })
+}
+fn tick() -> i32 needs { host.linux.All, std.Unsafe } {
+    if step_glide(0.3) { return 1 }
+    OPEN.edit({ mut o => o.timer = 0 })
+    0
+}
+/// Goes `part` of the way; false once there.
+fn step_glide(part: f32) -> bool needs { host.linux.All, std.Unsafe } {
+    let o = OPEN.get()
+    if o.slot == 0 { return false }
+    let by = o.by + (o.to - o.by) * part
+    let there = (o.to - by).abs() < 0.5
+    let slot = o.slot
+    if there && o.to == 0.0 { OPEN.set(Open { slot: 0, by: 0.0, to: 0.0, held: false, gliding: false, timer: 0 }) }
+    else { OPEN.edit({ mut k => k.by = if there { k.to } else { by }; k.gliding = !there }) }
+    moved(slot)
+    !there
+}
+fn stop_timer() needs { host.linux.All, std.Unsafe } {
+    let o = OPEN.get()
+    if o.timer != 0 { let _ = gtk.GLib.g_source_remove(o.timer); OPEN.edit({ mut k => k.timer = 0 }) }
+}
+fn close_now() needs { host.linux.All, std.Unsafe } {
+    stop_timer()
+    let slot = OPEN.get().slot
+    OPEN.set(Open { slot: 0, by: 0.0, to: 0.0, held: false, gliding: false, timer: 0 })
+    if slot != 0 { moved(slot) }
+}
+fn moved(slot: u32) needs { host.linux.All, std.Unsafe } {
+    let v = host.linux.node.view(slot)
+    let p = gtk.Gtk.gtk_widget_get_parent(v)
+    if !(p is .None) { gtk.Gtk.gtk_widget_queue_allocate(p) }
+    gtk.Gtk.gtk_widget_queue_draw(v)
+}
+
+/// A press at `x`, `y` of `root`. True when it used an open row's action; any other press closes the row.
+pub fn pressed(root: Option<gtk.Obj>, x: f32, y: f32) -> bool needs { host.linux.All, std.Unsafe } {
+    let o = OPEN.get()
+    if o.slot == 0 { return false }
+    let slot = o.slot
+    let p = host.linux.pointer.local(root, slot, x, y)
+    let n = host.linux.node.at(slot)
+    let v = host.linux.node.view(slot)
+    let all = actions(slot)
+    let lead = o.by > 0.0
+    let inside_y = p.y >= 0.0 && p.y < n.h
+    let (from, to) = if lead { (-o.by, 0.0f32) } else { (n.w, n.w - o.by) }
+    if inside_y && p.x >= from && p.x < to {
+        // Which action: they share what shows by their widths, the first at the edge.
+        let total = side_width(slot, lead)
+        let at = if lead { p.x - from } else { to - p.x }
+        let gone: f32 = 0.0
+        let i: u64 = 0
+        let base = if lead { 0 } else { leading_count(slot) }
+        let k: u64 = 0
+        for a in all {
+            if a.lead != lead { continue }
+            let share = width_of(v, a) / total * o.by.abs()
+            if at < gone + share { i = k; break }
+            gone += share
+            k += 1
+            i = k
+        }
+        use_action(slot, base + i)
+        glide_to(0.0)
+        return true
+    }
+    glide_to(0.0)
+    false
+}
+
+// ---- Drawing
+
+/// Draws the actions in what the row uncovered, for the row's view: outside its own bounds, which it moves away from.
+pub fn draw(slot: u32, w: Option<gtk.Obj>, s: Option<gtk.Obj>, width: f32, height: f32) needs { host.linux.All, std.Unsafe } {
+    let o = OPEN.get()
+    if o.slot != slot || o.by == 0.0 { return }
+    let lead = o.by > 0.0
+    let total = side_width(slot, lead)
+    let span = o.by.abs()
+    let x = if lead { -span } else { width }
+    let all = actions(slot)
+    let side: Vec<u64> = Vec.new()
+    for i in 0..all.len() { if all[i].lead == lead { side.push(i) } }
+    // Leading: the first at the far left. Trailing: the first at the far right.
+    let order: Vec<u64> = Vec.new()
+    if lead { for i in side { order.push(i) } } else { let j = side.len(); while j > 0 { j -= 1; order.push(side[j]) } }
+    for i in order {
+        let a = all[i]
+        let share = if total > 0.0 { width_of(w, a) / total * span } else { span }
+        let r: [gtk.Rect; 1] = [gtk.Rect { x, y: 0.0, w: share, h: height }]
+        let c: [gtk.Rgba; 1] = [host.linux.color.rgba(a.color)]
+        gtk.Gtk.gtk_snapshot_append_color(s, c[..], r[..])
+        let layout = gtk.Gtk.gtk_widget_create_pango_layout(w, gtk.z(a.title))
+        let (pw, ph) = (0i32, 0i32)
+        gtk.Pango.pango_layout_get_pixel_size(layout, mut pw, mut ph)
+        if pw.to_f32() + 8.0 < share {
+            gtk.Gtk.gtk_snapshot_save(s)
+            let at: [gtk.Point; 1] = [gtk.Point { x: x + (share - pw.to_f32()) / 2.0, y: (height - ph.to_f32()) / 2.0 }]
+            gtk.Gtk.gtk_snapshot_translate(s, at[..])
+            let white: [gtk.Rgba; 1] = [gtk.Rgba { r: 1.0, g: 1.0, b: 1.0, a: 1.0 }]
+            gtk.Gtk.gtk_snapshot_append_layout(s, layout, white[..])
+            gtk.Gtk.gtk_snapshot_restore(s)
+        }
+        gtk.GLib.g_object_unref(layout)
+        x += share
+    }
+}
+
+/// The slot's node went.
+pub fn gone(slot: u32) needs { host.linux.All, std.Unsafe } {
+    if HAS.at(slot.to_u64()).on { bytes_of(slot).clear(); HAS.clear(slot.to_u64()) }
+    if OPEN.get().slot == slot { close_now() }
+}
+
+pub fn load() needs { host.linux.All, std.Unsafe } {
+    host.linux.plug.on_facet(212, host.linux.Hooks.facet({ slot, _v, move r => facet(slot, r) }))
+}
