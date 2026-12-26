@@ -1,7 +1,8 @@
 # Notifications
 
 `system` shows the app's own notifications, now or later, on the iPhone, the Mac and Windows, and on Android, where
-[some of it is missing](android.md#parts-of-vein-that-are-not-on-android-yet). `mobile` receives pushes from outside, on
+[some of it is missing](android.md#parts-of-vein-that-are-not-on-android-yet), and on Linux, where those for later
+[need the app to run](linux.md#the-desktop-and-its-services). `mobile` receives pushes from outside, on
 the iPhone. The Gallery's page "notifications" has a button for each kind.
 
 ## Asking

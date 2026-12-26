@@ -263,7 +263,7 @@ GTK 4.14 does not tell assistive technology these, so Vein cannot on Linux:
 | Text | `host/linux/text/` | `measure.blood` with Pango; drawing text nodes with `view.on_draw`; text fields as GTK's own |
 | Drawing | `host/linux/draw/`, `host/linux/picture/` | see [Drawing](#drawing) |
 | Accessibility | `host/linux/access/` | the section above; `tree.blood` finds the elements, `shape.blood` answers GTK, `put.blood` tells it |
-| System | `host/linux/system/` | `ops.blood`, then the services by `on_call` |
+| System | `host/linux/system/` | `ops.blood`, then the services by `on_call`; see [The desktop and its services](#the-desktop-and-its-services) |
 | Media | `host/linux/media/` | components by `on_native`; their libraries load at the first call |
 | Overlays | `host/linux/overlay/` | a layer of no node's, last in each root view; popovers without `autohide` unless the user just opened one, which then takes the keyboard; menus at the pointer once the press ends |
 | Controls | `host/linux/native/` | each control GTK's own, measured by a widget of it that is never shown; what the user does is told, and the control shows the app's value again |
@@ -288,3 +288,38 @@ capture phase takes the press, the row is drawn on the list's ground with a shad
 scrolls on. Files come in from other apps through a `GtkDropTarget` that also takes a picture or a text, written to a file of the app's first;
 files go out through a `GtkDragSource` with the node as their picture. Sortable lists and grids, trees and dock tabs are Blood's, on the
 pointer's drags. Selected text drags in and out of fields and areas as GTK's own.
+
+## The desktop and its services
+
+`host/linux/system/` has a file for each: `kit.blood` is what they share (memory in `Fixed`s, threads for the disk, those who listen, D-Bus with
+values written as GLib writes them), `portal.blood` asks the desktop's portal. Nothing here waits on the main thread but calls to the bus that
+are answered at once. A service that this desktop has not answers `Unsupported` with words that say what is missing; an app shows them or hides
+the button.
+
+| What | How | Where it is missing |
+|---|---|---|
+| Files | `~/.local/share/ID` (`$XDG_DATA_HOME`), `~/.config`, `~/.cache`; `VEIN_DATA=FOLDER` puts all of them there | |
+| Watching | inotify through GIO; what the app itself writes is told too | folders on some networks tell nothing |
+| Settings | the file `settings`, written a moment after a change and when the app ends; a damaged one is set aside | |
+| HTTP, WebSocket | libsoup 3, loaded at the first request | without libsoup the answer says so |
+| Clipboard | GDK. A kind of the app's own is `application/x.KIND` there, as other apps would take a bare name for a target of X11 | Wayland takes a copy only after a key or a click in the app |
+| Dialogs for files | the portal, else GTK's own. A dialog has either files or folders: an app that takes both asks which first | |
+| A color from the screen | the portal | on desktops whose portal has no `PickColor` |
+| Alerts, color and font panels, printing | GTK's. A picture, a text or the window is printed as a PDF made for the paper | |
+| Quick Look | GNOME's Sushi, else the app for that kind of file | |
+| Secrets | libsecret, loaded when used: GNOME Keyring, KWallet | without a keyring |
+| Confirming it is the user | polkit with the action `ID.confirm`, which the app's package has to install; a secret for the owner alone asks each time | without that file, in a sandbox |
+| Notices | `org.freedesktop.Notifications`. An answer in words is asked for in a window of the app, unless the desktop has a field for it. A picture is shown, a video is not | |
+| Notices for later | kept in a file and shown while the app runs, or at its next start if they came due before | with the app closed |
+| One copy, links, files | the name `ID` on the session's bus; another copy hands over what it was started with, and ends. `app.desktop` has the schemes and kinds (`SCHEMES`, `FILES`) | |
+| Start at login | `~/.config/autostart/ID.desktop` | |
+| Items in the tray | StatusNotifierItem, each on a connection of its own; menus over `com.canonical.dbusmenu`. Words beside the picture show on Ubuntu's desktop, elsewhere the pointer reads them | GNOME without the extension AppIndicator: it is logged once, and the item comes as soon as there is a tray. Do not hide an app where the user cannot get it back |
+| Its popover | a small window, under the pointer on X11; on Wayland the desktop places it, mostly in the middle | |
+| Badge, progress, menu in the dock | Unity's `LauncherEntry`, which Ubuntu's dock and KDE show; a badge is a number | GNOME without a dock |
+| Shortcuts in every app | X11: from the server. Wayland: the portal's `GlobalShortcuts` (KDE, GNOME from 48), which asks the user and may give other keys | told as taken |
+| Displays | GDK's monitors. A name of the screen itself is its id | the room panels take is known on X11 alone |
+| Power, sleep, network | UPower, logind, NetworkManager and GIO's network monitor | |
+| Alarms, a share sheet, a sensor for fingers | | everywhere: `Unsupported` |
+
+A script (`VEIN_SCRIPT`) asks the user nothing and leaves nothing on the desktop: dialogs answer as cancelled, items of the tray do not show.
+`VEIN_ASKS=1` lets it. In the box, `act notices`, `act press-notice` and `act tray` see what the app sent.
