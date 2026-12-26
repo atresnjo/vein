@@ -11,6 +11,8 @@ pub extern service Sys {
     fn getenv(name: std.ffi.CStr) -> u64 = "getenv";
     fn write(fd: i32, bytes: [u8]) -> i64 = "write";
     fn exit(code: i32) = "exit";
+    fn getpid() -> i32 = "getpid";
+    fn proc_pid_rusage(pid: i32, flavor: i32, info: u64) -> i32 = "proc_pid_rusage";
     fn _NSGetArgc() -> u64 = "_NSGetArgc";
     fn _NSGetArgv() -> u64 = "_NSGetArgv";
     fn CFRunLoopGetMain() -> u64 = "CFRunLoopGetMain";
@@ -67,7 +69,14 @@ const FRAME: u64 = 19
 const LAST: u64 = 20
 const WORST: u64 = 21
 const MISSED: u64 = 22
-const WORDS: u64 = 23
+// The processor's own counts, of the whole app: where `work` has them read into; the cycles and instructions when the
+// event came or the flood began, and how many since then at the end of the update.
+const INFO: u64 = 23
+const CYCLES: u64 = 24
+const INSTRUCTIONS: u64 = 25
+const TOOK_CYCLES: u64 = 26
+const TOOK_INSTRUCTIONS: u64 = 27
+const WORDS: u64 = 28
 const LAST_OF_UPDATE: u64 = 4
 
 pub fn now_ns() -> u64 needs { Sys } { Sys.clock_gettime_nsec_np(UPTIME) }
@@ -75,9 +84,30 @@ pub fn now_ns() -> u64 needs { Sys } { Sys.clock_gettime_nsec_np(UPTIME) }
 fn word(m: u64, i: u64) -> u64 needs { std.Unsafe } { std.ffi.Ptr.from_raw<u64>(m + i * 8).read() }
 fn set_word(m: u64, i: u64, n: u64) needs { std.Unsafe } { std.ffi.MutPtr.from_raw<u64>(m + i * 8).write(n) }
 
+/// Cycles and instructions of the app since it began: `ri_cycles` and `ri_instructions` of `rusage_info_v4`
+/// (sys/resource.h). Zeros where the system does not count them.
+fn work(m: u64) -> (u64, u64) needs { Sys, std.Unsafe } {
+    let info = word(m, INFO)
+    if Sys.proc_pid_rusage(Sys.getpid(), 4, info) != 0 { return (0, 0) }
+    (word(info, 32), word(info, 31))
+}
+fn work_from(m: u64) needs { Sys, std.Unsafe } {
+    let (cycles, instructions) = work(m)
+    set_word(m, CYCLES, cycles)
+    set_word(m, INSTRUCTIONS, instructions)
+}
+fn work_to(m: u64) needs { Sys, std.Unsafe } {
+    let (cycles, instructions) = work(m)
+    set_word(m, TOOK_CYCLES, cycles - word(m, CYCLES))
+    set_word(m, TOOK_INSTRUCTIONS, instructions - word(m, INSTRUCTIONS))
+}
+/// Thousands of cycles and of instructions, of the last update or flood.
+pub fn meter_work(m: u64) -> (u64, u64) needs { std.Unsafe } { (word(m, TOOK_CYCLES) / 1000, word(m, TOOK_INSTRUCTIONS) / 1000) }
+
 /// Memory for the meter, and the observer that writes into it. Once, at the start.
 pub fn meter_start() -> u64 needs { Sys, std.Unsafe } {
     let m = Sys.calloc(WORDS, 8)
+    set_word(m, INFO, Sys.calloc(128, 8))
     // CFRunLoopObserverContext: version, info, retain, release, copyDescription.
     let context = Sys.calloc(5, 8)
     set_word(context, 1, m)
@@ -104,6 +134,7 @@ fn memory() -> u64 needs { Sys } { Sys.objc_getAssociatedObject(Sys.CFRunLoopGet
 pub fn meter_sent(events: [u8]) needs { Sys, std.Unsafe } {
     let m = memory()
     if m == 0 { return }
+    if word(m, WATCHED) == 0 { work_from(m) }
     set_word(m, SENT, now_ns())
     let at: u64 = 0
     while at + 20 <= events.len() {
@@ -129,6 +160,7 @@ fn tell(o: u64, what: std.ffi.CStr) -> u64 needs { Sys } { Sys.objc_msgSend(o, S
 /// React Native's requestAnimationFrame follows; with `fastest`, at each refresh the display can do.
 pub fn watch(m: u64, fastest: bool) needs { Sys, std.Unsafe } {
     for i in [CHANGED, TICKS, FRESH, UPDATES, FRAME, LAST, WORST, MISSED] { set_word(m, i, 0) }
+    work_from(m)
     set_word(m, WATCHED, now_ns())
     set_word(m, MAIN, Sys.clock_gettime_nsec_np(THREAD))
     set_word(m, ALL, Sys.clock_gettime_nsec_np(PROCESS))
@@ -165,8 +197,11 @@ fn driven() needs { Sys, std.Unsafe } {
 pub struct Watched { seconds: f64, ticks: u64, fresh: u64, mounts: u64, worst: u64, missed: u64, main: f64, process: f64 }
 pub fn unwatch(m: u64) -> Watched needs { Sys, std.Unsafe } {
     for l in [COUNTS, DRIVES] { let _ = tell(word(m, l), c"invalidate") }
+    work_to(m)
+    let from_ = word(m, WATCHED)
+    set_word(m, WATCHED, 0)
     Watched {
-        seconds: (now_ns() - word(m, WATCHED)).to_f64() / 1e9, ticks: word(m, TICKS), fresh: word(m, FRESH), mounts: word(m, UPDATES), worst: word(m, WORST) / 1000, missed: word(m, MISSED),
+        seconds: (now_ns() - from_).to_f64() / 1e9, ticks: word(m, TICKS), fresh: word(m, FRESH), mounts: word(m, UPDATES), worst: word(m, WORST) / 1000, missed: word(m, MISSED),
         main: (Sys.clock_gettime_nsec_np(THREAD) - word(m, MAIN)).to_f64() / 1e9, process: (Sys.clock_gettime_nsec_np(PROCESS) - word(m, ALL)).to_f64() / 1e9,
     }
 }
@@ -196,6 +231,7 @@ fn settled(m: u64) needs { Sys, std.Unsafe } {
     if word(m, FRAME) != 0 { let took = now_ns() - word(m, FRAME); if took > word(m, WORST) { set_word(m, WORST, took) }; set_word(m, FRAME, 0) }
     if word(m, ARMED) == 0 { return }
     set_word(m, SHOWN, now_ns())
+    work_to(m)
     set_word(m, ARMED, 0)
     // The next step, so long after this end.
     let _ = Sys.send_later(word(m, TICKER), Sys.sel_registerName(c"performSelector:withObject:afterDelay:"), Sys.sel_registerName(c"step:"), 0, word(m, PAUSE).to_f64() / 1000.0)

@@ -93,6 +93,10 @@ The lines have the form of Blood Native's `results/*.jsonl`, with `"subject":"ve
   `fresh / seconds` is the frame rate. `main` and `process` are the seconds of processor time of the main thread and of
   all threads. Vein's have two more: `worst`, the milliseconds of the longest frame, from the refresh until the run loop
   was done with it, and `missed`, how many refreshes came late or not at all, counted at 60 a second.
+- `cycles` and `instructions`, in both: how many millions of each the app's threads took, as the processor counts them
+  (`proc_pid_rusage`), over the update or the whole flood; 0 where the system does not count them. Two updates that did
+  the same work have the same `instructions`. When one of them took longer with the same `cycles`, the processor ran
+  slower, as it does right after a pause.
 - `views`: all views in the app's windows after the first create.
 - `before` and `after`: the heat (`ProcessInfo.thermalState`), Low Power Mode, and whether the app was in front.
 - `lost`: steps that came before the update before them had ended. It should be 0.
