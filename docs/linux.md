@@ -370,7 +370,7 @@ controls, which code was seen before, and all of a map but its drawing (`tools/l
 | Speech understood, motion, the photo library, a phone's camera and scanner | | everywhere: `Unsupported` |
 
 WebKitGTK shuts its pages into namespaces, and ends the app where the system forbids those: in containers, and on Ubuntu from 24.04 for programs
-that have no AppArmor profile. The host looks first and says so in the view. Only `tools/linux/display` switches that off, for tests.
+that have no AppArmor profile. The `.deb` brings one (docs/linux-build.md). The host looks first and says so in the view. Only `tools/linux/display` switches that off, for tests.
 
 A widget of a component's own goes with its node; what has to be finished as the app ends, such as a recording, registers with `plug.at_end`.
 In the box: `videotestsrc` of PipeWire is a camera, `/etc/geolocation` a place, and what sounds can be recorded from `silent.monitor`.

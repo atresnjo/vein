@@ -23,6 +23,8 @@ entries() {
   # What an older version had, and this one has not.
   (cd "$share" && listed) | while IFS= read -r f; do [ -e "$here/share/$f" ] || rm -f "$share/$f"; done
   ln -sfn "$program" "$bin/$package"
+  # For every version of it, those to come too.
+  if [ -f "$here/apparmor/$id" ]; then sed "s|@PROGRAMS@|$to/*/app/$name|" "$here/apparmor/$id" > "$here/apparmor/$id.new" && mv "$here/apparmor/$id.new" "$here/apparmor/$id"; fi
   told
   basename "$here" > "$to/entries"
 }
@@ -52,4 +54,8 @@ echo "$name is installed; it is in your menus, and in a terminal it is $package.
 if [ -f "$here/polkit/$id.policy" ] && [ ! -e "/usr/share/polkit-1/actions/$id.policy" ]; then
   echo "It can ask for your password, to be sure that it is you, once an administrator allows it:"
   echo "  sudo install -m 644 '$to/current/polkit/$id.policy' /usr/share/polkit-1/actions/"
+fi
+if [ -f "$here/apparmor/$id" ] && [ ! -e "/etc/apparmor.d/$id" ] && [ "$(cat /proc/sys/kernel/apparmor_restrict_unprivileged_userns 2>/dev/null)" = 1 ]; then
+  echo "This system lets it show web pages once an administrator allows it, with a profile for AppArmor:"
+  echo "  sudo install -m 644 '$to/current/apparmor/$id' /etc/apparmor.d/ && sudo apparmor_parser -r '/etc/apparmor.d/$id'"
 fi

@@ -175,6 +175,18 @@ one command an administrator types for it, `sudo install -m 644 ~/.local/share/g
 until then `confirm` answers "unsupported". `./install --remove` leaves that file, which `sudo rm` takes away. There is no `.rpm`; who makes one puts
 the same file in the same place.
 
+**Web views on Ubuntu from 24.04 on.** WebKitGTK shuts web pages into namespaces of their own, which Ubuntu's AppArmor allows only programs it has a
+profile for (`sysctl kernel.apparmor_restrict_unprivileged_userns` says 1). Without one a web view says so in place of the page; the rest of the app
+works. The `.deb` of an app with web views has that profile, `/etc/apparmor.d/ID`, and loads it. From the archive an administrator puts it there once, for
+all versions to come, by the command that `./install` says where it is needed:
+
+```sh
+sudo install -m 644 ~/.local/share/gallery-app/current/apparmor/ID /etc/apparmor.d/ && sudo apparmor_parser -r /etc/apparmor.d/ID
+```
+
+`sudo apparmor_parser -R /etc/apparmor.d/ID && sudo rm /etc/apparmor.d/ID` takes it away. Never switch WebKitGTK's sandbox off instead: only the box does,
+as a container allows no namespaces.
+
 In `apps/NAME/vein.conf`:
 
 | Setting | |

@@ -47,6 +47,22 @@ linux_policy() { # DIR, which gets ID.policy
   } > "$1/$ID.policy"
 }
 
+# Ubuntu from 24.04 on lets a program make namespaces only when AppArmor has a profile for it, and WebKitGTK shuts web pages into some.
+# This one names the app and allows it that, as Ubuntu's own do for the browsers; it takes nothing away from it.
+linux_apparmor() { # DIR PROGRAM: DIR gets a file named ID
+  grep -q webkitgtk "$out/link/late.used" || return 0
+  mkdir -p "$1"
+  printf '# Lets the web views of %s shut their pages into a sandbox. It restricts nothing.\nabi <abi/4.0>,\ninclude <tunables/global>\n\nprofile "%s" "%s" flags=(unconfined) {\n  userns,\n\n  include if exists <local/%s>\n}\n' "$NAME" "$ID" "$2" "$ID" > "$1/$ID"
+}
+# What the .deb does with it as it comes and goes: DIR is its control folder. The file is the administrator's to change.
+linux_apparmor_scripts() {
+  echo "/etc/apparmor.d/$ID" > "$1/conffiles"
+  there="[ -d /sys/kernel/security/apparmor ] && command -v apparmor_parser >/dev/null"
+  printf '#!/bin/sh\nset -e\nif [ "$1" = configure ] && %s; then apparmor_parser -r -T -W "/etc/apparmor.d/%s" || true; fi\n' "$there" "$ID" > "$1/postinst"
+  printf '#!/bin/sh\nset -e\nif [ "$1" = remove ] && [ -f "/etc/apparmor.d/%s" ] && %s; then apparmor_parser -R "/etc/apparmor.d/%s" 2>/dev/null || true; fi\n' "$ID" "$there" "$ID" > "$1/postrm"
+  chmod +x "$1/postinst" "$1/postrm"
+}
+
 # DIR: what lies in /usr/share of a system, or ~/.local/share of a person. PROGRAM is what the menus start.
 linux_share() { # DIR PROGRAM
   mkdir -p "$1/applications" "$1/metainfo"
@@ -94,6 +110,7 @@ package_linux() {
   cp -R "$bundle/." "$root/deb/usr/lib/$pkg/"; find "$root" -name .DS_Store -exec rm {} +
   ln -s "../lib/$pkg/$NAME" "$root/deb/usr/bin/$pkg"
   linux_share "$root/deb/usr/share" "/usr/lib/$pkg/$NAME"; linux_policy "$root/deb/usr/share/polkit-1/actions"
+  linux_apparmor "$root/deb/etc/apparmor.d" "/usr/lib/$pkg/$NAME"; [ ! -d "$root/deb/etc" ] || linux_apparmor_scripts "$root/control"
   linux_licenses "$root/deb/usr/share/doc/$pkg/licenses"
   { printf 'Format: https://www.debian.org/doc/packaging-manuals/copyright-format/1.0/\nUpstream-Name: %s\nComment: %s, Vein, Blood and what is in them: the texts are in /usr/share/doc/%s/licenses.\n' "$NAME" "$NAME" "$pkg"; } > "$root/deb/usr/share/doc/$pkg/copyright"
   # The version of a package begins with a digit.
@@ -102,11 +119,12 @@ package_linux() {
     printf 'Package: %s\nVersion: %s\nArchitecture: %s\nMaintainer: %s\nInstalled-Size: %s\n' "$pkg" "$VERSION" "$deb" "${LINUX_MAKER:-$NAME <$pkg@localhost>}" "$(du -sk "$root/deb" | cut -f1)"
     printf 'Depends: %s\nRecommends: %s\nSection: misc\nPriority: optional\nDescription: %s\n' "$(linux_needs)" "$(linux_likes)" "${LINUX_ABOUT:-$NAME}"
   } > "$root/control/control"
-  (cd "$root/deb" && find . -type f | LC_ALL=C sort | sed 's|^\./||' | perl -MDigest::MD5 -ne 'chomp; open my $f, "<:raw", $_ or die; print Digest::MD5->new->addfile($f)->hexdigest, "  $_\n"') > "$root/control/md5sums"
+  (cd "$root/deb" && find . -type f ! -path './etc/*' | LC_ALL=C sort | sed 's|^\./||' | perl -MDigest::MD5 -ne 'chomp; open my $f, "<:raw", $_ or die; print Digest::MD5->new->addfile($f)->hexdigest, "  $_\n"') > "$root/control/md5sums"
   perl tools/linux/pack.pl deb "$root/control" "$root/deb" "$out/${pkg}_${VERSION}_$deb.deb" || die "the .deb could not be packed"
   # For the archive: the app's folder as it is, what the menus need beside it, and the installer.
   cp -R "$bundle" "$root/tar/app"; find "$root/tar" -name .DS_Store -exec rm {} +
-  linux_share "$root/tar/share" "@PROGRAM@"; linux_policy "$root/tar/polkit"; linux_licenses "$root/tar/licenses"
+  linux_share "$root/tar/share" "@PROGRAM@"; linux_policy "$root/tar/polkit"; linux_apparmor "$root/tar/apparmor" "@PROGRAMS@"
+  linux_licenses "$root/tar/licenses"
   sed "s|@ID@|$ID|g; s|@PACKAGE@|$pkg|g; s|@VERSION@|$VERSION|g" tools/linux/install.sh > "$root/tar/install"; printf '%s\n' "$NAME" > "$root/tar/name"; chmod +x "$root/tar/install"
   perl tools/linux/pack.pl tar "$root/tar" "$out/$pkg-$VERSION-linux-$arch.tar.gz" "$pkg-$VERSION" || die "the archive could not be packed"
   rm -rf "$root"
