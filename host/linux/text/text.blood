@@ -1,0 +1,525 @@
+/// Text nodes (`K_TEXT`): their words and look, drawn into their view with Pango, their links, and selecting and copying
+/// their words. Facets 10 (the `Type`), 616 (the room around the words), 170 (the app hears whether the text is cut) and
+/// 630 (a view among words) are kept for any node, for fields and areas read 10 and 616 too. On the UI thread.
+///
+/// What a node knows is a `Shown` in a map by slot, on the heap.
+namespace host.linux.text.text
+
+/// Facet ids, and the events of vein/facet.blood.
+const TYPED: u32 = 10
+const PAD: u32 = 616
+const HEARS: u32 = 170
+const AMONG: u32 = 630
+const ON_CUT: u32 = 2700
+const ON_LINK: u32 = 11
+
+/// The words of a node, as set in its room, and what is selected of them. Places are bytes of the text as given.
+struct Shown {
+    has: bool = false
+    /// What Blood gave, without the addresses of its bytes, and the bytes.
+    given: host.Text = host.Text { size: 0.0, weight: 0, mono: 0, fg: host.Color { light: 0, dark: 0 }, align: 0, lines: 0, text: 0, text_len: 0, data: 0, data_len: 0 }
+    text: Vec<u8> = []
+    data: Vec<u8> = []
+    /// Facets 10, 616, 170 and 630.
+    typed: Vec<u8> = []
+    pad: Pad = Pad {}
+    hears: bool = false
+    among: i64 = -1
+    /// As it is set now, in a room of `w` by `h`; `stale` when the words or their look changed.
+    page: host.linux.text.layout.Page = host.linux.text.layout.Page {}
+    w: f32 = -1.0
+    h: f32 = -1.0
+    stale: bool = true
+    told: bool = false
+    /// The view, a reference GTK holds, and whether it has our gestures.
+    view: u64 = 0
+    hooked: bool = false
+    /// The link a press began on; the selection and where it began.
+    pressed: str = ""
+    from: u32 = 0
+    to: u32 = 0
+    anchor: u32 = 0
+    dragged: bool = false
+}
+
+/// The room around the words.
+@derive(Copy) struct Pad { l: f32 = 0.0, t: f32 = 0.0, r: f32 = 0.0, b: f32 = 0.0 }
+
+struct All { shown: Map<u32, Shown> = Map.new() }
+@derive(Copy) struct Anchor { raw: u64 }
+const ALL: gtk.Fixed<Anchor> = gtk.fixed("linux.text.text.all")
+
+@inline fn with<R>(f: (mut All) -> R) -> R needs { host.linux.All, std.Unsafe } {
+    let a = ALL.get().raw
+    if a == 0 { a = std.hot.box_new(All {}); ALL.set(Anchor { raw: a }) }
+    let all: All = std.hot.box_take(a)
+    let r = f(mut all)
+    std.hot.box_put(a, move all)
+    r
+}
+/// Does something with a node's `Shown`, made the first time.
+@inline fn turn<R>(slot: u32, f: (mut Shown) -> R) -> R needs { host.linux.All, std.Unsafe } {
+    with({ mut all =>
+        let key: u32 = slot + 0
+        let s: Shown = match all.shown.remove(key) { .Some(x) => x, .None => Shown {} }
+        let r = f(mut s)
+        all.shown.insert(key, move s)
+        r
+    })
+}
+
+pub fn load() needs { host.linux.All, std.Unsafe } {
+    host.linux.text.fonts.add_own()
+    host.linux.plug.on_facet(TYPED, host.linux.Hooks.facet({ slot, view, move r => typed(slot, view, r) }))
+    host.linux.plug.on_facet(PAD, host.linux.Hooks.facet({ slot, view, move r => padded(slot, view, r) }))
+    host.linux.plug.on_facet(HEARS, host.linux.Hooks.facet({ slot, _view, move r => heard(slot, r) }))
+    host.linux.plug.on_facet(AMONG, host.linux.Hooks.facet({ slot, _view, move r => placed(slot, r) }))
+    host.linux.plug.on_call("font", host.linux.Hooks.call({ request, move r => font(request, r) }))
+    host.linux.script.on_verb("link", host.linux.Hooks.call({ _request, move r => follow(r) }))
+    host.linux.plug.on_source("diff.advance", host.linux.plug.Source { start: host.linux.Hooks.source({ slot, move r => advance(slot, r) }), gone: 0 })
+}
+
+/// The script's `link NAME`: the link of that name, or with those words, is followed as if pressed.
+fn follow(r: host.Reader) needs { host.linux.All, std.Unsafe } {
+    let q = r
+    let want = host.linux.plug.text(mut q)
+    let (slot, name) = with({ mut all =>
+        let found: (u32, str) = (0, "")
+        all.shown.for_each({ k, s =>
+            if found.1.len() == 0 && s.has {
+                for l in host.linux.text.style.links(words_of(s)) {
+                    let said = std.text.from_utf8_lossy(s.text[std.num.min(l.at, s.text.len().to_u32()).to_u64()..std.num.min(l.at + l.length, s.text.len().to_u32()).to_u64()])
+                    if found.1.len() == 0 && (l.name == want || said == want) { found = (k, l.name.clone()) }
+                }
+            }
+        })
+        found
+    })
+    if name.len() == 0 { let b: [u8] = "script: no link $want\n"; let _ = gtk.Rt.write(2, b); return }
+    let b: [u8] = name
+    host.linux.loop.emit(slot, ON_LINK, 0.0, b)
+}
+
+/// Source `diff.advance` of base/diff_view.blood: the advance of `0` in a size and families, once.
+fn advance(slot: u32, r: host.Reader) needs { host.linux.All, std.Unsafe } {
+    let q = r
+    let size = host.linux.plug.float(mut q)
+    let family = host.linux.plug.text(mut q)
+    let wide = host.linux.text.fonts.with({ mut e =>
+        let named = host.linux.text.fonts.families(e, family, true)
+        host.linux.text.fonts.metric(mut e, named, if size > 0.0 { size } else { host.linux.text.style.PLAIN_SIZE }, 400, false).digit
+    })
+    host.linux.loop.emit(slot, 6603, wide, [])
+}
+
+fn bytes_of(r: host.Reader) -> Vec<u8> needs { host.linux.All, std.Unsafe } { if r.at == 0 || r.end <= r.at { [] } else { gtk.copied(r.at, r.end - r.at) } }
+
+/// The `Type` of a node, the plain one without: fields and areas read it too.
+pub fn style_of(slot: u32) -> host.linux.text.style.Style needs { host.linux.All, std.Unsafe } {
+    turn(slot, { mut s => if s.typed.len() == 0 { host.linux.text.style.Style {} } else { host.linux.text.style.read_style(s.typed[..]) } })
+}
+/// The room around the words of a node: left, top, right, bottom.
+pub fn pad_of(slot: u32) -> (f32, f32, f32, f32) needs { host.linux.All, std.Unsafe } { turn(slot, { mut s => (s.pad.l, s.pad.t, s.pad.r, s.pad.b) }) }
+
+fn redraw(slot: u32) needs { host.linux.All, std.Unsafe } { host.linux.node.redraw(slot) }
+/// Its words are set again: a picture among them has its size now.
+pub fn again(slot: u32) needs { host.linux.All, std.Unsafe } { turn(slot, { mut s => s.stale = true }); redraw(slot) }
+
+fn typed(slot: u32, _view: Option<gtk.Obj>, r: host.Reader) needs { host.linux.All, std.Unsafe } {
+    let b = bytes_of(r)
+    turn(slot, { mut s => s.typed = b.clone(); s.stale = true })
+    redraw(slot)
+    host.linux.text.field.restyle(slot)
+}
+fn padded(slot: u32, _view: Option<gtk.Obj>, r: host.Reader) needs { host.linux.All, std.Unsafe } {
+    let q = r
+    let has = r.end > r.at
+    let l = host.linux.plug.float(mut q)
+    let t = host.linux.plug.float(mut q)
+    let right = host.linux.plug.float(mut q)
+    let b = host.linux.plug.float(mut q)
+    turn(slot, { mut s => s.pad = if has { Pad { l, t, r: right, b } } else { Pad {} }; s.stale = true })
+    redraw(slot)
+    host.linux.text.field.restyle(slot)
+}
+fn heard(slot: u32, r: host.Reader) needs { host.linux.All, std.Unsafe } {
+    let on = r.end > r.at
+    turn(slot, { mut s => s.hears = on; s.told = false; s.stale = true })
+    redraw(slot)
+}
+fn placed(slot: u32, r: host.Reader) needs { host.linux.All, std.Unsafe } {
+    let q = r
+    let n: i64 = if r.end > r.at { host.linux.plug.int(mut q).to_i64() } else { -1 }
+    turn(slot, { mut s => s.among = n })
+}
+
+/// A font file of the app's, handed over as bytes: the answer is its family.
+fn font(request: u32, r: host.Reader) needs { host.linux.All, std.Unsafe } {
+    let q = r
+    let b = host.linux.plug.bytes(mut q)
+    let family = host.linux.text.fonts.add_bytes(b[..])
+    if family.len() == 0 { host.linux.loop.reply(request, 1, []); return }
+    host.linux.loop.reply_text(request, 0, family)
+}
+
+// ---- What Blood says of a text node
+
+/// A text node was made: it has no words yet, and nothing of the node that had its slot before.
+pub fn untyped(slot: u32) needs { host.linux.All, std.Unsafe } { forget(slot) }
+/// Forgets what was kept of the slot's node: another one has it now.
+pub fn forget(slot: u32) needs { host.linux.All, std.Unsafe } { gone(slot) }
+
+/// `OP_TEXT` of a text node: what it says and how. The addresses in `t` are good only during this call.
+pub fn set(slot: u32, t: host.Text) needs { host.linux.All, std.Unsafe } {
+    let text = if t.text == 0 { Vec.new() } else { gtk.copied(t.text, t.text_len.to_u64()) }
+    let data = if t.data == 0 { Vec.new() } else { gtk.copied(t.data, t.data_len.to_u64()) }
+    let given = t
+    given.text = 0
+    given.data = 0
+    let hooked = turn(slot, { mut s =>
+        let same = s.has && s.text == text && s.data == data
+        s.given = given
+        s.text = text.clone()
+        s.data = data.clone()
+        s.has = true
+        s.stale = true
+        s.hooked
+    })
+    host.linux.view.on_draw(slot, host.linux.Hooks.draw({ sl, view, snapshot, w, h => draw(sl, view, snapshot, w, h) }))
+    host.linux.node.edit(slot, { mut n => n.gone = host.linux.Hooks.slot({ sl => gone(sl) }) })
+    if !hooked { hook(slot) }
+    host.linux.text.select.changed()
+}
+
+fn gone(slot: u32) needs { host.linux.All, std.Unsafe } {
+    host.linux.text.attached.gone(slot)
+    let page = with({ mut all => all.shown.remove(slot) })
+    if page is .Some(s) { host.linux.text.layout.free(move s.page) }
+}
+
+fn words_of(s: Shown) -> host.linux.text.style.Words needs { gtk.Text, std.Unsafe } {
+    let style = if s.typed.len() == 0 { host.linux.text.style.Style {} } else { host.linux.text.style.read_style(s.typed[..]) }
+    let t = s.given
+    let g = host.linux.text.style.Given { size: t.size, weight: t.weight, mono: t.mono != 0, fg: host.linux.text.style.Color { light: t.fg.light, dark: t.fg.dark }, align: t.align, lines: t.lines }
+    host.linux.text.fonts.with({ mut e => host.linux.text.style.read(g, s.text[..], s.data[..], style, { p, _, _, _ => host.linux.text.attached.size(e, p) }) })
+}
+
+fn ink(c: host.linux.text.style.Color) -> u32 needs { host.linux.All, std.Unsafe } { host.linux.color.argb(host.Color { light: c.light, dark: c.dark }) }
+
+/// Sets the words in the room the view has now, when that or they changed. Whether the text was cut, when that is news.
+fn laid(mut s: Shown, w: f32, h: f32) -> Option<bool> needs { host.linux.All, std.Unsafe } {
+    let (l, t, r, b) = (s.pad.l, s.pad.t, s.pad.r, s.pad.b)
+    let rw = std.f32.max(w - l - r, 0.0)
+    let rh = std.f32.max(h - t - b, 0.0)
+    if !s.stale && s.w == rw && s.h == rh { return .None }
+    let words = words_of(s)
+    let page = host.linux.text.fonts.with({ mut e => host.linux.text.layout.set(mut e, words, rw + 0.5, rh + 0.5) })
+    let was = std.mem.replace(mut s.page, move page)
+    host.linux.text.layout.free(move was)
+    s.w = rw
+    s.h = rh
+    s.stale = false
+    let cut = s.page.set.cut
+    if s.hears && cut != s.told { s.told = cut; return .Some(cut) }
+    .None
+}
+
+/// Draws the words into the view's snapshot, with what is selected.
+fn draw(slot: u32, view: Option<gtk.Obj>, snapshot: Option<gtk.Obj>, w: f32, h: f32) needs { host.linux.All, std.Unsafe } {
+    let focused = gtk.Gtk.gtk_widget_get_native(view)
+    let _ = focused
+    // The color a look around it gives its words, as of a button that is pressed.
+    let own = host.linux.draw.box.tint(slot)
+    let news = turn(slot, { mut s =>
+        if !s.has { return Option<bool>.None }
+        let again = s.stale
+        let told = laid(mut s, w, h)
+        if again { host.linux.text.attached.shows(slot, s.page.set.words) }
+        let fg = host.linux.color.argb(own ?? s.given.fg)
+        let sel = s.page.set.words.style.flags & host.linux.text.style.T_SELECTABLE != 0
+        let c: Option<host.linux.text.draw.Chosen> = if sel && s.to > s.from {
+            let color = ink(s.page.set.words.style.selection)
+            .Some(host.linux.text.draw.Chosen { from: s.page.set.taken.laid(s.from, false), to: s.page.set.taken.laid(s.to, true), color })
+        } else { .None }
+        let scale = std.f32.max(gtk.Gtk.gtk_widget_get_scale_factor(view).to_f32(), 1.0)
+        let (l, t) = (s.pad.l, s.pad.t)
+        let steps = host.linux.text.draw.steps(mut s.page, host.linux.text.layout.Point { x: l, y: t }, fg, c, marks(), scale, { k => ink(k) })
+        host.linux.text.snapshot.run(gtk.raw(snapshot), mut s.page, steps[..], { k => ink(k) })
+        host.linux.text.attached.draw(slot, gtk.raw(snapshot), s.page, l, t)
+        told
+    })
+    // Not while GTK draws: what the app then moves would be drawn before it has its new place.
+    if news is .Some(cut) { let _ = gtk.GLib.g_idle_add(gtk.Fn.i_u({ d => tells_cut((d >> 1).to_u32(), d & 1 != 0); 0 }), slot.to_u64() << 1 | (if cut { 1 } else { 0 })) }
+    hide_cut(slot)
+}
+
+fn tells_cut(slot: u32, cut: bool) needs { host.linux.All, std.Unsafe } {
+    if turn(slot, { mut s => s.has && s.hears && s.told == cut }) { host.linux.loop.emit(slot, ON_CUT, if cut { 1.0 } else { 0.0 }, []) }
+}
+
+/// The views among its words that a cut took away do not show (facet 630 says which view a node is).
+fn hide_cut(slot: u32) needs { host.linux.All, std.Unsafe } {
+    let (view, hidden) = turn(slot, { mut s => (s.view, s.page.set.hidden.clone()) })
+    let v = if view != 0 { view } else { gtk.raw(host.linux.node.view(slot)) }
+    if v == 0 { return }
+    let c = gtk.Text.gtk_widget_get_first_child(v)
+    while c != 0 {
+        let k = host.linux.view.slot_of(gtk.at(c))
+        let n = with({ mut all => if all.shown.get_view(k) is .Some(x) { x.among } else { -1 } })
+        if n >= 0 {
+            let gone = n.to_u64() < hidden.len() && hidden[n.to_u64()]
+            gtk.Text.gtk_widget_set_opacity(c, if gone { 0.0 } else { 1.0 })
+        }
+        c = gtk.Text.gtk_widget_get_next_sibling(c)
+    }
+}
+
+/// The system's colors of a selection, for the look shown.
+fn marks() -> host.linux.text.draw.Marks needs { host.linux.All, std.Unsafe } {
+    if host.linux.env.dark() { host.linux.text.draw.Marks { back: 0xFF3584E4, letters: 0xFFFFFFFF, behind: 0x50FFFFFF } }
+    else { host.linux.text.draw.Marks { back: 0xFF3584E4, letters: 0xFFFFFFFF, behind: 0x40808080 } }
+}
+
+// ---- The pointer: links, and selecting
+
+fn hook(slot: u32) needs { host.linux.All, std.Unsafe } {
+    let v = gtk.raw(host.linux.node.view(slot))
+    if v == 0 { return }
+    turn(slot, { mut s => s.hooked = true; s.view = v })
+    let data = slot.to_u64()
+    let click = gtk.Text.gtk_gesture_click_new()
+    gtk.Text.gtk_gesture_single_set_button(click, 0)
+    let _ = gtk.Text.g_signal_connect_data(click, gtk.z("pressed"), gtk.Fn.v_uiddu({ g, n, x, y, d => pressed(g, d.to_u32(), n, x, y) }), data, 0, 0)
+    let _ = gtk.Text.g_signal_connect_data(click, gtk.z("released"), gtk.Fn.v_uiddu({ g, n, x, y, d => released(g, d.to_u32(), n, x, y) }), data, 0, 0)
+    gtk.Text.gtk_widget_add_controller(v, click)
+    // Where a link leads shows over it after a moment, in GTK's tooltip.
+    gtk.Text.gtk_widget_set_has_tooltip(v, 1)
+    let _ = gtk.Text.g_signal_connect_data(v, gtk.z("query-tooltip"), gtk.Fn.i_uiiiuu({ _w, x, y, keys, tip, d => tip_at(d.to_u32(), x, y, keys != 0, tip) }), data, 0, 0)
+    let drag = gtk.Text.gtk_gesture_drag_new()
+    let _ = gtk.Text.g_signal_connect_data(drag, gtk.z("drag-update"), gtk.Fn.v_uddu({ g, x, y, d => dragging(g, d.to_u32(), x, y) }), data, 0, 0)
+    gtk.Text.gtk_widget_add_controller(v, drag)
+    let motion = gtk.Text.gtk_event_controller_motion_new()
+    let _ = gtk.Text.g_signal_connect_data(motion, gtk.z("motion"), gtk.Fn.v_uddu({ _c, x, y, d => moved(d.to_u32(), x, y) }), data, 0, 0)
+    gtk.Text.gtk_widget_add_controller(v, motion)
+    let keys = gtk.Text.gtk_event_controller_key_new()
+    let _ = gtk.Text.g_signal_connect_data(keys, gtk.z("key-pressed"), gtk.Fn.i_uuuuu({ c, key, _code, mods, d => keyed(c, d.to_u32(), key & 0xFFFF_FFFF, mods & 0xFFFF_FFFF) }), data, 0, 0)
+    gtk.Text.gtk_widget_add_controller(v, keys)
+}
+
+/// What GTK's tooltip says at a point: where the link under it leads, and its title.
+fn tip_at(slot: u32, x: i32, y: i32, keys: bool, tip: u64) -> i32 needs { host.linux.All, std.Unsafe } {
+    if keys { return 0 }
+    let link = turn(slot, { mut s => if s.has { at_point(s, x.to_f64(), y.to_f64()).1 } else { "" } })
+    if link.is_empty() { return 0 }
+    gtk.Text.gtk_tooltip_set_text(tip, gtk.z(host.win.text.across.where_to(link))[..])
+    1
+}
+
+fn selectable(s: Shown) -> bool { s.page.set.words.style.flags & host.linux.text.style.T_SELECTABLE != 0 }
+
+/// The place in the text as given at a point of the view, and the link there, "" for none.
+fn at_point(s: Shown, x: f64, y: f64) -> (u32, str) needs { host.linux.All, std.Unsafe } {
+    let (l, t) = (s.pad.l, s.pad.t)
+    let p = host.linux.text.layout.Point { x: x.to_f32() - l, y: y.to_f32() - t }
+    let (at, _) = s.page.hit(p)
+    let i = s.page.link(p, 1.0)
+    let link = if i >= 0 && i.to_u64() < s.page.set.words.spans.len() { s.page.set.words.spans[i.to_u64()].link.clone() } else { "" }
+    (s.page.set.taken.given(at), link)
+}
+
+fn pressed(g: u64, slot: u32, n: i32, x: f64, y: f64) needs { host.linux.All, std.Unsafe } {
+    let button = gtk.Text.gtk_gesture_single_get_current_button(g)
+    let state = gtk.Text.gtk_event_controller_get_current_event_state(g)
+    let shift = state & gtk.SHIFT_MASK != 0
+    if button == 3 {
+        if host.linux.text.acts.the_apps(slot, x, y) { return }
+        let link = turn(slot, { mut s => if s.has { at_point(s, x, y).1 } else { "" } })
+        host.linux.text.acts.menu(slot, x.to_f32(), y.to_f32(), false, link)
+        return
+    }
+    let (v, chooses) = turn(slot, { mut s =>
+        if !s.has { return (0u64, false) }
+        let (_, link) = at_point(s, x, y)
+        s.pressed = if button == 1 { link } else { "" }
+        (s.view, button == 1 && selectable(s))
+    })
+    if !chooses { return }
+    // One selection in the app, by the rules shared with Windows: in this text, or across those that select together.
+    if host.linux.text.select.press(slot, x.to_f32(), y.to_f32(), std.num.max(n, 1).to_u32(), shift) && v != 0 {
+        // Ctrl+C reaches only what has the focus.
+        gtk.Text.gtk_widget_set_focusable(v, 1)
+        let _ = gtk.Text.gtk_widget_grab_focus(v)
+    }
+}
+fn dragging(g: u64, slot: u32, dx: f64, dy: f64) needs { host.linux.All, std.Unsafe } {
+    let (x0, y0): (f64, f64) = (0.0, 0.0)
+    let _ = gtk.Text.gtk_gesture_drag_get_start_point(g, mut x0, mut y0)
+    if !turn(slot, { mut s => s.has && selectable(s) }) || host.linux.text.diff.going() { return }
+    host.linux.text.select.moves(slot, (x0 + dx).to_f32(), (y0 + dy).to_f32())
+}
+fn released(_g: u64, slot: u32, _n: i32, x: f64, y: f64) needs { host.linux.All, std.Unsafe } {
+    let dragged = host.linux.text.select.dragged()
+    let follow = turn(slot, { mut s =>
+        let was = std.mem.replace(mut s.pressed, "")
+        if was.len() == 0 || (selectable(s) && dragged) { return "" }
+        let (_, link) = at_point(s, x, y)
+        if link == was { was } else { "" }
+    })
+    if follow.len() > 0 { let b: [u8] = follow; host.linux.loop.emit(slot, ON_LINK, 0.0, b) }
+    if turn(slot, { mut s => s.has && selectable(s) }) && !host.linux.text.diff.going() { host.linux.text.select.lift(slot) }
+}
+fn moved(slot: u32, x: f64, y: f64) needs { host.linux.All, std.Unsafe } {
+    let (v, cursor) = turn(slot, { mut s =>
+        if !s.has { return (0u64, 0u32) }
+        let (_, link) = at_point(s, x, y)
+        (s.view, if link.len() > 0 { 1 } else if selectable(s) { 2 } else { 0 })
+    })
+    if v == 0 { return }
+    if cursor == 1 { gtk.Text.gtk_widget_set_cursor_from_name(v, .Some(gtk.z("pointer")[..])) }
+    else if cursor == 2 { gtk.Text.gtk_widget_set_cursor_from_name(v, .Some(gtk.z("text")[..])) }
+    else { gtk.Text.gtk_widget_set_cursor_from_name(v, .None) }
+}
+
+/// Keys of the selection on a text that has the focus: Ctrl+C, Ctrl+A, Shift with the arrows; Escape lets go.
+fn keyed(_c: u64, slot: u32, key: u64, mods: u64) -> i32 needs { host.linux.All, std.Unsafe } {
+    if key == 0xff1b { host.linux.text.select.clear(); return 1 }
+    if host.linux.text.select.keyed(slot, key.to_u32(), host.linux.pointer.mods_of(mods.to_u32())) { 1 } else { 0 }
+}
+
+/// Puts text on the clipboard, or on the primary selection.
+fn put_on(slot: u32, text: [u8], primary: bool) needs { host.linux.All, std.Unsafe } {
+    let v = gtk.raw(host.linux.node.view(slot))
+    if v == 0 { return }
+    let z = text.to_vec()
+    z.push(0)
+    let board = if primary { gtk.Text.gtk_widget_get_primary_clipboard(v) } else { gtk.Text.gtk_widget_get_clipboard(v) }
+    gtk.Text.gdk_clipboard_set_text(board, z[..])
+}
+
+// ---- Asked by others
+
+/// What is selected in a text node, as copied: "" for nothing.
+pub fn selected(slot: u32) -> Vec<u8> needs { host.linux.All, std.Unsafe } {
+    turn(slot, { mut s => if !s.has || s.to <= s.from { Vec.new() } else { host.linux.text.style.copied(words_of(s), s.from, s.to) } })
+}
+/// Selects a stretch of a text node, in bytes of its text, as the one selection of the app.
+pub fn select(slot: u32, from: u32, to: u32) needs { host.linux.All, std.Unsafe } {
+    let t = bytes_of_text(slot)
+    let n = t.len().to_u32()
+    let (a, b) = (std.num.min(from, n), std.num.min(std.num.max(from, to), n))
+    host.linux.text.select.select_units(slot, host.linux.text.select.units_before(t[..], a), host.linux.text.select.units_before(t[..], b))
+}
+/// What the selection shows of this text now, in bytes; select.blood says it.
+pub fn chosen(slot: u32, from: u32, to: u32) needs { host.linux.All, std.Unsafe } {
+    let news = turn(slot, { mut s => let n = s.text.len().to_u32(); let (a, b) = (std.num.min(from, n), std.num.min(to, n)); let news = a != s.from || b != s.to; s.from = a; s.to = b; news })
+    if news { redraw(slot) }
+}
+
+// ---- What select.blood asks of a text: places are bytes, boxes in its view
+
+pub fn bytes_of_text(slot: u32) -> Vec<u8> needs { host.linux.All, std.Unsafe } { with({ mut all => if all.shown.get_view(slot) is .Some(s) { s.text.clone() } else { Vec.new<u8>() } }) }
+/// Its words as Copy takes them, in UTF-16 units: the views among them with the words they stand for.
+pub fn said(slot: u32) -> host.win.text.across.Words needs { host.linux.All, std.Unsafe } {
+    turn(slot, { mut s =>
+        let w = host.win.text.across.Words { units: host.win.term.wide.of(std.text.from_utf8_lossy(s.text[..])) }
+        if !s.has { return w }
+        let words = words_of(s)
+        for sp in words.spans {
+            if !sp.holds { continue }
+            let at = host.linux.text.select.units_before(s.text[..], sp.at)
+            let to = host.linux.text.select.units_before(s.text[..], sp.at + sp.length)
+            w.held.push(host.win.text.across.Held { at, length: to - at, says: host.win.term.wide.of(std.text.from_utf8_lossy(sp.says[..])) })
+        }
+        w
+    })
+}
+/// The place nearest to a point of its view, and whether that is the end of a line that breaks there by itself.
+pub fn place_at(slot: u32, x: f32, y: f32) -> (u32, bool) needs { host.linux.All, std.Unsafe } {
+    turn(slot, { mut s =>
+        if !s.has || s.page.layout == 0 { return (0u32, false) }
+        let (at, upper) = s.page.hit(host.linux.text.layout.Point { x: x - s.pad.l, y: y - s.pad.t })
+        (s.page.set.taken.given(at), upper)
+    })
+}
+/// The caret's box at a place, in its view.
+pub fn caret_at(slot: u32, at: u32, upper: bool) -> host.linux.text.layout.Rect needs { host.linux.All, std.Unsafe } {
+    turn(slot, { mut s =>
+        if !s.has || s.page.layout == 0 { return host.linux.text.layout.Rect {} }
+        let r = s.page.caret(s.page.set.taken.laid(at, false), upper)
+        host.linux.text.layout.Rect { x: r.x + s.pad.l, y: r.y + s.pad.t, w: r.w, h: r.h }
+    })
+}
+/// The first and the last place of the line a place is on.
+pub fn line_at(slot: u32, at: u32, upper: bool) -> (u32, u32) needs { host.linux.All, std.Unsafe } {
+    turn(slot, { mut s =>
+        if !s.has || s.page.set.lines.is_empty() { return (0u32, s.text.len().to_u32()) }
+        let t = s.page.set.taken
+        let i = host.linux.text.layout.line_of(s.page.set.lines[..], t.laid(at, false), upper)
+        let l = s.page.set.lines[i]
+        (t.given(l.from), t.given(l.to))
+    })
+}
+
+// ---- The menu of a text
+
+/// Whether an entry of the menu can do something in a text node: copy what is selected, select all of a text that can be.
+pub fn can(slot: u32, act: u32) -> bool needs { host.linux.All, std.Unsafe } {
+    if host.linux.text.diff.can(slot, act) { return true } // a diff view's lines select across their rows
+    if !turn(slot, { mut s => s.has && selectable(s) }) { return false }
+    if act == host.linux.text.acts.COPY { host.linux.text.select.can(true) } else { act == host.linux.text.acts.SELECT_ALL && host.linux.text.select.can(false) }
+}
+pub fn act(slot: u32, act: u32) needs { host.linux.All, std.Unsafe } {
+    if host.linux.text.diff.act(slot, act) { return }
+    if act == host.linux.text.acts.SELECT_ALL { host.linux.text.select.select_all() }
+    else if act == host.linux.text.acts.COPY { host.linux.text.select.copy(slot) }
+}
+
+// ---- What reads.blood asks
+
+pub fn reads_has(slot: u32) -> bool needs { host.linux.All, std.Unsafe } { with({ mut all => if all.shown.get_view(slot) is .Some(s) { s.has } else { false } }) }
+/// Words in the case they show in, while that leaves every place where it was.
+fn in_case(all: str, letters: host.linux.text.style.Letters) -> str {
+    let other = match letters { .Upper => all.upper(), .Lower => all.lower(), _ => all.clone() }
+    if other.len() == all.len() { other } else { all }
+}
+pub fn reads_words(slot: u32) -> str needs { host.linux.All, std.Unsafe } {
+    turn(slot, { mut s => if !s.has { "" } else { let w = words_of(s); let all = std.text.from_utf8_lossy(host.linux.text.style.copied(w, 0, w.text.len().to_u32())[..]); in_case(all, w.style.letters) } })
+}
+pub fn reads_selectable(slot: u32) -> bool needs { host.linux.All, std.Unsafe } { turn(slot, { mut s => s.has && selectable(s) }) }
+pub fn reads_selection(slot: u32) -> (u32, u32) needs { host.linux.All, std.Unsafe } { turn(slot, { mut s => (s.from, s.to) }) }
+pub fn reads_boxes(slot: u32, from: u32, to: u32) -> Vec<host.linux.text.reads.Box> needs { host.linux.All, std.Unsafe } {
+    turn(slot, { mut s =>
+        let all: Vec<host.linux.text.reads.Box> = []
+        if !s.has || s.page.layout == 0 || to <= from { return all }
+        let (a, b) = (s.page.set.taken.laid(from, false), s.page.set.taken.laid(to, true))
+        let lead = s.page.lead()
+        for r in s.page.rects(a, b - std.num.min(a, b)) { all.push(host.linux.text.reads.Box { x: r.x + s.pad.l, y: r.y + s.pad.t + lead, w: r.w, h: r.h }) }
+        all
+    })
+}
+pub fn reads_at(slot: u32, x: f32, y: f32) -> u32 needs { host.linux.All, std.Unsafe } {
+    turn(slot, { mut s => if !s.has || s.page.layout == 0 { 0 } else { at_point(s, x.to_f64(), y.to_f64()).0 } })
+}
+pub fn reads_line(slot: u32, at: u32) -> (u32, u32) needs { host.linux.All, std.Unsafe } {
+    turn(slot, { mut s =>
+        if !s.has || s.page.set.lines.is_empty() { return (0, s.text.len().to_u32()) }
+        let t = s.page.set.taken
+        let i = host.linux.text.layout.line_of(s.page.set.lines[..], t.laid(at, false), false)
+        let l = s.page.set.lines[i]
+        (t.given(l.from), t.given(l.to))
+    })
+}
+pub fn reads_links(slot: u32) -> Vec<host.linux.text.reads.Link> needs { host.linux.All, std.Unsafe } {
+    turn(slot, { mut s =>
+        let all: Vec<host.linux.text.reads.Link> = []
+        if !s.has { return all }
+        for l in host.linux.text.style.links(words_of(s)) { all.push(host.linux.text.reads.Link { name: l.name.clone(), from: l.at, to: l.at + l.length }) }
+        all
+    })
+}
+pub fn reads_follow(slot: u32, n: u32) needs { host.linux.All, std.Unsafe } {
+    let all = reads_links(slot)
+    if n.to_u64() >= all.len() { return }
+    let b: [u8] = all[n.to_u64()].name
+    host.linux.loop.emit(slot, ON_LINK, 0.0, b)
+}

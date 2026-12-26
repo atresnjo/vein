@@ -16,6 +16,7 @@ app made with Vein contains the parts it uses, so whoever ships one probably has
 | ThumbHash | `host/shared/image_hash.blood`, `host/win/picture/hash_pixels.blood`, `host/android/java/io/github/atresnjo/vein/VeinImageHash.java` | [ThumbHash](https://github.com/evanw/thumbhash) | MIT |
 | BlurHash | `host/shared/image_hash.blood`, `host/win/picture/hash_pixels.blood`, `host/android/java/io/github/atresnjo/vein/VeinImageHash.java` | [BlurHash](https://github.com/woltapp/blurhash) | MIT |
 | Paths of the symbols on Android | `host/android/java/io/github/atresnjo/vein/VeinImageSymbols.java`, `host/android/draw/symbols/extra_paths.txt` | [Fluent UI System Icons](https://github.com/microsoft/fluentui-system-icons) | MIT |
+| Paths of the symbols on Linux | `host/linux/picture/symbol_signs.blood` | [Fluent UI System Icons](https://github.com/microsoft/fluentui-system-icons) | MIT |
 | Paths of symbols Windows has no sign for | `host/win/picture/symbol_paths.blood` | [Fluent UI System Icons](https://github.com/microsoft/fluentui-system-icons) | MIT |
 | Ticks of a scale | `plot/scale.blood` | [d3-array](https://github.com/d3/d3-array) | ISC |
 | Squarified treemap | `plot/tree.blood` | [d3-hierarchy](https://github.com/d3/d3-hierarchy) | ISC |
@@ -52,7 +53,8 @@ They were translated and changed: to Blood, for Android to Java and the shell, a
 `host/win/draw/trace.blood`, `host/win/term/launch.blood`,
 `host/win/term/process.blood`,
 `host/win/term/process_once.blood`, `host/win/term/process_run.blood`,
-`host/win/touch/slide.blood`, `host/win/media/use/video.blood`, `host/win/media/use/video_player.blood`,
+`host/win/touch/slide.blood`, `host/win/touch/scales.blood`, `host/win/media/use/video.blood`,
+`host/win/media/use/video_player.blood`,
 `host/win/media/use/video_screen.blood`, `host/win/media/use/web.blood`, `host/win/media/use/web_going.blood`,
 `host/win/media/use/web_files.blood`, `host/win/media/use/web_input.blood`,
 `host/win/term/launch_win.blood`, `host/win/term/process_pipe.blood`, `host/win/term/process_win.blood`,

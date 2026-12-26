@@ -1,0 +1,192 @@
+/// What a text draws, as steps that GTK's snapshot or Cairo carry out: what is marked behind the words, the words in their
+/// colors, their shadow, their rules, and what is selected. Colors here are `0xAARRGGBB` as they show now; the caller
+/// turns a `Color` into one (`ink`).
+namespace host.linux.text.draw
+
+/// A step. `Letters` draws the page's layout with its letters in their colors and the others in `argb`; `Plain` all in
+/// `argb`. A `Rule` goes across from `x0` to `x1` with its middle at `y`: kind 1 solid, 2 double, 3 dotted, 4 dashed, 5 thick.
+@derive(Copy) pub enum Op {
+    Fill { r: host.linux.text.layout.Rect, argb: u32, radius: f32 }
+    Rule { x0: f32, x1: f32, y: f32, thick: f32, argb: u32, kind: u32 }
+    Letters { x: f32, y: f32, argb: u32 }
+    Plain { x: f32, y: f32, argb: u32 }
+    Shadow { x: f32, y: f32, argb: u32, blur: f32 }
+    Clip { r: host.linux.text.layout.Rect }
+    Unclip
+}
+
+/// What is selected. Without a color of its own (0) it is the system's, letters included; `on` when the line break after
+/// the text is selected too; not `active` when the window is in the back.
+@derive(Copy) pub struct Chosen { from: u32 = 0, to: u32 = 0, color: u32 = 0, on: bool = false, active: bool = true }
+
+/// The system's colors of a selection: behind it, of the letters on it, and behind it while the window is in the back.
+@derive(Copy) pub struct Marks { back: u32 = 0xFF3584E4, letters: u32 = 0xFFFFFFFF, behind: u32 = 0x40808080 }
+
+fn clear(argb: u32) -> bool { argb >> 24 == 0 }
+
+/// Gives the letters of the spans their colors, where they have them: a layout's attributes, made again only when a color
+/// changed, as with the look.
+pub fn inked(mut p: host.linux.text.layout.Page, ink: (host.linux.text.style.Color) -> u32) needs { gtk.Text, std.Unsafe } {
+    let inks: Vec<u32> = []
+    for s in p.set.words.spans { inks.push(if s.holds { 0 } else { ink(s.fg) }) }
+    if p.colored && std.slice.eq(p.inks[..], inks[..]) { return }
+    let a = gtk.Text.pango_attr_list_copy(p.plain)
+    if a == 0 { a = gtk.Text.pango_attr_list_new() }
+    for i in 0..inks.len() {
+        let c = inks[i]
+        if clear(c) { continue }
+        let s = p.set.words.spans[i]
+        let (from, to) = (s.at, s.at + s.length)
+        host.linux.text.lib.span(a, gtk.Text.pango_attr_foreground_new(wide(c >> 16), wide(c >> 8), wide(c)), from, to)
+        if c >> 24 != 255 { host.linux.text.lib.span(a, gtk.Text.pango_attr_foreground_alpha_new(wide(c >> 24)), from, to) }
+    }
+    gtk.Text.pango_layout_set_attributes(p.layout, a)
+    gtk.Text.pango_attr_list_unref(a)
+    p.inks = inks
+    p.colored = true
+}
+fn wide(c: u32) -> u16 { ((c & 255) * 257).to_u16() }
+
+/// The layout with no colors of its own, for `Plain`, and with them again.
+pub fn uncolor(mut p: host.linux.text.layout.Page) needs { gtk.Text, std.Unsafe } {
+    if !p.colored { return }
+    gtk.Text.pango_layout_set_attributes(p.layout, p.plain)
+    p.colored = false
+}
+
+/// The boxes of what is selected, each as high as its line; a break `wide` wide (0.3 of the letters' size). On the left in
+/// a text that runs right to left.
+pub fn chosen(p: host.linux.text.layout.Page, c: Chosen) -> Vec<host.linux.text.layout.Rect> needs { gtk.Text, std.Unsafe } {
+    let all: Vec<host.linux.text.layout.Rect> = []
+    let lines = p.set.lines
+    if c.from >= c.to && !c.on { return all }
+    let to = std.num.max(c.to, c.from)
+    let wide = p.set.words.size * p.set.shrunk * 0.3
+    for i in 0..lines.len() {
+        let l = lines[i]
+        let breaks = if i + 1 == lines.len() { c.on && to >= l.to } else { c.from <= l.to && to > l.to && l.end > l.to }
+        let a = std.num.max(c.from, l.from)
+        let b = std.num.min(to, l.to)
+        if a < b { for r in p.rects(a, b - a) { all.push(r) } }
+        if !breaks || c.from > l.to { continue }
+        let x = p.caret(l.to, true).x
+        all.push(host.linux.text.layout.Rect { x: if p.set.back { x - wide } else { x }, y: l.top, w: wide, h: l.height })
+    }
+    all
+}
+
+/// Boxes on the pixels, moved by `o`: two that touch neither overlap nor leave a gap.
+pub fn settle(boxes: [host.linux.text.layout.Rect], o: host.linux.text.layout.Point, scale: f32) -> Vec<host.linux.text.layout.Rect> {
+    let all: Vec<host.linux.text.layout.Rect> = []
+    for r in boxes {
+        let x = even(o.x + r.x, scale)
+        let y = even(o.y + r.y, scale)
+        all.push(host.linux.text.layout.Rect { x, y, w: even(o.x + r.x + r.w, scale) - x, h: even(o.y + r.y + r.h, scale) - y })
+    }
+    all
+}
+fn even(v: f32, scale: f32) -> f32 { std.f32.round(v * scale) / scale }
+
+/// How thick a rule of `kind` is and how far under the baseline, when the style says 0 for the font's own; and the y of its
+/// middle from the top, on the line whose baseline is at `base`.
+pub fn rule_at(kind: u32, through: bool, thick: f32, gap: f32, size: f32, base: f32) -> (f32, f32) {
+    let t = if thick > 0.0 { thick } else { std.f32.max(size / 14.0, 0.5) * (if kind == 5 { 2.0 } else { 1.0 }) }
+    let g = if gap > 0.0 { gap } else { size * 0.1 }
+    (t, if through { base - size * 0.27 } else { base + g + t / 2.0 })
+}
+
+/// The stretches the rules of a whole text go under: around those with a line under of their own, and the views.
+pub fn bare(w: host.linux.text.style.Words) -> Vec<(u32, u32)> {
+    let own: Vec<(u32, u32)> = []
+    for s in w.spans { if s.holds || s.under != 0 { own.push((s.at, s.at + s.length)) } }
+    own.sort_by { a, b => if a.0 != b.0 { a.0.cmp(b.0) } else { a.1.cmp(b.1) } }
+    let n = w.text.len().to_u32()
+    own.push((n, n))
+    let all: Vec<(u32, u32)> = []
+    let from: u32 = 0
+    for p in own {
+        if p.0 > from { all.push((from, p.0 - from)) }
+        from = std.num.max(from, p.1)
+    }
+    all
+}
+
+/// The length of a stretch without the spaces and breaks at its end, which have no rule.
+pub fn unspaced(text: [u8], from: u32, length: u32) -> u32 {
+    let n = length
+    while n > 0 && (from + n - 1).to_u64() < text.len() && host.linux.text.style.space(text, (from + n - 1).to_u64()) { n -= 1 }
+    n
+}
+
+fn rule(mut out: Vec<Op>, p: host.linux.text.layout.Page, o: host.linux.text.layout.Point, from: u32, length: u32, kind: u32, through: bool, argb: u32, thick: f32, gap: f32, size: f32) needs { gtk.Text, std.Unsafe } {
+    let n = unspaced(p.set.words.text[..], from, length)
+    for r in p.rects(from, n) {
+        let li = host.linux.text.layout.line_at(p.set.lines[..], r.y + r.h / 2.0)
+        let (t, y) = rule_at(kind, through, thick, gap, size, p.set.lines[li].base)
+        out.push(.Rule { x0: o.x + r.x, x1: o.x + r.x + r.w, y: o.y + y, thick: t, argb, kind })
+    }
+}
+fn rules(mut out: Vec<Op>, p: host.linux.text.layout.Page, o: host.linux.text.layout.Point, fg: u32, all: u32, ink: (host.linux.text.style.Color) -> u32) needs { gtk.Text, std.Unsafe } {
+    let y = p.set.words.style
+    let k = p.set.shrunk
+    let size = p.set.words.size * k
+    if y.under != 0 || y.through != 0 {
+        let own = ink(y.rule)
+        let c = if all != 0 { all } else if clear(own) { fg } else { own }
+        for piece in bare(p.set.words) {
+            if y.under != 0 { rule(mut out, p, o, piece.0, piece.1, y.under, false, c, y.under_width * y.scale * k, y.under_gap * y.scale * k, size) }
+            if y.through != 0 { rule(mut out, p, o, piece.0, piece.1, y.through, true, c, 0.0, 0.0, size) }
+        }
+    }
+    for sp in p.set.words.spans {
+        if sp.holds || (sp.under == 0 && sp.through == 0) { continue }
+        let own = (if sp.size > 0.0 { sp.size } else { p.set.words.size }) * k
+        let r = ink(sp.rule)
+        let f = ink(sp.fg)
+        let c = if all != 0 { all } else if !clear(r) { r } else if clear(f) { fg } else { f }
+        if sp.under != 0 { rule(mut out, p, o, sp.at, sp.length, sp.under, false, c, sp.under_width * k, sp.under_gap * k, own) }
+        if sp.through != 0 { rule(mut out, p, o, sp.at, sp.length, sp.through, true, c, 0.0, 0.0, own) }
+    }
+}
+
+/// The steps that draw a page with its top left at `at`, its letters `fg` where they have no color of their own, and
+/// what is selected when `c` is there. `scale` is of the screen's pixels.
+pub fn steps(mut p: host.linux.text.layout.Page, at: host.linux.text.layout.Point, fg: u32, c: Option<Chosen>, marks: Marks, scale: f32, ink: (host.linux.text.style.Color) -> u32) -> Vec<Op> needs { gtk.Text, std.Unsafe } {
+    let out: Vec<Op> = []
+    if p.layout == 0 { return out }
+    inked(mut p, ink)
+    let o = host.linux.text.layout.Point { x: at.x, y: at.y + p.lead() }
+    // Lines that do not fit are cut at the room's edge, not drawn over what is below.
+    let clipped = p.set.cut && p.set.height > 0.0 && p.set.height < host.linux.text.layout.NO_END * 0.5
+    if clipped { out.push(.Clip { r: host.linux.text.layout.Rect { x: at.x - 4.0, y: at.y, w: p.set.width + 8.0, h: p.set.height } }) }
+    let boxes: Vec<host.linux.text.layout.Rect> = []
+    let over = false
+    if c is .Some(ch) {
+        boxes = settle(chosen(p, ch)[..], o, scale)
+        over = ch.active && ch.color == 0
+        if !over { for r in boxes { out.push(.Fill { r, argb: if ch.active { ch.color } else { marks.behind }, radius: 0.0 }) } }
+    }
+    // What is marked, behind its words.
+    for sp in p.set.words.spans {
+        let bg = ink(sp.bg)
+        if clear(bg) { continue }
+        for r in p.rects(sp.at, sp.length) { out.push(.Fill { r: host.linux.text.layout.Rect { x: r.x + o.x, y: r.y + o.y, w: r.w, h: r.h }, argb: bg, radius: sp.radius }) }
+    }
+    let y = p.set.words.style
+    let shadow = ink(y.shadow)
+    if !clear(shadow) { out.push(.Shadow { x: o.x + y.x, y: o.y + y.y, argb: shadow, blur: y.blur }) }
+    out.push(.Letters { x: o.x, y: o.y, argb: fg })
+    rules(mut out, p, o, fg, 0, ink)
+    // The system's covers the letters, and they are drawn again on it in the color that goes with it.
+    if over && boxes.len() > 0 {
+        for r in boxes { out.push(.Fill { r, argb: marks.back, radius: 0.0 }) }
+        for r in boxes {
+            out.push(.Clip { r })
+            out.push(.Plain { x: o.x, y: o.y, argb: marks.letters })
+            rules(mut out, p, o, fg, marks.letters, ink)
+            out.push(.Unclip)
+        }
+    }
+    if clipped { out.push(.Unclip) }
+    out
+}

@@ -1,0 +1,538 @@
+/// What the files of the system part share: outcomes and their words, memory that outlives a call, work off the main
+/// thread, sources that report a state, mail that waits for a listener, and calls over D-Bus.
+namespace host.linux.system.kit
+
+/// In the order system/reply.blood reads.
+pub const DONE: i32 = 0
+pub const NOTHING: i32 = 1
+pub const CANCELLED: i32 = 2
+pub const DENIED: i32 = 3
+pub const UNSUPPORTED: i32 = 4
+pub const OFFLINE: i32 = 5
+pub const TIMED_OUT: i32 = 6
+pub const FAILED: i32 = 7
+
+/// An outcome, and what the user may read of it.
+pub struct Outcome { pub status: i32, pub words: str }
+pub fn Outcome.ok(o: Outcome) -> bool { o.status == DONE }
+pub fn fine() -> Outcome { Outcome { status: DONE, words: "" } }
+pub fn wrong(status: i32, words: str) -> Outcome { Outcome { status, words: words.clone() } }
+/// Answers with an outcome and its words.
+pub fn answer(request: u32, o: Outcome) needs { host.linux.All, std.Unsafe } { host.linux.loop.reply_text(request, o.status, o.words) }
+
+// ---- What went wrong
+
+const ENOENT: i32 = 2
+const ENOTDIR: i32 = 20
+const EPERM: i32 = 1
+const EACCES: i32 = 13
+const EROFS: i32 = 30
+
+pub fn errno() -> i32 needs { host.linux.All, std.Unsafe } { gtk.read_u32(gtk.Rt.__errno_location()).to_i32() }
+/// What an error of a call into the system means.
+pub fn of_errno(e: i32, about: str) -> Outcome needs { host.linux.All, std.Unsafe } {
+    let status = if e == ENOENT || e == ENOTDIR { NOTHING } else if e == EACCES || e == EPERM || e == EROFS { DENIED } else { FAILED }
+    let said = gtk.c_text(gtk.GLib.g_strerror(e))
+    Outcome { status, words: if about.is_empty() { said } else { "$about: $said" } }
+}
+
+/// Where a function of GLib puts its error: give `at` to it, then `take` what it said. Once each.
+@derive(Copy) pub struct Wrong { pub at: u64 }
+pub fn listening() -> Wrong needs { host.linux.All, std.Unsafe } { Wrong { at: gtk.Rt.calloc(1, 8) } }
+/// The outcome: `DONE` when there was no error.
+pub fn Wrong.take(w: Wrong) -> Outcome needs { host.linux.All, std.Unsafe } {
+    let e = word(w.at)
+    gtk.Rt.free(w.at)
+    of_error(e)
+}
+/// What a `GError` means, which goes with this.
+pub fn of_error(e: u64) -> Outcome needs { host.linux.All, std.Unsafe } {
+    if e == 0 { return fine() }
+    let (domain, code) = (gtk.c_text(gtk.GLib.g_quark_to_string(gtk.read_u32(e))), gtk.read_u32(e + 4).to_i32())
+    let words = gtk.c_text(word(e + 8))
+    gtk.GLib.g_error_free(e)
+    Outcome { status: meaning(domain, code), words }
+}
+fn meaning(domain: str, code: i32) -> i32 needs { host.linux.All, std.Unsafe } {
+    match domain {
+        "g-io-error-quark" => match code {
+            1 | 4 => NOTHING, 14 | 21 => DENIED, 15 => UNSUPPORTED, 19 => CANCELLED, 24 => TIMED_OUT, 38 => OFFLINE,
+            28 | 37 => if online() { FAILED } else { OFFLINE },
+            _ => FAILED,
+        },
+        "g-resolver-error-quark" => if online() { FAILED } else { OFFLINE },
+        // No such service, no bus, or one that does not know the method, the object or the interface.
+        "g-dbus-error-quark" => match code { 2 | 3 | 6 | 7 | 11 | 19 | 31 | 41 | 42 | 43 => UNSUPPORTED, 9 | 10 => DENIED, 4 | 12 | 20 => TIMED_OUT, _ => FAILED },
+        _ => FAILED,
+    }
+}
+pub fn online() -> bool needs { host.linux.All, std.Unsafe } { gtk.GLib.g_network_monitor_get_network_available(gtk.GLib.g_network_monitor_get_default()) != 0 }
+
+// ---- Memory that outlives a call
+
+pub fn word(at: u64) -> u64 needs { std.Unsafe } { if at == 0 { 0 } else { std.ffi.Ptr.from_raw<u64>(at).read() } }
+
+/// Bytes or a text kept for later, in a `Fixed` or for another thread. Who keeps them frees them.
+@derive(Copy) pub struct Kept { pub at: u64, pub len: u64 }
+pub fn keep(b: [u8]) -> Kept needs { gtk.Rt, std.Unsafe } {
+    if b.len() == 0 { return Kept { at: 0, len: 0 } }
+    let at = gtk.Rt.malloc(b.len())
+    let _ = gtk.Rt.memcpy_from(at, b, b.len())
+    Kept { at, len: b.len() }
+}
+pub fn keep_text(s: str) -> Kept needs { gtk.Rt, std.Unsafe } { let b: [u8] = s; keep(b) }
+pub fn Kept.bytes(k: Kept) -> Vec<u8> needs { gtk.Rt, std.Unsafe } { gtk.copied(k.at, k.len) }
+pub fn Kept.text(k: Kept) -> str needs { gtk.Rt, std.Unsafe } { let b = k.bytes(); std.text.from_utf8_lossy(b[..]) }
+pub fn Kept.free(k: Kept) needs { gtk.Rt } { gtk.Rt.free(k.at) }
+/// The text, which goes.
+pub fn Kept.took(k: Kept) -> str needs { gtk.Rt, std.Unsafe } { let s = k.text(); k.free(); s }
+
+/// Bytes that grow, in a `Copy` struct. Who has them frees them.
+@derive(Copy) pub struct Heap { pub at: u64, pub len: u64, pub cap: u64 }
+pub fn Heap.add(mut h: Heap, from: u64, n: u64) needs { gtk.Rt } {
+    if n == 0 { return }
+    if h.len + n > h.cap { h.cap = (h.len + n) * 2; h.at = gtk.Rt.realloc(h.at, h.cap) }
+    let _ = gtk.Rt.memcpy(h.at + h.len, from, n)
+    h.len += n
+}
+/// One more address of a list of them.
+pub fn Heap.add_word(mut h: Heap, v: u64) needs { gtk.Rt, std.Unsafe } {
+    if h.len + 8 > h.cap { h.cap = (h.len + 8) * 2; h.at = gtk.Rt.realloc(h.at, h.cap) }
+    gtk.put_u64(h.at + h.len, v)
+    h.len += 8
+}
+/// Takes the first `n` away.
+pub fn Heap.drop(mut h: Heap, n: u64) needs { gtk.Rt } {
+    if n < h.len { let _ = gtk.Rt.memmove(h.at, h.at + n, h.len - n) }
+    h.len -= n
+}
+pub fn Heap.push(mut h: Heap, b: [u8]) needs { gtk.Rt, std.Unsafe } { let k = keep(b); h.add(k.at, k.len); k.free() }
+pub fn Heap.bytes(h: Heap) -> Vec<u8> needs { gtk.Rt, std.Unsafe } { gtk.copied(h.at, h.len) }
+pub fn Heap.free(mut h: Heap) needs { gtk.Rt } { gtk.Rt.free(h.at); h = Heap { at: 0, len: 0, cap: 0 } }
+
+/// The bytes of a `GBytes`, which goes.
+pub fn taken(b: Option<gtk.Obj>) -> Vec<u8> needs { host.linux.All, std.Unsafe } {
+    if b is .None { return [] }
+    let n = 0u64
+    let at = gtk.GLib.g_bytes_get_data(b, mut n)
+    let all = gtk.copied(at, n)
+    gtk.GLib.g_bytes_unref(b)
+    all
+}
+/// A value in memory of its own, whose address goes through C as the data of a callback.
+pub fn packed<T: std.Copy>(move v: T) -> u64 needs { gtk.Rt, std.Unsafe } {
+    let at = gtk.Rt.calloc(1, std.mem.size_of<T>())
+    std.ffi.MutPtr.from_raw<T>(at).write(move v)
+    at
+}
+pub fn look<T: std.Copy>(at: u64) -> T needs { std.Unsafe } { std.ffi.Ptr.from_raw<T>(at).read() }
+/// Changes it. Call nothing in `f` that changes the same one: what it wrote would be lost.
+pub fn change<T: std.Copy, R>(at: u64, f: (mut T) -> R) -> R needs { std.Unsafe } {
+    let s = std.ffi.Ptr.from_raw<T>(at).read()
+    let r = f(mut s)
+    std.ffi.MutPtr.from_raw<T>(at).write(move s)
+    r
+}
+/// The value, whose memory goes.
+pub fn unpacked<T: std.Copy>(at: u64) -> T needs { gtk.Rt, std.Unsafe } { let v = std.ffi.Ptr.from_raw<T>(at).read(); gtk.Rt.free(at); v }
+
+/// Values of a file, each in memory of its own that stays where it is: its address is what a callback gets as data.
+@derive(Copy) pub struct Ref { pub at: u64 }
+/// A new one, all zeros.
+pub fn fresh<T: std.Copy>(t: gtk.Table<Ref>) -> u64 needs { gtk.Rt, std.Unsafe } {
+    let at = gtk.Rt.calloc(1, std.mem.size_of<T>())
+    let i: u64 = 0
+    while i < t.len() && t.at(i).at != 0 { i += 1 }
+    t.edit(i, { mut r => r.at = at })
+    at
+}
+pub fn all_of(t: gtk.Table<Ref>) -> Vec<u64> needs { gtk.Rt, std.Unsafe } { let out: Vec<u64> = []; for i in 0..t.len() { let at = t.at(i).at; if at != 0 { out.push(at) } }; out }
+pub fn forget(t: gtk.Table<Ref>, at: u64) needs { gtk.Rt, std.Unsafe } { for i in 0..t.len() { if t.at(i).at == at { t.clear(i) } }; gtk.Rt.free(at) }
+
+/// Addresses of texts with a zero after them, and a zero after the last: `char **`. `free_list` frees it.
+pub fn list(all: [str]) -> u64 needs { host.linux.All, std.Unsafe } {
+    let at = gtk.Rt.calloc(all.len() + 1, 8)
+    for i in 0..all.len() { gtk.put_u64(at + i * 8, gtk.GLib.g_strdup(gtk.z(all[i]))) }
+    at
+}
+pub fn free_list(at: u64) needs { host.linux.All, std.Unsafe } { gtk.GLib.g_strfreev(at) }
+/// The texts of a `char **`, which stays.
+pub fn texts(at: u64) -> Vec<str> needs { host.linux.All, std.Unsafe } {
+    let out: Vec<str> = []
+    if at == 0 { return out }
+    let i: u64 = 0
+    while word(at + i * 8) != 0 { out.push(gtk.c_text(word(at + i * 8))); i += 1 }
+    out
+}
+/// The text of a string that GLib made, which goes.
+pub fn took(at: u64) -> str needs { host.linux.All, std.Unsafe } { let s = gtk.c_text(at); gtk.GLib.g_free(at); s }
+
+// ---- Writing what Blood reads
+
+pub fn put(mut o: std.bytes.Bytes, b: [u8]) {
+    o.push_u32_le(b.len().to_u32())
+    o.push_bytes(b)
+    for _ in 0..(4 - b.len() % 4) % 4 { o.push_byte(0) }
+}
+pub fn put_flag(mut o: std.bytes.Bytes, on: bool) { o.push_u32_le(if on { 1 } else { 0 }) }
+/// As `system.paths` reads it.
+pub fn put_list(mut o: std.bytes.Bytes, all: [str]) {
+    o.push_u32_le(all.len().to_u32())
+    for s in all { put(mut o, s) }
+}
+/// A list that `put_list` of system/reply.blood wrote.
+pub fn read_list(mut r: host.Reader) -> Vec<str> needs { host.linux.All, std.Unsafe } {
+    let out: Vec<str> = []
+    for _ in 0..host.linux.plug.int(mut r) {
+        if r.at >= r.end { break }
+        out.push(host.linux.plug.text(mut r))
+    }
+    out
+}
+/// Pairs of texts, as headers are written.
+pub fn read_pairs(mut r: host.Reader) -> Vec<(str, str)> needs { host.linux.All, std.Unsafe } {
+    let out: Vec<(str, str)> = []
+    for _ in 0..host.linux.plug.int(mut r) {
+        if r.at >= r.end { break }
+        let name = host.linux.plug.text(mut r)
+        let value = host.linux.plug.text(mut r)
+        out.push((name, value))
+    }
+    out
+}
+/// `Lost` of the sources: why, and the words.
+pub fn emit_lost(slot: u32, code: u32, o: Outcome) needs { host.linux.All, std.Unsafe } {
+    let b = std.bytes.Bytes.new()
+    b.push_u32_le(o.status.to_u32())
+    put(mut b, o.words)
+    host.linux.loop.emit(slot, code, 0.0, b.view_of())
+}
+
+// ---- The disk's thread
+
+/// Work on files happens on one thread, in the order it was asked for. `code` is a `gtk.Fn.v_u`, called there with `data`;
+/// it hands back what it found with `on_main`. It touches no `gtk.Table` and nothing of GTK.
+const DISK: gtk.Fixed<Pool> = gtk.fixed("linux.system.kit.disk")
+@derive(Copy) struct Pool { pool: u64, over: bool }
+@derive(Copy) struct Work { code: u64, data: u64 }
+pub fn on_disk(code: u64, data: u64) needs { host.linux.All, std.Unsafe } {
+    if DISK.get().over { host.linux.Run.c_v_u(code, data); return } // the app is ending
+    if DISK.get().pool == 0 {
+        let pool = gtk.GLib.g_thread_pool_new(gtk.Fn.v_uu({ at, _all => work(at) }), 0, 1, 0, 0)
+        DISK.edit({ mut d => d.pool = pool })
+    }
+    let _ = gtk.GLib.g_thread_pool_push(DISK.get().pool, packed(Work { code, data }), 0)
+}
+fn work(at: u64) needs { host.linux.All, std.Unsafe } { let w = unpacked<Work>(at); host.linux.Run.c_v_u(w.code, w.data) }
+/// Waits until all of it is done: the app ends. What comes after runs at once.
+pub fn finish() needs { host.linux.All, std.Unsafe } {
+    let d = DISK.get()
+    DISK.edit({ mut s => s.over = true; s.pool = 0 })
+    if d.pool != 0 { gtk.GLib.g_thread_pool_free(d.pool, 0, 1) }
+}
+/// `code`, a `gtk.Fn.i_u` that answers 0, runs on the main thread once it is idle.
+pub fn on_main(code: u64, data: u64) needs { host.linux.All, std.Unsafe } { let _ = gtk.GLib.g_idle_add_full(0, code, data, 0) }
+
+// ---- Those who listen
+
+/// The slots that listen to something by its name.
+@derive(Copy) struct Ear { slot: u32, on: bool, last: Kept }
+fn ears(name: str) -> gtk.Table<Ear> { gtk.table("linux.system.ears.$name") }
+pub fn hears(name: str, slot: u32) needs { host.linux.All, std.Unsafe } {
+    let all = ears(name)
+    let free = all.len()
+    for i in 0..all.len() { if !all.at(i).on { free = i; break } }
+    all.edit(free, { mut e => e.slot = slot; e.on = true; e.last = Kept { at: 0, len: 0 } })
+}
+pub fn unhears(name: str, slot: u32) needs { host.linux.All, std.Unsafe } {
+    let all = ears(name)
+    for i in 0..all.len() {
+        let e = all.at(i)
+        if e.on && e.slot == slot { e.last.free(); all.clear(i) }
+    }
+}
+pub fn who_hears(name: str) -> Vec<u32> needs { host.linux.All, std.Unsafe } {
+    let (out, all): (Vec<u32>, gtk.Table<Ear>) = ([], ears(name))
+    for i in 0..all.len() { let e = all.at(i); if e.on { out.push(e.slot) } }
+    out
+}
+/// Tells all who listen to `name`.
+pub fn tell(name: str, code: u32, body: [u8]) needs { host.linux.All, std.Unsafe } { for slot in who_hears(name) { host.linux.loop.emit(slot, code, 0.0, body) } }
+
+// ---- A state: a call that answers it, and a source that tells it now and when it changes
+
+@derive(Copy) struct State { now: u64, follow: u64, following: bool }
+fn state(name: str) -> gtk.Fixed<State> { gtk.fixed("linux.system.state.$name") }
+/// `now`, a `gtk.Fn.v_u`, puts what it is into what it is given, with `give`; `follow`, another, is called once when the
+/// first one listens, and from then on `changed(name)` is called when it may have changed.
+pub fn on_state(name: str, now: u64, follow: u64) needs { host.linux.All, std.Unsafe } { state(name).set(State { now, follow, following: false }) }
+pub fn give(into: u64, body: [u8]) needs { host.linux.All, std.Unsafe } { std.ffi.MutPtr.from_raw<Kept>(into).write(keep(body)) }
+fn now(name: str) -> Kept needs { host.linux.All, std.Unsafe } {
+    let into = packed(Kept { at: 0, len: 0 })
+    host.linux.Run.c_v_u(state(name).get().now, into)
+    unpacked<Kept>(into)
+}
+pub fn answer_state(name: str, request: u32) needs { host.linux.All, std.Unsafe } {
+    let k = now(name)
+    let b = k.bytes()
+    k.free()
+    host.linux.loop.reply(request, DONE, b[..])
+}
+pub fn hear_state(name: str, slot: u32) needs { host.linux.All, std.Unsafe } {
+    hears(name, slot)
+    let s = state(name).get()
+    if !s.following {
+        state(name).edit({ mut t => t.following = true })
+        if s.follow != 0 { host.linux.Run.c_v_u(s.follow, 0) }
+    }
+    changed(name)
+}
+/// Tells those who listen what is new, and nothing to those who know it.
+pub fn changed(name: str) needs { host.linux.All, std.Unsafe } {
+    let all = ears(name)
+    let k = now(name)
+    let b = k.bytes()
+    k.free()
+    for i in 0..all.len() {
+        let e = all.at(i)
+        if !e.on || (e.last.at != 0 && e.last.bytes() == b) { continue }
+        e.last.free()
+        all.edit(i, { mut t => t.last = keep(b[..]) })
+        host.linux.loop.emit(e.slot, 0, 0.0, b[..])
+    }
+}
+
+// ---- Mail: events that wait for the first who listens
+
+const LETTERS: u64 = 16
+fn letters(name: str) -> gtk.Table<Kept> { gtk.table("linux.system.letters.$name") }
+@derive(Copy) struct Waiting { n: u64 }
+fn waiting(name: str) -> gtk.Fixed<Waiting> { gtk.fixed("linux.system.waiting.$name") }
+/// Tells those who listen to `name`, or keeps it for the first one that will: the last 16.
+pub fn mail(name: str, body: [u8]) needs { host.linux.All, std.Unsafe } {
+    if who_hears(name).len() > 0 { tell(name, 0, body); return }
+    let (all, n) = (letters(name), waiting(name).get().n)
+    if n == LETTERS {
+        all.at(0).free()
+        for i in 1..n { let k = all.at(i); all.edit(i - 1, { mut t => t = k }) }
+        n -= 1
+    }
+    let k = keep(body)
+    all.edit(n, { mut t => t = k })
+    waiting(name).set(Waiting { n: n + 1 })
+}
+pub fn hear_mail(name: str, slot: u32) needs { host.linux.All, std.Unsafe } {
+    hears(name, slot)
+    let (all, n) = (letters(name), waiting(name).get().n)
+    waiting(name).set(Waiting { n: 0 })
+    for i in 0..n {
+        let b = all.at(i).bytes()
+        all.at(i).free()
+        all.clear(i)
+        host.linux.loop.emit(slot, 0, 0.0, b[..])
+    }
+}
+
+// ---- D-Bus
+
+pub const SESSION: i32 = 2
+pub const SYSTEM: i32 = 1
+@derive(Copy) struct Buses { session: u64, system: u64, no_session: bool, no_system: bool }
+const BUSES: gtk.Fixed<Buses> = gtk.fixed("linux.system.kit.buses")
+/// The user's bus or the computer's; none where it does not run.
+pub fn bus(which: i32) -> Option<gtk.Obj> needs { host.linux.All, std.Unsafe } {
+    let b = BUSES.get()
+    if which == SESSION && (b.session != 0 || b.no_session) { return gtk.at(b.session) }
+    if which == SYSTEM && (b.system != 0 || b.no_system) { return gtk.at(b.system) }
+    let c = gtk.raw(gtk.GLib.g_bus_get_sync(which, .None, 0))
+    if c != 0 { gtk.GLib.g_dbus_connection_set_exit_on_close(gtk.at(c), 0) }
+    BUSES.edit({ mut s => if which == SESSION { s.session = c; s.no_session = c == 0 } else { s.system = c; s.no_system = c == 0 } })
+    gtk.at(c)
+}
+/// An object on a bus that answers one interface.
+@derive(Copy) pub struct Peer { pub bus: i32, pub name: view str, pub path: view str, pub face: view str }
+
+/// A value from its text as GLib writes values: `kit.value("(${kit.quoted(s)}, uint32 0, @a{sv} {})")`. A new one floats: a call
+/// takes it. None, and a line in the log, for a text that is no value, as one with a path from outside may be: a call without it gets an
+/// error for an answer.
+pub fn value(text: str) -> Option<gtk.Obj> needs { host.linux.All, std.Unsafe } {
+    let e = listening()
+    let v = gtk.GLib.g_variant_parse(0, gtk.z(text), 0, 0, e.at)
+    let o = e.take()
+    if v is .None { gtk.log("a value for D-Bus is wrong: ${o.words} in $text") }
+    v
+}
+/// The value of a property that `serve` is asked for, which has to be one: an empty text where `text` is none.
+pub fn property_value(text: str) -> Option<gtk.Obj> needs { host.linux.All, std.Unsafe } { let v = value(text); if v is .None { value("''") } else { v } }
+/// A text as such a value.
+pub fn quoted(s: str) -> str {
+    let o = std.bytes.Bytes.with_capacity(s.len() + 2)
+    o.push_byte('\'')
+    for c in s.chars() {
+        if c == '\'' || c == '\\' { o.push_byte('\\'); o.push_byte(c.to_u8()) }
+        else if c == 0 { o.push_byte(' ') }
+        else if c < 32 || c == 127 { o.push_str("\\u"); o.push_hex(c.to_u64(), 4, .Lower) }
+        else { let _ = o.push_scalar(c) }
+    }
+    o.push_byte('\'')
+    std.text.from_utf8_lossy(o.view_of())
+}
+pub fn quoted_list(all: [str]) -> str {
+    if all.len() == 0 { return "@as []" }
+    let out = "["
+    for i in 0..all.len() { if i > 0 { out.push(", ") }; out.push(quoted(all[i])) }
+    out.push("]")
+    out
+}
+
+/// Calls a method and waits: only for what answers at once. None, with why, when it does not.
+pub fn call_now(p: Peer, method: str, args: Option<gtk.Obj>, ms: i32) -> (Option<gtk.Obj>, Outcome) needs { host.linux.All, std.Unsafe } {
+    let c = bus(p.bus)
+    if c is .None || !is_path(p.path) { drop_value(args); return (.None, wrong(UNSUPPORTED, "there is no D-Bus here, or no such object")) }
+    let e = listening()
+    let r = gtk.GLib.g_dbus_connection_call_sync(c, gtk.z(p.name), gtk.z(p.path), gtk.z(p.face), gtk.z(method), args, .None, 0, ms, .None, e.at)
+    (r, e.take())
+}
+/// Calls a method. `then` is a `gtk.Fn.v_uuu`, called with the bus, the result for `called` and `data`; without a bus, or for
+/// a path that is none, at once, with nothing. `ms`: how long to wait, -1 for the usual 25 seconds.
+pub fn call(p: Peer, method: str, args: Option<gtk.Obj>, ms: i32, then: u64, data: u64) needs { host.linux.All, std.Unsafe } {
+    let c = bus(p.bus)
+    if c is .None || !is_path(p.path) { drop_value(args); if then != 0 { host.linux.Run.c_v_uuu(then, 0, 0, data) }; return }
+    gtk.GLib.g_dbus_connection_call(c, gtk.z(p.name), gtk.z(p.path), gtk.z(p.face), gtk.z(method), args, .None, 0, ms, .None, then, data)
+}
+/// GLib neither calls nor answers for a path that is none.
+fn is_path(s: str) -> bool needs { host.linux.All, std.Unsafe } { gtk.GLib.g_variant_is_object_path(gtk.z(s)) != 0 }
+/// A floating value that no call took.
+fn drop_value(v: Option<gtk.Obj>) needs { host.linux.All } { if !(v is .None) { gtk.GLib.g_variant_unref(gtk.GLib.g_variant_ref_sink(v)) } }
+/// What the method answered, a tuple that is ours to unref, or why not.
+pub fn called(c: u64, result: u64) -> (Option<gtk.Obj>, Outcome) needs { host.linux.All, std.Unsafe } {
+    if c == 0 { return (.None, wrong(UNSUPPORTED, "there is no D-Bus here, or no such object")) }
+    let e = listening()
+    let r = gtk.GLib.g_dbus_connection_call_finish(gtk.at(c), gtk.at(result), e.at)
+    (r, e.take())
+}
+/// Hears a signal. `code` is a `gtk.Fn.v_uuuuuuu`: the bus, who, the path, the interface, the signal, its values, `data`.
+/// Answers its number, 0 without a bus.
+pub fn on_signal(p: Peer, signal: str, code: u64, data: u64) -> u32 needs { host.linux.All, std.Unsafe } {
+    let c = bus(p.bus)
+    if c is .None || !is_path(p.path) { return 0 }
+    gtk.GLib.g_dbus_connection_signal_subscribe(c, gtk.z(p.name), gtk.z(p.face), gtk.z(signal), gtk.z(p.path), 0, 0, code, data, 0)
+}
+pub fn off_signal(which: i32, id: u32) needs { host.linux.All, std.Unsafe } {
+    let c = bus(which)
+    if id != 0 && !(c is .None) { gtk.GLib.g_dbus_connection_signal_unsubscribe(c, id) }
+}
+/// Puts an object on a bus. `xml` describes its one interface; `told` is a `gtk.Fn.v_uuuuuuuu` called for a method (the bus, who, the
+/// path, the interface, the method, its values, the invocation for `replied`, `data`), and `asked`, a `gtk.Fn.u_uuuuuuu` or 0, answers a
+/// property with a floating value (the bus, who, the path, the interface, the property, an error, `data`). 0 when it is not there.
+pub fn serve(which: i32, path: str, xml: str, told: u64, asked: u64, data: u64) -> u32 needs { host.linux.All, std.Unsafe } { serve_on(bus(which), path, xml, told, asked, data) }
+/// `serve` on a connection of its own (`line`).
+pub fn serve_on(c: Option<gtk.Obj>, path: str, xml: str, told: u64, asked: u64, data: u64) -> u32 needs { host.linux.All, std.Unsafe } {
+    if c is .None { return 0 }
+    let e = listening()
+    let node = gtk.GLib.g_dbus_node_info_new_for_xml(gtk.z(xml), e.at)
+    let o = e.take()
+    if node == 0 { gtk.halt("the description of a D-Bus object is wrong: ${o.words}") }
+    let table = gtk.Rt.calloc(11, 8) // GDBusInterfaceVTable, which stays
+    gtk.put_u64(table, told); gtk.put_u64(table + 8, asked)
+    // GDBusNodeInfo: how many hold it (4 bytes), its path, its interfaces.
+    gtk.GLib.g_dbus_connection_register_object(c, gtk.z(path), word(word(node + 16)), table, data, 0, 0)
+}
+pub fn unserve(which: i32, id: u32) needs { host.linux.All, std.Unsafe } { unserve_on(bus(which), id) }
+pub fn unserve_on(c: Option<gtk.Obj>, id: u32) needs { host.linux.All, std.Unsafe } { if id != 0 && !(c is .None) { let _ = gtk.GLib.g_dbus_connection_unregister_object(c, id) } }
+/// Answers a method that `serve` was told of; `v` is a tuple, `.None` for nothing.
+pub fn replied(invocation: u64, v: Option<gtk.Obj>) needs { host.linux.All } { gtk.GLib.g_dbus_method_invocation_return_value(gtk.at(invocation), v) }
+/// Sends a signal of an object of ours.
+pub fn signal(which: i32, path: str, face: str, name: str, v: Option<gtk.Obj>) needs { host.linux.All, std.Unsafe } { signal_on(bus(which), path, face, name, v) }
+pub fn signal_on(c: Option<gtk.Obj>, path: str, face: str, name: str, v: Option<gtk.Obj>) needs { host.linux.All, std.Unsafe } {
+    if c is .None { drop_value(v) } else { let _ = gtk.GLib.g_dbus_connection_emit_signal(c, 0, gtk.z(path), gtk.z(face), gtk.z(name), v, 0) }
+}
+/// Another connection to the user's bus, for what others have to see go when it goes. Ours to close; none without a bus.
+pub fn line() -> Option<gtk.Obj> needs { host.linux.All, std.Unsafe } {
+    let at = gtk.GLib.g_dbus_address_get_for_bus_sync(SESSION, .None, 0)
+    if at == 0 { return .None }
+    let c = gtk.GLib.g_dbus_connection_new_for_address_sync(at, 9, .None, .None, 0) // as a client, of a bus
+    gtk.GLib.g_free(at)
+    c
+}
+pub fn hang_up(c: Option<gtk.Obj>) needs { host.linux.All, std.Unsafe } { if !(c is .None) { gtk.GLib.g_dbus_connection_close(c, .None, 0, 0); gtk.GLib.g_object_unref(c) } }
+/// Takes a name on a bus, unless someone has it: false.
+pub fn own_name(which: i32, name: str) -> bool needs { host.linux.All, std.Unsafe } {
+    let (r, _) = call_now(dbus(which), "RequestName", value("(${quoted(name)}, uint32 4)"), 5000) // DO_NOT_QUEUE
+    let n = number_at(r, 0)
+    unref(r)
+    n == 1 || n == 4
+}
+pub fn dbus(which: i32) -> Peer { Peer { bus: which, name: "org.freedesktop.DBus", path: "/org/freedesktop/DBus", face: "org.freedesktop.DBus" } }
+
+/// A property of an object, without what wraps it; ours to unref.
+pub fn property(p: Peer, name: str) -> Option<gtk.Obj> needs { host.linux.All, std.Unsafe } {
+    let asked = Peer { bus: p.bus, name: p.name, path: p.path, face: "org.freedesktop.DBus.Properties" }
+    let (r, _) = call_now(asked, "Get", value("(${quoted(p.face)}, ${quoted(name)})"), 1000)
+    if r is .None { return .None }
+    let v = child(r, 0)
+    unref(r)
+    v
+}
+pub fn unref(v: Option<gtk.Obj>) needs { host.linux.All } { if !(v is .None) { gtk.GLib.g_variant_unref(v) } }
+
+/// How many parts a value has, 0 for one that has none: GLib ends the app that asks it for those of a number or a text, and what comes
+/// from another program may be anything.
+pub fn count(v: Option<gtk.Obj>) -> u64 needs { host.linux.All } { if v is .None || gtk.GLib.g_variant_is_container(v) == 0 { 0 } else { gtk.GLib.g_variant_n_children(v) } }
+/// Part `i` of a tuple or an array, out of what wraps it; ours to unref. None past the end.
+pub fn child(v: Option<gtk.Obj>, i: u64) -> Option<gtk.Obj> needs { host.linux.All, std.Unsafe } {
+    if i >= count(v) { return .None }
+    open_value(gtk.GLib.g_variant_get_child_value(v, i))
+}
+fn open_value(v: Option<gtk.Obj>) -> Option<gtk.Obj> needs { host.linux.All, std.Unsafe } {
+    let at = v
+    while !(at is .None) && kind(at) == "v" { let inner = gtk.GLib.g_variant_get_variant(at); unref(at); at = inner }
+    at
+}
+/// By its name in a dictionary; ours to unref.
+pub fn entry(dictionary: Option<gtk.Obj>, name: str) -> Option<gtk.Obj> needs { host.linux.All, std.Unsafe } {
+    if dictionary is .None || !kind(dictionary).starts_with("a{s") { return .None }
+    open_value(gtk.GLib.g_variant_lookup_value(dictionary, gtk.z(name), 0))
+}
+/// The type of a value, "u" or "a{sv}".
+pub fn kind(v: Option<gtk.Obj>) -> str needs { host.linux.All, std.Unsafe } { if v is .None { "" } else { gtk.c_text(gtk.GLib.g_variant_get_type_string(v)) } }
+/// The value as a text, "" when it is none.
+pub fn text_in(v: Option<gtk.Obj>) -> str needs { host.linux.All, std.Unsafe } {
+    let k = kind(v)
+    if k == "s" || k == "o" || k == "g" { gtk.c_text(gtk.GLib.g_variant_get_string(v, 0)) } else { "" }
+}
+/// The value as a number, 0 when it is none.
+pub fn number_in(v: Option<gtk.Obj>) -> i64 needs { host.linux.All, std.Unsafe } {
+    match kind(v) {
+        "u" => gtk.GLib.g_variant_get_uint32(v).to_i64(),
+        "i" => gtk.GLib.g_variant_get_int32(v).to_i64(),
+        "x" => gtk.GLib.g_variant_get_int64(v),
+        "t" => gtk.GLib.g_variant_get_uint64(v).to_i64(),
+        "y" => gtk.GLib.g_variant_get_byte(v).to_i64(),
+        "b" => gtk.GLib.g_variant_get_boolean(v).to_i64(),
+        "d" => gtk.GLib.g_variant_get_double(v).to_i64(),
+        _ => 0,
+    }
+}
+/// A value with a fraction, 0 when it is none.
+pub fn real_at(v: Option<gtk.Obj>, i: u64) -> f64 needs { host.linux.All, std.Unsafe } { let c = child(v, i); let n = if kind(c) == "d" { gtk.GLib.g_variant_get_double(c) } else { 0.0 }; unref(c); n }
+pub fn text_at(v: Option<gtk.Obj>, i: u64) -> str needs { host.linux.All, std.Unsafe } { let c = child(v, i); let s = text_in(c); unref(c); s }
+pub fn number_at(v: Option<gtk.Obj>, i: u64) -> i64 needs { host.linux.All, std.Unsafe } { let c = child(v, i); let n = number_in(c); unref(c); n }
+pub fn text_of(dictionary: Option<gtk.Obj>, name: str) -> str needs { host.linux.All, std.Unsafe } { let c = entry(dictionary, name); let s = text_in(c); unref(c); s }
+pub fn number_of(dictionary: Option<gtk.Obj>, name: str) -> i64 needs { host.linux.All, std.Unsafe } { let c = entry(dictionary, name); let n = number_in(c); unref(c); n }
+/// The texts of an array of them.
+pub fn texts_in(v: Option<gtk.Obj>) -> Vec<str> needs { host.linux.All, std.Unsafe } {
+    let out: Vec<str> = []
+    if v is .None || !kind(v).starts_with("a") { return out }
+    for i in 0..count(v) { out.push(text_at(v, i)) }
+    out
+}
+
+/// A run that a script drives: it asks the user nothing and leaves nothing on the desktop. `VEIN_ASKS=1` lets it, to try that out.
+pub fn scripted() -> bool needs { host.linux.All, std.Unsafe } { !gtk.variable("VEIN_SCRIPT").is_empty() && gtk.variable("VEIN_ASKS").is_empty() }
+/// The language the app speaks, "de", for the few words the host has of its own.
+pub fn speaks() -> str needs { host.linux.All, std.Unsafe } {
+    let all = host.linux.system.locale.languages()
+    if all.is_empty() { return "en" }
+    std.text.ascii_lower_str(all[0].split("-")[0])
+}

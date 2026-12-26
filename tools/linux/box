@@ -1,0 +1,80 @@
+#!/bin/sh
+# A Linux without a screen for building and trying Vein apps, in a container: docs/linux-build.md.
+set -eu
+cd "$(dirname "$0")/../.."
+usage() {
+  cat <<'U'
+usage: tools/linux/box [--x64 | --arm64] <command>
+  run CMD...      run CMD in it, in the folder of this checkout
+  shell           a shell in it
+  sysroot         copy its headers and libraries to ~/.vein/linux, for builds from this machine
+  image           build its image anew, after a change to tools/linux/Containerfile
+  stop            stop and remove it, with every app that runs in it
+It starts by itself. VEIN_CONTAINER names the program (docker or podman) if not the first of them that answers;
+DOCKER_CONTEXT picks one of docker's machines. VEIN_LINUX_MOUNT names another folder to show in it, under the same path.
+U
+  exit "${1:-0}"
+}
+case $(uname -m) in arm64 | aarch64) arch=arm64 ;; *) arch=x64 ;; esac
+while [ $# -gt 0 ]; do case $1 in --x64 | --arm64) arch=${1#--}; shift ;; -h | --help) usage ;; *) break ;; esac; done
+[ $# -gt 0 ] || usage 2
+cmd=$1; shift
+case $arch in arm64) platform=linux/arm64 ;; x64) platform=linux/amd64 ;; esac
+
+box=${VEIN_CONTAINER:-}
+if [ -z "$box" ]; then
+  # The machine that docs/linux-build.md sets up with colima, before a Docker that is there for something else.
+  if [ -z "${DOCKER_CONTEXT:-}${DOCKER_HOST:-}" ] && docker --context colima-vein info >/dev/null 2>&1; then box=docker DOCKER_CONTEXT=colima-vein; export DOCKER_CONTEXT
+  else for one in docker podman; do if command -v $one >/dev/null && $one info >/dev/null 2>&1; then box=$one; break; fi; done; fi
+  [ -n "$box" ] || { echo "box: neither docker nor podman answers. On a Mac: brew install colima, then see docs/linux-build.md" >&2; exit 1; }
+fi
+
+blood=$(sed -n 's/^BLOOD=\([0-9.]*\).*/\1/p' bin/vein)
+# The image is known by what it is made of, so checkouts with different ones stand beside each other.
+sum=$({ cat tools/linux/Containerfile; echo "$blood"; } | cksum | cut -d' ' -f1)
+image="vein-linux-$arch:$sum"
+here=$(pwd -P)
+name="vein-linux-$arch-$(printf %s "$here" | cksum | cut -d' ' -f1)"
+
+image() { $box build --platform $platform --build-arg "BLOOD=$blood" -t "$image" - < tools/linux/Containerfile >&2; }
+runs() { [ "$($box inspect -f '{{.State.Running}} {{.Config.Image}}' "$name" 2>/dev/null)" = "true $image" ]; }
+# One at a time: checkouts of the same Containerfile want the same image, and two commands the same box.
+turn() { exec 8> "${TMPDIR:-/tmp}/$1.turn"; perl -MFcntl=:flock -e 'open my $turn, ">&=8" or die; flock $turn, LOCK_EX'; }
+start() {
+  if runs; then return; fi
+  if ! $box image inspect "$image" >/dev/null 2>&1; then
+    turn "$(printf %s "$image" | tr : -)"
+    $box image inspect "$image" >/dev/null 2>&1 || { echo "box: the first time, this downloads some 2 GB" >&2; image; }
+  fi
+  turn "$name"
+  if runs; then exec 8>&-; return; fi
+  $box rm -f "$name" >/dev/null 2>&1 || true
+  # seccomp: for gdb and strace. ROSETTA: without it Apple's Rosetta hides AVX2 on some
+  # Macs, which Blood asks for. The volume keeps what Blood fetched and compiled, for the boxes of all checkouts.
+  $box run -d --init --platform $platform --name "$name" --hostname box --shm-size 1g --security-opt seccomp=unconfined \
+    -e ROSETTA_ADVERTISE_AVX=1 -v "vein-linux-$arch-cache:/home/vein/.cache" -v "$here:/vein" ${VEIN_LINUX_MOUNT:+-v "$VEIN_LINUX_MOUNT:$VEIN_LINUX_MOUNT"} "$image" >/dev/null 8>&-
+  # Someone of the same number as here, so that what is built belongs to whoever builds.
+  $box exec "$name" sh -c "useradd -o -m -s /bin/bash -u $(id -u) vein && mkdir -p /run/user/$(id -u) && chown vein /run/user/$(id -u) /home/vein /home/vein/.cache && chmod 700 /run/user/$(id -u)" >/dev/null
+  exec 8>&-
+}
+within() { # [-t] CMD...
+  tty=-i; if [ "$1" = -t ]; then shift; tty=-it; fi
+  # What decides how an app runs goes along.
+  set -- "$name" "$@"
+  for v in $(env | sed -n 's/^\(VEIN_[A-Z_]*\)=.*/\1/p; s/^\(G[TSD]K_[A-Z_]*\|G_MESSAGES_DEBUG\)=.*/\1/p'); do case $v in VEIN_BLOOD | VEIN_CONTAINER | VEIN_LINUX_*) ;; *) set -- -e "$v" "$@" ;; esac; done
+  exec $box exec $tty -u vein -e HOME=/home/vein -e "XDG_RUNTIME_DIR=/run/user/$(id -u)" "$@"
+}
+case $cmd in
+  run) [ $# -gt 0 ] || usage 2; start; within "$@" ;;
+  shell) start; within -t bash ;;
+  image) image; echo "$image" ;;
+  stop) $box rm -f "$name" >/dev/null ;;
+  sysroot)
+    start
+    to="${VEIN_LINUX:-$HOME/.vein/linux}/$arch"; new="$to.new"; rm -rf "$new"; mkdir -p "$new"
+    $box exec "$name" sh /vein/tools/linux/sysroot | tar xf - -C "$new"
+    # As in the system, for the paths in the C library's own scripts.
+    ln -s usr/lib "$new/lib"; ln -s usr/lib64 "$new/lib64"
+    echo "$sum" > "$new/made-of"; rm -rf "$to"; mv "$new" "$to"; echo "$to" ;;
+  *) usage 2 ;;
+esac

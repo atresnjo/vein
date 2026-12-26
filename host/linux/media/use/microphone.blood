@@ -1,0 +1,170 @@
+/// Recording the microphone into an M4A file with GStreamer: `recorder` of native/media.blood, and `allow.microphone`.
+namespace host.linux.media.use.microphone
+
+/// The bits of AAC a second for a `quality`: 0 low, 1 medium, 2 high.
+pub fn rate(quality: u32) -> u32 { if quality == 0 { 96000 } else if quality == 2 { 192000 } else { 128000 } }
+/// The mean power in decibels as an amplitude from 0 to 1.
+pub fn amplitude(decibels: f64) -> f32 { std.f64.pow(10.0, decibels / 20.0).max(0.0).min(1.0).to_f32() }
+
+/// One recording. Its file is whole a moment after it was `ending`; by then the node may be gone, and `slot` is 0. `heard`: sound came.
+@derive(Copy) struct Take { pipe: u64, serial: u32, slot: u32, path: host.linux.media.media.Kept, ending: bool, heard: bool, broke: bool, length: f64, timer: u32 }
+const TAKES: gtk.Table<Take> = gtk.table("linux.media.microphone.takes")
+const LAST: gtk.Fixed<u32> = gtk.fixed("linux.media.microphone.last")
+/// `take` is where it is in `TAKES`, and one more; 0 while nothing is recorded.
+@derive(Copy) struct Recorder { on: bool, take: u64 }
+const RECORDERS: gtk.Table<Recorder> = gtk.table("linux.media.microphone.recorders")
+
+fn alive(r: u64) -> Option<u64> needs { host.linux.All, std.Unsafe } {
+    let i = r & 0xffff_ffff
+    let t = TAKES.at(i)
+    if t.pipe != 0 && t.serial.to_u64() == r >> 32 { .Some(i) } else { .None }
+}
+
+fn set(slot: u32, args: host.Reader) needs { host.linux.All, std.Unsafe } {
+    let r = args
+    let path = host.linux.plug.text(mut r)
+    let (now, quality, every) = (host.linux.plug.flag(mut r), host.linux.plug.int(mut r), host.linux.plug.int(mut r))
+    let was = RECORDERS.at(slot.to_u64()).on
+    RECORDERS.edit(slot.to_u64(), { mut s => s.on = now })
+    if now && !was {
+        let why = begin(slot, path, quality, every)
+        if !why.is_empty() { host.linux.media.media.tell_text(slot, host.linux.media.media.ON_MEDIA_FAIL, 0.0, why) }
+    } else if !now && was { stop(slot) }
+}
+/// The encoders of AAC there are, the better ones first.
+fn encoder(bits: u32) -> str needs { host.linux.All, std.Unsafe } {
+    for name in ["fdkaacenc", "avenc_aac", "voaacenc"] { if host.linux.media.gst.has(name) { return "$name bitrate=$bits" } }
+    ""
+}
+/// Begins; "" or why not.
+fn begin(slot: u32, path: str, quality: u32, every: u32) -> str needs { host.linux.All, std.Unsafe } {
+    let file = host.linux.media.media.path_of(path)
+    if file.is_empty() || file.ends_with("/") { return "the recording needs a file" }
+    if !host.linux.media.media.make_folder(host.linux.media.media.folder_of(file)) { return host.linux.media.media.why() }
+    if !host.linux.media.gst.ready() { return host.linux.media.gst.lacks() }
+    let aac = encoder(rate(quality))
+    if aac.is_empty() { return "this system has no AAC encoder; it comes with the package gstreamer1.0-libav or gstreamer1.0-plugins-bad" }
+    // The file may be one that is being finished.
+    for i in 0..TAKES.len() { let t = TAKES.at(i); if t.pipe != 0 && t.path.get() == file { finish(i) } }
+    let measure = if every == 0 { "" } else { "level post-messages=true interval=${every.to_u64() * 1000000} ! " }
+    let line = "autoaudiosrc ! queue ! audioconvert ! audioresample ! audio/x-raw,rate=44100,channels=1 ! ${measure}audioconvert ! $aac ! aacparse ! mp4mux ! filesink name=file"
+    let e: u64 = 0
+    let pipe = host.linux.media.lib.Gst.gst_parse_launch(gtk.z(line), mut e)
+    let why = if e != 0 { host.linux.media.media.error_text(e) } else { "" }
+    if pipe == 0 { return if why.is_empty() { host.linux.media.gst.lacks() } else { why } }
+    let _ = gtk.keep(gtk.at(pipe))
+    let to = host.linux.media.lib.Gst.gst_bin_get_by_name(pipe, gtk.z("file"))
+    host.linux.media.gst.put(to, "location", file)
+    host.linux.media.lib.Gst.gst_object_unref(to)
+    let i: u64 = 0
+    while TAKES.at(i).pipe != 0 { i += 1 }
+    let serial = LAST.edit({ mut n => n += 1; n })
+    let kept = host.linux.media.media.kept(file)
+    TAKES.edit(i, { mut t => t.pipe = pipe; t.serial = serial; t.slot = slot; t.path = kept })
+    RECORDERS.edit(slot.to_u64(), { mut s => s.take = i + 1 })
+    host.linux.media.gst.watch(pipe, gtk.Fn.i_uuu({ _bus, m, r => heard(r, m); 1 }), i | (serial.to_u64() << 32))
+    let _ = host.linux.media.lib.Gst.gst_element_set_state(pipe, host.linux.media.gst.PLAYING)
+    ""
+}
+/// The file is told once it is whole.
+fn stop(slot: u32) needs { host.linux.All, std.Unsafe } {
+    let i = RECORDERS.at(slot.to_u64()).take
+    RECORDERS.edit(slot.to_u64(), { mut s => s.take = 0 })
+    if i != 0 { end(i - 1) }
+}
+fn end(i: u64) needs { host.linux.All, std.Unsafe } {
+    let t = TAKES.at(i)
+    if t.pipe == 0 || t.ending { return }
+    TAKES.edit(i, { mut t => t.ending = true })
+    if !t.heard { over(i, false); return }
+    let _ = host.linux.media.lib.Gst.gst_element_send_event(t.pipe, host.linux.media.lib.Gst.gst_event_new_eos())
+    let timer = gtk.GLib.g_timeout_add(5000, gtk.Fn.i_u({ r => if alive(r) is .Some(i) { TAKES.edit(i, { mut t => t.timer = 0 }); over(i, false) }; 0 }), i | (t.serial.to_u64() << 32))
+    TAKES.edit(i, { mut t => t.timer = timer })
+}
+/// Ends it and waits for its file.
+fn finish(i: u64) needs { host.linux.All, std.Unsafe } {
+    let r = i | (TAKES.at(i).serial.to_u64() << 32)
+    end(i)
+    if !(alive(r) is .Some(_)) { return }
+    let bus = host.linux.media.lib.Gst.gst_element_get_bus(TAKES.at(i).pipe)
+    let m = host.linux.media.lib.Gst.gst_bus_timed_pop_filtered(bus, 3000000000, host.linux.media.gst.EOS)
+    if m != 0 { host.linux.media.lib.Gst.gst_mini_object_unref(m) }
+    host.linux.media.lib.Gst.gst_object_unref(bus)
+    over(i, m != 0)
+}
+/// For the end of the app: what is still recorded becomes a whole file.
+fn finish_all() needs { host.linux.All, std.Unsafe } { for i in 0..TAKES.len() { if TAKES.at(i).pipe != 0 { finish(i) } } }
+
+/// It is over: `whole` when the file can be played.
+fn over(i: u64, whole: bool) needs { host.linux.All, std.Unsafe } {
+    let t = TAKES.at(i)
+    let length: i64 = 0
+    let _ = host.linux.media.lib.Gst.gst_element_query_position(t.pipe, 3, mut length)
+    let secs = (length.to_f64() / host.linux.media.gst.SECOND).max(t.length)
+    TAKES.clear(i)
+    if t.timer != 0 { let _ = gtk.GLib.g_source_remove(t.timer) }
+    host.linux.media.gst.close(t.pipe)
+    let path = t.path.get()
+    t.path.drop()
+    if !whole { host.linux.media.media.remove(path) }
+    if t.slot == 0 { return }
+    if RECORDERS.at(t.slot.to_u64()).take == i + 1 { RECORDERS.edit(t.slot.to_u64(), { mut s => s.take = 0 }) }
+    if whole { host.linux.media.media.tell_text(t.slot, host.linux.media.media.ON_RECORD_DONE, secs.to_f32(), path) }
+    else if !t.broke { host.linux.media.media.tell_text(t.slot, host.linux.media.media.ON_MEDIA_FAIL, 0.0, if t.heard { "the recording could not be finished" } else { "nothing came from the microphone" }) }
+}
+
+fn heard(r: u64, m: u64) needs { host.linux.All, std.Unsafe } {
+    let .Some(i) = alive(r) else { return }
+    let t = TAKES.at(i)
+    let kind = host.linux.media.gst.kind(m)
+    if kind == host.linux.media.gst.EOS { over(i, t.heard) }
+    else if kind == host.linux.media.gst.STATE && host.linux.media.gst.from_(m) == t.pipe {
+        let (old, now, next) = (0i32, 0i32, 0i32)
+        host.linux.media.lib.Gst.gst_message_parse_state_changed(m, mut old, mut now, mut next)
+        if now == host.linux.media.gst.PLAYING { TAKES.edit(i, { mut t => t.heard = true }) }
+    } else if kind == host.linux.media.gst.ERROR {
+        if t.broke { return }
+        TAKES.edit(i, { mut t => t.broke = true })
+        let why = host.linux.media.gst.error(m)
+        if t.slot != 0 { host.linux.media.media.tell_text(t.slot, host.linux.media.media.ON_MEDIA_FAIL, 0.0, why) }
+        // What was recorded until then is kept.
+        if alive(r) is .Some(i) { end(i) }
+    } else if kind == host.linux.media.gst.ELEMENT && !t.ending {
+        let s = host.linux.media.lib.Gst.gst_message_get_structure(m)
+        if s == 0 || gtk.c_text(host.linux.media.lib.Gst.gst_structure_get_name(s)) != "level" { return }
+        let (from, long) = (0u64, 0u64)
+        let _ = host.linux.media.lib.Gst.gst_structure_get_clock_time(s, gtk.z("stream-time"), mut from)
+        let _ = host.linux.media.lib.Gst.gst_structure_get_clock_time(s, gtk.z("duration"), mut long)
+        let at = (from + long).to_f64() / host.linux.media.gst.SECOND
+        TAKES.edit(i, { mut t => t.length = at })
+        if t.slot == 0 { return }
+        let b = std.bytes.Bytes.new()
+        host.linux.media.media.put_f32(mut b, at.to_f32())
+        host.linux.media.media.tell(t.slot, host.linux.media.media.ON_RECORD_LEVEL, amplitude(first(host.linux.media.lib.Gst.gst_structure_get_value(s, gtk.z("rms")))), b.view_of())
+    }
+}
+/// The first number of a `GValue` that holds a `GValueArray` of doubles: that has their count and where they are, and a value its type and then
+/// what it is.
+fn first(value: u64) -> f64 needs { host.linux.All, std.Unsafe } {
+    let all = if value == 0 { 0 } else { std.ffi.Ptr.from_raw<u64>(value + 8).read() }
+    if all == 0 || gtk.read_u32(all) == 0 { return -1000.0 }
+    std.ffi.Ptr.from_raw<f64>(std.ffi.Ptr.from_raw<u64>(all + 8).read() + 8).read()
+}
+
+pub fn load() needs { host.linux.All, std.Unsafe } {
+    host.linux.plug.at_end(host.linux.Hooks.slot({ _ => finish_all() }))
+    host.linux.plug.on_native("recorder", host.linux.plug.Component {
+        made: host.linux.Hooks.made({ slot, move _r => gtk.at(host.linux.media.media.frame(slot)) })
+        set: host.linux.Hooks.set({ slot, _view, move r => set(slot, r) })
+        size: host.linux.Hooks.size({ move _r, _max => 0 })
+        gone: host.linux.Hooks.slot({ slot =>
+            let i = RECORDERS.at(slot.to_u64()).take
+            if i != 0 { TAKES.edit(i - 1, { mut t => t.slot = 0 }) }
+            for j in 0..TAKES.len() { if TAKES.at(j).slot == slot { TAKES.edit(j, { mut t => t.slot = 0 }) } }
+            stop(slot)
+            RECORDERS.clear(slot.to_u64())
+        })
+    })
+    // Nobody asks the user for a program that is not in a sandbox; and in one, its package says whether it has the sound of the system.
+    host.linux.plug.on_call("allow.microphone", host.linux.Hooks.call({ request, move _r => host.linux.media.media.allowed(request, host.linux.media.media.ALLOW_GRANTED) }))
+}

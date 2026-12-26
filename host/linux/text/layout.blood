@@ -1,0 +1,517 @@
+/// Texts set with Pango: what is measured is what is drawn. style.blood reads the words, fonts.blood keeps the fonts,
+/// this sets them in a room, cut and shrunk as their `Type` asks, and answers where things are in them. A `Page` is a
+/// text as it was set, with Pango's layout; draw.blood draws one. Places are bytes; lengths points, y down from the top
+/// of the first line. On the UI thread.
+namespace host.linux.text.layout
+
+pub const NO_END: f32 = 1000000.0
+
+@derive(Copy, Eq) pub struct Point { x: f32 = 0.0, y: f32 = 0.0 }
+@derive(Copy, Eq) pub struct Size { w: f32 = 0.0, h: f32 = 0.0 }
+@derive(Copy, Eq) pub struct Rect { x: f32 = 0.0, y: f32 = 0.0, w: f32 = 0.0, h: f32 = 0.0 }
+
+/// A line: its first place, the last on it, where the next begins; where it stands and how wide it is.
+@derive(Copy, Eq) pub struct Line { from: u32 = 0, to: u32 = 0, end: u32 = 0, top: f32 = 0.0, height: f32 = 0.0, base: f32 = 0.0, x: f32 = 0.0, w: f32 = 0.0 }
+
+/// What a cut took from the text as it was given, and how long the ellipsis in its place is; in bytes.
+@derive(Copy, Eq) pub struct Cut { gone: u32 = 0, gone_to: u32 = 0, dots: u32 = 0 }
+/// A place in the text as it is set, in the text as it was given.
+pub fn Cut.given(c: Cut, at: u32) -> u32 { if at <= c.gone { at } else { std.num.max(at, c.gone + c.dots) - c.gone - c.dots + c.gone_to } }
+/// A place in the text as it was given, in the text as it is set. `end` is for the end of a stretch, which takes the
+/// ellipsis in.
+pub fn Cut.laid(c: Cut, at: u32, end: bool) -> u32 {
+    if at <= c.gone { at } else if at >= c.gone_to { at - c.gone_to + c.gone + c.dots } else { c.gone + (if end { c.dots } else { 0 }) }
+}
+
+/// A text in its room, as it was set.
+pub struct Set {
+    /// As set: with an ellipsis where it was cut by hand.
+    words: host.linux.text.style.Words = host.linux.text.style.Words {}
+    shrunk: f32 = 1.0
+    cut: bool = false
+    taken: Cut = Cut {}
+    /// Of the room.
+    width: f32 = 0.0
+    height: f32 = 0.0
+    /// The views a cut took away.
+    hidden: Vec<bool> = []
+    /// The lines that show.
+    lines: Vec<Line> = []
+    /// How far the letters of its font reach above and below the baseline.
+    up: f32 = 0.0
+    down: f32 = 0.0
+    back: bool = false
+}
+
+/// A text as it was set: Pango's layout, which this owns, and what it was set as.
+/// `plain` is its attributes without colors, `inks` the colors its letters were given last.
+pub struct Page { layout: u64 = 0, plain: u64 = 0, set: Set = Set {}, inks: Vec<u32> = [], colored: bool = false }
+
+// ---- Laying out
+
+fn features(flags: u32) -> str {
+    let all = ""
+    if flags & host.linux.text.style.T_TABULAR != 0 { all.push("tnum=1,") }
+    if flags & host.linux.text.style.T_OLD_DIGITS != 0 { all.push("onum=1,") }
+    if flags & host.linux.text.style.T_SMALL_CAPS != 0 { all.push("smcp=1,") }
+    all
+}
+const FEATURES: u32 = 14
+
+/// Whether a text runs right to left: its first letter with a direction says so.
+pub fn runs_back(text: [u8]) -> bool needs { gtk.Text, std.Unsafe } {
+    if text.len() == 0 { return false }
+    gtk.Text.pango_find_base_dir(text, text.len().to_i32()) == host.linux.text.lib.DIRECTION_RTL
+}
+
+/// Which side the lines go to.
+@derive(Copy, Eq) pub enum Side { Leading, Trailing, Center, Justified }
+
+/// The side of `align` (0 the start, 1 the center, 2 the end; 3 left, 4 center, 5 right) in a text that runs back or
+/// not; a style with `T_JUSTIFY` has both edges straight.
+pub fn side(align: u32, flags: u32, back: bool) -> Side {
+    if flags & host.linux.text.style.T_JUSTIFY != 0 { return .Justified }
+    if align == 1 || align == 4 { return .Center }
+    if align == 2 { return .Trailing }
+    if align >= 3 { return if (align == 3) == back { .Trailing } else { .Leading } }
+    .Leading
+}
+
+/// How far below its top the baseline of a view or picture among the words is. `up` and `down` are how far the letters
+/// reach above and below the baseline, `size` the text's at its share.
+pub fn sitting(s: host.linux.text.style.Span, up: f32, down: f32, size: f32) -> f32 {
+    let h = s.height
+    if s.sits == 1 { up } else if s.sits == 2 { h - down } else if s.sits == 3 { h / 2.0 + size * 0.25 } else if s.base >= 0.0 { s.base } else { h }
+}
+
+fn bit(on: bool) -> i32 { if on { 1 } else { 0 } }
+
+/// The words set in a width at a share `k` of their size, for the caller to free with `g_object_unref`. One line, or a
+/// room as wide as `NO_END`, is not wrapped. `ellipsis` is Pango's for a text of one paragraph, `shown` lines at most.
+fn lay(mut e: host.linux.text.fonts.Engine, w: host.linux.text.style.Words, width: f32, k: f32, ellipsis: u32, shown: u32) -> u64 needs { gtk.Text, std.Unsafe } {
+    let y = w.style
+    let mono = w.mono || y.flags & host.linux.text.style.T_MONO != 0
+    let size = w.size * k
+    let back = match y.reading { .Auto => runs_back(w.text[..]), .RightToLeft => true, .LeftToRight => false }
+    let ctx = match y.reading { .Auto => e.auto, .LeftToRight => e.ltr, .RightToLeft => e.rtl }
+    let l = gtk.Text.pango_layout_new(ctx)
+    gtk.Text.pango_layout_set_auto_dir(l, bit(y.reading == .Auto))
+    let family = host.linux.text.fonts.families(e, y.family, mono)
+    let italic = y.flags & host.linux.text.style.T_ITALIC != 0
+    gtk.Text.pango_layout_set_font_description(l, host.linux.text.fonts.face(mut e, family, size, w.weight, italic))
+    let n = w.text.len().to_u32()
+    gtk.Text.pango_layout_set_text(l, w.text[..], n.to_i32())
+    // A room's width also places the lines of a text that does not wrap: at the end, or in the middle.
+    if width < NO_END * 0.5 || ellipsis != host.linux.text.lib.ELLIPSIZE_NONE { gtk.Text.pango_layout_set_width(l, host.linux.text.lib.units(std.f32.max(width, 0.0))) }
+    gtk.Text.pango_layout_set_wrap(l, host.linux.text.lib.WRAP_WORD_CHAR)
+    if ellipsis != host.linux.text.lib.ELLIPSIZE_NONE {
+        gtk.Text.pango_layout_set_ellipsize(l, ellipsis)
+        gtk.Text.pango_layout_set_height(l, -(std.num.max(shown, 1).to_i32()))
+    }
+    let s = side(w.align, y.flags, back)
+    // Pango turns the sides of a paragraph that runs back by itself, but not of one that is told to.
+    let turned = y.reading == .RightToLeft
+    gtk.Text.pango_layout_set_alignment(l, match s {
+        .Trailing => if turned { host.linux.text.lib.ALIGN_LEFT } else { host.linux.text.lib.ALIGN_RIGHT }
+        .Center => host.linux.text.lib.ALIGN_CENTER
+        _ => if turned { host.linux.text.lib.ALIGN_RIGHT } else { host.linux.text.lib.ALIGN_LEFT }
+    })
+    if s == .Justified { gtk.Text.pango_layout_set_justify(l, 1) }
+    let m = host.linux.text.fonts.metric(mut e, family, size, w.weight, italic)
+    if mono {
+        let tabs = gtk.Text.pango_tab_array_new(1, 0)
+        gtk.Text.pango_tab_array_set_tab(tabs, 0, host.linux.text.lib.TAB_LEFT, host.linux.text.lib.units(m.digit * 4.0))
+        gtk.Text.pango_layout_set_tabs(l, tabs)
+        gtk.Text.pango_tab_array_free(tabs)
+    }
+    let a = gtk.Text.pango_attr_list_new()
+    let all_to: u32 = 0xFFFF_FFFF
+    // Every line as high as the Mac sets the font: with the gap between lines, half above and half below. A letter of another
+    // font, as an emoji, makes it no higher. A style's own line height is for every line.
+    let tall: f32 = 0.0
+    for sp in w.spans { if sp.holds { tall = std.f32.max(tall, sp.height) } }
+    let own_line = y.line_height * y.scale * k
+    let line = if own_line > 0.0 && own_line >= tall { own_line } else { m.line }
+    host.linux.text.lib.span(a, gtk.Text.pango_attr_line_height_new_absolute(host.linux.text.lib.units(line)), 0, all_to)
+    host.linux.text.lib.span(a, gtk.Text.pango_attr_insert_hyphens_new(0), 0, all_to)
+    if y.spacing != 0.0 { host.linux.text.lib.span(a, gtk.Text.pango_attr_letter_spacing_new(host.linux.text.lib.units(y.spacing * y.scale * k)), 0, all_to) }
+    if y.flags & FEATURES != 0 { host.linux.text.lib.span(a, gtk.Text.pango_attr_font_features_new(host.linux.text.lib.cz(features(y.flags))[..]), 0, all_to) }
+    if y.letters != .AsWritten {
+        let how = match y.letters { .Upper => host.linux.text.lib.TRANSFORM_UPPER, .Lower => host.linux.text.lib.TRANSFORM_LOWER, _ => host.linux.text.lib.TRANSFORM_TITLE }
+        host.linux.text.lib.span(a, gtk.Text.pango_attr_text_transform_new(how), 0, all_to)
+    }
+    for sp in w.spans {
+        let (from, to) = (sp.at, sp.at + sp.length)
+        let own = (if sp.size > 0.0 { sp.size } else { w.size }) * k
+        let code = mono || sp.flags & host.linux.text.style.T_MONO != 0
+        let named = if sp.family.len() > 0 || sp.flags & host.linux.text.style.T_MONO != 0 { host.linux.text.fonts.families(e, sp.family, code) } else { family.clone() }
+        let weight = if sp.weight != 0 { sp.weight } else { w.weight }
+        let slanted = italic || sp.flags & host.linux.text.style.T_ITALIC != 0
+        if sp.size > 0.0 || sp.family.len() > 0 || sp.flags & host.linux.text.style.T_MONO != 0 {
+            host.linux.text.lib.span(a, gtk.Text.pango_attr_family_new(host.linux.text.lib.cz(named)[..]), from, to)
+            host.linux.text.lib.span(a, gtk.Text.pango_attr_size_new_absolute(host.linux.text.lib.units(own)), from, to)
+            if own_line <= 0.0 {
+                let sm = host.linux.text.fonts.metric(mut e, named, own, weight, slanted)
+                host.linux.text.lib.span(a, gtk.Text.pango_attr_line_height_new_absolute(host.linux.text.lib.units(sm.line)), from, to)
+            }
+        }
+        if sp.weight != 0 { host.linux.text.lib.span(a, gtk.Text.pango_attr_weight_new(host.linux.text.fonts.heft(sp.weight)), from, to) }
+        if sp.flags & host.linux.text.style.T_ITALIC != 0 { host.linux.text.lib.span(a, gtk.Text.pango_attr_style_new(host.linux.text.lib.STYLE_ITALIC), from, to) }
+        if sp.flags & FEATURES != 0 { host.linux.text.lib.span(a, gtk.Text.pango_attr_font_features_new(host.linux.text.lib.cz(features(sp.flags | y.flags))[..]), from, to) }
+        if sp.spacing != 0.0 { host.linux.text.lib.span(a, gtk.Text.pango_attr_letter_spacing_new(host.linux.text.lib.units(sp.spacing * k)), from, to) }
+        if sp.holds {
+            let base = sitting(sp, m.up, m.down, size)
+            let r = gtk.TextBox { x: 0, y: -host.linux.text.lib.units(base), w: host.linux.text.lib.units(sp.width), h: host.linux.text.lib.units(sp.height) }
+            host.linux.text.lib.span(a, gtk.Text.pango_attr_shape_new(r, r), from, to)
+            // Its stretch is as high as it is, not as a line of words: a formula or a picture makes its line higher, as on the Mac.
+            if own_line <= 0.0 || own_line < tall { host.linux.text.lib.span(a, gtk.Text.pango_attr_line_height_new_absolute(host.linux.text.lib.units(sp.height)), from, to) }
+        } else if sp.rise != 0.0 {
+            host.linux.text.lib.span(a, gtk.Text.pango_attr_rise_new(host.linux.text.lib.units(sp.rise * k)), from, to)
+        }
+    }
+    gtk.Text.pango_layout_set_attributes(l, a)
+    gtk.Text.pango_attr_list_unref(a)
+    l
+}
+
+/// Pango's lines, as they stand.
+pub fn lines_of(l: u64, length: u32) -> Vec<Line> needs { gtk.Text, std.Unsafe } {
+    let all: Vec<Line> = []
+    if l == 0 { return all }
+    let it = gtk.Text.pango_layout_get_iter(l)
+    loop {
+        let one = gtk.Text.pango_layout_iter_get_line_readonly(it)
+        let (ink, logical) = (gtk.TextBox {}, gtk.TextBox {})
+        gtk.Text.pango_layout_iter_get_line_extents(it, mut ink, mut logical)
+        let base = gtk.Text.pango_layout_iter_get_baseline(it)
+        let from = std.num.max(gtk.Text.pango_layout_line_get_start_index(one), 0).to_u32()
+        let n = std.num.max(gtk.Text.pango_layout_line_get_length(one), 0).to_u32()
+        all.push(Line {
+            from, to: from + n, end: from + n, top: host.linux.text.lib.points(logical.y), height: host.linux.text.lib.points(logical.h),
+            base: host.linux.text.lib.points(base), x: host.linux.text.lib.points(logical.x), w: host.linux.text.lib.points(logical.w),
+        })
+        if gtk.Text.pango_layout_iter_next_line(it) == 0 { break }
+    }
+    gtk.Text.pango_layout_iter_free(it)
+    let k = all.len()
+    for i in 0..k { all[i].end = if i + 1 < k { all[i + 1].from } else { std.num.max(length, all[i].to) } }
+    all
+}
+
+/// How many lines there is room for: at least one. A height below 0 is no limit, `most` 0 none.
+pub fn room(lines: [Line], most: u32, height: f32) -> u64 {
+    let n: u64 = 0
+    for l in lines {
+        if n > 0 && height >= 0.0 && l.top + l.height > height + 1.0 { break }
+        n += 1
+        if most > 0 && n == most.to_u64() { break }
+    }
+    n
+}
+fn widest(lines: [Line]) -> f32 {
+    let w: f32 = 0.0
+    for l in lines { w = std.f32.max(w, l.w) }
+    w
+}
+/// Whether all lines are in the room.
+pub fn fits(lines: [Line], most: u32, room_w: f32, room_h: f32) -> bool {
+    room(lines, most, room_h) >= lines.len() && widest(lines) <= room_w + 0.5
+}
+
+/// The largest share of its size down to `low` at which a text fits, in six halvings; `fits` lays it out at one.
+pub fn shrunk(low: f32, fits: (f32) -> bool) -> f32 {
+    let lo = low
+    let hi: f32 = 1.0
+    for i in 0..6 {
+        let _ = i
+        let mid = (lo + hi) / 2.0
+        if fits(mid) { lo = mid } else { hi = mid }
+    }
+    lo
+}
+
+fn fits_at(mut e: host.linux.text.fonts.Engine, w: host.linux.text.style.Words, width: f32, k: f32, most: u32, height: f32) -> bool needs { gtk.Text, std.Unsafe } {
+    let l = lay(mut e, w, width, k, host.linux.text.lib.ELLIPSIZE_NONE, 0)
+    let ok = fits(lines_of(l, w.text.len().to_u32())[..], most, width, height)
+    gtk.Text.g_object_unref(l)
+    ok
+}
+
+// ---- Cutting by hand, where Pango's ellipsis does not reach: past the end of a paragraph
+
+const DOTS: [u8; 3] = [0xE2, 0x80, 0xA6]
+
+/// The words without what is from `a` to `b`, an ellipsis in its place when `dots`. A view or picture that was there
+/// goes; a stretch the ellipsis begins in looks as the ellipsis does.
+pub fn without(w: host.linux.text.style.Words, a: u32, b: u32, dots: bool) -> host.linux.text.style.Words {
+    let n: u32 = if dots { 3 } else { 0 }
+    let text: Vec<u8> = []
+    for k in 0..a.to_u64() { text.push(w.text[k]) }
+    if dots { for c in DOTS { text.push(c) } }
+    for k in b.to_u64()..w.text.len() { text.push(w.text[k]) }
+    let spans: Vec<host.linux.text.style.Span> = []
+    for one in w.spans {
+        let lost = one.holds && one.at >= a && one.at < b
+        let from = moved(one.at, a, b, n)
+        let to = moved(one.at + one.length, a, b, n)
+        if dots && one.at <= a && one.at + one.length > a && !one.holds { to = std.num.max(to, a + n) }
+        if lost || to <= from { continue }
+        let kept = one.clone()
+        kept.at = from
+        kept.length = to - from
+        spans.push(move kept)
+    }
+    let s = w.clone()
+    s.text = move text
+    s.spans = move spans
+    s
+}
+fn moved(at: u32, a: u32, b: u32, n: u32) -> u32 { if at <= a { at } else if at >= b { at - (b - a) + n } else { a + n } }
+
+/// What goes when `keep` bytes of what is from `start` on stay: from `a` to `b`, never in the middle of a character. At
+/// the tail the spaces before the ellipsis go too.
+pub fn ends(text: [u8], how: host.linux.text.style.Cut, keep: u32, start: u32) -> (u32, u32) {
+    let end = text.len().to_u32()
+    let a = start + keep
+    let b = end
+    if how == .Head { a = start; b = end - keep }
+    else if how == .Middle { a = start + (keep + 1) / 2; b = end - keep / 2 }
+    else { while a > start && host.linux.text.style.space(text, (a - 1).to_u64()) { a -= 1 } }
+    while a > start && !host.linux.text.style.starts(text, a.to_u64()) { a -= 1 }
+    while b < end && !host.linux.text.style.starts(text, b.to_u64()) { b += 1 }
+    (a, std.num.max(a, b))
+}
+
+/// Whether the words break into paragraphs before their end.
+fn paragraphs(text: [u8]) -> bool {
+    let n = text.len()
+    for i in 0..n {
+        let c = text[i]
+        if (c == 0x0A || c == 0x0D) && i + 1 < n { return true }
+        // U+2028 and U+2029
+        if c == 0xE2 && i + 2 < n && text[i + 1] == 0x80 && (text[i + 2] == 0xA8 || text[i + 2] == 0xA9) && i + 3 < n { return true }
+    }
+    false
+}
+
+fn ellipsis_of(c: host.linux.text.style.Cut) -> u32 {
+    match c { .Head => host.linux.text.lib.ELLIPSIZE_START, .Middle => host.linux.text.lib.ELLIPSIZE_MIDDLE, .Tail => host.linux.text.lib.ELLIPSIZE_END, .Clip => host.linux.text.lib.ELLIPSIZE_NONE }
+}
+
+/// Sets the words in a room; a height below 0 is no limit. The page owns the layout: `free` it.
+pub fn set(mut e: host.linux.text.fonts.Engine, given: host.linux.text.style.Words, width: f32, height: f32) -> Page needs { gtk.Text, std.Unsafe } {
+    let most = given.lines
+    let n = given.text.len().to_u32()
+    let l = lay(mut e, given, width, 1.0, host.linux.text.lib.ELLIPSIZE_NONE, 0)
+    let ls = lines_of(l, n)
+    if fits(ls[..], most, width, height) { return made(mut e, given.clone(), l, ls, width, height, 1.0, false, Cut {}) }
+    let k: f32 = 1.0
+    if given.style.shrink > 0.0 && given.style.shrink < 1.0 {
+        k = shrunk(given.style.shrink, { at => fits_at(mut e, given, width, at, most, height) })
+        gtk.Text.g_object_unref(l)
+        l = lay(mut e, given, width, k, host.linux.text.lib.ELLIPSIZE_NONE, 0)
+        ls = lines_of(l, n)
+        if fits(ls[..], most, width, height) { return made(mut e, given.clone(), l, ls, width, height, k, false, Cut {}) }
+    }
+    let shown = room(ls[..], most, height)
+    let how = given.style.cut
+    // Only whole lines below go: what shows is clipped.
+    if how == .Clip {
+        let kept: Vec<Line> = []
+        for i in 0..shown { kept.push(ls[i]) }
+        return made(mut e, given.clone(), l, kept, width, height, k, true, Cut {})
+    }
+    gtk.Text.g_object_unref(l)
+    // One paragraph: Pango's ellipsis, in its last line that shows.
+    if !paragraphs(given.text[..]) {
+        let cut = lay(mut e, given, width, k, ellipsis_of(how), shown.to_u32())
+        let lines = lines_of(cut, n)
+        return made(mut e, given.clone(), cut, lines, width, height, k, true, Cut {})
+    }
+    // More: as many letters as fit with an ellipsis, as many lines as show now.
+    let start: u32 = if shown > 0 { ls[shown - 1].from } else { 0 }
+    let last_to = if shown > 0 { ls[shown - 1].to } else { 0 }
+    let low: u32 = 0
+    let high = if how == .Tail { last_to - start + 1 } else { n - start }
+    high = std.num.min(high, n - start)
+    while low < high {
+        let mid = (low + high + 1) / 2
+        let (a, b) = ends(given.text[..], how, mid, start)
+        if fits_at(mut e, without(given, a, b, true), width, k, shown.to_u32(), -1.0) { low = mid } else { high = mid - 1 }
+    }
+    let (a, b) = ends(given.text[..], how, low, start)
+    let words = without(given, a, b, true)
+    let m = words.text.len().to_u32()
+    let cut = lay(mut e, words, width, k, host.linux.text.lib.ELLIPSIZE_NONE, 0)
+    let lines = lines_of(cut, m)
+    let kept: Vec<Line> = []
+    for i in 0..std.num.min(shown, lines.len()) { kept.push(lines[i]) }
+    made(mut e, words, cut, kept, width, height, k, true, Cut { gone: a, gone_to: b, dots: 3 })
+}
+
+fn made(mut e: host.linux.text.fonts.Engine, move words: host.linux.text.style.Words, l: u64, move lines: Vec<Line>, width: f32, height: f32, k: f32, cut: bool, taken: Cut) -> Page needs { gtk.Text, std.Unsafe } {
+    let y = words.style
+    let mono = words.mono || y.flags & host.linux.text.style.T_MONO != 0
+    let family = host.linux.text.fonts.families(e, y.family, mono)
+    let m = host.linux.text.fonts.metric(mut e, family, words.size * k, words.weight, y.flags & host.linux.text.style.T_ITALIC != 0)
+    let back = match y.reading { .Auto => runs_back(words.text[..]), .RightToLeft => true, .LeftToRight => false }
+    // A view is gone when a cut took its place or Pango's ellipsis covers it.
+    let hidden: Vec<bool> = []
+    let given_views = words.views.clone()
+    let views: Vec<u32> = []
+    for v in given_views {
+        let at = taken.laid(v, false)
+        let gone = taken.dots > 0 && v >= taken.gone && v < taken.gone_to
+        views.push(at)
+        if gone || at >= words.text.len().to_u32() { hidden.push(true); continue }
+        let p = gtk.TextBox {}
+        gtk.Text.pango_layout_index_to_pos(l, at.to_i32(), mut p)
+        let x = host.linux.text.lib.points(std.num.min(p.x, p.x + p.w))
+        let w = host.linux.text.lib.points(std.num.max(p.w, -p.w))
+        let shows = false
+        for line in lines { if at >= line.from && at < line.end { shows = true } }
+        // What the ellipsis covers stands where it does, and is as wide as it.
+        for sp in words.spans { if sp.holds && sp.at == at && w < sp.width - 1.0 { shows = false } }
+        hidden.push(!shows || w < 0.5 || (width < NO_END * 0.5 && (x + w > width + 0.5 || x < -0.5)))
+    }
+    words.views = views
+    Page { layout: l, plain: gtk.Text.pango_attr_list_ref(gtk.Text.pango_layout_get_attributes(l)), set: Set { words, shrunk: k, cut, taken, width, height, hidden, lines, up: m.up, down: m.down, back } }
+}
+
+/// Lets go of a page's layout.
+pub fn free(move p: Page) needs { gtk.Text, std.Unsafe } {
+    if p.layout != 0 { gtk.Text.g_object_unref(p.layout) }
+    if p.plain != 0 { gtk.Text.pango_attr_list_unref(p.plain) }
+}
+
+// ---- Asking
+
+/// What the words take: a point more than they are wide, so that they fit again; the lines that show.
+pub fn Page.used(p: Page) -> Size {
+    let s = p.set
+    let h: f32 = 0.0
+    if s.lines.len() > 0 { let last = s.lines[s.lines.len() - 1]; h = last.top + last.height - s.lines[0].top }
+    Size { w: std.f32.min(std.f32.ceil(widest(s.lines[..])) + 1.0, s.width), h: std.f32.ceil(h) }
+}
+/// The first line's baseline, from the top; the size without lines.
+pub fn Page.baseline(p: Page) -> f32 { if p.set.lines.len() == 0 { p.set.words.size } else { p.set.lines[0].base } }
+/// How far down a text that became smaller starts, to be in the middle of its room. One that can be selected starts at
+/// the top.
+pub fn Page.lead(p: Page) -> f32 {
+    let s = p.set
+    let selectable = s.words.style.flags & host.linux.text.style.T_SELECTABLE != 0
+    if s.shrunk < 1.0 && !selectable && s.height > 0.0 { std.f32.max(std.f32.floor((s.height - p.used().h) / 2.0), 0.0) } else { 0.0 }
+}
+
+fn line_ptr(p: Page, i: u64) -> u64 needs { gtk.Text, std.Unsafe } { gtk.Text.pango_layout_get_line_readonly(p.layout, i.to_i32()) }
+
+/// A range as rectangles, one for each line it is on, as high as the line.
+pub fn Page.rects(p: Page, at: u32, length: u32) -> Vec<Rect> needs { gtk.Text, std.Unsafe } {
+    let all: Vec<Rect> = []
+    if p.layout == 0 || length == 0 { return all }
+    let to = at + length
+    for i in 0..p.set.lines.len() {
+        let l = p.set.lines[i]
+        let a = std.num.max(at, l.from)
+        let b = std.num.min(to, l.to)
+        if a >= b { continue }
+        let (ranges, n): (u64, i32) = (0, 0)
+        gtk.Text.pango_layout_line_get_x_ranges(line_ptr(p, i), a.to_i32(), b.to_i32(), mut ranges, mut n)
+        for r in 0..std.num.max(n, 0).to_u64() {
+            let x0 = host.linux.text.lib.points(std.ffi.Ptr.from_raw<i32>(ranges + r * 8).read())
+            let x1 = host.linux.text.lib.points(std.ffi.Ptr.from_raw<i32>(ranges + r * 8 + 4).read())
+            // Pango reaches to the edge of the layout from a line's ends; the letters do not.
+            let left = std.f32.max(x0, l.x)
+            let right = std.f32.min(x1, l.x + l.w)
+            if right > left { all.push(Rect { x: left, y: l.top, w: right - left, h: l.height }) }
+        }
+        gtk.Text.g_free(ranges)
+    }
+    all
+}
+
+/// The line a place is on. At a break the text made by itself it is the next one, with `upper` the one above.
+pub fn line_of(lines: [Line], at: u32, upper: bool) -> u64 {
+    let i: u64 = 0
+    while i + 1 < lines.len() && (at > lines[i].end || (at == lines[i].end && !(upper && lines[i].to == lines[i].end))) { i += 1 }
+    i
+}
+/// The line a point at `y` is on: the first above it, the last below it.
+pub fn line_at(lines: [Line], y: f32) -> u64 {
+    let i: u64 = 0
+    while i + 1 < lines.len() && y >= lines[i].top + lines[i].height { i += 1 }
+    i
+}
+
+/// The x of a place on line `i`, from the left of the room.
+pub fn Page.x_at(p: Page, i: u64, at: u32, trailing: bool) -> f32 needs { gtk.Text, std.Unsafe } {
+    let x: i32 = 0
+    gtk.Text.pango_layout_line_index_to_x(line_ptr(p, i), at.to_i32(), bit(trailing), mut x)
+    p.set.lines[i].x + host.linux.text.lib.points(x)
+}
+
+/// The place nearest to a point, and whether that is the end of a line that breaks there by itself.
+pub fn Page.hit(p: Page, q: Point) -> (u32, bool) needs { gtk.Text, std.Unsafe } {
+    let lines = p.set.lines
+    if lines.is_empty() { return (0, false) }
+    let i = line_at(lines[..], q.y - p.lead())
+    let l = lines[i]
+    let (at, trailing): (i32, i32) = (0, 0)
+    let _ = gtk.Text.pango_layout_line_x_to_index(line_ptr(p, i), host.linux.text.lib.units(q.x - l.x), mut at, mut trailing)
+    let place = std.num.max(at, 0).to_u64()
+    for t in 0..std.num.max(trailing, 0) { let _ = t; place = host.linux.text.style.after(p.set.words.text[..], place) }
+    let found = std.num.clamp(place.to_u32(), l.from, l.to)
+    (found, found == l.to && found > l.from && l.to == l.end && i + 1 < lines.len())
+}
+
+/// The caret at a place: x, the top, 0, the height of the letters.
+pub fn Page.caret(p: Page, at: u32, upper: bool) -> Rect needs { gtk.Text, std.Unsafe } {
+    let s = p.set
+    if s.lines.is_empty() { return Rect { w: 0.0, h: s.words.size * 1.33 } }
+    let place = std.num.min(at, s.words.text.len().to_u32())
+    let i = line_of(s.lines[..], place, upper)
+    let l = s.lines[i]
+    let end = upper && place > l.from && place == l.to
+    let x = if end { p.x_at(i, host.linux.text.style.before(s.words.text[..], place.to_u64()).to_u32(), true) } else { p.x_at(i, std.num.clamp(place, l.from, l.end), false) }
+    Rect { x, y: l.base - s.up + p.lead(), w: 0.0, h: s.up + s.down }
+}
+
+/// The upper left corner of view `n`; 0, 0 when it is cut away.
+pub fn Page.view(p: Page, n: u32) -> Point needs { gtk.Text, std.Unsafe } {
+    let s = p.set
+    let i = n.to_u64()
+    if p.layout == 0 || i >= s.words.views.len() || (i < s.hidden.len() && s.hidden[i]) { return Point {} }
+    let at = s.words.views[i]
+    let base: f32 = 0.0
+    for sp in s.words.spans { if sp.holds && sp.at == at { base = sitting(sp, s.up, s.down, s.words.size * s.shrunk) } }
+    p.corner(at, base).0
+}
+/// The upper left corner of a picture among the words; none when it is cut away.
+pub fn Page.picture(p: Page, sp: host.linux.text.style.Span) -> Option<Point> needs { gtk.Text, std.Unsafe } {
+    let s = p.set
+    let shows = false
+    for l in s.lines { if sp.at >= l.from && sp.at < l.end { shows = true } }
+    if p.layout == 0 || !shows { return .None }
+    let (at, w) = p.corner(sp.at, sitting(sp, s.up, s.down, s.words.size * s.shrunk))
+    if w < sp.width - 1.0 { .None } else { .Some(at) }
+}
+/// The upper left corner of what is at a place and has its baseline so far below its top, and how wide it is.
+fn Page.corner(p: Page, at: u32, base: f32) -> (Point, f32) needs { gtk.Text, std.Unsafe } {
+    let pos = gtk.TextBox {}
+    gtk.Text.pango_layout_index_to_pos(p.layout, at.to_i32(), mut pos)
+    let x = host.linux.text.lib.points(std.num.min(pos.x, pos.x + pos.w))
+    (Point { x, y: p.set.lines[line_of(p.set.lines[..], at, false)].base - base + p.lead() }, host.linux.text.lib.points(std.num.max(pos.w, -pos.w)))
+}
+
+/// The span whose link is at a point, -1 for none.
+pub fn Page.link(p: Page, q: Point, slop: f32) -> i32 needs { gtk.Text, std.Unsafe } {
+    let y = q.y - p.lead()
+    for i in 0..p.set.words.spans.len() {
+        let sp = p.set.words.spans[i]
+        if sp.link.len() == 0 { continue }
+        for r in p.rects(sp.at, sp.length) {
+            if q.x >= r.x - slop && y >= r.y - slop && q.x < r.x + r.w + slop && y < r.y + r.h + slop { return i.to_i32() }
+        }
+    }
+    -1
+}

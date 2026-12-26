@@ -1,0 +1,327 @@
+/// Selecting text that nobody types in, on Linux: in one text, and across the texts of a view (`View.select_together`, facet 680,
+/// and a text view, facet 530), with its keys and the pointer. There is one selection in the app. host/win/text/across.blood has the
+/// rules, shared with Windows; this is what the host does with them, and `Nodes` answers what they ask of the nodes. Places there are
+/// UTF-16 units, as on Windows; text.blood keeps bytes, and the two are turned into each other here. On the UI thread.
+namespace host.linux.text.select
+
+/// What facets 530, 680, 681 and 531 said of the views, the selection itself, and whether a text view waits to be told.
+struct State {
+    across: host.win.text.across.Across = host.win.text.across.Across {}
+    together: Map<u32, host.win.text.across.Together> = Map.new()
+    rows: Map<u32, host.win.text.across.Row> = Map.new()
+    tags: Map<u32, host.win.text.across.Tag> = Map.new()
+    waiting: Map<u32, bool> = Map.new()
+}
+@derive(Copy) struct Anchor { raw: u64 }
+const STATE: gtk.Fixed<Anchor> = gtk.fixed("linux.text.select.state")
+
+@inline fn state<R>(f: (mut State) -> R) -> R needs { host.linux.All, std.Unsafe } {
+    let a = STATE.get().raw
+    if a == 0 { a = std.hot.box_new(State {}); STATE.set(Anchor { raw: a }) }
+    let s: State = std.hot.box_take(a)
+    let r = f(mut s)
+    std.hot.box_put(a, move s)
+    r
+}
+
+pub fn load() needs { host.linux.All, std.Unsafe } {
+    host.linux.plug.on_facet(host.win.text.across.FACET_ACROSS, host.linux.Hooks.facet({ slot, _v, move r => heard(slot, r, host.win.text.across.FACET_ACROSS) }))
+    host.linux.plug.on_facet(host.win.text.across.FACET_TOGETHER, host.linux.Hooks.facet({ slot, _v, move r => heard(slot, r, host.win.text.across.FACET_TOGETHER) }))
+    host.linux.plug.on_facet(host.win.text.across.FACET_WORDS, host.linux.Hooks.facet({ slot, _v, move r => tagged(slot, r) }))
+    host.linux.plug.on_facet(host.win.text.across.FACET_ROW, host.linux.Hooks.facet({ slot, _v, move r => rowed(slot, r) }))
+}
+
+fn heard(slot: u32, r: host.Reader, facet: u32) needs { host.linux.All, std.Unsafe } {
+    let on = r.end > r.at
+    let q = r
+    let copies = facet == host.win.text.across.FACET_TOGETHER && on && host.linux.plug.int(mut q) == 2
+    state({ mut s =>
+        let g = s.together.remove(slot) ?? host.win.text.across.Together {}
+        let bit: u32 = if facet == host.win.text.across.FACET_ACROSS { 1 } else { 2 }
+        if facet == host.win.text.across.FACET_ACROSS { if on { g.hears = slot } } else { g.copies = copies; g.whole = slot }
+        g.bits = if on { g.bits | bit } else { g.bits & ~bit }
+        if g.bits != 0 { s.together.insert(slot, g) }
+    })
+    changed()
+}
+fn tagged(slot: u32, r: host.Reader) needs { host.linux.All, std.Unsafe } {
+    let q = r
+    if r.end <= r.at { state({ mut s => let _ = s.tags.remove(slot) }); return }
+    let block = host.linux.plug.int(mut q)
+    let start = host.linux.plug.int(mut q)
+    let selectable = host.linux.plug.int(mut q) != 0
+    state({ mut s => s.tags.insert(slot, host.win.text.across.Tag { block, start, selectable }) })
+}
+fn rowed(slot: u32, r: host.Reader) needs { host.linux.All, std.Unsafe } {
+    let q = r
+    if r.end > r.at {
+        let low = host.linux.plug.int(mut q).to_u64()
+        let high = host.linux.plug.int(mut q).to_u64()
+        let row = host.linux.plug.int(mut q).to_i64()
+        state({ mut s => s.rows.insert(slot, host.win.text.across.Row { key: low | (high << 32), row }) })
+    } else { state({ mut s => let _ = s.rows.remove(slot) }) }
+    changed()
+}
+
+// ---- Units and bytes
+
+/// The UTF-16 units of UTF-8 bytes up to a byte.
+pub fn units_before(text: [u8], byte: u32) -> u32 {
+    let n: u32 = 0
+    let end = std.num.min(byte.to_u64(), text.len())
+    for i in 0..end {
+        let c = text[i]
+        if c & 0xC0 != 0x80 { n += if c >= 0xF0 { 2 } else { 1 } }
+    }
+    n
+}
+/// The byte where a unit is.
+pub fn byte_at(text: [u8], unit: u32) -> u32 {
+    let (i, n): (u64, u32) = (0, 0)
+    while i < text.len() && n < unit {
+        let c = text[i]
+        n += if c >= 0xF0 { 2 } else { 1 }
+        i += 1
+        while i < text.len() && text[i] & 0xC0 == 0x80 { i += 1 }
+    }
+    i.to_u32()
+}
+
+// ---- The nodes, as across.blood asks for them: a node is its slot
+
+fn view_of(n: u64) -> u64 needs { host.linux.All, std.Unsafe } { if n == 0 { 0 } else { gtk.raw(host.linux.node.view(n.to_u32())) } }
+fn root() -> u64 needs { host.linux.All, std.Unsafe } { gtk.raw(host.linux.window.root()) }
+fn moved(from: u64, to: u64, p: host.win.text.across.Point) -> host.win.text.across.Point needs { host.linux.All, std.Unsafe } {
+    if from == 0 || to == 0 { return p }
+    let out = gtk.TextSpot {}
+    if gtk.Text.gtk_widget_compute_point(from, to, gtk.TextSpot { x: p.x, y: p.y }, mut out) == 0 { return p }
+    host.win.text.across.Point { x: out.x, y: out.y }
+}
+fn text_of(n: u64) -> Vec<u8> needs { host.linux.All, std.Unsafe } { host.linux.text.text.bytes_of_text(n.to_u32()) }
+
+pub layer Nodes: host.win.text.across.Texts needs { host.linux.All, std.Unsafe } {
+    fn alive(n: u64) -> bool { view_of(n) != 0 }
+    fn up(n: u64) -> u64 { if n == 0 { 0 } else { host.linux.node.at(n.to_u32()).parent.to_u64() } }
+    fn kids(n: u64) -> Vec<u64> {
+        let out: Vec<u64> = []
+        let v = view_of(n)
+        if v == 0 { return out }
+        let c = gtk.Text.gtk_widget_get_first_child(v)
+        while c != 0 {
+            let k = host.linux.view.slot_of(gtk.at(c))
+            if k != 0 && view_of(k.to_u64()) == c && gtk.Text.gtk_widget_get_visible(c) != 0 { out.push(k.to_u64()) }
+            c = gtk.Text.gtk_widget_get_next_sibling(c)
+        }
+        out
+    }
+    fn together(n: u64) -> host.win.text.across.Together { state({ mut s => if s.together.get_view(n.to_u32()) is .Some(g) { g.to_owned() } else { host.win.text.across.Together {} } }) }
+    fn row(n: u64) -> Option<host.win.text.across.Row> { state({ mut s => if s.rows.get_view(n.to_u32()) is .Some(r) { Option.Some(r.to_owned()) } else { Option<host.win.text.across.Row>.None } }) }
+    fn tag(n: u64) -> Option<host.win.text.across.Tag> { state({ mut s => if s.tags.get_view(n.to_u32()) is .Some(t) { Option.Some(t.to_owned()) } else { Option<host.win.text.across.Tag>.None } }) }
+    fn selectable(n: u64) -> bool { host.linux.node.at(n.to_u32()).kind == host.K_TEXT && host.linux.text.text.reads_selectable(n.to_u32()) }
+    fn frame(n: u64) -> host.win.text.across.Rect {
+        let x = host.linux.node.at(n.to_u32())
+        host.win.text.across.Rect { x: x.x, y: x.y, w: x.w, h: x.h }
+    }
+    fn box_in(n: u64, r: host.win.text.across.Rect, area: u64) -> host.win.text.across.Rect {
+        let (v, a) = (view_of(n), view_of(area))
+        let p = moved(v, a, host.win.text.across.Point { x: r.x, y: r.y })
+        let q = moved(v, a, host.win.text.across.Point { x: r.x + r.w, y: r.y + r.h })
+        host.win.text.across.Rect { x: std.f32.min(p.x, q.x), y: std.f32.min(p.y, q.y), w: std.f32.abs(q.x - p.x), h: std.f32.abs(q.y - p.y) }
+    }
+    fn local(n: u64, p: host.win.text.across.Point) -> host.win.text.across.Point { moved(root(), view_of(n), p) }
+    fn in_window(n: u64, p: host.win.text.across.Point) -> host.win.text.across.Point { moved(view_of(n), root(), p) }
+    fn units(n: u64) -> u32 { let t = text_of(n); units_before(t[..], t.len().to_u32()) }
+    fn said(n: u64) -> host.win.text.across.Words { host.linux.text.text.said(n.to_u32()) }
+    fn runs_back(n: u64) -> bool { let t = text_of(n); host.linux.text.layout.runs_back(t[..]) }
+    fn place_at(n: u64, p: host.win.text.across.Point) -> host.win.text.across.Caret {
+        let (at, upper) = host.linux.text.text.place_at(n.to_u32(), p.x, p.y)
+        let t = text_of(n)
+        host.win.text.across.Caret { at: units_before(t[..], at), upper }
+    }
+    fn caret_at(n: u64, at: u32, upper: bool) -> host.win.text.across.Rect {
+        let t = text_of(n)
+        let r = host.linux.text.text.caret_at(n.to_u32(), byte_at(t[..], at), upper)
+        host.win.text.across.Rect { x: r.x, y: r.y, w: r.w, h: r.h }
+    }
+    fn line_at(n: u64, at: u32, upper: bool) -> (u32, u32) {
+        let t = text_of(n)
+        let (a, b) = host.linux.text.text.line_at(n.to_u32(), byte_at(t[..], at), upper)
+        (units_before(t[..], a), units_before(t[..], b))
+    }
+}
+
+/// Where Left, Right, a word and a paragraph stop in a text's words, by the rules of host/win/text/bounds.blood.
+fn stop_at(n: u64, how: host.win.text.across.Stop, at: u32) -> u32 needs { host.linux.All, std.Unsafe, host.win.text.across.Texts } {
+    let w = host.win.text.across.Texts.said(n)
+    let s = w.units[..]
+    match how {
+        .Next => host.win.text.bounds.next(s, at)
+        .Prev => host.win.text.bounds.prev(s, at)
+        .NextWord => host.win.text.bounds.next_word(s, at)
+        .PrevWord => host.win.text.bounds.prev_word(s, at)
+        .WordStart => host.win.text.bounds.word(s, at, false).0
+        .WordEnd => host.win.text.bounds.word(s, at, false).1
+        .ParagraphStart => host.win.text.bounds.paragraph(s, at).0
+        .ParagraphEnd => host.win.text.bounds.paragraph(s, at).1
+    }
+}
+
+// ---- The selection, between calls
+
+/// Does something to the selection, then tells the texts what they show now.
+@inline fn with<R>(f: (mut host.win.text.across.Across) -> R) -> R needs { host.linux.All, std.Unsafe, host.win.text.across.Texts } {
+    let a = state({ mut s => std.mem.replace(mut s.across, host.win.text.across.Across {}) })
+    let r = f(mut a)
+    let chose = std.mem.take(mut a.chose)
+    state({ mut s => s.across = move a })
+    for c in chose { tell(c) }
+    r
+}
+fn tell(c: host.win.text.across.Chose) needs { host.linux.All, std.Unsafe, host.win.text.across.Texts } {
+    let slot = c.node.to_u32()
+    if view_of(c.node) == 0 { return }
+    let t = text_of(c.node)
+    host.linux.text.text.chosen(slot, byte_at(t[..], c.from), byte_at(t[..], c.to))
+    report(host.win.text.across.group_of(c.node))
+}
+
+/// Tells a text view what its texts have selected, once the changes of this turn are over, once for each.
+fn report(group: u64) needs { host.linux.All, std.Unsafe } {
+    if group == 0 { return }
+    let g = group.to_u32()
+    let first = state({ mut s =>
+        if s.together.get_view(g) is .None { return false }
+        if s.waiting.get_view(g) is .Some(_) { return false }
+        s.waiting.insert(g, true)
+        true
+    })
+    if first { let _ = gtk.GLib.g_idle_add(gtk.Fn.i_u({ d => reported(d.to_u32()) }), group) }
+}
+fn reported(g: u32) -> i32 needs { host.linux.All, std.Unsafe } {
+    let hears = state({ mut s => let _ = s.waiting.remove(g); if s.together.get_view(g) is .Some(t) { t.hears } else { 0 } })
+    if hears != 0 { gtk.Text.vein_text_told(g, hears) }
+    0
+}
+fn told(g: u32, hears: u32) needs { host.linux.All, std.Unsafe, host.win.text.across.Texts } {
+    let (told, down) = with({ mut a => (a.told(g.to_u64()), a.hold.down) })
+    let b = host.win.text.across.told_bytes(down, told[..])
+    host.linux.loop.emit(hears, host.win.text.across.ON_SELECT, 0.0, b.view_of())
+}
+/// The texts changed: the selection is found again once the batch is in.
+pub fn changed() needs { host.linux.All, std.Unsafe } {
+    let ask = state({ mut s => let a = !(s.across.from is .None) && !s.across.asked; if a { s.across.asked = true }; a })
+    if ask { host.linux.plug.after_commit(host.linux.Hooks.slot({ _ => again() }), 0) }
+}
+fn again() needs { host.linux.All, std.Unsafe } { gtk.Text.vein_text_again() }
+
+// ---- What texts tell. Each goes through an export of its own, which is where the nodes' layer of across.blood can be had.
+
+/// A press of the main button on a selectable text, at a point of its view.
+pub fn press(slot: u32, x: f32, y: f32, clicks: u32, shift: bool) -> bool needs { host.linux.All, std.Unsafe } { gtk.Text.vein_text_press(slot, x, y, clicks, if shift { 1 } else { 0 }) != 0 }
+/// The press goes on at a point of the view it began in.
+pub fn moves(slot: u32, x: f32, y: f32) needs { host.linux.All, std.Unsafe } { gtk.Text.vein_text_moves(slot, x, y) }
+/// The press is let go: what it dragged over is the primary selection, as on every desktop of Linux.
+pub fn lift(slot: u32) needs { host.linux.All, std.Unsafe } { gtk.Text.vein_text_lift(slot) }
+/// The text a press began on was dragged.
+pub fn dragged() -> bool needs { host.linux.All, std.Unsafe } { state({ mut s => s.across.hold.moved }) }
+/// Selects a stretch of one text, in units.
+pub fn select_units(slot: u32, from: u32, to: u32) needs { host.linux.All, std.Unsafe } { gtk.Text.vein_text_select(slot, from, to) }
+/// Lets go of the selection, as a press elsewhere does.
+pub fn clear() needs { host.linux.All, std.Unsafe } { gtk.Text.vein_text_clear() }
+/// Whether Copy or Select All can do something.
+pub fn can(copy: bool) -> bool needs { host.linux.All, std.Unsafe } { gtk.Text.vein_text_can(if copy { 1 } else { 0 }) != 0 }
+pub fn copy(slot: u32) needs { host.linux.All, std.Unsafe } { gtk.Text.vein_text_copy(slot) }
+pub fn select_all() needs { host.linux.All, std.Unsafe } { gtk.Text.vein_text_select_all() }
+/// A key went down on a text that has the focus: whether the selection took it.
+pub fn keyed(slot: u32, keyval: u32, mods: u32) -> bool needs { host.linux.All, std.Unsafe } { gtk.Text.vein_text_keyed(slot, keyval, mods) != 0 }
+
+@export("vein_text_press") pub fn c_press(slot: u32, x: f32, y: f32, clicks: u32, shift: u32) -> u32 {
+    provide { std.Unsafe } { provide { host.linux.All } { provide { Nodes } {
+        if with({ mut a => a.press(slot.to_u64(), host.win.text.across.Point { x, y }, clicks, shift != 0, { n, how, at => stop_at(n, how, at) }) }) { 1 } else { 0 }
+    } } }
+}
+@export("vein_text_moves") pub fn c_moves(slot: u32, x: f32, y: f32) {
+    provide { std.Unsafe } { provide { host.linux.All } { provide { Nodes } {
+        let p = host.win.text.across.Texts.in_window(slot.to_u64(), host.win.text.across.Point { x, y })
+        let _ = with({ mut a => a.moves(p, { n, how, at => stop_at(n, how, at) }) })
+    } } }
+}
+@export("vein_text_lift") pub fn c_lift(slot: u32) {
+    provide { std.Unsafe } { provide { host.linux.All } { provide { Nodes } {
+        let (told, shown, text) = with({ mut a => let t = a.lift(); (t, a.shown.clone(), if t { a.copied() } else { "" }) })
+        if told {
+            for n in shown { report(host.win.text.across.group_of(n)) }
+            if text.len() > 0 { put_on(slot, text, true) }
+        }
+    } } }
+}
+@export("vein_text_select") pub fn c_select(slot: u32, from: u32, to: u32) {
+    provide { std.Unsafe } { provide { host.linux.All } { provide { Nodes } { with({ mut a => a.select_text(slot.to_u64(), from, to) }) } } }
+}
+@export("vein_text_clear") pub fn c_clear() {
+    provide { std.Unsafe } { provide { host.linux.All } { provide { Nodes } { let _ = with({ mut a => a.clear_selection() }) } } }
+}
+@export("vein_text_again") pub fn c_again() {
+    provide { std.Unsafe } { provide { host.linux.All } { provide { Nodes } { with({ mut a => a.again() }) } } }
+}
+@export("vein_text_told") pub fn c_told(g: u32, hears: u32) {
+    provide { std.Unsafe } { provide { host.linux.All } { provide { Nodes } { told(g, hears) } } }
+}
+@export("vein_text_can") pub fn c_can(copy: u32) -> u32 {
+    provide { std.Unsafe } { provide { host.linux.All } { provide { Nodes } {
+        if with({ mut a => a.can(if copy != 0 { .Copy } else { .SelectAll }) }) { 1 } else { 0 }
+    } } }
+}
+@export("vein_text_copy") pub fn c_copy(slot: u32) {
+    provide { std.Unsafe } { provide { host.linux.All } { provide { Nodes } {
+        match with({ mut a => a.copying() }) {
+            .Nothing => {}
+            .All { slot: s } => host.linux.loop.emit(s, host.win.text.across.ON_COPY_ALL, 0.0, [])
+            .Text { text } => put_on(slot, text, false)
+        }
+    } } }
+}
+@export("vein_text_select_all") pub fn c_select_all() {
+    provide { std.Unsafe } { provide { host.linux.All } { provide { Nodes } { with({ mut a => a.select_all() }) } } }
+}
+@export("vein_text_keyed") pub fn c_keyed(slot: u32, keyval: u32, mods: u32) -> u32 {
+    provide { std.Unsafe } { provide { host.linux.All } { provide { Nodes } { if keyed_now(slot, keyval, mods) { 1 } else { 0 } } } }
+}
+
+fn put_on(slot: u32, text: str, primary: bool) needs { host.linux.All, std.Unsafe } {
+    let v = view_of(slot.to_u64())
+    if v == 0 { return }
+    let z = host.linux.text.lib.cz(text)
+    let board = if primary { gtk.Text.gtk_widget_get_primary_clipboard(v) } else { gtk.Text.gtk_widget_get_clipboard(v) }
+    gtk.Text.gdk_clipboard_set_text(board, z[..])
+}
+
+fn key_of(keyval: u32) -> host.win.text.across.Key {
+    match keyval {
+        0x63 => .C, 0x43 => .C, 0xff63 => .Insert, 0x61 => .A, 0x41 => .A, 0xff51 => .Left, 0xff53 => .Right, 0xff52 => .Up, 0xff54 => .Down,
+        0xff50 => .Home, 0xff57 => .End, _ => .Other,
+    }
+}
+/// Shift moves the end that moved last.
+fn keyed_now(slot: u32, keyval: u32, mods: u32) -> bool needs { host.linux.All, std.Unsafe, host.win.text.across.Texts } {
+    let key = key_of(keyval)
+    let mine = state({ mut s => !(s.across.from is .None) })
+    let any = mine && with({ mut a => a.any() })
+    match host.win.text.across.keyed(key, mods, mine, any, { _ => false }) {
+        .No => false
+        .Theirs { act: _ } => false
+        .Copy => { c_copy_now(slot); true }
+        .All => { with({ mut a => a.select_all() }); true }
+        .Extend => {
+            let ctrl = mods & host.win.text.across.M_CTRL != 0
+            !(with({ mut a => a.extend(key, ctrl, { n, how, at => stop_at(n, how, at) }) }) is .No)
+        }
+    }
+}
+fn c_copy_now(slot: u32) needs { host.linux.All, std.Unsafe, host.win.text.across.Texts } {
+    match with({ mut a => a.copying() }) {
+        .Nothing => {}
+        .All { slot: s } => host.linux.loop.emit(s, host.win.text.across.ON_COPY_ALL, 0.0, [])
+        .Text { text } => put_on(slot, text, false)
+    }
+}

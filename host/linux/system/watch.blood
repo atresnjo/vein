@@ -1,0 +1,223 @@
+/// Hearing of changes on the disk. The source `file.watch` tells of one file, or of what is right in a folder, through GIO.
+/// `OP_WATCH` tells of whole folders: a watch of inotify for each folder in them, which a thread of its own puts there, and
+/// Git's own bookkeeping told apart from the files.
+namespace host.linux.system.watch
+
+/// Milliseconds: changes that come in a row are told as one after so long, of a file and of whole folders.
+const SOON: u32 = 100
+const SETTLE: u32 = 400
+
+// ---- One file, or what is right in a folder
+
+/// By slot: GIO's monitor, whether it is one of a folder, and the timer that will tell.
+@derive(Copy) struct One { monitor: u64, folder: bool, path: host.linux.system.kit.Kept, timer: u32 }
+const ONES: gtk.Table<One> = gtk.table("linux.system.watch.ones")
+
+fn start(slot: u32, args: host.Reader) needs { host.linux.All, std.Unsafe } {
+    let a = args
+    let path = host.linux.plug.text(mut a)
+    let .Some(whole) = host.linux.system.files.find(path) else { host.log("cannot watch what is outside the app's folders: $path"); return }
+    ONES.edit(slot.to_u64(), { mut o => o = One { monitor: 0, folder: false, path: host.linux.system.kit.keep_text(whole), timer: 0 } })
+    follow(slot)
+}
+fn follow(slot: u32) needs { host.linux.All, std.Unsafe } {
+    let path = ONES.at(slot.to_u64()).path.text()
+    let folder = host.linux.system.files.look_through(path).kind == host.linux.system.files.FOLDER
+    let file = gtk.GLib.g_file_new_for_path(gtk.z(path))
+    let m = if folder { gtk.GLib.g_file_monitor_directory(file, 8, .None, 0) } else { gtk.GLib.g_file_monitor_file(file, 8, .None, 0) } // G_FILE_MONITOR_WATCH_MOVES
+    gtk.GLib.g_object_unref(file)
+    if !(m is .None) {
+        gtk.GLib.g_file_monitor_set_rate_limit(m, SOON.to_i32())
+        let _ = gtk.connect(m, "changed", gtk.Fn.v_uuuiu({ _m, _file, _other, what, slot => heard(slot.to_u32(), what) }), slot.to_u64())
+    }
+    ONES.edit(slot.to_u64(), { mut o => o.monitor = gtk.raw(m); o.folder = folder })
+}
+fn unfollow(slot: u32) needs { host.linux.All, std.Unsafe } {
+    let m = ONES.at(slot.to_u64()).monitor
+    if m == 0 { return }
+    let _ = gtk.GLib.g_file_monitor_cancel(gtk.at(m))
+    gtk.GLib.g_object_unref(gtk.at(m))
+    ONES.edit(slot.to_u64(), { mut o => o.monitor = 0 })
+}
+/// `GFileMonitorEvent`: 0 written, 1 written for now, 2 gone, 3 new, 4 its attributes, 8 to 10 renamed. A folder is told only of what comes and goes.
+fn heard(slot: u32, what: i32) needs { host.linux.All, std.Unsafe } {
+    let o = ONES.at(slot.to_u64())
+    if o.monitor == 0 || o.timer != 0 || what == 4 || (o.folder && what < 2) { return }
+    let timer = gtk.GLib.g_timeout_add(SOON, gtk.Fn.i_u({ slot => tell(slot.to_u32()) }), slot.to_u64())
+    ONES.edit(slot.to_u64(), { mut o => o.timer = timer })
+}
+fn tell(slot: u32) -> i32 needs { host.linux.All, std.Unsafe } {
+    ONES.edit(slot.to_u64(), { mut o => o.timer = 0 })
+    let o = ONES.at(slot.to_u64())
+    // What was missing may be a folder now, and the other way round.
+    let folder = host.linux.system.files.look_through(o.path.text()).kind == host.linux.system.files.FOLDER
+    if folder != o.folder { unfollow(slot); follow(slot) }
+    host.linux.loop.emit(slot, 0, 0.0, [])
+    0
+}
+fn stop(slot: u32) needs { host.linux.All, std.Unsafe } {
+    let o = ONES.at(slot.to_u64())
+    unfollow(slot)
+    if o.timer != 0 { let _ = gtk.GLib.g_source_remove(o.timer) }
+    o.path.free()
+    ONES.clear(slot.to_u64())
+}
+
+// ---- Whole folders
+
+/// A change of the files, and of Git's own.
+const FILES: u32 = 1
+const GIT: u32 = 2
+
+const IN_ISDIR: u32 = 0x4000_0000
+const IN_Q_OVERFLOW: u32 = 0x4000
+const IN_IGNORED: u32 = 0x8000
+/// Written, renamed to and from, made, deleted; links are not followed, and only folders are watched.
+const HEARS: u32 = 0x0008 | 0x0040 | 0x0080 | 0x0100 | 0x0200 | 0x0400 | 0x0100_0000 | 0x0200_0000
+
+/// `file`: inotify's own. `round`: which `OP_WATCH` it is of, so that what a thread still finds for the one before is dropped.
+@derive(Copy) struct All { file: i32, source: u32, round: u64, roots: u64, timer: u32, changed: bool, pool: u64, full: bool }
+const ALL: gtk.Fixed<All> = gtk.fixed("linux.system.watch.all")
+/// A folder the app watches: where it really is, whether it is Git's own, and what changed since it was told.
+@derive(Copy) struct Root { real: host.linux.system.kit.Kept, own: bool, changed: u32 }
+const ROOTS: gtk.Table<Root> = gtk.table("linux.system.watch.roots")
+/// By inotify's number: the root it lies in, and its path from there, "" or "/src".
+@derive(Copy) struct Place { on: bool, round: u64, root: u64, within: host.linux.system.kit.Kept }
+const PLACES: gtk.Table<Place> = gtk.table("linux.system.watch.places")
+
+/// The app watches these from now on, in place of those before.
+pub fn watch(paths: [str]) needs { host.linux.All, std.Unsafe } {
+    let a = ALL.get()
+    if a.source != 0 { let _ = gtk.GLib.g_source_remove(a.source) }
+    if a.file > 0 { let _ = gtk.Rt.close(a.file) } // and all its watches with it
+    if a.timer != 0 { let _ = gtk.GLib.g_source_remove(a.timer) }
+    for i in 0..a.roots { ROOTS.at(i).real.free(); ROOTS.clear(i) }
+    for i in 0..PLACES.len() { if PLACES.at(i).on { PLACES.at(i).within.free(); PLACES.clear(i) } }
+    ALL.set(All { file: 0, source: 0, round: a.round + 1, roots: paths.len(), timer: 0, changed: false, pool: a.pool, full: a.full })
+    if paths.len() == 0 { return }
+    let file = gtk.Rt.inotify_init1(0o2000000 | 0o4000) // IN_CLOEXEC | IN_NONBLOCK
+    if file < 0 { host.log("folders are not watched: ${host.linux.system.kit.of_errno(host.linux.system.kit.errno(), "").words}"); return }
+    let source = gtk.GLib.g_unix_fd_add(file, 1, gtk.Fn.i_iiu({ _file, _what, _data => came() }), 0)
+    ALL.edit({ mut s => s.file = file; s.source = source })
+    for i in 0..paths.len() {
+        let real = host.linux.system.kit.took(gtk.Rt.realpath(gtk.z(paths[i]), 0))
+        let own = host.linux.system.files.name_of(real) == ".git"
+        ROOTS.edit(i, { mut r => r = Root { real: host.linux.system.kit.keep_text(real), own, changed: 0 } })
+        if !real.is_empty() { search(i, "") }
+    }
+}
+
+/// What a thread does: a watch for the folder `within` of a root and for all in it. `found`: a `Buffer`'s bytes of what it put
+/// there, each its number, the length of its path and the path.
+@derive(Copy) struct Search { round: u64, file: i32, root: u64, own: bool, real: host.linux.system.kit.Kept, within: host.linux.system.kit.Kept, found: host.linux.system.kit.Kept, full: bool }
+fn search(root: u64, within: str) needs { host.linux.All, std.Unsafe } {
+    if ALL.get().pool == 0 {
+        let pool = gtk.GLib.g_thread_pool_new(gtk.Fn.v_uu({ at, _all => walk(at) }), 0, 1, 0, 0)
+        ALL.edit({ mut a => a.pool = pool })
+    }
+    let (a, r) = (ALL.get(), ROOTS.at(root))
+    // A file of its own, which stays good when `watch` closes the other one.
+    let file = gtk.Rt.fcntl(a.file, 1030, 0) // F_DUPFD_CLOEXEC
+    let s = Search { round: a.round, file, root, own: r.own, real: host.linux.system.kit.keep_text(r.real.text()), within: host.linux.system.kit.keep_text(within), found: host.linux.system.kit.Kept { at: 0, len: 0 }, full: false }
+    let _ = gtk.GLib.g_thread_pool_push(a.pool, host.linux.system.kit.packed(s), 0)
+}
+/// On the thread.
+fn walk(at: u64) needs { host.linux.All, std.Unsafe } {
+    let s = host.linux.system.kit.look<Search>(at)
+    let (real, found, full) = (s.real.text(), std.bytes.Bytes.new(), false)
+    let todo: Vec<str> = [s.within.text()]
+    while todo.len() > 0 && !full {
+        let within = todo.pop() ?? ""
+        let n = gtk.Rt.inotify_add_watch(s.file, gtk.z("$real$within"), HEARS)
+        if n < 0 { full = host.linux.system.kit.errno() == 28; continue } // ENOSPC: no more watches
+        found.push_u32_le(n.to_u32())
+        host.linux.system.kit.put(mut found, within)
+        let e = 0i32
+        for name in host.linux.system.files.names("$real$within", mut e) {
+            let path = "$within/$name"
+            // Git's objects and logs mean nothing here, and are many.
+            if s.own && (path == "/objects" || path == "/logs") || path.ends_with("/.git/objects") || path.ends_with("/.git/logs") { continue }
+            if host.linux.system.files.look("$real$path").kind == host.linux.system.files.FOLDER { todo.push(path) }
+        }
+    }
+    let _ = gtk.Rt.close(s.file)
+    let k = host.linux.system.kit.keep(found.view_of())
+    host.linux.system.kit.change<Search, ()>(at, { mut t => t.found = k; t.full = full })
+    host.linux.system.kit.on_main(gtk.Fn.i_u({ at => walked(at) }), at)
+}
+fn walked(at: u64) -> i32 needs { host.linux.All, std.Unsafe } {
+    let s = host.linux.system.kit.unpacked<Search>(at)
+    let r = host.Reader { at: s.found.at, end: s.found.at + s.found.len }
+    while s.round == ALL.get().round && r.at < r.end {
+        let n = host.linux.plug.int(mut r)
+        let within = host.linux.plug.text(mut r)
+        PLACES.at(n.to_u64()).within.free()
+        let k = host.linux.system.kit.keep_text(within)
+        PLACES.edit(n.to_u64(), { mut p => p = Place { on: true, round: s.round, root: s.root, within: k } })
+    }
+    s.real.free(); s.within.free(); s.found.free()
+    if s.full && !ALL.get().full {
+        ALL.edit({ mut a => a.full = true })
+        host.log("the system has no more watches (fs.inotify.max_user_watches): changes deeper in some folders are not heard")
+    }
+    0
+}
+
+/// `struct inotify_event`: the number, what happened, a cookie, the length of the name, the name.
+fn came() -> i32 needs { host.linux.All, std.Unsafe } {
+    let room = gtk.Rt.malloc(65536)
+    let file = ALL.get().file
+    loop {
+        let n = gtk.Rt.read_at(file, room, 65536)
+        if n <= 0 { break }
+        let (at, end) = (room, room + n.to_u64())
+        while at < end {
+            let (wd, mask, len) = (gtk.read_u32(at), gtk.read_u32(at + 4), gtk.read_u32(at + 12))
+            let name = if len == 0 { "" } else { gtk.c_text(at + 16) }
+            at += 16 + len.to_u64()
+            one(wd, mask, name)
+        }
+    }
+    gtk.Rt.free(room)
+    if ALL.get().changed && ALL.get().timer == 0 {
+        let timer = gtk.GLib.g_timeout_add(SETTLE, gtk.Fn.i_u({ _d => settled() }), 0)
+        ALL.edit({ mut a => a.timer = timer })
+    }
+    1
+}
+fn one(wd: u32, mask: u32, name: str) needs { host.linux.All, std.Unsafe } {
+    let p = if wd == 0xffff_ffff { Place { on: false, round: 0, root: 0, within: host.linux.system.kit.Kept { at: 0, len: 0 } } } else { PLACES.at(wd.to_u64()) }
+    if mask & IN_IGNORED != 0 { if p.on { p.within.free(); PLACES.clear(wd.to_u64()) }; return }
+    // Too many to tell, or of a folder whose name is still on its way from the thread.
+    if mask & IN_Q_OVERFLOW != 0 || !p.on { for i in 0..ALL.get().roots { mark(i, FILES | GIT) }; return }
+    if name.is_empty() { mark(p.root, FILES); return }
+    let within = "${p.within.text()}/$name"
+    let what = means(within, ROOTS.at(p.root).own)
+    if what != 0 { mark(p.root, what) }
+    if mask & IN_ISDIR != 0 && mask & 0x0180 != 0 && what != 0 { search(p.root, within) } // new here
+}
+fn mark(root: u64, what: u32) needs { host.linux.All, std.Unsafe } {
+    ROOTS.edit(root, { mut r => r.changed = r.changed | what })
+    ALL.edit({ mut a => a.changed = true })
+}
+fn settled() -> i32 needs { host.linux.All, std.Unsafe } {
+    ALL.edit({ mut a => a.timer = 0; a.changed = false })
+    let what: Vec<u32> = []
+    for i in 0..ALL.get().roots { what.push(ROOTS.at(i).changed); ROOTS.edit(i, { mut r => r.changed = 0 }) }
+    for i in 0..what.len() { if what[i] != 0 { host.linux.loop.event(host.EV_CHANGE, 0, what[i].to_f32(), i.to_f32(), []) } }
+    0
+}
+/// What a change of `within`, a path in a folder that begins with `/`, means: `FILES`, `GIT` or 0. Git's lock files, logs
+/// and loose objects are nothing, and its index is the files. `own` is for a folder that is Git's own, `.git`.
+fn means(within: str, own: bool) -> u32 {
+    let git = within.find("/.git/") catch { NotFound { .. } => within.len() }
+    if git == within.len() && !own { return if within == "/.git" || within.ends_with("/.git") { GIT } else { FILES } }
+    let from = if own { std.num.min(1, within.len()) } else { git + 6 }
+    let name = within[from..within.len()].clone()
+    if name.ends_with(".lock") || name.starts_with("objects") || name.starts_with("logs") { return 0 }
+    if name == "index" { FILES } else { GIT }
+}
+
+pub fn load() needs { host.linux.All, std.Unsafe } {
+    host.linux.plug.on_source("file.watch", host.linux.plug.Source { start: host.linux.Hooks.source({ slot, move r => start(slot, r) }), gone: host.linux.Hooks.slot({ slot => stop(slot) }) })
+}

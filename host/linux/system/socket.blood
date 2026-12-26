@@ -1,0 +1,222 @@
+/// WebSockets, for `system.socket` (system/socket.blood), with libsoup: ws and wss, a protocol asked for, pings, and messages of up to
+/// 8 MB. What is sent before it opens waits.
+namespace host.linux.system.socket
+
+const ON_OPEN: u32 = 3210
+const ON_TEXT: u32 = 3211
+const ON_DATA: u32 = 3212
+const ON_CLOSED: u32 = 3213
+const ON_LOST: u32 = 3214
+
+const LARGEST: u64 = 8388608
+const PATIENCE: u32 = 30000 // until it is open
+const NORMAL: u32 = 1000
+const AWAY: u32 = 1001
+const NO_CODE: u32 = 1005
+const BROKEN: u32 = 1006
+
+/// One socket. It lives until the last call of libsoup about it came back; `gone`: its view went, `told`: its end was told.
+@derive(Copy) struct Line {
+    slot: u32, key: host.linux.system.kit.Kept, connection: u64, cancel: u64, timer: u32, late: bool, gone: bool, told: bool
+    waiting: host.linux.system.kit.Heap // what was sent before it opened: 1 for bytes, how many, and they
+    closing: bool, code: u32, reason: host.linux.system.kit.Kept, every: u32, patience: u32, words: host.linux.system.kit.Kept
+}
+const LINES: gtk.Table<host.linux.system.kit.Ref> = gtk.table("linux.system.socket.lines")
+fn see(at: u64) -> Line needs { std.Unsafe } { host.linux.system.kit.look<Line>(at) }
+fn edit(at: u64, f: (mut Line) -> ()) needs { std.Unsafe } { host.linux.system.kit.change<Line, ()>(at, { mut l => f(mut l) }) }
+
+fn start(slot: u32, args: host.Reader) needs { host.linux.All, std.Unsafe } {
+    let a = args
+    let (key, said) = (host.linux.plug.text(mut a), host.linux.plug.text(mut a))
+    let headers = host.linux.system.kit.read_pairs(mut a)
+    let _ = host.linux.plug.int(mut a)
+    let every = if a.at < a.end { host.linux.plug.int(mut a) } else { 0 }
+    let patience = if a.at < a.end { host.linux.plug.int(mut a) } else { 0 }
+    let at = host.linux.system.kit.fresh<Line>(LINES)
+    let cancel = gtk.raw(gtk.GLib.g_cancellable_new())
+    edit(at, { mut l => l.slot = slot; l.key = host.linux.system.kit.keep_text(key); l.cancel = cancel; l.every = every; l.patience = if patience == 0 { 10000 } else { patience } })
+    if !host.linux.system.http.there() { never(at, host.linux.system.http.missing()); return }
+    // Asked for as a page is, which is what it begins as.
+    let url = host.linux.system.http.address(said, "ws")
+    if url.is_empty() { url = host.linux.system.http.address(said, "http") } else { url = "http${url[2..url.len()]}" }
+    let (protocols, others): (Vec<str>, Vec<(str, str)>) = ([], [])
+    for (name, value) in headers {
+        if std.text.eq_ignore_ascii_case(name, "Sec-WebSocket-Protocol") { for p in value.split(",") { if !p.trim().is_empty() { protocols.push(p.trim()) } } }
+        else { others.push((name.clone(), value.clone())) }
+    }
+    let m: Option<gtk.Obj> = if url.is_empty() { .None } else { host.linux.system.http.message("GET", url, others[..]) }
+    if m is .None { never(at, host.linux.system.kit.wrong(host.linux.system.kit.FAILED, "not the address of a WebSocket: $said")); return }
+    let list = if protocols.len() > 0 { host.linux.system.kit.list(protocols[..]) } else { 0 }
+    patient(at, PATIENCE)
+    gtk.Soup.soup_session_websocket_connect_async(host.linux.system.http.session(), m, 0, list, 0, gtk.at(cancel), gtk.Fn.v_uuu({ _s, result, at => opened(at, result) }), at)
+    host.linux.system.kit.free_list(list)
+    gtk.GLib.g_object_unref(m)
+}
+/// It cannot even be tried, which is told once the batch that asked for it is done.
+fn never(at: u64, o: host.linux.system.kit.Outcome) needs { host.linux.All, std.Unsafe } {
+    edit(at, { mut l => l.code = o.status.to_u32(); l.words = host.linux.system.kit.keep_text(o.words) })
+    host.linux.system.kit.on_main(gtk.Fn.i_u({ at => { let l = see(at); lost(at, host.linux.system.kit.wrong(l.code.to_i32(), l.words.text())); free(at); 0 } }), at)
+}
+fn opened(at: u64, result: u64) needs { host.linux.All, std.Unsafe } {
+    let e = host.linux.system.kit.listening()
+    let c = gtk.Soup.soup_session_websocket_connect_finish(host.linux.system.http.session(), gtk.at(result), e.at)
+    let o = e.take()
+    let l = see(at)
+    if c is .None { lost(at, if l.late { host.linux.system.kit.wrong(host.linux.system.kit.TIMED_OUT, "the server did not answer in time") } else { o }); free(at); return }
+    edit(at, { mut l => l.connection = gtk.raw(c) })
+    gtk.Soup.soup_websocket_connection_set_max_incoming_payload_size(c, LARGEST)
+    let _ = gtk.connect(c, "message", gtk.Fn.v_uiuu({ _c, kind, b, at => message(at, kind, b) }), at)
+    let _ = gtk.connect(c, "pong", gtk.Fn.v_uuu({ _c, _b, at => sign(at) }), at)
+    let _ = gtk.connect(c, "error", gtk.Fn.v_uuu({ _c, e, at => wrong(at, e) }), at)
+    let _ = gtk.connect(c, "closed", gtk.Fn.v_uu({ _c, at => closed(at) }), at)
+    if l.gone { gtk.Soup.soup_websocket_connection_close(c, AWAY.to_u16(), gtk.z("")); return }
+    if l.every > 0 { gtk.Soup.soup_websocket_connection_set_keepalive_interval(c, seconds(l.every)) }
+    sign(at)
+    host.linux.loop.emit(l.slot, ON_OPEN, 0.0, [])
+    let from: u64 = 0
+    while from + 16 <= l.waiting.len {
+        let (kind, n) = (host.linux.system.kit.word(l.waiting.at + from), host.linux.system.kit.word(l.waiting.at + from + 8))
+        send(c, kind != 0, l.waiting.at + from + 16, n)
+        from += 16 + n
+    }
+    edit(at, { mut l => l.waiting.free() })
+    if see(at).closing { close(at) }
+}
+fn seconds(ms: u32) -> u32 { (ms + 999) / 1000 }
+
+/// The other side is there: from here on it has until the ping after the next one to say so again.
+fn sign(at: u64) needs { host.linux.All, std.Unsafe } { let l = see(at); patient(at, if l.every == 0 { 0 } else { seconds(l.every) * 1000 + l.patience }) }
+fn patient(at: u64, ms: u32) needs { host.linux.All, std.Unsafe } {
+    let old = see(at).timer
+    if old != 0 { let _ = gtk.GLib.g_source_remove(old) }
+    let timer = if ms == 0 { 0 } else { gtk.GLib.g_timeout_add(ms, gtk.Fn.i_u({ at => { silent(at); 0 } }), at) }
+    edit(at, { mut l => l.timer = timer })
+}
+fn silent(at: u64) needs { host.linux.All, std.Unsafe } {
+    edit(at, { mut l => l.timer = 0; l.late = true })
+    let l = see(at)
+    if l.connection == 0 { gtk.GLib.g_cancellable_cancel(gtk.at(l.cancel)); return }
+    lost(at, host.linux.system.kit.wrong(host.linux.system.kit.TIMED_OUT, "the other side does not answer any more"))
+    drop(at)
+}
+
+fn message(at: u64, kind: i32, b: u64) needs { host.linux.All, std.Unsafe } {
+    let l = see(at)
+    if l.gone || l.told { return }
+    sign(at)
+    let n = 0u64
+    let from = gtk.GLib.g_bytes_get_data(gtk.at(b), mut n)
+    let bytes = gtk.copied(from, n)
+    host.linux.loop.emit(l.slot, if kind == 1 { ON_TEXT } else { ON_DATA }, 0.0, bytes[..])
+}
+/// What went wrong; that it closed follows.
+fn wrong(at: u64, e: u64) needs { host.linux.All, std.Unsafe } {
+    let words = host.linux.system.kit.of_error(gtk.GLib.g_error_copy(e)).words
+    see(at).words.free()
+    edit(at, { mut l => l.words = host.linux.system.kit.keep_text(words) })
+}
+fn closed(at: u64) needs { host.linux.All, std.Unsafe } {
+    let l = see(at)
+    let c = gtk.at(l.connection)
+    let (code, reason) = (gtk.Soup.soup_websocket_connection_get_close_code(c).to_u32(), gtk.c_text(gtk.Soup.soup_websocket_connection_get_close_data(c)))
+    if code == 0 || code == BROKEN {
+        // Who closed it needs no answer to know that it is closed.
+        if l.closing { ended(at, NO_CODE, "") } else { let words = l.words.text(); lost(at, host.linux.system.kit.wrong(host.linux.system.kit.FAILED, if words.is_empty() { "the connection ended" } else { words })) }
+    } else { ended(at, code, reason) }
+    free(at)
+}
+fn ended(at: u64, code: u32, reason: str) needs { host.linux.All, std.Unsafe } {
+    let l = see(at)
+    if l.gone || l.told { return }
+    edit(at, { mut l => l.told = true })
+    let b = std.bytes.Bytes.new()
+    b.push_u32_le(code)
+    host.linux.system.kit.put(mut b, reason)
+    host.linux.loop.emit(l.slot, ON_CLOSED, 0.0, b.view_of())
+}
+fn lost(at: u64, o: host.linux.system.kit.Outcome) needs { host.linux.All, std.Unsafe } {
+    let l = see(at)
+    if l.gone || l.told { return }
+    edit(at, { mut l => l.told = true })
+    host.linux.system.kit.emit_lost(l.slot, ON_LOST, o)
+}
+/// Ends it without a word from the other side.
+fn drop(at: u64) needs { host.linux.All, std.Unsafe } {
+    let c = gtk.at(see(at).connection)
+    let _ = gtk.GLib.g_io_stream_close(gtk.Soup.soup_websocket_connection_get_io_stream(c), .None, 0)
+    if gtk.Soup.soup_websocket_connection_get_state(c) == 1 { gtk.Soup.soup_websocket_connection_close(c, AWAY.to_u16(), gtk.z("")) }
+}
+fn free(at: u64) needs { host.linux.All, std.Unsafe } {
+    let l = see(at)
+    if l.timer != 0 { let _ = gtk.GLib.g_source_remove(l.timer) }
+    if l.connection != 0 { let _ = gtk.GLib.g_signal_handlers_disconnect_matched(gtk.at(l.connection), 16, 0, 0, 0, 0, at) } // G_SIGNAL_MATCH_DATA
+    for one in [l.key, l.reason, l.words] { one.free() }
+    gtk.Rt.free(l.waiting.at)
+    gtk.let_go(l.connection); gtk.let_go(l.cancel)
+    host.linux.system.kit.forget(LINES, at)
+}
+fn leave(slot: u32) needs { host.linux.All, std.Unsafe } {
+    for at in host.linux.system.kit.all_of(LINES) {
+        let l = see(at)
+        if l.slot != slot || l.gone { continue }
+        edit(at, { mut l => l.gone = true })
+        if l.connection == 0 { gtk.GLib.g_cancellable_cancel(gtk.at(l.cancel)) }
+        else if gtk.Soup.soup_websocket_connection_get_state(gtk.at(l.connection)) == 1 { patient(at, 0); gtk.Soup.soup_websocket_connection_close(gtk.at(l.connection), AWAY.to_u16(), gtk.z("")) }
+    }
+}
+
+// ---- What the app sends
+
+/// The newest with this name.
+fn named(key: str) -> u64 needs { host.linux.All, std.Unsafe } {
+    let found: u64 = 0
+    for at in host.linux.system.kit.all_of(LINES) { let l = see(at); if !l.gone && !l.told && l.key.text() == key { found = at } }
+    found
+}
+fn send(c: Option<gtk.Obj>, binary: bool, from: u64, n: u64) needs { host.linux.All, std.Unsafe } {
+    let b = gtk.GLib.g_bytes_new_at(from, n)
+    gtk.Soup.soup_websocket_connection_send_message(c, if binary { 2 } else { 1 }, b)
+    gtk.GLib.g_bytes_unref(b)
+}
+fn ask_send(args: host.Reader) needs { host.linux.All, std.Unsafe } {
+    let a = args
+    let at = named(host.linux.plug.text(mut a))
+    let binary = host.linux.plug.flag(mut a)
+    let (from, n) = host.linux.plug.run(mut a)
+    if at == 0 { return }
+    let l = see(at)
+    if l.closing { return }
+    if l.connection != 0 {
+        if gtk.Soup.soup_websocket_connection_get_state(gtk.at(l.connection)) == 1 { send(gtk.at(l.connection), binary, from, n.to_u64()) }
+        return
+    }
+    let head = std.bytes.Bytes.new()
+    head.push_u64_le(if binary { 1 } else { 0 }); head.push_u64_le(n.to_u64())
+    edit(at, { mut l => l.waiting.push(head.view_of()); l.waiting.add(from, n.to_u64()) })
+}
+fn ask_close(args: host.Reader) needs { host.linux.All, std.Unsafe } {
+    let a = args
+    let at = named(host.linux.plug.text(mut a))
+    let (code, reason) = (host.linux.plug.int(mut a), host.linux.plug.text(mut a))
+    if at == 0 || see(at).closing { return }
+    edit(at, { mut l => l.closing = true; l.code = if sayable(code) { code } else { NORMAL }; l.reason = host.linux.system.kit.keep_text(short(reason)) })
+    if see(at).connection != 0 { close(at) }
+}
+/// A code an app may end it with.
+fn sayable(code: u32) -> bool { code == 1000 || code == 1001 || (code >= 3000 && code < 5000) }
+/// What fits beside the code: 123 bytes, whole characters.
+fn short(reason: str) -> str {
+    let o = ""
+    for c in reason.chars() { let one = std.text.from_scalar(c); if o.len() + one.len() > 123 { break }; o.push(one) }
+    o
+}
+fn close(at: u64) needs { host.linux.All, std.Unsafe } {
+    let l = see(at)
+    if gtk.Soup.soup_websocket_connection_get_state(gtk.at(l.connection)) == 1 { gtk.Soup.soup_websocket_connection_close(gtk.at(l.connection), l.code.to_u16(), gtk.z(l.reason.text())) }
+}
+
+pub fn load() needs { host.linux.All, std.Unsafe } {
+    host.linux.plug.on_source("socket", host.linux.plug.Source { start: host.linux.Hooks.source({ slot, move r => start(slot, r) }), gone: host.linux.Hooks.slot({ slot => leave(slot) }) })
+    host.linux.plug.on_call("socket.send", host.linux.Hooks.call({ _request, move r => ask_send(r) }))
+    host.linux.plug.on_call("socket.close", host.linux.Hooks.call({ _request, move r => ask_close(r) }))
+}

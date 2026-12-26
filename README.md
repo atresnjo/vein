@@ -14,7 +14,7 @@ What is alike:
   only the views that differ.
 - Switches, sliders, date pickers, text fields, menus, scrolling and an iPhone's navigation are the system's own.
 - You lay out boxes with flexbox and style them yourself.
-- `bin/vein dev` shows every save in the running app, on the Mac and in the iPhone simulator.
+- `bin/vein dev` shows every save in the running app, on the Mac and in the iPhone simulator; with `--linux` it starts the app anew.
 
 What differs:
 

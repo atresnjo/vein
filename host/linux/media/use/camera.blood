@@ -1,0 +1,292 @@
+/// The camera's picture, photos from it and codes it sees: native/media.blood's `camera`, and `allow.camera`. The desktop's portal asks the user
+/// for it and hands over PipeWire; where there is no such portal GStreamer finds the camera itself. Which camera, where its picture goes and
+/// when a code is new, is of host/win/media/use/camera_rules.blood.
+namespace host.linux.media.use.camera
+
+const REFUSED: str = "the camera is not allowed"
+const OFF: str = "the camera is not on"
+fn cameras() -> host.linux.system.kit.Peer { host.linux.system.kit.Peer { bus: 2, name: "org.freedesktop.portal.Desktop", path: "/org/freedesktop/portal/desktop", face: "org.freedesktop.portal.Camera" } }
+
+/// `serial` is that of the camera that is on, or is waited for: what an earlier one says is not heard. `fd` is PipeWire's, -1 for none.
+/// `mirror`: it looks at who sits before the screen, who expects one.
+@derive(Copy) struct Eye {
+    told: bool, on: bool, front: bool, codes: u32, zoom: f32, fit: u32
+    serial: u32, asks: bool, pipe: u64, out: u64, fd: i32, tick: u32, mirror: bool
+    texture: u64, w: f32, h: f32, memory: host.win.code.kept.Kept<fn(Memory) -> ()>
+}
+/// The photos that were asked for before there was a picture, and the codes in sight.
+struct Memory { waiting: Vec<u32>, seen: host.win.media.use.camera.Seen }
+const MEMORY: std.hot.BoxKey<Memory> = std.hot.box_key<Memory>()
+impl host.win.code.kept.Content for Memory { fn key() -> std.hot.BoxKey<Memory> { MEMORY } }
+
+const EYES: gtk.Table<Eye> = gtk.table("linux.media.camera")
+fn it(slot: u32) -> Eye needs { host.linux.All, std.Unsafe } { EYES.at(slot.to_u64()) }
+fn edit<R>(slot: u32, f: (mut Eye) -> R) -> R needs { host.linux.All, std.Unsafe } { EYES.edit(slot.to_u64(), f) }
+fn ref(slot: u32) -> u64 needs { host.linux.All, std.Unsafe } { slot.to_u64() | (it(slot).serial.to_u64() << 32) }
+fn alive(r: u64) -> Option<u32> needs { host.linux.All, std.Unsafe } {
+    let slot = (r & 0xffff_ffff).to_u32()
+    if it(slot).told && it(slot).serial.to_u64() == r >> 32 { .Some(slot) } else { .None }
+}
+
+fn made(slot: u32) -> Option<gtk.Obj> needs { host.linux.All, std.Unsafe } {
+    let frame = host.linux.media.media.frame(slot)
+    let memory = host.win.code.kept.of(Memory { waiting: [], seen: host.win.media.use.camera.unseen() })
+    edit(slot, { mut e => e.memory = memory; e.zoom = 1.0; e.fd = -1 })
+    host.linux.view.on_draw(slot, host.linux.Hooks.draw({ slot, _view, to, w, h => draw(slot, gtk.raw(to), w, h) }))
+    gtk.at(frame)
+}
+fn set(slot: u32, args: host.Reader) needs { host.linux.All, std.Unsafe } {
+    let r = args
+    let key = host.linux.plug.text(mut r)
+    let (on, front, _torch) = (host.linux.plug.flag(mut r), host.linux.plug.flag(mut r), host.linux.plug.flag(mut r))
+    let (zoom, codes, fit) = (host.win.media.use.camera.zoomed(host.linux.plug.float(mut r)), host.linux.plug.int(mut r), if host.linux.plug.flag(mut r) { 1u32 } else { 0u32 })
+    host.linux.media.media.keep(slot, key, host.linux.media.lib.Do.of({ slot, op, move _a, request => act(slot, op, request) }))
+    host.linux.media.media.cut(slot)
+    let was = it(slot)
+    edit(slot, { mut e => e.told = true; e.on = on; e.front = front; e.codes = codes; e.zoom = zoom; e.fit = fit })
+    if zoom != was.zoom || fit != was.fit { host.linux.node.redraw(slot) }
+    if codes != was.codes { reads(slot) }
+    // While the user is asked nothing is asked again: what is wanted then counts.
+    if !was.told || on != was.on || (on && !was.asks && front != was.front) {
+        end(slot, OFF)
+        if on { begin(slot) }
+    }
+}
+
+// ---- On and off
+
+fn begin(slot: u32) needs { host.linux.All, std.Unsafe } {
+    if !host.linux.media.gst.ready() { broke(slot, host.linux.media.gst.lacks()); return }
+    if !portal() { if host.linux.media.portal.boxed() { broke(slot, "there is no camera") } else { found(slot) }; return }
+    edit(slot, { mut e => e.asks = true })
+    host.linux.media.portal.ask(cameras(), "AccessCamera", "", "", answers(), ref(slot))
+}
+/// Whether the desktop hands out cameras, has one, and GStreamer can take it from PipeWire.
+fn portal() -> bool needs { host.linux.All, std.Unsafe } {
+    if !host.linux.media.gst.has("pipewiresrc") { return false }
+    let v = host.linux.system.kit.property(cameras(), "IsCameraPresent")
+    let there = host.linux.system.kit.number_in(v) != 0
+    host.linux.system.kit.unref(v)
+    there
+}
+fn answers() -> u64 needs { host.linux.All, std.Unsafe } { gtk.Fn.v_uuu({ what, _results, r => said(what.to_u32(), r) }) }
+fn said(what: u32, r: u64) needs { host.linux.All, std.Unsafe } {
+    let .Some(slot) = alive(r) else { return }
+    edit(slot, { mut e => e.asks = false })
+    if what == host.linux.media.portal.NONE && !host.linux.media.portal.boxed() { found(slot); return }
+    if what != host.linux.media.portal.YES { broke(slot, REFUSED); return }
+    let fd = host.linux.media.portal.file(cameras(), "OpenPipeWireRemote", "(@a{sv} {},)")
+    // A desktop that was told to ask each time says yes above and no here.
+    if fd < 0 { if host.linux.media.portal.boxed() { broke(slot, "the camera could not be opened") } else { found(slot) }; return }
+    edit(slot, { mut e => e.fd = fd })
+    let source = host.linux.media.gst.make("pipewiresrc")
+    host.linux.media.gst.put(source, "fd", "$fd")
+    open(slot, source, false) // which one it is, nobody says
+}
+/// The camera that fits best, of those GStreamer finds.
+fn found(slot: u32) needs { host.linux.All, std.Unsafe } {
+    let m = host.linux.media.lib.Gst.gst_device_monitor_new()
+    let _ = host.linux.media.lib.Gst.gst_device_monitor_add_filter(m, gtk.z("Video/Source"), 0)
+    let _ = host.linux.media.lib.Gst.gst_device_monitor_start(m)
+    let all = host.linux.media.lib.Gst.gst_device_monitor_get_devices(m)
+    let (best, most, sits, l) = (0u64, -1i32, host.win.media.use.camera.UNKNOWN, all)
+    while l != 0 {
+        let device = std.ffi.Ptr.from_raw<u64>(l).read()
+        let where_ = place(device)
+        let fits = host.win.media.use.camera.worth(where_, it(slot).front, false)
+        if fits > most { best = device; most = fits; sits = where_ }
+        l = std.ffi.Ptr.from_raw<u64>(l + 8).read()
+    }
+    let source = if best == 0 { 0 } else { host.linux.media.lib.Gst.gst_device_create_element(best, 0) }
+    l = all
+    while l != 0 { host.linux.media.lib.Gst.gst_object_unref(std.ffi.Ptr.from_raw<u64>(l).read()); l = std.ffi.Ptr.from_raw<u64>(l + 8).read() }
+    host.linux.media.lib.C.g_list_free(all)
+    host.linux.media.lib.Gst.gst_device_monitor_stop(m)
+    host.linux.media.lib.Gst.gst_object_unref(m)
+    if source == 0 { broke(slot, "there is no camera"); return }
+    open(slot, source, sits == host.win.media.use.camera.BACK)
+}
+/// Where a camera sits, as far as PipeWire knows.
+fn place(device: u64) -> i32 needs { host.linux.All, std.Unsafe } {
+    let s = host.linux.media.lib.Gst.gst_device_get_properties(device)
+    if s == 0 { return host.win.media.use.camera.UNKNOWN }
+    let is = gtk.c_text(host.linux.media.lib.Gst.gst_structure_get_string(s, gtk.z("api.libcamera.location")))
+    host.linux.media.lib.Gst.gst_structure_free(s)
+    match is { "front" => host.win.media.use.camera.FRONT, "back" => host.win.media.use.camera.BACK, _ => host.win.media.use.camera.UNKNOWN }
+}
+/// What is asked of a camera, the best first: large pictures that move well, but none too large to show.
+fn wishes() -> str {
+    let all = ""
+    for size in ["width=1920,height=1080", "width=1280,height=720"] { for kind in ["video/x-raw", "image/jpeg"] { all = "$all$kind,$size,framerate=[24/1,60/1];" } }
+    "${all}video/x-raw,framerate=[24/1,60/1];image/jpeg;video/x-raw"
+}
+fn open(slot: u32, source: u64, back: bool) needs { host.linux.All, std.Unsafe } {
+    let part = "queue leaky=downstream max-size-buffers=1 ! videoconvert"
+    // Codes are read behind a valve, so that wanting them does not turn the camera off and on.
+    let reader = if host.linux.media.gst.has("zxing") { "zxing try-rotate=true" } else if host.linux.media.gst.has("zbar") { "zbar" } else { "" }
+    let codes = if reader.is_empty() { "" } else { " t. ! valve name=read drop=true ! $part ! $reader ! fakesink sync=false async=false" }
+    let line = "capsfilter name=want ! decodebin ! videoconvert ! tee name=t t. ! $part ! video/x-raw,format=BGRA ! appsink name=out max-buffers=1 drop=true sync=false$codes"
+    let e: u64 = 0
+    let pipe = host.linux.media.lib.Gst.gst_parse_launch(gtk.z(line), mut e)
+    let why = if e != 0 { host.linux.media.media.error_text(e) } else { "" }
+    if pipe == 0 { broke(slot, if why.is_empty() { host.linux.media.gst.lacks() } else { why }); return }
+    let _ = gtk.keep(gtk.at(pipe))
+    let want = host.linux.media.lib.Gst.gst_bin_get_by_name(pipe, gtk.z("want"))
+    let out = host.linux.media.lib.Gst.gst_bin_get_by_name(pipe, gtk.z("out"))
+    host.linux.media.gst.put(want, "caps", wishes())
+    // PipeWire takes its pictures back while they are still read, when the camera begins or changes.
+    if gtk.c_text(gtk.GLib.g_type_name_from_instance(gtk.at(source))) == "GstPipeWireSrc" { host.linux.media.gst.put(source, "always-copy", "true") }
+    let _ = host.linux.media.lib.Gst.gst_bin_add(pipe, source)
+    let _ = host.linux.media.lib.Gst.gst_element_link(source, want)
+    host.linux.media.lib.Gst.gst_object_unref(want)
+    host.linux.media.lib.Gst.gst_object_unref(out) // the pipeline keeps them
+    edit(slot, { mut e => e.pipe = pipe; e.out = out; e.mirror = !back })
+    reads(slot)
+    host.linux.media.gst.watch(pipe, gtk.Fn.i_uuu({ _bus, m, r => heard(r, m); 1 }), ref(slot))
+    let _ = host.linux.media.lib.Gst.gst_element_set_state(pipe, host.linux.media.gst.PLAYING)
+    let tick = host.linux.media.lib.Ui.gtk_widget_add_tick_callback(gtk.raw(host.linux.node.view(slot)), gtk.Fn.i_uuu({ _w, _clock, r => if came(r) { 1 } else { 0 } }), ref(slot), 0)
+    edit(slot, { mut e => e.tick = tick })
+}
+/// Whether codes are read, as is wanted now.
+fn reads(slot: u32) needs { host.linux.All, std.Unsafe } {
+    let e = it(slot)
+    if e.pipe == 0 { return }
+    let valve = host.linux.media.lib.Gst.gst_bin_get_by_name(e.pipe, gtk.z("read"))
+    if valve == 0 { if e.codes != 0 { host.log("no codes from the camera: the package gstreamer1.0-plugins-bad reads them") }; return }
+    host.linux.media.gst.put(valve, "drop", if e.codes == 0 { "true" } else { "false" })
+    host.linux.media.lib.Gst.gst_object_unref(valve)
+}
+/// Turns the camera off, and its light. The photos somebody still waits for hear `why`.
+fn end(slot: u32, why: str) needs { host.linux.All, std.Unsafe } {
+    let e = it(slot)
+    if e.asks { host.linux.media.portal.forget(answers(), ref(slot)) }
+    if e.tick != 0 { host.linux.media.lib.Ui.gtk_widget_remove_tick_callback(gtk.raw(host.linux.node.view(slot)), e.tick) }
+    host.linux.media.gst.close(e.pipe)
+    if e.pipe != 0 && e.fd >= 0 { let _ = host.linux.media.lib.C.close(e.fd) }
+    gtk.let_go(e.texture)
+    edit(slot, { mut e => e.serial += 1; e.asks = false; e.tick = 0; e.pipe = 0; e.out = 0; e.fd = -1; e.texture = 0 })
+    if e.texture != 0 { host.linux.node.redraw(slot) }
+    let late = e.memory.edit({ mut m => let all = m.waiting.clone(); m.waiting = []; m.seen = host.win.media.use.camera.unseen(); all })
+    for request in late { host.linux.media.media.say(request, host.linux.media.media.FAILED, why) }
+}
+fn broke(slot: u32, why: str) needs { host.linux.All, std.Unsafe } {
+    end(slot, why)
+    host.linux.media.media.tell_text(slot, host.linux.media.media.ON_MEDIA_FAIL, 0.0, why)
+}
+fn gone(slot: u32) needs { host.linux.All, std.Unsafe } {
+    end(slot, OFF)
+    host.linux.media.media.lose(slot)
+    host.linux.view.on_draw(slot, 0)
+    let e = it(slot)
+    e.memory.drop()
+    EYES.clear(slot.to_u64())
+    edit(slot, { mut n => n.serial = e.serial })
+}
+
+fn heard(r: u64, m: u64) needs { host.linux.All, std.Unsafe } {
+    let .Some(slot) = alive(r) else { return }
+    let kind = host.linux.media.gst.kind(m)
+    if kind == host.linux.media.gst.ERROR { broke(slot, host.linux.media.gst.error(m)) }
+    else if kind == host.linux.media.gst.EOS { broke(slot, "the camera went away") }
+    else if kind == host.linux.media.gst.ELEMENT {
+        let s = host.linux.media.lib.Gst.gst_message_get_structure(m)
+        if s == 0 || gtk.c_text(host.linux.media.lib.Gst.gst_structure_get_name(s)) != "barcode" { return }
+        let (kind, text) = (gtk.c_text(host.linux.media.lib.Gst.gst_structure_get_string(s, gtk.z("type"))), gtk.c_text(host.linux.media.lib.Gst.gst_structure_get_string(s, gtk.z("symbol"))))
+        let .Some(code) = code_of(kind, text) else { return }
+        if (it(slot).codes >> code.kind.to_u32()) & 1 == 0 { return }
+        let b = std.bytes.Bytes.new()
+        host.linux.media.media.put(mut b, host.win.media.use.camera.CODES[code.kind])
+        host.linux.media.media.put(mut b, code.text)
+        let now = gtk.GLib.g_get_monotonic_time().to_f64() / 1000.0
+        if it(slot).memory.edit({ mut m => m.seen.heard(code.clone(), now) }) { host.linux.media.media.tell(slot, host.linux.media.media.ON_CAMERA_CODE, 0.0, b.view_of()) }
+    }
+}
+/// A code as the readers of GStreamer name it, "QRCode", "EAN-13" or "QR-Code"; none for a kind Vein has none of.
+pub fn code_of(kind: str, text: str) -> Option<host.win.media.use.camera.Code> {
+    let name = kind.lower().replace("-", "").replace("_", "").replace(" ", "").replace("/", "")
+    if text.is_empty() { return .None }
+    // A UPC-A is an EAN-13 that begins with 0.
+    if name == "upca" { return .Some(host.win.media.use.camera.Code { kind: 1, text: if text.len() == 12 { "0$text" } else { text.clone() } }) }
+    let known = match name { "qrcode" => "qr", "itf" => "itf14", "i25" => "itf14", _ => name }
+    for i in 0..host.win.media.use.camera.CODES.len() { if host.win.media.use.camera.CODES[i] == known { return .Some(host.win.media.use.camera.Code { kind: i, text: text.clone() }) } }
+    .None
+}
+
+// ---- The picture
+
+/// Takes the newest picture, with each frame of the desktop.
+fn came(r: u64) -> bool needs { host.linux.All, std.Unsafe } {
+    let .Some(slot) = alive(r) else { return false }
+    let e = it(slot)
+    let (t, w, h) = host.linux.media.gst.texture(host.linux.media.lib.Gst.gst_app_sink_try_pull_sample(e.out, 0))
+    if t == 0 { return true }
+    gtk.let_go(e.texture)
+    edit(slot, { mut e => e.texture = t; e.w = w.to_f32(); e.h = h.to_f32() })
+    host.linux.node.redraw(slot)
+    let late = e.memory.edit({ mut m => let all = m.waiting.clone(); m.waiting = []; all })
+    for request in late { photo(slot, request) }
+    alive(r) is .Some(_)
+}
+fn draw(slot: u32, to: u64, w: f32, h: f32) needs { host.linux.All, std.Unsafe } {
+    let e = it(slot)
+    if e.texture == 0 { return }
+    let at = host.win.media.use.camera.drawn(e.w, e.h, w, h, e.fit, e.zoom, 0, e.mirror)
+    host.linux.draw.api.Gtk.gtk_snapshot_push_clip(to, host.linux.draw.api.Rect { x: at.seen.x, y: at.seen.y, w: at.seen.w, h: at.seen.h })
+    host.linux.draw.api.Gtk.gtk_snapshot_save(to)
+    host.linux.draw.api.Gtk.gtk_snapshot_translate(to, host.linux.draw.api.Pt { x: at.matrix[4], y: at.matrix[5] })
+    host.linux.draw.api.Gtk.gtk_snapshot_scale(to, at.matrix[0], at.matrix[3])
+    host.linux.draw.api.Gtk.gtk_snapshot_append_texture(to, e.texture, host.linux.draw.api.Rect { x: 0.0, y: 0.0, w: e.w, h: e.h })
+    host.linux.draw.api.Gtk.gtk_snapshot_restore(to)
+    host.linux.draw.api.Gtk.gtk_snapshot_pop(to)
+}
+
+// ---- Photos
+
+fn act(slot: u32, op: u32, request: u32) needs { host.linux.All, std.Unsafe } {
+    if op != 11 { host.linux.media.media.done(request); return }
+    let e = it(slot)
+    if e.pipe == 0 && !e.asks { host.linux.media.media.say(request, host.linux.media.media.FAILED, OFF); return }
+    if e.texture == 0 { e.memory.edit({ mut m => m.waiting.push(request) }); return }
+    photo(slot, request)
+}
+/// What of the picture shows with this zoom, as others see it: no mirror.
+fn photo(slot: u32, request: u32) needs { host.linux.All, std.Unsafe } {
+    let e = it(slot)
+    let c = host.win.media.use.camera.clip(e.w.to_u32(), e.h.to_u32(), host.win.media.use.camera.zoomed(e.zoom))
+    let to = host.linux.media.media.file_of("temp:photo-${host.linux.media.media.unique()}.jpg")
+    let _ = host.linux.media.media.make_folder(host.linux.media.media.folder_of(to))
+    let whole = host.linux.media.lib.Ui.gdk_pixbuf_get_from_texture(e.texture)
+    let part = host.linux.media.lib.Ui.gdk_pixbuf_new_subpixbuf(whole, c.x.to_i32(), c.y.to_i32(), c.w.to_i32(), c.h.to_i32())
+    let (keys, values, err) = (host.linux.system.kit.list(["quality"]), host.linux.system.kit.list(["92"]), 0u64)
+    let good = host.linux.media.lib.Ui.gdk_pixbuf_savev(part, gtk.z(to), gtk.z("jpeg"), keys, values, mut err) != 0
+    host.linux.system.kit.free_list(keys)
+    host.linux.system.kit.free_list(values)
+    gtk.let_go(part)
+    gtk.let_go(whole)
+    if !good { host.linux.media.media.say(request, host.linux.media.media.FAILED, "the photo could not be written: ${host.linux.media.media.error_text(err)}"); return }
+    let b = std.bytes.Bytes.new()
+    b.push_u32_le(1)
+    host.linux.media.media.put(mut b, to)
+    host.linux.loop.reply(request, host.linux.media.media.DONE, b.view_of())
+}
+
+// ---- Whether it may be used
+
+/// Without a portal every app may. With one it asks when the camera is used; `args` says whether to ask now.
+fn allowed(request: u32, args: host.Reader) needs { host.linux.All, std.Unsafe } {
+    let r = args
+    let now = host.linux.plug.flag(mut r)
+    if host.linux.media.portal.version(cameras()) == 0 { host.linux.media.media.allowed(request, host.linux.media.media.ALLOW_GRANTED); return }
+    if now { host.linux.media.portal.ask(cameras(), "AccessCamera", "", "", gtk.Fn.v_uuu({ what, _results, request => host.linux.media.media.allowed(request.to_u32(), if what == 0 || what == 3 { host.linux.media.media.ALLOW_GRANTED } else { host.linux.media.media.ALLOW_DENIED }) }), request.to_u64()); return }
+    host.linux.media.media.allowed(request, host.linux.media.media.ALLOW_NOT_ASKED)
+}
+
+pub fn load() needs { host.linux.All, std.Unsafe } {
+    host.linux.plug.on_native("camera", host.linux.plug.Component {
+        made: host.linux.Hooks.made({ slot, move _r => made(slot) })
+        set: host.linux.Hooks.set({ slot, _view, move r => set(slot, r) })
+        gone: host.linux.Hooks.slot({ slot => gone(slot) })
+        size: host.linux.Hooks.size({ move _r, max => host.linux.media.media.pack(max, host.win.media.use.camera.height(max)) })
+    })
+    host.linux.plug.on_call("allow.camera", host.linux.Hooks.call({ request, move r => allowed(request, r) }))
+}

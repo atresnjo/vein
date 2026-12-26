@@ -1,0 +1,150 @@
+/// The app and the computer it runs on: `system.get_about`, links out of the app, the look the app wears, and what a computer has of a
+/// phone's services.
+namespace host.linux.system.device
+
+fn first_line(path: str) -> str needs { host.linux.All, std.Unsafe } {
+    let k = host.linux.system.kit.Kept { at: 0, len: 0 }
+    if host.linux.system.files.read(path, mut k) != 0 { return "" }
+    k.took().split("\n")[0].replace("\0", "").trim()
+}
+/// What its maker calls it: "Framework Laptop 13", "Raspberry Pi 5 Model B".
+fn model() -> str needs { host.linux.All, std.Unsafe } {
+    let (maker, name) = (first_line("/sys/class/dmi/id/sys_vendor"), first_line("/sys/class/dmi/id/product_name"))
+    if name.is_empty() { return first_line("/proc/device-tree/model") }
+    if maker.is_empty() || name.starts_with(maker) { name } else { "$maker $name" }
+}
+/// "Ubuntu 24.04": there is no one Linux to have a version.
+fn system() -> str needs { host.linux.All, std.Unsafe } {
+    let (name, version) = (host.linux.system.kit.took(gtk.GLib.g_get_os_info(gtk.z("NAME"))), host.linux.system.kit.took(gtk.GLib.g_get_os_info(gtk.z("VERSION_ID"))))
+    "${if name.is_empty() { "Linux" } else { name }} $version".trim()
+}
+fn about(request: u32) needs { host.linux.All, std.Unsafe } {
+    let b = std.bytes.Bytes.new()
+    b.push_u32_le(3) // a computer
+    b.push_u32_le(gtk.GLib.g_get_num_processors())
+    // _SC_PHYS_PAGES, _SC_PAGESIZE
+    b.push_u64_le(std.num.max(gtk.Rt.sysconf(85), 0).to_u64() * std.num.max(gtk.Rt.sysconf(30), 0).to_u64())
+    for s in [host.linux.about.value("name"), host.linux.about.value("id"), host.linux.about.value("version"), host.linux.about.value("build"), model(), system(), host.linux.system.files.data(), host.linux.system.files.cache()] { host.linux.system.kit.put(mut b, s) }
+    host.linux.loop.reply(request, 0, b.view_of())
+}
+
+// ---- Out of the app
+
+/// The scheme of an address in small letters, "" when it is none.
+pub fn scheme(url: str) -> str {
+    let cut = url.find(":") ?? 0
+    if cut == 0 { return "" }
+    let s = std.text.ascii_lower_str(url[0..cut].clone())
+    for i in 0..s.len() { let c = s.byte(i); if !((c >= 'a' && c <= 'z') || (i > 0 && ((c >= '0' && c <= '9') || c == '+' || c == '-' || c == '.'))) { return "" } }
+    s
+}
+/// Whether an app may have another one open it: nothing that runs code or points into files.
+pub fn may_open(scheme: str) -> bool {
+    match scheme { "" | "javascript" | "vbscript" | "data" | "blob" | "file" | "about" | "shell" | "search" | "view-source" | "admin" | "smb" | "sftp" | "ftp" | "trash" | "recent" | "computer" | "desktop" | "appstream" | "apt" => false, _ => true }
+}
+pub fn open(request: u32, said: str) needs { host.linux.All, std.Unsafe } {
+    let url = said.trim()
+    let s = scheme(url)
+    if !may_open(s) { host.linux.loop.reply_text(request, host.linux.system.kit.DENIED, "not an address other apps may open"); return }
+    // In a sandbox only the portal knows the apps.
+    if gtk.variable("FLATPAK_ID").is_empty() && host.linux.system.files.look("/.flatpak-info").kind == host.linux.system.files.NONE {
+        let app = gtk.GLib.g_app_info_get_default_for_uri_scheme(gtk.z(s))
+        if app is .None { host.linux.loop.reply_text(request, host.linux.system.kit.NOTHING, "no app opens it"); return }
+        gtk.GLib.g_object_unref(app)
+    }
+    if host.linux.system.kit.scripted() { host.linux.loop.reply(request, host.linux.system.kit.DONE, []); return }
+    let l = gtk.Gtk.gtk_uri_launcher_new(gtk.z(url))
+    gtk.Gtk.gtk_uri_launcher_launch(l, host.linux.window.window(), .None, gtk.Fn.v_uuu({ l, result, request => {
+        let e = host.linux.system.kit.listening()
+        let _ = gtk.Gtk.gtk_uri_launcher_launch_finish(gtk.at(l), gtk.at(result), e.at)
+        host.linux.system.kit.answer(request.to_u32(), e.take())
+    } }), request.to_u64())
+    gtk.GLib.g_object_unref(l)
+}
+
+// ---- The look
+
+const CHOICES: str = "choices"
+fn appear(args: host.Reader) needs { host.linux.All, std.Unsafe } {
+    let a = args
+    let (what, keep) = (std.num.min(host.linux.plug.int(mut a), 2), host.linux.plug.int(mut a))
+    if what == 0 { host.linux.system.settings.unset(CHOICES, "look") } else if keep != 0 { host.linux.system.settings.put(CHOICES, "look", if what == 1 { "light" } else { "dark" }) }
+    host.linux.look.wear(what)
+}
+
+// ---- What a phone has
+
+fn saver() -> host.linux.system.kit.Peer { host.linux.system.kit.Peer { bus: 2, name: "org.freedesktop.ScreenSaver", path: "/org/freedesktop/ScreenSaver", face: "org.freedesktop.ScreenSaver" } }
+fn inhibit() -> host.linux.system.kit.Peer { host.linux.system.kit.Peer { bus: 2, name: "org.freedesktop.portal.Desktop", path: "/org/freedesktop/portal/desktop", face: "org.freedesktop.portal.Inhibit" } }
+const REQUEST: str = "org.freedesktop.portal.Request"
+/// `cookie`: the screen saver's; `path`: the portal's, where there is no such screen saver.
+/// `app`: the app wants it; `videos`: how many play.
+@derive(Copy) struct Awake { on: bool, app: bool, videos: u32, asking: bool, cookie: u32, path: host.linux.system.kit.Kept }
+const AWAKE: gtk.Fixed<Awake> = gtk.fixed("linux.system.device.awake")
+fn awake(on: bool) needs { host.linux.All, std.Unsafe } { AWAKE.edit({ mut a => a.app = on }); wake() }
+/// A video began to play, or stopped: the screen stays on while one does.
+pub fn video(on: bool) needs { host.linux.All, std.Unsafe } { AWAKE.edit({ mut a => a.videos = if on { a.videos + 1 } else { a.videos - 1 } }); wake() }
+fn wake() needs { host.linux.All, std.Unsafe } {
+    AWAKE.edit({ mut a => a.on = a.app || a.videos > 0 })
+    if !AWAKE.get().asking { settle() }
+}
+fn settle() needs { host.linux.All, std.Unsafe } {
+    let a = AWAKE.get()
+    let has = a.cookie != 0 || a.path.at != 0
+    if a.on == has { return }
+    if a.on {
+        AWAKE.edit({ mut a => a.asking = true })
+        let who = host.linux.system.kit.quoted(host.linux.about.value("name"))
+        host.linux.system.kit.call(saver(), "Inhibit", host.linux.system.kit.value("($who, 'It is in use')"), 2000, gtk.Fn.v_uuu({ c, result, _d => saver_said(c, result) }), 0)
+        return
+    }
+    AWAKE.edit({ mut a => a.cookie = 0; a.path = host.linux.system.kit.Kept { at: 0, len: 0 } })
+    if a.cookie != 0 { host.linux.system.kit.call(saver(), "UnInhibit", host.linux.system.kit.value("(uint32 ${a.cookie},)"), 2000, 0, 0) }
+    if a.path.at != 0 {
+        let path = a.path.took()
+        host.linux.system.kit.call(host.linux.system.kit.Peer { bus: 2, name: inhibit().name, path, face: REQUEST }, "Close", .None, 2000, 0, 0)
+    }
+}
+fn saver_said(c: u64, result: u64) needs { host.linux.All, std.Unsafe } {
+    let (r, o) = host.linux.system.kit.called(c, result)
+    let cookie = host.linux.system.kit.number_at(r, 0).to_u32()
+    host.linux.system.kit.unref(r)
+    if !o.ok() || cookie == 0 {
+        host.linux.system.kit.call(inhibit(), "Inhibit", host.linux.system.kit.value("('', uint32 8, {'reason': <'It is in use'>})"), 2000, gtk.Fn.v_uuu({ c, result, _d => portal_said(c, result) }), 0)
+        return
+    }
+    AWAKE.edit({ mut a => a.asking = false; a.cookie = cookie })
+    settle()
+}
+fn portal_said(c: u64, result: u64) needs { host.linux.All, std.Unsafe } {
+    let (r, o) = host.linux.system.kit.called(c, result)
+    let path = host.linux.system.kit.text_at(r, 0)
+    host.linux.system.kit.unref(r)
+    AWAKE.edit({ mut a => a.asking = false })
+    if !o.ok() || path.is_empty() { gtk.log("this desktop does not let an app keep the screen on"); AWAKE.edit({ mut a => a.on = false }); return }
+    let k = host.linux.system.kit.keep_text(path)
+    AWAKE.edit({ mut a => a.path = k })
+    settle()
+}
+
+pub fn load() needs { host.linux.All, std.Unsafe } {
+    let look = host.linux.system.settings.text(CHOICES, "look")
+    host.linux.look.wear(if look == "light" { 1 } else if look == "dark" { 2 } else { 0 })
+    host.linux.plug.on_call("about", host.linux.Hooks.call({ request, move _r => about(request) }))
+    host.linux.plug.on_call("open", host.linux.Hooks.call({ request, move r => { let a = r; open(request, host.linux.plug.text(mut a)) } }))
+    host.linux.plug.on_call("appear", host.linux.Hooks.call({ _request, move r => appear(r) }))
+    host.linux.plug.on_call("mobile.browse", host.linux.Hooks.call({ request, move r => { let a = r; open(request, host.linux.plug.text(mut a)) } }))
+    host.linux.plug.on_call("mobile.awake", host.linux.Hooks.call({ _request, move r => { let a = r; awake(host.linux.plug.flag(mut a)) } }))
+    host.linux.plug.on_call("mobile.settings", host.linux.Hooks.call({ request, move _r => host.linux.loop.reply_text(request, host.linux.system.kit.UNSUPPORTED, "Linux has no page of settings for an app") }))
+    host.linux.plug.on_call("mobile.review", host.linux.Hooks.call({ request, move _r => host.linux.loop.reply_text(request, host.linux.system.kit.UNSUPPORTED, "there is no store to ask for a review") }))
+    // No server sends a computer notices, and nobody turns it.
+    host.linux.plug.on_call("mobile.push", host.linux.Hooks.call({ request, move _r => host.linux.loop.reply_text(request, host.linux.system.kit.UNSUPPORTED, "no server can send notices to a computer with Linux") }))
+    host.linux.plug.on_call("mobile.push_close", host.linux.Hooks.call({ request, move _r => host.linux.loop.reply(request, host.linux.system.kit.UNSUPPORTED, []) }))
+    for name in ["mobile.push_buttons", "mobile.push_show", "mobile.push_show_thread", "mobile.status_bar", "mobile.home_indicator", "mobile.turn"] { host.linux.plug.on_call(name, host.linux.Hooks.call({ _request, move _r => {} })) }
+    host.linux.plug.on_source("mobile.pushed", host.linux.plug.Source { start: host.linux.Hooks.source({ _slot, move _r => {} }), gone: host.linux.Hooks.slot({ _slot => {} }) })
+    // What a computer lacks: nothing ticks in the hand, nobody shows the app inside another one, and there is no Swift.
+    host.linux.plug.on_call("haptic", host.linux.Hooks.call({ _request, move _r => {} }))
+    host.linux.plug.on_call("host", host.linux.Hooks.call({ _request, move _r => {} }))
+    host.linux.plug.on_source("host", host.linux.plug.Source { start: host.linux.Hooks.source({ _slot, move _r => {} }), gone: host.linux.Hooks.slot({ _slot => {} }) })
+    host.linux.plug.on_call("swift", host.linux.Hooks.call({ request, move _r => host.linux.loop.reply_text(request, host.linux.system.kit.UNSUPPORTED, "an app for Linux has no Swift") }))
+}

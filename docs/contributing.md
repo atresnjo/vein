@@ -81,6 +81,7 @@ bin/vein build gallery          # finds what a check does not, such as a missing
 bin/vein build gallery --ios
 bin/vein build gallery --windows   # after a change to host/win, also with --x64
 bin/vein build gallery --android   # after a change to host/android, jvm or what vein/ asks of a host
+bin/vein build gallery --linux     # after a change to host/linux, gtk or what vein/ asks of a host, also with --x64
 bin/vein test                   # logic without a window; tests are in *_tests.blood beside the code, and
                                 # vein.Probe tests an interface there (docs/ui-tests.md)
 bin/vein check                  # the Gallery off the screen, page by page; --ios for the simulator

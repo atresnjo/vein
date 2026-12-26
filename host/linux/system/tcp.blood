@@ -1,0 +1,230 @@
+/// Plain connections, for `system.tcp` (system/tcp.blood), with GIO's sockets. The next bytes are read once the app had the ones
+/// before, so a busy one slows the other side down.
+namespace host.linux.system.tcp
+
+const ON_OPEN: u32 = 6900
+const ON_DATA: u32 = 6901
+const ON_END: u32 = 6902
+const ON_CLOSED: u32 = 6903
+const ON_LOST: u32 = 6904
+
+const MOST: u64 = 32
+const PIECE: u64 = 262144
+const AT_ONCE: u64 = 1048576
+const WAITING: u64 = 4194304
+const PATIENCE: u32 = 30000
+
+/// One connection. `busy` counts the calls that still come back: it is freed when there is none and its view went.
+@derive(Copy) struct Wire {
+    slot: u32, key: host.linux.system.kit.Kept, connection: u64, cancel: u64, timer: u32, late: bool, busy: u32
+    gone: bool, over: bool, open: bool, held: bool, reading: bool // `over`: its end was told
+    ended: bool, ending: bool, shut: bool // the other side is done; the app is; and that was said
+    first: u64, last: u64, waiting: u64, writing: bool
+}
+/// What waits to be sent, and who hears when it was.
+@derive(Copy) struct Item { next: u64, request: u32, bytes: u64, n: u64 }
+const WIRES: gtk.Table<host.linux.system.kit.Ref> = gtk.table("linux.system.tcp.wires")
+fn see(at: u64) -> Wire needs { std.Unsafe } { host.linux.system.kit.look<Wire>(at) }
+fn edit(at: u64, f: (mut Wire) -> ()) needs { std.Unsafe } { host.linux.system.kit.change<Wire, ()>(at, { mut w => f(mut w) }) }
+
+fn start(slot: u32, args: host.Reader) needs { host.linux.All, std.Unsafe } {
+    let a = args
+    let (key, name) = (host.linux.plug.text(mut a), host.linux.plug.text(mut a))
+    let port = host.linux.plug.int(mut a)
+    let open: u64 = 0
+    for one in host.linux.system.kit.all_of(WIRES) { if !see(one).gone { open += 1 } }
+    let at = host.linux.system.kit.fresh<Wire>(WIRES)
+    let cancel = gtk.raw(gtk.GLib.g_cancellable_new())
+    edit(at, { mut w => w.slot = slot; w.key = host.linux.system.kit.keep_text(key); w.cancel = cancel })
+    if open >= MOST { never(at, "an app may have $MOST connections"); return }
+    if name.trim().is_empty() || port == 0 || port > 65535 { never(at, "not an address: $name:$port"); return }
+    let client = gtk.GLib.g_socket_client_new()
+    gtk.GLib.g_socket_client_set_enable_proxy(client, 0)
+    let to = gtk.GLib.g_network_address_new(gtk.z(name.trim()), port.to_u16())
+    let timer = gtk.GLib.g_timeout_add(PATIENCE, gtk.Fn.i_u({ at => { edit(at, { mut w => w.timer = 0; w.late = true }); gtk.GLib.g_cancellable_cancel(gtk.at(see(at).cancel)); 0 } }), at)
+    edit(at, { mut w => w.timer = timer; w.busy += 1 })
+    gtk.GLib.g_socket_client_connect_async(client, to, gtk.at(cancel), gtk.Fn.v_uuu({ client, result, at => opened(at, client, result) }), at)
+    gtk.GLib.g_object_unref(to)
+    gtk.GLib.g_object_unref(client)
+}
+fn never(at: u64, words: str) needs { host.linux.All, std.Unsafe } {
+    let k = host.linux.system.kit.keep_text(words)
+    edit(at, { mut w => w.busy += 1; w.waiting = k.at; w.first = k.len })
+    host.linux.system.kit.on_main(gtk.Fn.i_u({ at => {
+        let w = see(at)
+        let words = host.linux.system.kit.Kept { at: w.waiting, len: w.first }.took()
+        edit(at, { mut w => w.waiting = 0; w.first = 0 })
+        lost(at, host.linux.system.kit.wrong(host.linux.system.kit.FAILED, words)); back(at); 0
+    } }), at)
+}
+/// A call came back. Whether anyone still wants what it says.
+fn back(at: u64) -> bool needs { host.linux.All, std.Unsafe } {
+    edit(at, { mut w => w.busy -= 1 })
+    let w = see(at)
+    if w.gone && w.busy == 0 { free(at); return false }
+    !w.gone && !w.over
+}
+fn opened(at: u64, client: u64, result: u64) needs { host.linux.All, std.Unsafe } {
+    let e = host.linux.system.kit.listening()
+    let c = gtk.GLib.g_socket_client_connect_finish(gtk.at(client), gtk.at(result), e.at)
+    let o = e.take()
+    let w = see(at)
+    if w.timer != 0 { let _ = gtk.GLib.g_source_remove(w.timer) }
+    edit(at, { mut w => w.timer = 0; w.connection = gtk.raw(c); w.open = !(c is .None) })
+    if !back(at) { return }
+    if c is .None { lost(at, if w.late { host.linux.system.kit.wrong(host.linux.system.kit.TIMED_OUT, "nobody answered in time") } else { o }); return }
+    let s = gtk.GLib.g_socket_connection_get_socket(c)
+    gtk.GLib.g_socket_set_keepalive(s, 1)
+    let _ = gtk.GLib.g_socket_set_option(s, 6, 1, 1, 0) // IPPROTO_TCP, TCP_NODELAY: small messages go at once
+    host.linux.loop.emit(w.slot, ON_OPEN, 0.0, [])
+    write(at)
+    read(at)
+}
+
+// ---- What comes
+
+fn read(at: u64) needs { host.linux.All, std.Unsafe } {
+    let w = see(at)
+    if !w.open || w.over || w.gone || w.held || w.reading || w.ended { return }
+    edit(at, { mut w => w.reading = true; w.busy += 1 })
+    gtk.GLib.g_input_stream_read_bytes_async(gtk.GLib.g_io_stream_get_input_stream(gtk.at(w.connection)), PIECE, 200, gtk.at(w.cancel), gtk.Fn.v_uuu({ s, result, at => came(at, s, result) }), at)
+}
+fn came(at: u64, s: u64, result: u64) needs { host.linux.All, std.Unsafe } {
+    let e = host.linux.system.kit.listening()
+    let b = gtk.GLib.g_input_stream_read_bytes_finish(gtk.at(s), gtk.at(result), e.at)
+    let o = e.take()
+    edit(at, { mut w => w.reading = false })
+    let none = b is .None
+    let bytes = host.linux.system.kit.taken(b)
+    if !back(at) { return }
+    let slot = see(at).slot
+    if none { lost(at, o); return }
+    if bytes.len() == 0 {
+        edit(at, { mut w => w.ended = true })
+        host.linux.loop.emit(slot, ON_END, 0.0, [])
+        both(at)
+        return
+    }
+    host.linux.loop.emit(slot, ON_DATA, 0.0, bytes[..])
+    read(at)
+}
+
+// ---- What goes
+
+fn named(key: str) -> u64 needs { host.linux.All, std.Unsafe } {
+    let found: u64 = 0
+    for at in host.linux.system.kit.all_of(WIRES) { let w = see(at); if !w.gone && w.key.text() == key { found = at } }
+    found
+}
+fn ask_send(request: u32, args: host.Reader) needs { host.linux.All, std.Unsafe } {
+    let a = args
+    let at = named(host.linux.plug.text(mut a))
+    let (from, count) = host.linux.plug.run(mut a)
+    let n = count.to_u64()
+    let no: str = if at == 0 || see(at).over { "the connection is closed" }
+        else if see(at).ending { "nothing can be sent after the end" }
+        else if n > AT_ONCE { "more than 1 MB at once" }
+        else if see(at).waiting + n > WAITING { "more than 4 MB wait to be sent" }
+        else { "" }
+    if !no.is_empty() { host.linux.loop.reply_text(request, host.linux.system.kit.FAILED, no); return }
+    let i = host.linux.system.kit.packed(Item { next: 0, request, bytes: gtk.raw(gtk.GLib.g_bytes_new_at(from, n)), n })
+    let last = see(at).last
+    if last != 0 { host.linux.system.kit.change<Item, ()>(last, { mut l => l.next = i }) }
+    edit(at, { mut w => if w.first == 0 { w.first = i }; w.last = i; w.waiting += n })
+    write(at)
+}
+/// Sends the next that waits, or that nothing more comes.
+fn write(at: u64) needs { host.linux.All, std.Unsafe } {
+    let w = see(at)
+    if !w.open || w.writing || w.over || w.gone { return }
+    if w.first == 0 {
+        if w.ending && !w.shut {
+            edit(at, { mut w => w.shut = true })
+            let _ = gtk.GLib.g_socket_shutdown(gtk.GLib.g_socket_connection_get_socket(gtk.at(w.connection)), 0, 1, 0)
+            both(at)
+        }
+        return
+    }
+    let i = host.linux.system.kit.look<Item>(w.first)
+    let n = 0u64
+    let from = gtk.GLib.g_bytes_get_data(gtk.at(i.bytes), mut n)
+    edit(at, { mut w => w.writing = true; w.busy += 1 })
+    gtk.GLib.g_output_stream_write_all_async(gtk.GLib.g_io_stream_get_output_stream(gtk.at(w.connection)), from, n, 0, gtk.at(w.cancel), gtk.Fn.v_uuu({ s, result, at => wrote(at, s, result) }), at)
+}
+fn wrote(at: u64, s: u64, result: u64) needs { host.linux.All, std.Unsafe } {
+    let e = host.linux.system.kit.listening()
+    let n = 0u64
+    let _ = gtk.GLib.g_output_stream_write_all_finish(gtk.at(s), gtk.at(result), mut n, e.at)
+    let o = e.take()
+    let w = see(at)
+    if w.first != 0 {
+        let i = host.linux.system.kit.unpacked<Item>(w.first)
+        gtk.GLib.g_bytes_unref(gtk.at(i.bytes))
+        edit(at, { mut w => w.first = i.next; w.waiting -= i.n; if i.next == 0 { w.last = 0 } })
+        host.linux.loop.reply_text(i.request, if o.ok() { host.linux.system.kit.DONE } else if w.over || w.gone { host.linux.system.kit.CANCELLED } else { o.status }, if w.over || w.gone { "" } else { o.words })
+    }
+    edit(at, { mut w => w.writing = false })
+    if see(at).over || see(at).gone { drop_items(at) }
+    if !back(at) { return }
+    if o.ok() { write(at) } else { lost(at, o) }
+}
+fn drop_items(at: u64) needs { host.linux.All, std.Unsafe } {
+    let w = see(at)
+    if w.writing { return } // the first is being sent; what it was called with has to stay
+    edit(at, { mut w => w.first = 0; w.last = 0; w.waiting = 0 })
+    let i = w.first
+    while i != 0 {
+        let one = host.linux.system.kit.unpacked<Item>(i)
+        gtk.GLib.g_bytes_unref(gtk.at(one.bytes))
+        host.linux.loop.reply(one.request, host.linux.system.kit.CANCELLED, [])
+        i = one.next
+    }
+}
+
+// ---- The end
+
+/// Closed once both sides said all they had.
+fn both(at: u64) needs { host.linux.All, std.Unsafe } { let w = see(at); if w.ended && w.shut && !w.over && !w.gone { closed(at) } }
+fn closed(at: u64) needs { host.linux.All, std.Unsafe } { finish(at); host.linux.loop.emit(see(at).slot, ON_CLOSED, 0.0, []) }
+fn lost(at: u64, o: host.linux.system.kit.Outcome) needs { host.linux.All, std.Unsafe } {
+    let w = see(at)
+    if w.over || w.gone { return }
+    finish(at)
+    host.linux.system.kit.emit_lost(w.slot, ON_LOST, o)
+}
+fn finish(at: u64) needs { host.linux.All, std.Unsafe } {
+    edit(at, { mut w => w.over = true; w.open = false })
+    drop_items(at)
+    gtk.GLib.g_cancellable_cancel(gtk.at(see(at).cancel))
+    let c = see(at).connection
+    if c != 0 { let _ = gtk.GLib.g_io_stream_close(gtk.at(c), .None, 0) }
+}
+fn leave(slot: u32) needs { host.linux.All, std.Unsafe } {
+    for at in host.linux.system.kit.all_of(WIRES) {
+        let w = see(at)
+        if w.slot != slot || w.gone { continue }
+        edit(at, { mut w => w.gone = true })
+        if !w.over { finish(at) }
+        if see(at).busy == 0 { free(at) }
+    }
+}
+fn free(at: u64) needs { host.linux.All, std.Unsafe } {
+    let w = see(at)
+    if w.timer != 0 { let _ = gtk.GLib.g_source_remove(w.timer) }
+    w.key.free()
+    gtk.let_go(w.connection); gtk.let_go(w.cancel)
+    host.linux.system.kit.forget(WIRES, at)
+}
+
+pub fn load() needs { host.linux.All, std.Unsafe } {
+    host.linux.plug.on_source("tcp", host.linux.plug.Source { start: host.linux.Hooks.source({ slot, move r => start(slot, r) }), gone: host.linux.Hooks.slot({ slot => leave(slot) }) })
+    host.linux.plug.on_call("tcp.send", host.linux.Hooks.call({ request, move r => ask_send(request, r) }))
+    host.linux.plug.on_call("tcp.end", host.linux.Hooks.call({ _request, move r => { let a = r; let at = named(host.linux.plug.text(mut a)); if at != 0 { edit(at, { mut w => w.ending = true }); write(at) } } }))
+    host.linux.plug.on_call("tcp.hold", host.linux.Hooks.call({ _request, move r => {
+        let a = r
+        let at = named(host.linux.plug.text(mut a))
+        let held = host.linux.plug.flag(mut a)
+        if at != 0 { edit(at, { mut w => w.held = held }); read(at) }
+    } }))
+    host.linux.plug.on_call("tcp.close", host.linux.Hooks.call({ _request, move r => { let a = r; let at = named(host.linux.plug.text(mut a)); if at != 0 && !see(at).over { closed(at) } } }))
+}

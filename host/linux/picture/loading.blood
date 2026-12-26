@@ -1,0 +1,249 @@
+/// Loading pictures: what is kept in memory, loads that several wait for, and the threads that read and decode. load.blood of
+/// host/win/picture decides what is kept and what its name is, web.blood downloads. All of it is the main thread's, but for `work`.
+namespace host.linux.picture.loading
+
+/// Who waits: `code`, a `Hooks.slot`, is called with `slot` once the load is over, and asks `result` then.
+@derive(Copy) struct Waiter { code: u64, slot: u32 }
+/// `fetching`: it waits for a download.
+struct Job { src: host.win.picture.load.Source, bytes: Vec<u8>, want: host.win.picture.fit.Want, waiting: Vec<Waiter>, fetching: bool, working: bool }
+struct Loads {
+    /// Numbers of pic.blood, which it holds.
+    pics: host.win.picture.load.Shelf<u64>, downloads: host.win.picture.load.Shelf<Vec<u8>>, hashes: host.win.picture.load.Shelf<u64>,
+    jobs: Map<str, Job>,
+    /// The load that is over and who waited for it are told now: its name, its picture and why there is none.
+    over: str, pic: u64, why: str,
+    pool: u64,
+}
+const LOADS_KEY: std.hot.BoxKey<Loads> = std.hot.box_key<Loads>()
+impl host.win.code.kept.Content for Loads { fn key() -> std.hot.BoxKey<Loads> { LOADS_KEY } }
+@derive(Copy) struct Held { loads: host.win.code.kept.Kept<fn(Loads) -> ()> }
+const LOADS: gtk.Fixed<Held> = gtk.fixed("linux.picture.loading")
+fn loads() -> host.win.code.kept.Kept<fn(Loads) -> ()> needs { host.linux.All, std.Unsafe } {
+    let k = LOADS.get().loads
+    if !k.empty() { return k }
+    let memory = host.linux.picture.api.Pixbuf.sysconf(85).to_u64() * host.linux.picture.api.Pixbuf.sysconf(30).to_u64() // _SC_PHYS_PAGES, _SC_PAGESIZE
+    let cores = host.linux.picture.api.Pixbuf.sysconf(84).to_u64() // _SC_NPROCESSORS_ONLN
+    let pool = host.linux.picture.api.Pixbuf.g_thread_pool_new(gtk.Fn.v_uu({ box, _ => work(box) }), 0, host.win.picture.load.workers(cores).to_i32(), 0, 0)
+    let made = host.win.code.kept.of(Loads {
+        pics: host.win.picture.load.Shelf.new(host.win.picture.load.pics_budget(memory)),
+        downloads: host.win.picture.load.Shelf.new(host.win.picture.load.DOWNLOADS_BUDGET),
+        hashes: host.win.picture.load.Shelf.new(host.win.picture.load.HASHES_BUDGET),
+        jobs: Map.new(), over: "", pic: 0, why: "", pool,
+    })
+    LOADS.set(Held { loads: made })
+    made
+}
+
+// ---- Where a picture comes from
+
+/// A source as `put_src` of vein/image.blood wrote it, and the bytes of one of kind 4.
+pub fn read_source(mut r: host.Reader) -> (host.win.picture.load.Source, Vec<u8>) needs { host.linux.All, std.Unsafe } {
+    let kind = r.u32()
+    let bytes: Vec<u8> = []
+    let text = ""
+    if kind == 4 { bytes = host.linux.plug.bytes(mut r) } else { text = host.linux.plug.text(mut r) }
+    if kind == 2 { text = host.linux.picture.files.whole(text) }
+    (host.win.picture.load.Source { kind, text, key: r.u64() }, bytes)
+}
+fn headers(s: host.win.picture.load.Source) -> u32 needs { host.linux.All, std.Unsafe } { if s.kind == 1 { host.linux.picture.web.headers_of(s.text) } else { 0 } }
+fn name(s: host.win.picture.load.Source, w: host.win.picture.fit.Want) -> str needs { host.linux.All, std.Unsafe } { host.win.picture.load.key_of(s, w, headers(s)) }
+/// The bytes of a picture that needs no download, and the pixels a point its file's name says; none and why. From any thread.
+fn local(kind: u32, text: str, bytes: [u8], screen: f32) -> (Option<Vec<u8>>, f32, str) needs { host.linux.All, std.Unsafe } {
+    if kind == 4 { return (.Some(bytes.to_vec()), 1.0, "") }
+    let path = if kind == 3 { host.linux.picture.files.resource(text) } else { text.clone() }
+    let scale = host.win.picture.load.suffix_scale(text)
+    if kind == 3 && scale <= 1.0 {
+        let all = host.win.picture.load.denser(path)
+        let there: Vec<bool> = []
+        for d in all { there.push(host.linux.picture.files.is_there(d.path)) }
+        if host.win.picture.load.densest(all[..], there[..], screen) is .Some(i) { path = all[i].path.clone(); scale = all[i].scale }
+    }
+    let (got, why) = host.linux.picture.files.read(path)
+    (got, scale, why)
+}
+
+// ---- What is there
+
+/// The picture in memory, held for who asks, or 0.
+pub fn cached(s: host.win.picture.load.Source, w: host.win.picture.fit.Want) -> u64 needs { host.linux.All, std.Unsafe } {
+    let key = name(s, w)
+    host.linux.picture.pic.hold(loads().edit({ mut l => l.pics.get(key) ?? 0 }))
+}
+fn keep(key: str, p: u64) needs { host.linux.All, std.Unsafe } {
+    if p == 0 { return }
+    let (held, cost) = (host.linux.picture.pic.hold(p), host.linux.picture.pic.cost(p))
+    let gone = loads().edit({ mut l => l.pics.put(key, held, cost) })
+    for g in gone { host.linux.picture.pic.let_go(g) }
+}
+/// The same, and one that needs no download is read and decoded at once, for a drawing that cannot wait.
+pub fn at_once(s: host.win.picture.load.Source, bytes: [u8], w: host.win.picture.fit.Want) -> u64 needs { host.linux.All, std.Unsafe } {
+    let have = cached(s, w)
+    if have != 0 || s.kind == 0 { return have }
+    let (all, scale): (Option<Vec<u8>>, f32) = if s.kind == 1 { let d = download(s); (loads().edit({ mut l => l.downloads.get(d) }), 1.0f32) } else { let (got, by, _) = local(s.kind, s.text, bytes, w.screen); (got, by) }
+    let .Some(file) = all else { return 0 }
+    let (p, _) = host.linux.picture.decode.decode(file[..], w, scale)
+    let .Some(one) = p else { return 0 }
+    let made = host.linux.picture.pic.made(move one)
+    keep(name(s, w), made)
+    made
+}
+fn download(s: host.win.picture.load.Source) -> str needs { host.linux.All, std.Unsafe } { host.win.picture.load.ident(s, 1.0, headers(s)) }
+
+// ---- Loads
+
+/// Loads a picture off the main thread, together with others who want the same: `code`, a `Hooks.slot`, is called with `slot` once it is
+/// over, and never within this call.
+pub fn get(s: host.win.picture.load.Source, bytes: [u8], w: host.win.picture.fit.Want, code: u64, slot: u32) needs { host.linux.All, std.Unsafe } {
+    let key = name(s, w)
+    let who = Waiter { code, slot }
+    let joined = loads().edit({ mut l =>
+        if l.jobs.remove(key) is .Some(j) { j.waiting.push(who); l.jobs.insert(key.clone(), move j); true } else { false }
+    })
+    if joined { return }
+    let web = s.kind == 1
+    loads().edit({ mut l => l.jobs.insert(key.clone(), Job { src: s.clone(), bytes: bytes.to_vec(), want: w, waiting: [who], fetching: web, working: false }) })
+    if !web { begin(key, .None); return }
+    let d = download(s)
+    if loads().edit({ mut l => l.downloads.get(d) }) is .Some(have) { begin(key, .Some(have)) } else { host.linux.picture.web.fetch(s.text, d) }
+}
+/// Within the call of a waiter: the picture, held for it, or 0 and why; when the load was not of this, 0 and nothing.
+pub fn result(s: host.win.picture.load.Source, w: host.win.picture.fit.Want) -> (u64, str) needs { host.linux.All, std.Unsafe } {
+    let key = name(s, w)
+    let (p, why) = loads().read({ l => if l.over == key { (l.pic, l.why.clone()) } else { (0u64, "") } })
+    (host.linux.picture.pic.hold(p), why)
+}
+/// `slot` waits for nothing any more. What a thread has begun goes on, and is kept.
+pub fn leave(code: u64, slot: u32) needs { host.linux.All, std.Unsafe } {
+    let before = downloading()
+    loads().edit({ mut l =>
+        let rest: Map<str, Job> = Map.new()
+        let keys: Vec<str> = []
+        for k in l.jobs.keys_view() { keys.push(k.clone()) }
+        for k in keys {
+            let .Some(j) = l.jobs.remove(k) else { continue }
+            j.waiting.retain { w => w.code != code || w.slot != slot }
+            if !j.waiting.is_empty() || j.working { rest.insert(k.clone(), move j) }
+        }
+        l.jobs = rest
+    })
+    let after = downloading()
+    // Others may wait for the same download in another size.
+    for d in before { if !named(after, d) && !host.linux.picture.services.waits(d) { host.linux.picture.web.stop(d) } }
+}
+fn named(all: [str], one: str) -> bool { for x in all { if x == one { return true } }; false }
+/// The downloads that a load waits for.
+fn downloading() -> Vec<str> needs { host.linux.All, std.Unsafe } {
+    let all: Vec<host.win.picture.load.Source> = loads().read({ l =>
+        let out: Vec<host.win.picture.load.Source> = []
+        for k in l.jobs.keys_view() { if l.jobs.get_view(k) is .Some(j) { if j.fetching && j.src.kind == 1 { out.push(j.src.clone()) } } }
+        out
+    })
+    let names: Vec<str> = []
+    for s in all { names.push(download(s)) }
+    names
+}
+
+/// What a thread is given, and what comes back of it. `hash`: 1 a ThumbHash, 2 a BlurHash, in `text`.
+struct Work { key: str, kind: u32, text: str, bytes: Vec<u8>, have: bool, want: host.win.picture.fit.Want, hash: u32, pic: u64, why: str }
+const WORK_KEY: std.hot.BoxKey<Work> = std.hot.box_key<Work>()
+impl host.win.code.kept.Content for Work { fn key() -> std.hot.BoxKey<Work> { WORK_KEY } }
+
+fn begin(key: str, have: Option<Vec<u8>>) needs { host.linux.All, std.Unsafe } {
+    let w: Option<Work> = loads().edit({ mut l =>
+        let .Some(j) = l.jobs.remove(key) else { return .None }
+        j.working = true
+        j.fetching = false
+        let given = have.is_some()
+        let w = Work { key: key.clone(), kind: j.src.kind, text: j.src.text.clone(), bytes: if have is .Some(b) { b.clone() } else { j.bytes.clone() }, have: given, want: j.want, hash: 0, pic: 0, why: "" }
+        l.jobs.insert(key.clone(), move j)
+        .Some(w)
+    })
+    if w is .Some(one) { push(move one) }
+}
+fn push(move w: Work) needs { host.linux.All, std.Unsafe } {
+    let pool = loads().read({ l => l.pool })
+    let _ = host.linux.picture.api.Pixbuf.g_thread_pool_push(pool, host.win.code.kept.passed(w).raw(), 0)
+}
+/// On a thread of the pool.
+fn work(box: u64) needs { host.linux.All, std.Unsafe } {
+    let w = host.win.code.kept.at<Work>(box).take()
+    if w.hash != 0 {
+        let px = if w.hash == 1 { host.win.picture.hash.thumb_hash(w.text) } else { host.win.picture.hash.blur_hash(w.text) }
+        if px is .Some(p) {
+            let size = host.win.picture.fit.Size { w: p.w.to_f32(), h: p.h.to_f32() }
+            w.pic = host.linux.picture.pic.made(host.linux.picture.decode.Picture { frames: [host.linux.picture.decode.texture(p.bits[..], p.w, p.h)], starts: [0.0], own: size })
+        }
+    } else {
+        let (all, scale, why): (Option<Vec<u8>>, f32, str) = if w.have { (.Some(w.bytes.clone()), 1.0f32, "") } else { local(w.kind, w.text, w.bytes[..], w.want.screen) }
+        w.why = why
+        if all is .Some(file) {
+            let (p, words) = host.linux.picture.decode.decode(file[..], w.want, scale)
+            w.why = words
+            if p is .Some(one) { w.pic = host.linux.picture.pic.made(move one) }
+        }
+    }
+    w.bytes = []
+    let _ = gtk.GLib.g_idle_add(gtk.Fn.i_u({ box => { worked(box); 0 } }), host.win.code.kept.passed(w).raw())
+}
+fn worked(box: u64) needs { host.linux.All, std.Unsafe } {
+    let w = host.win.code.kept.at<Work>(box).take()
+    if w.hash != 0 {
+        if w.pic != 0 {
+            let gone = loads().edit({ mut l => l.hashes.put(w.key, w.pic, 1) })
+            for g in gone { host.linux.picture.pic.let_go(g) }
+        }
+        let who = loads().edit({ mut l => l.jobs.remove(w.key) })
+        if who is .Some(j) { for one in j.waiting { host.linux.Run.slot(one.code, one.slot) } }
+        return
+    }
+    keep(w.key, w.pic)
+    over(w.key, w.pic, w.why)
+    host.linux.picture.pic.let_go(w.pic)
+}
+/// The end of a load: who waited for it hears of it.
+fn over(key: str, p: u64, why: str) needs { host.linux.All, std.Unsafe } {
+    let .Some(j) = loads().edit({ mut l => l.jobs.remove(key) }) else { return }
+    loads().edit({ mut l => l.over = key.clone(); l.pic = p; l.why = why.clone() })
+    for one in j.waiting { host.linux.Run.slot(one.code, one.slot) }
+    loads().edit({ mut l => l.over = ""; l.pic = 0; l.why = "" })
+}
+/// A download of web.blood is over: `bytes` empty and why when it failed.
+pub fn fetched(d: str, move bytes: Vec<u8>, why: str) needs { host.linux.All, std.Unsafe } {
+    let failed = bytes.is_empty()
+    if !failed { let _ = loads().edit({ mut l => l.downloads.put(d, bytes.clone(), bytes.len()) }) }
+    let keys: Vec<str> = []
+    let all: Vec<(str, host.win.picture.load.Source)> = loads().read({ l =>
+        let out: Vec<(str, host.win.picture.load.Source)> = []
+        for k in l.jobs.keys_view() { if l.jobs.get_view(k) is .Some(j) { if j.fetching && j.src.kind == 1 { out.push((k.clone(), j.src.clone())) } } }
+        out
+    })
+    for (k, s) in all { if download(s) == d { keys.push(k.clone()) } }
+    for k in keys { if failed { over(k, 0, why) } else { begin(k, .Some(bytes.clone())) } }
+    host.linux.picture.services.came(d, bytes[..], why)
+}
+/// The bytes of a download in memory.
+pub fn downloaded(s: host.win.picture.load.Source) -> Option<Vec<u8>> needs { host.linux.All, std.Unsafe } { let d = download(s); loads().edit({ mut l => l.downloads.get(d) }) }
+/// Asks for the bytes of one of the web; services.blood hears that they came, under this name.
+pub fn bring(s: host.win.picture.load.Source) -> str needs { host.linux.All, std.Unsafe } { let d = download(s); host.linux.picture.web.fetch(s.text, d); d }
+/// The bytes of one that needs no download.
+pub fn bytes_of(s: host.win.picture.load.Source, bytes: [u8], screen: f32) -> (Option<Vec<u8>>, f32, str) needs { host.linux.All, std.Unsafe } { local(s.kind, s.text, bytes, screen) }
+
+/// The placeholder of a ThumbHash or a BlurHash, held for who asks; 0 while it is made, and `code` is called once it is.
+pub fn hash(thumb: str, blur: str, code: u64, slot: u32) -> u64 needs { host.linux.All, std.Unsafe } {
+    let key = host.win.picture.load.hash_key(thumb, blur)
+    let have = loads().edit({ mut l => l.hashes.get(key) ?? 0 })
+    if have != 0 || code == 0 { return host.linux.picture.pic.hold(have) }
+    let who = Waiter { code, slot }
+    let new = loads().edit({ mut l =>
+        if l.jobs.remove(key) is .Some(j) { j.waiting.push(who); l.jobs.insert(key.clone(), move j); false }
+        else { l.jobs.insert(key.clone(), Job { src: host.win.picture.load.Source {}, bytes: [], want: host.win.picture.fit.Want {}, waiting: [who], fetching: false, working: true }); true }
+    })
+    if new { push(Work { key, kind: 0, text: if thumb.is_empty() { blur.clone() } else { thumb.clone() }, bytes: [], have: false, want: host.win.picture.fit.Want {}, hash: if thumb.is_empty() { 2 } else { 1 }, pic: 0, why: "" }) }
+    0
+}
+/// Forgets what is kept in memory. What is shown keeps its own.
+pub fn trim() needs { host.linux.All, std.Unsafe } {
+    let (pics, hashes) = loads().edit({ mut l => { let _ = l.downloads.clear(); (l.pics.clear(), l.hashes.clear()) } })
+    for p in pics { host.linux.picture.pic.let_go(p) }
+    for p in hashes { host.linux.picture.pic.let_go(p) }
+}

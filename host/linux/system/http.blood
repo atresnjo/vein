@@ -1,0 +1,555 @@
+/// Requests to a server, for `system.fetch`, `system.fetching` (system/http.blood) and `system.events` (system/socket.blood), with
+/// libsoup: HTTP/1.1 and 2, TLS with the system's certificates, the desktop's proxies, compression, and one jar of cookies. Where a
+/// redirection leads is decided here, so that what a request says of the user stays with the server it was meant for.
+namespace host.linux.system.http
+
+const ON_HEAD: u32 = 3200
+const ON_SENT: u32 = 3201
+const ON_PART: u32 = 3202
+const ON_DONE: u32 = 3203
+const ON_LOST: u32 = 3204
+const ON_OPEN: u32 = 3220
+const ON_EVENT: u32 = 3221
+const ON_BROKE: u32 = 3222
+
+const PIECE: u64 = 65536
+const REDIRECTS: u32 = 20
+const PATIENCE: u32 = 60000
+/// Milliseconds until an event stream is asked for again, until the server says.
+const RETRY: u32 = 3000
+
+const FETCH: u32 = 0
+const FETCHING: u32 = 1
+const EVENTS: u32 = 2
+
+/// A request that runs. It lives until the last call of libsoup about it came back; `slot` and `request` say who hears of it, and
+/// `gone` that nobody does any more.
+@derive(Copy) struct Job {
+    what: u32, request: u32, slot: u32, gone: bool, key: host.linux.system.kit.Kept
+    url: host.linux.system.kit.Kept, verb: host.linux.system.kit.Kept, from: host.linux.system.kit.Kept, into: host.linux.system.kit.Kept
+    headers: host.linux.system.kit.Kept, body: host.linux.system.kit.Kept, patience: u32, follow: bool, hops: u32
+    cancel: u64, message: u64, stream: u64, file: u64 // libsoup's, and what is written into `into`
+    status: u32, head: host.linux.system.kit.Kept // the answer's
+    got: u64, all: u64, body_in: host.linux.system.kit.Heap
+    sent: u64, to_send: u64, timer: u32, telling: u32 // the server's silence, and a tenth of a second between numbers
+    late: bool, broke: host.linux.system.kit.Kept, broke_as: i32 // it took too long; or was stopped with these words
+    // An event stream: what of a line and an event came so far, and what lasts from one request to the next.
+    line: host.linux.system.kit.Heap, data: host.linux.system.kit.Heap, name: host.linux.system.kit.Kept, last: host.linux.system.kit.Kept, retry: u32, begun: bool, returned: bool
+}
+const JOBS: gtk.Table<host.linux.system.kit.Ref> = gtk.table("linux.system.http.jobs")
+@derive(Copy) struct Session { at: u64 }
+const SESSION: gtk.Fixed<Session> = gtk.fixed("linux.system.http.session")
+
+pub fn there() -> bool needs { host.linux.All, std.Unsafe } { gtk.Soup.vein_has_soup() != 0 }
+pub fn missing() -> host.linux.system.kit.Outcome { host.linux.system.kit.wrong(host.linux.system.kit.UNSUPPORTED, "this system has no libsoup 3 (the package libsoup-3.0-0)") }
+
+/// The one of the app, with its cookies, which are kept between runs.
+pub fn session() -> Option<gtk.Obj> needs { host.linux.All, std.Unsafe } {
+    if SESSION.get().at != 0 { return gtk.at(SESSION.get().at) }
+    // Streams stay open for long, and none may keep a fetch from its server.
+    let s = gtk.Soup.soup_session_new_with_options(gtk.z("max-conns"), 128, gtk.z("max-conns-per-host"), 32, gtk.z("accept-language-auto"), 1, 0)
+    let folder = host.linux.system.files.data()
+    let _ = host.linux.system.files.make_folder(folder)
+    let jar = gtk.Soup.soup_cookie_jar_text_new(gtk.z("$folder/cookies.txt"), 0)
+    gtk.Soup.soup_session_add_feature(s, jar)
+    gtk.GLib.g_object_unref(jar)
+    SESSION.set(Session { at: gtk.raw(s) })
+    s
+}
+/// Who asks: the app's name and version, of what may stand in a token.
+pub fn agent() -> str needs { host.linux.All, std.Unsafe } {
+    let (name, version) = (token(host.linux.about.value("name")), token(host.linux.about.value("version")))
+    "${if name.is_empty() { "Vein" } else { name }}/${if version.is_empty() { "1" } else { version }}"
+}
+fn token(s: str) -> str { let o = ""; for c in s.chars() { if fits(c) { std.text.push_scalar(mut o, c) } }; o }
+/// A letter that may stand in a header's name or a verb.
+fn fits(c: u32) -> bool { c > 32 && c < 127 && !"()<>@,;:\\\"/[]?={}".contains(std.text.from_scalar(c)) }
+fn is_token(s: str) -> bool { for c in s.chars() { if !fits(c) { return false } }; !s.is_empty() }
+
+/// The address with what may not stand in one escaped, "" when it is none of the web's; `web` is "http" or "ws".
+pub fn address(url: str, web: str) -> str {
+    let low = std.text.ascii_lower_str(url)
+    if !low.starts_with("$web://") && !low.starts_with("${web}s://") { return "" }
+    let start = (low.find("://") ?? 0) + 3
+    let path = low.find_from("/", start) ?? low.len()
+    let o = std.bytes.Bytes.with_capacity(url.len())
+    let b: [u8] = url
+    for i in 0..b.len() {
+        let c = b[i]
+        if c <= 32 || c == 127 || c == '"' || c == '<' || c == '>' || (c > 127 && i >= path) { o.push_byte('%'); o.push_hex(c.to_u64(), 2, .Upper) } else { o.push_byte(c) }
+    }
+    std.text.from_utf8_lossy(o.view_of())
+}
+
+/// A message with the app's headers, each name once: what would break out of its line is a space, and how long the body is and how
+/// it is sent is libsoup's to say.
+pub fn message(verb: str, url: str, headers: [(str, str)]) -> Option<gtk.Obj> needs { host.linux.All, std.Unsafe } {
+    if !is_token(verb) { return .None }
+    let m = gtk.Soup.soup_message_new(gtk.z(verb), gtk.z(url))
+    if m is .None { return .None }
+    // Not with the session, which would put its own in place of one that the app names.
+    gtk.Soup.soup_message_headers_replace(gtk.Soup.soup_message_get_request_headers(m), gtk.z("User-Agent"), gtk.z(agent()))
+    say(m, headers)
+    m
+}
+fn say(m: Option<gtk.Obj>, headers: [(str, str)]) needs { host.linux.All, std.Unsafe } {
+    let to = gtk.Soup.soup_message_get_request_headers(m)
+    for (name, value) in joined(headers) {
+        if !is_token(name) || same(name, "Content-Length") || same(name, "Transfer-Encoding") { continue }
+        gtk.Soup.soup_message_headers_replace(to, gtk.z(name), gtk.z(value.replace("\r", " ").replace("\n", " ").trim()))
+    }
+}
+fn same(a: str, b: str) -> bool { std.text.eq_ignore_ascii_case(a, b) }
+/// Several of one name become one: cookies with "; ", the others with ", ".
+fn joined(headers: [(str, str)]) -> Vec<(str, str)> {
+    let all: Vec<(str, str)> = []
+    for (name, value) in headers {
+        let found = false
+        for h in mut all { if same(h.0, name) { h.1.push(if same(name, "Cookie") { "; " } else { ", " }); h.1.push(value); found = true; break } }
+        if !found { all.push((name.clone(), value.clone())) }
+    }
+    all
+}
+/// The headers of an answer, each name once.
+fn answered(m: Option<gtk.Obj>) -> Vec<(str, str)> needs { host.linux.All, std.Unsafe } {
+    let iter = gtk.Rt.calloc(4, 8)
+    gtk.Soup.soup_message_headers_iter_init(iter, gtk.Soup.soup_message_get_response_headers(m))
+    let (all, name, value): (Vec<(str, str)>, u64, u64) = ([], 0, 0)
+    while gtk.Soup.soup_message_headers_iter_next(iter, mut name, mut value) != 0 { all.push((gtk.c_text(name), gtk.c_text(value))) }
+    gtk.Rt.free(iter)
+    joined(all[..])
+}
+fn header(all: [(str, str)], name: str) -> str { for h in all { if same(h.0, name) { return h.1.clone() } }; "" }
+
+// ---- Headers, kept
+
+fn keep_pairs(all: [(str, str)]) -> host.linux.system.kit.Kept needs { host.linux.All, std.Unsafe } {
+    let b = std.bytes.Bytes.new()
+    b.push_u32_le(all.len().to_u32())
+    for h in all { host.linux.system.kit.put(mut b, h.0); host.linux.system.kit.put(mut b, h.1) }
+    host.linux.system.kit.keep(b.view_of())
+}
+fn pairs(k: host.linux.system.kit.Kept) -> Vec<(str, str)> needs { host.linux.All, std.Unsafe } { let r = host.Reader { at: k.at, end: k.at + k.len }; host.linux.system.kit.read_pairs(mut r) }
+
+// ---- What Blood asks for
+
+fn zero() -> host.linux.system.kit.Kept { host.linux.system.kit.Kept { at: 0, len: 0 } }
+fn new_job(what: u32) -> u64 needs { host.linux.All, std.Unsafe } {
+    let at = host.linux.system.kit.fresh<Job>(JOBS)
+    edit(at, { mut j => j.what = what; j.follow = true; j.retry = RETRY })
+    at
+}
+fn see(at: u64) -> Job needs { std.Unsafe } { host.linux.system.kit.look<Job>(at) }
+fn edit(at: u64, f: (mut Job) -> ()) needs { std.Unsafe } { host.linux.system.kit.change<Job, ()>(at, { mut j => f(mut j) }) }
+fn all_jobs() -> Vec<u64> needs { host.linux.All, std.Unsafe } { host.linux.system.kit.all_of(JOBS) }
+
+/// The fields of `put_request`.
+fn read(at: u64, mut a: host.Reader) needs { host.linux.All, std.Unsafe } {
+    let url = host.linux.plug.text(mut a)
+    let verb = host.linux.plug.text(mut a)
+    let (from, into) = (host.linux.plug.text(mut a), host.linux.plug.text(mut a))
+    let patience = host.linux.plug.int(mut a)
+    let follow = host.linux.plug.flag(mut a)
+    let headers = host.linux.system.kit.read_pairs(mut a)
+    let body = host.linux.plug.bytes(mut a)
+    let k = keep_pairs(headers[..])
+    if verb.is_empty() { verb = if body.len() > 0 || !from.is_empty() { "POST" } else { "GET" } }
+    edit(at, { mut j =>
+        j.url = host.linux.system.kit.keep_text(url); j.verb = host.linux.system.kit.keep_text(verb); j.from = host.linux.system.kit.keep_text(from); j.into = host.linux.system.kit.keep_text(into)
+        j.patience = if patience == 0 { PATIENCE } else { patience }; j.follow = follow; j.headers = k; j.body = host.linux.system.kit.keep(body[..])
+    })
+}
+fn fetch(request: u32, args: host.Reader) needs { host.linux.All, std.Unsafe } {
+    let a = args
+    let key = host.linux.plug.text(mut a)
+    cancel_key(key)
+    let at = new_job(FETCH)
+    edit(at, { mut j => j.request = request; j.key = host.linux.system.kit.keep_text(key) })
+    read(at, mut a)
+    begin(at)
+}
+fn cancel_key(key: str) needs { host.linux.All, std.Unsafe } {
+    if key.is_empty() { return }
+    for at in all_jobs() { if see(at).what == FETCH && see(at).key.text() == key { break_off(at, host.linux.system.kit.CANCELLED, "") } }
+}
+fn listen(slot: u32, args: host.Reader) needs { host.linux.All, std.Unsafe } {
+    let a = args
+    let at = new_job(FETCHING)
+    edit(at, { mut j => j.slot = slot })
+    read(at, mut a)
+    begin(at)
+}
+fn listen_events(slot: u32, args: host.Reader) needs { host.linux.All, std.Unsafe } {
+    let a = args
+    let at = new_job(EVENTS)
+    let url = host.linux.plug.text(mut a)
+    let k = keep_pairs(host.linux.system.kit.read_pairs(mut a)[..])
+    edit(at, { mut j => j.slot = slot; j.url = host.linux.system.kit.keep_text(url); j.verb = host.linux.system.kit.keep_text("GET"); j.headers = k })
+    begin(at)
+}
+/// Its view went: nothing more is told of it.
+fn leave(slot: u32) needs { host.linux.All, std.Unsafe } {
+    for at in all_jobs() {
+        let j = see(at)
+        if j.what == FETCH || j.slot != slot || j.gone { continue }
+        edit(at, { mut j => j.gone = true })
+        if j.message == 0 { free(at) } else { gtk.GLib.g_cancellable_cancel(gtk.at(j.cancel)) } // one that waits to ask again has nothing that comes back
+    }
+}
+/// Stops it, for these words; what libsoup says then ends it.
+fn break_off(at: u64, why: i32, words: str) needs { host.linux.All, std.Unsafe } {
+    let j = see(at)
+    if j.broke.at != 0 || j.broke_as != 0 { return }
+    edit(at, { mut j => j.broke_as = why; j.broke = host.linux.system.kit.keep_text(words) })
+    gtk.GLib.g_cancellable_cancel(gtk.at(j.cancel))
+}
+
+// ---- On its way
+
+/// Sends it. What cannot be sent ends it once the batch that asked for it is done.
+fn begin(at: u64) needs { host.linux.All, std.Unsafe } {
+    let o = send(at)
+    if o.ok() { return }
+    edit(at, { mut j => j.broke_as = o.status; j.broke = host.linux.system.kit.keep_text(o.words) })
+    host.linux.system.kit.on_main(gtk.Fn.i_u({ at => { over(at, host.linux.system.kit.fine()); 0 } }), at)
+}
+fn send(at: u64) -> host.linux.system.kit.Outcome needs { host.linux.All, std.Unsafe } {
+    let j = see(at)
+    if j.cancel == 0 { let c = gtk.GLib.g_cancellable_new(); edit(at, { mut j => j.cancel = gtk.raw(c) }) }
+    if !there() { return missing() }
+    let said = j.url.text()
+    let url = address(said, "http")
+    let m: Option<gtk.Obj> = if url.is_empty() { .None } else { message(j.verb.text(), url, []) }
+    if m is .None { return host.linux.system.kit.wrong(host.linux.system.kit.FAILED, "not an address of the web: $said") }
+    gtk.Soup.soup_message_set_flags(m, 2) // SOUP_MESSAGE_NO_REDIRECT
+    let from = j.from.text()
+    if !from.is_empty() {
+        let .Some(path) = host.linux.system.files.find(from) else { gtk.GLib.g_object_unref(m); return host.linux.system.files.outside(from) }
+        let (f, e) = (gtk.GLib.g_file_new_for_path(gtk.z(path)), host.linux.system.kit.listening())
+        let body = gtk.GLib.g_file_read(f, .None, e.at)
+        let o = e.take()
+        gtk.GLib.g_object_unref(f)
+        if body is .None { gtk.GLib.g_object_unref(m); return o }
+        let n = host.linux.system.files.look_through(path).size
+        gtk.Soup.soup_message_set_request_body(m, 0, body, n.to_i64())
+        gtk.GLib.g_object_unref(body)
+        edit(at, { mut j => j.to_send = n; j.sent = 0 })
+    } else if j.body.len > 0 {
+        let b = gtk.GLib.g_bytes_new(j.body.bytes(), j.body.len)
+        gtk.Soup.soup_message_set_request_body_from_bytes(m, 0, b)
+        gtk.GLib.g_bytes_unref(b)
+        edit(at, { mut j => j.to_send = j.body.len; j.sent = 0 })
+    }
+    say(m, pairs(j.headers)[..])
+    if j.what == EVENTS {
+        say(m, [("Accept", "text/event-stream"), ("Cache-Control", "no-cache")])
+        if j.last.len > 0 { say(m, [("Last-Event-ID", j.last.text())]) }
+    }
+    let _ = gtk.connect(m, "wrote-body-data", gtk.Fn.v_uku({ _m, n, at => sent(at, n) }), at)
+    edit(at, { mut j => j.message = gtk.raw(m) })
+    sign(at)
+    gtk.Soup.soup_session_send_async(session(), m, 0, gtk.at(see(at).cancel), gtk.Fn.v_uuu({ _s, result, at => heard(result, at) }), at)
+    host.linux.system.kit.fine()
+}
+/// The server gave a sign: its silence is counted anew. An event stream may stay silent.
+fn sign(at: u64) needs { host.linux.All, std.Unsafe } {
+    let j = see(at)
+    if j.timer != 0 { let _ = gtk.GLib.g_source_remove(j.timer) }
+    let timer = if j.what == EVENTS { 0 } else { gtk.GLib.g_timeout_add(j.patience, gtk.Fn.i_u({ at => silent(at) }), at) }
+    edit(at, { mut j => j.timer = timer })
+}
+fn silent(at: u64) -> i32 needs { host.linux.All, std.Unsafe } {
+    edit(at, { mut j => j.timer = 0 })
+    break_off(at, host.linux.system.kit.TIMED_OUT, "the server did not answer in time")
+    0
+}
+fn sent(at: u64, n: u32) needs { host.linux.All, std.Unsafe } {
+    sign(at)
+    edit(at, { mut j => j.sent += n.to_u64() })
+    if see(at).what == FETCHING { soon(at) }
+}
+/// Numbers are told ten times a second.
+fn soon(at: u64) needs { host.linux.All, std.Unsafe } {
+    if see(at).telling != 0 { return }
+    let t = gtk.GLib.g_timeout_add(100, gtk.Fn.i_u({ at => { edit(at, { mut j => j.telling = 0 }); numbers(at); 0 } }), at)
+    edit(at, { mut j => j.telling = t })
+}
+fn numbers(at: u64) needs { host.linux.All, std.Unsafe } {
+    let j = see(at)
+    if j.gone { return }
+    let b = std.bytes.Bytes.new()
+    if j.status == 0 { b.push_u64_le(j.sent); b.push_u64_le(j.to_send); host.linux.loop.emit(j.slot, ON_SENT, 0.0, b.view_of()) }
+    else { b.push_u64_le(j.got); b.push_u64_le(j.all); host.linux.system.kit.put(mut b, []); host.linux.loop.emit(j.slot, ON_PART, 0.0, b.view_of()) }
+}
+fn tell_now(at: u64) needs { host.linux.All, std.Unsafe } {
+    let t = see(at).telling
+    if t == 0 { return }
+    let _ = gtk.GLib.g_source_remove(t)
+    edit(at, { mut j => j.telling = 0 })
+    numbers(at)
+}
+
+/// The head of the answer came, or none.
+fn heard(result: u64, at: u64) needs { host.linux.All, std.Unsafe } {
+    let e = host.linux.system.kit.listening()
+    let stream = gtk.Soup.soup_session_send_finish(session(), gtk.at(result), e.at)
+    let o = e.take()
+    if stream is .None { over(at, o); return }
+    edit(at, { mut j => j.stream = gtk.raw(stream) })
+    sign(at)
+    let j = see(at)
+    let m = gtk.at(j.message)
+    let (status, headers) = (gtk.Soup.soup_message_get_status(m), answered(m))
+    if j.follow && redirected(at, status, header(headers[..], "Location")) { return }
+    if j.what == FETCHING { tell_now(at) } // that all was sent
+    let length = std.num.parse_u64(header(headers[..], "Content-Length")) ?? 0
+    if j.verb.text() == "HEAD" || status == 204 || status == 304 || !header(headers[..], "Content-Encoding").is_empty() { length = 0 }
+    let b = std.bytes.Bytes.new()
+    b.push_u32_le(status)
+    host.linux.system.kit.put(mut b, host.linux.system.kit.took(gtk.GLib.g_uri_to_string(gtk.Soup.soup_message_get_uri(m))))
+    let lines = ""
+    for h in headers { if !lines.is_empty() { lines.push("\n") }; lines.push("${h.0}: ${h.1}") }
+    host.linux.system.kit.put(mut b, lines)
+    edit(at, { mut j => j.status = status; j.all = length; j.head = host.linux.system.kit.keep(b.view_of()) })
+    if j.what == EVENTS {
+        let kind = std.text.ascii_lower_str(header(headers[..], "Content-Type"))
+        if status != 200 || !kind.starts_with("text/event-stream") {
+            edit(at, { mut j => j.retry = 0 })
+            break_off(at, host.linux.system.kit.FAILED, if status != 200 { "the server answered $status" } else { "the server sent no event stream" })
+        } else if !j.gone { host.linux.loop.emit(j.slot, ON_OPEN, 0.0, []) }
+    } else {
+        if j.what == FETCHING && !j.gone { host.linux.system.kit.put(mut b, []); host.linux.loop.emit(j.slot, ON_HEAD, 0.0, b.view_of()) }
+        if j.into.len > 0 && status >= 200 && status < 300 { open_into(at) }
+    }
+    next(at)
+}
+/// Goes on where the answer says, if it does: a secure request is never followed by one that is not, and what was said of the user
+/// goes to the first server alone.
+fn redirected(at: u64, status: u32, location: str) -> bool needs { host.linux.All, std.Unsafe } {
+    if location.is_empty() || !(status == 301 || status == 302 || status == 303 || status == 307 || status == 308) { return false }
+    let j = see(at)
+    let from = gtk.Soup.soup_message_get_uri(gtk.at(j.message))
+    let to = gtk.GLib.g_uri_parse_relative(from, gtk.z(location), 2 | 32 | 16 | 64 | 256, 0) // SOUP_HTTP_URI_FLAGS
+    if to is .None { return false }
+    let (was, now) = (place(from), place(to))
+    let url = host.linux.system.kit.took(gtk.GLib.g_uri_to_string(to))
+    gtk.GLib.g_uri_unref(to)
+    if !(now.starts_with("https:") || now.starts_with("http:") && was.starts_with("http:")) { return false }
+    if j.hops == REDIRECTS { break_off(at, host.linux.system.kit.FAILED, "the server leads round and round"); return false }
+    let (verb, kept): (str, Vec<(str, str)>) = (j.verb.text(), pairs(j.headers))
+    if was != now { kept.retain({ h => !(same(h.0, "Authorization") || same(h.0, "Cookie") || same(h.0, "Proxy-Authorization") || same(h.0, "Host")) }) }
+    let empty = (status == 303 && verb != "HEAD") || ((status == 301 || status == 302) && verb == "POST")
+    if empty { kept.retain({ h => !std.text.ascii_lower_str(h.0).starts_with("content-") }) }
+    let k = keep_pairs(kept[..])
+    j.url.free(); j.headers.free()
+    if empty { j.verb.free(); j.body.free(); j.from.free() }
+    edit(at, { mut j =>
+        j.url = host.linux.system.kit.keep_text(url); j.headers = k; j.hops += 1
+        if empty { j.verb = host.linux.system.kit.keep_text("GET"); j.body = zero(); j.from = zero(); j.to_send = 0 }
+    })
+    drop_answer(at)
+    let o = if see(at).gone { host.linux.system.kit.wrong(host.linux.system.kit.CANCELLED, "") } else { send(at) }
+    if !o.ok() { over(at, o) }
+    true
+}
+/// The scheme, the server and its port.
+fn place(uri: Option<gtk.Obj>) -> str needs { host.linux.All, std.Unsafe } {
+    let (scheme, port) = (gtk.c_text(gtk.GLib.g_uri_get_scheme(uri)), gtk.GLib.g_uri_get_port(uri))
+    let at: i32 = if port > 0 { port } else if scheme == "https" { 443 } else { 80 }
+    "$scheme:${std.text.ascii_lower_str(gtk.c_text(gtk.GLib.g_uri_get_host(uri)))}:$at"
+}
+fn drop_answer(at: u64) needs { host.linux.All, std.Unsafe } {
+    let j = see(at)
+    if j.stream != 0 { let _ = gtk.GLib.g_input_stream_close(gtk.at(j.stream), .None, 0); gtk.let_go(j.stream) }
+    gtk.let_go(j.message)
+    edit(at, { mut j => j.stream = 0; j.message = 0 })
+}
+
+// ---- The body
+
+/// The file is beside the one it takes the place of until it is whole.
+fn open_into(at: u64) needs { host.linux.All, std.Unsafe } {
+    let into = see(at).into.text()
+    let .Some(path) = host.linux.system.files.find(into) else { let o = host.linux.system.files.outside(into); break_off(at, o.status, o.words); return }
+    let made = host.linux.system.files.make_folder(host.linux.system.files.folder_of(path))
+    if made != 0 { let o = host.linux.system.kit.of_errno(made, path); break_off(at, o.status, o.words); return }
+    let (f, e) = (gtk.GLib.g_file_new_for_path(gtk.z(path)), host.linux.system.kit.listening())
+    let file = gtk.GLib.g_file_replace(f, 0, 0, 0, .None, e.at)
+    let o = e.take()
+    gtk.GLib.g_object_unref(f)
+    if file is .None { break_off(at, o.status, o.words); return }
+    edit(at, { mut j => j.file = gtk.raw(file) })
+}
+/// Reads on. The app had what came before, so a busy one slows the server down.
+fn next(at: u64) needs { host.linux.All, std.Unsafe } {
+    let j = see(at)
+    gtk.GLib.g_input_stream_read_bytes_async(gtk.at(j.stream), PIECE, 100, gtk.at(j.cancel), gtk.Fn.v_uuu({ s, result, at => came(s, result, at) }), at)
+}
+fn came(s: u64, result: u64, at: u64) needs { host.linux.All, std.Unsafe } {
+    let e = host.linux.system.kit.listening()
+    let b = gtk.GLib.g_input_stream_read_bytes_finish(gtk.at(s), gtk.at(result), e.at)
+    let o = e.take()
+    if b is .None { over(at, o); return }
+    let n = gtk.GLib.g_bytes_get_size(b)
+    if n == 0 { gtk.GLib.g_bytes_unref(b); ended(at); return }
+    sign(at)
+    edit(at, { mut j => j.got += n })
+    let j = see(at)
+    if j.gone { gtk.GLib.g_bytes_unref(b); over(at, host.linux.system.kit.wrong(host.linux.system.kit.CANCELLED, "")); return }
+    if j.file != 0 {
+        if j.what == FETCHING { soon(at) }
+        gtk.GLib.g_output_stream_write_bytes_async(gtk.at(j.file), b, 0, gtk.at(j.cancel), gtk.Fn.v_uuu({ f, result, at => wrote(f, result, at) }), at)
+        edit(at, { mut j => j.body_in.at = gtk.raw(b); j.body_in.len = 0 })
+        return
+    }
+    let bytes = host.linux.system.kit.taken(b)
+    match j.what {
+        FETCH => edit(at, { mut j => j.body_in.push(bytes[..]) }),
+        FETCHING => {
+            let o = std.bytes.Bytes.new()
+            o.push_u64_le(j.got); o.push_u64_le(j.all)
+            host.linux.system.kit.put(mut o, bytes[..])
+            host.linux.loop.emit(j.slot, ON_PART, 0.0, o.view_of())
+        }
+        _ => events(at, bytes[..]),
+    }
+    next(at)
+}
+/// So much of a piece is in the file: `body_in` has the piece while it is written, and how much of it is.
+fn wrote(f: u64, result: u64, at: u64) needs { host.linux.All, std.Unsafe } {
+    let e = host.linux.system.kit.listening()
+    let n = gtk.GLib.g_output_stream_write_bytes_finish(gtk.at(f), gtk.at(result), e.at)
+    let o = e.take()
+    let piece = gtk.at(see(at).body_in.at)
+    let all = gtk.GLib.g_bytes_get_size(piece)
+    let done = see(at).body_in.len + std.num.max(n, 0).to_u64()
+    if n < 0 || done >= all { gtk.GLib.g_bytes_unref(piece); edit(at, { mut j => j.body_in = host.linux.system.kit.Heap { at: 0, len: 0, cap: 0 } }) }
+    if n < 0 { over(at, o); return }
+    if done >= all { next(at); return }
+    let rest = gtk.GLib.g_bytes_new_from_bytes(piece, done, all - done)
+    gtk.GLib.g_bytes_unref(piece)
+    edit(at, { mut j => j.body_in.at = gtk.raw(rest); j.body_in.len = 0 })
+    gtk.GLib.g_output_stream_write_bytes_async(gtk.at(f), rest, 0, gtk.at(see(at).cancel), gtk.Fn.v_uuu({ f, result, at => goes_on(f, result, at) }), at)
+}
+/// A closure may not call the function it stands in.
+fn goes_on(f: u64, result: u64, at: u64) needs { host.linux.All, std.Unsafe } { wrote(f, result, at) }
+/// All of the body is here.
+fn ended(at: u64) needs { host.linux.All, std.Unsafe } {
+    let j = see(at)
+    if j.file == 0 { over(at, if j.what == EVENTS { host.linux.system.kit.wrong(host.linux.system.kit.FAILED, "the server ended the stream") } else { host.linux.system.kit.fine() }); return }
+    gtk.GLib.g_output_stream_close_async(gtk.at(j.file), 0, gtk.at(j.cancel), gtk.Fn.v_uuu({ f, result, at => shut(f, result, at) }), at)
+}
+fn shut(f: u64, result: u64, at: u64) needs { host.linux.All, std.Unsafe } {
+    let e = host.linux.system.kit.listening()
+    let _ = gtk.GLib.g_output_stream_close_finish(gtk.at(f), gtk.at(result), e.at)
+    let o = e.take()
+    gtk.let_go(see(at).file)
+    edit(at, { mut j => j.file = 0 })
+    over(at, o)
+}
+
+/// It ended: well, or as `o` says, or as it was stopped.
+fn over(at: u64, how: host.linux.system.kit.Outcome) needs { host.linux.All, std.Unsafe } {
+    let j = see(at)
+    let o = if j.broke_as != 0 { host.linux.system.kit.wrong(j.broke_as, j.broke.text()) } else { host.linux.system.kit.wrong(how.status, how.words) }
+    if j.file != 0 {
+        // Closed after it was cancelled, the file it was to replace stays.
+        gtk.GLib.g_cancellable_cancel(gtk.at(j.cancel))
+        let _ = gtk.GLib.g_output_stream_close(gtk.at(j.file), gtk.at(j.cancel), 0)
+        gtk.let_go(j.file)
+        edit(at, { mut j => j.file = 0 })
+    }
+    if j.what == EVENTS && !j.gone { again(at, o); return }
+    if !j.gone && j.what == FETCHING { tell_now(at) }
+    let body = j.body_in.bytes()
+    let head = j.head.bytes()
+    free(at)
+    if j.gone { return }
+    if j.what == FETCHING { if o.ok() { host.linux.loop.emit(j.slot, ON_DONE, 0.0, []) } else { host.linux.system.kit.emit_lost(j.slot, ON_LOST, o) }; return }
+    if !o.ok() { host.linux.system.kit.answer(j.request, o); return }
+    let b = std.bytes.Bytes.with_capacity(head.len() + body.len() + 8)
+    b.push_bytes(head[..])
+    host.linux.system.kit.put(mut b, body[..])
+    host.linux.loop.reply(j.request, 0, b.view_of())
+}
+fn free(at: u64) needs { host.linux.All, std.Unsafe } {
+    drop_answer(at)
+    let j = see(at)
+    for one in [j.timer, j.telling] { if one != 0 { let _ = gtk.GLib.g_source_remove(one) } }
+    for one in [j.key, j.url, j.verb, j.from, j.into, j.headers, j.body, j.head, j.broke, j.name, j.last] { one.free() }
+    for one in [j.body_in, j.line, j.data] { gtk.Rt.free(one.at) }
+    gtk.let_go(j.cancel)
+    host.linux.system.kit.forget(JOBS, at)
+}
+
+// ---- An event stream
+
+/// Asks for it again after a while, or not when the server said something else.
+fn again(at: u64, o: host.linux.system.kit.Outcome) needs { host.linux.All, std.Unsafe } {
+    let j = see(at)
+    // What is no address, or cannot be asked for here, does not come back.
+    let retry = if o.status == host.linux.system.kit.UNSUPPORTED || (j.message == 0 && j.hops == 0) { 0 } else { j.retry }
+    let b = std.bytes.Bytes.new()
+    b.push_u32_le(o.status.to_u32()); b.push_u32_le(retry)
+    host.linux.system.kit.put(mut b, o.words)
+    drop_answer(at)
+    j.broke.free(); j.head.free(); j.name.free()
+    gtk.let_go(j.cancel)
+    edit(at, { mut j => j.broke = zero(); j.broke_as = 0; j.head = zero(); j.name = zero(); j.cancel = 0; j.status = 0; j.line.len = 0; j.data.len = 0; j.begun = false; j.returned = false; j.hops = 0 })
+    if retry == 0 { edit(at, { mut j => j.gone = true }); free(at) }
+    else { let timer = gtk.GLib.g_timeout_add(retry, gtk.Fn.i_u({ at => { edit(at, { mut j => j.timer = 0 }); begin(at); 0 } }), at); edit(at, { mut j => j.timer = timer }) }
+    host.linux.loop.emit(j.slot, ON_BROKE, 0.0, b.view_of())
+}
+/// Reads what came. A line ends with "\r", "\n" or both, and an event with an empty one.
+fn events(at: u64, b: [u8]) needs { host.linux.All, std.Unsafe } {
+    let from: u64 = 0
+    for i in 0..b.len() {
+        if b[i] != '\r' && b[i] != '\n' { continue }
+        let half = see(at).returned && i == from && b[i] == '\n' && see(at).line.len == 0 // the second half of "\r\n"
+        if !half {
+            edit(at, { mut j => j.line.push(b[from..i]) })
+            let line = see(at).line.bytes()
+            edit(at, { mut j => j.line.len = 0 })
+            line_read(at, line[..])
+        }
+        edit(at, { mut j => j.returned = b[i] == '\r' })
+        from = i + 1
+    }
+    if from < b.len() { edit(at, { mut j => j.returned = false; j.line.push(b[from..b.len()]) }) }
+}
+fn line_read(at: u64, said: [u8]) needs { host.linux.All, std.Unsafe } {
+    let from: u64 = if !see(at).begun && said.len() >= 3 && said[0] == 0xef && said[1] == 0xbb && said[2] == 0xbf { 3 } else { 0 }
+    edit(at, { mut j => j.begun = true })
+    let line = said[from..said.len()]
+    if line.len() == 0 { event(at); return }
+    let colon = std.bytes.find_byte(line, 0, line.len(), ':')
+    let value = std.num.min(colon + 1, line.len())
+    if value < line.len() && line[value] == ' ' { value += 1 }
+    let v = line[value..line.len()]
+    let j = see(at)
+    match std.text.from_utf8_lossy(line[0..colon]) {
+        "data" => edit(at, { mut j => j.data.push(v); j.data.push(b"\n") }),
+        "event" => { j.name.free(); edit(at, { mut j => j.name = host.linux.system.kit.keep(v) }) }
+        "id" => { if std.bytes.find_byte(v, 0, v.len(), 0) == v.len() { j.last.free(); edit(at, { mut j => j.last = host.linux.system.kit.keep(v) }) } }
+        "retry" => { let ms = std.num.parse_u64(std.text.from_utf8_lossy(v)) ?? 0; if ms > 0 { edit(at, { mut j => j.retry = std.num.min(ms, 86400000).to_u32() }) } }
+        _ => {}
+    }
+}
+fn event(at: u64) needs { host.linux.All, std.Unsafe } {
+    let j = see(at)
+    edit(at, { mut j => j.data.len = 0; j.name = zero() })
+    let name = j.name.took()
+    if j.data.len == 0 || j.gone { return }
+    let b = std.bytes.Bytes.new()
+    host.linux.system.kit.put(mut b, if name.is_empty() { "message" } else { name })
+    host.linux.system.kit.put(mut b, j.last.bytes()[..])
+    host.linux.system.kit.put(mut b, gtk.copied(j.data.at, j.data.len - 1)[..])
+    host.linux.loop.emit(j.slot, ON_EVENT, 0.0, b.view_of())
+}
+
+pub fn load() needs { host.linux.All, std.Unsafe } {
+    host.linux.plug.on_call("http", host.linux.Hooks.call({ request, move r => fetch(request, r) }))
+    host.linux.plug.on_call("http.cancel", host.linux.Hooks.call({ _request, move r => { let a = r; cancel_key(host.linux.plug.text(mut a)) } }))
+    host.linux.plug.on_source("http", host.linux.plug.Source { start: host.linux.Hooks.source({ slot, move r => listen(slot, r) }), gone: host.linux.Hooks.slot({ slot => leave(slot) }) })
+    host.linux.plug.on_source("events", host.linux.plug.Source { start: host.linux.Hooks.source({ slot, move r => listen_events(slot, r) }), gone: host.linux.Hooks.slot({ slot => leave(slot) }) })
+}

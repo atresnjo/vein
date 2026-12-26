@@ -1,0 +1,273 @@
+/// Where an app lives that its user installed from the .tar.gz (tools/linux/install.sh), and how one version of it follows another:
+///
+///     PACKAGE-app/1.2.0/       a version, as the archive has it: app, share, licenses, install, name
+///     PACKAGE-app/current      a link to the version that is started
+///     PACKAGE-app/next         a link to a newer one, whole and on the disk: the next start tries it
+///     PACKAGE-app/trial        the same link while it is tried
+///     PACKAGE-app/refused      the archives whose version did not start here
+///     PACKAGE-app/entries      the version whose entries the menus have
+///
+/// `current` changes by one renaming, and only to a version that did start: whenever the computer dies, there is one that works.
+/// The old version sees `next` as it starts. It leaves a watcher behind, which is the old program too, and becomes the new one. That
+/// one says that it runs, and the watcher makes it the current one; when it ends before, or is silent for a minute, the watcher
+/// becomes the old version again. A trial that the computer did not survive is not repeated.
+namespace host.linux.update.home
+
+const WATCH: str = "VEIN_UPDATE_WATCH"
+const TRIAL: str = "VEIN_UPDATE_TRIAL"
+const BACK: str = "VEIN_UPDATE_BACK"
+/// How long a new version may take until it runs, and how long it runs until that counts, in milliseconds.
+const PATIENCE: i32 = 60000
+const RUNS: u32 = 2000
+
+const LOCK_SHARED: i32 = 1
+const LOCK_ALONE: i32 = 2
+const LOCK_NOW: i32 = 4
+const CLOEXEC: i32 = 0o2000000
+
+/// `argv`: the program's own. `line`: to the watcher of this trial, 0 for none. `back`: the version that did not start before this one
+/// did again. `alone`: no other copy ran as this one started. `again`: to be started anew once it ended.
+@derive(Copy) struct Home { argv: u64, line: i32, back: host.linux.system.kit.Kept, alone: bool, again: bool, ran: bool }
+const HOME: gtk.Fixed<Home> = gtk.fixed("linux.update.home")
+
+/// The folder of all versions, and the name in it of the one that runs.
+pub struct Place { pub base: str, pub version: str }
+/// None for an app of a package, or one that was only unpacked or built.
+pub fn place() -> Option<Place> needs { host.linux.All, std.Unsafe } {
+    let at = host.linux.about.folder()
+    if !at.ends_with("/app") { return .None }
+    let own = at[0..at.len() - 4].clone()
+    let base = host.linux.system.files.folder_of(own)
+    if host.linux.system.files.look("$own/install").kind != host.linux.system.files.FILE || link(base, "current").is_empty() { return .None }
+    .Some(Place { base, version: host.linux.system.files.name_of(own) })
+}
+/// The version a link of `base` names, "" for none.
+pub fn link(base: str, name: str) -> str needs { host.linux.All, std.Unsafe } {
+    let to = host.linux.system.kit.took(gtk.GLib.g_file_read_link(gtk.z("$base/$name"), 0))
+    if to.contains("/") || to.starts_with(".") { "" } else { to }
+}
+/// Makes `base/name` lead to `version`, in one step.
+pub fn lead(base: str, name: str, version: str) -> i32 needs { host.linux.All, std.Unsafe } {
+    let new = host.linux.system.files.beside("$base/$name")
+    if gtk.Rt.symlink(gtk.z(version), gtk.z(new)) != 0 { return host.linux.system.kit.errno() }
+    let e = host.linux.system.files.rename(new, "$base/$name")
+    if e != 0 { let _ = gtk.Rt.unlink(gtk.z(new)); return e }
+    settle(base)
+}
+/// What was renamed in a folder is on the disk.
+pub fn settle(folder: str) -> i32 needs { host.linux.All, std.Unsafe } {
+    let f = gtk.Rt.open(gtk.z(folder), CLOEXEC, 0)
+    if f < 0 { return host.linux.system.kit.errno() }
+    let e = if gtk.Rt.fsync(f) == 0 { 0 } else { host.linux.system.kit.errno() }
+    let _ = gtk.Rt.close(f)
+    if e == 22 { 0 } else { e } // EINVAL: a file system that has no such thing
+}
+pub fn program_in(base: str, version: str) -> str needs { host.linux.All, std.Unsafe } { "$base/$version/app/${text("$base/$version/name")}" }
+pub fn sum_of(base: str, version: str) -> str needs { host.linux.All, std.Unsafe } { text("$base/$version/sum") }
+/// A small file, without the line's end; "" when it is not there.
+pub fn text(path: str) -> str needs { host.linux.All, std.Unsafe } {
+    let k = host.linux.system.kit.Kept { at: 0, len: 0 }
+    if host.linux.system.files.read(path, mut k) != 0 { return "" }
+    k.took().trim().clone()
+}
+/// Whether the archive of this SHA-256 has a version that did not start here.
+pub fn refused(base: str, sum: str) -> bool needs { host.linux.All, std.Unsafe } {
+    let back = HOME.get().back.text() // not written down yet
+    if !back.is_empty() && sum_of(base, back) == sum { return true }
+    for line in text("$base/refused").split("\n") { if line == sum { return true } }
+    false
+}
+
+// ---- As the program begins
+
+/// Before anything else of the desktop. It may not come back: the watcher ends in here, and a newer version takes the place of this one.
+pub fn begin(argv: u64) needs { host.linux.All, std.Unsafe } {
+    host.linux.system.app.after()
+    let (watch, trial, back) = (gtk.variable(WATCH), gtk.variable(TRIAL), gtk.variable(BACK))
+    for name in [WATCH, TRIAL, BACK] { let _ = gtk.Rt.unsetenv(gtk.z(name)) }
+    let line = number(trial)
+    HOME.set(Home { argv, line, back: host.linux.system.kit.keep_text(back), alone: false, again: false, ran: false })
+    if line != 0 { let _ = gtk.Rt.fcntl(line, 2, 1) } // F_SETFD, FD_CLOEXEC: what this one starts is not it
+    let .Some(p) = place() else { return }
+    if !watch.is_empty() { watched(p, watch, argv); return }
+    let alone = hold("${p.base}/${p.version}")
+    HOME.edit({ mut h => h.alone = alone })
+    let _ = gtk.GLib.g_timeout_add(100, gtk.Fn.i_u({ _data => look() }), 0)
+    if line != 0 || !alone { return }
+    let was = link(p.base, "trial")
+    if !was.is_empty() && !held("${p.base}/$was") {
+        host.log("version $was was being tried when the computer or the app was stopped; it is not tried again")
+        let _ = gtk.Rt.unlink(gtk.z("${p.base}/trial"))
+    }
+    let next = link(p.base, "next")
+    // Without a desktop no version starts.
+    if next.is_empty() || gtk.variable("WAYLAND_DISPLAY").is_empty() && gtk.variable("DISPLAY").is_empty() { return }
+    if gtk.Rt.access(gtk.z(program_in(p.base, next)), 1) != 0 { let _ = gtk.Rt.unlink(gtk.z("${p.base}/next")); return }
+    become(p, next, argv)
+}
+fn number(s: str) -> i32 { (std.num.parse_i64(s) ?? 0).to_i32() }
+
+/// A copy holds the folder of its version for as long as it runs, together with others. True when it is the only one.
+fn hold(folder: str) -> bool needs { host.linux.All, std.Unsafe } {
+    let f = gtk.Rt.open(gtk.z(folder), CLOEXEC, 0)
+    if f < 0 { return false }
+    let alone = gtk.Rt.flock(f, LOCK_ALONE | LOCK_NOW) == 0
+    let _ = gtk.Rt.flock(f, LOCK_SHARED)
+    alone
+}
+/// Whether a copy runs from it.
+fn held(folder: str) -> bool needs { host.linux.All, std.Unsafe } {
+    let f = gtk.Rt.open(gtk.z(folder), CLOEXEC, 0)
+    if f < 0 { return false }
+    let free = gtk.Rt.flock(f, LOCK_ALONE | LOCK_NOW) == 0
+    let _ = gtk.Rt.close(f)
+    !free
+}
+
+/// This process becomes the version `next`, with a watcher beside it. It has one thread yet, so it can fork.
+fn become(p: Place, next: str, argv: u64) needs { host.linux.All, std.Unsafe } {
+    let program = program_in(p.base, next)
+    let line: [i32; 2] = [0, 0]
+    if gtk.Rt.socketpair(1, 1 | CLOEXEC, 0, mut line) != 0 { return }
+    if host.linux.system.files.rename("${p.base}/next", "${p.base}/trial") != 0 { let _ = gtk.Rt.close(line[0]); let _ = gtk.Rt.close(line[1]); return }
+    let _ = settle(p.base)
+    let me = gtk.Rt.getpid()
+    let first = gtk.Rt.fork()
+    if first == 0 {
+        // A child of a child, for which nobody has to wait.
+        if gtk.Rt.fork() == 0 {
+            let _ = gtk.Rt.fcntl(line[1], 2, 0)
+            let _ = gtk.Rt.setenv(gtk.z(WATCH), gtk.z("${line[1]} $me $next"), 1)
+            let _ = gtk.Rt.execv(gtk.z("/proc/self/exe"), argv)
+        }
+        gtk.Rt._exit(127)
+    }
+    if first > 0 { let _ = gtk.Rt.waitpid(first, 0, 0) }
+    let _ = gtk.Rt.close(line[1])
+    let _ = gtk.Rt.fcntl(line[0], 2, 0)
+    let _ = gtk.Rt.setenv(gtk.z(TRIAL), gtk.z("${line[0]}"), 1)
+    let _ = gtk.Rt.execv(gtk.z(program), argv)
+    host.log("$program cannot be started: ${gtk.c_text(gtk.GLib.g_strerror(host.linux.system.kit.errno()))}")
+    gtk.Rt._exit(127) // and the watcher goes back
+}
+
+/// Waits for a word of the new version, `said` having the line to it, its process and its name.
+fn watched(p: Place, said: str, argv: u64) needs { host.linux.All, std.Unsafe } {
+    let all = said.split(" ")
+    if all.len() != 3 { gtk.Rt._exit(2) }
+    let (line, pid, version) = (number(all[0]), number(all[1]), all[2].clone())
+    let heard = listen(line, PATIENCE)
+    if heard > 0 { let _ = accept(p.base, version); gtk.Rt._exit(0) }
+    if heard < 0 { // it hangs
+        let _ = gtk.Rt.kill(pid, 15)
+        if listen(line, 5000) < 0 { let _ = gtk.Rt.kill(pid, 9); let _ = listen(line, 5000) }
+    }
+    host.log("version $version did not start; version ${p.version} is back")
+    let _ = gtk.Rt.unlink(gtk.z("${p.base}/trial"))
+    let _ = settle(p.base)
+    let _ = gtk.Rt.setenv(gtk.z(BACK), gtk.z(version), 1)
+    let _ = gtk.Rt.execv(gtk.z("/proc/self/exe"), argv)
+    gtk.Rt._exit(127)
+}
+/// 1 when it said that it runs, 0 when it ended, -1 when it did neither in that time.
+fn listen(line: i32, ms: i32) -> i32 needs { host.linux.All, std.Unsafe } {
+    let until = gtk.GLib.g_get_monotonic_time() / 1000 + ms.to_i64()
+    loop {
+        let left = until - gtk.GLib.g_get_monotonic_time() / 1000
+        if left <= 0 { return -1 }
+        let one: [u64; 1] = [line.to_u64() | 1 << 32] // struct pollfd: the file, POLLIN, what is
+        if gtk.Rt.poll(mut one, 1, left.to_i32()) <= 0 { continue }
+        let b = gtk.Rt.calloc(1, 8)
+        let n = gtk.Rt.read_at(line, b, 1)
+        gtk.Rt.free(b)
+        return if n == 1 { 1 } else { 0 }
+    }
+}
+/// The version that was tried is the current one from now on.
+fn accept(base: str, version: str) -> i32 needs { host.linux.All, std.Unsafe } {
+    let e = host.linux.system.files.rename("$base/trial", "$base/current")
+    if e != 0 { return e }
+    let _ = settle(base)
+    enter(base, version)
+    0
+}
+/// The menus, the icons, the types of files and the terminal's command as this version has them.
+fn enter(base: str, version: str) needs { host.linux.All, std.Unsafe } {
+    let argv = host.linux.system.kit.list(["/bin/sh", "$base/$version/install", "--entries"])
+    let status = 0i32
+    let _ = gtk.GLib.g_spawn_sync(0, argv, 0, 8 | 16, 0, 0, 0, 0, mut status, 0) // G_SPAWN_STDOUT_TO_DEV_NULL, G_SPAWN_STDERR_TO_DEV_NULL
+    host.linux.system.kit.free_list(argv)
+}
+
+// ---- Once it runs
+
+/// Ten times a second until the app's Blood answered, and then once more a little later.
+fn look() -> i32 needs { host.linux.All, std.Unsafe } {
+    if !host.linux.loop.started() { return 1 }
+    let _ = gtk.GLib.g_timeout_add(RUNS, gtk.Fn.i_u({ _data => { runs(); 0 } }), 0)
+    0
+}
+/// This version works: whoever waits for that hears it, and what is left of others goes.
+fn runs() needs { host.linux.All, std.Unsafe } {
+    let h = HOME.edit({ mut h => let was = h; h.line = 0; h.ran = true; was })
+    let .Some(p) = place() else { return }
+    if h.ran { return }
+    if h.line != 0 {
+        let word: [u8] = b"1"
+        let heard = gtk.Rt.send(h.line, word, 0x4000) == 1 // MSG_NOSIGNAL
+        let _ = gtk.Rt.close(h.line)
+        if !heard { let _ = accept(p.base, p.version) }
+        return // the old version goes at the next start
+    }
+    let back = h.back.text()
+    if !back.is_empty() && !back.contains("/") {
+        let line = host.linux.system.kit.keep_text("${sum_of(p.base, back)}\n")
+        let _ = host.linux.system.files.write("${p.base}/refused", line, true)
+        line.free()
+    }
+    if !h.alone { return }
+    apart(gtk.Fn.i_u({ at => { tidy(host.linux.system.kit.unpacked<host.linux.system.kit.Kept>(at).took()); 0 } }), host.linux.system.kit.packed(host.linux.system.kit.keep_text(p.base)))
+}
+/// Runs `code`, a `gtk.Fn.i_u` that answers 0, on a thread of its own.
+pub fn apart(code: u64, data: u64) needs { host.linux.All, std.Unsafe } { gtk.GLib.g_thread_unref(gtk.GLib.g_thread_new(0, code, data)) }
+
+/// Takes away the versions that nothing leads to and nobody runs, and what an update that broke off left.
+fn tidy(base: str) needs { host.linux.All, std.Unsafe } {
+    let current = link(base, "current")
+    if !current.is_empty() && text("$base/entries") != current { enter(base, current) }
+    let (stay, e) = ([link(base, "current"), link(base, "next"), link(base, "trial")], 0i32)
+    for name in host.linux.system.files.names(base, mut e) {
+        if name == "current" || name == "next" || name == "trial" || name == "refused" || name == "entries" { continue }
+        let kept = false
+        for one in stay { kept = kept || one == name }
+        // `.new-PID`, what a copy unpacks just now.
+        if name.starts_with(NEW) { let pid = number(name[NEW.len()..name.len()]); kept = pid > 0 && gtk.Rt.kill(pid, 0) == 0 }
+        if !kept && !held("$base/$name") { let _ = host.linux.system.files.delete("$base/$name") }
+    }
+}
+pub const NEW: str = ".new-"
+
+/// What starts this app, also after an update: for entries that others keep, such as those of what opens at login. "" when that is not known.
+pub fn program() -> str needs { host.linux.All, std.Unsafe } {
+    if place() is .Some(p) { return program_in(p.base, "current") }
+    host.linux.system.kit.took(gtk.GLib.g_file_read_link(gtk.z("/proc/self/exe"), 0))
+}
+
+// ---- As it ends
+
+/// Ends the app and starts it again, which tries the version that waits.
+pub fn again() needs { host.linux.All, std.Unsafe } {
+    HOME.edit({ mut h => h.again = true })
+    host.linux.window.quit()
+}
+/// The last of the program. One that the user closed at once did start.
+pub fn end() needs { host.linux.All, std.Unsafe } {
+    if !HOME.get().ran && host.linux.loop.started() { runs() }
+    let h = HOME.get()
+    if !h.again { return }
+    // Without the files it was started with.
+    let own = gtk.Rt.calloc(2, 8)
+    gtk.put_u64(own, host.linux.system.kit.word(h.argv))
+    let _ = gtk.Rt.execv(gtk.z("/proc/self/exe"), own)
+    host.log("the app cannot start itself again: ${gtk.c_text(gtk.GLib.g_strerror(host.linux.system.kit.errno()))}")
+}
