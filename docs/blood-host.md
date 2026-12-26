@@ -278,6 +278,18 @@ host/ios/side/draw.blood        namespace host.side.draw      the same function,
 One file per shared file, of the same name. Both have to have the same functions; `bin/vein host` checks both.
 What AppKit and UIKit both have is in `apple.Kit` and needs no `side`.
 
+## Views that wait
+
+On the iPhone a box or text in a scroll view becomes a view when it comes near the part that shows (`host/shared/late.blood`), always before it is drawn.
+Until then it is a note of what the app said of it. Once made it stays. On the Mac all views are made at once.
+
+- **`host.shared.loop.at(slot)` makes the view of a slot that waits.** So does everything that goes by the slot. `made(slot)` only looks.
+- **To go over the views in a view, ask `host.ios.main.views_in(v)`**, in shared files `host.side.main.views_in(v)`. It makes what waits in `v` first.
+  `ios.UIKit.subviews(v)` and `host.ios.main.shown(v)` leave out what waits: right for what only matters on the screen, wrong for finding something.
+- A scroll view that is asked for its accessibility, or for what can have the focus, makes what it is asked for. While VoiceOver or Switch Control runs nothing waits.
+- Only a box or text with nothing but the facets in `can_wait` waits. One with any other facet is made at once, with all in it, and so is all in a native
+  component or a zoom. A new facet that only changes how a view looks can go in that list; one that starts something, listens or moves views must not.
+
 ## Something of Apple's is missing
 
 The lists have what the host uses. They are ordinary source and grow by hand. Add to the shared list, not to a
