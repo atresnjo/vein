@@ -1,0 +1,446 @@
+/// Pixels as Windows' codecs and Direct2D take them: small ones of Blood's (`Pixels`) and those in memory of their own, as a bits
+/// object (bits.blood) has them, read in bands: turned, softened, laid on white, written as files, and bitmaps of the device. What
+/// needs neither is for any thread; what uses codecs, for any thread that has COM.
+namespace host.win.picture.pixels
+
+/// Blue, green, red and alpha, a byte each, premultiplied, sRGB; rows without gaps, the top one first.
+pub struct Pixels { w: u64, h: u64, bits: Vec<u8> }
+
+/// Clear ones.
+pub fn Pixels.new(w: u64, h: u64) -> Pixels { Pixels { w, h, bits: Vec.filled(w * h * 4, 0u8) } }
+pub fn Pixels.row(p: Pixels) -> u64 { p.w * 4 }
+pub fn Pixels.size(p: Pixels) -> u64 { p.w * p.h * 4 }
+
+/// Rows `pitch` bytes apart, as a mapped bitmap of Direct2D has them.
+pub fn from_rows(at: [u8], pitch: u64, w: u64, h: u64) -> Pixels {
+    let p = Pixels.new(w, h)
+    let row = w * 4
+    for y in 0..h { p.bits.copy_from_slice(y * row, at, y * pitch, row) }
+    p
+}
+
+/// Turned as EXIF's orientation 1 to 8 says; as it was for any other.
+pub fn upright(move p: Pixels, o: u32) -> Pixels {
+    if o < 2 || o > 8 { return p }
+    let out = if o >= 5 { Pixels.new(p.h, p.w) } else { Pixels.new(p.w, p.h) }
+    turn(p.bits[..], p.w, p.h, o, mut out.bits[..])
+    out
+}
+
+/// The pixels of `from`, `w` by `h`, turned into `to` as orientation `o` (2 to 8) says: `h` by `w` from 5 on.
+pub fn turn(from: [u8], w: u64, h: u64, o: u32, mut to: [u8]) {
+    let lies = o >= 5
+    let (across, down) = if lies { (h, w) } else { (w, h) }
+    let flip_x = o == 2 || o == 3 || o == 7 || o == 8
+    let flip_y = o == 3 || o == 4 || o == 6 || o == 7
+    let at: u64 = 0
+    for y in 0..down {
+        for x in 0..across {
+            // Where the pixel was, before it is mirrored.
+            let u = if lies { y } else { x }
+            let v = if lies { x } else { y }
+            if flip_x { u = w - 1 - u }
+            if flip_y { v = h - 1 - v }
+            let f = (v * w + u) * 4
+            to[at] = from[f]
+            to[at + 1] = from[f + 1]
+            to[at + 2] = from[f + 2]
+            to[at + 3] = from[f + 3]
+            at += 4
+        }
+    }
+}
+
+/// Averages of `2 * r + 1` pixels along a line of `n` packed ones; what lies past the ends is like the ends.
+fn average(from: [u8], mut to: [u8], n: u64, r: u64) {
+    let all = 2 * r + 1
+    // A division by `all` as a multiplication.
+    let part = ((1u64 << 32) + all / 2) / all
+    for c in 0..4u64 {
+        let first = from[c].to_u64()
+        let last = from[(n - 1) * 4 + c].to_u64()
+        let sum = first * (r + 1)
+        for i in 1..=r { sum += if i < n { from[i * 4 + c].to_u64() } else { last } }
+        for i in 0..n {
+            to[i * 4 + c] = std.num.min((sum * part + (1u64 << 31)) >> 32, 255u64).to_u8()
+            sum += if i + r + 1 < n { from[(i + r + 1) * 4 + c].to_u64() } else { last }
+            sum -= if i >= r { from[(i - r) * 4 + c].to_u64() } else { first }
+        }
+    }
+}
+
+/// Three averages one after the other over `line`, which ends up holding them.
+fn smooth(mut line: Vec<u8>, mut other: Vec<u8>, n: u64, radii: [u64; 3]) {
+    for r in radii {
+        if r == 0 { continue }
+        average(line, mut other, n, r)
+        std.mem.swap(mut line, mut other)
+    }
+}
+
+/// The radii of three averages one after the other, close to a bell curve `sigma` pixels wide.
+fn radii_of(sigma: f32) -> [u64; 3] {
+    let s = sigma.to_f64()
+    let ideal = std.f64.sqrt(4.0 * s * s + 1.0)
+    let low = ideal.to_u64()
+    if low % 2 == 0 { low -= 1 }
+    let lf = low.to_f64()
+    let m = std.f64.round((12.0 * s * s - 3.0 * lf * lf - 12.0 * lf - 9.0) / (-4.0 * lf - 4.0)).to_i64()
+    let radii: [u64; 3] = [0, 0, 0]
+    for i in 0..3u64 { radii[i] = (if i.to_i64() < m { low } else { low + 2 }) / 2 }
+    radii
+}
+
+/// Blurred in place, close to a bell curve `sigma` pixels wide; what lies past the edge is like the edge.
+pub fn soften(mut p: Pixels, sigma: f32) { soften_bits(mut p.bits[..], p.w, p.h, sigma) }
+
+/// The same for the pixels of `bits`, `w` by `h`.
+pub fn soften_bits(mut bits: [u8], w: u64, h: u64, sigma: f32) {
+    if sigma <= 0.2 || w == 0 || h == 0 { return }
+    let radii = radii_of(sigma)
+    let row = w * 4
+    let n = std.num.max(row, h * 4)
+    let line = Vec.filled(n, 0u8)
+    let other = Vec.filled(n, 0u8)
+    for y in 0..h {
+        line.copy_from_slice(0, bits, y * row, row)
+        smooth(mut line, mut other, w, radii)
+        let _ = std.slice.copy_bytes(mut bits[y * row..(y + 1) * row], line[0..row])
+    }
+    // Columns are copied out, which is kinder to the cache than walking down the picture three times.
+    for x in 0..w {
+        for y in 0..h {
+            let at = y * row + x * 4
+            for k in 0..4u64 { line[y * 4 + k] = bits[at + k] }
+        }
+        smooth(mut line, mut other, h, radii)
+        for y in 0..h {
+            let at = y * row + x * 4
+            for k in 0..4u64 { bits[at + k] = line[y * 4 + k] }
+        }
+    }
+}
+
+/// Whether nothing of it is clear at all.
+pub fn opaque(p: Pixels) -> bool { opaque_bits(p.bits[..]) }
+pub fn opaque_bits(bits: [u8]) -> bool {
+    let i: u64 = 3
+    while i < bits.len() {
+        if bits[i] != 255 { return false }
+        i += 4
+    }
+    true
+}
+
+/// Its colors on white, three bytes each in rows that end at four bytes, as a codec takes them for a JPEG or a picture
+/// that is not clear anywhere.
+pub fn on_white(p: Pixels) -> Vec<u8> { on_white_bits(p.bits[..], p.w, p.h) }
+pub fn on_white_bits(bits: [u8], w: u64, h: u64) -> Vec<u8> {
+    let row = (w * 3 + 3) / 4 * 4
+    let out = Vec.filled(row * h, 0u8)
+    for y in 0..h {
+        let f = y * w * 4
+        let t = y * row
+        for _ in 0..w {
+            // Premultiplied, so what lies under it on white is only added.
+            let white = 255 - bits[f + 3].to_u64()
+            for c in 0..3u64 { out[t + c] = std.num.min(bits[f + c].to_u64() + white, 255u64).to_u8() }
+            f += 4
+            t += 3
+        }
+    }
+    out
+}
+
+/// Its colors not multiplied by alpha, as the shell's drag image wants them.
+pub fn straight(p: Pixels) -> Vec<u8> { straight_bits(p.bits[..]) }
+pub fn straight_bits(bits: [u8]) -> Vec<u8> {
+    let out = Vec.filled(bits.len() / 4 * 4, 0u8)
+    let i: u64 = 0
+    while i < out.len() {
+        let a = bits[i + 3].to_u64()
+        if a > 0 { for k in 0..3u64 { out[i + k] = std.num.min(255u64, (bits[i + k].to_u64() * 255 + a / 2) / a).to_u8() } }
+        out[i + 3] = a.to_u8()
+        i += 4
+    }
+    out
+}
+
+/// Its colors on white, four bytes each, the last of them 255.
+pub fn on_white_4(bits: [u8]) -> Vec<u8> {
+    let out = Vec.filled(bits.len() / 4 * 4, 255u8)
+    let i: u64 = 0
+    while i < out.len() {
+        let white = 255 - bits[i + 3].to_u64()
+        for k in 0..3u64 { out[i + k] = std.num.min(bits[i + k].to_u64() + white, 255u64).to_u8() }
+        i += 4
+    }
+    out
+}
+
+/// The frame of an animation to show `s` seconds after it began: `starts` of each frame, `duration` of a round, `loops`
+/// rounds or 0 for ever. 0 for a still one, which has no `starts`.
+pub fn frame_at(starts: [f64], duration: f64, loops: u64, s: f64) -> u64 {
+    let n = starts.len()
+    if n < 2 || duration <= 0.0 { return 0 }
+    if loops > 0 && s >= duration * loops.to_f64() { return n - 1 }
+    let t = std.num.max(s, 0.0) % duration
+    // The last that starts at `t` or before.
+    let i: u64 = 1
+    while i < n && starts[i] <= t { i += 1 }
+    i - 1
+}
+
+// ---- Pixels in memory of their own, as a bits object (bits.blood) has them: read and written in bands, never copied whole
+
+/// Bytes read at a time.
+const BAND: u64 = 4194304
+fn band_rows(row: u64) -> u64 { std.num.max(1u64, BAND / std.num.max(row, 1u64)) }
+
+/// The pixels at `from`, `w` by `h`, turned into `to` as orientation `o` (2 to 8) says: `h` by `w` from 5 on. As `turn`.
+pub fn turn_at(from: u64, w: u64, h: u64, o: u32, to: u64) needs { host.win.All, std.Unsafe } {
+    let lies = o >= 5
+    let (across, down) = if lies { (h, w) } else { (w, h) }
+    let flip_x = o == 2 || o == 3 || o == 7 || o == 8
+    let flip_y = o == 3 || o == 4 || o == 6 || o == 7
+    let row = across * 4
+    let band = band_rows(row)
+    let room = Vec.filled(std.num.min(band, down) * row, 0u8)
+    let y: u64 = 0
+    while y < down {
+        let rows = std.num.min(band, down - y)
+        let at: u64 = 0
+        for line in y..y + rows {
+            for x in 0..across {
+                let u = if lies { line } else { x }
+                let v = if lies { x } else { line }
+                if flip_x { u = w - 1 - u }
+                if flip_y { v = h - 1 - v }
+                let p = win.nth<u32>(from, v * w + u)
+                room[at] = (p & 255).to_u8()
+                room[at + 1] = (p >> 8 & 255).to_u8()
+                room[at + 2] = (p >> 16 & 255).to_u8()
+                room[at + 3] = (p >> 24).to_u8()
+                at += 4
+            }
+        }
+        win.put_bytes(to + y * row, room[0..rows * row])
+        y += rows
+    }
+}
+
+/// The pixels at `at`, `w` by `h`, blurred in place as `soften_bits` does.
+pub fn soften_at(at: u64, w: u64, h: u64, sigma: f32) needs { host.win.All, std.Unsafe } {
+    if sigma <= 0.2 || w == 0 || h == 0 || at == 0 { return }
+    let radii = radii_of(sigma)
+    let row = w * 4
+    let n = std.num.max(row, h * 4)
+    let line = Vec.filled(n, 0u8)
+    let other = Vec.filled(n, 0u8)
+    for y in 0..h {
+        let _ = win.Rt.copy_out(mut line, at + y * row, row)
+        smooth(mut line, mut other, w, radii)
+        win.put_bytes(at + y * row, line[0..row])
+    }
+    for x in 0..w {
+        for y in 0..h {
+            let p = win.nth<u32>(at + y * row + x * 4, 0)
+            line[y * 4] = (p & 255).to_u8()
+            line[y * 4 + 1] = (p >> 8 & 255).to_u8()
+            line[y * 4 + 2] = (p >> 16 & 255).to_u8()
+            line[y * 4 + 3] = (p >> 24).to_u8()
+        }
+        smooth(mut line, mut other, h, radii)
+        for y in 0..h {
+            let k = y * 4
+            let p = line[k].to_u32() | line[k + 1].to_u32() << 8 | line[k + 2].to_u32() << 16 | line[k + 3].to_u32() << 24
+            win.set_at<u32>(at + y * row + x * 4, p)
+        }
+    }
+}
+
+/// Whether nothing of the `n` bytes of pixels at `at` is clear at all.
+pub fn opaque_at(at: u64, n: u64) -> bool needs { host.win.All, std.Unsafe } {
+    let i: u64 = 0
+    while i < n {
+        let part = std.num.min(BAND, n - i)
+        if !opaque_bits(win.bytes_at(at + i, part)[..]) { return false }
+        i += part
+    }
+    true
+}
+
+// ---- Windows' codecs, on any thread that has COM
+
+/// The files a picture is written as, as the service `picture.shrink` names them.
+pub const PNG: u32 = 0
+pub const JPEG: u32 = 1
+pub const HEIC: u32 = 2
+pub const JPEG_OR_PNG: u32 = 3
+
+/// Made once and never let go: threads of the pool may still use it when the app ends.
+const CODECS: win.Fixed<u64> = win.fixed("host.win.picture.pixels.codecs")
+const MAKING: win.Lock = win.lock("host.win.picture.pixels.codecs")
+
+/// Windows' codecs; none when they cannot be had.
+pub fn codecs() -> win.IWICImagingFactory needs { host.win.All, std.Unsafe } { win.IWICImagingFactory { raw: MAKING.with({ => made_codecs() }) } }
+fn made_codecs() -> u64 needs { host.win.All, std.Unsafe } {
+    let had = CODECS.get()
+    if had != 0 { return had }
+    let f = win.none<win.IWICImagingFactory>()
+    let _ = win.CoCreateInstance(win.CLSID_WICImagingFactory, win.IUnknown { raw: 0 }, win.CLSCTX_INPROC_SERVER, mut f)
+    let raw = f.give()
+    CODECS.set(raw)
+    raw
+}
+
+/// The `n` bytes at `at` as a stream, which the caller releases; they have to stay for as long as it is there. 0 for none.
+pub fn stream_of(at: u64, n: u64) -> u64 needs { host.win.All, std.Unsafe } {
+    let f = codecs()
+    if f.raw == 0 || n > 0xFFFF_FFFF { return 0 }
+    let s = win.none<win.IWICStream>()
+    defer s.release()
+    if f.CreateStream(mut s) < 0 || s.it().InitializeFromMemory(at, n.to_u32()) < 0 { return 0 }
+    win.own(win.IStream { raw: s.it().raw }).give()
+}
+
+/// What a source has as pixels of Blood's, to be turned or laid over others; none for more than `most`: a file may say what it
+/// likes of its size. For pieces of animations, which the stage limits; a picture is read into a bits object (`bits.read`).
+pub fn taken(from: win.IWICBitmapSource, most: u64) -> Option<Pixels> needs { host.win.All, std.Unsafe } {
+    if from.raw == 0 { return .None }
+    let plain = win.none<win.IWICBitmapSource>()
+    defer plain.release()
+    if win.WICConvertBitmapSource(win.GUID_WICPixelFormat32bppPBGRA, from, mut plain) < 0 { return .None }
+    let (w, h) = (0u32, 0u32)
+    if plain.it().GetSize(mut w, mut h) < 0 || w == 0 || h == 0 || w > 0xFFFF_FFFF / 4 || w.to_u64() * h.to_u64() > most { return .None }
+    let p = Pixels.new(w.to_u64(), h.to_u64())
+    let row = w.to_u64() * 4
+    let band = std.num.max(1u64, (256u64 << 20) / row)
+    let y: u64 = 0
+    while y < p.h {
+        let rows = std.num.min(band, p.h - y)
+        if band_of(plain.it(), y.to_u32(), w, rows.to_u32(), mut p.bits[y * row..(y + rows) * row]) < 0 { return .None }
+        y += rows
+    }
+    .Some(p)
+}
+/// `rows` rows of a source from row `y` on, into `into`.
+pub fn band_of(from: win.IWICBitmapSource, y: u32, w: u32, rows: u32, mut into: [u8]) -> i32 needs { host.win.All, std.Unsafe } {
+    let r = win.cell(win.WICRect { X: 0, Y: y.to_i32(), Width: w.to_i32(), Height: rows.to_i32() })
+    defer r.release()
+    from.CopyPixels(r.at(), w * 4, into.len().to_u32(), mut into)
+}
+
+/// A file of the pixels at `at`, `n` bytes of `w` by `h`, as `format` says; what is clear becomes white in a JPEG. They go to the
+/// encoder in bands: nothing of the size of the picture is copied.
+pub fn encoded_at(at: u64, n: u64, w: u32, h: u32, format: u32, quality: f32) -> Vec<u8> needs { host.win.All, std.Unsafe } fails { win.Failed } {
+    let f = codecs()
+    let size = w.to_u64() * h.to_u64() * 4
+    if f.raw == 0 || at == 0 || size == 0 || n < size { fail win.Failed { code: win.E_FAIL } }
+    let full = opaque_at(at, size)
+    let kind = if format == JPEG_OR_PNG { if full { JPEG } else { PNG } } else { format }
+    // Without a clear part the colors alone are written.
+    written(f, at, w, h, full || kind == JPEG, kind, quality)?
+}
+/// How a band is written for the format the encoder took: colors on white, three bytes each in rows that end at four bytes; or
+/// four bytes, the colors not multiplied by alpha; or four bytes on white.
+const ON_WHITE: u32 = 0
+const STRAIGHT: u32 = 1
+const ON_WHITE_4: u32 = 2
+/// Any other format: Windows makes it of all of them at once.
+const CONVERTED: u32 = 3
+
+fn written(f: win.IWICImagingFactory, at: u64, w: u32, h: u32, plain: bool, kind: u32, quality: f32) -> Vec<u8> needs { host.win.All, std.Unsafe } fails { win.Failed } {
+    let out = win.none<win.IStream>()
+    defer out.release()
+    win.check(win.CreateStreamOnHGlobal(win.HGLOBAL { raw: 0 }, 1, mut out))?
+    let encoder = win.none<win.IWICBitmapEncoder>()
+    defer encoder.release()
+    let container = if kind == PNG { win.GUID_ContainerFormatPng } else if kind == JPEG { win.GUID_ContainerFormatJpeg } else { win.GUID_ContainerFormatHeif }
+    win.check(f.CreateEncoder(container, 0, mut encoder))?
+    win.check(encoder.it().Initialize(out.it(), win.WICBitmapEncoderNoCache))?
+    let frame = win.none<win.IWICBitmapFrameEncode>()
+    defer frame.release()
+    let options = win.cell(0u64)
+    defer options.release()
+    win.check(encoder.it().CreateNewFrame(mut frame, options.at()))?
+    let bag: win.Own<win.IPropertyBag2> = win.owned(options.get())
+    defer bag.release()
+    if kind != PNG && bag.it().raw != 0 {
+        let name = win.wide("ImageQuality")
+        defer name.release()
+        let q = std.f32.clamp(quality, 0.0, 1.0)
+        let _ = bag.it().Write(1, [win.PROPBAG2 { pstrName: name.at() }], [win.VARIANT { vt: win.VT_R4.to_u16(), ullVal: q.to_bits().to_u64() }])
+    }
+    // The encoder may answer another format than it was asked for: then it gets that one.
+    let kept = if plain { win.GUID_WICPixelFormat24bppBGR } else { win.GUID_WICPixelFormat32bppBGRA }
+    win.check(frame.it().Initialize(bag.it()))?
+    win.check(frame.it().SetSize(w, h))?
+    win.check(frame.it().SetPixelFormat(mut kept))?
+    let how = if kept == win.GUID_WICPixelFormat24bppBGR { ON_WHITE }
+        else if kept == win.GUID_WICPixelFormat32bppBGRA { if plain { ON_WHITE_4 } else { STRAIGHT } }
+        else if kept == win.GUID_WICPixelFormat32bppBGR { ON_WHITE_4 }
+        else { CONVERTED }
+    if how == CONVERTED { converted(f, at, w, h, plain, kept, frame.it())? }
+    let row = w.to_u64() * 4
+    let band = band_rows(row)
+    let y: u64 = 0
+    while how != CONVERTED && y < h.to_u64() {
+        let rows = std.num.min(band, h.to_u64() - y)
+        let from = win.bytes_at(at + y * row, rows * row)
+        let (data, stride) = if how == ON_WHITE { (on_white_bits(from[..], w.to_u64(), rows), (w.to_u64() * 3 + 3) / 4 * 4) }
+            else if how == STRAIGHT { (straight_bits(from[..]), row) } else { (on_white_4(from[..]), row) }
+        win.check(frame.it().WritePixels(rows.to_u32(), stride.to_u32(), data.len().to_u32(), data[..]))?
+        y += rows
+    }
+    win.check(frame.it().Commit())?
+    win.check(encoder.it().Commit())?
+    let memory = win.HGLOBAL { raw: 0 }
+    win.check(win.GetHGlobalFromStream(out.it(), mut memory))?
+    let about = win.STATSTG {}
+    win.check(out.it().Stat(mut about, win.STATFLAG_NONAME))?
+    let file_at = win.GlobalLock(memory)
+    if file_at == 0 { return Vec.new() }
+    let file = win.bytes_at(file_at, about.cbSize.QuadPart)
+    let _ = win.GlobalUnlock(memory)
+    file
+}
+
+/// All of them into a frame of the format `kept`, which only Windows can make of them: on white when `plain`. For the few encoders
+/// that take none of ours, so this is the one place that copies them whole.
+fn converted(f: win.IWICImagingFactory, at: u64, w: u32, h: u32, plain: bool, kept: win.GUID, frame: win.IWICBitmapFrameEncode) needs { host.win.All, std.Unsafe } fails { win.Failed } {
+    let (across, down) = (w.to_u64(), h.to_u64())
+    let bits = win.bytes_at(at, across * down * 4)
+    let row = if plain { (across * 3 + 3) / 4 * 4 } else { across * 4 }
+    if row * down > 0xFFFF_FFFF { fail win.Failed { code: win.E_FAIL } }
+    if plain { bits = on_white_bits(bits[..], across, down) }
+    let from = win.none<win.IWICBitmap>()
+    defer from.release()
+    let format = if plain { win.GUID_WICPixelFormat24bppBGR } else { win.GUID_WICPixelFormat32bppPBGRA }
+    win.check(f.CreateBitmapFromMemory(w, h, format, row.to_u32(), bits.len().to_u32(), bits[..], mut from))?
+    let fits = win.none<win.IWICBitmapSource>()
+    defer fits.release()
+    win.check(win.WICConvertBitmapSource(kept, win.IWICBitmapSource { raw: from.it().raw }, mut fits))?
+    win.check(frame.WriteSource(fits.it(), 0))?
+}
+
+// ---- The device
+
+pub fn format() -> win.D2D1_PIXEL_FORMAT { win.D2D1_PIXEL_FORMAT { format: win.DXGI_FORMAT_B8G8R8A8_UNORM, alphaMode: win.D2D1_ALPHA_MODE_PREMULTIPLIED } }
+
+/// A bitmap of today's device of the pixels at `at`, `w` by `h`, which the caller releases; 0 for none. For the main thread.
+pub fn upload_at(at: u64, w: u32, h: u32) -> u64 needs { host.win.All, std.Unsafe } {
+    let b = win.none<win.ID2D1Bitmap1>()
+    let how = win.D2D1_BITMAP_PROPERTIES1 { pixelFormat: format(), dpiX: 96.0, dpiY: 96.0, bitmapOptions: win.D2D1_BITMAP_OPTIONS_NONE }
+    let _ = host.gfx().dc.CreateBitmap_2(win.D2D1_SIZE_U { width: w, height: h }, at, w * 4, how, mut b)
+    b.give()
+}
+
+/// A bitmap to draw into, `size` pixels at `dpi`, and one to read that back from.
+pub fn targets(dc: win.ID2D1DeviceContext, size: win.D2D1_SIZE_U, dpi: f32, mut target: win.Own<win.ID2D1Bitmap1>, mut copy: win.Own<win.ID2D1Bitmap1>) -> i32 needs { host.win.All, std.Unsafe } {
+    let drawn_on = win.D2D1_BITMAP_PROPERTIES1 { pixelFormat: format(), dpiX: dpi, dpiY: dpi, bitmapOptions: win.D2D1_BITMAP_OPTIONS_TARGET }
+    let read_from = win.D2D1_BITMAP_PROPERTIES1 { pixelFormat: format(), dpiX: dpi, dpiY: dpi, bitmapOptions: win.D2D1_BITMAP_OPTIONS_CPU_READ | win.D2D1_BITMAP_OPTIONS_CANNOT_DRAW }
+    let hr = dc.CreateBitmap_2(size, 0, 0, drawn_on, mut target)
+    if hr < 0 { return hr }
+    dc.CreateBitmap_2(size, 0, 0, read_from, mut copy)
+}

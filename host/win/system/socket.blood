@@ -1,0 +1,137 @@
+/// What WebSockets and server-sent events decide without WinHTTP: the numbers and words of a socket's end, how often the
+/// connection below it asks for a sign of life, and the reading of an event stream. WinHTTP carries both, in
+/// `socket_win.blood`.
+namespace host.win.system.socket
+
+pub const LARGEST: u64 = 8388608      // bytes of a message that comes
+pub const OPENING: u32 = 30000        // milliseconds a socket may take to open
+pub const LEAVING: u32 = 10000        // and the other side to answer its end
+pub const PATIENCE: u32 = 10000       // until a sign of life counts as unanswered, when the app does not say
+pub const NORMAL: u32 = 1000
+pub const NO_CODE: u32 = 1005
+pub const REASON: u64 = 123           // bytes of the reason of an end: WINHTTP_WEB_SOCKET_MAX_CLOSE_REASON_LENGTH
+pub const LEAST_KEEPALIVE: u32 = 15000 // WINHTTP_WEB_SOCKET_MIN_KEEPALIVE_VALUE
+pub const RETRY: u32 = 3000           // milliseconds until a stream is asked for again, until the server says
+pub const QUIET: u32 = 86400000       // a quiet stream is not a dead one
+
+// WebSocket
+
+/// The code the app's end is sent with: 1000 for none, in the sixteen bits a frame has.
+pub fn code(asked: u32) -> u32 { (if asked == 0 { NORMAL } else { asked }) & 0xffff }
+/// As much of the reason as fits into the frame, and no half letter.
+pub fn reason(s: str) -> str {
+    if s.len() <= REASON { return s.clone() }
+    let n = REASON
+    while n > 0 && (s.byte(n) & 0xc0) == 0x80 { n -= 1 }
+    s[0..n].clone()
+}
+/// The code the other side ended with, as the app hears it: 1005 when it gave none.
+pub fn heard(code: u32) -> u32 { if code == 0 { NO_CODE } else { code } }
+/// The code the end is answered with.
+pub fn answer(code: u32) -> u32 { if code == NO_CODE { NORMAL } else { code } }
+pub fn patience(asked: u32) -> u32 { if asked == 0 { PATIENCE } else { asked } }
+/// TCP's keep-alive of a socket that is to notice when the network went away, `tcp_keepalive`'s time and interval: it
+/// asks after `every` milliseconds without a word, and Windows asks ten times before it gives up.
+pub fn keepalive(every: u32, patience: u32) -> (u32, u32) { (every, std.num.max(patience / 10, 1)) }
+/// WinHTTP's own pings of a socket, which only answer for the server.
+pub fn pings(every: u32) -> u32 { std.num.max(every, LEAST_KEEPALIVE) }
+/// A socket that broke had not heard from the other side for as long as it waits: it did not answer.
+pub fn silent(every: u32, since: f64) -> bool { every > 0 && since >= every.to_f64() }
+/// The words of a socket that broke.
+pub fn broken(words: str) -> str { if words.len() == 0 { "the connection ended" } else { words.clone() } }
+
+// Server-sent events
+
+/// The headers a stream is asked for with: the app's, but for what it accepts and how it is kept, and the last event's
+/// id once there is one.
+pub fn asked(headers: [host.win.system.http.Header], last: str) -> Vec<host.win.system.http.Header> {
+    let all = host.win.system.http.without(headers, ["Accept", "Cache-Control"])
+    all.push(host.win.system.http.Header { name: "Accept", value: "text/event-stream" })
+    all.push(host.win.system.http.Header { name: "Cache-Control", value: "no-cache" })
+    if last.len() == 0 { return all }
+    let out = host.win.system.http.without(all, ["Last-Event-ID"])
+    out.push(host.win.system.http.Header { name: "Last-Event-ID", value: last.clone() })
+    out
+}
+/// The answer is a stream; any other ends it for good.
+pub fn is_stream(status: u32, kind: str) -> bool {
+    let low = host.win.system.address.lower(kind)
+    let end = 0u64
+    while end < low.len() && low.byte(end) != ';' && low.byte(end) != ' ' && low.byte(end) != ',' { end += 1 }
+    status == 200 && low[0..end] == "text/event-stream"
+}
+
+/// One event, its bytes as they came.
+pub struct Event { pub kind: Vec<u8>, pub id: Vec<u8>, pub data: Vec<u8> }
+
+/// A stream that is read: the line so far, the event it belongs to, and what lasts from one request to the next.
+pub struct Events {
+    line: Vec<u8>,
+    data: Vec<u8>,
+    name: Vec<u8>,
+    /// The last event's id.
+    pub last: Vec<u8>,
+    /// Milliseconds until it is asked for again.
+    pub retry: u32,
+    after_return: bool, // the last byte was a "\r"
+    begun: bool,        // the first line was read
+}
+const EVENTS_KEY: std.hot.BoxKey<Events> = std.hot.box_key<Events>()
+impl host.win.code.kept.Content for Events { fn key() -> std.hot.BoxKey<Events> { EVENTS_KEY } }
+pub fn Events.new() -> Events { Events { line: [], data: [], name: [], last: [], retry: RETRY, after_return: false, begun: false } }
+/// Before it is asked for again: only the id and the time to wait stay.
+pub fn Events.again(mut e: Events) {
+    e.line.clear(); e.data.clear(); e.name.clear()
+    e.after_return = false
+    e.begun = false
+}
+/// The id to send in `Last-Event-ID`.
+pub fn Events.last_id(e: Events) -> str { std.text.from_utf8_lossy(e.last) }
+
+/// Reads what came, and gives the events it ended. A line ends with "\r", "\n" or both.
+pub fn Events.read(mut e: Events, bytes: [u8]) -> Vec<Event> {
+    let out: Vec<Event> = []
+    let at = 0u64
+    loop {
+        let end = at
+        while end < bytes.len() && bytes[end] != '\r' && bytes[end] != '\n' { end += 1 }
+        let half = e.after_return && e.line.len() == 0 && end == at && end < bytes.len() && bytes[end] == '\n' // the second half of "\r\n"
+        if at < bytes.len() { e.after_return = false }
+        for i in at..end { e.line.push(bytes[i]) }
+        if end == bytes.len() { break }
+        e.after_return = bytes[end] == '\r'
+        at = end + 1
+        if !half {
+            let line = std.mem.replace(mut e.line, [])
+            if e.line_read(line) is .Some(ev) { out.push(ev) }
+        }
+    }
+    out
+}
+fn Events.line_read(mut e: Events, line: Vec<u8>) -> Option<Event> {
+    let from = if !e.begun && line.len() >= 3 && line[0] == 0xef && line[1] == 0xbb && line[2] == 0xbf { 3u64 } else { 0u64 }
+    e.begun = true
+    if from == line.len() { return e.event() }
+    let colon = from
+    while colon < line.len() && line[colon] != ':' { colon += 1 }
+    let field = std.text.from_utf8_lossy(line[from..colon])
+    let value = if colon < line.len() { colon + 1 } else { colon }
+    if value < line.len() && line[value] == ' ' { value += 1 }
+    let v: Vec<u8> = line[value..].to_vec()
+    if field == "data" { for b in v { e.data.push(b) }; e.data.push('\n') }
+    else if field == "event" { e.name = v }
+    else if field == "id" { if !v.contains(0u8) { e.last = v } }
+    else if field == "retry" {
+        let ms = 0u32
+        for b in v { if b < '0' || b > '9' { return .None }; ms = std.num.min(ms * 10 + (b - '0').to_u32(), QUIET) }
+        if ms > 0 { e.retry = ms }
+    }
+    .None
+}
+/// An empty line ends an event; one without data is none.
+fn Events.event(mut e: Events) -> Option<Event> {
+    let data = std.mem.replace(mut e.data, [])
+    let name = std.mem.replace(mut e.name, [])
+    if data.len() == 0 { return .None }
+    .Some(Event { kind: if name.len() == 0 { std.bytes.of_str("message") } else { name }, id: e.last.clone(), data: data[0..data.len() - 1].to_vec() })
+}

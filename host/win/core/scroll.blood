@@ -1,0 +1,1101 @@
+/// Scroll views on Windows: content larger than what shows of it, moved by the wheel, a touchpad, the bars, the keyboard
+/// and Blood. First the arithmetic (its ends, its stops, zooming, the bars, the wheel, the keys and the glide between two
+/// places), then the node of `K_SCROLL`, its bars, the service "scroll", headers that stick, and what the rest of the host
+/// asks of scroll views. Points are those of the view, from the top left of the content as it shows at its
+/// scale; `x` is counted from the left also when the view runs from the right, and `along` turns it into what Blood counts.
+namespace host.win.core.scroll
+
+/// How it scrolls: facet 12.
+pub const PAGING: u32 = 1
+pub const ONE_STOP: u32 = 2
+pub const STIFF: u32 = 4
+/// No bars.
+pub const BARE: u32 = 8
+pub const LOCKED: u32 = 16
+
+/// How long a glide takes.
+pub const GLIDE_MS: f64 = 200.0
+/// A key's line, in the view's points.
+pub const LINE: f32 = 40.0
+/// A page leaves some of what was seen.
+pub const PAGE: f32 = 0.875
+/// The bars show this long after the last move, and are looked at again after `FADE_MS`.
+pub const SHOWN_MS: f64 = 850.0
+pub const FADE_MS: u32 = 900
+/// A scroll comes to rest this long after the last wheel event, and is then taken to its stop.
+pub const REST_PRECISE_MS: u32 = 120
+pub const REST_NOTCHED_MS: u32 = 220
+
+@derive(Copy, Eq) pub struct Point { x: f32 = 0.0, y: f32 = 0.0 }
+@derive(Copy, Eq) pub struct Size { w: f32 = 0.0, h: f32 = 0.0 }
+@derive(Copy, Eq) pub struct Rect { x: f32 = 0.0, y: f32 = 0.0, w: f32 = 0.0, h: f32 = 0.0 }
+@derive(Copy, Eq) pub struct Inset { left: f32 = 0.0, top: f32 = 0.0, right: f32 = 0.0, bottom: f32 = 0.0 }
+/// The content at a scale. Smaller than the view it is in the middle when it `centers`, counted as `wide` when that is
+/// not 0; else at its start.
+@derive(Copy, Eq) pub struct Zoomed { pub scale: f32 = 1.0, pub wide: f32 = 0.0, pub centers: bool = false }
+
+pub fn Rect.contains(r: Rect, p: Point) -> bool { p.x >= r.x && p.y >= r.y && p.x < r.x + r.w && p.y < r.y + r.h }
+
+/// What decides where a scroll view may go.
+@derive(Copy) pub struct Scroll {
+    /// What shows of the content.
+    view: Size = Size {},
+    /// The content's size as Blood says it.
+    asked: Size = Size {},
+    inset: Inset = Inset {},
+    /// Room over the content, beside the inset, for what shows there.
+    room: f32 = 0.0,
+    zoom: Zoomed = Zoomed {},
+    zooms: bool = false,
+    rtl: bool = false,
+    flags: u32 = 0,
+    snap: f32 = 0.0,
+    /// Where a stop is in the view: 0 the start, 1 the middle, 2 the end.
+    align: u32 = 0
+}
+
+/// `x` within `lo` and `hi`, as `std::clamp` has it.
+fn within(x: f32, lo: f32, hi: f32) -> f32 { if x < lo { lo } else if hi < x { hi } else { x } }
+fn pt(x: f32, y: f32) -> Point { Point { x, y } }
+
+/// The content as it is at its scale: when it zooms, it does not grow to fill the view.
+pub fn Scroll.own(s: Scroll) -> Size {
+    let w = if s.zoom.centers && s.zoom.wide > 0.0 { s.zoom.wide } else { s.asked.w }
+    Size { w: w * s.zoom.scale, h: s.asked.h * s.zoom.scale }
+}
+/// What it scrolls over: the content, at least as big as the view.
+pub fn Scroll.whole(s: Scroll) -> Size {
+    if s.zooms {
+        let o = s.own()
+        return Size { w: o.w.max(s.view.w), h: o.h.max(s.view.h) }
+    }
+    Size { w: if s.asked.w > s.view.w + 0.5 { s.asked.w } else { s.view.w }, h: s.asked.h.max(s.view.h) }
+}
+/// The least it can be scrolled to: the inset, and the room on top.
+pub fn Scroll.least(s: Scroll) -> Point { pt(-s.inset.left, -s.inset.top - s.room) }
+pub fn Scroll.most(s: Scroll) -> Point {
+    let w = s.whole()
+    pt((w.w - s.view.w + s.inset.right).max(-s.inset.left), (w.h - s.view.h + s.inset.bottom).max(-s.inset.top))
+}
+/// `p` within its ends.
+pub fn Scroll.held(s: Scroll, p: Point) -> Point {
+    let (a, b) = (s.least(), s.most())
+    pt(within(p.x, a.x, b.x), within(p.y, a.y, b.y))
+}
+/// x as Blood counts it, from the side it starts from. It is its own inverse.
+pub fn Scroll.along(s: Scroll, x: f32) -> f32 { if s.rtl { s.whole().w - s.view.w - x } else { x } }
+/// Which ways it scrolls: x, y.
+pub fn Scroll.ways(s: Scroll) -> (bool, bool) {
+    let (a, b) = (s.least(), s.most())
+    (b.x > a.x + 0.5, b.y > a.y + 0.5)
+}
+/// The insets as Blood is told of them: the room on top is part of the top one.
+pub fn Scroll.seen_inset(s: Scroll) -> Inset { Inset { top: s.inset.top + s.room, ..s.inset } }
+
+/// Where the content starts in `whole`, while it zooms.
+pub fn Scroll.lead(s: Scroll) -> Point {
+    if !s.zooms { return Point {} }
+    let (w, o) = (s.whole(), s.own())
+    let (dx, dy) = (w.w - o.w, w.h - o.h)
+    let p = if s.zoom.centers { pt(dx / 2.0, dy / 2.0) } else { pt(if s.rtl { dx } else { 0.0 }, 0.0) }
+    // Run from the right, what Blood counts beyond the content's own width is to the left of it.
+    if s.zoom.centers && s.zoom.wide > 0.0 && s.rtl { p.x -= (s.asked.w - s.zoom.wide) * s.zoom.scale }
+    p
+}
+/// The content's frame in the view when it is scrolled to `at`. While it zooms the frame is in the content's own
+/// points and drawn at `zoom.scale`.
+pub fn Scroll.content(s: Scroll, at: Point) -> Rect {
+    let w = if s.zooms { s.asked } else { s.whole() }
+    let l = s.lead()
+    Rect { x: l.x - at.x, y: l.y - at.y, w: w.w, h: w.h }
+}
+
+/// `at.x` after the view or its content changed size from `was` to `s`: from the right it keeps what is past the
+/// right edge, and the first frame shows the start.
+pub fn Scroll.kept_x(s: Scroll, was: Scroll, x: f32, first: bool) -> f32 {
+    if !s.rtl { return x }
+    let right = was.whole().w - was.view.w - x
+    if first { s.whole().w - s.view.w } else { s.whole().w - s.view.w - right }
+}
+
+// ---- Stops
+
+/// The distance between stops, 0 when it rests anywhere.
+pub fn Scroll.step(s: Scroll, across: bool) -> f32 {
+    if s.zooms { 0.0 } else if s.flags & PAGING != 0 && s.snap <= 0.0 { if across { s.view.w } else { s.view.h } } else { s.snap }
+}
+/// Whether it has stops.
+pub fn Scroll.snaps(s: Scroll) -> bool { s.step(false) > 0.0 || s.step(true) > 0.0 }
+/// The stop nearest `p`; with one stop at a time, no further than the next one from `start`.
+pub fn Scroll.stop_near(s: Scroll, p: f32, start: f32, across: bool) -> f32 {
+    let step = s.step(across)
+    let all = if across { s.view.w } else { s.view.h }
+    let lead = if s.align == 1 { (all - step) / 2.0 } else if s.align == 2 { all - step } else { 0.0 }
+    if step <= 0.0 { return p }
+    let n = ((p + lead) / step).round()
+    if s.flags & ONE_STOP != 0 {
+        let was = ((start + lead) / step).round()
+        n = within(n, was - 1.0, was + 1.0)
+    }
+    n * step - lead
+}
+/// Where it rests when it would stop at `p`, having begun at `start`: within its ends, at a stop if it has some.
+pub fn Scroll.rest(s: Scroll, p: Point, start: Point) -> Point {
+    let (x, y) = s.ways()
+    s.held(pt(if x { s.stop_near(p.x, start.x, true) } else { p.x }, if y { s.stop_near(p.y, start.y, false) } else { p.y }))
+}
+
+// ---- Zoom
+
+/// Where it is scrolled to so that the content's point `of`, in its own points, shows at `p` in the view. `s` has the
+/// new zoom. Held by a hand, it may be past its ends.
+pub fn Scroll.zoomed_at(s: Scroll, of: Point, p: Point, held: bool) -> Point {
+    let l = s.lead()
+    let to = pt(of.x * s.zoom.scale + l.x - p.x, of.y * s.zoom.scale + l.y - p.y)
+    if held { to } else { s.held(to) }
+}
+
+// ---- Gliding
+
+/// A glide on its way from `from` to `to`, begun at `began` ms. `edge` 1 goes to the end, which may move on the way.
+@derive(Copy, Eq) pub struct Glide { from: Point = Point {}, to: Point = Point {}, began: f64 = 0.0, edge: i32 = 0, on: bool = false }
+
+/// What to do to glide to a place.
+@derive(Copy, Eq) pub enum Aim {
+    /// Stop and go there at once.
+    Jump(Point),
+    /// It is headed there already.
+    Same,
+    /// Stop: it is there.
+    Stop,
+    /// Glide this way. Frames are asked for if the glide before was not on.
+    Go(Glide)
+}
+
+/// How a glide from `at` to `p` begins at `now`, when the glide it is on is `g`. A hand that holds it lets go before.
+pub fn Scroll.aim(s: Scroll, g: Glide, at: Point, p: Point, edge: i32, now: f64, reduce: bool) -> Aim {
+    let to = s.held(p)
+    if reduce { return .Jump(to) }
+    if g.on && g.to == to { return .Same }
+    if to == at { return .Stop }
+    .Go(Glide { from: at, to, began: now, edge, on: true })
+}
+
+/// Eases out: fast first, slow at the end.
+pub fn ease(t: f32) -> f32 { 1.0 - (1.0 - t).pow(3.0) }
+
+/// A frame of a glide at `ms`: the glide, its goal moved to the end if it follows it, and where it is now. The glide's
+/// `on` is false once it is there.
+pub fn Scroll.tick(s: Scroll, g: Glide, ms: f64) -> (Glide, Point) {
+    let n = g
+    if n.edge > 0 {
+        let (e, w) = (s.most(), s.whole())
+        if w.w > s.view.w + 0.5 && w.h <= s.view.h + 0.5 { n.to.x = e.x } else { n.to.y = e.y }
+    }
+    let t = within(((ms - n.began) / GLIDE_MS).to_f32(), 0.0, 1.0)
+    let k = ease(t)
+    let p = s.held(pt(n.from.x + (n.to.x - n.from.x) * k, n.from.y + (n.to.y - n.from.y) * k))
+    if t >= 1.0 { n.on = false; n.edge = 0 }
+    (n, p)
+}
+/// Everything below what shows moved by `d`: rows before it were measured anew.
+pub fn Glide.shifted(g: Glide, d: Point) -> Glide {
+    Glide { from: pt(g.from.x + d.x, g.from.y + d.y), to: pt(g.to.x + d.x, g.to.y + d.y), ..g }
+}
+
+// ---- Moves Blood asks for: the call "scroll"
+
+/// What a move asked for does.
+@derive(Copy, Eq) pub enum Move {
+    /// Glide there; `edge` 1 follows the end.
+    Glide { to: Point, edge: i32 },
+    /// Stop and go there at once.
+    Go(Point),
+    /// Shift where it is and where it heads by this, and say so: it is on its way or held.
+    Shift(Point),
+    Nothing
+}
+
+/// The call "scroll": `what` 0 moves by (`x`, `y`), counted from where it starts; 1 goes to (`x`, `y`); 2 to the
+/// bottom; 3 to the end sideways; 4 changes where a glide heads. `heading` is where a glide goes, if it is on one.
+pub fn Scroll.asked_to(s: Scroll, at: Point, heading: Option<Point>, held: bool, what: u32, x: f32, y: f32, animated: bool) -> Move {
+    let way: f32 = if s.rtl { -1.0 } else { 1.0 }
+    let placed = pt(s.along(x), y)
+    match what {
+        0 => {
+            if animated { let p = heading ?? at; return .Glide { to: pt(p.x + way * x, p.y + y), edge: 0 } }
+            if !(heading is .None) || held { return .Shift(pt(way * x, y)) }
+            .Go(pt(at.x + way * x, at.y + y))
+        },
+        1 => if animated { .Glide { to: placed, edge: 0 } } else { .Go(placed) },
+        2 => if animated { .Glide { to: pt(at.x, s.most().y), edge: 1 } } else { .Go(pt(at.x, s.most().y)) },
+        3 => {
+            let to = pt(if s.rtl { s.least().x } else { s.most().x }, at.y)
+            if animated { .Glide { to, edge: 0 } } else { .Go(to) }
+        },
+        4 => if heading is .None { .Nothing } else { .Glide { to: placed, edge: 0 } },
+        _ => .Nothing,
+    }
+}
+
+/// Where it goes to show the line at `y` of its content with 40 points around it, from where it is or heads; none
+/// when it shows already.
+pub fn Scroll.reveal(s: Scroll, y: f32, from: f32) -> Option<f32> {
+    if y - 40.0 < from { .Some(y - 40.0) } else if y + 40.0 > from + s.view.h { .Some(y + 40.0 - s.view.h) } else { .None }
+}
+/// Where it goes to show `r`, a part in the view's points, with 8 points around it if it fits.
+pub fn Scroll.shows(s: Scroll, at: Point, r: Rect) -> Point {
+    let room: f32 = 8.0
+    let to = at
+    if r.w < s.view.w {
+        if r.x < room { to.x += r.x - room } else if r.x + r.w > s.view.w - room { to.x += r.x + r.w - s.view.w + room }
+    }
+    if r.h < s.view.h {
+        if r.y < room { to.y += r.y - room } else if r.y + r.h > s.view.h - room { to.y += r.y + r.h - s.view.h + room }
+    }
+    s.held(to)
+}
+
+// ---- The wheel
+
+/// Whether a wheel moved by `d` goes this way: it goes along the axis it moves most.
+pub fn Scroll.takes_wheel(s: Scroll, d: Point) -> bool {
+    if s.flags & LOCKED != 0 { return false }
+    let (x, y) = s.ways()
+    if d.x.abs() > d.y.abs() { x } else { y }
+}
+/// Where the wheel takes it. A notched wheel adds to where it heads already, so that quick notches add up; a touchpad
+/// moves it at once from where it is.
+pub fn Scroll.wheeled(s: Scroll, at: Point, heading: Option<Point>, d: Point, precise: bool) -> Point {
+    let (x, y) = s.ways()
+    let base = if precise { at } else { heading ?? at }
+    pt(if x { base.x - d.x } else { base.x }, if y { base.y - d.y } else { base.y })
+}
+pub fn rest_after(precise: bool) -> u32 { if precise { REST_PRECISE_MS } else { REST_NOTCHED_MS } }
+
+// ---- Keys
+
+/// A key that scrolls.
+@derive(Copy, Eq) pub enum Key { Up, Down, Left, Right, PageUp, PageDown, Space, Home, End }
+/// How far a key goes.
+@derive(Copy, Eq) pub enum Much { Line, Page, Edge }
+/// What a key does: which way, how far, whether sideways.
+@derive(Copy, Eq) pub struct Press { way: i32, much: Much, across: bool }
+
+/// What a key with these modifiers does, if it scrolls. Shift turns only the space bar; Ctrl goes only with Home and End;
+/// Alt and the Windows key never scroll.
+pub fn pressed(k: Key, shift: bool, ctrl: bool, alt: bool, win: bool) -> Option<Press> {
+    if alt || win { return .None }
+    let p = match k {
+        .Up => Press { way: -1, much: .Line, across: false },
+        .Down => Press { way: 1, much: .Line, across: false },
+        .Left => Press { way: -1, much: .Line, across: true },
+        .Right => Press { way: 1, much: .Line, across: true },
+        .PageUp => Press { way: -1, much: .Page, across: false },
+        .PageDown => Press { way: 1, much: .Page, across: false },
+        .Space => Press { way: if shift { -1 } else { 1 }, much: .Page, across: false },
+        .Home => Press { way: -1, much: .Edge, across: false },
+        .End => Press { way: 1, much: .Edge, across: false },
+    }
+    if shift && !(k is .Space) { return .None }
+    if ctrl && !(p.much is .Edge) { return .None }
+    .Some(p)
+}
+/// The key of a virtual-key code, if it is one that scrolls.
+pub fn key_of(vk: u32) -> Option<Key> {
+    if vk == win.VK_UP { .Some(.Up) } else if vk == win.VK_DOWN { .Some(.Down) } else if vk == win.VK_LEFT { .Some(.Left) }
+    else if vk == win.VK_RIGHT { .Some(.Right) } else if vk == win.VK_PRIOR { .Some(.PageUp) } else if vk == win.VK_NEXT { .Some(.PageDown) }
+    else if vk == win.VK_SPACE { .Some(.Space) } else if vk == win.VK_HOME { .Some(.Home) } else if vk == win.VK_END { .Some(.End) } else { .None }
+}
+/// Whether a key moves this one: a list that runs sideways goes through its pages and to its ends with the same keys.
+pub fn Scroll.takes_key(s: Scroll, p: Press) -> bool {
+    if s.flags & LOCKED != 0 { return false }
+    let (x, y) = s.ways()
+    if p.across { x } else if p.much is .Line { y } else { x || y }
+}
+
+/// Where a key takes it.
+@derive(Copy, Eq) pub struct Keyed {
+    to: Point,
+    /// For the glide: 1 to the end, -1 to the start, 0 a step.
+    edge: i32,
+    /// Home and End tell Blood which end they go to (event 3105): true for the end it runs to.
+    end: Option<bool>
+}
+/// Where a key takes it from `from`: where it is, or where it heads while it glides.
+pub fn Scroll.keyed(s: Scroll, from: Point, p: Press) -> Keyed {
+    let (x, y) = s.ways()
+    let across = p.across || (!y && x)
+    let to = from
+    if p.much is .Edge {
+        let a = if p.way > 0 { if across { s.most().x } else { s.most().y } } else if across { s.least().x } else { s.least().y }
+        if across { to.x = a } else { to.y = a }
+        return Keyed { to, edge: p.way, end: .Some(if across && s.rtl { p.way < 0 } else { p.way > 0 }) }
+    }
+    let d = if p.much is .Line { LINE } else { PAGE * (if across { s.view.w } else { s.view.h }) }
+    let by = p.way.to_f32() * d
+    if across { to.x += by } else { to.y += by }
+    Keyed { to, edge: 0, end: .None }
+}
+
+// ---- The bars
+
+/// A bar: where it can be pressed, and its thumb.
+@derive(Copy, Eq) pub struct Bar { track: Rect, thumb: Rect }
+/// The bars: 1 the one below, 2 the one at the side.
+pub const BELOW: u32 = 1
+pub const SIDE: u32 = 2
+const WIDE: f32 = 12.0
+const SHORTEST: f32 = 24.0
+
+/// Bar `which` when it is scrolled to `at`, if it has one.
+pub fn Scroll.bar(s: Scroll, at: Point, which: u32) -> Option<Bar> {
+    if s.flags & BARE != 0 { return .None }
+    let (x, y) = s.ways()
+    let below = which == BELOW
+    if !(if below { x } else { y }) { return .None }
+    let w = s.whole()
+    let (lo, hi) = (s.least(), s.most())
+    let length = (if below { s.view.w } else { s.view.h }) - (if x && y { WIDE } else { 0.0 })
+    let all = if below { w.w + s.inset.left + s.inset.right } else { w.h + s.inset.top + s.inset.bottom }
+    if length < SHORTEST { return .None }
+    let shown = if below { s.view.w } else { s.view.h }
+    let span = (length * shown / all).max(SHORTEST)
+    let room = if below { hi.x - lo.x } else { hi.y - lo.y }
+    let a = (length - span) * within((if below { at.x - lo.x } else { at.y - lo.y }) / room, 0.0, 1.0)
+    if below {
+        let top = s.view.h - WIDE
+        return .Some(Bar { track: Rect { x: 0.0, y: top, w: length, h: WIDE }, thumb: Rect { x: a, y: top, w: span, h: WIDE } })
+    }
+    let side = if s.rtl { 0.0 } else { s.view.w - WIDE }
+    .Some(Bar { track: Rect { x: side, y: 0.0, w: WIDE, h: length }, thumb: Rect { x: side, y: a, w: WIDE, h: span } })
+}
+/// The bar whose track has `p`, 0 for none.
+pub fn Scroll.bar_at(s: Scroll, at: Point, p: Point) -> u32 {
+    for i in [BELOW, SIDE] {
+        if s.bar(at, i) is .Some(b) { if b.track.contains(p) { return i } }
+    }
+    0
+}
+/// Whether the bars show: under the pointer, dragged, or moved a moment ago.
+pub fn showing(over: bool, dragged: bool, seen: f64, now: f64) -> bool { over || dragged || now - seen < SHOWN_MS }
+
+/// What a press on a bar's track does.
+@derive(Copy, Eq) pub enum OnBar {
+    /// The thumb is held this far from its start.
+    Grab(f32),
+    /// A page that way: glide there.
+    Page(Point)
+}
+/// A press at `p` on bar `which`.
+pub fn Scroll.press_bar(s: Scroll, at: Point, which: u32, p: Point) -> Option<OnBar> {
+    let .Some(b) = s.bar(at, which) else { return .None }
+    if !b.track.contains(p) { return .None }
+    let below = which == BELOW
+    let here = if below { p.x } else { p.y }
+    let (a, span) = if below { (b.thumb.x, b.thumb.w) } else { (b.thumb.y, b.thumb.h) }
+    if here >= a && here < a + span { return .Some(.Grab(here - a)) }
+    let d = (if here < a { -PAGE } else { PAGE }) * (if below { s.view.w } else { s.view.h })
+    .Some(.Page(if below { pt(at.x + d, at.y) } else { pt(at.x, at.y + d) }))
+}
+/// Where dragging the thumb of bar `which` to `p`, held `grabbed` from its start, takes it.
+pub fn Scroll.drag_bar(s: Scroll, at: Point, which: u32, p: Point, grabbed: f32) -> Option<Point> {
+    let .Some(b) = s.bar(at, which) else { return .None }
+    let below = which == BELOW
+    let room = if below { b.track.w - b.thumb.w } else { b.track.h - b.thumb.h }
+    let a = (if below { p.x } else { p.y }) - grabbed
+    let share = if room > 0.0 { within(a / room, 0.0, 1.0) } else { 0.0 }
+    let (lo, hi) = (s.least(), s.most())
+    .Some(if below { pt(lo.x + share * (hi.x - lo.x), at.y) } else { pt(at.x, lo.y + share * (hi.y - lo.y)) })
+}
+/// The thumb as it is drawn, a rounded rect with corners of half its thickness: thin, and thicker under the pointer.
+pub fn Scroll.drawn_thumb(s: Scroll, thumb: Rect, which: u32, big: bool) -> Rect {
+    let thick: f32 = if big { 6.0 } else { 2.0 }
+    let r = thumb
+    if which == BELOW { return Rect { x: r.x + 2.0, y: r.y + r.h - thick - 3.0, w: r.w - 4.0, h: thick } }
+    Rect { x: if s.rtl { r.x + 3.0 } else { r.x + r.w - thick - 3.0 }, y: r.y + 2.0, w: thick, h: r.h - 4.0 }
+}
+/// The thumb's colour as 0xRRGGBB and its opacity.
+pub fn thumb_color(dark: bool) -> (u32, f32) { if dark { (0xFFFFFF, 0.54) } else { (0, 0.45) } }
+/// Whether a thumb covers some of `part`, so that what is under it there is drawn over.
+pub fn Scroll.thumb_over(s: Scroll, at: Point, part: Rect) -> bool {
+    for i in [BELOW, SIDE] {
+        if s.bar(at, i) is .Some(b) {
+            let (t, l) = (b.thumb.y.max(part.y), b.thumb.x.max(part.x))
+            let (r, u) = ((b.thumb.x + b.thumb.w).min(part.x + part.w), (b.thumb.y + b.thumb.h).min(part.y + part.h))
+            if r - l > 0.0 && u - t > 0.0 { return true }
+        }
+    }
+    false
+}
+
+// ---- Order and headers
+
+/// The order children with these frames are read in: by row, then along it; by column first in a list that runs only
+/// sideways. Places count to half a point, so that a row of a grid is not taken apart by its rounding.
+pub fn reading_order(frames: [Rect], rtl: bool, sideways: bool) -> Vec<u64> {
+    let keys: Vec<(i64, i64, u64)> = []
+    for i in 0..frames.len() {
+        let f = frames[i]
+        let along = ((if rtl { -f.x - f.w } else { f.x }) * 2.0).round().to_i64()
+        let down = (f.y * 2.0).round().to_i64()
+        keys.push(if sideways { (along, down, i) } else { (down, along, i) })
+    }
+    keys.sort_by { a, b => if a.0 != b.0 { a.0.cmp(b.0) } else if a.1 != b.1 { a.1.cmp(b.1) } else { a.2.cmp(b.2) } }
+    let out: Vec<u64> = []
+    for k in keys { out.push(k.2) }
+    out
+}
+
+/// A header that sticks: its frame in the content, and whether the list runs sideways.
+@derive(Copy, Eq) pub struct Head { frame: Rect, side: bool }
+/// How far each header is moved to stay at the start of what shows, between its own place and the next header's, in
+/// the order given. `content_w` is the width of the content's frame.
+pub fn Scroll.pins(s: Scroll, at: Point, heads: [Head], content_w: f32) -> Vec<Point> {
+    let starts: Vec<(f32, u64)> = []
+    for i in 0..heads.len() {
+        let h = heads[i]
+        let start = if h.side { if s.rtl { content_w - h.frame.x - h.frame.w } else { h.frame.x } } else { h.frame.y }
+        starts.push((start, i))
+    }
+    starts.sort_by { a, b => if a.0 < b.0 { .Less } else if a.0 > b.0 { .Greater } else { a.1.cmp(b.1) } }
+    let out: Vec<Point> = []
+    for _ in 0..heads.len() { out.push(Point {}) }
+    for j in 0..starts.len() {
+        let (own, i) = starts[j]
+        let h = heads[i]
+        let size = if h.side { h.frame.w } else { h.frame.h }
+        let next: f32 = if j + 1 < starts.len() { starts[j + 1].0 } else { 1e30 }
+        let top = (if h.side { s.along(at.x) } else { at.y }) / s.zoom.scale
+        let by = own.max(top.min(next - size)) - own
+        out[i] = (if h.side { pt(if s.rtl { -by } else { by }, 0.0) } else { pt(0.0, by) })
+    }
+    out
+}
+
+// ---- The node
+
+/// A scroll view. `content` is what Blood's children go in: it lies in no list of nodes and has no slot, so it is held here
+/// and not by a `Ref`, and goes with the view. `s` has all of `Scroll` but its view and direction, which are the node's.
+@derive(Copy, win.Held) struct View {
+    content: host.Node, s: Scroll, dismiss: u32, slows: f32,
+    /// What shows first, from the top left.
+    at: Point,
+    /// On the way somewhere, with the frames that take it there; `moving` is 0 when it is not.
+    glide: Glide, moving: u64,
+    /// It is held by hand (touch/slide.blood) and may be past its ends, until anything else moves it.
+    by_hand: bool,
+    /// Where the last gesture began, and the timer that takes it to its stop.
+    rested: Point, resting: bool, rest: u64,
+    /// The bars: when it moved last, under the pointer, the one dragged and where its thumb is held, the timer that hides them.
+    seen: f64, over: bool, dragged: u32, grabbed: f32, hide: u64
+}
+const VIEW: win.Kind<View> = win.kind("host.win.core.scroll")
+/// The content: a box as any other, but of this view.
+@derive(Copy, win.Held) struct Content { unused: u32 }
+const CONTENT: win.Kind<Content> = win.kind("host.win.core.scroll.content")
+@derive(Copy, win.Held) struct Bars { unused: u32 }
+const BARS: win.Kind<Bars> = win.kind("host.win.core.scroll.bars")
+const BARS_NAME: str = "host.win.core.scroll.bars"
+
+/// A header that sticks (facet 211), and all of them.
+@derive(Copy, win.Held) struct Sticky { side: bool }
+const STICKY: host.Side<Sticky> = host.side("host.win.core.scroll.sticky")
+@derive(Copy, win.Held) struct Stickies { all: win.List<host.Ref> }
+const STICKIES: win.Fixed<Stickies> = win.fixed("host.win.core.scroll.stickies")
+
+pub fn load() needs { host.win.All, std.Unsafe } {
+    VIEW.begin()
+    let t: host.NodeCalls = VIEW.face()
+    host.NodeCalls_on.inside(t, { me, _ => VIEW.state(me).content })
+    host.NodeCalls_on.setFrame(t, { _, n, r, animate => framed(n, r, animate) })
+    host.NodeCalls_on.setContent(t, { _, n, move size => sized(n, size) })
+    host.NodeCalls_on.gone(t, { _, n => gone(n) })
+    host.NodeCalls_on.covers(t, { _, n, move p => covers(n, p) })
+    host.NodeCalls_on.hits(t, { _, n, move p => host.win.core.node.inside(n, p) })
+    host.NodeCalls_on.press(t, { _, n, p => press(n, p) })
+    host.NodeCalls_on.drags(t, { _, n, move p => drags(n, p) })
+    win.like(t, host.plain())
+    VIEW.done()
+    CONTENT.begin()
+    let c: host.NodeCalls = CONTENT.face()
+    win.like(c, host.plain())
+    CONTENT.done()
+    BARS.begin()
+    let b: host.DecorCalls = BARS.face()
+    host.DecorCalls_on.over(b, { _, n, d => draw_bars(n, d) })
+    host.DecorCalls_on.tops(b, { _, n, part => tops(n, part) })
+    win.like(b, host.plain_decor())
+    BARS.done()
+    host.on_kind(host.K_SCROLL, { _, _ => made() })
+    host.on_facet(12, { _, n, move bytes => how(n, bytes) })
+    host.on_facet(211, { _, n, move bytes => sticks(n, bytes) })
+    host.on_call("scroll", { _, move args => asked(args) })
+}
+
+fn made() -> host.Node needs { host.win.All, std.Unsafe } {
+    let (n, content) = (host.made(VIEW), host.made(CONTENT))
+    content.set_parent(n)
+    VIEW.edit(n.calls(), { mut v => v.content = content; v.s = Scroll {}; v.seen = -1e9; v.resting = true })
+    n.decorate(BARS, BARS_NAME)
+    n
+}
+
+fn view(n: host.Node) -> View needs { host.win.All, std.Unsafe } { VIEW.state(n.calls()) }
+fn keep(n: host.Node, f: (mut View) -> ()) needs { host.win.All, std.Unsafe } { VIEW.edit(n.calls(), f) }
+/// What decides where it may go, as it is now.
+fn shape(n: host.Node, v: View) -> Scroll needs { host.win.All, std.Unsafe } {
+    let f = n.frame()
+    Scroll { view: Size { w: f.w, h: f.h }, rtl: n.rtl(), ..v.s }
+}
+fn ours(p: host.Point) -> Point { Point { x: p.x, y: p.y } }
+fn ours_rect(r: host.Rect) -> Rect { Rect { x: r.x, y: r.y, w: r.w, h: r.h } }
+fn theirs(p: Point) -> host.Point { host.Point { x: p.x, y: p.y } }
+
+/// The content where `at` and the zoom put it; and whoever listens hears of it.
+fn lay(n: host.Node) needs { host.win.All, std.Unsafe } {
+    let v = view(n)
+    let s = shape(n, v)
+    let r = s.content(v.at)
+    let c = v.content
+    let k = s.zoom.scale
+    c.set_posed(s.zooms)
+    c.set_pose(if s.zooms { host.Pose { sx: k, sy: k } } else { host.Pose { sx: 1.0, sy: 1.0, ox: 0.5, oy: 0.5 } })
+    let f = host.Rect { x: r.x, y: r.y, w: r.w, h: r.h }
+    c.put_frame(f)
+    c.put_drawn(f)
+    n.redraw()
+    host.win.core.hooks.tell_scrolled(n)
+}
+/// Moves there at once, within its ends, and says so.
+fn go(n: host.Node, p: Point) needs { host.win.All, std.Unsafe } { place(n, shape(n, view(n)).held(p)) }
+fn place(n: host.Node, p: Point) needs { host.win.All, std.Unsafe } {
+    if p == view(n).at { return }
+    keep(n, { mut v => v.at = p })
+    lay(n)
+    show(n)
+    if !host.win.core.loop.busy() { pin(n) }
+    tell(n)
+    host.win.core.pointer.repick()
+}
+/// EV_SCROLL: x as Blood counts it, the width, the scale while it zooms; where it is down and the height.
+fn tell(n: host.Node) needs { host.win.All, std.Unsafe } {
+    if n.slot() == 0 { return }
+    let v = view(n)
+    let s = shape(n, v)
+    let b = host.bytes()
+    b.f32(s.along(v.at.x))
+    b.f32(s.view.w)
+    if s.zooms { b.f32(s.zoom.scale) }
+    n.event(host.EV_SCROLL, v.at.y, s.view.h, b.all())
+}
+
+// ---- The bars show and go
+
+fn show(n: host.Node) needs { host.win.All, std.Unsafe } {
+    let now = host.now()
+    keep(n, { mut v => v.seen = now })
+    let v = view(n)
+    if (v.s.flags & BARE) != 0 || v.hide != 0 { return }
+    fade_later(n)
+}
+fn shown(n: host.Node) -> bool needs { host.win.All, std.Unsafe } { let v = view(n); showing(v.over, v.dragged != 0, v.seen, host.now()) }
+/// They go a moment after the last move, unless the pointer is on them.
+fn fade_later(n: host.Node) needs { host.win.All, std.Unsafe } {
+    let t = host.after(FADE_MS.to_f64() / 1000.0, n.keep(), { r => faded(r) })
+    keep(n, { mut v => v.hide = t })
+}
+fn faded(r: host.Ref) needs { host.win.All, std.Unsafe } {
+    let n = r.get()
+    if !is_scroll(n) { return }
+    keep(n, { mut v => v.hide = 0 })
+    if shown(n) { fade_later(n) } else { n.redraw() }
+}
+
+// ---- On the way
+
+/// Stops a glide; and who held it hears that it is held no more.
+fn stop(n: host.Node) needs { host.win.All, std.Unsafe } {
+    let v = view(n)
+    host.stop_frames(v.moving)
+    keep(n, { mut v => v.moving = 0; v.glide.on = false; v.glide.edge = 0 })
+    if !v.by_hand { return }
+    keep(n, { mut v => v.by_hand = false })
+    host.win.touch.slide.forget(n.id())
+}
+fn glide_to(n: host.Node, p: Point, edge: i32) needs { host.win.All, std.Unsafe } {
+    if view(n).by_hand { stop(n) }
+    let v = view(n)
+    let g = Glide { on: v.moving != 0, ..v.glide }
+    match shape(n, v).aim(g, v.at, p, edge, host.now(), host.win.core.app.reduce_motion()) {
+        .Jump(to) => { stop(n); go(n, to) },
+        .Same => {},
+        .Stop => stop(n),
+        .Go(next) => {
+            keep(n, { mut v => v.glide = next })
+            if v.moving == 0 {
+                let ticket = host.frames(n.keep(), { ms, r => ticked(ms, r) })
+                keep(n, { mut v => v.moving = ticket })
+            }
+        },
+    }
+}
+fn ticked(ms: f64, r: host.Ref) -> bool needs { host.win.All, std.Unsafe } {
+    let n = r.get()
+    if !is_scroll(n) { return false }
+    let v = view(n)
+    let (g, p) = shape(n, v).tick(Glide { on: true, ..v.glide }, ms)
+    let mine = v.moving
+    keep(n, { mut v => v.glide.to = g.to })
+    go(n, p)
+    let now = view(n).moving
+    if g.on || now != mine { return now == mine }
+    keep(n, { mut v => v.moving = 0; v.glide.on = false; v.glide.edge = 0 })
+    false
+}
+/// Everything moved by `d` below what shows: rows before it were measured anew.
+fn shift(n: host.Node, d: Point) needs { host.win.All, std.Unsafe } {
+    keep(n, { mut v => v.glide = v.glide.shifted(d); v.at = Point { x: v.at.x + d.x, y: v.at.y + d.y } })
+    lay(n)
+}
+/// A gesture ended: to the stop near where it is.
+fn settle(n: host.Node) needs { host.win.All, std.Unsafe } {
+    keep(n, { mut v => v.resting = true })
+    let v = view(n)
+    let s = shape(n, v)
+    if v.by_hand || !s.snaps() { return }
+    glide_to(n, s.rest(v.at, v.rested), 0)
+}
+
+// ---- What a node does
+
+fn framed(n: host.Node, r: host.Rect, animate: bool) needs { host.win.All, std.Unsafe } {
+    let was = shape(n, view(n))
+    let first = n.frame().w == 0.0
+    host.plain().setFrame(n, r, animate)
+    let v = view(n)
+    let s = shape(n, v)
+    if s.rtl { let x = s.kept_x(was, v.at.x, first); keep(n, { mut v => v.at.x = x }) }
+    clamp_now(n)
+}
+fn sized(n: host.Node, size: host.Size) needs { host.win.All, std.Unsafe } {
+    let was = shape(n, view(n))
+    keep(n, { mut v => v.s.asked = Size { w: size.w, h: size.h } })
+    let v = view(n)
+    let s = shape(n, v)
+    if s.rtl { let x = s.kept_x(was, v.at.x, false); keep(n, { mut v => v.at.x = x }) }
+    clamp_now(n)
+}
+/// Within its ends again, unless a hand holds it.
+fn clamp_now(n: host.Node) needs { host.win.All, std.Unsafe } {
+    let v = view(n)
+    let p = if v.by_hand { v.at } else { shape(n, v).held(v.at) }
+    let moved = p != v.at
+    keep(n, { mut v => v.at = p })
+    lay(n)
+    if moved { tell(n) }
+}
+fn gone(n: host.Node) needs { host.win.All, std.Unsafe } {
+    keep(n, { mut v => v.by_hand = false })
+    stop(n)
+    let v = view(n)
+    host.cancel(v.hide)
+    host.cancel(v.rest)
+    keep(n, { mut v => v.hide = 0; v.rest = 0 })
+}
+
+// ---- The bars, under the pointer and drawn
+
+/// Only where they show: what is under a bar that is gone takes its presses.
+fn covers(n: host.Node, p: host.Point) -> bool needs { host.win.All, std.Unsafe } {
+    let v = view(n)
+    if v.dragged != 0 { return true }
+    if host.win.core.pointer.for_fingers() || !shown(n) { return false }
+    shape(n, v).bar_at(v.at, ours(p)) != 0
+}
+fn drags(n: host.Node, p: host.Point) -> u32 needs { host.win.All, std.Unsafe } { if covers(n, p) { 3 } else { 0 } }
+fn press(n: host.Node, p: host.Press) -> bool needs { host.win.All, std.Unsafe } {
+    let v = view(n)
+    let s = shape(n, v)
+    let at = ours(p.at)
+    if p.phase == host.P_DOWN {
+        if p.button != 0 || p.hand == host.HAND_FINGER { return false }
+        for i in [BELOW, SIDE] {
+            if s.press_bar(v.at, i, at) is .Some(o) {
+                stop(n)
+                match o {
+                    .Grab(g) => { keep(n, { mut v => v.dragged = i; v.grabbed = g }); n.redraw() },
+                    .Page(to) => glide_to(n, to, 0),
+                }
+                return true
+            }
+        }
+        return false
+    }
+    if p.phase == host.P_LEAVE {
+        if v.over { keep(n, { mut v => v.over = false }); n.redraw() }
+        return false
+    }
+    if p.phase == host.P_HOVER {
+        let on = s.bar_at(v.at, at) != 0
+        if on != v.over { keep(n, { mut v => v.over = on }); show(n); n.redraw() }
+        return on
+    }
+    if p.phase == host.P_MOVE && v.dragged != 0 {
+        if s.drag_bar(v.at, v.dragged, at, v.grabbed) is .Some(to) { go(n, to) }
+        return true
+    }
+    if (p.phase & (host.P_UP | host.P_CANCEL)) != 0 && v.dragged != 0 {
+        keep(n, { mut v => v.dragged = 0 })
+        show(n)
+        n.redraw()
+        return true
+    }
+    false
+}
+fn draw_bars(n: host.Node, d: host.Draw) needs { host.win.All, std.Unsafe } {
+    if d.paper() || !shown(n) { return }
+    let v = view(n)
+    let s = shape(n, v)
+    let big = v.over || v.dragged != 0
+    let round: f32 = if big { 3.0 } else { 1.0 }
+    for i in [BELOW, SIDE] {
+        if s.bar(v.at, i) is .Some(b) {
+            let r = s.drawn_thumb(b.thumb, i, big)
+            let (rgb, a) = thumb_color(host.win.core.color.dark())
+            let ink = win.D2D1_COLOR_F { r: ((rgb >> 16) & 255).to_f32() / 255.0, g: ((rgb >> 8) & 255).to_f32() / 255.0, b: (rgb & 255).to_f32() / 255.0, a }
+            let box = win.D2D1_RECT_F { left: r.x, top: r.y, right: r.x + r.w, bottom: r.y + r.h }
+            d.dc().FillRoundedRectangle(win.D2D1_ROUNDED_RECT { rect: box, radiusX: round, radiusY: round }, host.brush(ink))
+        }
+    }
+}
+fn tops(n: host.Node, part: host.Rect) -> bool needs { host.win.All, std.Unsafe } {
+    if !shown(n) { return false }
+    let v = view(n)
+    shape(n, v).thumb_over(v.at, ours_rect(part))
+}
+
+// ---- Headers that stay while their items go by
+
+fn pin(n: host.Node) needs { host.win.All, std.Unsafe } {
+    let v = view(n)
+    let all = STICKIES.get().all
+    let (nodes, heads): (Vec<host.Node>, Vec<Head>) = ([], [])
+    for i in 0..all.len() {
+        let h = all.get(i).get()
+        if h.empty() || h.parent() != v.content { continue }
+        nodes.push(h)
+        heads.push(Head { frame: ours_rect(h.frame()), side: match STICKY.find(h) { .Some(k) => k.side, .None => false } })
+    }
+    if nodes.len() == 0 { return }
+    let to = shape(n, v).pins(v.at, heads[..], v.content.frame().w)
+    for i in 0..nodes.len() {
+        let (h, p) = (nodes[i], theirs(to[i]))
+        let was = h.pinned()
+        if p.x != was.x || p.y != was.y { h.set_pinned(p); h.redraw() }
+    }
+}
+/// After the operations Blood sent: the headers of each view where they are now.
+pub fn committed() needs { host.win.All, std.Unsafe } {
+    let all = STICKIES.get().all
+    let views: Vec<host.Node> = []
+    let i: u64 = 0
+    while i < all.len() {
+        let n = all.get(i).get()
+        if n.empty() { all.remove(i); continue }
+        let p = n.parent()
+        let s = if p.empty() { host.NONE } else { p.parent() }
+        if is_scroll(s) && !listed(views[..], s) { views.push(s) }
+        i += 1
+    }
+    for j in 0..views.len() { pin(views[j]) }
+}
+fn listed(all: [host.Node], n: host.Node) -> bool {
+    for a in all { if a == n { return true } }
+    false
+}
+fn sticks(n: host.Node, bytes: host.Reader) needs { host.win.All, std.Unsafe } {
+    if n.empty() { return }
+    if !bytes.has() {
+        let all = STICKIES.get().all
+        let id = n.id()
+        if all.find({ r => r.id == id }) is .Some(i) { all.remove(i) }
+        STICKY.drop(n)
+        n.set_pinned(host.ZERO)
+        n.redraw()
+        return
+    }
+    if !STICKY.on(n) { let r = n.keep(); STICKIES.edit({ mut s => s.all.push(r) }) }
+    let r = bytes
+    let side = r.flag()
+    STICKY.edit(n, { mut s => s.side = side })
+}
+
+// ---- What Blood says: facet 12 and the service "scroll"
+
+fn how(n: host.Node, bytes: host.Reader) needs { host.win.All, std.Unsafe } {
+    if !is_scroll(n) { return }
+    let r = bytes
+    let flags = r.u32()
+    let snap = r.f32()
+    let align = r.u32()
+    let left = r.f32()
+    let top = r.f32()
+    let right = r.f32()
+    let bottom = r.f32()
+    let dismiss = r.u32()
+    let slows = r.f32()
+    keep(n, { mut v =>
+        v.s.flags = flags
+        v.s.snap = snap
+        v.s.align = align
+        v.s.inset = Inset { left, top, right, bottom }
+        v.dismiss = dismiss
+        v.slows = slows
+    })
+    clamp_now(n)
+    host.win.core.hooks.tell_scrolls(n)
+}
+
+@derive(Copy, win.Held) struct Asked { on: host.Ref, what: u32, x: f32, y: f32, animated: bool }
+/// slot, what (see `Scroll.asked_to`), x, y, animated. Once the content has its size.
+fn asked(args: host.Reader) needs { host.win.All, std.Unsafe } {
+    let r = args
+    let slot = r.u32()
+    let what = r.u32()
+    let x = r.f32()
+    let y = r.f32()
+    let animated = r.flag()
+    host.after_commit(Asked { on: host.at(slot).keep(), what, x, y, animated }, { a => moved(a) })
+}
+fn moved(a: Asked) needs { host.win.All, std.Unsafe } {
+    let n = a.on.get()
+    if !is_scroll(n) { return }
+    let v = view(n)
+    let heading: Option<Point> = if v.moving != 0 { .Some(v.glide.to) } else { .None }
+    match shape(n, v).asked_to(v.at, heading, v.by_hand, a.what, a.x, a.y, a.animated) {
+        .Glide { to, edge } => glide_to(n, to, edge),
+        .Go(p) => { stop(n); go(n, p) },
+        .Shift(d) => { shift(n, d); tell(n) },
+        .Nothing => {},
+    }
+}
+
+// ---- What the rest of the host asks
+
+/// Whether `n` is a scroll view.
+pub fn is_scroll(n: host.Node) -> bool needs { std.Unsafe } { !n.empty() && n.kind() == host.K_SCROLL }
+/// The scroll view around `n`, `n` included.
+pub fn around(n: host.Node) -> host.Node needs { std.Unsafe } {
+    let at = n
+    while !at.empty() {
+        if is_scroll(at) { return at }
+        at = at.parent()
+    }
+    host.NONE
+}
+/// Where a scroll view is, how large its content and view are, its insets with the room on top, and its scale.
+pub fn scrolled(n: host.Node) -> host.Scrolled needs { host.win.All, std.Unsafe } {
+    if !is_scroll(n) { return host.Scrolled { zoom: 1.0 } }
+    let v = view(n)
+    let s = shape(n, v)
+    let (w, i) = (s.whole(), s.seen_inset())
+    host.Scrolled { at: theirs(v.at), content: host.Size { w: w.w, h: w.h }, view_: host.Size { w: s.view.w, h: s.view.h }, inset: [i.left, i.top, i.right, i.bottom], zoom: s.zoom.scale }
+}
+/// Where it is with x as Blood counts it.
+pub fn scrolled_along(n: host.Node) -> host.Point needs { host.win.All, std.Unsafe } {
+    if !is_scroll(n) { return host.ZERO }
+    let v = view(n)
+    host.Point { x: shape(n, v).along(v.at.x), y: v.at.y }
+}
+/// The same as bits: 1 sideways, 2 up and down.
+pub fn ways(n: host.Node) -> u32 needs { host.win.All, std.Unsafe } { let (x, y) = ways_of(n); (if x { 1 } else { 0 }) | (if y { 2 } else { 0 }) }
+/// Which ways it scrolls, x and y; neither when it is locked.
+pub fn ways_of(n: host.Node) -> (bool, bool) needs { host.win.All, std.Unsafe } {
+    if !is_scroll(n) { return (false, false) }
+    let v = view(n)
+    if (v.s.flags & LOCKED) != 0 { (false, false) } else { shape(n, v).ways() }
+}
+/// What is in `n` in the order it is read: in a scroll view, by where it is.
+pub fn reading(n: host.Node) -> Vec<host.Node> needs { host.win.All, std.Unsafe } {
+    let all = host.its().inside(n).children()
+    if !is_scroll(n) || all.len() < 2 { return all }
+    let (x, y) = shape(n, view(n)).ways()
+    let frames: Vec<Rect> = []
+    for i in 0..all.len() { frames.push(ours_rect(all[i].frame())) }
+    let out: Vec<host.Node> = []
+    for i in reading_order(frames[..], n.rtl(), x && !y) { out.push(all[i]) }
+    out
+}
+pub fn scroll_to(n: host.Node, p: host.Point, animated: bool) needs { host.win.All, std.Unsafe } {
+    if !is_scroll(n) { return }
+    if animated { glide_to(n, ours(p), 0) } else { stop(n); go(n, ours(p)) }
+}
+/// How a scroll view may be moved: facet 12, whose `flags` are the `SCROLL_` of types.blood, and whether it has stops.
+@derive(Copy) pub struct Scrolls { pub flags: u32 = 0, pub dismiss: u32 = 0, pub slows: f32 = 0.0, pub snaps: bool = false }
+pub fn scrolls(n: host.Node) -> Scrolls needs { host.win.All, std.Unsafe } {
+    if !is_scroll(n) { return Scrolls {} }
+    let v = view(n)
+    Scrolls { flags: v.s.flags, dismiss: v.dismiss, slows: v.slows, snaps: shape(n, v).snaps() }
+}
+/// Held by hand from here on, past its ends too, until `free` or until anything else moves it: then touch/slide.blood hears of it.
+pub fn hold(n: host.Node) needs { host.win.All, std.Unsafe } {
+    if !is_scroll(n) { return }
+    stop(n)
+    host.cancel(view(n).rest)
+    keep(n, { mut v => v.rest = 0; v.resting = true; v.by_hand = true })
+}
+/// Where the hand that holds it puts it.
+pub fn place_held(n: host.Node, p: host.Point) needs { host.win.All, std.Unsafe } { if is_scroll(n) && view(n).by_hand { place(n, ours(p)) } }
+pub fn free(n: host.Node) needs { host.win.All, std.Unsafe } {
+    if !is_scroll(n) || !view(n).by_hand { return }
+    keep(n, { mut v => v.by_hand = false })
+    clamp_now(n)
+}
+/// Where it rests that would stop at `to`, having begun at `from`.
+pub fn rest_of(n: host.Node, to: host.Point, from: host.Point) -> host.Point needs { host.win.All, std.Unsafe } {
+    if !is_scroll(n) { return to }
+    theirs(shape(n, view(n)).rest(ours(to), ours(from)))
+}
+/// Room over the content, for what shows there.
+pub fn room(n: host.Node, top: f32) needs { host.win.All, std.Unsafe } {
+    if !is_scroll(n) { return }
+    keep(n, { mut v => v.s.room = top })
+    n.redraw()
+}
+/// Zooms its content to `z` (none ends it), so that the content's point `of` shows at `in_` in the view.
+pub fn zoom_to(n: host.Node, z: Option<Zoomed>, of: host.Point, in_: host.Point) needs { host.win.All, std.Unsafe } {
+    if !is_scroll(n) { return }
+    let was = view(n)
+    let to = match z { .Some(k) => k, .None => Zoomed {} }
+    keep(n, { mut v => v.s.zooms = !(z is .None); v.s.zoom = to })
+    let v = view(n)
+    let at = shape(n, v).zoomed_at(ours(of), ours(in_), v.by_hand)
+    keep(n, { mut v => v.at = at })
+    lay(n)
+    if at == was.at && to.scale == was.s.zoom.scale { return }
+    show(n)
+    tell(n)
+    host.win.core.pointer.repick()
+}
+/// It sticks to the edge of the scroll view it is in (facet 211).
+pub fn sticky(n: host.Node) -> bool needs { host.win.All, std.Unsafe } { !n.empty() && STICKY.on(n) }
+/// Has the scroll views around `n` show it.
+pub fn into_view(n: host.Node) needs { host.win.All, std.Unsafe } {
+    if n.empty() { return }
+    let f = n.frame()
+    show_part(n, host.Rect { x: 0.0, y: 0.0, w: f.w, h: f.h })
+}
+/// Has the scroll views around `n` show its part `part`, step by step outward.
+pub fn show_part(n: host.Node, part: host.Rect) needs { host.win.All, std.Unsafe } {
+    if n.empty() { return }
+    let r = ours_rect(part)
+    let p = n
+    while !p.parent().empty() {
+        let up = p.parent()
+        let inside = is_scroll(up) && view(up).content == p
+        let k: f32 = if inside { view(up).s.zoom.scale } else { 1.0 }
+        let f = p.frame()
+        r = Rect { x: r.x * k + f.x, y: r.y * k + f.y, w: r.w * k, h: r.h * k }
+        if inside {
+            // Here `r` is where it shows in the scroll view.
+            let v = view(up)
+            let to = shape(up, v).shows(v.at, r)
+            r.x -= to.x - v.at.x
+            r.y -= to.y - v.at.y
+            glide_to(up, to, 0)
+        }
+        p = up
+    }
+}
+/// Moves the innermost scroll view around `n` that can go that way. False when none could.
+pub fn scroll_by(n: host.Node, by: host.Point) -> bool needs { host.win.All, std.Unsafe } {
+    let s = around(n)
+    while !s.empty() {
+        let v = view(s)
+        if (v.s.flags & LOCKED) == 0 {
+            let to = shape(s, v).held(Point { x: v.at.x + by.x, y: v.at.y + by.y })
+            if to != v.at { stop(s); go(s, to); return true }
+        }
+        s = around(s.parent())
+    }
+    false
+}
+/// A wheel at `from`: true when it, or one around it, moved or could have.
+pub fn wheel_at(from: host.Node, delta: host.Point, precise: bool) -> bool needs { host.win.All, std.Unsafe } {
+    let d = ours(delta)
+    let n = from
+    while !n.empty() {
+        if is_scroll(n) && shape(n, view(n)).takes_wheel(d) {
+            let v = view(n)
+            if !precise && v.glide.edge != 0 { keep(n, { mut v => v.glide.edge = 0 }) }
+            if v.resting { keep(n, { mut v => v.resting = false; v.rested = v.at }) }
+            let heading: Option<Point> = if v.moving != 0 { .Some(v.glide.to) } else { .None }
+            let to = shape(n, v).wheeled(v.at, heading, d, precise)
+            if precise { stop(n); go(n, to) } else { glide_to(n, to, 0) }
+            host.cancel(view(n).rest)
+            let t = host.after(rest_after(precise).to_f64() / 1000.0, n.keep(), { r => rested(r) })
+            keep(n, { mut v => v.rest = t })
+            return true
+        }
+        n = n.parent()
+    }
+    false
+}
+fn rested(r: host.Ref) needs { host.win.All, std.Unsafe } {
+    let n = r.get()
+    if !is_scroll(n) { return }
+    keep(n, { mut v => v.rest = 0 })
+    settle(n)
+}
+/// A press that moved the content by hand let go.
+pub fn let_go(n: host.Node) needs { host.win.All, std.Unsafe } { if is_scroll(n) { settle(n) } }
+/// Shows the line at `y` of a scroll view's content, with some room around it.
+pub fn reveal_line(n: host.Node, y: f32) needs { host.win.All, std.Unsafe } {
+    if !is_scroll(n) { return }
+    let v = view(n)
+    let from = if v.moving != 0 { v.glide.to.y } else { v.at.y }
+    if shape(n, v).reveal(y, from) is .Some(to) { glide_to(n, Point { x: v.at.x, y: to }, 0) }
+}
+fn takes(n: host.Node, p: Press) -> bool needs { host.win.All, std.Unsafe } { shape(n, view(n)).takes_key(p) }
+/// A key in `w` that scrolls the view around the focus; with nothing focused, the first in the window that can. True when
+/// one did.
+pub fn key(w: host.Window, vk: u32, mods: u32) -> bool needs { host.win.All, std.Unsafe } {
+    let .Some(k) = key_of(vk) else { return false }
+    let (shift, ctrl) = ((mods & host.M_SHIFT) != 0, (mods & host.M_CTRL) != 0)
+    let .Some(p) = pressed(k, shift, ctrl, (mods & host.M_ALT) != 0, (mods & host.M_WIN) != 0) else { return false }
+    let start = w.focused()
+    let s = host.NONE
+    let n = around(start)
+    while !n.empty() && s.empty() {
+        if takes(n, p) { s = n }
+        n = around(n.parent())
+    }
+    if s.empty() && start.empty() {
+        // Nothing under a modal overlay scrolls.
+        let stage = host.win.core.hooks.ask_stage(w)
+        let all: Vec<host.Node> = [if stage.empty() { w.root() } else { stage }]
+        let i: u64 = 0
+        while i < all.len() && s.empty() {
+            let c = all[i]
+            i += 1
+            if c.hidden() { continue }
+            if is_scroll(c) && takes(c, p) { s = c; break }
+            for one in host.its().inside(c).children() { all.push(one) }
+        }
+    }
+    if s.empty() { return false }
+    let v = view(s)
+    let to = shape(s, v).keyed(if v.moving != 0 { v.glide.to } else { v.at }, p)
+    match to.end {
+        .Some(end) => {
+            // Event 3105: Home or End, and whether to the end it runs to.
+            let r = s.keep()
+            s.emit(3105, if end { 1.0 } else { 0.0 }, [])
+            let still = r.get()
+            if is_scroll(still) { glide_to(still, to.to, to.edge) }
+        },
+        .None => glide_to(s, to.to, 0),
+    }
+    true
+}

@@ -1,0 +1,176 @@
+/// Misspelled words, found by Windows' own checker in the language of the keyboard. Texts are looked through one after the
+/// other on a thread of their own with a COM apartment, and what was found comes back on the UI thread.
+namespace host.win.text.spell
+
+/// Hears what Windows' spell checker found in a text, on the UI thread: `spans` are pairs of where a misspelled word begins and
+/// how long it is, in UTF-16, `count` units in all; good during the call.
+// id d661c59f-5459-4b60-8ee2-64e0acc328cb
+pub trait SpellCalls {
+    fn found(spans: [u32])
+}
+
+/// A text to look through, and who hears what was found.
+@derive(Copy, win.Held) struct Look { text: win.Text, language: win.Text, who: win.Strong<host.SpellCalls> }
+/// The texts waiting, the event that wakes the thread, and whether it runs. Several threads use it: inside `QUEUE.with`.
+@derive(Copy, win.Held) struct Lookers { all: win.List<Look>, wake: u64, runs: bool }
+const LOOKERS: win.Fixed<Lookers> = win.fixed("host.win.text.spell.lookers")
+const QUEUE: win.Lock = win.lock("host.win.text.spell.queue")
+
+/// The checker of the language asked for last, one for each thread that asks: none when Windows has none for it.
+@derive(Copy, win.Held) struct Checker { language: win.Text, one: win.Strong<win.ISpellChecker> }
+const ON_UI: win.Fixed<Checker> = win.fixed("host.win.text.spell.ui")
+const ON_THREAD: win.Fixed<Checker> = win.fixed("host.win.text.spell.thread")
+
+/// The user's switch in the settings for typing, read once: 0 not yet, 1 on, 2 off.
+const WANTED: win.Fixed<u32> = win.fixed("host.win.text.spell.wanted")
+
+/// What the thread found, on its way to the UI thread.
+@derive(Copy, win.Held) struct Found { who: win.Strong<host.SpellCalls>, spans: win.List<host.win.text.spellmarks.Span> }
+/// A text the thread took, with a reference to who hears that it holds.
+struct Next { text: str, language: str, who: u64 }
+
+/// Looks through a text on the thread; `who` hears later, on the UI thread, where words are misspelled. Nothing when spelling
+/// is off or the text is empty.
+pub fn spell(text: str, move who: win.Own<host.SpellCalls>) needs { host.win.All, std.Unsafe } {
+    if !wanted() || text.len() == 0 {
+        host.later(Found { who: win.strong(who.it()), spans: win.List.new() }, { f => heard(f) })
+        who.release()
+        return
+    }
+    let look = Look { text: win.kept(text), language: win.kept(keyboard_language()), who: win.strong(who.it()) }
+    let first = QUEUE.with({ => queued(look) })
+    who.release()
+    if first { host.apart(0u32, { _ => work() }) }
+    let _ = win.SetEvent(win.HANDLE { raw: QUEUE.with({ => LOOKERS.get().wake }) })
+}
+/// Puts a text in line: whether the thread has to be started.
+fn queued(look: Look) -> bool needs { host.win.All, std.Unsafe } {
+    LOOKERS.edit({ mut s =>
+        s.all.push(look)
+        if s.wake == 0 { s.wake = win.CreateEventW(0, 0, 0, win.no_text()).raw }
+        let first = !s.runs
+        s.runs = true
+        first
+    })
+}
+
+/// The thread: one text after the other, for as long as the app runs.
+fn work() needs { host.win.All, std.Unsafe } {
+    let wake = win.HANDLE { raw: QUEUE.with({ => LOOKERS.get().wake }) }
+    loop {
+        if QUEUE.with({ => taken() }) is .Some(next) { looked(next); continue }
+        win.give_back()
+        // Should waiting ever fail, the next text starts another thread.
+        if win.WaitForSingleObject(wake, win.INFINITE) == win.WAIT_FAILED { break }
+    }
+    QUEUE.with({ => LOOKERS.edit({ mut s => s.runs = false }) })
+}
+/// The first text in line, out of it.
+fn taken() -> Option<Next> needs { host.win.All, std.Unsafe } {
+    let s = LOOKERS.get()
+    if s.all.len() == 0 { return .None }
+    let l = s.all.get(0)
+    let next = Next { text: l.text.get(), language: l.language.get(), who: win.own(l.who.get()).give() }
+    s.all.remove(0)
+    .Some(next)
+}
+fn looked(next: Next) needs { host.win.All, std.Unsafe } {
+    let who: win.Own<host.SpellCalls> = win.owned(next.who)
+    let spans: win.List<host.win.text.spellmarks.Span> = win.List.new()
+    for s in look(next.text, next.language) { spans.push(s) }
+    host.later(Found { who: win.strong(who.it()), spans }, { f => heard(f) })
+    who.release()
+}
+/// Where words of a text are misspelled, by the checker of this thread.
+fn look(text: str, language: str) -> Vec<host.win.text.spellmarks.Span> needs { host.win.All, std.Unsafe } {
+    let all: Vec<host.win.text.spellmarks.Span> = []
+    let c = checker(ON_THREAD, language)
+    defer c.release()
+    let errors = win.none<win.IEnumSpellingError>()
+    defer errors.release()
+    let wide = win.w(text)
+    let size = wide.len().to_u32()
+    if c.empty() || c.it().ComprehensiveCheck(wide, mut errors) < 0 || errors.empty() { return all }
+    loop {
+        let one = win.none<win.ISpellingError>()
+        if errors.it().Next(mut one) != win.S_OK { one.release(); break }
+        let at: u32 = 0
+        let length: u32 = 0
+        if one.it().get_StartIndex(mut at) >= 0 && one.it().get_Length(mut length) >= 0 { all.push(host.win.text.spellmarks.Span { at, length }) }
+        one.release()
+    }
+    host.win.text.spellmarks.checked(size, all[..])
+}
+/// On the UI thread: tells who asked.
+fn heard(f: Found) needs { host.win.All, std.Unsafe } {
+    let pairs: Vec<u32> = []
+    for i in 0..f.spans.len() {
+        let s = f.spans.get(i)
+        pairs.push(s.at)
+        pairs.push(s.length)
+    }
+    f.who.get().found(pairs[..])
+}
+
+/// What the word may have been meant to be, the likeliest first. On the UI thread.
+pub fn corrections(word: str) -> Vec<str> needs { host.win.All, std.Unsafe } {
+    let all: Vec<str> = []
+    let c = checker(ON_UI, keyboard_language())
+    defer c.release()
+    let found = win.none<win.IEnumString>()
+    defer found.release()
+    if c.empty() || c.it().Suggest(win.w(word), mut found) != win.S_OK || found.empty() { return all }
+    let s = win.cell(0u64)
+    defer s.release()
+    while all.len() < host.win.text.spellmarks.CORRECTIONS && found.it().Next(1, s.at(), 0) == win.S_OK { all.push(win.taken(s.get())) }
+    all
+}
+/// Adds a word to the user's dictionary. On the UI thread.
+pub fn learn(word: str) needs { host.win.All, std.Unsafe } {
+    let c = checker(ON_UI, keyboard_language())
+    defer c.release()
+    if !c.empty() { let _ = c.it().Add(win.w(word)) }
+}
+
+/// The checker for a language, kept for the thread that asks; empty when Windows has none for it.
+fn checker(kept: win.Fixed<Checker>, language: str) -> win.Own<win.ISpellChecker> needs { host.win.All, std.Unsafe } {
+    let last = kept.get()
+    if last.language.get() == language { return win.own(last.one.get()) }
+    let one = made(language)
+    kept.set(Checker { language: win.kept(language), one: win.strong(one.it()) })
+    one
+}
+fn made(language: str) -> win.Own<win.ISpellChecker> needs { host.win.All, std.Unsafe } {
+    let one = win.none<win.ISpellChecker>()
+    let maker = win.none<win.ISpellCheckerFactory>()
+    defer maker.release()
+    if win.CoCreateInstance(win.CLSID_SpellCheckerFactory, win.IUnknown { raw: 0 }, win.CLSCTX_INPROC_SERVER, mut maker) < 0 { return one }
+    let has: i32 = 0
+    if maker.it().IsSupported(win.w(language), mut has) < 0 || has == 0 { return one }
+    let _ = maker.it().CreateSpellChecker(win.w(language), mut one)
+    one
+}
+
+/// The language of the keyboard, else the user's.
+fn keyboard_language() -> str needs { host.win.All, std.Unsafe } {
+    let room = win.LOCALE_NAME_MAX_LENGTH.to_u64()
+    let id = (win.GetKeyboardLayout(0).raw & 0xffff).to_u32()
+    let name = win.cell([0u16; 85])
+    defer name.release()
+    if win.LCIDToLocaleName(id, name.at(), room.to_i32(), 0) != 0 { return win.text(name.at()) }
+    let user = Vec.filled(room, 0u16)
+    let _ = win.GetUserDefaultLocaleName(mut user, room.to_i32())
+    win.words(user[..])
+}
+fn wanted() -> bool needs { host.win.All, std.Unsafe } {
+    let known = WANTED.get()
+    if known != 0 { return known == 1 }
+    let on = win.cell(1u32)
+    defer on.release()
+    let size = win.cell(4u32)
+    defer size.release()
+    let _ = win.RegGetValueW(win.HKEY_CURRENT_USER, win.w("Software\\Microsoft\\TabletTip\\1.7"), win.w("EnableSpellchecking"), win.RRF_RT_REG_DWORD, 0, on.at(), size.at())
+    let yes = on.get() != 0
+    WANTED.set(if yes { 1u32 } else { 2u32 })
+    yes
+}

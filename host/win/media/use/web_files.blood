@@ -1,0 +1,313 @@
+// Adapted from other work and changed; see THIRD_PARTY.md.
+
+/// Files a web page brings: their names, and their way to where the app wants them.
+namespace host.win.media.use.web_files
+
+/// As media.blood reads them. The last three are why it was cancelled: the app did, nobody answered, downloads were turned off.
+const DOWN_OFFERED: u32 = 0
+const DOWN_STARTED: u32 = 1
+const DOWN_FINISHED: u32 = 2
+const DOWN_FAILED: u32 = 3
+const DOWN_CANCELLED: u32 = 4
+const DOWN_LATE: u32 = 5
+const DOWN_OFF: u32 = 6
+
+// Names and reasons
+
+/// COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON
+const STOPPED_SHORT: u32 = 10
+const STOPPED_CHANGED: u32 = 11
+const STOPPED_NO_RANGE: u32 = 18
+const STOPPED_PAUSED: u32 = 28
+const STOPPED: [str; 30] = [
+    "the download was interrupted", "the file could not be written", "access to the file was denied", "the disk is full"
+    "the file's name is too long", "the file is too large", "the file was found to be harmful", "the file is in use"
+    "a rule of this computer blocks the file", "the file failed a security check", "the file was too short"
+    "the file is not what the server promised", "the network failed", "the server took too long"
+    "the internet connection was lost", "the server is down", "the request was not valid", "the server failed"
+    "the server cannot go on with the file", "the server sent something else", "the server wants to know who asks"
+    "the server's certificate is not good", "the server refused", "the server gave an answer nobody expected"
+    "the file has another length than the server said", "the server led to another one", "the download was cancelled"
+    "the app is ending", "the download was paused", "the browser process ended"
+]
+fn why_stopped(reason: u32) -> str { STOPPED[if reason.to_u64() < STOPPED.len() { reason.to_u64() } else { 0 }].clone() }
+
+/// Whether a download is cancelled at once: WebView2 goes on by itself after some, so nobody could tell when it is over.
+fn given_up(reason: u32) -> bool {
+    reason == STOPPED_NO_RANGE || reason == STOPPED_CHANGED || reason == STOPPED_SHORT || reason == STOPPED_PAUSED
+}
+
+const DEVICES: [str; 6] = ["CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$"]
+const PORTS: [str; 13] = ["0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "¹", "²", "³"]
+
+/// A device of Windows, which no file may be called, whatever its ending: `con`, `COM1.txt`.
+fn is_device(name: str) -> bool {
+    let stem = name[..name.find(".") ?? name.len()]
+    stem = stem[..stem.rskip_bytes(stem.len(), { c => c == ' ' })]
+    for d in DEVICES { if std.text.eq_ignore_ascii_case(stem, d) { return true } }
+    if stem.len() < 4 || !stem.is_char_boundary(3) { return false }
+    if !std.text.eq_ignore_ascii_case(stem[..3], "COM") && !std.text.eq_ignore_ascii_case(stem[..3], "LPT") { return false }
+    for p in PORTS { if stem[3..] == p { return true } }
+    false
+}
+
+/// The most bytes of a name, and of the ending that is kept when it is cut.
+const NAME: u64 = 200
+const ENDING: u64 = 100
+
+/// The last part of a name a server gave, without what could lead elsewhere, hide it or turn its letters around.
+fn safe_name(from: str) -> str {
+    let s = ""
+    for c in host.win.media.use.web_going.last_part(from).chars() { if stays(c) { s.push_scalar(c) } }
+    s = trimmed(s).to_owned()
+    if s.len() > NAME {
+        let dot = s.rfind(".") ?? s.len()
+        if s.len() - dot > ENDING { dot = s.len() }
+        let end = s[dot..]
+        s = "${trimmed(s[..s.floor_char_boundary(std.num.min(dot, NAME - end.len()))])}$end"
+    }
+    if is_device(s) { s = "_$s" }
+    if s.is_empty() { "download" } else { s }
+}
+
+/// Whether a character may be in a name: no control character, no mark for the direction of text, none Windows forbids.
+fn stays(c: u32) -> bool {
+    match c {
+        '<' | '>' | ':' | '"' | '|' | '?' | '*' => false
+        0x061c | 0x200e | 0x200f => false
+        _ => c >= ' ' && !(c >= 0x7f && c < 0xa0) && !(c >= 0x202a && c <= 0x202e) && !(c >= 0x2066 && c <= 0x206f)
+    }
+}
+
+/// Without dots and spaces at both ends.
+fn trimmed(s: str) -> view str {
+    let from = s.len()
+    let to: u64 = 0
+    let at: u64 = 0
+    while at < s.len() {
+        let d = std.text.decode_char(s, at)
+        if d.c != '.' && !is_space(d.c) {
+            if from == s.len() { from = at }
+            to = at + d.len
+        }
+        at += d.len
+    }
+    if from < to { s[from..to] } else { "" }
+}
+
+/// What `iswspace` counts.
+fn is_space(c: u32) -> bool {
+    (c >= 9 && c <= 13) || c == ' ' || c == 0x85 || c == 0xa0 || c == 0x1680 || (c >= 0x2000 && c <= 0x200a) || c == 0x2028 || c == 0x2029
+        || c == 0x202f || c == 0x205f || c == 0x3000
+}
+
+// ---- One file on its way
+
+/// WebView2 writes it into a folder of its own beside its place, and it takes that place when it is whole.
+@derive(Copy, win.Held) struct Download {
+    owner: host.Ref
+    /// The view's page has to stay open until WebView2 has stopped writing.
+    page: win.Strong<win.IUnknown>
+    /// The app says where it goes.
+    asks: bool
+    /// While it is offered.
+    args: win.Strong<win.ICoreWebView2DownloadStartingEventArgs>, waits: win.Strong<win.ICoreWebView2Deferral>
+    file: win.Strong<win.ICoreWebView2DownloadOperation>
+    id: win.Text, url: win.Text, name: win.Text, path: win.Text, mime: win.Text, bytes: u64
+    place: win.Text, folder: win.Text, part: win.Text, replaces: bool
+    /// Why it is being cancelled, or `DOWN_STARTED`, and for a failure the words.
+    leaves: u32, broke: win.Text
+    late: u64
+}
+/// Those that are not over, by their ids. One whose view is gone stays until WebView2 is quiet.
+const ALL: win.Fixed<win.Table<Download>> = win.fixed("host.win.media.use.web_files.all")
+fn find(k: u64) -> Option<Download> needs { host.win.All, std.Unsafe } { ALL.get().get(k) }
+/// The one of a view that is not being cancelled.
+fn of(n: host.Node, id: str) -> Option<u64> needs { host.win.All, std.Unsafe } {
+    let k = win.key(id)
+    let .Some(d) = find(k) else { return .None }
+    if d.owner.id == n.id() && d.leaves == DOWN_STARTED { .Some(k) } else { .None }
+}
+
+/// StateChanged of one, whose key it has.
+const HEARS: win.Kind<u64> = win.kind("host.win.media.use.web_files.hears")
+
+pub fn load() needs { host.win.All, std.Unsafe } {
+    HEARS.begin()
+    win.ICoreWebView2StateChangedEventHandler_on.Invoke(HEARS.face(), { me, _, _ => heard(HEARS.state(me)) })
+    HEARS.done()
+}
+/// What follows may close the page this comes from.
+fn heard(k: u64) -> i32 needs { host.win.All, std.Unsafe } { host.later(k, { k => looked(k) }); win.S_OK }
+
+pub fn starting(n: host.Node, a: win.ICoreWebView2DownloadStartingEventArgs) -> i32 needs { host.win.All, std.Unsafe } {
+    let _ = a.put_Handled(1) // nothing of WebView2's own shows
+    if n.empty() { let _ = a.put_Cancel(1); return win.S_OK } // the view is on its way out
+    let now = host.now()
+    host.win.media.use.web.WEB.edit(n.calls(), { mut s => s.brought_file = now })
+    let s = host.win.media.use.web.state(n)
+    if s.flags & (host.win.media.use.web.W_SAVE | host.win.media.use.web.W_ASK) == 0 { let _ = a.put_Cancel(1); return win.S_OK }
+    let id = host.win.media.media.lower(host.win.system.common.unique_name())
+    let waits = win.none<win.ICoreWebView2Deferral>()
+    defer waits.release()
+    let _ = a.GetDeferral(mut waits)
+    let file = win.none<win.ICoreWebView2DownloadOperation>()
+    defer file.release()
+    let _ = a.get_DownloadOperation(mut file)
+    let name = safe_name(host.win.media.use.web.words({ mut to => a.get_ResultFilePath(mut to) }))
+    let long: i64 = 0
+    let _ = file.it().get_TotalBytesToReceive(mut long)
+    let d = Download {
+        owner: n.keep(), page: s.page, asks: s.flags & host.win.media.use.web.W_ASK != 0
+        args: win.strong(a), waits: win.strong(waits.it()), file: win.strong(file.it()), id: win.kept(id), name: win.kept(name), path: win.kept("")
+        url: win.kept(host.win.media.use.web.words({ mut to => file.it().get_Uri(mut to) })), mime: win.kept(host.win.media.use.web.words({ mut to => file.it().get_MimeType(mut to) }))
+        bytes: if long > 0 { long.to_u64() } else { 0 }, place: win.kept(""), folder: win.kept(""), part: win.kept(""), replaces: false
+        leaves: DOWN_STARTED, broke: win.kept(""), late: 0
+    }
+    let k = win.key(id)
+    ALL.edit({ mut all => all.set(k, d) })
+    if d.asks { wait(k); tell(d, DOWN_OFFERED, ""); return win.S_OK }
+    let why = save(k, "downloads/$id/$name", false)
+    if !why.is_empty() { end(k, DOWN_FAILED, why) }
+    win.S_OK
+}
+/// An offer nobody answers ends after a minute.
+fn wait(k: u64) needs { host.win.All, std.Unsafe } { let timer = host.after(60.0, k, { k => unanswered(k) }); ring(k, timer) }
+fn unanswered(k: u64) needs { host.win.All, std.Unsafe } { if find(k) is .Some(d) { if !d.waits.empty() { cancel(k, DOWN_LATE) } } }
+/// The timer that counts for it from now on.
+fn ring(k: u64, timer: u64) needs { host.win.All, std.Unsafe } {
+    if find(k) is .Some(d) { host.cancel(d.late); ALL.edit({ mut all => all.edit(k, { mut d => d.late = timer }) }) }
+}
+
+pub struct Bad { status: i32, why: str }
+/// The app says where one goes that was offered. None when it went well.
+pub fn save_to(n: host.Node, id: str, path: str, over: bool) -> Option<Bad> needs { host.win.All, std.Unsafe } {
+    let none = Bad { status: host.win.media.media.NOTHING, why: "no download with this id waits" }
+    let .Some(k) = of(n, id) else { return .Some(none) }
+    let .Some(d) = find(k) else { return .Some(none) }
+    if d.waits.empty() { return .Some(none) }
+    let why = save(k, path, over)
+    if why.is_empty() { return .None }
+    wait(k)
+    .Some(Bad { status: host.win.media.media.FAILED, why })
+}
+/// Starts writing for `to`, or says why not; then it still waits.
+fn save(k: u64, to: str, over: bool) -> str needs { host.win.All, std.Unsafe } {
+    let .Some(d) = find(k) else { return "" }
+    let place = host.win.system.files.file_of(to)
+    if place.is_empty() { return host.win.system.files.outside(to) }
+    let there = win.GetFileAttributesW(host.win.media.media.at(place))
+    if there != win.INVALID_FILE_ATTRIBUTES && (!over || there & win.FILE_ATTRIBUTE_DIRECTORY != 0) { return "there already: $to" }
+    let folder = "${host.win.system.files.folder_of(place)}\\.vein-${d.id.get()}"
+    if !host.win.system.files.make_folder(folder) { return host.win.media.media.failure_now().1 }
+    let _ = win.SetFileAttributesW(host.win.media.media.at(folder), win.FILE_ATTRIBUTE_HIDDEN)
+    let part = "$folder\\${host.win.system.files.name_of(place)}"
+    let hr = d.args.get().put_ResultFilePath(win.w(part))
+    if hr < 0 { let _ = win.RemoveDirectoryW(host.win.media.media.at(folder)); return host.win.media.media.said(hr) }
+    let (path, place, folder, part) = (win.kept(to), win.kept(place), win.kept(folder), win.kept(part))
+    ALL.edit({ mut all => all.edit(k, { mut d => d.path = path; d.place = place; d.folder = folder; d.part = part; d.replaces = over }) })
+    ring(k, 0)
+    let hears: win.Own<win.ICoreWebView2StateChangedEventHandler> = HEARS.make()
+    defer hears.release()
+    HEARS.edit(hears.it(), { mut s => s = k })
+    let t = win.EventRegistrationToken {}
+    let _ = d.file.get().add_StateChanged(hears.it(), mut t)
+    go_on(k)
+    if find(k) is .Some(d) { tell(d, DOWN_STARTED, "") }
+    ""
+}
+/// It is no offer any more: WebView2 goes on with what was said.
+fn go_on(k: u64) needs { host.win.All, std.Unsafe } {
+    let .Some(d) = find(k) else { return }
+    let waits = win.own(d.waits.get())
+    defer waits.release()
+    ALL.edit({ mut all => all.edit(k, { mut d => d.args = win.strong(win.ICoreWebView2DownloadStartingEventArgs { raw: 0 }); d.waits = win.strong(win.ICoreWebView2Deferral { raw: 0 }) }) })
+    let _ = waits.it().Complete()
+}
+
+/// The app wants it no more.
+pub fn drop(n: host.Node, id: str) needs { host.win.All, std.Unsafe } { if of(n, id) is .Some(k) { cancel(k, DOWN_CANCELLED) } }
+/// All of a view.
+pub fn cancel_all(n: host.Node, why: u32) needs { host.win.All, std.Unsafe } {
+    let me = n.id() // a view that is on its way out has another slot
+    for k in ALL.get().keys() { if find(k) is .Some(d) { if d.owner.id == me { cancel(k, why) } } }
+}
+fn cancel(k: u64, why: u32) needs { host.win.All, std.Unsafe } {
+    let .Some(d) = find(k) else { return }
+    if !d.waits.empty() { end(k, why, ""); return }
+    if d.leaves != DOWN_STARTED { return }
+    // What it wrote goes once WebView2 has stopped writing.
+    ALL.edit({ mut all => all.edit(k, { mut d => d.leaves = why }) })
+    let _ = d.file.get().Cancel()
+    let timer = host.after(10.0, k, { k => give_up(k) })
+    ring(k, timer)
+}
+fn give_up(k: u64) needs { host.win.All, std.Unsafe } { if find(k) is .Some(d) { end(k, d.leaves, "") } }
+
+fn looked(k: u64) needs { host.win.All, std.Unsafe } {
+    let .Some(d) = find(k) else { return }
+    let (state, reason) = (win.COREWEBVIEW2_DOWNLOAD_STATE_IN_PROGRESS, 0u32)
+    if d.file.get().get_State(mut state) < 0 || state == win.COREWEBVIEW2_DOWNLOAD_STATE_IN_PROGRESS { return }
+    if d.leaves != DOWN_STARTED { end(k, d.leaves, ""); return }
+    if state == win.COREWEBVIEW2_DOWNLOAD_STATE_COMPLETED { finished(k, d); return }
+    let _ = d.file.get().get_InterruptReason(mut reason)
+    let why = why_stopped(reason)
+    if !given_up(reason) { end(k, DOWN_FAILED, why); return }
+    let broke = win.kept(why)
+    ALL.edit({ mut all => all.edit(k, { mut d => d.broke = broke }) })
+    cancel(k, DOWN_FAILED)
+}
+fn finished(k: u64, d: Download) needs { host.win.All, std.Unsafe } {
+    let (part, place) = (d.part.get(), d.place.get())
+    let is = win.cell(win.WIN32_FILE_ATTRIBUTE_DATA {})
+    defer is.release()
+    if win.GetFileAttributesExW(host.win.media.media.at(part), win.GetFileExInfoStandard, is.at()) == 0 || is.get().dwFileAttributes & win.FILE_ATTRIBUTE_DIRECTORY != 0 {
+        end(k, DOWN_FAILED, "the file is gone")
+        return
+    }
+    let moved = if d.replaces { host.win.system.files.moved_over(part, place) == 0 }
+        else { win.MoveFileExW(host.win.media.media.at(part), host.win.media.media.at(place), win.MOVEFILE_WRITE_THROUGH) != 0 }
+    if !moved { end(k, DOWN_FAILED, host.win.media.media.failure_now().1); return }
+    // The size a server says may be that of the packed file; WebView2 has checked that all of it came.
+    let size = (is.get().nFileSizeHigh.to_u64() << 32) | is.get().nFileSizeLow.to_u64()
+    ALL.edit({ mut all => all.edit(k, { mut d => d.bytes = size }) })
+    end(k, DOWN_FINISHED, "")
+}
+fn end(k: u64, how: u32, why: str) needs { host.win.All, std.Unsafe } {
+    let .Some(d) = find(k) else { return }
+    let box = win.boxed(d)
+    defer box.release()
+    if !d.waits.empty() { let _ = d.args.get().put_Cancel(1) }
+    go_on(k)
+    ALL.edit({ mut all => all.remove(k) })
+    host.cancel(d.late)
+    if !d.folder.empty() {
+        clear(d.folder.get())
+        // The folder that was made for it alone.
+        if how != DOWN_FINISHED && !d.asks { let _ = win.RemoveDirectoryW(host.win.media.media.at(host.win.system.files.folder_of(d.place.get()))) }
+    }
+    host.later(d.page, { _ => () })
+    tell(d, how, if how == DOWN_FAILED && why.is_empty() { d.broke.get() } else { why })
+}
+/// Takes the files of a folder away, and the folder.
+fn clear(folder: str) needs { host.win.All, std.Unsafe } {
+    let at = host.win.system.files.long_path(folder)
+    let f = win.WIN32_FIND_DATAW {}
+    let all = win.FindFirstFileW(win.w("$at\\*"), mut f)
+    if all != win.INVALID_HANDLE_VALUE {
+        loop {
+            if f.dwFileAttributes & win.FILE_ATTRIBUTE_DIRECTORY == 0 { let _ = win.DeleteFileW(win.w("$at\\${win.words(f.cFileName[..])}")) }
+            if win.FindNextFileW(all, mut f) == 0 { break }
+        }
+        let _ = win.FindClose(all)
+    }
+    let _ = win.RemoveDirectoryW(win.w(at))
+}
+fn tell(d: Download, what: u32, why: str) needs { host.win.All, std.Unsafe } {
+    let b = host.bytes()
+    for one in [d.id, d.url, d.name, d.path, d.mime] { b.str(one.get()) }
+    b.u32((d.bytes & 0xffff_ffff).to_u32())
+    b.u32((d.bytes >> 32).to_u32())
+    b.str(why)
+    host.win.media.media.tell(d.owner, host.win.media.media.ON_WEB_DOWNLOAD, what.to_f32(), b.all())
+}

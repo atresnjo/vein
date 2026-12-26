@@ -5,7 +5,8 @@
 ///                                                              writes latest.json and latest.json.sig
 ///
 /// URL is where the archive will be: a whole address, or its name when it lies next to the feed. An update for both
-/// kinds of Mac is one feed: the second `feed` adds to a latest.json of the same version.
+/// kinds of Mac is one feed: the second `feed` adds to a latest.json of the same version. So does one for Windows, where the
+/// app is its folder with the .exe, as `vein package --windows --zip` leaves it in build/APP-windows-ARCH/package.
 namespace feed
 
 /// What of Core Foundation reads the app's Info.plist and its program's kinds. References are addresses; it lets
@@ -97,19 +98,69 @@ fn runs(archs: u64, kind: i32) -> bool needs { F, std.Unsafe } {
     false
 }
 
+/// What a feed tells of an app: its id, its version, and the names of the systems it is for.
+struct About { id: str, version: str, platforms: Vec<str> }
+
+fn word_at(b: [u8], at: u64) -> u32 { if at + 4 > b.len() { 0 } else { b[at].to_u32() | b[at + 1].to_u32() << 8 | b[at + 2].to_u32() << 16 | b[at + 3].to_u32() << 24 } }
+/// The value on the line `key=value` that begins at `at`, and where the next line does; or "" and `at`.
+fn line_at(b: [u8], at: u64, key: str) -> (str, u64) {
+    let k = std.bytes.of_str(key)
+    if at + k.len() > b.len() || std.bytes.find(b, at, at + k.len(), k[..]) != at { return ("", at) }
+    let end = std.bytes.find_byte(b, at, b.len(), 10)
+    (std.text.from_utf8_slice(b[at + k.len()..end]) catch { _ => "" }, std.num.min(end + 1, b.len()))
+}
+/// An app for Windows: the .exe with the name of its folder, which has its settings among its resources
+/// (tools/windows/vein.sh). Its id is "" when it is none.
+fn windows_app(folder: str) -> About needs { std.sys.Fs } {
+    let (id, version) = ("", "")
+    let platforms: Vec<str> = Vec.new()
+    let name = ""
+    for p in folder.split("/") { if p != "" { name = p.clone() } }
+    let program = std.sys.Fs.read("$folder/$name.exe") catch { _ => Vec.new() }
+    let b = program.view_of()
+    if b.len() < 64 || b[0] != 77 || b[1] != 90 { return About { id, version, platforms } }
+    let at = 0u64
+    while id == "" {
+        at = std.bytes.find(b, at, b.len(), b"app=")
+        if at >= b.len() { break }
+        let (_, second) = line_at(b, at, "app=")
+        let (_, third) = line_at(b, second, "name=")
+        let (is, fourth) = line_at(b, third, "id=")
+        let (of, fifth) = line_at(b, fourth, "version=")
+        if third > second && fifth > fourth { id = is; version = of }
+        at += 4
+    }
+    // What it runs on: IMAGE_FILE_MACHINE_ARM64 or _AMD64, behind the mark at the place the 60th byte names.
+    let machine = word_at(b, word_at(b, 60).to_u64() + 4) & 0xFFFF
+    if machine == 0xAA64 { platforms.push("windows-aarch64") }
+    if machine == 0x8664 { platforms.push("windows-x86_64") }
+    About { id, version, platforms }
+}
+/// An app for the Mac; its id is "" when it is none.
+fn mac_app(app: str) -> About needs { F, std.Unsafe, std.mem.Arena, std.sys.Fs } {
+    let platforms: Vec<str> = Vec.new()
+    let plist = std.sys.Fs.read("$app/Contents/Info.plist") catch { _ => Vec.new() }
+    let info = if plist.len() == 0 { 0u64 } else { F.CFPropertyListCreateWithData(0, F.CFDataCreate(0, .Some(plist[..]), plist.len().to_i64()), 0, 0, 0) }
+    if info == 0 || F.CFGetTypeID(info) != F.CFDictionaryGetTypeID() || info_string(info, c"CFBundleExecutable") == "" { return About { id: "", version: "", platforms } }
+    let name = std.ffi.CStr.from_str(app) catch { _ => return About { id: "", version: "", platforms } }
+    let bundle = F.CFBundleCreate(0, F.CFURLCreateFromFileSystemRepresentation(0, name, app.len().to_i64(), true))
+    let archs = if bundle == 0 { 0u64 } else { F.CFBundleCopyExecutableArchitectures(bundle) }
+    if runs(archs, ARM64) { platforms.push("macos-aarch64") }
+    if runs(archs, X86_64) { platforms.push("macos-x86_64") }
+    About { id: info_string(info, c"CFBundleIdentifier"), version: info_string(info, c"CFBundleShortVersionString"), platforms }
+}
+
 /// Writes latest.json and its signature, and answers what it holds; or "!" and why not.
 fn feed(args: Vec<str>) -> str needs { F, std.Unsafe, std.mem.Arena, std.sys.Fs } {
     let seed: [u8; 32] = [0u8; 32]
     let bad = seed_of(args[1], mut seed)
     if bad.len() > 0 { return bad }
     let app = args[2]
-    let plist = std.sys.Fs.read("$app/Contents/Info.plist") catch { _ => Vec.new() }
-    let info = if plist.len() == 0 { 0u64 } else { F.CFPropertyListCreateWithData(0, F.CFDataCreate(0, .Some(plist[..]), plist.len().to_i64()), 0, 0, 0) }
-    if info == 0 || F.CFGetTypeID(info) != F.CFDictionaryGetTypeID() { return "!$app is no app" }
-    let id = info_string(info, c"CFBundleIdentifier")
-    let version = info_string(info, c"CFBundleShortVersionString")
-    let program = info_string(info, c"CFBundleExecutable")
-    if id.len() == 0 || version.len() == 0 || program.len() == 0 { return "!$app is no app" }
+    let about = windows_app(app)
+    if about.id == "" { about = mac_app(app) }
+    let (id, version) = (about.id.clone(), about.version.clone())
+    if id.len() == 0 || version.len() == 0 { return "!$app is no app" }
+    if about.platforms.len() == 0 { return "!$app is for no system that updates" }
     let archive = std.sys.Fs.read(args[3]) catch { _ => return "!${args[3]} cannot be read" }
 
     let j = Json { nodes: Vec.new() }
@@ -133,12 +184,7 @@ fn feed(args: Vec<str>) -> str needs { F, std.Unsafe, std.mem.Arena, std.sys.Fs 
             }
         }
     }
-    let name = std.ffi.CStr.from_str(app) catch { _ => return "!$app is no app" }
-    let bundle = F.CFBundleCreate(0, F.CFURLCreateFromFileSystemRepresentation(0, name, app.len().to_i64(), true))
-    let archs = if bundle == 0 { 0u64 } else { F.CFBundleCopyExecutableArchitectures(bundle) }
-    if runs(archs, ARM64) { j.put(platforms, "macos-aarch64", asset) }
-    if runs(archs, X86_64) { j.put(platforms, "macos-x86_64", asset) }
-    if j.nodes[platforms].keys.len() == 0 { return "!$program runs on no Mac" }
+    for p in about.platforms { j.put(platforms, p, asset) }
     let top = j.object()
     j.put(top, "id", j.string(id))
     j.put(top, "version", j.string(version))
