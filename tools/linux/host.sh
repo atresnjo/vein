@@ -30,25 +30,13 @@ stage_linux() {
   } > "$1/load.new"; put "$1/load.new" "$1/host/load.blood"
 }
 
-# llvm-ar for Blood's static libraries, from Homebrew's LLVM.
-linux_llvm() {
-  for d in ${VEIN_LLVM:+"$VEIN_LLVM/bin"} /opt/homebrew/opt/llvm@22/bin /opt/homebrew/opt/llvm/bin; do
-    [ -x "$d/llvm-ar" ] && { export BLOOD_LLVM_BIN="$d"; return 0; }
-  done
-  die "there is no LLVM with llvm-ar: brew install llvm"
-}
-
-# The Blood triple of $1, arm64 or x64.
-linux_triple() { case $1 in x64) echo x86_64-unknown-linux-gnu ;; *) echo aarch64-unknown-linux-gnu ;; esac; }
-
 # The host as one static library, $1/libveinhost.a, for the processor $2, with the parts named in $3. Its runtime is its
 # own (`--rt-prefix vein_hostrt`), beside the app's (`--rt-prefix vein_app`). The 64 zeros of `vein_ground`
-# (gtk/rt.blood) are $1/ground.s, which the linker on Linux assembles.
+# (gtk/rt.blood) are $1/ground.s, which the link assembles. tools/linux/vein.sh calls it, after env.sh found LLVM.
 linux_host() {
-  linux_llvm
   stage_linux "$1" "$3"
   printf '\t.bss\n\t.globl vein_ground\n\t.hidden vein_ground\n\t.p2align 4\nvein_ground:\n\t.zero 64\n\t.size vein_ground, 64\n\t.section .note.GNU-stack,"",@progbits\n' > "$1/ground.s"
-  (cd "$1" && blood build host --emit staticlib --target "$(linux_triple "$2")" --rt-prefix vein_hostrt --release --opt z -o libveinhost.new 2>&1 | grep -v '^### ') >&2
+  (cd "$1" && blood build host --emit staticlib --target "linux-$2" --rt-prefix vein_hostrt --release --opt z -o libveinhost.new 2>&1 | grep -v '^### ') >&2
   [ -f "$1/libveinhost.new" ] || return 1
   mv "$1/libveinhost.new" "$1/libveinhost.a"
 }
