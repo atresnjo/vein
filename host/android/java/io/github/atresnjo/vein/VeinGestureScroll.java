@@ -64,6 +64,7 @@ final class VeinGestureScroll extends VeinScroll {
     private VelocityTracker speed;
     private boolean dragging, swiping, pinching, lifting, pulling, liftNow, flung;
     private float downX, downY, lastX, lastY;
+    private float downWX, downWY;            // where the finger went down, in the window
     private int ways;                        // which ways this drag goes: 1 sideways, 2 down, 3 both
     private float beganX, beganY;            // where a drag began, for one stop at a time
     // A glide from code, or to a stop.
@@ -399,6 +400,18 @@ final class VeinGestureScroll extends VeinScroll {
         if (!across && (tall() || pullable() || ((flags & STIFF) == 0 && !wide()))) return wide() ? 3 : 2;
         return 0;
     }
+    /** A scroll view inside, under where the finger went down, can go the way it goes, or be pulled to refresh: that
+     *  one takes the drag, and gives what it has no room for to this one. */
+    private boolean inner(float dx, float dy) {
+        boolean across = Math.abs(dx) > Math.abs(dy), below = false;
+        for (View v : VeinGesture.path(downWX, downWY)) {
+            if (v == this) { below = true; continue; }
+            VeinGestureScroll s = below ? of(v) : null;
+            if (s == null || (s.flags & LOCKED) != 0) continue;
+            if (across ? s.canScrollHorizontally(dx < 0 ? 1 : -1) : s.canScrollVertically(dy < 0 ? 1 : -1) || dy > 0 && s.pullable()) return true;
+        }
+        return false;
+    }
     private void begin(int w) {
         ways = w;
         dragging = true;
@@ -414,6 +427,9 @@ final class VeinGestureScroll extends VeinScroll {
         int a = e.getActionMasked();
         if (a == MotionEvent.ACTION_DOWN) {
             downX = lastX = e.getX(); downY = lastY = e.getY();
+            int[] at = new int[2];
+            getLocationInWindow(at);
+            downWX = at[0] + downX; downWY = at[1] + downY;
             dragging = swiping = pinching = lifting = liftNow = false;
             if (speed != null) speed.recycle();
             speed = VelocityTracker.obtain();
@@ -442,6 +458,7 @@ final class VeinGestureScroll extends VeinScroll {
                 return true;
             }
             int w = way(dx, dy);
+            if (w != 0 && inner(dx, dy)) w = 0;
             if (w != 0) { begin(w); lastX = e.getX(); lastY = e.getY(); return true; }
             return false;
         }
