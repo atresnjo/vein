@@ -165,8 +165,8 @@ borders that are dashed or bent go by way of Cairo.
 - **A shader** is compiled the first time it is seen, by OpenGL 3.3 or OpenGL ES 3. Without OpenGL, or with a source that does not compile, the node
   shows without it, and the log says why once. One that nobody sees, or that is paused, asks for no frames.
 - **With less motion** (`draw.frames.reduced()`) what would move fades, and loops and shaders by the clock hold still.
-- **Who moves pages** asks `draw.over.passes(page)` whether it comes through a shader, and then calls `draw.over.pass(page, stack, back)` in
-  place of a motion of its own.
+- **A page that comes or goes through a shader**: the stack (`native/nav.blood`) calls `draw.over.had(stack, picture)` and
+  `draw.over.pass(page, stack, back)` in place of a motion of its own, and draws by way of `draw.over.through` while `draw.over.passing(stack)`.
 - **PDF** needs Poppler, which is under the GPL: an app has it when its `vein.conf` says `LINUX_PDF=poppler`, else a PDF does not load.
 - **Not here**: a material that shows the desktop behind the window, which GTK has no way to; and most symbols are one layer, so a palette gives
   them one color, as on Windows.
