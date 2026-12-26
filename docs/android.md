@@ -386,12 +386,13 @@ A part that has something to rest registers a `VeinLife.Life` with `VeinLife.on`
   points, as on Apple. A `Type` with `max_scale` multiplies its sizes by its own scale instead. `Env.text_scale` tells
   the app the scale.
 - **A `Type`**: families (below), italic, line height (`LineHeight`, every line that tall with its letters in the
-  middle), spacing (`setLetterSpacing` in ems), tabular and old digits and small caps (font features `tnum`, `onum`,
-  `smcp`), lines under and through (`Rule`, drawn by `VeinText`: solid, double, dotted, dashed, thick, in their color,
-  thickness and distance), letters (upper, lower, title, when that keeps the length), the cut (`TruncateAt` END, and
-  START or MIDDLE on one line; none for `Clip`), justified (Android 8 and later), reading direction, shrinking (drawn
-  smaller, down to `shrink`, before anything is cut: the layout at a wider width and the canvas scaled), selectable, the
-  selection's color, the shadow (`setShadowLayer`).
+  middle; in text of size 0 it grows with the user's font scale as the letters do), spacing (`setLetterSpacing` in ems),
+  tabular and old digits and small caps (font features `tnum`, `onum`, `smcp`), lines under and through (`Rule`, drawn
+  by `VeinText`: solid, double, dotted, dashed, thick, in their color, thickness and distance), letters (upper, lower,
+  title, when that keeps the length), the cut (`TruncateAt` END, and START or MIDDLE on one line; none for `Clip`),
+  justified (Android 8 and later), reading direction, shrinking (drawn smaller, down to `shrink`, before anything is
+  cut: the layout at a wider width and the canvas scaled), selectable, the selection's color, the shadow
+  (`setShadowLayer`).
 - **A run**: colors, a box behind the letters with its corners (`Box`, as tall as the run's font), size, weight, mono,
   family, italic, spacing, lines, rise (`Rise`, which also grows its line), a picture, a view among the words, a link.
 - **Links**: a text with links takes touches on them only (6 points of slop) and tells `ON_LINK` (11) with the name;
@@ -1616,8 +1617,6 @@ In the third run, after `main` was merged in:
 
 ### What is still open
 
-- At twice the font size, a paragraph with a set line height overlaps its lines; the Apple host has the same rule. It
-  needs a change to shared code, for every platform.
 - Android's own player takes no HLS in fMP4 parts, and stops its media server on the TS variant of Apple's advanced
   sample: see [what Android has no counterpart for, in A7](#what-android-has-no-counterpart-for-in-a7).
 - At a font scale of 1.3, a run of a set size among words ("larger", 19 points) looked smaller than the words around it;
