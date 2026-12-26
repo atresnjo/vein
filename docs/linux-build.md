@@ -43,7 +43,7 @@ tools/linux/box --x64 sysroot
 
 **On Linux**, either the same container (Docker or Podman), with `clang`, `lld` and `llvm` outside it, or no container at all: the packages
 that `tools/linux/Containerfile` names, on Ubuntu 24.04 or Debian 13. For the machine's own processor the build uses its libraries; for the
-other one it wants `tools/linux/box --x64 sysroot` too. Blood 0.0.23 goes into `~/.blood/toolchains/v0.0.23`, or name its folder in `VEIN_BLOOD`.
+other one it wants `tools/linux/box --x64 sysroot` too. Blood 0.0.24 goes into `~/.blood/toolchains/v0.0.24`, or name its folder in `VEIN_BLOOD`.
 
 ## Is all well?
 

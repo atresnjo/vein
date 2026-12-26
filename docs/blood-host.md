@@ -7,8 +7,8 @@ runtime. There is no Objective-C or C in the repository, and Swift only where Ap
 in `bin/vein` compiles both, and no other app needs Swift or is linked with any.
 This guide is for whoever changes the host or adds to it.
 
-**Blood 0.0.23** is needed, the version `bin/vein` is pinned to: `bin/vein doctor`. Another version may refuse
-this code or lay it out differently. Install that one rather than changing the pin: `blood toolchain install 0.0.23` puts it beside
+**Blood 0.0.24** is needed, the version `bin/vein` is pinned to: `bin/vein doctor`. Another version may refuse
+this code or lay it out differently. Install that one rather than changing the pin: `blood toolchain install 0.0.24` puts it beside
 others in `~/.blood/toolchains`, and `bin/vein` takes it from there, whichever is the default. `VEIN_BLOOD` names another folder that has it.
 
 Blood up to 0.0.22 waits for other threads with `__ulock_wait` and `__ulock_wake`, which are private to Apple: do not put an app
