@@ -1,0 +1,250 @@
+/// The host's half of a `Probe`: it reads what the app asks of the host and does it without a window, as far as that
+/// can be done without one. Time is the probe's own clock, files are kept in memory, and what needs an answer from the
+/// world waits for the test to give it.
+namespace vein
+
+const DO_AFTER: u32 = 0
+const DO_EVERY: u32 = 1
+const DO_SETTLE: u32 = 2
+
+/// What the host's controls send, as host/shared/plug.blood and native/native.blood have it.
+const NATIVE_PRESS: u32 = 4200
+const NATIVE_CHOOSE: u32 = 4201
+const NATIVE_VALUE: u32 = 4202
+const NATIVE_TEXT: u32 = 4203
+const NATIVE_SUBMIT: u32 = 4204
+const NATIVE_SLIDE: u32 = 1100
+const NAV_POP: u32 = 3501
+const NAV_BACK: u32 = 3502
+
+/// A request of the app that waits for its answer, by its number: what it is, and the file or program it is about.
+struct Asked { id: u32, name: str, about: str = "" }
+/// Something due at `due` on the probe's clock: an `after`, an `every`, a motion that comes to rest.
+@derive(Copy)
+struct Timer { due: u64, what: u32, id: u64, ms: u32 = 0 }
+/// A file of `Cmds.save` and `Cmds.load`.
+struct File { name: str, body: std.bytes.Bytes }
+
+fn skip_blob(b: [u8], at: u64) -> u64 { at + 4 + (u32_at(b, at).to_u64() + 3) / 4 * 4 }
+fn blob_of(b: [u8], at: u64) -> [u8] from { b } {
+    if at + 4 > b.len() { return b[0..0] }
+    let n = u32_at(b, at).to_u64()
+    if at + 4 + n > b.len() { return b[0..0] }
+    b[at + 4..at + 4 + n]
+}
+fn blob_text(b: [u8], at: u64) -> str { std.text.from_utf8_lossy(blob_of(b, at)) }
+/// The last part of a path, as the host stores a file by it.
+fn file_name(path: str) -> str {
+    let parts = path.split("/")
+    if parts.len() == 0 { "" } else { parts[parts.len() - 1].clone() }
+}
+
+/// Reads one batch of operations: the view changes the host would apply, and what the app asked of it.
+fn Probe.heard<S: App<Msg> + std.Storable, Msg: std.Storable>(mut t: Probe<S, Msg>, b: [u8]) {
+    let at: u64 = 0
+    while at + 8 <= b.len() {
+        let op = u32_at(b, at)
+        let a = u32_at(b, at + 4)
+        if op == OP_CREATE { at += 16 }
+        else if op == OP_REMOVE { at += 8 }
+        else if op == OP_ORDER { at += 12 + u32_at(b, at + 8).to_u64() * 4 }
+        else if op == OP_FRAME { if u32_at(b, at + 8) == 1 { t.moved.push(a) }; at += 28 }
+        else if op == OP_PAINT { at += 48 }
+        else if op == OP_TEXT { at = skip_blob(b, skip_blob(b, at + 36)) }
+        else if op == OP_VALUE || op == OP_CONTENT { at += 16 }
+        else if op == OP_FACET { at = skip_blob(b, at + 12) }
+        else if op == OP_FACET_GONE { at += 12 }
+        else if op == OP_NATIVE { at = skip_blob(b, skip_blob(b, at + 12)) }
+        else if op == OP_NATIVE_SET || op == OP_LISTEN { at = skip_blob(b, if op == OP_LISTEN { skip_blob(b, at + 8) } else { at + 8 }) }
+        else if op == 20 {
+            // exec: the arguments, then what goes to standard input.
+            let p = at + 12
+            let program = if u32_at(b, at + 8) > 0 { blob_text(b, p) } else { "" }
+            for _ in 0..u32_at(b, at + 8) { p = skip_blob(b, p) }
+            at = skip_blob(b, p)
+            t.asked.push(Asked { id: a, name: "exec", about: program })
+        }
+        else if op == 21 { t.asked.push(Asked { id: a, name: "load", about: file_name(blob_text(b, at + 8)) }); at = skip_blob(b, at + 8) }
+        else if op == 22 {
+            let name = file_name(blob_text(b, at + 4))
+            let p = skip_blob(b, at + 4)
+            t.files.retain { f => f.name != name }
+            let body = std.bytes.Bytes.new()
+            body.push_bytes(blob_of(b, p))
+            t.files.push(File { name, body: move body })
+            at = skip_blob(b, p)
+        }
+        else if op == 23 { t.timers.push(Timer { due: t.env.now_ms + u32_at(b, at + 8).to_u64(), what: DO_AFTER, id: a.to_u64() }); at += 12 }
+        else if op == 24 { at += 8 }
+        else if op == 25 { t.asked.push(Asked { id: a, name: "pick-folder" }); at += 8 }
+        else if op == 26 || op == 27 || op == 30 { at = skip_blob(b, at + 4) }
+        else if op == 28 { if t.app.seated(a) is .Some(i) { t.focus = t.app.shown.nodes[i].id }; at += 12 }
+        else if op == 29 || op == 31 {
+            // Scrolls the scroll view in the slot to show `y`: as little as that takes, or to put it at the top.
+            let y = f32_at(b, at + 8)
+            if t.app.seated(a) is .Some(i) {
+                let n = t.app.shown.nodes[i]
+                let (x, now) = t.offset(n.id)
+                let to = if op == 31 { y } else if y < now { y } else if y > now + n.h { y - n.h } else { now }
+                t.scroll_slot(a, x, to)
+            }
+            at += 12
+        }
+        else if op == 32 { let p = at + 8; for _ in 0..a { p = skip_blob(b, p) }; at = p }
+        else if op == 33 { at = skip_blob(b, skip_blob(b, at + 4)) }
+        else if op == OP_CALL {
+            let name = blob_text(b, at + 8)
+            let p = skip_blob(b, at + 8)
+            let n = u32_at(b, p).to_u64()
+            let args = b[p + 4..std.num.min<u64>(p + 4 + n, b.len())]
+            at = p + 4 + (n + 3) / 4 * 4
+            t.called(a, name, args)
+        }
+        else { t.warned.push("vein: the probe does not know operation $op\n"); return }
+    }
+}
+
+/// A service the app called, with request `id` when it waits for an answer.
+fn Probe.called<S: App<Msg> + std.Storable, Msg: std.Storable>(mut t: Probe<S, Msg>, id: u32, name: str, args: [u8]) {
+    if name == "vein.warn" { t.warned.push("vein: ${std.text.from_utf8_lossy(args)}\n"); return }
+    if name == "place" {
+        // Where a node is, as `Cmds.measure` asks.
+        let body = std.bytes.Bytes.new()
+        let status: u32 = if t.app.seated(get_u32(args, 0)) is .Some(i) {
+            let r = t.rect(i)
+            let inside = t.app.shown.scroll_around(i)
+            put_u32(mut body, if inside != NOTHING { 1 } else { 0 })
+            for n in [r.x, r.y, r.w, r.h] { put_f32(mut body, n) }
+            let s = if inside != NOTHING { t.rect(inside) } else { Rect {} }
+            for n in [r.x - s.x, r.y - s.y, r.w, r.h, 0.0, 0.0, 0.0, 0.0] { put_f32(mut body, n) }
+            0
+        } else { 1 }
+        event(mut t.next, EV_REPLY, id, status.to_f32(), 0.0, body)
+        return
+    }
+    if name == "scroll" {
+        // 0 moves by x and y, 1 goes there, 2 and 3 go to the end; 4 only aims a glide that is on its way.
+        let (slot, how) = (get_u32(args, 0), get_u32(args, 4))
+        let (x, y) = (get_f32(args, 8), get_f32(args, 12))
+        let .Some(i) = t.app.seated(slot) else { return }
+        let n = t.app.shown.nodes[i]
+        let (sx, sy) = t.offset(n.id)
+        if how == 0 { t.scroll_slot(slot, sx + x, sy + y) }
+        else if how == 1 { t.scroll_slot(slot, x, y) }
+        else if how == 2 { t.scroll_slot(slot, sx, HUGE) }
+        else if how == 3 { t.scroll_slot(slot, HUGE, sy) }
+        return
+    }
+    if name == "place.reveal" { if t.app.seated(get_u32(args, 0)) is .Some(i) { let _ = t.bring_once(t.app.shown.nodes[i].id) }; return }
+    if id != 0 { t.asked.push(Asked { id, name: name.clone() }) }
+}
+
+/// Where the scroll view `id` is scrolled to.
+fn Probe.offset<S: App<Msg> + std.Storable, Msg: std.Storable>(t: Probe<S, Msg>, id: u64) -> (f32, f32) {
+    let k = t.app.scrolls.find(id)
+    if k == NOTHING { (0.0, 0.0) } else { (t.app.scrolls.all[k].x, t.app.scrolls.all[k].y) }
+}
+
+/// Scrolls the scroll view in `slot` as far towards `x`, `y` as its content goes, and tells the app, as the system does.
+fn Probe.scroll_slot<S: App<Msg> + std.Storable, Msg: std.Storable>(mut t: Probe<S, Msg>, slot: u32, x: f32, y: f32) {
+    let .Some(i) = t.app.seated(slot) else { return }
+    let n = t.app.shown.nodes[i]
+    let wide = std.f32.max(n.w, n.style.content_w)
+    let to_x = std.f32.max(std.f32.min(x, wide - n.w), 0.0)
+    let to_y = std.f32.max(std.f32.min(y, n.content_h - n.h), 0.0)
+    let body = std.bytes.Bytes.new()
+    put_f32(mut body, to_x); put_f32(mut body, n.w)
+    event(mut t.next, EV_SCROLL, slot, to_y, n.h, body)
+}
+
+/// Scrolls the scroll views around node `id`, the innermost first, until it shows in each.
+fn Probe.bring<S: App<Msg> + std.Storable, Msg: std.Storable>(mut t: Probe<S, Msg>, id: u64) needs { std.test.Asserts } {
+    for _ in 0..8 { if !t.bring_once(id) { return }; t.settle() }
+}
+/// Scrolls the innermost scroll view around node `id` that it does not show in, and answers whether there was one.
+fn Probe.bring_once<S: App<Msg> + std.Storable, Msg: std.Storable>(mut t: Probe<S, Msg>, id: u64) -> bool {
+    let k = t.app.shown.with_id(id)
+    if k == 0 { return false }
+    let r = t.rect(k - 1)
+    let s = t.app.shown.scroll_around(k - 1)
+    while s != NOTHING {
+        let v = t.rect(s)
+        let n = t.app.shown.nodes[s]
+        let (x, y) = t.offset(n.id)
+        let to = y
+        if r.y < v.y { to = y - (v.y - r.y) } else if r.y + r.h > v.y + v.h { to = y + std.f32.min(r.y + r.h - v.y - v.h, r.y - v.y) }
+        if std.f32.abs(to - y) > 0.5 { t.scroll_slot(n.slot, x, to); return true }
+        s = t.app.shown.scroll_around(s)
+    }
+    false
+}
+
+/// The nearest scroll view around node `i`, or `NOTHING`.
+fn Frame.scroll_around(f: Frame, i: u64) -> u64 {
+    let p = f.nodes[i].parent
+    while p != 0xFFFF_FFFF {
+        if f.nodes[p.to_u64()].kind == K_SCROLL { return p.to_u64() }
+        p = f.nodes[p.to_u64()].parent
+    }
+    NOTHING
+}
+
+/// After a batch: motions that began come to rest after their time, and timers of `every` start, go on or stop as
+/// the frame describes them.
+fn Probe.looked<S: App<Msg> + std.Storable, Msg: std.Storable>(mut t: Probe<S, Msg>) {
+    let moved = std.mem.replace(mut t.moved, Vec.new<u32>())
+    for slot in moved {
+        let .Some(i) = t.app.seated(slot) else { continue }
+        if t.app.shown.facet_at(i, FACET_SETTLED) == 0 { continue }
+        let id = t.app.shown.nodes[i].id
+        let m = t.app.shown.facet_at(i, FACET_MOTION)
+        let secs: f32 = if m == 0 { 0.2 } else { let b = t.app.shown.facet_bytes(m.to_u64() - 1); get_f32(b, 24) + get_f32(b, 28) }
+        t.timers.retain { d => !(d.what == DO_SETTLE && d.id == id) }
+        t.timers.push(Timer { due: t.env.now_ms + (secs * 1000.0).to_u64(), what: DO_SETTLE, id })
+    }
+    let kept: Vec<Timer> = []
+    for d in t.timers { if d.what != DO_EVERY { kept.push(d) } }
+    let f = t.app.frame()
+    for i in 0..f.nodes.len() {
+        if f.nodes[i].kind != K_LISTEN || !std.slice.eq<u8>(f.text_of(i), "every") { continue }
+        let id = f.nodes[i].id
+        let ms = get_u32(f.data_of(i), 0)
+        let due = t.env.now_ms + std.num.max<u32>(ms, 1).to_u64()
+        for d in t.timers { if d.what == DO_EVERY && d.id == id && d.ms == ms { due = d.due } }
+        kept.push(Timer { due, what: DO_EVERY, id, ms })
+    }
+    t.timers = move kept
+}
+
+/// Does what is due at the earliest time up to `end`, and answers whether there was something.
+fn Probe.tick<S: App<Msg> + std.Storable, Msg: std.Storable>(mut t: Probe<S, Msg>, end: u64) -> bool needs { std.test.Asserts } {
+    let first = NOTHING
+    for j in 0..t.timers.len() { if t.timers[j].due <= end && (first == NOTHING || t.timers[j].due < t.timers[first].due) { first = j } }
+    if first == NOTHING { return false }
+    let d = t.timers[first]
+    let _ = t.timers.try_remove(first)
+    t.clock(d.due)
+    let e = std.bytes.Bytes.new()
+    if d.what == DO_AFTER { event(mut e, EV_REPLY, d.id.to_u32(), 0.0, 0.0, []) } else {
+        let k = t.app.shown.with_id(d.id)
+        if k == 0 { return true }
+        let slot = t.app.shown.nodes[k - 1].slot
+        if d.what == DO_EVERY {
+            t.timers.push(Timer { due: d.due + std.num.max<u32>(d.ms, 1).to_u64(), ..d })
+            event(mut e, EV_CUSTOM, slot, 0.0, 0.0, [])
+        } else {
+            let body = std.bytes.Bytes.new()
+            put_u32(mut body, 0)
+            event(mut e, EV_CUSTOM, slot, ON_SETTLED.to_f32(), 0.0, body)
+        }
+    }
+    t.run(e)
+    true
+}
+
+/// Sets the clock; a new day is told to the app as the host tells it, and draws again.
+fn Probe.clock<S: App<Msg> + std.Storable, Msg: std.Storable>(mut t: Probe<S, Msg>, ms: u64) needs { std.test.Asserts } {
+    let day = t.env.today()
+    t.env.now_ms = std.num.max<u64>(ms, t.env.now_ms)
+    if t.env.today() != day { let e = std.bytes.Bytes.new(); event_env(mut e, EV_ENV, t.env); t.run(e) }
+}

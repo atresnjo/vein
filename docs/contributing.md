@@ -79,7 +79,8 @@ bin/vein host                   # checks the host for every system and runs its 
 bin/vein build gallery          # finds what a check does not, such as a missing symbol
 bin/vein build gallery --ios
 bin/vein build gallery --windows   # after a change to host/win, also with --x64
-bin/vein test                   # logic without a window; tests are in *_tests.blood beside the code
+bin/vein test                   # logic without a window; tests are in *_tests.blood beside the code, and
+                                # vein.Probe tests an interface there (docs/ui-tests.md)
 bin/vein check                  # the Gallery off the screen, page by page; --ios for the simulator
 ```
 
