@@ -46,6 +46,8 @@ few instructions in their place that load it at the first call. Ask `vein_has_we
 | `host/linux/loop.blood` | the protocol: events out, operations in | core |
 | `host/linux/plug.blood` | what parts register for: facets, kinds, components, calls, sources; readers of fields | core |
 | `host/linux/node.blood`, `view.blood` | nodes by slot, and `VeinView`, the widget of every box | core |
+| `host/linux/about.blood` | who the app is: `about.value("id")` and the others of `app.conf` beside the program, and its folder | build |
+| `host/linux/script.blood` | `VEIN_SCRIPT`, which `bin/vein check` drives an app with; a part adds a verb with `script.on_verb` | build |
 | `host/linux/window.blood`, `env.blood`, `color.blood`, `time.blood`, `scroll.blood`, `pointer.blood` | windows, the environment, light and dark, timers and frames, scrolling, the pointer | core |
 | `host/linux/text/` | measuring, drawing and editing text: `measure.blood` has the `vein_host_*` exports, `text.blood` the text nodes | text |
 | `host/linux/draw/` | pictures, SVG, canvases, gradients, shadows, blur, shaders, plots, motion | drawing |
