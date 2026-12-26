@@ -48,7 +48,13 @@ few instructions in their place that load it at the first call. Ask `vein_has_we
 | `host/linux/node.blood`, `view.blood` | nodes by slot, and `VeinView`, the widget of every box | core |
 | `host/linux/about.blood` | who the app is: `about.value("id")` and the others of `app.conf` beside the program, and its folder | build |
 | `host/linux/script.blood` | `VEIN_SCRIPT`, which `bin/vein check` drives an app with; a part adds a verb with `script.on_verb` | build |
-| `host/linux/window.blood`, `env.blood`, `color.blood`, `time.blood`, `scroll.blood`, `pointer.blood` | windows, the environment, light and dark, timers and frames, scrolling, the pointer | core |
+| `host/linux/window.blood` | the main window, windows of `View.window` (facet 17, `ON_WINDOW`), `window act`, `place` and `rect`, full screen | core |
+| `host/linux/pointer.blood` | presses, taps, double clicks, drags, holds, hovering, cursors; `ON_POINTER` (facets 5, 14, 16, 110, 111, 401) | core |
+| `host/linux/scroll.blood` | scroll views: the wheel, the touchpad and its glide, `OP_SCROLL_TO`, the bar, `EV_SCROLL` | core |
+| `host/linux/keys.blood`, `focus.blood` | shortcuts (facets 4 and 400, Ctrl as the main key), typed text, Tab, focus stops and traps (facet 3), `ON_FOCUS` | core |
+| `host/linux/looks.blood`, `box.blood` | hover, pressed and focus looks (facet 1); transforms (7), cuts (206), unseen boxes (615) | core |
+| `host/linux/color.blood`, `look.blood`, `env.blood` | vein's system colors as Adwaita has them; light or dark, the text scale and less motion from the desktop; the environment's bytes | core |
+| `host/linux/time.blood` | `OP_AFTER`, frames of the clock | core |
 | `host/linux/text/` | measuring, drawing and editing text: `measure.blood` has the `vein_host_*` exports, `text.blood` the text nodes | text |
 | `host/linux/draw/` | pictures, SVG, canvases, gradients, shadows, blur, shaders, plots, motion | drawing |
 | `host/linux/system/` | `ops.blood` answers the operations of the protocol for files, programs, links, the clipboard; and the services | system |
@@ -100,6 +106,7 @@ fn read(request: u32, r: host.Reader) needs { host.linux.All, std.Unsafe } {
 | A kind of node of its own: a window, an overlay, a sheet | `plug.on_kind(kind, Hooks.kind({ slot, kind => … }))` | the widget its children go into |
 | The words or the value of a node of a kind | `plug.on_text(kind, …)`, `plug.on_value(kind, …)` | |
 | Drawing into a node's view | `view.on_draw(slot, Hooks.draw({ slot, view, snapshot, w, h => … }))`, 0 to stop | |
+| Drawing every box's own look | `view.on_under(Hooks.draw(…))` in the place of the plain fill, `view.on_over(…)` of the plain border | `looks.now(slot)` is the look of its state |
 | Frames of the clock | `time.frames(Hooks.tick({ micros => … }))`, `time.stop_frames()` | |
 | After the batch is applied | `plug.after_commit(Hooks.slot({ slot => … }), slot)` | |
 | Motion | `plug.on_frame`, `plug.on_paint`, `plug.on_remove` | |
@@ -146,6 +153,11 @@ let _ = gtk.GLib.g_timeout_add(ms, gtk.Fn.i_u({ data => fired(data) }), request.
 - A callback is a closure that captures nothing, made into an address by `gtk.Fn`; its letters are what comes back and the arguments. A
   shape that is missing is added there.
 - A function of a library loaded later is declared the same way: [Libraries](linux-build.md#libraries). Only a variable of such a library needs `dlsym`.
+
+## Seeing what is there
+
+`VEIN_OUTLINES=1` draws the edge of every view: red boxes, blue texts, green scroll views. What nobody registered yet is said once in the
+log, `vein: not on Linux yet: facet 206`, and the app goes on.
 
 ## Where the others stand
 
