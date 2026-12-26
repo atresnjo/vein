@@ -40,6 +40,7 @@ few instructions in their place that load it at the first call. Ask `vein_has_we
 | `gtk/rt.blood` | glibc, `gtk.Obj`, `gtk.Kit`, `gtk.log`, `gtk.z` | core |
 | `gtk/glib.blood`, `gtk.blood`, `gsk.blood` | GLib, GObject and GIO; GTK and GDK; GSK and graphene | core, and whoever needs a line more |
 | `gtk/pango.blood`, `gtk/cairo.blood` | Pango; Cairo | text; drawing |
+| `gtk/text.blood` | what the text part calls of Pango, Cairo, GTK, GLib, fontconfig and Enchant, with addresses as `u64`, and its own exports; in `gtk.Kit` as `gtk.Text` | text |
 | `host/linux/api.blood` | `host.linux.All`, the app's functions (`App`), the shapes of what parts register (`Hooks`, `Run`), the host's own kinds | core |
 | `host/linux/bridge.blood` | `host.Reader`, `host.Color`, `host.Paint`, `host.Text`, `host.log`, `vein_function` | core |
 | `host/linux/main.blood` | `vein_main`, the start | core |
