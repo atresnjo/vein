@@ -1671,6 +1671,8 @@ In the fifth run, after `main` was merged in with Blood 0.0.23, parts of the hos
 
 - Android's own player takes no HLS in fMP4 parts, and stops its media server on the TS variant of Apple's advanced
   sample: see [what Android has no counterpart for, in A7](#what-android-has-no-counterpart-for-in-a7).
+- On Android 9, leaving the terminal page brings up the keyboard over the list of pages; back puts it away. Android 15
+  does not do it.
 - The back gesture's preview shrinks the page of a stack, but not its bar.
 - A map pinched to a zoom between two of its levels shows the tiles of the lower level, enlarged.
 
