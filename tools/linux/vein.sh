@@ -76,5 +76,5 @@ script_linux() {
 test_linux() {
   linux_place
   if [ -n "$app" ]; then set -- "$app"; else set -- vein base trunk apps/pulse; fi
-  if [ -z "$within" ]; then blood test "$@"; else $within blood test "$@"; fi
+  if [ -z "$within" ]; then blood test "$@"; else $within sh -c 'blood pkg fetch >/dev/null && exec blood test "$@"' test "$@"; fi
 }
