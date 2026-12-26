@@ -20,7 +20,10 @@ What differs:
 
 - An app is pure Blood, compiled to machine code. No JavaScript engine runs it, and there is no bridge to one.
 - The host, the part that talks to UIKit and AppKit, is Blood too. There is no Objective-C or Swift in it.
-- It runs on iPhone and Mac. Apps build for Android too, and the Gallery has run on the Android emulator (Android 15 and 9), not yet on a phone; see [Vein on Android](docs/android.md).
+- It runs on iPhone, Mac and Windows 11. Apps build for Android too, and the Gallery has run on the Android emulator
+  (Android 15 and 9), not yet on a phone; see [Vein on Android](docs/android.md). The [Windows part](docs/windows.md) is
+  new: it has run in a virtual machine, and on no real PC yet. There Vein draws the controls itself, after those of
+  Windows 11. The host is Blood too, but for the file that reports a crash.
 - Vein draws some things itself: charts, drawings, formulas, the code editor's text, and on the Mac also plain text.
 - It is young, and there are far fewer libraries.
 
@@ -32,7 +35,8 @@ Vein is a project of its own, not connected with React Native.
 - [Blood](https://blood-lang.org) 0.0.19
 - Xcode, for its compiler tools, its simulator and signing
 
-Apps run on macOS 15 and iOS 17 or later. `bin/vein doctor` checks the tools.
+Apps run on macOS 15 and iOS 17 or later, and on Windows 11. Apps for Windows are built on the Mac too, with a few more
+[tools](docs/windows-build.md). `bin/vein doctor` checks the tools.
 
 ## Make an app and run it
 
@@ -44,6 +48,7 @@ bin/vein run hello              # builds and opens it on the Mac
 bin/vein run hello --ios        # the same on the simulator that is open
 bin/vein run hello --device     # the same on a connected iPhone
 bin/vein build hello            # only builds, and prints where the app is
+bin/vein build hello --windows  # a folder with an .exe, for ARM64; with --x64 for Intel and AMD
 ```
 
 For an iPhone, put your Apple team in `apps/hello/vein.conf`, as `TEAM=<your team id>`. The certificate and the provisioning
@@ -96,7 +101,8 @@ pub fn on(mut s: State, move msg: Msg, mut _c: vein.Cmds<Msg>) {
 
 - `USES` names the parts the app needs: `video`, `web`, `map`, `camera`, `microphone`, `photos`, `location`, `speech`,
   `push`, `motion`.
-- `PLIST` is XML for `Info.plist`, such as the text the system shows when it asks for the camera.
+- `PLIST` is XML for `Info.plist`, such as the text the system shows when it asks for the camera. Windows takes the types of
+  files the app opens from its `CFBundleDocumentTypes`.
 
 `apps/gallery/vein.conf` uses both.
 

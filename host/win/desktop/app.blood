@@ -1,0 +1,348 @@
+// Adapted from other work and changed; see THIRD_PARTY.md.
+/// The app as a whole: what it was started with, one copy of it, its place among the others, and quitting. What it decides is
+/// launch.blood's.
+namespace host.win.desktop.app
+
+const ON_REOPEN: u32 = 3304
+const ON_QUITTING: u32 = 3305
+
+/// A window `app hide` took off the screen; `minimized` when it is minimized, not hidden.
+@derive(Copy, win.Held) struct Took { window: win.HWND, minimized: bool }
+/// What it was started with, as a state keeps it.
+@derive(Copy, win.Held) struct Kept { args: win.List<win.Text>, links: win.List<win.Text>, files: win.List<win.Text>, task: win.Text, read: bool }
+@derive(Copy, win.Held) struct App {
+    reopened: u32, asked: u32, // the slots of those who listen, 0 for none
+    keeps: bool, single: bool, hidden: bool, // goes on without windows; the only copy; `Policy.Hidden`
+    took: win.List<Took>,
+    turn: win.HANDLE, mine: bool, // the mutex of the first copy, and whether this one holds it
+    packaged: u32, // 0 not known yet, 1 no, 2 yes
+    launch: Kept,
+}
+const APP: win.Fixed<App> = win.fixed("host.win.desktop.app.app")
+
+pub fn load() needs { host.win.All, std.Unsafe } {
+    host.on_source("link", { slot, move _ => host.win.system.common.listen("link", slot) }, { l => host.win.system.common.leave(l) })
+    host.on_source("opened", { slot, move _ => host.win.system.common.listen("opened", slot) }, { l => host.win.system.common.leave(l) })
+    host.on_source("launched again", { slot, move _ => host.win.system.common.listen("launched again", slot) }, { l => host.win.system.common.leave(l) })
+    host.on_source("reopened", { slot, move _ => reopened(slot) }, { slot => unreopened(slot) })
+    host.on_source("quitting", { slot, move _ => asking(slot) }, { slot => unasking(slot) })
+    host.at_launch({ => launched() })
+    host.at_end({ => ended() })
+    host.win.system.common.on_ear(win.WM_COPYDATA, { _, l, mut result => handed(l, mut result) })
+    host.win.core.hooks.on_keeps_running({ => APP.get().keeps })
+    // Whoever listens saves, asks, and ends with `app quit`, which does not come here.
+    host.win.core.hooks.on_may_quit({ => may_quit() })
+    host.on_call("app policy", { _, move r => policy(r.u32()) })
+    host.on_call("app activate", { _, move _ => to_front() })
+    host.on_call("app hide", { _, move _ => hide() })
+    host.on_call("app keep", { _, move r => keep(r.flag()) })
+    host.on_call("app bounce", { _, move r => bounce(r.flag()) })
+    host.on_call("app single", { _, move _ => only_one() })
+    host.on_call("app quit", { _, move _ => host.soon({ => host.win.core.main.quit() }) })
+    host.on_call("app relaunch", { _, move _ => host.soon({ => relaunch() }) })
+}
+
+/// It was installed as a package (MSIX): Windows knows its links, files and notices from that, and starts it at login another way.
+pub fn packaged() -> bool needs { host.win.All, std.Unsafe } {
+    let known = APP.get().packaged
+    if known != 0 { return known == 2 }
+    let n = 0u32
+    let yes = win.unsigned(win.GetCurrentPackageFullName(mut n, 0)) != win.APPMODEL_ERROR_NO_PACKAGE
+    APP.edit({ mut s => s.packaged = if yes { 2 } else { 1 } })
+    yes
+}
+
+// One listener of each, which leaves its place empty unless another took it.
+fn reopened(slot: u32) -> u32 needs { host.win.All, std.Unsafe } { APP.edit({ mut s => s.reopened = slot }); slot }
+fn unreopened(slot: u32) needs { host.win.All, std.Unsafe } { APP.edit({ mut s => if s.reopened == slot { s.reopened = 0 } }) }
+fn asking(slot: u32) -> u32 needs { host.win.All, std.Unsafe } { APP.edit({ mut s => s.asked = slot }); slot }
+fn unasking(slot: u32) needs { host.win.All, std.Unsafe } { APP.edit({ mut s => if s.asked == slot { s.asked = 0 } }) }
+fn may_quit() -> bool needs { host.win.All, std.Unsafe } {
+    let asked = APP.get().asked
+    if asked == 0 { return true }
+    host.emit(asked, ON_QUITTING, 0.0, [])
+    false
+}
+fn keep(on: bool) needs { host.win.All, std.Unsafe } { APP.edit({ mut s => s.keeps = on }) }
+fn policy(p: u32) needs { host.win.All, std.Unsafe } {
+    APP.edit({ mut s => s.hidden = p >= 2 })
+    if !host.win.core.main.scripted() { host.win.desktop.taskbar.policy(p == 0) }
+}
+
+// ---- Front and back
+
+/// Whether one of its windows is there to be seen, or in the taskbar.
+pub fn shows() -> bool needs { host.win.All, std.Unsafe } {
+    for w in host.windows() { if !w.panel() && win.IsWindowVisible(w.hwnd()) != 0 { return true } }
+    false
+}
+/// Brings it to the front, with the windows `app hide` took away. Windows allows that only after the user did something in the
+/// app; otherwise its button in the taskbar flashes.
+pub fn to_front() needs { host.win.All, std.Unsafe } {
+    let s = APP.get()
+    if host.win.core.main.scripted() || s.hidden { return }
+    let took: Vec<Took> = []
+    for i in 0..s.took.len() { took.push(s.took.get(i)) }
+    s.took.clear()
+    for t in took {
+        if win.IsWindow(t.window) == 0 { continue }
+        if !t.minimized { let _ = win.ShowWindow(t.window, win.SW_SHOWNA.to_i32()) }
+        else if win.IsIconic(t.window) != 0 { let _ = win.ShowWindow(t.window, win.SW_RESTORE.to_i32()) }
+    }
+    let w = host.front()
+    if w.empty() || win.IsWindowVisible(w.hwnd()) == 0 { return }
+    if win.IsIconic(w.hwnd()) != 0 { let _ = win.ShowWindow(w.hwnd(), win.SW_RESTORE.to_i32()) }
+    let _ = win.SetForegroundWindow(w.hwnd())
+}
+fn hide() needs { host.win.All, std.Unsafe } {
+    if host.win.core.main.scripted() { return }
+    // Out of the taskbar a minimized window would lie above it as a small title bar.
+    let minimized = host.win.desktop.taskbar.in_taskbar()
+    let all: Vec<win.HWND> = []
+    for w in host.windows() { if !w.panel() && w.open() { all.push(w.hwnd()) } }
+    for h in all {
+        APP.edit({ mut s => s.took.push(Took { window: h, minimized }) })
+        let _ = win.ShowWindow(h, if minimized { win.SW_MINIMIZE.to_i32() } else { win.SW_HIDE.to_i32() })
+    }
+}
+/// The user opened it once more: the app hears of it, or its first window shows when none does.
+pub fn opened_again() needs { host.win.All, std.Unsafe } {
+    let reopened = APP.get().reopened
+    if reopened != 0 { host.emit(reopened, ON_REOPEN, 0.0, []) }
+    else if !shows() { host.win.core.window.act_on_front(5) }
+}
+fn bounce(until_seen: bool) needs { host.win.All, std.Unsafe } {
+    let w = host.front()
+    if w.empty() || host.win.core.main.scripted() { return }
+    let who = win.cell(0u32)
+    defer who.release()
+    let _ = win.GetWindowThreadProcessId(win.GetForegroundWindow(), who.at())
+    if who.get() == win.GetCurrentProcessId() { return }
+    let f = win.FLASHWINFO { cbSize: win.size_FLASHWINFO, hwnd: w.hwnd(), dwFlags: if until_seen { win.FLASHW_ALL | win.FLASHW_TIMERNOFG } else { win.FLASHW_ALL },
+        uCount: if until_seen { 0 } else { 1 } }
+    let _ = win.FlashWindowEx(mut f)
+}
+
+// ---- What it was started with
+
+fn texts(all: Vec<str>) -> win.List<win.Text> needs { host.win.All, std.Unsafe } {
+    let l: win.List<win.Text> = win.List.new()
+    for one in all { l.push(win.kept(one)) }
+    l
+}
+fn strs(l: win.List<win.Text>) -> Vec<str> needs { host.win.All, std.Unsafe } {
+    let all: Vec<str> = []
+    for i in 0..l.len() { all.push(l.get(i).get()) }
+    all
+}
+fn kept(l: host.win.desktop.launch.Launch) -> Kept needs { host.win.All, std.Unsafe } {
+    Kept { args: texts(l.args), links: texts(l.links), files: texts(l.files), task: win.kept(l.task), read: true }
+}
+fn launch_of(k: Kept) -> host.win.desktop.launch.Launch needs { host.win.All, std.Unsafe } {
+    host.win.desktop.launch.Launch { args: strs(k.args), links: strs(k.links), paths: [], files: strs(k.files), task: k.task.get() }
+}
+fn schemes() -> Vec<str> needs { host.win.All, std.Unsafe } { let r = host.win.core.main.listed(host.APP_SCHEMES); r.strs() }
+
+/// A path made whole, relative to where it was started, which another copy does not know.
+fn full(path: str) -> str needs { host.win.All, std.Unsafe } {
+    loop (size: u32 = 260) {
+        let room = win.cells(Vec.filled(size.to_u64(), 0u16)[..])
+        let n = win.GetFullPathNameW(win.w(path), size, room.at(), 0)
+        let got = if n < size { win.text_of(room.at(), n.to_u64()) } else { "" }
+        room.release()
+        if n < size { break got }
+        continue(n)
+    }
+}
+/// Read once.
+fn launch() -> host.win.desktop.launch.Launch needs { host.win.All, std.Unsafe } {
+    let k = APP.get().launch
+    if k.read { return launch_of(k) }
+    let n = 0i32
+    let at = win.GetCommandLineW()
+    let all = win.CommandLineToArgvW(win.w(win.text(at)), mut n)
+    let args: Vec<str> = []
+    if all != 0 { for i in 1..std.num.max(n, 1).to_u64() { args.push(win.text(win.nth<u64>(all, i))) } }
+    let _ = win.LocalFree(win.HLOCAL { raw: all })
+    let l = host.win.desktop.launch.read(args[..], schemes()[..])
+    for p in l.paths {
+        let path = full(p)
+        if win.GetFileAttributesW(win.w(host.win.system.files.long_path(path))) != win.INVALID_FILE_ATTRIBUTES { l.files.push(path) }
+    }
+    let kept_launch = kept(l)
+    APP.edit({ mut s => s.launch = kept_launch })
+    launch_of(kept_launch)
+}
+
+fn list(all: [str]) -> Vec<u8> {
+    let b = host.bytes()
+    b.u32(all.len().to_u32())
+    for one in all { b.str(one) }
+    b.all().to_vec()
+}
+fn mail(name: str, body: [u8]) needs { host.win.All, std.Unsafe } { host.win.system.common.mail(name, body) }
+fn deliver(l: host.win.desktop.launch.Launch) needs { host.win.All, std.Unsafe } {
+    for link in l.links { mail("link", host.of(link)[..]) }
+    if !l.files.is_empty() { mail("opened", list(l.files[..])[..]) }
+    if !l.task.is_empty() { host.win.desktop.taskbar.chosen_task(l.task) }
+}
+
+// ---- One copy
+//
+// The first one of an app holds a mutex, and its ear has a title the others find. They hand it links and files, and end, as an
+// app on the Mac gets them. One started without any goes on beside it, unless the app wants a single one.
+
+fn first_name() -> str needs { host.win.All, std.Unsafe } { host.win.desktop.launch.first_name(host.app_id(), host.data_folder()) }
+fn is_first() -> bool needs { host.win.All, std.Unsafe } {
+    if APP.get().turn.raw == 0 {
+        let turn = win.CreateMutexW(0, 0, win.w(host.win.desktop.launch.mutex_name(host.app_id(), host.data_folder())))
+        APP.edit({ mut s => s.turn = turn })
+    }
+    let s = APP.get()
+    if s.turn.raw == 0 || s.mine { return true }
+    let got = win.WaitForSingleObject(s.turn, 0)
+    let mine = got == win.WAIT_OBJECT_0 || got == win.WAIT_ABANDONED
+    APP.edit({ mut s => s.mine = mine })
+    if mine { let _ = win.SetWindowTextW(host.win.system.common.ear(), win.w(first_name())) }
+    mine
+}
+/// Gives the first copy what this one was started with. True when it took it, and this one is not needed. `must` when the app
+/// wants one copy, whatever the other one says.
+fn hand_over(must: bool) -> bool needs { host.win.All, std.Unsafe } {
+    for _ in 0..host.win.desktop.launch.TRIES {
+        if is_first() { return false }
+        // It may be starting itself, or on its way out.
+        let to = win.FindWindowW(win.w(host.win.desktop.launch.EAR), win.w(first_name()))
+        if to.raw == 0 { win.Sleep(host.win.desktop.launch.PAUSE_MS); continue }
+        let (fine, said) = sent(to, payload(launch(), must)[..])
+        if !fine {
+            if win.IsWindow(to) != 0 { return false }
+            continue // it ended meanwhile
+        }
+        return said == host.win.desktop.launch.TOOK
+    }
+    false
+}
+/// What a copy hands over: the lists of its arguments, links and files, its task, and `must`.
+fn payload(l: host.win.desktop.launch.Launch, must: bool) -> Vec<u8> {
+    let all: Vec<u8> = []
+    for part in [list(l.args[..]), list(l.links[..]), list(l.files[..])] { for x in part { all.push(x) } }
+    let b = host.bytes()
+    b.str(l.task)
+    b.u32(if must { 1 } else { 0 })
+    for x in b.all() { all.push(x) }
+    all
+}
+/// WM_COPYDATA with `payload`: whether it was answered, and what.
+fn sent(to: win.HWND, payload: [u8]) -> (bool, i64) needs { host.win.All, std.Unsafe } {
+    let bytes = win.cells_of_bytes(payload)
+    defer bytes.release()
+    let data = win.cell(win.COPYDATASTRUCT { dwData: host.win.desktop.launch.HANDS, cbData: payload.len().to_u32(), lpData: bytes.at() })
+    defer data.release()
+    let (who, said) = (win.cell(0u32), win.cell(0u64))
+    defer who.release()
+    defer said.release()
+    let _ = win.GetWindowThreadProcessId(to, who.at())
+    let _ = win.AllowSetForegroundWindow(who.get())
+    let fine = win.SendMessageTimeoutW(to, win.WM_COPYDATA, 0, data.at().to_i64(), win.SMTO_ABORTIFHUNG, host.win.desktop.launch.ANSWER_MS, said.at()) != 0
+    (fine, said.get().to_i64())
+}
+/// The bytes are the other copy's, good while it waits for the answer.
+fn handed(l: i64, mut result: i64) -> bool needs { host.win.All, std.Unsafe } {
+    if l == 0 { return false }
+    let data = win.get_at<win.COPYDATASTRUCT>(l.to_u64())
+    if data.dwData != host.win.desktop.launch.HANDS || data.lpData == 0 { return false }
+    let r = host.Reader { at: data.lpData, end: data.lpData + data.cbData.to_u64() }
+    let args = r.strs()
+    let links = r.strs()
+    let files = r.strs()
+    let task = r.str()
+    let must = r.flag()
+    let l = host.win.desktop.launch.Launch { args, links, paths: [], files, task }
+    let s = APP.get()
+    // Without a window it was started again to have one, not to have a second copy.
+    if !host.win.desktop.launch.takes(l, must, s.single, shows()) { result = host.win.desktop.launch.GO_ON; return true }
+    l.keep_ours(schemes()[..])
+    // The other one waits for the answer, and Windows lets it give away the front only while it is there.
+    to_front()
+    let k = kept(l)
+    host.later(Handed { launch: k, must }, { h => handed_later(h) })
+    result = host.win.desktop.launch.TOOK
+    true
+}
+@derive(Copy, win.Held) struct Handed { launch: Kept, must: bool }
+fn handed_later(h: Handed) needs { host.win.All, std.Unsafe } {
+    let l = launch_of(h.launch)
+    if host.win.desktop.launch.announces(h.must, APP.get().single) { mail("launched again", list(l.args[..])[..]) }
+    deliver(l)
+    if host.win.desktop.launch.reopens(launch_of(h.launch), shows()) { opened_again() }
+    to_front()
+}
+/// Ends this copy, which has no window yet or one nobody saw.
+fn leave() needs { host.win.All, std.Unsafe } {
+    host.win.system.files.disk_finish()
+    win.ExitProcess(0)
+}
+
+fn launched() -> bool needs { host.win.All, std.Unsafe } {
+    // One that `start_next` opened: the copy before it still writes its files.
+    let pid = win.cells(Vec.filled(16, 0u16)[..])
+    let n = win.GetEnvironmentVariableW(win.w(host.win.desktop.launch.AFTER), pid.at(), 16)
+    let before = if n != 0 && n < 16 { win.text_of(pid.at(), n.to_u64()) } else { "" }
+    pid.release()
+    if n != 0 {
+        let _ = win.SetEnvironmentVariableW(win.w(host.win.desktop.launch.AFTER), win.no_text())
+        let h = win.OpenProcess(win.SYNCHRONIZE, 0, number(before))
+        if h.raw != 0 {
+            let _ = win.WaitForSingleObject(h, host.win.desktop.launch.AFTER_MS)
+            let _ = win.CloseHandle(h)
+        }
+    }
+    if host.win.core.main.scripted() { return true }
+    // `vein run` starts it to see the newest one, beside one that is installed.
+    if host.win.desktop.launch.hands_over(is_first(), host.win.core.main.developing(), launch().plain()) && hand_over(false) { return false }
+    deliver(launch())
+    host.work(0u32, { _ => host.win.desktop.registry.opens() })
+    true
+}
+/// As `_wtoi`: the digits at the start, 0 for none.
+fn number(s: str) -> u32 {
+    let n: u64 = 0
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c < 48 || c > 57 || n > 0xFFFF_FFFF { break }
+        n = n * 10 + (c - 48).to_u64()
+    }
+    if n > 0xFFFF_FFFF { 0 } else { n.to_u32() }
+}
+fn only_one() needs { host.win.All, std.Unsafe } {
+    if host.win.core.main.scripted() || APP.get().single { return }
+    if !is_first() && hand_over(true) { leave() }
+    APP.edit({ mut s => s.single = true })
+}
+fn ended() needs { host.win.All, std.Unsafe } {
+    let turn = APP.get().turn
+    if turn.raw == 0 { return }
+    let _ = win.SetWindowTextW(host.win.system.common.ear(), win.w(""))
+    let _ = win.ReleaseMutex(turn)
+}
+
+/// Starts another copy, which waits until this one is gone. Then end this one with `quit`. False when it cannot.
+pub fn start_next() -> bool needs { host.win.All, std.Unsafe } {
+    let _ = win.SetEnvironmentVariableW(win.w(host.win.desktop.launch.AFTER), win.w("${win.GetCurrentProcessId()}"))
+    let program = win.words(host.win.system.common.program()[..])
+    let command = win.wide(host.win.desktop.launch.next_command(program))
+    defer command.release()
+    let start = win.cell(win.STARTUPINFOW { cb: win.size_STARTUPINFOW })
+    defer start.release()
+    let p = win.PROCESS_INFORMATION {}
+    let ok = win.CreateProcessW(win.w(program), command.at(), 0, 0, 0, 0, 0, win.no_text(), start.at(), mut p) != 0
+    if ok {
+        let _ = win.AllowSetForegroundWindow(p.dwProcessId)
+        let _ = win.CloseHandle(p.hThread)
+        let _ = win.CloseHandle(p.hProcess)
+    } else { host.log("the app cannot start itself again: ${host.win.system.common.failure(win.unsigned(win.last())).words}") }
+    let _ = win.SetEnvironmentVariableW(win.w(host.win.desktop.launch.AFTER), win.no_text())
+    ok
+}
+fn relaunch() needs { host.win.All, std.Unsafe } { if host.win.core.main.scripted() || start_next() { host.win.core.main.quit() } }

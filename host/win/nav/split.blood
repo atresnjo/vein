@@ -1,0 +1,408 @@
+/// `navsplit` and `navcolumn`: a sidebar on the backdrop of the window, and beside it, on a layer of their own, a list and what is
+/// chosen in it. The edges between them can be dragged, and where they were is kept by name. Where there is no room for it the
+/// sidebar is over the others, for as long as the user wants something in it. columns.blood says how wide all of it is.
+namespace host.win.nav.split
+
+@derive(Copy, win.Held) pub struct Inner {
+    cols: host.win.nav.columns.Columns
+    /// How it was laid out when it was drawn last.
+    laid: host.win.nav.columns.Places
+    name: win.Text
+    /// How much of the sidebar is in, on its way, and the frames for that.
+    slides: host.win.motion.clock.Number, ticket: u64
+    /// What the host has over the columns: the two edges.
+    over: host.Ref, side_edge: host.Ref, list_edge: host.Ref
+}
+pub const SPLIT: win.Kind<Inner> = win.kind("host.win.nav.split")
+const COLUMN: win.Kind<u32> = win.kind("host.win.nav.column")
+/// Between two columns: `side` is the sidebar's, else it is the list's.
+@derive(Copy, win.Held) struct Edge { side: bool, pulls: bool, drag: host.win.nav.columns.Drag }
+const EDGE: win.Kind<Edge> = win.kind("host.win.nav.edge")
+
+pub fn load() needs { host.win.All, std.Unsafe } {
+    SPLIT.begin()
+    let t: host.NodeCalls = SPLIT.face()
+    host.NodeCalls_on.args(t, { _, n, move r => set(n, r) })
+    host.NodeCalls_on.gone(t, { me, n => gone(me, n) })
+    host.NodeCalls_on.draw(t, { _, n, d => draw(n, d) })
+    win.like(t, host.plain())
+    SPLIT.done()
+    host.on_native("navsplit", { => made() })
+
+    COLUMN.begin()
+    let c: host.NodeCalls = COLUMN.face()
+    host.win.nav.room.methods(c)
+    host.NodeCalls_on.args(c, { _, n, move r => set_column(n, r) })
+    host.NodeCalls_on.hits(c, { _, n, move p => host.plain().hits(n, p) || catches(n, p) })
+    host.NodeCalls_on.draw(c, { _, n, d => draw_column(n, d) })
+    win.like(c, host.plain())
+    let cs: host.SpeaksCalls = COLUMN.face()
+    host.SpeaksCalls_on.axAbout(cs, { _, n, _, mut says, texts => about_column(n, mut says, texts) })
+    win.like(cs, host.win.access.speakers.plain())
+    COLUMN.done()
+    host.on_native("navcolumn", { => host.made(COLUMN) })
+
+    EDGE.begin()
+    let (e, es, ec): (host.NodeCalls, host.SpeaksCalls, host.ControlCalls) = (EDGE.face(), EDGE.face(), EDGE.face())
+    host.NodeCalls_on.draw(e, { me, n, d => draw_edge(me, n, d) })
+    // Left and right.
+    host.NodeCalls_on.cursor(e, { _, _, move _ => 6 })
+    host.NodeCalls_on.drags(e, { _, _, move _ => 1 })
+    host.SpeaksCalls_on.axAbout(es, { _, n, _, mut says, _ => about_edge(n, mut says) })
+    host.SpeaksCalls_on.axSet(es, { _, n, _, to => widen(n, to.to_f32()) })
+    host.SpeaksCalls_on.axStep(es, { _, n, _, by => stepped(n, by) })
+    host.ControlCalls_on.takesKeys(ec, { _, _ => false })
+    host.ControlCalls_on.chosen(ec, { _, _ => -1 })
+    host.ControlCalls_on.down(ec, { me, n, p => down(me, n, p) })
+    host.ControlCalls_on.moved(ec, { me, n, p => moved(me, n, p) })
+    host.ControlCalls_on.up(ec, { me, n, p, cancelled => up(me, n, p, cancelled) })
+    host.win.controls.control.like(e, es, ec)
+    EDGE.done()
+
+    host.win.core.hooks.on_pointer({ w, phase, move _, under => pointed(w, phase, under) })
+    host.win.core.hooks.on_key({ w, k => key(w, k) })
+}
+
+// ---- The split view
+
+fn made() -> host.Node needs { host.win.All, std.Unsafe } {
+    let n = host.made(SPLIT)
+    n.set_clip(1)
+    // What Blood puts in it goes under what has no slot.
+    let over = host.new_node()
+    host.win.core.loop.attach(over, n)
+    let (o, side, list) = (over.keep(), edge(over, true), edge(over, false))
+    SPLIT.edit(n.calls(), { mut s =>
+        s.cols = host.win.nav.columns.Columns.new()
+        s.slides.set(1.0)
+        s.over = o
+        s.side_edge = side
+        s.list_edge = list
+    })
+    n
+}
+fn edge(over: host.Node, side: bool) -> host.Ref needs { host.win.All, std.Unsafe } {
+    let e = host.win.controls.control.made(EDGE)
+    EDGE.edit(e.calls(), { mut s => s.side = side })
+    host.win.core.loop.attach(e, over)
+    host.win.core.loop.seat(e)
+    e.keep()
+}
+fn set(n: host.Node, args: host.Reader) needs { host.win.All, std.Unsafe } {
+    let r = args
+    let flags = r.u32()
+    // The column in front, for hosts that make one stack of them.
+    let _ = r.u32()
+    let side = breadth(mut r, host.win.nav.columns.SIDEBAR)
+    let list = breadth(mut r, host.win.nav.columns.LIST)
+    let title = r.str()
+    let name = win.kept(title)
+    let cols = fit(n).cols
+    if cols.fresh() && !host.win.core.main.scripted() { cols.recall(title, kept()) }
+    cols.three = flags & 1 != 0
+    cols.side_way = side
+    cols.list_way = list
+    let to = cols.hear(flags & 2 != 0)
+    SPLIT.edit(n.calls(), { mut s => s.cols = cols; s.name = name })
+    host.win.nav.room.begin(n)
+    host.win.nav.room.changed(n)
+    goes(n, to)
+}
+fn breadth(mut r: host.Reader, usual: host.win.nav.columns.Breadth) -> host.win.nav.columns.Breadth needs { std.Unsafe } {
+    let (min, ideal) = (r.f32(), r.f32())
+    usual.of(min, ideal, r.f32())
+}
+fn gone(me: host.NodeCalls, n: host.Node) needs { host.win.All, std.Unsafe } {
+    host.stop_frames(SPLIT.edit(me, { mut s => let t = s.ticket; s.ticket = 0; t }))
+    host.win.nav.room.end(n)
+}
+/// Its state at the size it has now.
+fn fit(n: host.Node) -> Inner needs { host.win.All, std.Unsafe } {
+    let (f, rtl) = (n.frame(), n.rtl())
+    SPLIT.edit(n.calls(), { mut s => s.cols.w = f.w; s.cols.h = f.h; s.cols.rtl = rtl; s })
+}
+/// How much of the sidebar is in: all of it at 1.
+fn share(s: Inner) -> f32 needs { host.win.All, std.Unsafe } { host.win.nav.rooms.within(s.slides.at(host.now()).to_f32(), 0.0, 1.0) }
+
+pub fn arrange(n: host.Node) needs { host.win.All, std.Unsafe } {
+    let f = n.frame()
+    if f.w <= 0.0 || f.h <= 0.0 { return }
+    fit(n)
+    SPLIT.edit(n.calls(), { mut s => if s.cols.settle() is .Jumps(on) { s.slides.set(if on { 1.0 } else { 0.0 }) } })
+    let s = SPLIT.state(n.calls())
+    let top = host.win.nav.room.covered(n)
+    let p = s.cols.places(share(s), s.slides.moves(host.now()), top)
+    host.win.nav.room.place(s.over.get(), host.Rect { x: 0.0, y: 0.0, w: f.w, h: f.h })
+    seat(s.side_edge.get(), p.side_edge, p.side_drags)
+    seat(s.list_edge.get(), p.list_edge, p.list_drags)
+    if p.differs(s.laid) { SPLIT.edit(n.calls(), { mut s => s.laid = p }); n.redraw() }
+    let all = host.win.nav.room.rooms(n, COLUMN)
+    let to: Vec<(host.Ref, host.Rect)> = []
+    for c in all {
+        let i = host.win.nav.room.index(c)
+        if i == 0 && s.cols.narrow && s.cols.peeks { raise(n, c, s.over.id) }
+        host.win.nav.room.show(c, match i { 0 => p.side_shows, 2 => true, _ => p.list_shows })
+        to.push((c.keep(), match i { 0 => p.sidebar, 1 => p.list, _ => p.chosen }))
+    }
+    for one in to { let c = one.0.get(); if !c.empty() { host.win.nav.room.give(c, one.1, top) } }
+}
+fn seat(e: host.Node, at: host.Rect, shows: bool) needs { host.win.All, std.Unsafe } {
+    if e.empty() { return }
+    host.win.nav.room.place(e, at)
+    e.set_hidden(!shows)
+}
+/// Over the other columns it is the last to be drawn; Blood has it first.
+fn raise(n: host.Node, c: host.Node, over: u64) needs { host.win.All, std.Unsafe } {
+    let last = host.NONE
+    for one in n.children() { if one.id() == over { break }; last = one }
+    if !last.empty() && last != c && c.move_over(last) { n.redraw() }
+}
+
+// ---- The sidebar comes and goes
+
+fn goes(n: host.Node, to: host.win.nav.columns.Goes) needs { host.win.All, std.Unsafe } {
+    match to {
+        .Stays => (),
+        .Slides(on) => slide(n, on, false),
+        .Jumps(on) => slide(n, on, true),
+    }
+}
+fn slide(n: host.Node, on: bool, at_once: bool) needs { host.win.All, std.Unsafe } {
+    let to: f64 = if on { 1.0 } else { 0.0 }
+    let s = SPLIT.state(n.calls())
+    if !at_once && s.slides.goal() == to { return }
+    let w = n.window()
+    if at_once || host.win.core.app.reduce_motion() || w.empty() || !w.open() || n.frame().w <= 0.0 {
+        SPLIT.edit(n.calls(), { mut s => s.slides.set(to) })
+        n.redraw()
+        if !at_once && !host.win.core.loop.busy() { moved_edges(n) }
+        return
+    }
+    let ms = host.now()
+    SPLIT.edit(n.calls(), { mut s => s.slides.go(to, host.win.nav.columns.glide(on), ms) })
+    if s.ticket != 0 { return }
+    // The node itself, not a `Ref`: one that leaves gets another slot, and it moves until it is gone, which ends this.
+    let ticket = host.frames(n, { ms, n => tick(n, ms) })
+    SPLIT.edit(n.calls(), { mut s => s.ticket = ticket })
+}
+fn tick(n: host.Node, ms: f64) -> bool needs { host.win.All, std.Unsafe } {
+    let on = SPLIT.edit(n.calls(), { mut s =>
+        let on = s.slides.moves(ms)
+        if !on { s.slides.set(s.slides.goal()); s.ticket = 0 }
+        on
+    })
+    // Blood may answer the last one with the end of it.
+    host.win.nav.toolbar.place()
+    arrange(n)
+    on
+}
+/// Lays out the columns again, and the toolbars, which go by the sidebar.
+fn moved_edges(n: host.Node) needs { host.win.All, std.Unsafe } {
+    arrange(n)
+    host.win.nav.toolbar.place()
+}
+/// The user shows its sidebar or puts it away.
+pub fn toggle(n: host.Node) needs { host.win.All, std.Unsafe } {
+    let me = n.keep()
+    let narrow = SPLIT.state(n.calls()).cols.narrow
+    goes(n, SPLIT.edit(n.calls(), { mut s => s.cols.toggle() }))
+    if !narrow { tell(me) }
+}
+fn tell(me: host.Ref) needs { host.win.All, std.Unsafe } {
+    // The columns were told their sizes before.
+    let n = me.get()
+    if n.empty() { return }
+    let b = host.bytes()
+    b.u32(1)
+    n.emit(host.win.nav.room.ON_SPLIT, if SPLIT.state(n.calls()).cols.wanted { 1.0 } else { 0.0 }, b.all())
+}
+fn away(r: host.Ref) needs { host.win.All, std.Unsafe } {
+    let n = r.get()
+    if !n.empty() { goes(n, SPLIT.edit(n.calls(), { mut s => s.cols.peek(false) })) }
+}
+
+// ---- What the user chose
+
+const FILE: str = "columns"
+fn kept() -> Vec<(str, str)> needs { host.win.All, std.Unsafe } {
+    let all: Vec<(str, str)> = []
+    for p in host.win.system.settings_win.kept(FILE) { all.push((std.text.from_utf8_lossy(p.name[..]), std.text.from_utf8_lossy(p.value[..]))) }
+    all
+}
+fn keep(n: host.Node) needs { host.win.All, std.Unsafe } {
+    let s = SPLIT.state(n.calls())
+    if s.name.empty() || host.win.core.main.scripted() { return }
+    let all = kept()
+    s.cols.keep(s.name.get(), mut all)
+    let pairs: Vec<host.win.system.settings.Pair> = []
+    for one in all { pairs.push(host.win.system.settings.Pair { name: host.of(one.0), value: host.of(one.1) }) }
+    host.win.system.settings_win.keep(FILE, move pairs)
+}
+
+// ---- For the toolbars
+
+/// The split view nearest to a node, in its window, or none.
+pub fn near(n: host.Node) -> host.Node needs { host.win.All, std.Unsafe } {
+    let w = n.window()
+    if w.empty() { return host.NONE }
+    let all = host.win.nav.room.shown(w, SPLIT)
+    if all.is_empty() { return host.NONE }
+    let up = n
+    while !up.empty() {
+        for s in all { if s.is_in(up) { return s } }
+        up = up.outward()
+    }
+    host.NONE
+}
+pub fn sidebar_shows(n: host.Node) -> bool needs { host.win.All, std.Unsafe } { SPLIT.state(n.calls()).cols.visible() }
+/// Where its sidebar ends now, in points of the window; nothing while it has none beside the rest.
+pub fn sidebar_edge(n: host.Node) -> Option<f32> needs { host.win.All, std.Unsafe } {
+    let s = fit(n)
+    let at = s.cols.ends(share(s))?
+    let m = n.to_window()
+    .Some(at * m.m11 + m.dx)
+}
+
+// ---- Drawing
+
+fn draw(n: host.Node, d: host.Draw) needs { host.win.All, std.Unsafe } {
+    // A background of the app's own is all there is then.
+    if host.win.core.color.shown(n.paint().bg) >> 24 != 0 { return }
+    let p = host.win.controls.paint.palette()
+    if !host.win.core.draw.punch(d, n) { host.win.controls.paint.fill(d, n.all(), 0.0, p.page) }
+    let (s, all, top) = (fit(n), n.all(), host.win.nav.room.covered(n))
+    // The layer, with a corner where the backdrop goes around it.
+    let l = s.cols.layer(host.Size { w: all.w, h: all.h }, share(s), top, p.plain)
+    d.dc().PushAxisAlignedClip(host.Rect { x: 0.0, y: top, w: all.w, h: all.h - top }.d2d(), win.D2D1_ANTIALIAS_MODE_PER_PRIMITIVE)
+    host.win.controls.paint.fill(d, l.card, l.round, if p.plain { p.page } else if p.dark { 0x4C3A3A3A } else { 0x80FFFFFF })
+    if l.edged { host.win.controls.paint.stroke(d, l.card, l.round, if p.plain { p.edge } else { p.card_edge }) }
+    d.dc().PopAxisAlignedClip()
+    if l.rule is .Some(r) { host.win.controls.paint.fill(d, r, 0.0, p.rule) }
+}
+
+// ---- A column
+
+fn split_of(c: host.Node) -> host.Node needs { host.win.All, std.Unsafe } { let n = c.parent(); if n.has(SPLIT) { n } else { host.NONE } }
+/// It is a sidebar that lies over the others where it shows.
+fn floats(c: host.Node) -> bool needs { host.win.All, std.Unsafe } {
+    let n = split_of(c)
+    !n.empty() && host.win.nav.room.index(c) == 0 && SPLIT.state(n.calls()).cols.narrow
+}
+fn set_column(c: host.Node, args: host.Reader) needs { host.win.All, std.Unsafe } {
+    let r = args
+    host.win.nav.room.set_index(c, r.u32())
+    host.win.nav.room.changed(split_of(c))
+}
+/// Over the others, nothing of them is met through it.
+fn catches(c: host.Node, p: host.Point) -> bool needs { host.win.All, std.Unsafe } {
+    let f = c.frame()
+    floats(c) && host.Rect { x: 0.0, y: 0.0, w: f.w, h: f.h }.contains(p)
+}
+fn draw_column(c: host.Node, d: host.Draw) needs { host.win.All, std.Unsafe } {
+    if !floats(c) { return }
+    let (p, all) = (host.win.controls.paint.palette(), c.all())
+    host.win.controls.paint.fill(d, all, 0.0, p.flyout)
+    let x = if split_of(c).rtl() { 0.5 } else { all.w - 0.5 }
+    host.win.controls.paint.segment(d, host.Point { x, y: 0.0 }, host.Point { x, y: all.h }, if p.plain { p.flyout_edge } else { p.rule })
+}
+fn about_column(c: host.Node, mut says: host.Says, texts: host.About) needs { host.win.All, std.Unsafe } {
+    says.role = host.win.access.R_PANE
+    if host.win.nav.room.index(c) == 0 { texts.say(host.ABOUT_NAME, host.win.overlay.words.own(.Sidebar, host.win.core.app.speaks_now())) }
+}
+
+// ---- The edges
+
+/// The split view an edge is in; it is there for as long as the edge.
+fn around(e: host.Node) -> host.Node needs { std.Unsafe } { e.parent().parent() }
+fn which(e: host.Node) -> host.win.nav.columns.Which needs { host.win.All, std.Unsafe } { if EDGE.state(e.calls()).side { .Sidebar } else { .List } }
+
+/// The user has a column so wide, by the keyboard or another way that is over at once.
+fn widen(e: host.Node, to: f32) -> bool needs { host.win.All, std.Unsafe } {
+    let (n, column) = (around(e), which(e))
+    let me = n.keep()
+    fit(n)
+    SPLIT.edit(n.calls(), { mut s => s.cols.widen(column, to) })
+    moved_edges(n)
+    let still = me.get()
+    if !still.empty() { keep(still) }
+    true
+}
+fn stepped(e: host.Node, by: i32) -> bool needs { host.win.All, std.Unsafe } { widen(e, fit(around(e)).cols.stepped(which(e), by)) }
+fn as_wanted(r: host.Ref) needs { host.win.All, std.Unsafe } {
+    let e = r.get()
+    if !e.empty() { let _ = widen(e, fit(around(e)).cols.way(which(e)).wants) }
+}
+/// Where the pointer is in the split view: the edge moves with it, so its own points do not count.
+fn across(e: host.Node, p: host.Press) -> f32 needs { std.Unsafe } { e.frame().x + p.at.x }
+fn down(me: host.ControlCalls, e: host.Node, p: host.Press) -> bool needs { host.win.All, std.Unsafe } {
+    if p.clicks == 2 { host.later(e.keep(), { r => as_wanted(r) }); return true }
+    let drag = fit(around(e)).cols.drag(which(e), across(e, p))
+    EDGE.edit(me, { mut s => s.pulls = true; s.drag = drag })
+    true
+}
+fn moved(me: host.ControlCalls, e: host.Node, p: host.Press) needs { host.win.All, std.Unsafe } {
+    let s = EDGE.state(me)
+    if !s.pulls { return }
+    let (r, n, x) = (e.keep(), around(e), across(e, p))
+    fit(n)
+    SPLIT.edit(n.calls(), { mut i => i.cols.dragged(s.drag, x) })
+    moved_edges(n)
+    let still = r.get()
+    if !still.empty() { still.redraw() }
+}
+fn up(me: host.ControlCalls, e: host.Node, p: host.Press, cancelled: bool) needs { host.win.All, std.Unsafe } {
+    let s = EDGE.edit(me, { mut s => let before = s; s.pulls = false; before })
+    if !s.pulls { return }
+    let (n, x) = (around(e), across(e, p))
+    let still = n.keep()
+    fit(n)
+    match SPLIT.edit(n.calls(), { mut i => i.cols.dropped(s.drag, x, cancelled) }) {
+        .Nothing => if cancelled { moved_edges(n) },
+        .Kept => keep(n),
+        .Away(to) => { goes(n, to); tell(still) }
+    }
+}
+fn draw_edge(me: host.NodeCalls, e: host.Node, d: host.Draw) needs { host.win.All, std.Unsafe } {
+    let (g, pulls, all) = (host.win.controls.control.grip(e), EDGE.state(me).pulls, e.all())
+    if g.over < 0 && g.held < 0 && !pulls { return }
+    let p = host.win.controls.paint.palette()
+    host.win.controls.paint.fill(d, host.Rect { x: (all.w - 2.0) / 2.0, y: 0.0, w: 2.0, h: all.h }, 1.0, if pulls { p.accent } else if p.plain { p.edge } else { p.rail })
+}
+fn about_edge(e: host.Node, mut says: host.Says) needs { host.win.All, std.Unsafe } {
+    let (cols, column) = (fit(around(e)).cols, which(e))
+    let b = cols.way(column)
+    says.role = host.win.access.R_SEPARATOR
+    says.min = b.least
+    says.max = b.most
+    says.now = cols.wide(column)
+    says.step = host.win.nav.columns.STEP
+    says.sets = true
+    says.steps = true
+}
+
+// ---- A sidebar over the others goes when the user goes on beside it, or with Escape
+
+fn peeks(n: host.Node) -> bool needs { host.win.All, std.Unsafe } { SPLIT.state(n.calls()).cols.peeks }
+/// Whether a node lies in the sidebar of a split view.
+fn in_sidebar(n: host.Node, under: host.Node) -> bool needs { host.win.All, std.Unsafe } {
+    let at = under
+    while !at.empty() && at != n {
+        if at.has(COLUMN) && at.parent() == n && host.win.nav.room.index(at) == 0 { return true }
+        at = at.outward()
+    }
+    false
+}
+fn pointed(w: host.Window, phase: u32, under: host.Node) needs { host.win.All, std.Unsafe } {
+    if phase != host.P_DOWN { return }
+    // The button that toggles it sees to that itself, and is told of the press after this.
+    let bar = host.win.core.window.toolbar(w)
+    if !bar.empty() && !under.empty() && under.is_in(bar) { return }
+    for n in host.win.nav.room.shown(w, SPLIT) { if peeks(n) && !in_sidebar(n, under) { host.later(n.keep(), { r => away(r) }) } }
+}
+fn key(w: host.Window, k: host.Key) -> bool needs { host.win.All, std.Unsafe } {
+    if !k.down() || k.mods() != 0 || k.vk() != host.win.controls.keys.ESCAPE { return false }
+    if host.win.overlay.menu.is_open() || host.win.overlay.bar.shows() || host.win.controls.flyout.is_open() { return false }
+    if !host.win.nav.room.stage(w).empty() || host.win.overlay.overlay.takes_escape(w) { return false }
+    for n in host.win.nav.room.shown(w, SPLIT) { if peeks(n) { away(n.keep()); return true } }
+    false
+}

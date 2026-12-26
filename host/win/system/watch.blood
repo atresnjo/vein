@@ -1,0 +1,147 @@
+/// Hearing of changes on the disk: what a change means for the source `file.watch` and for the folders the app watches as a
+/// whole, where Git's own bookkeeping is told apart from the files.
+namespace host.win.system.watch
+
+/// Milliseconds: changes that come in a row are told as one after `SOON` for a file and `SETTLE` for whole folders; a
+/// folder that is not there, or a disk that does not tell, is looked at every `MISSING`.
+pub const SOON: u32 = 100
+pub const SETTLE: u32 = 400
+pub const MISSING: u32 = 2000
+
+// ---- What an ear hears
+
+/// What a wait for the changes in a folder brought.
+@derive(Copy, Eq) pub enum How {
+    /// Some changes, told one by one.
+    Some
+    /// More than could be told one by one.
+    Many
+    /// It hears nothing any more.
+    Over
+}
+
+/// What to do after a wait ended with `result`, a Windows error, and `bytes` of changes.
+@derive(Copy, Eq) pub struct Heard {
+    pub how: How
+    /// The changes are in the buffer, to be read before it is asked again.
+    pub changes: bool
+    /// From now on the plain form, `ReadDirectoryChangesW`, which every file system tells.
+    pub plain: bool
+    /// Ask for the next changes; when that fails it is `Over` after all.
+    pub again: bool
+    /// Tell nothing, now or later: the wait was cancelled.
+    pub quiet: bool
+}
+
+const ABORTED: u32 = 995
+const NOTIFY_ENUM_DIR: u32 = 1022
+
+/// Whether a file system that does not tell the longer form, `ReadDirectoryChangesExW`, answered so with `error`.
+pub fn simpler(error: u32, plain: bool) -> bool {
+    !plain && (error == 1 || error == 87 || error == 50 || error == 120)
+}
+
+/// What a finished wait means, the ear using the plain form already when `plain`.
+pub fn heard(result: u32, bytes: u32, plain: bool) -> Heard {
+    let h = Heard { how: .Some, changes: false, plain, again: true, quiet: result == ABORTED }
+    if result == 0 && bytes > 0 { h.changes = true }
+    else if result == 0 || result == NOTIFY_ENUM_DIR { h.how = .Many }
+    else if simpler(result, plain) { h.plain = true }
+    else { h.how = .Over; h.again = false }
+    h
+}
+
+/// Whether what was heard is told at all: some changes, or that there were many or it is over.
+pub fn tells(how: How, changes: u64) -> bool { !(how is .Some) || changes > 0 }
+
+/// One change in a folder: the name in it, what happened (`FILE_ACTION_…`) and whether it is a folder.
+pub struct Change { pub name: str, pub action: u32, pub folder: bool }
+
+/// A folder is written with everything that happens in it, which is told by itself.
+pub fn counts(c: Change) -> bool { !(c.folder && c.action == 3) }
+
+// ---- One file, or what is right in a folder
+
+/// What tells one state of a file from another: which file it is, its size and when it was written. A folder is written
+/// when something in it comes, goes or is renamed.
+@derive(Copy, Eq) pub struct State { pub there: bool, pub file: u64, pub size: u64, pub written: u64 }
+
+pub const NOTHING: State = State { there: false, file: 0, size: 0, written: 0 }
+
+/// The folders above `path`, the nearest first. A file is watched through the nearest that exists, since most programs
+/// replace a file instead of writing in it, and to hear when what is missing comes.
+pub fn ups(path: str) -> Vec<str> {
+    let all: Vec<str> = []
+    let at = path.clone()
+    loop {
+        let up = host.win.system.files.folder_of(at)
+        if up.is_empty() || up.len() >= at.len() { break }
+        all.push(up.clone())
+        at = up
+    }
+    all
+}
+
+// ---- Whole folders
+
+/// A change of the files, and of Git's own.
+pub const FILES: u32 = 1
+pub const GIT: u32 = 2
+
+/// What a change of `within`, a path in a folder that begins with `/`, means: `FILES`, `GIT` or 0. Git's lock files, logs
+/// and loose objects are nothing, and its index is the files. `own` is for a folder that is Git's own, `.git`.
+pub fn means(within: str, own: bool) -> u32 {
+    let git = within.find("/.git/") catch { NotFound { .. } => within.len() }
+    if git == within.len() && !own { return if within == "/.git" || within.ends_with("/.git") { GIT } else { FILES } }
+    let from = if own { std.num.min(1, within.len()) } else { git + 6 }
+    let name: view str = within[from..within.len()]
+    if name.ends_with(".lock") || name.starts_with("objects/") || name.starts_with("logs/") { return 0 }
+    if name == "index" { FILES } else { GIT }
+}
+
+/// A folder the app watches: where it really is, whether it is Git's own, and what changed since it was told.
+pub struct Root { pub real: str, pub own: bool, pub changed: u32 }
+
+/// Whether the folder that `real` names, links followed, is Git's own.
+pub fn is_git(real: str) -> bool { std.text.eq_ignore_ascii_case(host.win.system.files.name_of(real), ".git") }
+
+/// Of the folders, the deepest that holds `path`, beginning with the one at `at`, which heard of it: one repository can
+/// lie inside another.
+pub fn holder(roots: [Root], at: u64, path: str) -> u64 {
+    let (best, units) = (at, host.win.system.files.units(roots[at].real))
+    for i in 0..roots.len() {
+        let n = host.win.system.files.units(roots[i].real)
+        if n > units && host.win.system.files.is_inside(path, roots[i].real) { best = i; units = n }
+    }
+    best
+}
+
+/// `path` from the folder `root` on, which holds it, with forward strokes and one before it.
+pub fn within(path: str, root: str) -> str {
+    let (skip, at) = (host.win.system.files.units(root), 0u64)
+    while skip > 0 && at < path.len() {
+        let d = std.text.decode_char(path, at)
+        let n: u64 = if d.c > 0xffff { 2 } else { 1 }
+        if n > skip { break }
+        skip -= n
+        at += d.len
+    }
+    let s = "/"
+    for c in path[at..path.len()].chars() { if c == 92 { s.push("/") } else { std.text.push_char(mut s, c) } }
+    if s.len() > 1 && s.byte(1) == 47 { s[1..s.len()].clone() } else { s }
+}
+
+/// What the folder at `at` heard: each change goes to the deepest folder that holds it. Whether any folder has something
+/// to tell now.
+pub fn mark(mut roots: Vec<Root>, at: u64, how: How, changes: [Change]) -> bool {
+    if !(how is .Some) { roots[at].changed = roots[at].changed | FILES | GIT }
+    for c in changes {
+        if !counts(c) { continue }
+        let path = host.win.system.files.under(roots[at].real, c.name)
+        let i = holder(roots, at, path)
+        let what = means(within(path, roots[i].real), roots[i].own)
+        roots[i].changed = roots[i].changed | what
+    }
+    for r in roots { if r.changed != 0 { return true } }
+    false
+}

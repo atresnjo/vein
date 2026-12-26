@@ -1,0 +1,150 @@
+/// The connection from the program that `vein dev` watches over to the Mac. A frame is the length of what it says, a signature
+/// over its way, its number and that, and that: a letter and the rest. The secret of this build signs, tools/windows/dev.pl is the
+/// other end. The main thread opens, hears and closes; any thread sends.
+namespace host.win.core.use.dev_line
+
+/// For who sends: `at` is the socket while there is a connection, and `key` what signs in it.
+@derive(Copy, win.Held) struct Line { there: bool, broken: bool, at: u64, key: [u8; 32], sent: u64 }
+const LINE: win.Fixed<Line> = win.fixed("host.win.core.use.dev_line")
+/// Of `LINE`, and of who sends.
+const TURN: win.Lock = win.lock("host.win.core.use.dev_line")
+/// The same for the main thread, which hears: it never waits for one that sends.
+@derive(Copy, win.Held) struct Heard { there: bool, at: u64, key: [u8; 32], taken: u64 }
+const HEARD: win.Fixed<Heard> = win.fixed("host.win.core.use.dev_line.heard")
+
+fn signature(key: [u8], what: [u8]) -> Vec<u8> needs { host.win.All, std.Unsafe } {
+    let sum = Vec.filled(32, 0u8)
+    if win.BCryptHash(win.BCRYPT_HMAC_SHA256_ALG_HANDLE, .Some(key), key.len().to_u32(), what, what.len().to_u32(), mut sum[..], 32) < 0 { win.halt("Windows cannot make an HMAC") }
+    sum
+}
+/// Of a word and what both ends said first.
+fn proof(secret: [u8], word: str, mine: [u8], theirs: [u8]) -> Vec<u8> needs { host.win.All, std.Unsafe } {
+    let all = std.bytes.Bytes.new()
+    all.push_str(word)
+    all.push_bytes(mine)
+    all.push_bytes(theirs)
+    signature(secret, all.view_of())
+}
+
+fn write(s: u64, b: [u8]) -> bool needs { host.win.All, std.Unsafe } {
+    let at: u64 = 0
+    while at < b.len() {
+        let n = win.lent_bytes(b, { all => win.send(s, all + at, std.num.min(b.len() - at, 1 << 20).to_i32(), 0) })
+        if n <= 0 { return false }
+        at += n.to_u64()
+    }
+    true
+}
+/// So many bytes, none when the connection ends before.
+fn read(s: u64, n: u64) -> Option<Vec<u8>> needs { host.win.All, std.Unsafe } {
+    let room = win.Rt.calloc(1, n + 1)
+    defer win.Rt.free(room)
+    let have: u64 = 0
+    while have < n {
+        let got = win.recv(s, room + have, (n - have).to_i32(), 0)
+        if got <= 0 { return .None }
+        have += got.to_u64()
+    }
+    .Some(win.bytes_at(room, n))
+}
+fn option(s: u64, level: u32, which: u32, value: u32) needs { host.win.All, std.Unsafe } {
+    let b = std.bytes.Bytes.new()
+    b.push_u32_le(value)
+    let _ = win.setsockopt(s, level.to_i32(), which.to_i32(), .Some(b.view_of()), 4)
+}
+
+/// A socket that is connected to an address. One that does not answer within a second is not there.
+fn reached(a: win.ADDRINFOW) -> Option<u64> needs { host.win.All, std.Unsafe } {
+    let s = win.socket(a.ai_family, win.SOCK_STREAM, win.IPPROTO_TCP.to_i32())
+    if s == win.INVALID_SOCKET { return .None }
+    let (on, off) = (1u32, 0u32)
+    let _ = win.ioctlsocket(s, win.signed(win.FIONBIO), mut on)
+    let _ = win.connect(s, a.ai_addr, a.ai_addrlen.to_i32())
+    let one = win.fd_set { fd_count: 1 }
+    one.fd_array[0] = s
+    let (done, failed, second) = (win.cell(one), win.cell(one), win.cell(win.timeval { tv_sec: 1 }))
+    defer { done.release(); failed.release(); second.release() }
+    if win.select(0, 0, done.at(), failed.at(), second.at()) < 1 || done.get().fd_count == 0 { let _ = win.closesocket(s); return .None }
+    let _ = win.ioctlsocket(s, win.signed(win.FIONBIO), mut off)
+    option(s, win.IPPROTO_TCP, win.TCP_NODELAY, 1)
+    .Some(s)
+}
+fn found(host_: str, port: str) -> Option<u64> needs { host.win.All, std.Unsafe } {
+    let hints = win.cell(win.ADDRINFOW { ai_socktype: win.SOCK_STREAM })
+    defer hints.release()
+    let all: u64 = 0
+    if win.GetAddrInfoW(win.w(host_), win.w(port), hints.at(), mut all) != 0 { return .None }
+    defer win.FreeAddrInfoW(all)
+    let at = all
+    while at != 0 {
+        let a = win.nth<win.ADDRINFOW>(at, 0)
+        if reached(a) is .Some(s) { return .Some(s) }
+        at = a.ai_next
+    }
+    .None
+}
+/// Both ends prove that they know the secret: what signs from then on.
+fn greeted(s: u64, secret: [u8]) -> Option<Vec<u8>> needs { host.win.All, std.Unsafe } {
+    let mine = host.win.system.settings_hello.random(16)
+    let hello = std.bytes.Bytes.new()
+    hello.push_str("VEINDEV1")
+    hello.push_bytes(mine)
+    if !write(s, hello.view_of()) { return .None }
+    let .Some(theirs) = read(s, 16) else { return .None }
+    let .Some(told) = read(s, 32) else { return .None }
+    if !host.win.core.use.dev_order.equal(told, proof(secret, "mac", mine, theirs)) { return .None }
+    if !write(s, proof(secret, "pc", mine, theirs)) { return .None }
+    .Some(proof(secret, "key", mine, theirs))
+}
+/// Connects to the Mac. Nobody can send before this answered true.
+pub fn open(host_: str, port: str, secret: str) -> bool needs { host.win.All, std.Unsafe } {
+    let .Some(s) = found(host_, port) else { return false }
+    option(s, win.SOL_SOCKET, win.SO_RCVTIMEO, 5000)
+    let .Some(made) = greeted(s, host.of(secret)) else { let _ = win.closesocket(s); return false }
+    option(s, win.SOL_SOCKET, win.SO_RCVTIMEO, 0)
+    // A Mac that went to sleep says nothing any more.
+    let alive = win.cell(win.tcp_keepalive { onoff: 1, keepalivetime: 10000, keepaliveinterval: 2000 })
+    defer alive.release()
+    let n: u32 = 0
+    let _ = win.WSAIoctl(s, win.SIO_KEEPALIVE_VALS, alive.at(), win.size_tcp_keepalive, 0, 0, mut n, 0, 0)
+    let key = [0u8; 32]
+    for i in 0..32u64 { key[i] = made[i] }
+    HEARD.set(Heard { there: true, at: s, key, taken: 0 })
+    let _ = TURN.edit(LINE, { mut l => l = Line { there: true, broken: false, at: s, key, sent: 0 } })
+    true
+}
+/// Tells the Mac, from any thread, one after the other. False when it does not hear any more.
+pub fn say(what: u8, rest: [u8]) -> bool needs { host.win.All, std.Unsafe } { TURN.with({ => sent(what, rest) }) }
+fn sent(what: u8, rest: [u8]) -> bool needs { host.win.All, std.Unsafe } {
+    let l = LINE.get()
+    if !l.there || l.broken { return false }
+    let body = std.bytes.Bytes.with_capacity(1 + rest.len())
+    body.push_byte(what)
+    body.push_bytes(rest)
+    let frame = std.bytes.Bytes.with_capacity(36 + body.len())
+    frame.push_u32_le(body.len().to_u32())
+    frame.push_bytes(signature(l.key[..], host.win.core.use.dev_order.signed('p', l.sent, body.view_of()).view_of()))
+    frame.push_bytes(body.view_of())
+    let went = write(l.at, frame.view_of())
+    LINE.edit({ mut l => l.sent += 1; l.broken = !went })
+    went
+}
+/// What the Mac says next, its letter first; none when the connection ended or this was not the Mac.
+pub fn take() -> Option<Vec<u8>> needs { host.win.All, std.Unsafe } {
+    let l = HEARD.get()
+    HEARD.edit({ mut h => h.taken += 1 })
+    if !l.there { return .None }
+    let .Some(head) = read(l.at, 4) else { return .None }
+    let length = host.win.core.use.dev_order.number(head)
+    if length == 0 || length > 4 << 20 { return .None }
+    let .Some(sum) = read(l.at, 32) else { return .None }
+    let .Some(body) = read(l.at, length) else { return .None }
+    if !host.win.core.use.dev_order.equal(sum, signature(l.key[..], host.win.core.use.dev_order.signed('m', l.taken, body).view_of())) { return .None }
+    .Some(body)
+}
+pub fn close() needs { host.win.All, std.Unsafe } {
+    let was = HEARD.get()
+    HEARD.set(Heard { there: false, at: 0, key: [0u8; 32], taken: 0 })
+    let _ = TURN.edit(LINE, { mut l => l = Line { there: false, broken: false, at: 0, key: [0u8; 32], sent: 0 } })
+    if was.there { let _ = win.closesocket(was.at) }
+}

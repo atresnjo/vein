@@ -1,0 +1,427 @@
+/// Files into pixels, on a worker with COM: bitmaps through Windows' codecs at the size they are wanted, upright and in sRGB,
+/// animations put together frame by frame (decode_reel.blood), a page of a PDF (decode_pdf.blood), and SVG. What the bytes say
+/// is in file.blood, the sizes in fit.blood.
+namespace host.win.picture.decode
+
+// ---- What the codecs read
+
+/// A file's decoder, made over the `n` bytes at `at`, which stay for as long as it is there; 0 for none. The caller releases it.
+pub fn decoder_at(at: u64, n: u64) -> u64 needs { host.win.All, std.Unsafe } {
+    let f = host.win.picture.pixels.codecs()
+    let s: win.Own<win.IStream> = win.owned(host.win.picture.pixels.stream_of(at, n))
+    defer s.release()
+    if f.raw == 0 || s.empty() { return 0 }
+    let d = win.none<win.IWICBitmapDecoder>()
+    let _ = f.CreateDecoderFromStream(s.it(), 0, win.WICDecodeMetadataCacheOnDemand, mut d)
+    d.give()
+}
+
+/// Whether a source can be clear nowhere and its numbers are colors, not places in a palette.
+fn plain(s: win.IWICBitmapSource) -> bool needs { host.win.All, std.Unsafe } {
+    let id = win.GUID { a: 0, b: 0, c: 0, d: [0u8; 8] }
+    if s.GetPixelFormat(mut id) < 0 { return false }
+    let info = win.none<win.IWICComponentInfo>()
+    defer info.release()
+    if host.win.picture.pixels.codecs().CreateComponentInfo(id, mut info) < 0 { return false }
+    let about: win.Own<win.IWICPixelFormatInfo2> = win.query(info.it())
+    defer about.release()
+    if about.empty() { return false }
+    let clear: i32 = 1
+    let how = win.WICPixelFormatNumericRepresentationIndexed
+    let bits: u32 = 0
+    let _ = about.it().SupportsTransparency(mut clear)
+    let _ = about.it().GetNumericRepresentation(mut how)
+    let _ = about.it().GetBitsPerPixel(mut bits)
+    clear == 0 && how != win.WICPixelFormatNumericRepresentationIndexed && bits >= 8
+}
+
+/// The same at `w` by `h`; none when that fails. A codec that can decode at a part of the size (JPEG) is asked to by the scaler.
+fn resized(move s: win.Own<win.IWICBitmapSource>, w: u32, h: u32) -> win.Own<win.IWICBitmapSource> needs { host.win.All, std.Unsafe } {
+    let (ow, oh) = (0u32, 0u32)
+    let _ = s.it().GetSize(mut ow, mut oh)
+    if ow == w && oh == h { return s }
+    let by = win.none<win.IWICBitmapScaler>()
+    defer by.release()
+    let hr = host.win.picture.pixels.codecs().CreateBitmapScaler(mut by)
+    let ok = hr >= 0 && by.it().Initialize(s.it(), w, h, win.WICBitmapInterpolationModeFant) >= 0
+    s.release()
+    if !ok { return win.none() }
+    win.own(win.IWICBitmapSource { raw: by.it().raw })
+}
+
+/// Its colors as sRGB, by the profile in the file. What Windows cannot turn stays as it is.
+fn matched(move s: win.Own<win.IWICBitmapSource>, frame: win.IWICBitmapFrameDecode) -> win.Own<win.IWICBitmapSource> needs { host.win.All, std.Unsafe } {
+    let n: u32 = 0
+    if frame.GetColorContexts(0, 0, mut n) < 0 || n == 0 || n > 16 { return s }
+    let made: Vec<u64> = []
+    for _ in 0..n {
+        let c = win.none<win.IWICColorContext>()
+        if host.win.picture.pixels.codecs().CreateColorContext(mut c) < 0 { c.release(); break }
+        made.push(c.give())
+    }
+    let done = if made.len() == n.to_u64() { turned(s.it(), frame, made) } else { 0 }
+    for raw in made {
+        let c: win.Own<win.IWICColorContext> = win.owned(raw)
+        c.release()
+    }
+    if done == 0 { return s }
+    s.release()
+    win.owned(done)
+}
+/// A transform of `s` into sRGB by the color contexts of `frame`, which go into `contexts`; 0 for none, or none needed.
+fn turned(s: win.IWICBitmapSource, frame: win.IWICBitmapFrameDecode, contexts: [u64]) -> u64 needs { host.win.All, std.Unsafe } {
+    let all = win.cells(contexts)
+    defer all.release()
+    let n = contexts.len().to_u32()
+    if frame.GetColorContexts(n, all.at(), mut n) < 0 { return 0 }
+    let from = win.IWICColorContext { raw: 0 }
+    for raw in contexts {
+        let one = win.IWICColorContext { raw }
+        let kind: u32 = 0
+        if one.GetType(mut kind) < 0 { continue }
+        if kind == win.WICColorContextProfile {
+            let .Some(profile) = profile_of(one) else { continue }
+            if host.win.picture.file.is_srgb(profile) { return 0 }
+            from = one
+            break
+        }
+        // Adobe RGB.
+        let space: u32 = 0
+        if kind == win.WICColorContextExifColorSpace && one.GetExifColorSpace(mut space) >= 0 && space == 2 && from.raw == 0 { from = one }
+    }
+    if from.raw == 0 { return 0 }
+    let to = win.none<win.IWICColorContext>()
+    defer to.release()
+    if host.win.picture.pixels.codecs().CreateColorContext(mut to) < 0 || to.it().InitializeFromExifColorSpace(1) < 0 { return 0 }
+    let done = transform(s, from, to.it())
+    if done != 0 { return done }
+    let open = win.none<win.IWICBitmapSource>()
+    defer open.release()
+    if win.WICConvertBitmapSource(win.GUID_WICPixelFormat32bppBGRA, s, mut open) < 0 { return 0 }
+    transform(open.it(), from, to.it())
+}
+fn profile_of(c: win.IWICColorContext) -> Option<Vec<u8>> needs { host.win.All, std.Unsafe } {
+    let n: u32 = 0
+    if c.GetProfileBytes(0, 0, mut n) < 0 || n.to_u64() < host.win.picture.file.LEAST_PROFILE || n.to_u64() > host.win.picture.file.MOST_PROFILE { return .None }
+    let room = win.Rt.calloc(1, n.to_u64())
+    defer win.Rt.free(room)
+    if c.GetProfileBytes(n, room, mut n) < 0 { return .None }
+    .Some(win.bytes_at(room, n.to_u64()))
+}
+fn transform(s: win.IWICBitmapSource, from: win.IWICColorContext, to: win.IWICColorContext) -> u64 needs { host.win.All, std.Unsafe } {
+    let t = win.none<win.IWICColorTransform>()
+    defer t.release()
+    if host.win.picture.pixels.codecs().CreateColorTransformer(mut t) < 0 || t.it().Initialize(s, from, to, win.GUID_WICPixelFormat32bppBGRA) < 0 { return 0 }
+    win.own(t.it()).give()
+}
+
+/// A frame as it lies in the file, at `w` by `h`, ready to be read; none when that fails.
+pub fn frame_source(frame: win.IWICBitmapFrameDecode, w: u64, h: u64) -> win.Own<win.IWICBitmapSource> needs { host.win.All, std.Unsafe } {
+    let (ow, oh) = (0u32, 0u32)
+    if frame.GetSize(mut ow, mut oh) < 0 { return win.none() }
+    let (tw, th) = (w.to_u32(), h.to_u32())
+    let smaller = tw != ow || th != oh
+    let s: win.Own<win.IWICBitmapSource> = win.own(win.IWICBitmapSource { raw: frame.raw })
+    if smaller && plain(win.IWICBitmapSource { raw: frame.raw }) {
+        let less = resized(s, tw, th)
+        if less.empty() { return less }
+        return matched(less, frame)
+    }
+    let m = matched(s, frame)
+    if !smaller { return m }
+    // Colors under clear pixels must not bleed into the others.
+    let pre = win.none<win.IWICBitmapSource>()
+    let hr = win.WICConvertBitmapSource(win.GUID_WICPixelFormat32bppPBGRA, m.it(), mut pre)
+    m.release()
+    if hr < 0 { pre.release(); return win.none() }
+    resized(pre, tw, th)
+}
+
+/// What a frame's metadata has under `name`: its type and the eight bytes after it.
+fn held_at(q: win.IWICMetadataQueryReader, name: str) -> (u32, u64) needs { host.win.All, std.Unsafe } {
+    if q.raw == 0 { return (0, 0) }
+    let v = win.cell(win.PROPVARIANT {})
+    defer v.release()
+    if q.GetMetadataByName(win.w(name), v.at()) < 0 { return (0, 0) }
+    let got = v.get()
+    let (vt, value) = (got.vt.to_u32(), got.pwszVal)
+    let _ = win.PropVariantClear(mut got)
+    (vt, value)
+}
+/// A number in a frame's metadata, of one, two or four bytes; 0 for none.
+pub fn number(q: win.IWICMetadataQueryReader, name: str) -> u64 needs { host.win.All, std.Unsafe } {
+    let (vt, value) = held_at(q, name)
+    held_number(vt, value)
+}
+/// What a PROPVARIANT of type `vt` holds as a number, from the eight bytes after its type; 0 for one of another type.
+pub fn held_number(vt: u32, value: u64) -> u64 {
+    if vt == win.VT_UI1 { value & 0xFF } else if vt == win.VT_UI2 { value & 0xFFFF } else if vt == win.VT_UI4 { value & 0xFFFF_FFFF } else { 0 }
+}
+
+/// EXIF's orientation of a frame, 1 to 8; 1 when it says none.
+fn orientation_of(frame: win.IWICBitmapFrameDecode) -> u32 needs { host.win.All, std.Unsafe } {
+    let q = win.none<win.IWICMetadataQueryReader>()
+    defer q.release()
+    if frame.GetMetadataQueryReader(mut q) < 0 { return 1 }
+    for name in host.win.picture.file.orientation_names() {
+        let (vt, value) = held_at(q.it(), name)
+        let o = if vt == win.VT_UI2 { value & 0xFFFF } else { 0 }
+        if o >= 1 && o <= 8 { return o.to_u32() }
+    }
+    1
+}
+
+fn container_of(g: win.GUID) -> host.win.picture.file.Container {
+    if g == win.GUID_ContainerFormatPng { .Png } else if g == win.GUID_ContainerFormatJpeg { .Jpeg } else if g == win.GUID_ContainerFormatGif { .Gif }
+    else if g == win.GUID_ContainerFormatWebp { .Webp } else if g == win.GUID_ContainerFormatTiff { .Tiff } else if g == win.GUID_ContainerFormatBmp { .Bmp }
+    else if g == win.GUID_ContainerFormatIco { .Ico } else if g == win.GUID_ContainerFormatDds { .Dds } else if g == win.GUID_ContainerFormatWmp { .Wmp }
+    else if g == win.GUID_ContainerFormatHeif { .Heif } else { .Other }
+}
+
+// ---- A file
+
+/// What a file has, opened, for as long as its bytes are lent at one address. `close` gives back what it holds.
+struct Opened {
+    decoder: u64 = 0
+    /// The one that stands for the file; 0 when it moves.
+    frame: u64 = 0
+    /// When it moves, or its first frame is only a piece of it.
+    reel: Option<host.win.picture.reel.Reel> = .None
+    container: host.win.picture.file.Container = .Other
+    count: u64 = 0
+    orientation: u32 = 1
+    /// Upright.
+    w: u64 = 0
+    h: u64 = 0
+}
+fn Opened.close(o: Opened) needs { host.win.All, std.Unsafe } {
+    let d: win.Own<win.IWICBitmapDecoder> = win.owned(o.decoder)
+    d.release()
+    let f: win.Own<win.IWICBitmapFrameDecode> = win.owned(o.frame)
+    f.release()
+}
+fn Opened.codec(o: Opened) -> win.IWICBitmapDecoder { win.IWICBitmapDecoder { raw: o.decoder } }
+
+/// The file `f`, which lies at `at`; none for what Windows' codecs cannot read.
+fn opened(f: [u8], at: u64) -> Option<Opened> needs { host.win.All, std.Unsafe } {
+    let d = decoder_at(at, f.len())
+    if d == 0 { return .None }
+    let o = Opened { decoder: d }
+    if !filled(mut o, f) {
+        o.close()
+        return .None
+    }
+    .Some(o)
+}
+fn filled(mut o: Opened, f: [u8]) -> bool needs { host.win.All, std.Unsafe } {
+    let d = o.codec()
+    let n: u32 = 0
+    if d.GetFrameCount(mut n) < 0 || n == 0 { return false }
+    o.count = n.to_u64()
+    let g = win.GUID { a: 0, b: 0, c: 0, d: [0u8; 8] }
+    let _ = d.GetContainerFormat(mut g)
+    o.container = container_of(g)
+    // An icon has the same picture in several sizes.
+    let best: u64 = if o.container == .Ico { largest(d, o.count) } else { 0 }
+    if host.win.picture.file.may_move(o.container) { o.reel = host.win.picture.decode_reel.reel_of(f, o.count) }
+    if o.reel is .Some(r) {
+        o.w = r.w
+        o.h = r.h
+        return o.w > 0 && o.h > 0
+    }
+    let frame = win.none<win.IWICBitmapFrameDecode>()
+    let (w, h) = (0u32, 0u32)
+    let hr = d.GetFrame(best.to_u32(), mut frame)
+    o.frame = frame.give()
+    let one = win.IWICBitmapFrameDecode { raw: o.frame }
+    if hr < 0 || one.GetSize(mut w, mut h) < 0 || w == 0 || h == 0 { return false }
+    // The decoder of HEIF turns them itself.
+    if o.container != .Heif { o.orientation = orientation_of(one) }
+    let lies = o.orientation >= 5
+    o.w = if lies { h.to_u64() } else { w.to_u64() }
+    o.h = if lies { w.to_u64() } else { h.to_u64() }
+    true
+}
+/// Of an icon's pictures, the first of the most pixels.
+fn largest(d: win.IWICBitmapDecoder, count: u64) -> u64 needs { host.win.All, std.Unsafe } {
+    let sizes: Vec<(u64, u64)> = []
+    for i in 0..std.num.min(count, 64u64) {
+        let f = win.none<win.IWICBitmapFrameDecode>()
+        let (w, h) = (0u32, 0u32)
+        let ok = d.GetFrame(i.to_u32(), mut f) >= 0 && f.it().GetSize(mut w, mut h) >= 0
+        f.release()
+        sizes.push(if ok { (w.to_u64(), h.to_u64()) } else { (0, 0) })
+    }
+    host.win.picture.file.largest(sizes)
+}
+
+/// Its first picture at `w` by `h`, upright, blurred by `sigma`: a bits object, which the caller releases; 0 when it cannot be
+/// decoded. A turned one is there twice while it is turned, and never more.
+fn still(f: [u8], o: Opened, w: u64, h: u64, sigma: f32) -> u64 needs { host.win.All, std.Unsafe } {
+    if o.reel is .Some(r) {
+        let .Some(seen) = host.win.picture.decode_reel.played(f, o.codec(), r, 1, w, h, sigma * 2.0) else { return 0 }
+        for i in 1..seen.frames.len() { win.let_loose(seen.frames[i]) }
+        return seen.frames[0]
+    }
+    let lies = o.orientation >= 5
+    let s = frame_source(win.IWICBitmapFrameDecode { raw: o.frame }, if lies { h } else { w }, if lies { w } else { h })
+    defer s.release()
+    if s.empty() { return 0 }
+    let read = host.win.picture.bits.read(s.it())
+    let up = host.win.picture.bits.upright(read.it(), o.orientation)
+    read.release()
+    host.win.picture.bits.soften(up.it(), sigma)
+    up.give()
+}
+
+/// A picture of these frames, bits objects that the caller gives up, as `pic.made` makes it; 0 when there is no memory.
+fn made(own: host.win.picture.fit.Size, scale: f32, whole: bool, frames: [u64], starts: [f64], round: f64, loops: u64) -> u64 needs { host.win.All, std.Unsafe } {
+    let lent: Vec<win.IUnknown> = Vec.new()
+    for raw in frames { lent.push(win.IUnknown { raw }) }
+    let pic = host.win.picture.pic.made(own, scale, whole, round, loops.to_u32(), lent[..], starts)
+    for raw in frames { win.let_loose(raw) }
+    pic.give()
+}
+
+/// A PDF's page or an SVG for `want`, blurred as it asks: a bits object, which the caller releases and is 0 when it cannot be read,
+/// its own size in points, and then the words. None for a file that is neither.
+fn drawing(f: [u8], want: host.win.picture.fit.Want) -> Option<(u64, host.win.picture.fit.Size, str)> needs { host.win.All, std.Unsafe } {
+    if host.win.picture.file.is_pdf(f) {
+        let (p, own) = host.win.picture.decode_pdf.drawn(f, want)
+        if p == 0 { return .Some((p, own, host.win.picture.file.NO_PDF)) }
+        host.win.picture.bits.soften(win.IUnknown { raw: p }, want.blur / 2.0)
+        return .Some((p, own, ""))
+    }
+    let .Some(xml) = host.win.picture.file.svg_of(f) else { return .None }
+    let .Some((p, own)) = host.win.picture.svg.drawn(xml, want) else { return .Some((0, host.win.picture.fit.Size {}, host.win.picture.file.NO_SVG)) }
+    if p == 0 { return .Some((0, host.win.picture.fit.Size {}, host.win.picture.file.NO_SVG)) }
+    host.win.picture.bits.soften(win.IUnknown { raw: p }, want.blur / 2.0)
+    .Some((p, own, ""))
+}
+
+// ---- What others ask
+
+/// The picture for `want`, from a file's bytes, `scale` pixels a point for a bitmap: a picture object (pic.blood) and no words; or
+/// none and the words. On a worker with COM.
+pub fn decode(f: [u8], want: host.win.picture.fit.Want, scale: f32) -> (win.Own<win.IUnknown>, str) needs { host.win.All, std.Unsafe } {
+    let (pic, why) = win.lent_bytes(f, { at => decoded_at(f, at, want, scale) })
+    (win.owned(pic), why)
+}
+fn decoded_at(f: [u8], at: u64, want: host.win.picture.fit.Want, scale: f32) -> (u64, str) needs { host.win.All, std.Unsafe } {
+    if drawing(f, want) is .Some((p, own, why)) {
+        if p == 0 { return (0, why) }
+        return told(made(own, 1.0, false, [p], [], 0.0, 0))
+    }
+    let .Some(o) = opened(f, at) else { return (0, host.win.picture.file.UNREADABLE) }
+    defer o.close()
+    let own = host.win.picture.fit.Size { w: o.w.to_f32(), h: o.h.to_f32() }
+    if o.reel is .Some(r) {
+        let frames = host.win.picture.fit.frames_for(want, r.count)
+        let p = host.win.picture.fit.plan(o.w, o.h, frames, scale, want)
+        let .Some(seen) = host.win.picture.decode_reel.played(f, o.codec(), r, frames, p.w, p.h, want.blur) else { return (0, host.win.picture.file.DAMAGED) }
+        if seen.frames.len() < 2 { return told(made(own, scale, p.whole, seen.frames, [], 0.0, 0)) }
+        return told(made(own, scale, p.whole, seen.frames, seen.starts, seen.round, r.loops))
+    }
+    let p = host.win.picture.fit.plan(o.w, o.h, 1, scale, want)
+    let px = still(f, o, p.w, p.h, want.blur / 2.0)
+    if px == 0 { return (0, host.win.picture.file.DAMAGED) }
+    told(made(own, scale, p.whole, [px], [], 0.0, 0))
+}
+fn told(pic: u64) -> (u64, str) { if pic == 0 { (0, host.win.picture.file.DAMAGED) } else { (pic, "") } }
+
+/// Its own size from its head: pixels for a bitmap, points for a drawing; 0, 0 for what is no picture. On a worker with COM.
+pub fn measure(f: [u8]) -> host.win.picture.fit.Size needs { host.win.All, std.Unsafe } {
+    if host.win.picture.file.is_pdf(f) { return host.win.picture.decode_pdf.size_of(f) }
+    if host.win.picture.file.svg_of(f) is .Some(xml) { return host.win.picture.svg.size_of(xml) ?? host.win.picture.fit.Size {} }
+    win.lent_bytes(f, { at => measured_at(f, at) })
+}
+fn measured_at(f: [u8], at: u64) -> host.win.picture.fit.Size needs { host.win.All, std.Unsafe } {
+    let .Some(o) = opened(f, at) else { return host.win.picture.fit.Size {} }
+    let size = host.win.picture.fit.Size { w: o.w.to_f32(), h: o.h.to_f32() }
+    o.close()
+    size
+}
+
+/// What the head of a file says of its picture.
+pub struct Head {
+    /// Upright.
+    w: u64
+    h: u64
+    frames: u64
+    moves: bool
+    /// Of a kind that is decoded at a part of its size.
+    lossy: bool
+    mime: str
+    extension: str
+}
+
+/// Bitmaps alone: the words for anything else. Any thread that has COM.
+pub fn head_of(f: [u8]) -> Result<Head, str> needs { host.win.All, std.Unsafe } {
+    if f.is_empty() { return .Err(host.win.picture.file.NO_BYTES) }
+    win.lent_bytes(f, { at => head_at(f, at) })
+}
+fn head_at(f: [u8], at: u64) -> Result<Head, str> needs { host.win.All, std.Unsafe } {
+    let .Some(o) = opened(f, at) else { return .Err(host.win.picture.file.NOT_READABLE) }
+    let h = head_from(f, o)
+    o.close()
+    .Ok(h)
+}
+fn head_from(f: [u8], o: Opened) -> Head needs { host.win.All, std.Unsafe } {
+    let count = if o.reel is .Some(r) { r.count } else { o.count }
+    let (mime, extension) = host.win.picture.file.kind_of(o.container, f)
+    // Several pictures in a TIFF, an icon or a burst are not an animation.
+    let h = Head { w: o.w, h: o.h, frames: count, moves: o.reel.is_some() && count > 1, lossy: host.win.picture.file.lossy(o.container), mime, extension }
+    if h.mime.is_empty() {
+        let (m, e) = codec_words(o.codec())
+        h.mime = m
+        h.extension = e
+    }
+    h
+}
+/// What another codec, a camera maker's for one, says itself; the first of each counts.
+fn codec_words(d: win.IWICBitmapDecoder) -> (str, str) needs { host.win.All, std.Unsafe } {
+    let info = win.none<win.IWICBitmapDecoderInfo>()
+    defer info.release()
+    if d.GetDecoderInfo(mut info) < 0 { return ("", "") }
+    let room = win.cells(Vec.filled(256, 0u16)[..])
+    defer room.release()
+    let n: u32 = 0
+    let mime = if info.it().GetMimeTypes(256, room.at(), mut n) >= 0 { host.win.picture.file.first_listed(win.text(room.at()), 0) } else { "" }
+    let extension = if info.it().GetFileExtensions(256, room.at(), mut n) >= 0 { host.win.picture.file.lowered(host.win.picture.file.first_listed(win.text(room.at()), 1)) } else { "" }
+    (mime, extension)
+}
+
+/// The first picture made smaller by `part` of its size, at most 1, never rounded up: a bits object, or none and the words. Any
+/// thread that has COM.
+pub fn shrunk(f: [u8], part: f64) -> (win.Own<win.IUnknown>, str) needs { host.win.All, std.Unsafe } {
+    let p = win.lent_bytes(f, { at => shrunk_at(f, at, part) })
+    (win.owned(p), if p == 0 { host.win.picture.file.CUT_SHORT } else { "" })
+}
+fn shrunk_at(f: [u8], at: u64, part: f64) -> u64 needs { host.win.All, std.Unsafe } {
+    let .Some(o) = opened(f, at) else { return 0 }
+    let p = shrunk_from(f, o, part)
+    o.close()
+    p
+}
+fn shrunk_from(f: [u8], o: Opened, part: f64) -> u64 needs { host.win.All, std.Unsafe } {
+    let (w, h) = host.win.picture.fit.shrunk(o.w, o.h, part)
+    still(f, o, w, h, 0.0)
+}
+
+/// The first picture of any file Windows can read, upright, no side longer than `longest` (0 for no limit): a bits object, or none
+/// and the words. Any thread that has COM. `bits.decoded` is this.
+pub fn decoded(f: [u8], longest: u32) -> (win.Own<win.IUnknown>, str) needs { host.win.All, std.Unsafe } {
+    let l = longest.to_f32()
+    let want = host.win.picture.fit.Want { px: if longest > 0 { host.win.picture.fit.Size { w: l, h: l } } else { host.win.picture.fit.Size {} } }
+    if drawing(f, want) is .Some((p, _, why)) { return (win.owned(p), if p == 0 { why } else { "" }) }
+    if f.is_empty() { return (win.none(), host.win.picture.file.NO_BYTES) }
+    let (p, why) = win.lent_bytes(f, { at => bitmap_at(f, at, longest.to_u64()) })
+    (win.owned(p), why)
+}
+fn bitmap_at(f: [u8], at: u64, longest: u64) -> (u64, str) needs { host.win.All, std.Unsafe } {
+    let .Some(o) = opened(f, at) else { return (0, host.win.picture.file.NOT_READABLE) }
+    defer o.close()
+    if o.w * o.h > host.win.picture.file.MOST_PIXELS { return (0, host.win.picture.file.TOO_MANY) }
+    let p = shrunk_from(f, o, host.win.picture.fit.part_for(o.w, o.h, longest))
+    if p == 0 { (p, host.win.picture.file.CUT_SHORT) } else { (p, "") }
+}

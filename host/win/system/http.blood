@@ -1,0 +1,239 @@
+/// What the requests of this host decide without Windows: the headers they send and read, where a redirection leads,
+/// when a body is whole, and how a failure is told. `http_win.blood` sends them with WinHTTP.
+namespace host.win.system.http
+
+/// One line of a head.
+pub struct Header { pub name: str, pub value: str }
+
+pub const FULL: u64 = 1048576         // so much may wait unread before the network is held back
+pub const PIECE: u64 = 65536          // what is read and sent at once
+pub const REDIRECTS: u32 = 20
+pub const RESENDS: u32 = 5            // of a request a proxy or the server wants to hear again, once it knows who asks
+pub const PATIENCE: u32 = 60000       // milliseconds the server may stay silent, when the app does not say
+
+// WinHTTP's errors that are told apart here, as winhttp.h has them.
+pub const TIMEOUT: u32 = 12002
+pub const INTERNAL_ERROR: u32 = 12004
+pub const NAME_NOT_RESOLVED: u32 = 12007
+pub const OPERATION_CANCELLED: u32 = 12017
+pub const CANNOT_CONNECT: u32 = 12029
+pub const CONNECTION_ERROR: u32 = 12030
+pub const RESEND_REQUEST: u32 = 12032
+pub const INVALID_HEADER: u32 = 12153
+pub const REDIRECT_FAILED: u32 = 12156
+pub const SECURE_FAILURE: u32 = 12175
+
+// Headers
+
+/// A word that may name a header or a verb.
+pub fn is_token(s: str) -> bool {
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c <= ' ' || c >= 0x7f || among(c, "()<>@,;:\\\"/[]?={}") { return false }
+    }
+    s.len() > 0
+}
+fn among(c: u8, set: str) -> bool {
+    for i in 0..set.len() { if set.byte(i) == c { return true } }
+    false
+}
+/// The value of the first header of that name, in any case; "" when there is none.
+pub fn header(all: [Header], name: str) -> str {
+    for h in all { if host.win.system.address.same(h.name, name) { return h.value.clone() } }
+    ""
+}
+pub fn has(all: [Header], name: str) -> bool {
+    for h in all { if host.win.system.address.same(h.name, name) { return true } }
+    false
+}
+/// Several of one name become one, as Apple's do it: cookies with "; ", the others with ", ".
+pub fn put(mut all: Vec<Header>, name: str, value: str) {
+    for i in 0..all.len() {
+        if host.win.system.address.same(all[i].name, name) {
+            all[i].value.push(if host.win.system.address.same(name, "Cookie") { "; " } else { ", " })
+            all[i].value.push(value)
+            return
+        }
+    }
+    all.push(Header { name: name.clone(), value: value.clone() })
+}
+/// Without those of these names.
+pub fn without(all: [Header], names: [str]) -> Vec<Header> {
+    let kept: Vec<Header> = []
+    for h in all {
+        let gone = false
+        for n in names { gone = gone || host.win.system.address.same(h.name, n) }
+        if !gone { kept.push(h.clone()) }
+    }
+    kept
+}
+fn unless(mut all: Vec<Header>, name: str, value: str) {
+    if has(all, name) || value.len() == 0 { return }
+    all.push(Header { name: name.clone(), value: value.clone() })
+}
+
+/// The headers to send for these: each name once, without what would break out of its line or is not the app's to say,
+/// and with who asks (`agent`), in which languages, and the user of the address.
+pub fn tidy(headers: [Header], to: host.win.system.address.Address, agent: str, languages: str) -> Vec<Header> {
+    let all: Vec<Header> = []
+    for h in headers {
+        // How long the body is and how it is sent is WinHTTP's to say.
+        if !is_token(h.name) || host.win.system.address.same(h.name, "Content-Length") || host.win.system.address.same(h.name, "Transfer-Encoding") { continue }
+        let line = std.bytes.Bytes.with_capacity(h.value.len())
+        for i in 0..h.value.len() { let c = h.value.byte(i); line.push_byte(if c == '\r' || c == '\n' || c == 0 { ' ' } else { c }) }
+        put(mut all, h.name, host.win.system.address.trimmed(line.to_str() ?? ""))
+    }
+    unless(mut all, "User-Agent", agent)
+    unless(mut all, "Accept", "*/*")
+    unless(mut all, "Accept-Language", languages)
+    if to.user.len() > 0 {
+        let who = host.win.system.address.unescaped(to.user)
+        if !who.contains(':') { who.push(':') }
+        unless(mut all, "Authorization", "Basic ${base64(who)}")
+    }
+    all
+}
+/// Who asks: the app's name and version, of what may stand in a token; `Vein` when the name has nothing of that.
+pub fn agent(name: str, version: str) -> str {
+    let all = "$name/${if version.len() == 0 { "1" } else { version.clone() }}"
+    let s = std.bytes.Bytes.with_capacity(all.len())
+    for i in 0..all.len() {
+        let c = all.byte(i)
+        if c == '/' || (c > ' ' && c < 0x7f && !among(c, "()<>@,;:\\\"/[]?={}")) { s.push_byte(c) }
+    }
+    let out = s.to_str() ?? ""
+    if out.byte(0) == '/' { "Vein$out" } else { out }
+}
+/// `Accept-Language` for the user's languages, the first one most: six at most.
+pub fn languages(all: [str]) -> str {
+    let s = ""
+    let weight = 10u64
+    for one in all {
+        if weight < 10 { s.push(",$one;q=0.$weight") } else { s = one.clone() }
+        weight -= 1
+        if weight == 4 { break }
+    }
+    s
+}
+pub fn base64(s: [u8]) -> str {
+    let letters = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+    let out = std.bytes.Bytes.with_capacity((s.len() + 2) / 3 * 4)
+    let i = 0u64
+    while i < s.len() {
+        let n = std.num.min(s.len() - i, 3)
+        let b = s[i].to_u64() << 16
+        if n > 1 { b = b | s[i + 1].to_u64() << 8 }
+        if n > 2 { b = b | s[i + 2].to_u64() }
+        for k in 0..4u64 { out.push_byte(if k <= n { letters.byte(b >> (18 - 6 * k) & 63) } else { '=' }) }
+        i += 3
+    }
+    out.to_str() ?? ""
+}
+/// The headers of an answer, from WinHTTP's raw head (`WINHTTP_QUERY_RAW_HEADERS_CRLF`): without the line of the status,
+/// each name once.
+pub fn heard(raw: str) -> Vec<Header> {
+    let out: Vec<Header> = []
+    let first = true
+    let at = 0u64
+    while at < raw.len() {
+        let end = host.win.system.address.find(raw, '\n', at)
+        let line: str = raw[at..end]
+        at = end + 1
+        if first { first = false; continue }
+        let colon = host.win.system.address.find(line, ':', 0)
+        if colon < line.len() && colon > 0 { put(mut out, host.win.system.address.trimmed(line[0..colon]), host.win.system.address.trimmed(line[colon + 1..])) }
+    }
+    out
+}
+
+// A fetch
+
+/// The verb to send: GET, or POST when there is something to send, unless the app names one.
+pub fn verb(asked: str, sends: bool) -> str { if asked.len() > 0 { asked.clone() } else if sends { "POST" } else { "GET" } }
+/// Without compression when the app asked so, or names an encoding itself.
+pub fn plain(asked: bool, headers: [Header]) -> bool { asked || has(headers, "Accept-Encoding") }
+/// How many bytes the body has, 0 when nobody can tell: the length of what was compressed is not that of what comes out.
+pub fn length(verb: str, status: u32, headers: [Header]) -> u64 {
+    if verb == "HEAD" || status == 204 || status == 304 { return 0 }
+    let packed = header(headers, "Content-Encoding")
+    if packed.len() > 0 && !host.win.system.address.same(packed, "identity") { return 0 }
+    number(header(headers, "Content-Length"))
+}
+/// A number as C's `strtoull` reads it: what comes before the first letter that is no digit, the largest when it is too
+/// large, and turned round below zero with a minus.
+@overflow(wrap) fn number(s: str) -> u64 {
+    let i = 0u64
+    while i < s.len() && (s.byte(i) == ' ' || (s.byte(i) >= 9 && s.byte(i) <= 13)) { i += 1 }
+    let minus = i < s.len() && s.byte(i) == '-'
+    if i < s.len() && (s.byte(i) == '-' || s.byte(i) == '+') { i += 1 }
+    let n = 0u64
+    while i < s.len() && s.byte(i) >= '0' && s.byte(i) <= '9' {
+        let d = (s.byte(i) - '0').to_u64()
+        if n > (18446744073709551615u64 - d) / 10 { return 18446744073709551615u64 }
+        n = n * 10 + d
+        i += 1
+    }
+    if minus { 0 - n } else { n }
+}
+/// The body ended before all of it came. What was compressed may be a little longer than what came out when it did not
+/// shrink.
+pub fn broke_off(got: u64, length: u64, plain: bool) -> bool {
+    let slack = if plain { 0 } else { 64 + length / 500 }
+    got + slack < length
+}
+/// How long what comes is gathered before the app hears of it: a frame for bytes, a tenth of a second for mere numbers
+/// and for what goes into a file.
+pub fn gathering(into_file: bool, new_part: bool) -> u32 { if into_file || !new_part { 100 } else { 16 } }
+/// When the server last gave a sign, as it counts, and how many milliseconds of silence it has left; none left is a
+/// time-out. While the host holds the server back, or the computer slept, the silence says nothing.
+pub fn silence(last: f64, now: f64, patience: u32, held: bool) -> (f64, f64) {
+    let since = if held || now - last > patience.to_f64() + 1000.0 { now } else { last }
+    (since, since + patience.to_f64() - now)
+}
+
+/// Where a redirection goes on.
+pub struct Hop {
+    pub to: host.win.system.address.Address,
+    pub verb: str,
+    pub headers: Vec<Header>,
+    /// The body is not sent again, nor a file.
+    pub empty: bool,
+}
+/// Where an answer of `status` sends a request to `from`; nothing when it does not, and then it is the answer. What was
+/// said of the user goes to the first server alone, and a secure request is never followed by one that is not.
+pub fn redirect(from: host.win.system.address.Address, verb: str, headers: [Header], status: u32, location: str) -> Option<Hop> {
+    if status != 301 && status != 302 && status != 303 && status != 307 && status != 308 { return .None }
+    if location.len() == 0 { return .None }
+    let .Some(to) = from.to(location) else { return .None }
+    if from.secure && !to.secure { return .None }
+    let kept = if to.same_server(from) { without(headers, []) } else { without(headers, ["Authorization", "Cookie", "Proxy-Authorization", "Host"]) }
+    let empty = (status == 303 && verb != "HEAD") || ((status == 301 || status == 302) && verb == "POST")
+    if !empty { return .Some(Hop { to, verb: verb.clone(), headers: kept, empty }) }
+    .Some(Hop { to, verb: "GET", headers: without(kept, ["Content-Type", "Content-Encoding", "Content-Language", "Content-Location"]), empty })
+}
+
+// Failures
+
+/// Why a secure connection failed, from the flags of `WINHTTP_CALLBACK_STATUS_SECURE_FAILURE`: these are the words of
+/// `SECURE_FAILURE`.
+pub fn refused(flags: u32) -> str {
+    let why: Vec<str> = []
+    if flags & 0x08 != 0 { why.push("it comes from nobody this computer trusts") }
+    if flags & 0x10 != 0 { why.push("it is for another name") }
+    if flags & 0x20 != 0 { why.push("it has expired or is not valid yet") }
+    if flags & 0x04 != 0 { why.push("it was revoked") }
+    if flags & 0x01 != 0 { why.push("nobody can say whether it was revoked") }
+    if flags & 0x40 != 0 { why.push("it is not one for a server") }
+    if flags & 0x02 != 0 { why.push("it is not valid") }
+    if why.len() == 0 { "no secure connection can be made to the server" } else { "the server's certificate is refused: ${std.text.join(why, ", ")}" }
+}
+/// The server was not reached: when Windows knows of no way out, that is because the computer is offline.
+pub fn unreached(error: u32) -> bool { error == NAME_NOT_RESOLVED || error == CANNOT_CONNECT || error == CONNECTION_ERROR }
+/// Why a request ended: `error`, with what Windows' `FormatMessage` said of it, the flags of a secure failure, and
+/// whether Windows knows of no way out.
+pub fn failure(error: u32, said: str, secure: u32, offline: bool) -> host.win.system.outcome.Failure {
+    let f = host.win.system.outcome.failure(error, said)
+    if error == SECURE_FAILURE { f.words = refused(secure) }
+    if offline && unreached(error) { f.outcome = .Offline }
+    f
+}

@@ -1,0 +1,283 @@
+// Adapted from other work and changed; see THIRD_PARTY.md.
+/// What Windows keeps in the registry of an app, under the user's own key: which links and files it opens, and whether it
+/// starts at login. Here are the keys and the plans; reading and writing them is the host's.
+namespace host.win.desktop.registry
+
+/// Under `HKEY_CURRENT_USER`.
+pub const CLASSES: str = "Software\\Classes\\"
+pub const RUN: str = "Software\\Microsoft\\Windows\\CurrentVersion\\Run"
+/// Where the settings of Windows mark the apps the user turned off at login. Only the user turns them on again.
+pub const APPROVED: str = "Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\StartupApproved\\Run"
+/// The value of the app's type of files that lists its extensions, as they were written last.
+pub const TYPES: str = "VeinTypes"
+
+pub fn scheme_key(scheme: str) -> str { "$CLASSES$scheme" }
+/// The app's own type of files, which it is offered for.
+pub fn type_name(id: str) -> str { "$id.file" }
+pub fn type_key(id: str) -> str { "$CLASSES${type_name(id)}" }
+/// Where an extension lists the types that may open it.
+pub fn offers_key(extension: str) -> str { "$CLASSES.$extension\\OpenWithProgids" }
+/// Where the notices find the app's name and icon.
+pub fn id_key(id: str) -> str { "${CLASSES}AppUserModelId\\$id" }
+pub fn command_key(key: str) -> str { "$key\\shell\\open\\command" }
+pub fn icon_key(key: str) -> str { "$key\\DefaultIcon" }
+
+/// How the app opens a link or a file.
+pub fn opens_with(program: str) -> str { "\"$program\" \"%1\"" }
+pub fn icon_of(program: str) -> str { "\"$program\",0" }
+
+/// Whether the app may take a scheme: not one of the browser's, which are the user's to give away, nor one letter, which is
+/// a drive.
+pub fn is_scheme(s: str) -> bool {
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if !((c >= 97 && c <= 122) || (c >= 65 && c <= 90) || (c >= 48 && c <= 57) || c == 43 || c == 45 || c == 46) { return false }
+    }
+    for not_ours in ["http", "https", "file", "mailto", "ftp"] { if std.text.eq_ignore_ascii_case(s, not_ours) { return false } }
+    s.len() > 1 && std.text.ascii_lower(s.byte(0)) >= 97 && std.text.ascii_lower(s.byte(0)) <= 122
+}
+
+// The plan for links and files
+
+/// One change. `name` .None is the key's default value. A key or value that is gone already is no error for `Drop`, but it
+/// is for `DropTree`.
+pub enum Op {
+    Put { key: str, name: Option<str>, value: str }
+    Drop { key: str, name: str }
+    DropTree { key: str }
+}
+/// Changes that stop at the first that fails. Only when none did, each of `then` follows, whatever became of the others.
+/// An error of any of them is reported, the last one when there are several.
+pub struct Chain { pub steps: Vec<Op>, pub then: Vec<Op> }
+/// What `regOpens` does. `notify`: tell Explorer the associations changed.
+pub struct Plan { pub chains: Vec<Chain>, pub notify: bool }
+
+/// The app as the registry has it: `files` are the extensions of its document types, without a dot.
+pub struct Opens { pub name: str, pub id: str, pub program: str, pub schemes: Vec<str>, pub files: Vec<str> }
+/// What is there now. `schemes`: the command of each of the app's schemes, in their order (only those `is_scheme` takes are
+/// read); `types`: the value `TYPES` of its type, "" when there is none; `command`: that type's command.
+pub struct Seen { pub schemes: Vec<Option<str>>, pub types: str, pub command: Option<str> }
+
+fn put(move key: str, move name: Option<str>, move value: str) -> Op { .Put { key, name, value } }
+/// `key` is opened by the program, with its icon.
+fn opened(mut steps: Vec<Op>, key: str, program: str) {
+    steps.push(put(icon_key(key), .None, icon_of(program)))
+    steps.push(put(command_key(key), .None, opens_with(program)))
+}
+
+/// The pieces of `TYPES` as it was written, also empty ones between two spaces.
+pub fn pieces(types: str) -> Vec<str> {
+    let all = std.text.split(types, " ")
+    if types.is_empty() || types.ends_with(" ") { let _ = all.pop() catch { NotFound => "" } }
+    all
+}
+
+/// The changes, only where something changed. The app is offered for its types of files, and its jump list may have such
+/// files; what opens them stays the user's choice. A packaged app has none of this.
+pub fn plan(o: Opens, seen: Seen) -> Plan {
+    let p = Plan { chains: [], notify: false }
+    let command = opens_with(o.program)
+    for i in 0..o.schemes.len() {
+        let scheme = o.schemes[i]
+        let had: Option<str> = seen.schemes.get_cloned(i) ?? .None
+        if !is_scheme(scheme) || had == .Some(command.clone()) { continue }
+        let key = scheme_key(scheme)
+        let steps: Vec<Op> = [put(key.clone(), .None, "URL:${o.name}"), put(key.clone(), .Some("URL Protocol"), "")]
+        opened(mut steps, key, o.program)
+        p.chains.push(Chain { steps, then: [] })
+    }
+
+    let (key, type) = (type_key(o.id), type_name(o.id))
+    let now = std.text.join(o.files.clone(), " ")
+    if now == seen.types && (o.files.is_empty() || seen.command == .Some(command)) { return p }
+    for was in pieces(seen.types) {
+        if !o.files.contains(was) { p.chains.push(Chain { steps: [.Drop { key: offers_key(was), name: type.clone() }], then: [] }) }
+    }
+    if o.files.is_empty() { p.chains.push(Chain { steps: [.DropTree { key }], then: [] }) }
+    else {
+        let steps: Vec<Op> = [put(key.clone(), .None, o.name.clone()), put(key.clone(), .Some("AppUserModelID"), o.id.clone())]
+        opened(mut steps, key.clone(), o.program)
+        let then: Vec<Op> = []
+        for one in o.files { then.push(put(offers_key(one), .Some(type.clone()), "")) }
+        then.push(put(key, .Some(TYPES), now))
+        p.chains.push(Chain { steps, then })
+    }
+    p.notify = true
+    p
+}
+
+/// What is logged when a change failed, before the reason.
+pub const FAILED: str = "Windows does not learn which links and files are the app's: "
+
+// Starting at login
+
+/// The program a command starts: what is in quotes at its start, else up to the first space. Whether that is this program
+/// is told apart without case, as `CompareStringOrdinal` does.
+pub fn program_in(command: str) -> str {
+    let at = loop (i: u64 = 0) { if i < command.len() && command.byte(i) == 32 { continue(i + 1) } else { break i } }
+    let rest: view str = command[at..command.len()]
+    if rest.starts_with("\"") {
+        let inner: view str = rest[1..rest.len()]
+        let end = inner.find("\"") catch { NotFound => inner.len() }
+        return inner[0..end].clone()
+    }
+    let end = rest.find(" ") catch { NotFound => rest.len() }
+    rest[0..end].clone()
+}
+
+/// As `login_of` of desktop/app.blood reads it: 0 off, 1 on, 2 turned off by the user. `ours`: the app's value in `RUN`
+/// starts this program; `mark`: its binary value in `APPROVED`.
+pub fn login_state(ours: bool, mark: [u8]) -> u32 { if !ours { 0 } else if mark.len() > 0 && mark[0] & 1 != 0 { 2 } else { 1 } }
+
+/// Windows reads no more of a command at login, in UTF-16 units.
+pub const LONGEST_RUN: u64 = 260
+pub const TOO_LONG: str = "the path of the app is too long to start it at login"
+pub const PACKAGED: str = "a packaged app says in its package that it starts at login"
+
+/// A change of the app's value in `RUN`, by its id.
+pub enum Login { Nothing, Put(str), Drop, TooLong }
+/// What `login set` changes. `now` is the value there, `ours` whether it starts this program. One that starts another copy
+/// of it stays.
+pub fn login_change(on: bool, program: str, now: Option<str>, ours: bool) -> Login {
+    let command = "\"$program\""
+    if !on { return if now.is_some() && ours { .Drop } else { .Nothing } }
+    if host.win.desktop.taskbar.units(command) > LONGEST_RUN { return .TooLong }
+    if now == .Some(command.clone()) { .Nothing } else { .Put(command) }
+}
+
+// ---- With Windows: values below HKEY_CURRENT_USER, the user's own part of the registry, from any thread. What is changed
+// answers with Windows' error, 0 when it went well. Also for updates and the installation (update/setup_win.blood).
+
+fn named(name: Option<str>) -> win.Wide { if name is .Some(n) { win.w(n) } else { win.no_text() } }
+
+/// One reading of a value into `room` bytes: what Windows answered, the size it said and what it wrote.
+fn got(key: str, name: Option<str>, flags: u32, room: u32) -> (u32, u32, Vec<u8>) needs { win.Kit, std.Unsafe } {
+    let size = win.cell(room)
+    defer size.release()
+    if room == 0 {
+        let e = win.RegGetValueW(win.HKEY_CURRENT_USER, win.w(key), named(name), flags, 0, 0, size.at())
+        return (win.unsigned(e), size.get(), [])
+    }
+    let data = win.cells(Vec.filled(room.to_u64(), 0u8)[..])
+    defer data.release()
+    let e = win.unsigned(win.RegGetValueW(win.HKEY_CURRENT_USER, win.w(key), named(name), flags, 0, data.at(), size.at()))
+    let n = std.num.min(size.get(), room)
+    (e, size.get(), if e == 0 { win.bytes_at(data.at(), n.to_u64()) } else { [] })
+}
+
+/// A text under the user's key; `name` .None is the key's default value.
+pub fn text(key: str, name: Option<str>) -> Option<str> needs { win.Kit, std.Unsafe } {
+    // It may grow between asking for its size and reading it.
+    let room: u32 = 0
+    for _ in 0..4 {
+        let (e, size, data) = got(key, name, win.RRF_RT_REG_SZ, room)
+        if e != 0 && e != win.ERROR_MORE_DATA { return .None }
+        if e == 0 && room > 0 {
+            let units: Vec<u16> = []
+            for i in 0..data.len() / 2 { units.push(data[i * 2].to_u16() | data[i * 2 + 1].to_u16() << 8) }
+            return .Some(win.words(units[..]))
+        }
+        room = (size / 2 + 1) * 2
+    }
+    .None
+}
+/// A binary value, empty when there is none.
+pub fn bytes(key: str, name: Option<str>) -> Vec<u8> needs { win.Kit, std.Unsafe } {
+    let room: u32 = 0
+    for _ in 0..4 {
+        let (e, size, data) = got(key, name, win.RRF_RT_REG_BINARY, room)
+        if e != 0 && e != win.ERROR_MORE_DATA { return [] }
+        if e == 0 && room > 0 { return data }
+        if size == 0 { return [] }
+        room = size
+    }
+    []
+}
+/// Makes the key when it is missing. 0 or an error.
+pub fn put_text(key: str, name: Option<str>, value: str) -> u32 needs { win.Kit, std.Unsafe } {
+    let v = win.w(value)
+    let size = ((v.len() + 1) * 2).to_u32()
+    win.unsigned(v.lent({ at => win.RegSetKeyValueW(win.HKEY_CURRENT_USER, win.w(key), named(name), win.REG_SZ, at, size) }))
+}
+/// One that is gone already is no error.
+pub fn drop(key: str, name: Option<str>) -> u32 needs { win.Kit, std.Unsafe } {
+    let e = win.unsigned(win.RegDeleteKeyValueW(win.HKEY_CURRENT_USER, win.w(key), named(name)))
+    if e == win.ERROR_FILE_NOT_FOUND || e == win.ERROR_PATH_NOT_FOUND { 0 } else { e }
+}
+
+/// A number (REG_DWORD); makes the key when it is missing. 0 or an error.
+pub fn put_number(key: str, name: Option<str>, value: u32) -> u32 needs { win.Kit, std.Unsafe } {
+    let n = win.cell(value)
+    defer n.release()
+    win.unsigned(win.RegSetKeyValueW(win.HKEY_CURRENT_USER, win.w(key), named(name), win.REG_DWORD, n.at(), 4))
+}
+/// Takes a key away with all below it.
+pub fn drop_tree(key: str) -> u32 needs { win.Kit, std.Unsafe } { win.unsigned(win.RegDeleteTreeW(win.HKEY_CURRENT_USER, win.w(key))) }
+
+fn done(op: Op) -> u32 needs { host.win.All, std.Unsafe } {
+    match op {
+        .Put { key, name, value } => put_text(key, name, value)
+        .Drop { key, name } => drop(key, .Some(name.clone()))
+        .DropTree { key } => drop_tree(key)
+    }
+}
+
+/// Tells Windows how to open the app's links and files, when that changed. Off the main thread.
+pub fn opens() needs { host.win.All, std.Unsafe } {
+    if host.win.desktop.app.packaged() { return }
+    let (schemes, files) = (host.win.core.main.listed(host.APP_SCHEMES), host.win.core.main.listed(host.APP_FILES))
+    let o = Opens { name: host.app_name(), id: host.app_id(), program: win.words(host.win.system.common.program()[..]), schemes: schemes.strs(),
+        files: host.win.system.kinds.extensions_of(files.strs()[..]) }
+    let had: Vec<Option<str>> = []
+    for s in o.schemes { had.push(if is_scheme(s) { text(command_key(scheme_key(s)), .None) } else { .None }) }
+    let seen = Seen { schemes: had, types: text(type_key(o.id), .Some(TYPES)) ?? "", command: text(command_key(type_key(o.id)), .None) }
+    let p = plan(o, seen)
+    let error: u32 = 0
+    for c in p.chains {
+        let fine = true
+        for op in c.steps { let e = done(op); if e != 0 { error = e; fine = false; break } }
+        if !fine { continue }
+        for op in c.then { let e = done(op); if e != 0 { error = e } }
+    }
+    if p.notify { win.SHChangeNotify(win.SHCNE_ASSOCCHANGED.to_i32(), win.SHCNF_IDLIST, 0, 0) }
+    if error != 0 { host.log("$FAILED${host.win.system.common.failure(error).words}") }
+}
+
+// ---- Starting at login
+
+fn starts_us(command: Option<str>, program: str) -> bool needs { host.win.All, std.Unsafe } {
+    let .Some(c) = command else { return false }
+    let (a, b) = (win.w(program_in(c)), win.w(program))
+    win.CompareStringOrdinal(a, a.len().to_i32(), b, b.len().to_i32(), 1) == win.CSTR_EQUAL.to_i32()
+}
+fn login(request: u32) needs { host.win.All, std.Unsafe } {
+    if host.win.desktop.app.packaged() { host.reply(request, host.win.system.outcome.Outcome.Unsupported.code(), host.of(PACKAGED)); return }
+    let id = host.app_id()
+    let ours = starts_us(text(RUN, .Some(id.clone())), win.words(host.win.system.common.program()[..]))
+    let b = host.bytes()
+    let mark = bytes(APPROVED, .Some(id))
+    b.u32(login_state(ours, mark[..]))
+    host.reply(request, host.win.system.outcome.Outcome.Done.code(), b.all())
+}
+fn set_login(request: u32, on: bool) needs { host.win.All, std.Unsafe } {
+    if host.win.desktop.app.packaged() || host.win.core.main.scripted() { login(request); return }
+    let (id, program) = (host.app_id(), win.words(host.win.system.common.program()[..]))
+    let now = text(RUN, .Some(id.clone()))
+    let ours = starts_us(now, program)
+    let e = match login_change(on, program, now, ours) {
+        .Nothing => 0u32
+        .Put(command) => put_text(RUN, .Some(id.clone()), command)
+        .Drop => drop(RUN, .Some(id))
+        .TooLong => { host.reply(request, host.win.system.outcome.Outcome.Failed.code(), host.of(TOO_LONG)); return }
+    }
+    if e == 0 { login(request); return }
+    let f = host.win.system.common.failure(e)
+    host.reply(request, f.outcome.code(), host.of(f.words))
+}
+
+pub fn load() needs { host.win.All, std.Unsafe } {
+    host.on_call("login get", { request, move _ => login(request) })
+    host.on_call("login set", { request, move args => set_login(request, args.flag()) })
+    host.on_call("login settings", { _, move _ => settings() })
+}
+fn settings() needs { host.win.All, std.Unsafe } { let _ = host.win.core.main.open_outside("ms-settings:startupapps") }

@@ -1,0 +1,649 @@
+/// Printing: the paper and its margins, where pages go on it, how a window, a text and a picture are cut into pages, and
+/// which files are drawn by the app rather than by the program that Explorer prints them with. Sizes are in points of
+/// 1/96 inch, as Direct2D counts.
+namespace host.win.system.dialogs_print
+
+/// What a printer's device context says of itself, in its own dots (`GetDeviceCaps`).
+@derive(Copy, Eq) pub struct Caps {
+    /// `LOGPIXELSX` and `LOGPIXELSY`.
+    pub dpi_x: i32
+    pub dpi_y: i32
+    /// `PHYSICALWIDTH` and `PHYSICALHEIGHT`: the whole sheet.
+    pub width: i32
+    pub height: i32
+    /// `PHYSICALOFFSETX` and `PHYSICALOFFSETY`: where it can begin to print.
+    pub offset_x: i32
+    pub offset_y: i32
+    /// `HORZRES` and `VERTRES`: how much of it it can print.
+    pub across: i32
+    pub down: i32
+}
+
+/// A rectangle by its corner and size.
+@derive(Copy, Eq) pub struct Area { pub x: f32, pub y: f32, pub w: f32, pub h: f32 }
+
+/// The sheet, and the part of it inside the margins.
+@derive(Copy, Eq) pub struct Paper { pub w: f32, pub h: f32, pub inside: Area }
+
+/// The least margin.
+pub const MARGIN: f32 = 48.0
+
+/// The paper: half an inch around, or what the printer cannot reach where that is more. Nothing when no room is left.
+pub fn paper(c: Caps) -> Option<Paper> {
+    let x: f32 = 96.0 / std.num.max(c.dpi_x, 1).to_f32()
+    let y: f32 = 96.0 / std.num.max(c.dpi_y, 1).to_f32()
+    let w = c.width.to_f32() * x
+    let h = c.height.to_f32() * y
+    let left = c.offset_x.to_f32() * x
+    let top = c.offset_y.to_f32() * y
+    let right = w - left - c.across.to_f32() * x
+    let bottom = h - top - c.down.to_f32() * y
+    let l = std.f32.max(left, MARGIN)
+    let t = std.f32.max(top, MARGIN)
+    let inside = Area { x: l, y: t, w: w - l - std.f32.max(right, MARGIN), h: h - t - std.f32.max(bottom, MARGIN) }
+    if inside.w > 0.0 && inside.h > 0.0 { .Some(Paper { w, h, inside }) } else { .None }
+}
+
+/// A transform of the plane, as Direct2D's `Matrix3x2F`: a point `(x, y)` goes to `(x * m11 + y * m21 + dx, x * m12 + y * m22 + dy)`.
+@derive(Copy, Eq) pub struct Matrix { pub m11: f32, pub m12: f32, pub m21: f32, pub m22: f32, pub dx: f32, pub dy: f32 }
+
+pub const SAME: Matrix = Matrix { m11: 1.0, m12: 0.0, m21: 0.0, m22: 1.0, dx: 0.0, dy: 0.0 }
+pub fn scale(k: f32) -> Matrix { Matrix { m11: k, m12: 0.0, m21: 0.0, m22: k, dx: 0.0, dy: 0.0 } }
+pub fn moved(x: f32, y: f32) -> Matrix { Matrix { m11: 1.0, m12: 0.0, m21: 0.0, m22: 1.0, dx: x, dy: y } }
+
+/// `a`, then `b`.
+pub fn Matrix.then(a: Matrix, b: Matrix) -> Matrix {
+    Matrix {
+        m11: a.m11 * b.m11 + a.m12 * b.m21,
+        m12: a.m11 * b.m12 + a.m12 * b.m22,
+        m21: a.m21 * b.m11 + a.m22 * b.m21,
+        m22: a.m21 * b.m12 + a.m22 * b.m22,
+        dx: a.dx * b.m11 + a.dy * b.m21 + b.dx,
+        dy: a.dx * b.m12 + a.dy * b.m22 + b.dy,
+    }
+}
+
+/// Whether a page of `w` by `h` is turned to fit the paper better: one is wider than high, the other not.
+pub fn turned(p: Paper, w: f32, h: f32) -> bool { (w > h) != (p.w > p.h) }
+
+/// Something of `w` by `h` in the middle of the paper, turned a quarter when `turn`, and smaller where it must be.
+pub fn fitted(p: Paper, w: f32, h: f32, turn: bool) -> Matrix {
+    let across = if turn { h } else { w }
+    let down = if turn { w } else { h }
+    let k = std.f32.min(std.f32.min(1.0, p.inside.w / std.f32.max(across, 1.0)), p.inside.h / std.f32.max(down, 1.0))
+    let own = if turn { Matrix { m11: 0.0, m12: 1.0, m21: -1.0, m22: 0.0, dx: h, dy: 0.0 } } else { SAME }
+    own.then(scale(k)).then(moved(p.inside.x + (p.inside.w - across * k) / 2.0, p.inside.y + (p.inside.h - down * k) / 2.0))
+}
+
+// ---- A window
+
+/// A window of `w` by `h` is as wide as the paper at most, on as many pages as it is long.
+@derive(Copy) pub struct Sheets { pub count: u32, pub k: f32, pub each: f32 }
+
+/// Nothing for a window without a size.
+pub fn window_sheets(p: Paper, w: f32, h: f32) -> Option<Sheets> {
+    if w <= 0.0 || h <= 0.0 { return .None }
+    let k = std.f32.min(1.0, p.inside.w / w)
+    let each = p.inside.h / k
+    .Some(Sheets { count: std.num.max(std.f32.ceil(h / each - 0.01).to_i32(), 1).to_u32(), k, each })
+}
+
+/// Where the window is drawn on page `i`; it is cut at the margins.
+pub fn window_page(p: Paper, s: Sheets, i: u32) -> Matrix {
+    moved(0.0, (0.0 - s.each) * i.to_f32()).then(scale(s.k)).then(moved(p.inside.x, p.inside.y))
+}
+
+// ---- A text
+
+/// Where each page of a text begins and ends, between two lines, from the heights of its lines laid out as wide as the
+/// paper.
+pub fn text_pages(p: Paper, lines: [f32]) -> Vec<(f32, f32)> {
+    let all: Vec<(f32, f32)> = []
+    let (from, y) = (0.0f32, 0.0f32)
+    for l in lines {
+        if y + l - from > p.inside.h && y > from { all.push((from, y)); from = y }
+        y += l
+    }
+    all.push((from, y))
+    all
+}
+
+/// What shows of the text on the page that runs from `top` to `bottom`, and where the text is drawn so that it does.
+pub fn text_clip(p: Paper, top: f32, bottom: f32) -> Area {
+    Area { x: p.inside.x, y: p.inside.y, w: p.inside.w, h: std.f32.min(bottom - top, p.inside.h) }
+}
+pub fn text_origin(p: Paper, top: f32) -> (f32, f32) { (p.inside.x, p.inside.y - top) }
+
+/// A text larger than this is not printed.
+pub const MOST_TEXT: u64 = 64 << 20
+
+/// The text in a file's bytes, after a mark of UTF-8 or UTF-16 or as UTF-8. Nothing for other bytes: those are in the code
+/// page of the user's language, which Windows reads.
+pub fn decoded(bytes: [u8]) -> Option<str> {
+    let n = bytes.len()
+    if n >= 3 && bytes[0] == 0xef && bytes[1] == 0xbb && bytes[2] == 0xbf {
+        let rest = std.bytes.Bytes.new()
+        rest.push_bytes(bytes[3..n])
+        return .Some(std.bytes.Bytes.into_str_lossy(move rest))
+    }
+    if n >= 2 && ((bytes[0] == 0xff && bytes[1] == 0xfe) || (bytes[0] == 0xfe && bytes[1] == 0xff)) {
+        let big = bytes[0] == 0xfe
+        let units: Vec<u32> = []
+        let i: u64 = 2
+        while i + 1 < n {
+            units.push(if big { bytes[i].to_u32() << 8 | bytes[i + 1].to_u32() } else { bytes[i + 1].to_u32() << 8 | bytes[i].to_u32() })
+            i += 2
+        }
+        return .Some(utf16(units))
+    }
+    if n == 0 { return .Some("") }
+    let text = std.text.from_utf8_slice(bytes) catch { std.Malformed { .. } => { return .None } }
+    .Some(text)
+}
+
+/// UTF-16 as text; half of a pair alone is U+FFFD.
+fn utf16(units: [u32]) -> str {
+    let s = ""
+    let i: u64 = 0
+    while i < units.len() {
+        let u = units[i]
+        let c: u32 = u
+        if u >= 0xd800 && u < 0xdc00 && i + 1 < units.len() && units[i + 1] >= 0xdc00 && units[i + 1] < 0xe000 {
+            c = 0x10000 + ((u - 0xd800) << 10) + (units[i + 1] - 0xdc00)
+            i += 1
+        }
+        let fallback: std.text.Char = 0xfffd
+        std.text.push_char(mut s, std.text.Char.check(c) ?? fallback)
+        i += 1
+    }
+    s
+}
+
+// ---- Which files
+
+/// What a file is to print: a PDF, a picture or a text are drawn by the app, the others by their own program.
+@derive(Copy, Eq) pub enum Kind { Pdf, Picture, Text, Other }
+
+/// The bytes read from its beginning.
+pub const HEAD: u64 = 4096
+
+/// Whether its beginning says it is a PDF.
+pub fn is_pdf(head: [u8]) -> bool {
+    let n = std.num.min(head.len(), 1024)
+    let mark = std.bytes.of_str("%PDF-")
+    if n < mark.len() { return false }
+    for i in 0..n - mark.len() + 1 {
+        let all = for j in 0..mark.len() { if head[i + j] != mark[j] { break false } } else { true }
+        if all { return true }
+    }
+    false
+}
+
+/// The extension of a path as `PathFindExtensionW` finds it: from its last dot, unless a stroke or a space follows.
+pub fn extension(path: str) -> str {
+    let dot: Option<u64> = .None
+    for i in 0..path.len() {
+        let b = path.byte(i)
+        if b == 92 || b == 32 { dot = .None } else if b == 46 { dot = .Some(i) }
+    }
+    match dot { .Some(i) => path[i..path.len()].clone(), .None => "" }
+}
+
+/// What a file that is no PDF and no picture is: a text, unless it is written as text to be read as what it describes.
+pub fn text_or_other(head: [u8], path: str) -> Kind {
+    let ext = extension(path)
+    for one in [".rtf", ".html", ".htm", ".mht", ".svg", ".ps"] { if std.text.eq_ignore_ascii_case(ext, one) { return .Other } }
+    let wide = head.len() > 1 && ((head[0] == 0xff && head[1] == 0xfe) || (head[0] == 0xfe && head[1] == 0xff))
+    if wide { return .Text }
+    for b in head { if b == 0 { return .Other } }
+    .Text
+}
+
+// ---- A picture
+
+/// How a picture is turned as the camera was held, from its EXIF orientation, as WIC's `WICBitmapTransformOptions`.
+pub fn turn_of(orientation: u32) -> u32 {
+    match orientation {
+        2 => 8,
+        3 => 2,
+        4 => 16,
+        5 => 9,
+        6 => 1,
+        7 => 11,
+        8 => 3,
+        _ => 0,
+    }
+}
+
+/// The size of a picture of `w` by `h` pixels at `x` by `y` dots an inch, once turned by `turn`.
+pub fn picture_size(w: u32, h: u32, x: f64, y: f64, turn: u32) -> (f32, f32) {
+    let (dx, dy) = if x < 10.0 || y < 10.0 { (96.0f64, 96.0f64) } else { (x, y) }
+    let (across, down) = if turn & 1 != 0 { (dy, dx) } else { (dx, dy) }
+    ((wrapped(w).to_f64() / across).to_f32(), (wrapped(h).to_f64() / down).to_f32())
+}
+/// `n * 96` in 32 bits, as the C++ counted it.
+fn wrapped(n: u32) -> u64 { (n.to_u64() * 96) & 0xffffffff }
+
+// ---- In Windows
+
+pub fn load() needs { host.win.All, std.Unsafe } { host.on_call("print", { request, move args => asked(request, args) }) }
+
+/// What a job needs of the devices, held for as long as it takes.
+@derive(Copy, win.Held) struct Tools { d2d: win.Strong<win.ID2D1Device>, dxgi: win.Strong<win.IDXGIDevice>, dwrite: win.Strong<win.IDWriteFactory>, wic: win.Strong<win.IWICImagingFactory> }
+fn tools() -> Tools needs { host.win.All, std.Unsafe } {
+    let g = host.gfx()
+    Tools { d2d: win.strong(g.d2d), dxgi: win.strong(g.dxgi), dwrite: win.strong(g.dwrite), wic: win.strong(g.wic) }
+}
+/// The printer, its settings as the XML that a print job takes, and the paper.
+@derive(Copy, win.Held) struct Chosen { printer: win.Text, ticket: win.Text, paper: Paper }
+/// `path` is empty for the window `which`. `ear` is what the dialog opens over where nothing else is: it does not open without a window.
+@derive(Copy, win.Held) struct Asked { request: u32, ear: win.HWND, which: win.HWND, path: win.Text, tools: Tools }
+@derive(Copy, win.Held) struct Job { request: u32, which: win.HWND, path: win.Text, kind: Kind, tools: Tools, to: Chosen }
+@derive(Copy, win.Held) struct Sheaf { request: u32, tools: Tools, to: Chosen, title: win.Text, pages: win.List<win.Strong<win.ID2D1CommandList>> }
+@derive(Copy, win.Held) struct Ended { request: u32, status: i32, words: win.Text }
+
+fn asked(request: u32, args: host.Reader) needs { host.win.All, std.Unsafe } {
+    let r = args
+    let named = r.str()
+    if host.win.core.main.scripted() { return host.reply(request, 1, []) }
+    let a = Asked { request, ear: host.win.system.common.ear(), which: win.HWND { raw: 0 }, path: win.kept(""), tools: tools() }
+    if named.is_empty() {
+        let w = host.win.core.window.front()
+        if w.empty() { return host.reply(request, 1, []) }
+        a.which = w.hwnd()
+    } else {
+        let path = host.win.system.files.file_of(named)
+        if path.is_empty() { return host.reply(request, 1, host.of(host.win.system.files.outside(named))[..]) }
+        if win.GetFileAttributesW(win.w(host.win.system.files.long(path))) == win.INVALID_FILE_ATTRIBUTES { return host.reply(request, 1, host.of(host.win.system.files.missing(named))[..]) }
+        a.path = win.kept(path)
+    }
+    host.win.system.dialogs.ask(request, a, { over, a => ask_how(over, a) })
+}
+/// On the dialogs' thread.
+fn ask_how(over: win.HWND, a: Asked) needs { host.win.All, std.Unsafe } {
+    let whole = a.path.empty()
+    let kind: Kind = if whole { .Other } else { kind_of(a.path.get(), a.tools.wic.get()) }
+    if !whole && kind == .Other { let (status, words) = elsewhere(over, a.path.get()); return end(a.request, status, words) }
+    let .Some(to) = choose(if over.raw != 0 { over } else { a.ear }) else { return end(a.request, 1, "") }
+    let job = Job { request: a.request, which: a.which, path: a.path, kind, tools: a.tools, to }
+    // A window is drawn where its nodes live. The rest goes on elsewhere: this thread's dialog is done, and the next may open.
+    if whole { host.later(job, { j => print_window(j) }) } else { host.work(job, { j => print_file(j) }) }
+}
+/// From any thread.
+fn end(request: u32, status: i32, words: str) needs { host.win.All, std.Unsafe } {
+    host.later(Ended { request, status, words: win.kept(words) }, { e => host.reply(e.request, e.status, e.words.bytes()[..]) })
+}
+fn finish(request: u32, hr: i32) needs { host.win.All, std.Unsafe } { if hr < 0 { end(request, 1, host.win.system.files.words(win.unsigned(hr))) } else { end(request, 0, "") } }
+
+// Asking how
+
+/// The system's dialog. Nothing when the user thought better of it, or there is no printer.
+fn choose(over: win.HWND) -> Option<Chosen> needs { host.win.All, std.Unsafe } {
+    let d = win.PRINTDLGEXW {
+        lStructSize: win.size_PRINTDLGEXW, hwndOwner: over, nStartPage: win.START_PAGE_GENERAL, nCopies: 1,
+        Flags: win.PD_RETURNIC | win.PD_USEDEVMODECOPIESANDCOLLATE | win.PD_NOPAGENUMS | win.PD_NOSELECTION | win.PD_NOCURRENTPAGE,
+    }
+    let hr = win.PrintDlgExW(mut d)
+    if hr < 0 { host.log("the print dialog did not open: ${win.reason(hr)}") }
+    let to: Option<Chosen> = .None
+    if hr >= 0 && d.dwResultAction == win.PD_RESULT_PRINT && d.hDC.raw != 0 && d.hDevNames.raw != 0 {
+        let printer = printer_of(d.hDevNames)
+        let ticket = ticket_of(printer, d.hDevMode)
+        if !printer.is_empty() && paper(caps(d.hDC)) is .Some(paper) { to = .Some(Chosen { printer: win.kept(printer), ticket: win.kept_bytes(ticket[..]), paper }) }
+    }
+    if d.hDC.raw != 0 { let _ = win.DeleteDC(d.hDC) }
+    if d.hDevMode.raw != 0 { let _ = win.GlobalFree(d.hDevMode) }
+    if d.hDevNames.raw != 0 { let _ = win.GlobalFree(d.hDevNames) }
+    to
+}
+fn printer_of(names: win.HGLOBAL) -> str needs { host.win.All, std.Unsafe } {
+    let at = win.GlobalLock(names)
+    if at == 0 { return "" }
+    let name = win.text(at + win.nth<win.DEVNAMES>(at, 0).wDeviceOffset.to_u64() * 2)
+    let _ = win.GlobalUnlock(names)
+    name
+}
+fn caps(dc: win.HDC) -> Caps needs { host.win.All } {
+    Caps {
+        dpi_x: cap(dc, win.LOGPIXELSX), dpi_y: cap(dc, win.LOGPIXELSY), width: cap(dc, win.PHYSICALWIDTH), height: cap(dc, win.PHYSICALHEIGHT),
+        offset_x: cap(dc, win.PHYSICALOFFSETX), offset_y: cap(dc, win.PHYSICALOFFSETY), across: cap(dc, win.HORZRES), down: cap(dc, win.VERTRES),
+    }
+}
+fn cap(dc: win.HDC, which: u32) -> i32 needs { host.win.All } { win.GetDeviceCaps(dc, which.to_i32()) }
+/// The settings of the dialog as a print ticket; empty when the printer has none.
+fn ticket_of(printer: str, settings: win.HGLOBAL) -> Vec<u8> needs { host.win.All, std.Unsafe } {
+    let all: Vec<u8> = []
+    if settings.raw == 0 { return all }
+    let mode = win.GlobalLock(settings)
+    if mode == 0 { return all }
+    let by = win.HPTPROVIDER { raw: 0 }
+    if win.PTOpenProvider(win.w(printer), 1, mut by) >= 0 {
+        all = converted(by, mode)
+        let _ = win.PTCloseProvider(by)
+    }
+    let _ = win.GlobalUnlock(settings)
+    all
+}
+fn converted(by: win.HPTPROVIDER, mode: u64) -> Vec<u8> needs { host.win.All, std.Unsafe } {
+    let s = win.none<win.IStream>()
+    let hr = win.CreateStreamOnHGlobal(win.HGLOBAL { raw: 0 }, 1, mut s)
+    defer s.release()
+    let m = win.nth<win.DEVMODEW>(mode, 0)
+    let about = win.STATSTG {}
+    if hr < 0 || win.PTConvertDevModeToPrintTicket(by, m.dmSize.to_u32() + m.dmDriverExtra.to_u32(), mode, win.kPTJobScope, s.it()) < 0 || s.it().Stat(mut about, win.STATFLAG_NONAME) < 0 { return [] }
+    let size = about.cbSize.QuadPart
+    let room = win.cells_of_bytes(Vec.filled(size, 0u8)[..])
+    defer room.release()
+    let n = win.cell(0u32)
+    defer n.release()
+    let _ = s.it().Seek(win.LARGE_INTEGER {}, win.STREAM_SEEK_SET, 0)
+    let _ = s.it().Read(room.at(), size.to_u32(), n.at())
+    win.bytes_at(room.at(), n.get().to_u64())
+}
+
+// Pages. They are made one at a time: a document may have thousands
+
+fn matrix(m: Matrix) -> win.D2D1_MATRIX_3X2_F { win.D2D1_MATRIX_3X2_F { m11: m.m11, m12: m.m12, m21: m.m21, m22: m.m22, dx: m.dx, dy: m.dy } }
+fn edges(a: Area) -> win.D2D1_RECT_F { win.D2D1_RECT_F { left: a.x, top: a.y, right: a.x + a.w, bottom: a.y + a.h } }
+
+/// What `draw` draws, as lines and words where it is some. `draw` answers what failed.
+fn record(d2d: win.ID2D1Device, mut page: win.Own<win.ID2D1CommandList>, draw: (win.ID2D1DeviceContext) -> i32) -> i32 needs { host.win.All, std.Unsafe } {
+    let dc = win.none<win.ID2D1DeviceContext>()
+    let made = d2d.CreateDeviceContext(win.D2D1_DEVICE_CONTEXT_OPTIONS_NONE, mut dc)
+    defer dc.release()
+    if made < 0 { return made }
+    let listed = dc.it().CreateCommandList(mut page)
+    if listed < 0 { return listed }
+    dc.it().SetTarget(win.ID2D1Image { raw: page.it().raw })
+    dc.it().BeginDraw()
+    dc.it().SetTransform(matrix(SAME))
+    let drawn = draw(dc.it())
+    let ended = dc.it().EndDraw(0, 0)
+    dc.it().SetTarget(win.ID2D1Image { raw: 0 })
+    let closed = if ended >= 0 { page.it().Close() } else { ended }
+    if drawn < 0 { drawn } else { closed }
+}
+/// Prints `count` pages, each made by `make`. It answers once all of it is with the printer.
+fn send(t: Tools, to: Chosen, title: str, count: u32, make: (u32, mut win.Own<win.ID2D1CommandList>) -> i32) needs { host.win.All, std.Unsafe } fails { win.Failed } {
+    let factory = win.none<win.IPrintDocumentPackageTargetFactory>()
+    let there = win.CoCreateInstance(win.CLSID_PrintDocumentPackageTargetFactory, win.IUnknown { raw: 0 }, win.CLSCTX_INPROC_SERVER, mut factory)
+    defer factory.release()
+    win.check(there)?
+    let settings = to.ticket.bytes()
+    let ticket: win.Own<win.IStream> = if settings.is_empty() { win.none<win.IStream>() } else { win.owned(win.SHCreateMemStream(.Some(settings[..]), settings.len().to_u32()).raw) }
+    defer ticket.release()
+    let target = win.none<win.IPrintDocumentPackageTarget>()
+    let opened = factory.it().CreateDocumentPackageTargetForPrintJob(win.w(to.printer.get()), win.w(title), win.IStream { raw: 0 }, ticket.it(), mut target)
+    defer target.release()
+    win.check(opened)?
+    let how = win.cell(win.D2D1_PRINT_CONTROL_PROPERTIES { fontSubset: win.D2D1_PRINT_FONT_SUBSET_MODE_DEFAULT, rasterDPI: 300.0, colorSpace: win.D2D1_COLOR_SPACE_SRGB })
+    defer how.release()
+    let control = win.none<win.ID2D1PrintControl>()
+    let hr = t.d2d.get().CreatePrintControl(t.wic.get(), target.it(), how.at(), mut control)
+    defer control.release()
+    let i: u32 = 0
+    while hr >= 0 && i < count {
+        let page = win.none<win.ID2D1CommandList>()
+        hr = make(i, mut page)
+        if hr >= 0 { hr = control.it().AddPage(page.it(), win.D2D1_SIZE_F { width: to.paper.w, height: to.paper.h }, win.IStream { raw: 0 }, 0, 0) }
+        page.release()
+        i += 1
+    }
+    if hr >= 0 { hr = control.it().Close() }
+    if hr < 0 { let _ = target.it().Cancel() }
+    win.check(hr)?
+}
+
+// The window the user is in. All of it is drawn at once, on the UI thread, and printed on another
+
+fn print_window(j: Job) needs { host.win.All, std.Unsafe } {
+    let w = host.win.core.window.win_of(j.which)
+    if w.empty() { return host.reply(j.request, 1, host.of("the window is gone")[..]) }
+    // The ones there are now: the graphics card may have been lost while the dialog was open.
+    let t = tools()
+    let size = w.size()
+    let .Some(s) = window_sheets(j.to.paper, size.w, size.h) else { return finish(j.request, win.E_FAIL) }
+    let pages: win.List<win.Strong<win.ID2D1CommandList>> = win.List.new()
+    for i in 0..s.count.to_u64() {
+        let page = win.none<win.ID2D1CommandList>()
+        defer page.release()
+        let hr = record(t.d2d.get(), mut page, { dc =>
+            dc.PushAxisAlignedClip(edges(j.to.paper.inside), win.D2D1_ANTIALIAS_MODE_PER_PRIMITIVE)
+            dc.SetTransform(matrix(window_page(j.to.paper, s, i.to_u32())))
+            host.win.core.draw.for_paper(dc, w)
+            dc.SetTransform(matrix(SAME))
+            dc.PopAxisAlignedClip()
+            win.S_OK
+        })
+        if hr < 0 { pages.clear(); return finish(j.request, hr) }
+        pages.push(win.strong(page.it()))
+    }
+    host.work(Sheaf { request: j.request, tools: t, to: j.to, title: win.kept(host.win.system.dialogs.text_of(j.which)), pages }, { s => print_sheaf(s) })
+}
+fn print_sheaf(s: Sheaf) needs { host.win.All, std.Unsafe } {
+    let com = win.CoInitializeEx(0, win.COINIT_MULTITHREADED)
+    let hr = win.S_OK
+    send(s.tools, s.to, s.title.get(), s.pages.len().to_u32(), { i, mut page => page.put(win.own(s.pages.get(i.to_u64()).get()).give()); win.S_OK }) catch { win.Failed { code } => { hr = code } }
+    if com >= 0 { win.CoUninitialize() }
+    finish(s.request, hr)
+}
+
+// Files
+
+fn kind_of(path: str, wic: win.IWICImagingFactory) -> Kind needs { host.win.All, std.Unsafe } {
+    let .Some(head) = head_of(path) else { return .Other }
+    if is_pdf(head[..]) { return .Pdf }
+    let d = win.none<win.IWICBitmapDecoder>()
+    let hr = wic.CreateDecoderFromFilename(win.w(path), 0, win.GENERIC_READ, win.WICDecodeMetadataCacheOnDemand, mut d)
+    d.release()
+    if hr >= 0 { .Picture } else { text_or_other(head[..], path) }
+}
+/// The first bytes of a file; none when it cannot be read.
+fn head_of(path: str) -> Option<Vec<u8>> needs { host.win.All, std.Unsafe } {
+    let f = win.CreateFileW(win.w(host.win.system.files.long(path)), win.GENERIC_READ, win.FILE_SHARE_READ | win.FILE_SHARE_WRITE | win.FILE_SHARE_DELETE, 0, win.OPEN_EXISTING, 0, win.HANDLE { raw: 0 })
+    if f == win.INVALID_HANDLE_VALUE { return .None }
+    let room = win.cells_of_bytes(Vec.filled(HEAD, 0u8)[..])
+    defer room.release()
+    let n = win.cell(0u32)
+    defer n.release()
+    let ok = win.ReadFile(f, room.at(), HEAD.to_u32(), n.at(), 0)
+    let _ = win.CloseHandle(f)
+    if ok != 0 { .Some(win.bytes_at(room.at(), n.get().to_u64())) } else { .None }
+}
+/// The program that opens such files prints them as it is set up to.
+fn elsewhere(over: win.HWND, path: str) -> (i32, str) needs { host.win.All, std.Unsafe } {
+    let (verb, file) = (win.wide("print"), win.wide(path))
+    defer verb.release()
+    defer file.release()
+    let e = win.SHELLEXECUTEINFOW { cbSize: win.size_SHELLEXECUTEINFOW, fMask: win.SEE_MASK_FLAG_NO_UI | win.SEE_MASK_NOASYNC, hwnd: over, lpVerb: verb.at(), lpFile: file.at(), nShow: win.SW_SHOWNORMAL.to_i32() }
+    if win.ShellExecuteExW(mut e) != 0 { (0, "") } else { (1, host.win.system.files.words(win.GetLastError())) }
+}
+/// On a thread of the pool.
+fn print_file(j: Job) needs { host.win.All, std.Unsafe } {
+    let com = win.CoInitializeEx(0, win.COINIT_MULTITHREADED)
+    let hr = win.S_OK
+    drawn(j) catch { win.Failed { code } => { hr = code } }
+    if com >= 0 { win.CoUninitialize() }
+    finish(j.request, hr)
+}
+fn drawn(j: Job) needs { host.win.All, std.Unsafe } fails { win.Failed } {
+    let path = j.path.get()
+    if j.kind == .Pdf { print_pdf(path, j.tools, j.to)? } else if j.kind == .Picture { print_picture(path, j.tools, j.to)? } else { print_text(path, j.tools, j.to)? }
+}
+
+fn print_pdf(path: str, t: Tools, to: Chosen) needs { host.win.All, std.Unsafe } fails { win.Failed } {
+    let files: win.Own<win.IStorageFileStatics> = win.factory(win.RuntimeClass_Windows_Storage_StorageFile)?
+    defer files.release()
+    let finding = win.none<win.IAsyncOperation_StorageFile>()
+    defer finding.release()
+    win.check(files.it().GetFileFromPathAsync(path, mut finding))?
+    win.wait(finding.it())?
+    let file = win.none<win.IStorageFile>()
+    defer file.release()
+    win.check(finding.it().GetResults(mut file))?
+    let documents: win.Own<win.IPdfDocumentStatics> = win.factory(win.RuntimeClass_Windows_Data_Pdf_PdfDocument)?
+    defer documents.release()
+    let loading = win.none<win.IAsyncOperation_PdfDocument>()
+    defer loading.release()
+    win.check(documents.it().LoadFromFileAsync(file.it(), mut loading))?
+    win.wait(loading.it())?
+    let document = win.none<win.IPdfDocument>()
+    defer document.release()
+    win.check(loading.it().GetResults(mut document))?
+    let by = win.none<win.IPdfRendererNative>()
+    defer by.release()
+    win.check(win.PdfCreateRenderer(t.dxgi.get(), mut by))?
+    let count: u32 = 0
+    win.check(document.it().get_PageCount(mut count))?
+    if count == 0 { fail win.Failed { code: win.E_FAIL } }
+    let (d, r) = (document.it(), by.it())
+    send(t, to, host.win.system.files.name_of(path), count, { i, mut page => pdf_page(d, r, i, t, to.paper, mut page) })?
+}
+fn pdf_page(d: win.IPdfDocument, by: win.IPdfRendererNative, i: u32, t: Tools, p: Paper, mut page: win.Own<win.ID2D1CommandList>) -> i32 needs { host.win.All, std.Unsafe } {
+    let one = win.none<win.IPdfPage>()
+    let got = d.GetPage(i, mut one)
+    defer one.release()
+    if got < 0 { return got }
+    let size = win.Size {}
+    let sized = one.it().get_Size(mut size)
+    if sized < 0 { return sized }
+    // By itself first: it draws from the corner, whatever the transform is.
+    let how = win.cell(win.PDF_RENDER_PARAMS { BackgroundColor: win.D2D1_COLOR_F { r: 1.0, g: 1.0, b: 1.0, a: 1.0 }, IgnoreHighContrast: 1 })
+    defer how.release()
+    let drawn = win.none<win.ID2D1CommandList>()
+    defer drawn.release()
+    let its = win.IUnknown { raw: one.it().raw }
+    let params = how.at()
+    let hr = record(t.d2d.get(), mut drawn, { dc => by.RenderPageToDeviceContext(its, dc, params) })
+    if hr < 0 { return hr }
+    let picture = win.ID2D1Image { raw: drawn.it().raw }
+    record(t.d2d.get(), mut page, { dc =>
+        dc.SetTransform(matrix(fitted(p, size.Width, size.Height, turned(p, size.Width, size.Height))))
+        dc.DrawImage(picture, 0, 0, win.D2D1_INTERPOLATION_MODE_LINEAR, win.D2D1_COMPOSITE_MODE_SOURCE_OVER)
+        win.S_OK
+    })
+}
+
+fn print_picture(path: str, t: Tools, to: Chosen) needs { host.win.All, std.Unsafe } fails { win.Failed } {
+    let wic = t.wic.get()
+    let decoder = win.none<win.IWICBitmapDecoder>()
+    defer decoder.release()
+    win.check(wic.CreateDecoderFromFilename(win.w(path), 0, win.GENERIC_READ, win.WICDecodeMetadataCacheOnDemand, mut decoder))?
+    let frame = win.none<win.IWICBitmapFrameDecode>()
+    defer frame.release()
+    win.check(decoder.it().GetFrame(0, mut frame))?
+    let plain = win.none<win.IWICFormatConverter>()
+    defer plain.release()
+    win.check(wic.CreateFormatConverter(mut plain))?
+    win.check(plain.it().Initialize(win.IWICBitmapSource { raw: frame.it().raw }, win.GUID_WICPixelFormat32bppPBGRA, win.WICBitmapDitherTypeNone, win.IWICPalette { raw: 0 }, 0.0, win.WICBitmapPaletteTypeCustom))?
+    let turn = turn_of(orientation(frame.it()))
+    let whole = win.none<win.IWICBitmap>()
+    defer whole.release()
+    win.check(wic.CreateBitmapFromSource(win.IWICBitmapSource { raw: plain.it().raw }, win.WICBitmapCacheOnLoad, mut whole))?
+    let upright = win.none<win.IWICBitmapFlipRotator>()
+    defer upright.release()
+    win.check(wic.CreateBitmapFlipRotator(mut upright))?
+    win.check(upright.it().Initialize(win.IWICBitmapSource { raw: whole.it().raw }, turn))?
+    let (x, y, w, h) = (96.0f64, 96.0f64, 0u32, 0u32)
+    let _ = frame.it().GetResolution(mut x, mut y)
+    win.check(upright.it().GetSize(mut w, mut h))?
+    if w == 0 || h == 0 { fail win.Failed { code: win.E_FAIL } }
+    let (across, down) = picture_size(w, h, x, y, turn)
+    let picture = win.IWICBitmapSource { raw: upright.it().raw }
+    let pixels = (w.to_f32(), h.to_f32())
+    send(t, to, host.win.system.files.name_of(path), 1, { _, mut page => record(t.d2d.get(), mut page, { dc => draw_picture(dc, picture, pixels, (across, down), to.paper) }) })?
+}
+/// As the camera was held; 0 when it does not say.
+fn orientation(frame: win.IWICBitmapFrameDecode) -> u32 needs { host.win.All, std.Unsafe } {
+    let about = win.none<win.IWICMetadataQueryReader>()
+    let hr = frame.GetMetadataQueryReader(mut about)
+    defer about.release()
+    if hr < 0 { return 0 }
+    let room = win.cell(win.PROPVARIANT {})
+    defer room.release()
+    let found = about.it().GetMetadataByName(win.w("/app1/ifd/{ushort=274}"), room.at())
+    let v = room.get()
+    let how = if found >= 0 && v.vt.to_u32() == win.VT_UI2 { (v.pwszVal & 0xffff).to_u32() } else { 0 }
+    let _ = win.PropVariantClear(mut v)
+    how
+}
+fn draw_picture(dc: win.ID2D1DeviceContext, picture: win.IWICBitmapSource, pixels: (f32, f32), size: (f32, f32), p: Paper) -> i32 needs { host.win.All, std.Unsafe } {
+    let at = fitted(p, size.0, size.1, false)
+    let bitmap = win.none<win.ID2D1Bitmap>()
+    let hr = dc.CreateBitmapFromWicBitmap(picture, 0, mut bitmap)
+    defer bitmap.release()
+    if hr >= 0 {
+        let to = win.cell(win.D2D1_RECT_F { right: size.0, bottom: size.1 })
+        defer to.release()
+        dc.SetTransform(matrix(at))
+        dc.DrawBitmap(bitmap.it(), to.at(), 1.0, win.D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, 0)
+        return hr
+    }
+    // One larger than the card can hold is drawn from where it lies.
+    let two: win.Own<win.ID2D1DeviceContext2> = win.query(dc)
+    defer two.release()
+    if two.empty() { return hr }
+    let source = win.none<win.ID2D1ImageSourceFromWic>()
+    let lying = two.it().CreateImageSourceFromWic(picture, win.D2D1_IMAGE_SOURCE_LOADING_OPTIONS_NONE, win.D2D1_ALPHA_MODE_UNKNOWN, mut source)
+    defer source.release()
+    if lying < 0 { return lying }
+    dc.SetTransform(matrix(Matrix { m11: size.0 / pixels.0, m12: 0.0, m21: 0.0, m22: size.1 / pixels.1, dx: 0.0, dy: 0.0 }.then(at)))
+    dc.DrawImage(win.ID2D1Image { raw: source.it().raw }, 0, 0, win.D2D1_INTERPOLATION_MODE_LINEAR, win.D2D1_COMPOSITE_MODE_SOURCE_OVER)
+    win.S_OK
+}
+
+fn print_text(path: str, t: Tools, to: Chosen) needs { host.win.All, std.Unsafe } fails { win.Failed } {
+    let about = win.cell(win.WIN32_FILE_ATTRIBUTE_DATA {})
+    defer about.release()
+    if win.GetFileAttributesExW(win.w(host.win.system.files.long(path)), win.GetFileExInfoStandard, about.at()) != 0 {
+        let is = about.get()
+        if is.nFileSizeHigh != 0 || is.nFileSizeLow.to_u64() > MOST_TEXT { fail win.Failed { code: win.E_OUTOFMEMORY } }
+    }
+    let .Some(bytes) = host.win.system.files.read(path) else { fail win.Failed { code: win.last() } }
+    if bytes.len() > MOST_TEXT { fail win.Failed { code: win.E_OUTOFMEMORY } }
+    let words = win.w(match decoded(bytes[..]) { .Some(text) => text, .None => of_before(bytes[..]) })
+    let format = win.none<win.IDWriteTextFormat>()
+    defer format.release()
+    win.check(t.dwrite.get().CreateTextFormat(win.w("Consolas"), win.IDWriteFontCollection { raw: 0 }, win.DWRITE_FONT_WEIGHT_NORMAL, win.DWRITE_FONT_STYLE_NORMAL, win.DWRITE_FONT_STRETCH_NORMAL, 13.0, win.w(""), mut format))?
+    let made = win.none<win.IDWriteTextLayout>()
+    defer made.release()
+    win.check(t.dwrite.get().CreateTextLayout(words.units(), words.len().to_u32(), format.it(), to.paper.inside.w, 1e7, mut made))?
+    let parts = text_pages(to.paper, heights(made.it())?[..])
+    let layout = made.it()
+    send(t, to, host.win.system.files.name_of(path), parts.len().to_u32(), { i, mut page => record(t.d2d.get(), mut page, { dc => draw_text(dc, layout, to.paper, parts[i.to_u64()]) }) })?
+}
+/// From before Unicode: in what the user's language was written in.
+fn of_before(bytes: [u8]) -> str needs { host.win.All, std.Unsafe } {
+    let page = win.cell(1252u32)
+    defer page.release()
+    let _ = win.GetLocaleInfoEx(win.no_text(), win.LOCALE_IDEFAULTANSICODEPAGE | win.LOCALE_RETURN_NUMBER, page.at(), 2)
+    let from = win.cells_of_bytes(bytes)
+    defer from.release()
+    let n = std.num.max(win.MultiByteToWideChar(page.get(), 0, from.at(), bytes.len().to_i32(), 0, 0), 0)
+    let room = win.cells(Vec.filled(n.to_u64() + 1, 0u16)[..])
+    defer room.release()
+    let _ = win.MultiByteToWideChar(page.get(), 0, from.at(), bytes.len().to_i32(), room.at(), n)
+    win.text_of(room.at(), n.to_u64())
+}
+/// How high each line is.
+fn heights(layout: win.IDWriteTextLayout) -> Vec<f32> needs { host.win.All, std.Unsafe } fails { win.Failed } {
+    let n: u32 = 0
+    let _ = layout.GetLineMetrics(0, 0, mut n)
+    let room = win.cells(Vec.filled(n.to_u64() + 1, win.DWRITE_LINE_METRICS {})[..])
+    defer room.release()
+    win.check(layout.GetLineMetrics(room.at(), n, mut n))?
+    let all: Vec<f32> = []
+    for i in 0..n.to_u64() { all.push(room.nth(i).height) }
+    all
+}
+fn draw_text(dc: win.ID2D1DeviceContext, layout: win.IDWriteTextLayout, p: Paper, part: (f32, f32)) -> i32 needs { host.win.All, std.Unsafe } {
+    let black = win.none<win.ID2D1SolidColorBrush>()
+    let hr = dc.CreateSolidColorBrush(win.D2D1_COLOR_F { a: 1.0 }, 0, mut black)
+    defer black.release()
+    if hr < 0 { return hr }
+    let (x, y) = text_origin(p, part.0)
+    dc.PushAxisAlignedClip(edges(text_clip(p, part.0, part.1)), win.D2D1_ANTIALIAS_MODE_ALIASED)
+    dc.DrawTextLayout(win.D2D1_POINT_2F { x, y }, layout, win.ID2D1Brush { raw: black.it().raw }, win.D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT)
+    dc.PopAxisAlignedClip()
+    win.S_OK
+}

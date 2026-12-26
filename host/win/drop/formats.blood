@@ -1,0 +1,186 @@
+/// What the formats of the clipboard and of drags hold, as bytes: texts, pieces of HTML, lists of files, pictures.
+namespace host.win.drop.formats
+
+// Adapted from other work and changed; see THIRD_PARTY.md.
+
+// ---- Texts. Windows ends lines with "\r\n", Blood with "\n"
+
+pub fn with_returns(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len() + s.len() / 16)
+    for i in 0..s.len() {
+        if s.byte(i) == '\n' && (i == 0 || s.byte(i - 1) != '\r') { out.push_byte('\r') }
+        out.push_byte(s.byte(i))
+    }
+    out.to_str() ?? ""
+}
+pub fn without_returns(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() { if s.byte(i) != '\r' || i + 1 == s.len() || s.byte(i + 1) != '\n' { out.push_byte(s.byte(i)) } }
+    out.to_str() ?? ""
+}
+/// A text as Windows keeps it: UTF-16 with a 0 at its end.
+pub fn wide_bytes(s: str) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(s.len() * 2 + 2)
+    for u in std.utf16.utf8_to_utf16(with_returns(s)) { out.push_u16_le(u) }
+    out.push_u16_le(0)
+    std.bytes.Bytes.into_vec(out)
+}
+pub fn from_wide_bytes(bytes: [u8]) -> str {
+    let units: Vec<u16> = Vec.with_capacity(bytes.len() / 2)
+    for i in 0..bytes.len() / 2 {
+        let u = bytes[i * 2].to_u16() | bytes[i * 2 + 1].to_u16() << 8
+        if u == 0 { break }
+        units.push(u)
+    }
+    without_returns(std.utf16.utf16_to_utf8_lossy(units[..]))
+}
+/// How many bytes come before the first 0.
+pub fn until_zero(bytes: [u8]) -> u64 { seek(bytes, [0], 0) ?? bytes.len() }
+
+// ---- HTML
+
+priv fn seek(all: [u8], what: [u8], from: u64) -> Option<u64> {
+    loop (i: u64 = from) {
+        if i + what.len() > all.len() { return .None }
+        let n: u64 = 0
+        while n < what.len() && all[i + n] == what[n] { n += 1 }
+        if n == what.len() { return .Some(i) }
+        continue(i + 1)
+    }
+}
+const BEFORE: str = "<html><body>\r\n<!--StartFragment-->"
+const AFTER: str = "<!--EndFragment-->\r\n</body></html>"
+priv fn ten(n: u64) -> str { let s = "$n"; "${"0000000000"[0..10 - s.len()]}$s" }
+priv fn head(start: u64, end: u64, from: u64, to: u64) -> str {
+    "Version:0.9\r\nStartHTML:${ten(start)}\r\nEndHTML:${ten(end)}\r\nStartFragment:${ten(from)}\r\nEndFragment:${ten(to)}\r\n"
+}
+/// A piece of HTML with the page and the offsets around it that Windows wants.
+pub fn html_bytes(piece: [u8]) -> Vec<u8> {
+    let start = head(0, 0, 0, 0).len()
+    let from = start + BEFORE.len()
+    let to = from + piece.len()
+    let out = std.bytes.Bytes.with_capacity(to + AFTER.len() + 1)
+    out.push_str(head(start, to + AFTER.len(), from, to)); out.push_str(BEFORE); out.push_bytes(piece); out.push_str(AFTER)
+    out.push_byte(0)
+    std.bytes.Bytes.into_vec(out)
+}
+/// The number behind a name in what comes before the page.
+priv fn offset(all: [u8], name: str, page: u64) -> Option<u64> {
+    let .Some(i) = seek(all, std.bytes.of_str(name)[..], 0) else { return .None }
+    if i >= page { return .None }
+    let at = i + name.len()
+    while at < all.len() && (all[at] == ' ' || (all[at] >= 9 && all[at] <= 13)) { at += 1 }
+    if at < all.len() && all[at] == '-' { return .None }
+    if at < all.len() && all[at] == '+' { at += 1 }
+    let n: u64 = 0
+    while at < all.len() && all[at] >= '0' && all[at] <= '9' {
+        // More than any memory has.
+        if n < 1 << 50 { n = n * 10 + (all[at] - '0').to_u64() }
+        at += 1
+    }
+    .Some(n)
+}
+priv fn begins(piece: [u8], tag: str) -> bool {
+    if piece.len() < tag.len() { return false }
+    for i in 0..tag.len() { if (if piece[i] >= 'A' && piece[i] <= 'Z' { piece[i] + 32 } else { piece[i] }) != tag.byte(i) { return false } }
+    if piece.len() == tag.len() { return true }
+    let c = piece[tag.len()]
+    !((c >= '0' && c <= '9') || (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z'))
+}
+/// The piece of HTML that was copied, without the page around it.
+pub fn piece_of(bytes: [u8]) -> Vec<u8> {
+    let all = bytes[0..until_zero(bytes)]
+    let size = all.len()
+    let page = seek(all, ['<'], 0) ?? size
+    let (from, to) = (page, size)
+    let whole = false
+    if offset(all, "StartFragment:", page) is .Some(a) { if offset(all, "EndFragment:", page) is .Some(b) { if a <= b && b <= size { from = a; to = b; whole = true } } }
+    if !whole { if offset(all, "StartHTML:", page) is .Some(a) {
+        let b = std.num.min(offset(all, "EndHTML:", page) ?? size, size)
+        if a <= b { from = a; to = b }
+    } }
+    let piece = all[from..to]
+    // Cells of a spreadsheet come without the table they are in, and mean nothing by themselves.
+    let first: u64 = 0
+    while first < piece.len() && (piece[first] == ' ' || piece[first] == '\t' || piece[first] == '\r' || piece[first] == '\n') { first += 1 }
+    let told = piece[first..]
+    let (open, close) = if begins(told, "<td") || begins(told, "<th") { ("<table><tr>", "</tr></table>") }
+        else if begins(told, "<tr") || begins(told, "<col") || begins(told, "<colgroup") || begins(told, "<tbody") || begins(told, "<thead") { ("<table>", "</table>") }
+        else { ("", "") }
+    let out = std.bytes.Bytes.with_capacity(piece.len() + 24)
+    out.push_str(open); out.push_bytes(piece); out.push_str(close)
+    std.bytes.Bytes.into_vec(out)
+}
+
+// ---- Files
+
+/// `DROPFILES`, which is 20 bytes, and the whole paths after it.
+pub fn files_bytes(files: [str]) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_u32_le(20)
+    for _ in 0..3 { out.push_u32_le(0) }
+    out.push_u32_le(1) // UTF-16
+    for f in files { for u in std.utf16.utf8_to_utf16(f) { out.push_u16_le(u) }; out.push_u16_le(0) }
+    out.push_u16_le(0)
+    std.bytes.Bytes.into_vec(out)
+}
+
+// ---- Pictures
+
+/// The type of a picture's file, by how it begins; "" for one of another kind.
+pub fn kind_of(file: [u8]) -> str {
+    if has_at(file, 0, [0x89, 'P', 'N', 'G']) { "public.png" }
+    else if has_at(file, 0, [0xff, 0xd8, 0xff]) { "public.jpeg" }
+    else if has_at(file, 0, b"GIF8") { "com.compuserve.gif" }
+    else if has_at(file, 0, b"RIFF") && has_at(file, 8, b"WEBP") { "org.webmproject.webp" }
+    else if has_at(file, 4, b"ftyphei") || has_at(file, 4, b"ftyphev") || has_at(file, 4, b"ftypmif1") { "public.heic" }
+    else if has_at(file, 0, ['I', 'I', '*', 0]) || has_at(file, 0, ['M', 'M', 0, '*']) { "public.tiff" }
+    else { "" }
+}
+priv fn has_at(file: [u8], at: u64, what: [u8]) -> bool {
+    if file.len() < at + what.len() { return false }
+    for i in 0..what.len() { if file[at + i] != what[i] { return false } }
+    true
+}
+priv fn u16_at(b: [u8], at: u64) -> u64 { b[at].to_u64() | b[at + 1].to_u64() << 8 }
+priv fn u32_at(b: [u8], at: u64) -> u64 { u16_at(b, at) | u16_at(b, at + 2) << 16 }
+
+/// The size of a `BITMAPINFOHEADER`, and of the `BITMAPFILEHEADER` before it in a file.
+const HEADER: u64 = 40
+const FILE_HEADER: u64 = 14
+/// A file of what `CF_DIB` holds, none when it is no picture.
+pub fn bmp_of(dib: [u8]) -> Option<Vec<u8>> {
+    // Only what comes before the file's own: how far its pixels are from the start.
+    if dib.len() < HEADER { return .None }
+    let (size, bits, packed, used) = (u32_at(dib, 0), u16_at(dib, 14), u32_at(dib, 16), u32_at(dib, 32))
+    if size < HEADER || size > dib.len() { return .None }
+    // BI_BITFIELDS, BI_ALPHABITFIELDS
+    let masks: u64 = if size > HEADER { 0 } else if packed == 3 { 12 } else if packed == 6 { 16 } else { 0 }
+    let colors: u64 = if used != 0 { used } else if bits != 0 && bits <= 8 { 1u64 << bits.to_u32() } else { 0 }
+    let pixels = size + masks + colors * 4
+    if pixels > dib.len() || dib.len() > 0xffff_ffff - FILE_HEADER { return .None }
+    let out = std.bytes.Bytes.with_capacity(FILE_HEADER + dib.len())
+    out.push_str("BM"); out.push_u32_le((FILE_HEADER + dib.len()).to_u32()); out.push_u32_le(0); out.push_u32_le((FILE_HEADER + pixels).to_u32())
+    out.push_bytes(dib)
+    .Some(std.bytes.Bytes.into_vec(out))
+}
+/// What `CF_DIB` holds of a picture, for apps that know no other: 24 bits, and what is clear in it becomes white. `pixel` is one of
+/// them, blue in its lowest byte and alpha in the highest, multiplied by it. None when that is too large.
+@inline pub fn dib_of(w: u32, h: u32, pixel: (u32, u32) -> u32) -> Option<Vec<u8>> {
+    let row = (w.to_u64() * 3 + 3) & ~3u64
+    if row * h.to_u64() > 0xffff_ffff { return .None }
+    let out = std.bytes.Bytes.with_capacity(HEADER + row * h.to_u64())
+    out.push_u32_le(HEADER.to_u32()); out.push_u32_le(w); out.push_u32_le(h); out.push_u16_le(1); out.push_u16_le(24)
+    out.push_u32_le(0); out.push_u32_le((row * h.to_u64()).to_u32())
+    for _ in 0..4 { out.push_u32_le(0) }
+    // The lowest row first.
+    for y in 0..h {
+        for x in 0..w {
+            let p = pixel(x, h - 1 - y)
+            let white = 255 - (p >> 24)
+            for shift in [0u32, 8, 16] { out.push_byte(std.num.min(255u32, (p >> shift & 255) + white).to_u8()) }
+        }
+        for _ in w.to_u64() * 3..row { out.push_byte(0) }
+    }
+    .Some(std.bytes.Bytes.into_vec(out))
+}
