@@ -7,12 +7,15 @@ namespace host.linux.scroll
 /// `x`, `y`: how far the content is moved up and left. `cw`, `ch`: the content's size (`OP_CONTENT`). `glide_*`: where a
 /// glide goes, from where and since when, `follows` when it goes to the bottom, which may move on the way. `shown`: when
 /// it last moved, for the bar. Facet 12: `flags` (`PAGING` and the others), `snap` (the distance between stops), `align`
-/// (where a stop is in the view: 0 the start, 1 the middle, 2 the end), and the insets around the content.
+/// (where a stop is in the view: 0 the start, 1 the middle, 2 the end), and the insets around the content. While it `zooms` (facet 600,
+/// host/linux/draw/zoom.blood) its content is drawn at `zoom`, in the middle when it `centers` and is smaller than the view, and then counted
+/// as `wide` when that is not 0; `x`, `y` and the insets are points of the view.
 @derive(Copy) pub struct Scroll {
     pub x: f32, pub y: f32, pub cw: f32, pub ch: f32
     gliding: bool, from_x: f32, from_y: f32, to_x: f32, to_y: f32, glide_start: i64, follows: bool, shown: i64
     pub flags: u32, snap: f32, align: u32, left: f32, top: f32, right: f32, bottom: f32
     start_x: f32, start_y: f32, rest_timer: u32
+    pub zooms: bool, pub zoom: f32, wide: f32, centers: bool
 }
 const ALL: gtk.Table<Scroll> = gtk.table("linux.scroll.all")
 
@@ -61,12 +64,41 @@ pub fn content(slot: u32, w: f32, h: f32) needs { host.linux.All, std.Unsafe } {
 
 /// The least it can be scrolled to: its insets before the content.
 fn least(slot: u32) -> (f32, f32) needs { host.linux.All, std.Unsafe } { let s = at(slot); (-s.left, -s.top) }
+/// How large the content shows.
+fn own(slot: u32) -> (f32, f32) needs { host.linux.All, std.Unsafe } {
+    let s = at(slot)
+    if !s.zooms { return (s.cw, s.ch) }
+    ((if s.centers && s.wide > 0.0 { s.wide } else { s.cw }) * s.zoom, s.ch * s.zoom)
+}
+/// Where the content begins in what it scrolls over, and how large a point of it is in the view.
+pub fn lead(slot: u32) -> (f32, f32, f32) needs { host.linux.All, std.Unsafe } {
+    let s = at(slot)
+    if !s.zooms { return (0.0, 0.0, 1.0) }
+    if !s.centers { return (0.0, 0.0, s.zoom) }
+    let (n, (w, h)) = (host.linux.node.at(slot), own(slot))
+    (((n.w - w) / 2.0).max(0.0), ((n.h - h) / 2.0).max(0.0), s.zoom)
+}
+/// Zooms its content to `scale`, or ends that with 0, so that the content's point `of` shows at `p` in the view, as far as it scrolls there.
+pub fn zoom_to(slot: u32, scale: f32, wide: f32, centers: bool, of: gtk.Point, p: gtk.Point) needs { host.linux.All, std.Unsafe } {
+    let was = at(slot)
+    ALL.edit(slot.to_u64(), { mut k => k.zooms = scale > 0.0; k.zoom = scale; k.wide = wide; k.centers = centers })
+    let (x, y, k) = lead(slot)
+    let moved = put(slot, of.x * k + x - p.x, of.y * k + y - p.y, scale == was.zoom)
+    if scale == was.zoom && (moved || wide == was.wide && centers == was.centers) { return }
+    gtk.Gtk.gtk_widget_queue_allocate(host.linux.node.view(slot))
+    if scale == was.zoom { return }
+    ALL.edit(slot.to_u64(), { mut k => k.gliding = false; k.shown = gtk.GLib.g_get_monotonic_time() })
+    told(slot)
+    bar_soon()
+    host.linux.pointer.hovered_again()
+}
 /// The most: the content and its insets after it, less the view.
 fn most(slot: u32) -> (f32, f32) needs { host.linux.All, std.Unsafe } {
     let n = host.linux.node.at(slot)
     let s = at(slot)
-    let w = if s.cw > n.w + 0.5 { s.cw } else { n.w }
-    let h = if s.ch > n.h { s.ch } else { n.h }
+    let (cw, ch) = own(slot)
+    let w = if cw > n.w + 0.5 { cw } else { n.w }
+    let h = if ch > n.h { ch } else { n.h }
     ((w - n.w + s.right).max(-s.left), (h - n.h + s.bottom).max(-s.top))
 }
 fn within(v: f32, lo: f32, hi: f32) -> f32 { if v < lo { lo } else if v > hi { hi } else { v } }
@@ -101,6 +133,7 @@ fn put(slot: u32, x: f32, y: f32, tell: bool) -> bool needs { host.linux.All, st
 fn step(slot: u32, across: bool) -> f32 needs { host.linux.All, std.Unsafe } {
     let s = at(slot)
     let n = host.linux.node.at(slot)
+    if s.zooms { return 0.0 }
     if s.flags & PAGING != 0 && s.snap <= 0.0 { if across { n.w } else { n.h } } else { s.snap }
 }
 /// The stop nearest `p`; with one stop at a time, no further than the next one from `start`.
@@ -247,7 +280,7 @@ pub fn sticks_sideways(slot: u32) -> bool needs { host.linux.All, std.Unsafe } {
 /// How far each sticky child of scroll view `slot` is moved to stay at the start of what shows, between its own place
 /// and the next header's: the slots and their shifts, in the order of `heads`.
 pub fn pins(slot: u32, heads: [u32]) -> Vec<f32> needs { host.linux.All, std.Unsafe } {
-    let s = at(slot)
+    let (s, (lx, ly, k)) = (at(slot), lead(slot))
     let starts: Vec<(f32, u64)> = []
     for i in 0..heads.len() {
         let n = host.linux.node.at(heads[i])
@@ -262,18 +295,19 @@ pub fn pins(slot: u32, heads: [u32]) -> Vec<f32> needs { host.linux.All, std.Uns
         let n = host.linux.node.at(heads[i])
         let size = if side { n.w } else { n.h }
         let next: f32 = if j + 1 < starts.len() { starts[j + 1].0 } else { 1e30 }
-        let top = if side { s.x } else { s.y }
+        let top = (if side { s.x - lx } else { s.y - ly }) / k
         out[i] = own.max(top.min(next - size)) - own
     }
     out
 }
 
-/// `EV_SCROLL`: the top and the height seen, the left and the width in the body.
+/// `EV_SCROLL`: the top and the height seen, the left and the width in the body, and the scale of one that zooms.
 fn told(slot: u32) needs { host.linux.All, std.Unsafe } {
     let s = at(slot)
     let n = host.linux.node.at(slot)
     let b = std.bytes.Bytes.new()
     b.push_u32_le(s.x.to_bits()); b.push_u32_le(n.w.to_bits())
+    if s.zooms { b.push_u32_le(s.zoom.to_bits()) }
     host.linux.loop.event(host.EV_SCROLL, slot, s.y, n.h, b.view_of())
 }
 
@@ -292,6 +326,8 @@ pub fn reveal(slot: u32) needs { host.linux.All, std.Unsafe } {
         if p != 0 && host.linux.node.at(p).kind == host.K_SCROLL {
             let s = at(p)
             let box = host.linux.node.at(p)
+            let (lx, ly, k) = lead(p)
+            x = x * k + lx; y = y * k + ly; w *= k; h *= k
             let margin: f32 = 8.0
             let ny = if y < s.y { y - margin } else if y + h > s.y + box.h { y + h - box.h + margin } else { s.y }
             let nx = if x < s.x { x - margin } else if x + w > s.x + box.w { x + w - box.w + margin } else { s.x }
@@ -353,6 +389,7 @@ fn wheel(c: Option<gtk.Obj>, gdx: f32, gdy: f32) -> i32 needs { host.linux.All, 
             host.linux.pointer.send(s, host.linux.pointer.WHEEL, root, x, y, -dx, -dy)
             return 1
         }
+        if state & gtk.CONTROL_MASK != 0 && host.linux.gesture.wheeled(root, s, x, y, -dy / NOTCH, state) { return 1 }
         if state & gtk.CONTROL_MASK == 0 && host.linux.node.at(s).kind == host.K_SCROLL && at(s).flags & LOCKED == 0 {
             if at(s).rest_timer == 0 { ALL.edit(s.to_u64(), { mut q => q.start_x = q.x; q.start_y = q.y }) }
             ALL.edit(s.to_u64(), { mut q => q.gliding = false })
@@ -442,14 +479,15 @@ pub fn draw_bar(slot: u32, s: Option<gtk.Obj>, w: f32, h: f32) needs { host.linu
     let alpha = if age < BAR { 1.0 } else { 1.0 - (age - BAR).to_f32() / 300000.0 }
     let ink = if host.linux.env.dark() { gtk.Rgba { r: 1.0, g: 1.0, b: 1.0, a: 0.45 * alpha } } else { gtk.Rgba { r: 0.0, g: 0.0, b: 0.0, a: 0.4 * alpha } }
     let thick: f32 = 6.0
-    if k.ch > h && h > 0.0 {
-        let len = (h * h / k.ch).max(24.0)
-        let top = (h - len) * within(k.y / (k.ch - h), 0.0, 1.0)
+    let (cw, ch) = own(slot)
+    if ch > h && h > 0.0 {
+        let len = (h * h / ch).max(24.0)
+        let top = (h - len) * within(k.y / (ch - h), 0.0, 1.0)
         rounded_bar(s, gtk.Rect { x: w - thick - 2.0, y: top, w: thick, h: len }, ink)
     }
-    if k.cw > w && w > 0.0 {
-        let len = (w * w / k.cw).max(24.0)
-        let left = (w - len) * within(k.x / (k.cw - w), 0.0, 1.0)
+    if cw > w && w > 0.0 {
+        let len = (w * w / cw).max(24.0)
+        let left = (w - len) * within(k.x / (cw - w), 0.0, 1.0)
         rounded_bar(s, gtk.Rect { x: left, y: h - thick - 2.0, w: len, h: thick }, ink)
     }
 }
