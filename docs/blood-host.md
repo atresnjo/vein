@@ -1,10 +1,20 @@
 # The host in Blood
 
 The host is the native half of Vein. It is written in Blood, which calls AppKit and UIKit itself, through the Objective-C
-runtime. There is no Objective-C, C or Swift in the repository. This guide is for whoever changes the host or adds to it.
+runtime. There is no Objective-C or C in the repository, and Swift only where Apple offers something to Swift alone:
+`host/ios/system/use/alarms.swift` for an app that names `alarms` in `USES` ([Alarms](alarms.md)), and
+`host/shared/native/use/swift.swift` for an app that brings Swift of its own ([App extensions and Swift files](extensions.md)). `swift_object`
+in `bin/vein` compiles both, and no other app needs Swift or is linked with any.
+This guide is for whoever changes the host or adds to it.
 
-**Blood 0.0.19** is needed, the version `bin/vein` is pinned to: `blood -V`, `bin/vein doctor`. Another version may refuse
-this code or lay it out differently. Install that one rather than changing the pin.
+**Blood 0.0.23** is needed, the version `bin/vein` is pinned to: `bin/vein doctor`. Another version may refuse
+this code or lay it out differently. Install that one rather than changing the pin: `blood toolchain install 0.0.23` puts it beside
+others in `~/.blood/toolchains`, and `bin/vein` takes it from there, whichever is the default. `VEIN_BLOOD` names another folder that has it.
+
+Blood up to 0.0.22 waits for other threads with `__ulock_wait` and `__ulock_wake`, which are private to Apple: do not put an app
+built with one in the App Store. Since 0.0.23 it calls `os_sync_wait_on_address`, which is public, and in iOS from 17.4 on.
+That is why apps need iOS 17.4. After a change of the version, look with
+`nm -u build/gallery-device/Gallery.app/gallery` for names that no header of Apple's has.
 
 [What has not been tried](#what-has-not-been-tried) is listed at the end. Read it before you rely on something.
 
@@ -25,7 +35,7 @@ frameworks in a way that a static library cannot carry. Some of its ideas are in
 `host/` is **one** package. A static library only has the `@export`s of its root package, so no part of the host can
 be a package of its own. `bin/vein` puts `host/shared`, the system's folder and the parts named in `USES` together in
 `build/host-mac/blood…/` and writes `host/load.blood` there. There is no list to edit: a `.blood` file in `host/` is built
-because it is there.
+because it is there. An app has only the [parts](#parts) of it that it uses.
 
 ## Commands
 
@@ -51,10 +61,10 @@ because it is there.
    const SEARCH: objc.Kind<State> = objc.kind("VeinSearch")
    ```
 
-3. **Write `load`**, which makes the class and registers it:
+3. **Write `part`**, which makes the class and registers it. A component is a [part](#parts): only an app that uses it has it.
 
    ```blood
-   pub fn load() needs { host.mac.All, std.Unsafe } {
+   pub fn part() needs { host.mac.All, std.Unsafe } {
        let c = SEARCH.begin(c"VeinSearch", mac.NSSearchField())
        objc.adopt(c, c"VeinNative")
        objc.Add.or(c, c"initWithFrame:", { me, _, move r => made(me, r) })
@@ -67,7 +77,7 @@ because it is there.
    ```
 
    In this order: `begin`, `adopt`, the methods, `done`. `adopt` comes before the methods, which take their types from the
-   protocols. `objc.meta(c)` takes class methods. A file without a class has a `load` with only registrations.
+   protocols. `objc.meta(c)` takes class methods. A file without a class has a `part` with only registrations.
 4. **Write each method as a function** and call it from the closure, which captures nothing.
 5. `bin/vein host`, then both builds, then use the component in the Gallery.
 
@@ -81,14 +91,36 @@ An app begins at `main_c` in `host/mac/main.blood` or `host/ios/main.blood`; Blo
 at `vein_main`. Its first lines are `host.shared.loop.set_own()` and `host.shared.plug.start()`. In another app (`vein library`) `main_c` never runs: the first use
 of one of the framework's functions (`host/mac/guest.blood`, `host/ios/guest.blood`) starts the host, and `host.shared.loop.guest()` is true.
 
-`start` runs `vein_host_load`, which `bin/vein` writes into `host/load.blood`: `objc.start()` and then every `pub fn load()` of the host, `host/shared` first, then
-the system's folder, each in the order of the paths. `load` must have that exact line: `pub fn load() needs { … } {`, at the start of a line, once per file,
-and `namespace` must be at the start of a line too.
+`start` runs `vein_host_load`, which `bin/vein` writes into `host/load.blood`: `objc.start()` and then every `pub fn load()` of the host and the `pub fn part()`
+of each part the app needs, `base.blood` of the system first, then `host/shared`, then the rest of the system's folder, each in the order of the paths. `load` and
+`part` must have that exact line: `pub fn load() needs { … } {`, at the start of a line, once per file, and `namespace` must be at the start of a line too.
 
 - A class whose superclass is made in a file that comes later calls that file's `load` first. That `load`
   then runs twice and has to begin with `if !objc.first("host.mac.box") { return }`.
 - Do not send messages to views in `load`. There is no application object yet.
 - To add a method to a class of another file, `objc.cls(c"VeinMac")` finds it. Prefer a function that the other file calls.
+
+### Parts
+
+A file with `part()` in the place of `load()` is a part: an app has it only when it uses it. Natives, services, sources and the
+files that serve only them are parts: everything in `native/`, `system/`, `mobile/`, `media/` and `desktop/`, `code`, `term`, `rich`,
+`plot`, `image`, `svg` and some more. What every app needs keeps its `load`.
+
+The build finds what an app needs by itself; nobody keeps a list (tools/parts.pl):
+
+1. It links the app's Blood alone, which leaves out all of it that cannot run, and reads the texts that are left.
+2. A part is in when the app has a name it registers with `VeinOnNative`, `VeinOnCall`, `VeinOnSource`, `VeinOnState` or `VeinOnMail`. Write the name
+   as `objc.lit(c"search")` there, or in a list `for name in [c"a", c"b"]`: one the build cannot read stops it, and says where.
+3. So is every part that the code which is in names: by its namespace, by an `@export` it calls, or by the name of a class, `c"VeinSVG"`.
+   A file with `load` that names a part brings it into every app.
+4. After the link, code of a part that is not in stops the build: it would run before that part's `part()`.
+
+`build/APP-SYSTEM/parts.why` says why each part is in. A development build has them all, as new code may use any.
+
+When every app needs to reach a part, the part gives the core a block once it is in, and the core calls it, which does nothing
+while it is nil: `host.ios.overlay.PAGES_KEYBOARD`, which host/ios/native/nav.blood sets, and `host.shared.text.PICTURE`, which
+the image part sets. A facet that a part registers has to be one that only its own natives get; a facet that any view may
+have belongs in a file with `load`. A name that an app builds at run time, such as `"allow." + what`, is not found: write names whole.
 
 A build with `--dev` has the section `__DATA,__vein_dev`. `host.shared.dev.on()` looks for it, and only then may `host/shared/dev.blood` put new code in the app's place.
 
@@ -313,7 +345,7 @@ Add the line **at its place in the alphabet** and with the name this rule gives.
 - An argument `T *` is `mut x: T` when C writes one, `@ptr mut x: [T]` when it writes several, `@ptr x: Option<[T]>` when it only reads (`const T *`).
 - Arguments: an enum of type `NS_ENUM` is `i64`, `NS_OPTIONS` is `u64`, a struct has `move`, `NSError **` is `mut error: Option<objc.Id>`.
 - `objc.Id` alone, not `Option`, only stands in `@objc_class` and for `cls`. An answer declared as `objc.Id` ends the app when it is nil.
-- **Newer than macOS 15 or iOS 17**: no declaration of the class or symbol, or the app no longer starts on the older system. `objc.cls(c"NSGlassEffectView")` behind `objc.since(26, 0)`.
+- **Newer than macOS 15 or iOS 17.4**: no declaration of the class or symbol, or the app no longer starts on the older system. `objc.cls(c"NSGlassEffectView")` behind `objc.since(26, 0)`.
   Messages are harmless. A string constant that is newer has to be written out as text.
 - Functions with `...` need a line for the types you use: `fn open(path: std.ffi.CStr, how: i32, ...mode: i32) -> i32 = "open";`.
 - An app links the frameworks listed as `frames` in `bin/vein`. A new framework goes there, unless only a part in `use/` needs it.

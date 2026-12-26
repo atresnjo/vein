@@ -169,6 +169,23 @@ fn measure(text: u64, length: u64, size: f32, weight: u32, mono: bool, max_w: f3
     let h = std.f64.ceil(r.h)
     packed((std.f64.ceil(r.w) + 1.0).min(max_w.to_f64()), if lines > 1 { h.min(line * lines.to_f64()) } else { h })
 }
+/// The width of a character in a font. For 0 the height of one line that may wrap: the system's fonts have all of these
+/// characters, and so one height; another may leave some to a third font.
+@export("vein_host_char") pub fn char_c(size: f32, weight: u32, mono: u32, c: u32) -> f32 {
+    provide { std.Unsafe } { provide { host.side.All } { char(size, weight, mono != 0, c) } }
+}
+fn char(size: f32, weight: u32, mono: bool, c: u32) -> f32 needs { host.side.All, std.Unsafe } {
+    if c == 0 {
+        if !mono && apple.Foundation.length(kept().own.get()) > 0 { return 0.0 }
+        // Nothing to say is set as a space.
+        return std.f32.from_bits((measure(0, 0, size, weight, mono, 1000.0, 0) & 0xFFFF_FFFF).to_u32())
+    }
+    let (chars, glyphs, wide): ([u16; 1], [u16; 1], [objc.Size; 1]) = ([c.to_u16()], [0], [objc.Size { w: 0.0, h: 0.0 }])
+    let f = font(size, weight, mono)
+    if !apple.CoreText.CTFontGetGlyphsForCharacters(f, .Some(chars[..]), mut glyphs[..], 1) { return 1000.0 }
+    let _ = apple.CoreText.CTFontGetAdvancesForGlyphs(f, 0, .Some(glyphs[..]), mut wide[..], 1)
+    wide[0].w.to_f32()
+}
 const LINE_FRAGMENT_ORIGIN: i64 = 1
 const FONT_LEADING: i64 = 2
 
@@ -307,6 +324,7 @@ fn feature(all: Option<objc.Id>, on: bool, kind: i32, selector: u32) needs { hos
         let k = kept()
         KEPT.edit({ mut s => s.own = objc.strong(host.shared.plug.string(family, length.to_u32())) })
         apple.Foundation.remove_all_objects(k.fonts.get())
+        host.shared.late.forget()
     } }
 }
 
@@ -335,7 +353,7 @@ const T_RISE: u32 = 256
 const T_PICTURE: u32 = 512
 const T_UNDER: u32 = 1024
 const T_VIEW: u32 = 2048
-const ON_ATTACHED: u32 = 6301
+pub const ON_ATTACHED: u32 = 6301
 const ON_CUT: u32 = 2700
 const ON_LINK: u32 = 11
 const STYLE_SIZE: u64 = 76
@@ -604,77 +622,24 @@ fn lettered(s: Option<objc.Id>, how: u32) -> Option<objc.Id> needs { host.side.A
     if how == 1 { apple.Foundation.localized_uppercase_string(s) } else if how == 2 { apple.Foundation.localized_lowercase_string(s) } else { apple.Foundation.localized_capitalized_string(s) }
 }
 
-/// What pictures among words keep: loaded ones, the texts waiting for one, and when one failed.
-@derive(Copy) struct Pictures { kept: objc.Strong, waiting: objc.Strong, failed: objc.Strong, pictured: objc.Strong }
-const PICTURES: objc.Fixed<Pictures> = objc.fixed("shared.text.pictures")
-fn pictures() -> Pictures needs { host.side.All, std.Unsafe } {
-    if PICTURES.get().kept.get() is .None {
-        let cache = objc.make(apple.NSCache())
-        apple.Foundation.set_count_limit(cache, 512)
-        PICTURES.set(Pictures { kept: objc.strong(cache), waiting: objc.strong(dict()), failed: objc.strong(dict()), pictured: objc.strong(objc.make(apple.NSMutableIndexSet())) })
-        // The texts with pictures of the web are told when those have to be loaded again.
-        let center = apple.Foundation.default_center(apple.NSNotificationCenter())
-        let _ = apple.Foundation.add_observer_for_name_object_queue_using_block(center, objc.lit(c"VeinImagesAgain"), .None, .None, objc.many(objc.Many.vo({ _ => again_pictured() })))
-    }
-    PICTURES.get()
-}
-fn again_pictured() needs { host.side.All, std.Unsafe } {
-    let slots = objc.hold(pictures().pictured.get())
-    PICTURES.edit({ mut p => p.pictured = objc.strong(objc.make(apple.NSMutableIndexSet())) })
-    tell_attached(slots)
-}
-fn tell_attached(slots: Option<objc.Id>) needs { host.side.All, std.Unsafe } {
-    apple.Foundation.enumerate_indexes_using_block(slots, objc.many(objc.Many.vuc({ slot, _ => host.shared.plug.emit(slot.to_u32(), ON_ATTACHED, 0.0, .None) })))
-}
+/// What draws a picture among words, once the image part is in (host/shared/image.blood): it gets the slot of the text and
+/// the run's picture, and `lettering()` says how large the letters around it are. Without it the picture's room stays empty.
+pub const PICTURE: objc.Fixed<objc.Strong> = objc.fixed("shared.text.picture")
+/// The size of the letters of a run with a picture, in points, and the scale of the text.
+@derive(Copy) pub struct Lettering { pub size: f64, pub scale: f32 }
+const LETTERING: objc.Fixed<Lettering> = objc.fixed("shared.text.lettering")
+pub fn lettering() -> Lettering needs { host.side.All, std.Unsafe } { LETTERING.get() }
 
-/// A run's picture: as large as it asks, its shape once it has loaded, centered on the letters. The text it is in
-/// hears when it loads.
 fn attachment(mut r: host.Reader, t: host.Text, scale: f32) -> Option<objc.Id> needs { host.side.All, std.Unsafe } {
-    let src = host.Own.read_x(objc.cls(c"VeinImageSrc"), mut r)
-    let w = host.shared.plug.float(mut r)
-    let h = host.shared.plug.float(mut r)
+    let picture = r
+    // What `put_src` of vein/image.blood wrote: the kind, the text or bytes and the key, then the width, the height and whether it loaded.
     let _ = host.shared.plug.int(mut r)
-    let a = objc.make(objc.cls(c"NSTextAttachment"))
-    let size = points(t.size) * scale.to_f64()
-    let high = if h > 0.0 { (h * scale).to_f64() } else { size }
-    let wide = if w > 0.0 { (w * scale).to_f64() } else { high }
-    let screen = host.side.text.screen()
-    let want = host.Want { px: host.C.VeinImageBucket(objc.Size { w: wide, h: high }, screen), fit: 1, blur: 0.0, page: 0, frames: false, screen }
-    // Kept here once it loaded, so that one the image cache has no room for is not loaded again and again. Texts that
-    // want it meanwhile wait for the same load, and one that failed is asked for again after a while.
-    let p = pictures()
-    if host.Own.kind_with(src) == 1 && t.slot != 0 { apple.Foundation.add_index(p.pictured.get(), t.slot.to_u64()) }
-    let k = objc.ns("${objc.words(host.Own.ident_with(src, screen))}:${want.px.w}:${want.px.h}")
-    let got = host.C.VeinImageCached(src, want)
-    if apple.Foundation.count(host.Own.frames(got)) == 0 { got = apple.Foundation.object_for_key(p.kept.get(), k) }
-    let waiting = apple.Foundation.object_for_key(p.waiting.get(), k)
-    if apple.Foundation.count(host.Own.frames(got)) > 0 {
-        let px = host.Own.pixels(got)
-        if w <= 0.0 && px.h > 0.0 { wide = high * px.w / px.h }
-        apple.Kit.set_image(a, host.side.text.picture(apple.Foundation.object_at_index(host.Own.frames(got), 0), wide, high, screen))
-    } else if t.slot != 0 && !(waiting is .None) {
-        apple.Foundation.add_index(waiting, t.slot.to_u64())
-    } else if t.slot != 0 && !failed_lately(p.failed.get(), k) {
-        apple.Foundation.set_object_for_key(p.waiting.get(), apple.Foundation.index_set_with_index(apple.NSMutableIndexSet(), t.slot.to_u64()), k)
-        let kk = objc.strong(k)
-        let _ = host.C.VeinImageLoad(src, want, true, objc.many(objc.Many.voo({ pic, _ => loaded(kk, pic) })))
-    }
-    apple.Kit.set_bounds(a, objc.Rect { x: 0.0, y: std.f64.round((size * 0.7 - high) / 2.0), w: wide, h: high })
-    a
-}
-fn failed_lately(failed: Option<objc.Id>, k: Option<objc.Id>) -> bool needs { host.side.All } {
-    let when = apple.Foundation.object_for_key(failed, k)
-    !(when is .None) && -apple.Foundation.time_interval_since_now(when) < 30.0
-}
-fn loaded(k: objc.Strong, pic: Option<objc.Id>) needs { host.side.All, std.Unsafe } {
-    let p = pictures()
-    let slots = objc.hold(apple.Foundation.object_for_key(p.waiting.get(), k.get()))
-    apple.Foundation.remove_object_for_key(p.waiting.get(), k.get())
-    let has = apple.Foundation.count(host.Own.frames(pic)) > 0
-    if has { apple.Foundation.remove_object_for_key(p.failed.get(), k.get()) } else { apple.Foundation.set_object_for_key(p.failed.get(), apple.Foundation.date(apple.NSDate()), k.get()) }
-    if !has { return }
-    apple.Foundation.set_object_for_key(p.kept.get(), pic, k.get())
-    tell_attached(slots)
+    let _ = host.shared.plug.run(mut r)
+    for _ in 0..5 { let _ = host.shared.plug.int(mut r) }
+    let draw = PICTURE.get().get()
+    if draw is .None { return .None }
+    LETTERING.set(Lettering { size: points(t.size) * scale.to_f64(), scale })
+    host.Call.okd(objc.code(draw), draw, t.slot, picture)
 }
 
 /// `VeinInline`: leaves the room of a view among the words. `copied` is the words it stands for.
@@ -1653,7 +1618,7 @@ fn measured(t: host.Text, how: u64, how_length: u64) -> Option<objc.Id> needs { 
         let t = plain_text(text, length, runs, runs_length, size, weight, mono, 0, lines)
         if how_length == 0 && runs_length > 0 { // plain text with bolder spans, which `VeinAttributed` sets
             let a = attributed_plain(t)
-            let r = apple.Kit.bounding_rect_with_size_options_attributes_context(a, objc.Size { w: max_w.to_f64(), h: 1000000.0 }, LINE_FRAGMENT_ORIGIN | FONT_LEADING, .None, .None)
+            let r = apple.Kit.bounding_rect_with_size_options_context(a, objc.Size { w: max_w.to_f64(), h: 1000000.0 }, LINE_FRAGMENT_ORIGIN | FONT_LEADING, .None)
             let f = font(size, weight, mono != 0)
             let h = std.f64.ceil(r.h)
             let line = std.f64.ceil(apple.Kit.ascender(f) - apple.Kit.descender(f) + apple.Kit.leading(f))

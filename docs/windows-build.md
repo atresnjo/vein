@@ -59,7 +59,7 @@ Gallery/
 - **The host**: every `.blood` file in `host/win` and one folder below; for apps that name them in `USES` also
   `host/win/*/use/NAME.blood` and `NAME_….blood`. Each registers itself in its `load`. `host/win/core/crash.cpp` is the one file in C++.
 - **What the host has to have**: `wWinMain`, and what Blood calls: `vein_host_measure`, `vein_host_measure_words`,
-  `vein_host_measure_base`, `vein_host_measure_native`, `vein_host_stand`, `vein_host_place` and `vein_host_font`, as in
+  `vein_host_measure_base`, `vein_host_measure_native`, `vein_host_char`, `vein_host_stand`, `vein_host_place` and `vein_host_font`, as in
   `host/shared/text.blood` and `plug.blood`. They are in `host/win/text/text.blood` and `host/win/core/loop.blood`.
 - **In the `.exe`**: icon 1 (from `icon.png`, 16 to 256 pixels), version information, and a manifest: sharp on every screen
   (`PerMonitorV2`), UTF-8 for the `A` calls and the C library, paths longer than 260 characters, common controls 6. The manifest is
@@ -104,7 +104,7 @@ extern service Disk {
 
 ## How Blood gets there
 
-Blood 0.0.19 knows Windows as a target, with its own code for memory, threads, files, processes and sockets, and needs no
+Blood 0.0.23 knows Windows as a target, with its own code for memory, threads, files, processes and sockets, and needs no
 change. It does not write a static library for it, so `bin/vein` has it write LLVM code instead (`--emit cdylib
 --emit-ir`), compiles that with the flags Blood names, and links it with the host. Compiled pieces are kept by their
 content, so only what changed is compiled again.

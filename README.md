@@ -19,7 +19,8 @@ What is alike:
 What differs:
 
 - An app is pure Blood, compiled to machine code. No JavaScript engine runs it, and there is no bridge to one.
-- The host, the part that talks to UIKit and AppKit, is Blood too. There is no Objective-C or Swift in it.
+- The host, the part that talks to UIKit and AppKit, is Blood too. There is no Objective-C in it, and Swift only in two
+  small files, which are built only for an app with [alarms](docs/alarms.md) or with [Swift of its own](docs/extensions.md).
 - It runs on iPhone, Mac and Windows 11. Apps build for Android too, and the Gallery has run on the Android emulator
   (Android 15 and 9), not yet on a phone; see [Vein on Android](docs/android.md). The [Windows part](docs/windows.md) is
   new: it has run in a virtual machine, and on no real PC yet. There Vein draws the controls itself, after those of
@@ -32,16 +33,18 @@ Vein is a project of its own, not connected with React Native.
 ## What you need
 
 - A Mac with Apple silicon
-- [Blood](https://blood-lang.org) 0.0.19
+- [Blood](https://blood-lang.org) 0.0.23. With another version installed, `blood toolchain install 0.0.23` puts it beside
+  that one, and `bin/vein` finds it there
 - Xcode, for its compiler tools, its simulator and signing
 
-Apps run on macOS 15 and iOS 17 or later, and on Windows 11. Apps for Windows are built on the Mac too, with a few more
+Apps run on macOS 15 and iOS 17.4 or later, and on Windows 11. Apps for Windows are built on the Mac too, with a few more
 [tools](docs/windows-build.md). `bin/vein doctor` checks the tools.
 
 ## Make an app and run it
 
 ```sh
 git clone https://github.com/atresnjo/vein.git && cd vein
+blood pkg fetch                 # once in a fresh clone, before the first build
 bin/vein new hello              # makes apps/hello
 bin/vein dev hello              # runs it on the Mac and shows every save
 bin/vein run hello              # builds and opens it on the Mac
@@ -51,7 +54,7 @@ bin/vein build hello            # only builds, and prints where the app is
 bin/vein build hello --windows  # a folder with an .exe, for ARM64; with --x64 for Intel and AMD
 ```
 
-For an iPhone, put your Apple team in `apps/hello/vein.conf`, as `TEAM=<your team id>`. The certificate and the provisioning
+For an iPhone, put your Apple team in `apps/hello/vein.conf` or `local.conf`, as `TEAM=<your team id>`. The certificate and the provisioning
 profile have to be on this Mac.
 
 `bin/vein help` lists the other commands, such as `package` for a disk image and `library` for a framework.
@@ -97,22 +100,34 @@ pub fn on(mut s: State, move msg: Msg, mut _c: vein.Cmds<Msg>) {
 
 ## Settings of an app
 
-`vein.conf` in the app's folder has its name, ID, version and window size. Two more are for what the system guards:
+`vein.conf` in the app's folder has its name, ID, version and window size. Three more are for what the system guards:
 
 - `USES` names the parts the app needs: `video`, `web`, `map`, `camera`, `microphone`, `photos`, `location`, `speech`,
-  `push`, `motion`.
+  `push`, `time-sensitive`, `motion`, `alarms`.
 - `PLIST` is XML for `Info.plist`, such as the text the system shows when it asks for the camera. Windows takes the types of
   files the app opens from its `CFBundleDocumentTypes`.
 
-`apps/gallery/vein.conf` uses both.
+- `GROUP=yes` lets the app and its extensions share settings and files.
+
+`apps/gallery/vein.conf` uses the first two, `apps/tally/vein.conf` the third. What only concerns you, such as your team at Apple, goes
+into `local.conf` beside it, which git leaves out.
+
+Widgets, share extensions and other parts of an iPhone app are folders in the app's `extensions/`, and what Apple offers to Swift alone
+can be a few Swift files in its `swift/`: [App extensions and Swift files](docs/extensions.md).
+
+On the Mac and iOS the build warns of a part for `USES` that the app seems to use but does not name. Of the other parts of the
+host, such as controls of the system, editors and services, an app has those its code uses, by itself.
 
 ## Tests and checks
 
-`bin/vein test` runs the tests without a window, in a few seconds. `bin/vein check` (about a minute) builds the Gallery for
+`bin/vein test` runs the tests without a window, in a few seconds. Among them can be tests of an app's interface: a
+`vein.Probe` starts the app in a plain test, taps, types, scrolls and lets time pass, and checks what it shows, as
+[Tests of the interface](docs/ui-tests.md) tells. `bin/vein check` (about a minute) builds the Gallery for
 development and drives it off the screen: it opens every page of `apps/gallery/checks`, looks for the texts that line
 names in the accessibility tree, and does the steps below it, such as Shift and the arrows by emoji in the code editor, a
 drag with a tick, jumps to a list's ends, sheets, menus and links. It also has the running app check every method the host
-adds against the types Apple declares, and every message with fixed types against the methods of that name. It fails on a
+adds against the types Apple declares, every message with fixed types against the methods of that name, and in the
+simulator each view that is used again for another node with a new one. It fails on a
 crash, a hang, a missing text or a check that does not fit, and names the page and step. `bin/vein check --ios` does the
 same in the booted simulator (or `VEIN_SIM`), also right to left and with Reduce Motion, before a release; while it runs,
 the simulator's apps tell assistive technology of their native controls, as they do once something asks. A new page needs
@@ -134,9 +149,12 @@ one line in `apps/gallery/checks`: its name, `:`, and texts it shows, between `|
 
 ## More
 
+- [App extensions and Swift files](docs/extensions.md)
+- [Tests of the interface](docs/ui-tests.md)
 - [An app in another app](docs/embedding.md)
 - [Texts in several languages](docs/translations.md)
 - [Views from right to left](docs/direction.md)
+- [Notifications](docs/notifications.md)
 - [How the host works](docs/blood-host.md)
 - [Vein on Android](docs/android.md): the plan, and what is built so far
 - [Changing Vein](docs/contributing.md)

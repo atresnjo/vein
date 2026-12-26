@@ -61,13 +61,14 @@ stops two components from taking the same one, so search `vein/`, `base/`, `nati
 
 ## Traps of the compiler
 
-Seen with Blood 0.0.19:
+Seen with Blood 0.0.23:
 
 - A `view str` field of a struct cannot have a literal as its default (`= ""`). Give it a function, as `base.no_words()`.
 - In a function with type parameters, as most components are, `blood check` misses that one, and even a build only finds it
   once something uses the function. So use every new component in the Gallery, and build that.
 - Functions that take a block are `@inline`. Such a function cannot hand its block on as it is: write `inner({ k => f(k) })`,
   not `inner(f)`.
+- The name in `if x is .Some(it)` is a copy that cannot be changed: `let mine = it` first.
 
 `blood guide` tells about the language, and `blood check base` checks one package.
 
@@ -78,7 +79,8 @@ bin/vein host                   # checks the host for every system and runs its 
 bin/vein build gallery          # finds what a check does not, such as a missing symbol
 bin/vein build gallery --ios
 bin/vein build gallery --windows   # after a change to host/win, also with --x64
-bin/vein test                   # logic without a window; tests are in *_tests.blood beside the code
+bin/vein test                   # logic without a window; tests are in *_tests.blood beside the code, and
+                                # vein.Probe tests an interface there (docs/ui-tests.md)
 bin/vein check                  # the Gallery off the screen, page by page; --ios for the simulator
 ```
 

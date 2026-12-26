@@ -13,7 +13,7 @@ side. Blood Native and the React Native versions are another project: the steps 
   Pro simulator with iOS 27.2 on an M4 Mac, on 24 December 2026. Those numbers are from another machine and are not
   comparable with numbers from this app on another Mac or phone.
 
-This app: Vein from this repository (branch `bench-compare`), Blood 0.0.19, the version `bin/vein` is pinned to.
+This app: Vein from this repository (branch `bench-compare`), Blood 0.0.23, the version `bin/vein` is pinned to.
 
 ## The scenes
 
@@ -34,7 +34,7 @@ create, replace all, change every 10th, select, swap two, remove one, add 1,000,
 
 ## Build and run Vein's side
 
-Needs a Mac with Apple silicon, Xcode and Blood 0.0.19 (`bin/vein doctor`).
+Needs a Mac with Apple silicon, Xcode and Blood 0.0.23 (`bin/vein doctor`).
 
 ```sh
 git clone -b bench-compare https://github.com/atresnjo/vein.git && cd vein
@@ -93,6 +93,8 @@ The lines have the form of Blood Native's `results/*.jsonl`, with `"subject":"ve
   `fresh / seconds` is the frame rate. `main` and `process` are the seconds of processor time of the main thread and of
   all threads. Vein's have two more: `worst`, the milliseconds of the longest frame, from the refresh until the run loop
   was done with it, and `missed`, how many refreshes came late or not at all, counted at 60 a second.
+- `main`, of a timed update: how many milliseconds of it the main thread computed. `echo`: when the first event came that
+  the update caused itself, such as a scroll; 0 for none.
 - `cycles` and `instructions`, in both: how many millions of each the app's threads took, as the processor counts them
   (`proc_pid_rusage`), over the update or the whole flood; 0 where the system does not count them. Two updates that did
   the same work have the same `instructions`. When one of them took longer with the same `cycles`, the processor ran
