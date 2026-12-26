@@ -125,26 +125,36 @@ final class VeinFieldKeys {
         slots.put(v, slot);
         VeinNavBack.update(); // a node that takes Escape takes the back gesture too, when nothing else does
     }
-    /** The node in sight that takes Escape, the innermost; null for none. Android's back is its Escape, last of all. */
+    /** The node in sight that takes Escape; null for none. Android's back is its Escape, last of all: as a key, from the
+     *  view with the focus outwards, and with no focus there the outermost, so that a node deep in a page that only
+     *  hears the key does not keep the back gesture from going back. */
     static View escaper() {
+        View focus = Vein.activity == null ? null : Vein.activity.getCurrentFocus();
+        for (View v = focus; v != null; v = up(v)) if (takesEscape(v)) return v;
         View best = null;
-        int deepest = -1;
-        for (java.util.Map.Entry<View, HashMap<String, String>> e : downs.entrySet()) {
-            View v = e.getKey();
-            if (v == null || !e.getValue().containsKey("esc") || v.getWindowToken() == null || !v.isShown()) continue;
+        int least = Integer.MAX_VALUE;
+        for (View v : downs.keySet()) {
+            if (!takesEscape(v)) continue;
             int d = 0;
-            for (android.view.ViewParent p = v.getParent(); p != null; p = p.getParent()) d++;
-            if (d > deepest) { deepest = d; best = v; }
+            for (ViewParent p = v.getParent(); p != null; p = p.getParent()) d++;
+            if (d < least) { least = d; best = v; }
         }
         return best;
     }
-    /** Escape for `v`, as a key would give it, and let go. */
+    private static boolean takesEscape(View v) {
+        HashMap<String, String> m = v == null ? null : downs.get(v);
+        return m != null && m.containsKey("esc") && v.getWindowToken() != null && v.isShown();
+    }
+    /** Escape for `v`, as a key would give it, and let go. The focus goes from what it was in, so that the next back
+     *  goes further. */
     static void escape(View v) {
         HashMap<String, String> m = downs.get(v);
         if (m == null || !m.containsKey("esc")) return;
         emit(v, ON_KEY, m.get("esc"));
         HashMap<String, String> u = ups.get(v);
         if (u != null && u.containsKey("esc")) emit(v, ON_KEY_UP, u.get("esc"));
+        View focus = Vein.activity == null ? null : Vein.activity.getCurrentFocus();
+        if (focus != null && VeinGesture.within(focus, v)) blur();
     }
     /** `ctrl+alt+shift+cmd+key`, whatever order and words it was written in. */
     static String canonical(String chord) {
