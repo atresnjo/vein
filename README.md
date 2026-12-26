@@ -106,7 +106,8 @@ pub fn on(mut s: State, move msg: Msg, mut _c: vein.Cmds<Msg>) {
 development and drives it off the screen: it opens every page of `apps/gallery/checks`, looks for the texts that line
 names in the accessibility tree, and does the steps below it, such as Shift and the arrows by emoji in the code editor, a
 drag with a tick, jumps to a list's ends, sheets, menus and links. It also has the running app check every method the host
-adds against the types Apple declares, and every message with fixed types against the methods of that name. It fails on a
+adds against the types Apple declares, every message with fixed types against the methods of that name, and in the
+simulator each view that is used again for another node with a new one. It fails on a
 crash, a hang, a missing text or a check that does not fit, and names the page and step. `bin/vein check --ios` does the
 same in the booted simulator (or `VEIN_SIM`), also right to left and with Reduce Motion, before a release; while it runs,
 the simulator's apps tell assistive technology of their native controls, as they do once something asks. A new page needs
