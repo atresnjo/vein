@@ -227,6 +227,32 @@ The text part (`host/linux/text/`) answers for text nodes, fields and areas, and
 - Fields and areas are GTK widgets and speak through GTK's own accessibility.
 - A code editor's view has the data `vein-edits`; `code_value(slot)` gives its text.
 
+## Names and roles for assistive technology
+
+A screen reader gets the tree over AT-SPI, from GTK. `host/linux/access/` keeps it: from the nodes and their facets (2, 180 to 188) it
+works out which are elements, by the rules of `host/win/access/said.blood` and `roles.blood`, and answers GTK's own questions for
+the parent, the first child, the next one and the place of a widget. Nothing is worked out before somebody listens.
+
+| What a part has | What it does |
+|---|---|
+| a view (`VeinView`) whose app says what it is | nothing: roles, names, values, states and actions come with the facets |
+| a view that draws what only it knows, a level or a chart | `access.tree.tells(slot, Hooks.slot(…))`; asked, it answers `access.tree.tell(About { role, name, value, … })`. `access.tree.changed()` when that is another now |
+| a widget of GTK's inside a node's view | `access.shape.face(slot, widget)`: that widget is the node's element, and gets the names and states of the node |
+| such a widget that has no role in GTK, or the wrong one | `access.shape.made_as(widget, role)` right after it is made; GTK keeps a role once it is asked for |
+| something that happened and shows nowhere | the app's service `announce`; from the host, `access.live.say(words, soon)` |
+
+- Do not call `gtk_accessible_update_*` for a node's view or its face: `access/put.blood` tells GTK, and only what changed.
+- `bin/vein script` with `ax FILE` writes the tree as a screen reader gets it. Look at it once a part is done.
+- Overlays need nothing: they are read after the window's own nodes, and under one that is modal it is all there is.
+
+GTK 4.14 does not tell assistive technology these, so Vein cannot on Linux:
+
+- Tables as tables: there is no `Table` interface. Rows and cells are there, each with its place (`rowindextext`, `colindextext`).
+- The level of a heading or of a tree's row, and which of how many an element is.
+- A value that is words for what is no slider, progress or the like: it is the first part of the description.
+- The name of a button for another action than the press as the app gives it: the action is there, with a full stop after its name.
+- Setting the caret, selecting or scrolling to a place in a text, and moving the focus, by assistive technology.
+
 ## Where the others stand
 
 | Part | Folder | Begins with |
@@ -234,6 +260,7 @@ The text part (`host/linux/text/`) answers for text nodes, fields and areas, and
 | Build | `tools/linux/`, `bin/vein`, docs/linux-build.md | `--linux` for `build`, `run`, `package`, `test`, `check`; the container with a virtual display |
 | Text | `host/linux/text/` | `measure.blood` with Pango; drawing text nodes with `view.on_draw`; text fields as GTK's own |
 | Drawing | `host/linux/draw/`, `host/linux/picture/` | see [Drawing](#drawing) |
+| Accessibility | `host/linux/access/` | the section above; `tree.blood` finds the elements, `shape.blood` answers GTK, `put.blood` tells it |
 | System | `host/linux/system/` | `ops.blood`, then the services by `on_call` |
 | Media | `host/linux/media/` | components by `on_native`; their libraries load at the first call |
 | Controls | `host/linux/native/` | each control GTK's own, measured by a widget of it that is never shown; what the user does is told, and the control shows the app's value again |
