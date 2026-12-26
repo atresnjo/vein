@@ -162,7 +162,8 @@ borders that are dashed or bent go by way of Cairo.
 - **State that is not `Copy`** is in a `host.win.code.kept.Kept`, one for each slot: `read`, `edit`, `drop`. Nothing in an open one may call back into it.
 - **While GTK draws, nothing is told to the app**, for that would change the tree being drawn: `g_idle_add` tells it after.
 - **What looks through** (a material, a blend, a shader that reads its background) draws what is below it once more, from the window's ground up
-  to itself: `place.below(slot, reach)`, only what comes within `reach`. It is drawn again whenever its window is; `place.looks_through` says who.
+  to itself: `place.below(slot, reach)`, only what comes within `reach`. It is drawn again when something there changed, which `place.begins`
+  finds out as the window begins to draw: so ask for a redraw by `node.redraw`, not of GTK. `place.looks_through` says who looks through.
 - **A shader** is compiled the first time it is seen, by OpenGL 3.3 or OpenGL ES 3. Without OpenGL, or with a source that does not compile, the node
   shows without it, and the log says why once. One that nobody sees, or that is paused, asks for no frames.
 - **With less motion** (`draw.frames.reduced()`) what would move fades, and loops and shaders by the clock hold still.
