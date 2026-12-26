@@ -32,10 +32,11 @@ Vein is a project of its own, not connected with React Native.
 ## What you need
 
 - A Mac with Apple silicon
-- [Blood](https://blood-lang.org) 0.0.19
+- [Blood](https://blood-lang.org) 0.0.23. With another version installed, `blood toolchain install 0.0.23` puts it beside
+  that one, and `bin/vein` finds it there
 - Xcode, for its compiler tools, its simulator and signing
 
-Apps run on macOS 15 and iOS 17 or later, and on Windows 11. Apps for Windows are built on the Mac too, with a few more
+Apps run on macOS 15 and iOS 17.4 or later, and on Windows 11. Apps for Windows are built on the Mac too, with a few more
 [tools](docs/windows-build.md). `bin/vein doctor` checks the tools.
 
 ## Make an app and run it

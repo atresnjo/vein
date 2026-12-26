@@ -13,7 +13,7 @@ side. Blood Native and the React Native versions are another project: the steps 
   Pro simulator with iOS 27.2 on an M4 Mac, on 24 December 2026. Those numbers are from another machine and are not
   comparable with numbers from this app on another Mac or phone.
 
-This app: Vein from this repository (branch `bench-compare`), Blood 0.0.19, the version `bin/vein` is pinned to.
+This app: Vein from this repository (branch `bench-compare`), Blood 0.0.23, the version `bin/vein` is pinned to.
 
 ## The scenes
 
@@ -34,7 +34,7 @@ create, replace all, change every 10th, select, swap two, remove one, add 1,000,
 
 ## Build and run Vein's side
 
-Needs a Mac with Apple silicon, Xcode and Blood 0.0.19 (`bin/vein doctor`).
+Needs a Mac with Apple silicon, Xcode and Blood 0.0.23 (`bin/vein doctor`).
 
 ```sh
 git clone -b bench-compare https://github.com/atresnjo/vein.git && cd vein

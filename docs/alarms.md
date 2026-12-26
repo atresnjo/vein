@@ -23,7 +23,7 @@ both buttons and a sound file the app ships can be given.
 
 `system.alarm_way(c.reply)`, from the answer of `get_alarm_permission` or `ask_alarms`, tells which one the app gets.
 
-| | `.Alarms`: iOS 26 and newer | `.Notices`: iOS 17 to 25, macOS |
+| | `.Alarms`: iOS 26 and newer | `.Notices`: iOS 17.4 to 25, macOS |
 |---|---|---|
 | What it is | AlarmKit, the system's alarms | scheduled notifications |
 | Silent switch, Focus | rings through both | silent with the switch; a Focus holds it back unless the app has the time sensitive entitlement |

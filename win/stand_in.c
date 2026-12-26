@@ -12,8 +12,8 @@ static void fill(uint64_t o, int n, void *code) { (*(void ***)o)[n] = code; }
 void vein_slot_0(uint64_t o, void *code) { fill(o, 0, code); }
 void vein_slot_1(uint64_t o, void *code) { fill(o, 1, code); }
 void vein_slot_2(uint64_t o, void *code) { fill(o, 2, code); }
-// As `win.at_last`.
-void vein_last(uint64_t o, void *code) { ((void **)(*(uint64_t **)o)[-2])[5] = code; }
+// As `win.at_last`. Weak, for a test may have the one of host/load.blood too.
+__attribute__((weak)) void vein_last(uint64_t o, void *code) { ((void **)(*(uint64_t **)o)[-2])[5] = code; }
 void AcquireSRWLockExclusive(uint64_t lock) { while (__atomic_exchange_n((uint64_t *)lock, 1, __ATOMIC_ACQUIRE)) {} }
 void ReleaseSRWLockExclusive(uint64_t lock) { __atomic_store_n((uint64_t *)lock, 0, __ATOMIC_RELEASE); }
 void VeinHalt(const uint8_t *text, uint64_t n) { fprintf(stderr, "%.*s\n", (int)n, text); abort(); }
