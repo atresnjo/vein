@@ -159,7 +159,8 @@ nor its notices.
 `bin/vein package gallery --linux` makes two, for one processor:
 
 - **`gallery_0.1.0_arm64.deb`** for Ubuntu, Debian and what comes of them: `sudo apt install ./gallery_0.1.0_arm64.deb`. What it needs is worked out from the
-  program; the libraries it only loads later, such as WebKitGTK, are recommended, so `apt` installs them and one can do without.
+  program; the libraries it only loads later, such as WebKitGTK, are recommended, so `apt` installs them and one can do without. GStreamer and its codecs
+  are among them only for an app with `video`, `camera` or `microphone` in `USES`, or one that plays a sound.
 - **`gallery-0.1.0-linux-arm64.tar.gz`** for all others: unpack it and run `./install`. It installs for one person, below `~/.local`, asks for no password, says what is
   missing, and `./install --remove` takes it away, also the one in `~/.local/share/gallery-app/current`. Only an app installed so [updates itself](#updates).
 

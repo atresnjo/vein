@@ -91,10 +91,16 @@ linux_needs() {
   sed -n 's/.*(NEEDED).*\[\(.*\)\]/\1/p' "$out/needed" | while read -r so; do awk -v so="$so" '$2 == so { print $3 }' tools/linux/libs; done | LC_ALL=C sort -u |
     sed "s/^libc6\$/libc6 (>= $glibc)/; s/^libgtk-4-1\$/libgtk-4-1 (>= 4.14)/" | paste -s -d , - | sed 's/,/, /g'
 }
+# Whether the app plays, records or films: by a part it names in USES, or by a sound (system/feel.blood), whose service every host has and
+# only the app's code tells of.
+linux_plays() {
+  case " $(echo $USES) " in *" video "* | *" camera "* | *" microphone "*) return ;; esac
+  LC_ALL=C grep -aq 'sound\.play\|sound\.load' "$lib"
+}
 # And those it works better with: of the libraries it loads later, and what plays media.
 linux_likes() {
-  { while read -r so; do awk -v so="$so" '$2 == so { print $3 }' tools/linux/libs; done < "$out/link/late.used"
-    ! grep -q gstreamer "$out/link/late.used" || printf 'gstreamer1.0-plugins-base\ngstreamer1.0-plugins-good\ngstreamer1.0-plugins-bad\ngstreamer1.0-libav\ngstreamer1.0-pulseaudio\n'
+  { while read -r so; do awk -v so="$so" '$2 == so { print $3 }' tools/linux/libs; done < "$out/link/late.used" | if linux_plays; then cat; else grep -v gstreamer || true; fi
+    ! linux_plays || printf 'gstreamer1.0-plugins-base\ngstreamer1.0-plugins-good\ngstreamer1.0-plugins-bad\ngstreamer1.0-libav\ngstreamer1.0-pulseaudio\n'
     case " $USES " in *" camera "*) echo gstreamer1.0-pipewire ;; esac
     case " $USES " in *" location "* | *" map "*) echo geoclue-2.0 ;; esac
     case $PLIST in *NSFaceIDUsageDescription*) echo polkitd ;; esac
