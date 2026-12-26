@@ -6,7 +6,7 @@
 linux_host_job() {
   exec 9> "$kept/turn"; perl -MFcntl=:flock -e 'open my $turn, ">&=9" or die; flock $turn, LOCK_EX' # builds of several apps make the same
   find host/linux gtk -name '*.blood' > "$kept/files.new"; put "$kept/files.new" "$kept/files" # one that is gone counts too
-  if fresh "$kept/libveinhost.a" "$kept/files" $(cat "$kept/files") host/shared/api.blood "$(command -v blood)" "$HOME/.blood/default" bin/vein tools/linux/host.sh; then return; fi
+  if fresh "$kept/libveinhost.a" "$kept/files" $(cat "$kept/files") tools/linux/shared $(cat tools/linux/shared) host/shared/api.blood "$(command -v blood)" "$HOME/.blood/default" bin/vein tools/linux/host.sh; then return; fi
   touch "$kept/began"
   linux_host "$kept" "$arch" "$USES" 9>&- || return 1
   touch -r "$kept/began" "$kept/libveinhost.a"
