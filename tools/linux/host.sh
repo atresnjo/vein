@@ -44,6 +44,7 @@ stage_linux() {
 # (gtk/rt.blood) are $1/ground.s, which the link assembles. tools/linux/vein.sh calls it, after env.sh found LLVM.
 linux_host() {
   stage_linux "$1" "$3"
+  perl tools/linux/names.pl "$1" || return 1 # two values of the process of one name would be one
   printf '\t.bss\n\t.globl vein_ground\n\t.hidden vein_ground\n\t.p2align 4\nvein_ground:\n\t.zero 64\n\t.size vein_ground, 64\n\t.section .note.GNU-stack,"",@progbits\n' > "$1/ground.s"
   (cd "$1" && blood build host --emit staticlib --target "linux-$2" --rt-prefix vein_hostrt --release --opt z -o libveinhost.new 2>&1 | grep -v '^### ') >&2
   [ -f "$1/libveinhost.new" ] || return 1
