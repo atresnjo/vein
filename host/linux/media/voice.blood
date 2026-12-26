@@ -1,0 +1,256 @@
+/// The desktop's voice: `speech.*` of system/feel.blood, over speech-dispatcher, which the screen reader speaks with too. It is asked in
+/// its own lines (SSIP) over its socket, and started when it does not run yet; nothing of it is linked.
+namespace host.linux.media.voice
+
+/// A line to send, and what for: a text to read, by its number here, or the voices to list for a request. The next is sent when it was
+/// answered.
+struct Ask { line: str, text: str = "", reading: u32 = 0, voices: u32 = 0 }
+fn Ask.same(a: Ask) -> Ask { Ask { line: a.line.clone(), text: a.text.clone(), reading: a.reading, voices: a.voices } }
+/// A text that is read or waits: how, its sentences, and the one it is at. speech-dispatcher cannot hold what it reads (its usual voice
+/// reads on to the end, and once more when let go on), so it gets one sentence after the other, and held is what is not sent.
+struct Reading { id: u32, request: u32, how: Vec<str>, parts: Vec<str>, at: u64 = 0 }
+/// `speaks`: the reading whose sentence it has, `number` is speech-dispatcher's for that. `stopped`: it was told to stop it.
+struct Line { asks: Vec<Ask> = [], waits: bool = false, readings: Vec<Reading> = [], last: u32 = 0, speaks: u32 = 0, number: u64 = 0, stopped: bool = false, held: bool = false, got: Vec<u8> = [], said: Vec<str> = [] }
+const LINE_KEY: std.hot.BoxKey<Line> = std.hot.box_key<Line>()
+impl host.win.code.kept.Content for Line { fn key() -> std.hot.BoxKey<Line> { LINE_KEY } }
+
+/// `state`: it is not there, on its way, or open. `tries`: how often it did not answer since it was started.
+@derive(Copy) struct Wire { line: host.win.code.kept.Kept<fn(Line) -> ()>, state: u32, connection: u64, tries: u32, serial: u64 }
+const WIRE: gtk.Fixed<Wire> = gtk.fixed("linux.media.voice.wire")
+const AWAY: u32 = 0
+const COMING: u32 = 1
+const OPEN: u32 = 2
+/// It is asked again five times a second for ten seconds: the first time it looks for its voices.
+const AGAIN_MS: u32 = 200
+const TRIES: u32 = 50
+const NONE_HERE: str = "this system has no voice (the package speech-dispatcher)"
+
+fn line() -> host.win.code.kept.Kept<fn(Line) -> ()> needs { host.linux.All, std.Unsafe } {
+    if WIRE.get().line.empty() { let made = host.win.code.kept.of(Line {}); WIRE.edit({ mut w => w.line = made }) }
+    WIRE.get().line
+}
+fn ask(move all: Vec<Ask>) needs { host.linux.All, std.Unsafe } {
+    line().edit({ mut l => for a in all { l.asks.push(a.same()) } })
+    if WIRE.get().state == AWAY { WIRE.edit({ mut w => w.state = COMING; w.tries = 0 }); connect() } else { next() }
+}
+
+// ---- The connection
+
+fn connect() needs { host.linux.All, std.Unsafe } {
+    let set = gtk.variable("SPEECHD_ADDRESS")
+    let path = if set.starts_with("unix_socket:") { set[12..set.len()].clone() } else { "${gtk.variable("XDG_RUNTIME_DIR")}/speech-dispatcher/speechd.sock" }
+    let client = gtk.GLib.g_socket_client_new()
+    let to = host.linux.media.lib.C.g_unix_socket_address_new(gtk.z(path))
+    gtk.GLib.g_socket_client_connect_async(client, gtk.at(to), .None, gtk.Fn.v_uuu({ client, result, _d => connected(client, result) }), 0)
+    gtk.let_go(to)
+    gtk.GLib.g_object_unref(client)
+}
+fn connected(client: u64, result: u64) needs { host.linux.All, std.Unsafe } {
+    let e = host.linux.system.kit.listening()
+    let c = gtk.GLib.g_socket_client_connect_finish(gtk.at(client), gtk.at(result), e.at)
+    let _ = e.take()
+    if !(c is .None) {
+        let serial = WIRE.edit({ mut w => w.state = OPEN; w.connection = gtk.raw(c); w.serial += 1; w.serial })
+        let who = host.linux.system.files.id().replace(":", "-").replace(" ", "-")
+        let first = [Ask { line: "SET SELF CLIENT_NAME user:$who:app" }, Ask { line: "SET SELF NOTIFICATION ALL ON" }, Ask { line: "SET SELF PRIORITY MESSAGE" }]
+        line().edit({ mut l => let rest: Vec<Ask> = []; for a in first { rest.push(a.same()) }; for a in l.asks { rest.push(a.same()) }; l.asks = rest; l.waits = false; l.got = []; l.said = [] })
+        read(serial)
+        next()
+        return
+    }
+    let tries = WIRE.edit({ mut w => w.tries += 1; w.tries })
+    if tries == 1 && !start() { over(host.linux.media.media.UNSUPPORTED, NONE_HERE); return }
+    if tries > TRIES { over(host.linux.media.media.FAILED, "the system's voice did not start"); return }
+    let _ = gtk.GLib.g_timeout_add(AGAIN_MS, gtk.Fn.i_u({ _d => connect(); 0 }), 0)
+}
+fn start() -> bool needs { host.linux.All, std.Unsafe } {
+    let (argv, pid) = (host.linux.system.kit.list(["speech-dispatcher", "--spawn"]), 0i32)
+    let good = gtk.GLib.g_spawn_async(0, argv, 0, 4 | 8 | 16, 0, 0, mut pid, 0) != 0 // looked for in PATH, and it says nothing in our name
+    host.linux.system.kit.free_list(argv)
+    good
+}
+/// The connection went, or never came: whoever waits hears so.
+fn over(status: i32, why: str) needs { host.linux.All, std.Unsafe } {
+    let c = WIRE.edit({ mut w => let c = w.connection; w.connection = 0; w.state = AWAY; w.serial += 1; c })
+    gtk.let_go(c)
+    let all: Vec<u32> = line().edit({ mut l =>
+        let all: Vec<u32> = [r.request for r in l.readings]
+        for a in l.asks { if a.voices != 0 { all.push(a.voices) } }
+        l.asks = []; l.readings = []; l.waits = false; l.speaks = 0; l.stopped = false
+        all
+    })
+    for r in all { host.linux.media.media.say(r, status, why) }
+}
+fn send(text: str) needs { host.linux.All, std.Unsafe } {
+    let b: [u8] = text
+    let n: u64 = 0
+    if host.linux.media.lib.C.g_output_stream_write_all(gtk.raw(gtk.GLib.g_io_stream_get_output_stream(gtk.at(WIRE.get().connection))), b, b.len(), mut n, 0, 0) == 0 { over(host.linux.media.media.FAILED, "the system's voice went away") }
+}
+fn read(serial: u64) needs { host.linux.All, std.Unsafe } {
+    gtk.GLib.g_input_stream_read_bytes_async(gtk.GLib.g_io_stream_get_input_stream(gtk.at(WIRE.get().connection)), 65536, 0, .None, gtk.Fn.v_uuu({ s, result, serial => came(s, result, serial) }), serial)
+}
+fn came(s: u64, result: u64, serial: u64) needs { host.linux.All, std.Unsafe } {
+    let b = gtk.GLib.g_input_stream_read_bytes_finish(gtk.at(s), gtk.at(result), 0)
+    let n = 0u64
+    let bytes: Vec<u8> = if b is .None { [] } else { let at = host.linux.picture.api.Pixbuf.g_bytes_get_data(gtk.raw(b), mut n); gtk.copied(at, n) }
+    if !(b is .None) { host.linux.draw.api.Glib.g_bytes_unref(gtk.raw(b)) }
+    if WIRE.get().serial != serial { return }
+    if bytes.is_empty() { over(host.linux.media.media.FAILED, "the system's voice went away"); return }
+    let lines = line().edit({ mut l =>
+        for b in bytes { l.got.push(b) }
+        let (all, from): (Vec<str>, u64) = ([], 0)
+        for i in 0..l.got.len() {
+            if l.got[i] != '\n' { continue }
+            all.push(std.text.from_utf8_lossy(l.got[from..if i > from && l.got[i - 1] == '\r' { i - 1 } else { i }]))
+            from = i + 1
+        }
+        l.got = [b for b in l.got[from..l.got.len()]]
+        all
+    })
+    for one in lines { heard(one); if WIRE.get().serial != serial { return } }
+    read(serial)
+}
+
+// ---- What is said on it
+
+/// Sends what is next, unless an answer is still due.
+fn next() needs { host.linux.All, std.Unsafe } {
+    if WIRE.get().state != OPEN { return }
+    let to = line().edit({ mut l => if l.waits || l.asks.is_empty() { "" } else { l.waits = true; "${l.asks[0].line}\r\n" } })
+    if !to.is_empty() { send(to) }
+}
+/// A line of an answer: its number, "-" when more follow, and its words. From 700 on it tells how the reading goes.
+fn heard(one: str) needs { host.linux.All, std.Unsafe } {
+    if one.len() < 4 { return }
+    let (code, more, words) = (number(one[0..3]), one.byte(3) == '-', one[4..one.len()].clone())
+    if more { line().edit({ mut l => l.said.push(words) }); return }
+    let said: Vec<str> = line().edit({ mut l => let was = l.said.clone(); l.said = []; was })
+    if code >= 700 {
+        let which = if said.is_empty() { 0 } else { number(said[0]) }
+        if (code == 702 || code == 703) && line().read({ l => l.speaks != 0 && l.number == which }) { ended(code == 702) }
+        return
+    }
+    if code == 230 { let text = line().read({ l => if l.asks.is_empty() { "" } else { l.asks[0].text.clone() } }); send("${dotted(text)}\r\n.\r\n"); return }
+    let a = line().edit({ mut l => l.waits = false; if l.asks.is_empty() { Ask { line: "" } } else { l.asks.remove(0) catch { _ => Ask { line: "" } } } })
+    if a.voices != 0 { if code < 300 { listed(a.voices, said) } else { host.linux.media.media.say(a.voices, host.linux.media.media.FAILED, "the system's voice said: $words") } }
+    if a.reading != 0 {
+        if code < 300 { let which = if said.is_empty() { 0 } else { number(said[0]) }; line().edit({ mut l => l.number = which }) }
+        else { host.log("speech: $words"); ended(false) }
+    }
+    next()
+}
+fn number(s: str) -> u64 { let n: u64 = 0; for i in 0..s.len() { let b = s.byte(i); if b < '0' || b > '9' { break }; n = n * 10 + (b - '0').to_u64() }; n }
+/// A line that begins with a point gets another, for one alone ends the text.
+pub fn dotted(text: str) -> str {
+    let all: Vec<str> = []
+    for one in text.replace("\r\n", "\n").replace("\r", "\n").split("\n") { all.push(if one.starts_with(".") { ".$one" } else { one.clone() }) }
+    std.text.join(all, "\r\n")
+}
+
+// ---- What is read
+
+/// Sends the sentence that is next, unless one is read or it is held.
+fn go() needs { host.linux.All, std.Unsafe } {
+    let all: Vec<Ask> = line().edit({ mut l =>
+        if l.speaks != 0 || l.held || l.readings.is_empty() { return [] }
+        let r = l.readings[0]
+        let all: Vec<Ask> = [Ask { line: h.clone() } for h in r.how]
+        all.push(Ask { line: "SPEAK", text: r.parts[r.at].clone(), reading: r.id })
+        l.speaks = r.id; l.number = 0; l.stopped = false
+        all
+    })
+    if !all.is_empty() { ask(move all) }
+}
+/// A sentence was read to its end, or not: because we stopped it, or something else of the system did.
+fn ended(whole: bool) needs { host.linux.All, std.Unsafe } {
+    let (request, status) = line().edit({ mut l =>
+        let (id, stopped) = (l.speaks, l.stopped)
+        l.speaks = 0; l.stopped = false
+        if l.readings.is_empty() || l.readings[0].id != id || (!whole && stopped) { return (0u32, 0i32) }
+        if whole { l.readings[0].at += 1 }
+        if whole && l.readings[0].at < l.readings[0].parts.len() { return (0u32, 0i32) }
+        let request = l.readings[0].request
+        l.readings.retain { r => r.id != id }
+        (request, if whole { host.linux.media.media.DONE } else { host.linux.media.media.CANCELLED })
+    })
+    if request != 0 { host.linux.media.media.say(request, status, "") }
+    go()
+}
+/// Stops the sentence that is read. It says when it has; if not within a second it is taken as said.
+fn stop() needs { host.linux.All, std.Unsafe } {
+    let id = line().edit({ mut l => if l.speaks != 0 && !l.stopped { l.stopped = true; l.speaks } else { 0 } })
+    if id == 0 { return }
+    ask([Ask { line: "CANCEL SELF" }])
+    let _ = gtk.GLib.g_timeout_add(1000, gtk.Fn.i_u({ id => if line().read({ l => l.stopped && l.speaks.to_u64() == id }) { ended(false) }; 0 }), id.to_u64())
+}
+fn hold(yes: bool) needs { host.linux.All, std.Unsafe } {
+    line().edit({ mut l => l.held = yes })
+    if yes { stop() } else { go() }
+}
+/// Its sentences: up to a new line, or a mark that ends one with a space after it, but not one after a short word, as in "Dr. No".
+pub fn sentences(text: str) -> Vec<str> {
+    let (all, from, letters): (Vec<str>, u64, u32) = ([], 0, 0)
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        let space = i + 1 >= text.len() || text.byte(i + 1) == ' ' || text.byte(i + 1) == '\t'
+        let ends = b == '\n' || ((b == '!' || b == '?' || (b == '.' && letters > 2)) && space) || (i >= 2 && wide(text.byte(i - 2), text.byte(i - 1), b))
+        letters = if b == ' ' || b == '.' || b == '\t' { 0 } else { letters + 1 }
+        if !ends { continue }
+        if !text[from..i + 1].trim().is_empty() { all.push("${text[from..i + 1].trim()}") }
+        from = i + 1
+        letters = 0
+    }
+    if from < text.len() && !text[from..text.len()].trim().is_empty() { all.push("${text[from..text.len()].trim()}") }
+    all
+}
+/// The three bytes of a Chinese or Japanese full stop, exclamation mark or question mark.
+fn wide(a: u8, b: u8, c: u8) -> bool { (a == 0xE3 && b == 0x80 && c == 0x82) || (a == 0xEF && b == 0xBC && (c == 0x81 || c == 0x9F)) }
+
+/// Its names for the voices are only its own, so ours have this before them.
+const OWN: str = "speechd:"
+fn listed(request: u32, all: Vec<str>) needs { host.linux.All, std.Unsafe } {
+    let b = std.bytes.Bytes.new()
+    for one in all {
+        let parts: Vec<str> = [p.clone() for p in one.split("\t")]
+        if parts.len() < 2 || (parts.len() > 2 && parts[2] != "none" && parts[0].contains("+")) { continue } // the same voice, disguised
+        b.push_u32_le(0)
+        host.linux.media.media.put(mut b, "$OWN${parts[0]}")
+        host.linux.media.media.put(mut b, parts[0])
+        host.linux.media.media.put(mut b, parts[1])
+    }
+    host.linux.loop.reply(request, host.linux.media.media.DONE, b.view_of())
+}
+
+/// speech-dispatcher counts from -100 to 100 with 0 as usual, but for how loud it is, where 100 is.
+pub fn speed(rate: f32) -> i32 { std.f32.clamp((rate - 1.0) * if rate < 1.0 { 185.0 } else { 49.0 }, -100.0, 100.0).round().to_i32() } // as espeak-ng speaks
+pub fn height(pitch: f32) -> i32 { (std.f32.log2(std.f32.clamp(pitch, 0.5, 2.0)) * 100.0).round().to_i32() }
+pub fn loudness(volume: f32) -> i32 { (std.f32.clamp(volume, 0.0, 1.0) * 200.0 - 100.0).round().to_i32() }
+
+fn say(request: u32, args: host.Reader) needs { host.linux.All, std.Unsafe } {
+    let r = args
+    let (text, voice) = (host.linux.plug.text(mut r), host.linux.plug.text(mut r).replace("\r", "").replace("\n", ""))
+    let (rate, pitch, volume) = (host.linux.plug.float(mut r), host.linux.plug.float(mut r), host.linux.plug.float(mut r))
+    let parts = sentences(text)
+    if parts.is_empty() { host.linux.media.media.done(request); return }
+    let own = voice.starts_with(OWN)
+    let language = if own || voice.is_empty() { host.linux.system.locale.tag() } else { voice.clone() }
+    let how = [
+        "SET SELF LANGUAGE ${if language.is_empty() { "en" } else { language }}"
+        "SET SELF SYNTHESIS_VOICE ${if own { voice[OWN.len()..voice.len()].clone() } else { "NULL" }}"
+        "SET SELF RATE ${speed(rate)}", "SET SELF PITCH ${height(pitch)}", "SET SELF VOLUME ${loudness(volume)}"
+    ]
+    line().edit({ mut l => l.last += 1; l.readings.push(Reading { id: l.last, request, how: [h.clone() for h in how], parts: [p.clone() for p in parts] }) })
+    go()
+}
+fn hush() needs { host.linux.All, std.Unsafe } {
+    let all: Vec<u32> = line().edit({ mut l => let all: Vec<u32> = [r.request for r in l.readings]; l.readings = []; l.held = false; all })
+    stop()
+    for r in all { host.linux.media.media.say(r, host.linux.media.media.CANCELLED, "") }
+}
+
+pub fn load() needs { host.linux.All, std.Unsafe } {
+    host.linux.plug.on_call("speech.say", host.linux.Hooks.call({ request, move r => say(request, r) }))
+    host.linux.plug.on_call("speech.hush", host.linux.Hooks.call({ request, move _r => hush(); host.linux.media.media.done(request) }))
+    host.linux.plug.on_call("speech.hold", host.linux.Hooks.call({ request, move r => { let a = r; hold(host.linux.plug.flag(mut a)); host.linux.media.media.done(request) } }))
+    host.linux.plug.on_call("speech.voices", host.linux.Hooks.call({ request, move _r => ask([Ask { line: "LIST SYNTHESIS_VOICES", voices: request }]) }))
+}
