@@ -1,0 +1,455 @@
+/// The clipboard, and what a drag carries, for every part of the host. On the main thread, but for what says otherwise.
+namespace host.win.drop.board
+
+// Adapted from other work and changed; see THIRD_PARTY.md.
+
+// ---- Formats
+
+pub const TEXT: str = "public.utf8-plain-text"
+pub const HTML: str = "public.html"
+pub const FILES: str = "public.file-url"
+const URL: str = "public.url"
+const BMP: str = "com.microsoft.bmp"
+
+fn named(name: str) -> u32 needs { host.win.All, std.Unsafe } { win.RegisterClipboardFormatW(win.w(name)) }
+/// Types have one name on every system, and these stand for the formats of Windows; any other name is one of an app's own.
+fn known() -> Vec<(str, u32)> needs { host.win.All, std.Unsafe } {
+    [
+        (TEXT, win.CF_UNICODETEXT), (HTML, named("HTML Format")), ("public.rtf", named("Rich Text Format")), (URL, named(win.CFSTR_INETURLW)),
+        ("public.png", named("PNG")), ("public.jpeg", named("JFIF")), ("com.compuserve.gif", named("GIF")), ("public.tiff", win.CF_TIFF),
+        (BMP, win.CF_DIB), (BMP, win.CF_DIBV5), (BMP, win.CF_BITMAP), (FILES, win.CF_HDROP),
+    ]
+}
+/// The format of Windows a type goes by, 0 for no name.
+pub fn format_of(kind: str) -> u32 needs { host.win.All, std.Unsafe } {
+    for (name, format) in known() { if name == kind { return format } }
+    if kind.is_empty() { 0 } else { named(kind) }
+}
+fn name_of(format: u32) -> str needs { host.win.All, std.Unsafe } {
+    for (name, one) in known() { if one == format { return name.clone() } }
+    // Those with a number alone are Windows' own, and are made from the ones above.
+    if format < 0xC000 { return "" }
+    let room: Vec<u16> = Vec.filled(256, 0u16)
+    let n = win.GetClipboardFormatNameW(format, mut room, 256)
+    if n > 0 { std.utf16.utf16_to_utf8_lossy(room[0..n.to_u64()]) } else { "" }
+}
+
+/// Bytes as memory to be given away, or none.
+fn memory(bytes: [u8]) -> win.HGLOBAL needs { host.win.All, std.Unsafe } {
+    // Memory of no size cannot be locked.
+    let h = win.GlobalAlloc(win.GMEM_MOVEABLE, std.num.max(bytes.len(), 1))
+    if h.raw == 0 { return h }
+    let at = win.GlobalLock(h)
+    if at == 0 { let _ = win.GlobalFree(h); return win.HGLOBAL { raw: 0 } }
+    if bytes.len() == 0 { win.put_bytes(at, [0]) } else { win.put_bytes(at, bytes) }
+    let _ = win.GlobalUnlock(h)
+    h
+}
+fn bytes_of(h: win.HGLOBAL) -> Option<Vec<u8>> needs { host.win.All, std.Unsafe } {
+    let at = if h.raw != 0 { win.GlobalLock(h) } else { 0 }
+    if at == 0 { return .None }
+    let all = win.bytes_at(at, win.GlobalSize(h))
+    let _ = win.GlobalUnlock(h)
+    .Some(all)
+}
+
+// ---- Reading: `host.Held` is the clipboard, or what a drag carries
+
+/// The clipboard, inside of `reading`; what is only asked for, `has` and `kinds`, needs none.
+pub const NOW: host.Held = host.Held { raw: 1 }
+/// Good for as long as `data` is.
+pub fn held(data: win.IDataObject) -> host.Held { host.Held { raw: data.raw } }
+
+fn asked(format: u32) -> win.FORMATETC { win.FORMATETC { cfFormat: format.to_u16(), dwAspect: win.DVASPECT_CONTENT, lindex: -1, tymed: win.TYMED_HGLOBAL } }
+/// What `f` makes of the memory with a format; none when it is not there.
+@inline fn lent<R>(what: host.Held, format: u32, f: (win.HGLOBAL) -> R) -> Option<R> needs { host.win.All, std.Unsafe } {
+    let m = win.STGMEDIUM {}
+    let h = win.HGLOBAL { raw: 0 }
+    if what == NOW { h.raw = win.GetClipboardData(format).raw }
+    else {
+        let a = asked(format)
+        if (win.IDataObject { raw: what.raw }).GetData(mut a, mut m) >= 0 && m.tymed == win.TYMED_HGLOBAL { h = m.hGlobal }
+    }
+    let r = if h.raw != 0 { Option.Some(f(h)) } else { Option.None }
+    if m.tymed != 0 { win.ReleaseStgMedium(mut m) }
+    r
+}
+fn bytes(what: host.Held, format: u32) -> Option<Vec<u8>> needs { host.win.All, std.Unsafe } {
+    if what == NOW && !there(what, format) { return .None }
+    lent(what, format, { h => bytes_of(h) }) ?? .None
+}
+/// By a format of Windows.
+pub fn there(what: host.Held, format: u32) -> bool needs { host.win.All, std.Unsafe } {
+    if what == NOW { return win.IsClipboardFormatAvailable(format) != 0 }
+    let a = win.cell(asked(format))
+    defer a.release()
+    (win.IDataObject { raw: what.raw }).QueryGetData(a.at()) == win.S_OK
+}
+fn formats(what: host.Held) -> Vec<u32> needs { host.win.All, std.Unsafe } {
+    if what == NOW { return listed() }
+    let all: Vec<u32> = []
+    let each = win.none<win.IEnumFORMATETC>()
+    defer each.release()
+    if (win.IDataObject { raw: what.raw }).EnumFormatEtc(win.DATADIR_GET, mut each) < 0 || each.empty() { return all }
+    let one: Vec<win.FORMATETC> = [win.FORMATETC {}]
+    while each.it().Next(1, mut one, 0) == win.S_OK { all.push(one[0].cfFormat.to_u32()); win.CoTaskMemFree(one[0].ptd) }
+    all
+}
+/// Of the clipboard, known without opening it.
+fn listed() -> Vec<u32> needs { host.win.All, std.Unsafe } {
+    let all: Vec<u32> = Vec.filled(64, 0u32)
+    let (n, room) = (0u32, 64u32)
+    while win.GetUpdatedClipboardFormats(mut all, room, mut n) == 0 {
+        if win.GetLastError() != win.ERROR_INSUFFICIENT_BUFFER || room > 4096 { return [] }
+        room *= 2
+        all = Vec.filled(room.to_u64(), 0u32)
+    }
+    all.truncate(n.to_u64())
+    all
+}
+
+/// Whether there is something of a type, found without reading it.
+pub fn has(what: host.Held, kind: str) -> bool needs { host.win.All, std.Unsafe } {
+    if kind == BMP { return there(what, win.CF_DIB) || there(what, win.CF_DIBV5) }
+    let f = format_of(kind)
+    f != 0 && (there(what, f) || (f == win.CF_UNICODETEXT && there(what, win.CF_TEXT)))
+}
+/// The text, with "\n" at the end of a line.
+pub fn text(what: host.Held) -> Option<str> needs { host.win.All, std.Unsafe } {
+    if bytes(what, win.CF_UNICODETEXT) is .Some(b) { return .Some(host.win.drop.formats.from_wide_bytes(b)) }
+    // An old app drags only this, in the code page of the computer; the app's own is UTF-8.
+    let .Some(b) = bytes(what, win.CF_TEXT) else { return .None }
+    let n = host.win.drop.formats.until_zero(b)
+    let page = win.cell(0u32)
+    defer page.release()
+    let _ = win.GetLocaleInfoEx(win.w(win.LOCALE_NAME_SYSTEM_DEFAULT), win.LOCALE_IDEFAULTANSICODEPAGE | win.LOCALE_RETURN_NUMBER, page.at(), 2)
+    if n == 0 { return .Some("") }
+    let room = win.cells(Vec.filled(n, 0u16)[..])
+    defer room.release()
+    let got = win.lent_bytes(b[0..n], { at => win.MultiByteToWideChar(if page.get() != 0 { page.get() } else { 1252 }, 0, at, n.to_i32(), room.at(), n.to_i32()) })
+    .Some(host.win.drop.formats.without_returns(win.text_of(room.at(), std.num.max(got, 0).to_u64())))
+}
+/// The piece of HTML that was copied, without the page around it.
+pub fn html(what: host.Held) -> Option<Vec<u8>> needs { host.win.All, std.Unsafe } {
+    let .Some(b) = bytes(what, named("HTML Format")) else { return .None }
+    .Some(host.win.drop.formats.piece_of(b))
+}
+/// Whole paths.
+pub fn files(what: host.Held) -> Vec<str> needs { host.win.All, std.Unsafe } {
+    if what == NOW && !there(what, win.CF_HDROP) { return [] }
+    lent(what, win.CF_HDROP, { h => files_in(win.HDROP { raw: h.raw }) }) ?? []
+}
+fn files_in(drop: win.HDROP) -> Vec<str> needs { host.win.All, std.Unsafe } {
+    let all: Vec<str> = []
+    if win.GlobalSize(win.HGLOBAL { raw: drop.raw }) < win.size_DROPFILES.to_u64() { return all }
+    for i in 0..win.DragQueryFileW(drop, 0xffff_ffff, 0, 0) {
+        let n = win.DragQueryFileW(drop, i, 0, 0) + 1
+        let room = win.cells(Vec.filled(n.to_u64(), 0u16)[..])
+        let _ = win.DragQueryFileW(drop, i, room.at(), n)
+        let path = win.text(room.at())
+        room.release()
+        if host.win.system.files.is_whole(path) { all.push(path) }
+    }
+    all
+}
+/// The number that is there under a name of Windows', or 0.
+pub fn number(what: win.IDataObject, name: str) -> u32 needs { host.win.All, std.Unsafe } {
+    let b = bytes(held(what), named(name)) ?? []
+    if b.len() < 4 { 0 } else { b[0].to_u32() | b[1].to_u32() << 8 | b[2].to_u32() << 16 | b[3].to_u32() << 24 }
+}
+/// The bytes of a type, as every system has them.
+pub fn data(what: host.Held, kind: str) -> Option<Vec<u8>> needs { host.win.All, std.Unsafe } {
+    let f = format_of(kind)
+    if f == 0 { return .None }
+    if f == win.CF_UNICODETEXT { return if text(what) is .Some(t) { .Some(host.of(t)) } else { .None } }
+    if kind == HTML { return html(what) }
+    if f == win.CF_HDROP {
+        // The first one's address, as the Mac answers.
+        let all = files(what)
+        if all.len() == 0 { return .None }
+        // Each of its characters takes nine at most.
+        let url: Vec<u16> = Vec.filled(all[0].len() * 9 + 16, 0u16)
+        let size = url.len().to_u32()
+        if win.UrlCreateFromPathW(win.w(all[0]), mut url, mut size, 0) < 0 { return .None }
+        return .Some(host.of(std.utf16.utf16_to_utf8_lossy(url[0..size.to_u64()])))
+    }
+    let .Some(b) = bytes(what, f) else { return .None }
+    if f == win.CF_DIB { return host.win.drop.formats.bmp_of(b) }
+    .Some(if kind == URL { host.of(host.win.drop.formats.from_wide_bytes(b)) } else { b })
+}
+pub fn kinds(what: host.Held) -> Vec<str> needs { host.win.All, std.Unsafe } {
+    let all: Vec<str> = []
+    for f in formats(what) { let name = name_of(f); if !name.is_empty() && !all.contains(name) { all.push(name) } }
+    all
+}
+
+// ---- Pictures
+
+/// The best first. The last ones are given on as PNG.
+const PICTURES: [str; 7] = ["public.png", "public.jpeg", "com.compuserve.gif", "org.webmproject.webp", "public.heic", "public.tiff", BMP]
+/// Whether there is a picture. One that is only beside files does not count: it is their icon.
+pub fn has_picture(what: host.Held) -> bool needs { host.win.All, std.Unsafe } {
+    if there(what, win.CF_HDROP) { return false }
+    for kind in PICTURES { if has(what, kind) { return true } }
+    false
+}
+/// A picture as it was found: who has it may keep it when the clipboard is closed and the drag is over, and read it with `read` or
+/// `write_picture` on another thread, for a large one takes a while.
+@derive(Copy, win.Held) struct Shot { kind: win.Text, file: win.Text }
+/// None when there is no picture.
+pub fn picture(what: host.Held) -> win.Own<win.IUnknown> needs { host.win.All, std.Unsafe } {
+    for kind in PICTURES {
+        if !has(what, kind) { continue }
+        let file = data(what, kind) ?? []
+        if file.len() > 0 { return win.boxed(Shot { kind: win.kept(kind), file: win.kept_bytes(file) }) }
+    }
+    win.none()
+}
+/// A picture as a file, `kind` its type, with its size in pixels.
+struct Picture { w: u32, h: u32, kind: str, bytes: Vec<u8> }
+/// On any thread that has COM.
+fn read(picture: win.IUnknown) -> Option<Picture> needs { host.win.All, std.Unsafe } {
+    let shot = win.unboxed<Shot>(picture)
+    let (kind, file) = (shot.kind.get(), shot.file.bytes())
+    let (pixels, _) = host.win.picture.bits.decoded(file[..], 0)
+    defer pixels.release()
+    if pixels.empty() { return .None }
+    let (w, h) = host.win.picture.bits.size(pixels.it())
+    if kind == "public.tiff" || kind == BMP { kind = "public.png"; file = host.win.picture.bits.png(pixels.it()) }
+    if file.len() == 0 { .None } else { .Some(Picture { w, h, kind, bytes: file }) }
+}
+fn png_of(file: [u8]) -> Vec<u8> needs { host.win.All, std.Unsafe } {
+    let (pixels, _) = host.win.picture.bits.decoded(file, 0)
+    defer pixels.release()
+    if pixels.empty() { [] } else { host.win.picture.bits.png(pixels.it()) }
+}
+/// Writes such a picture as PNG into a file with that name, in a folder of its own, so that the file has a name to show. Its path, or ""
+/// when that failed. On any thread that has COM.
+pub fn write_picture(picture: win.IUnknown, name: str) -> str needs { host.win.All, std.Unsafe } {
+    let .Some(p) = read(picture) else { return "" }
+    let png = if p.kind == "public.png" { p.bytes } else { png_of(p.bytes) }
+    if png.len() == 0 { return "" }
+    let folder = host.win.system.files.file_of("temp:${host.win.system.common.unique_name()}")
+    let to = host.win.system.files.under(folder, name)
+    if host.win.system.files.make_folder(folder) && host.win.system.files.write(to, png) { return to }
+    host.log("a pasted picture could not be written: ${win.GetLastError()}")
+    ""
+}
+/// A picture's file in the formats other apps take.
+fn pictured(file: [u8], mut all: Vec<(u32, Vec<u8>)>) needs { host.win.All, std.Unsafe } {
+    let kind = host.win.drop.formats.kind_of(file)
+    if !kind.is_empty() { all.push((format_of(kind), file.to_vec())) }
+    let (pixels, why) = host.win.picture.bits.decoded(file, 0)
+    defer pixels.release()
+    if pixels.empty() { host.log("a picture to copy cannot be read: $why"); return }
+    let (w, h) = host.win.picture.bits.size(pixels.it())
+    let at = host.win.picture.bits.at(pixels.it())
+    if kind != "public.png" { let png = host.win.picture.bits.png(pixels.it()); if png.len() > 0 { all.push((format_of("public.png"), png)) } }
+    let dib: Option<Vec<u8>> = if at != 0 { host.win.drop.formats.dib_of(w, h, { x, y => win.nth<u32>(at, y.to_u64() * w.to_u64() + x.to_u64()) }) } else { .None }
+    if dib is .Some(b) { all.push((win.CF_DIB, b)) }
+}
+
+// ---- Writing
+
+/// One thing in several formats. Files go alone: with one, the rest is left out.
+pub struct Clip {
+    pub text: str = ""
+    /// A piece of HTML, without the page around it.
+    pub html: Vec<u8> = []
+    /// A file of a picture: PNG, JPEG, GIF, WebP, HEIC and others.
+    pub image: Vec<u8> = []
+    /// Bytes by the name of their type.
+    pub data: Vec<(str, Vec<u8>)> = []
+    /// Whole paths.
+    pub files: Vec<str> = []
+}
+/// As Windows wants it, the best format first.
+fn written(c: Clip) -> Vec<(u32, Vec<u8>)> needs { host.win.All, std.Unsafe } {
+    let all: Vec<(u32, Vec<u8>)> = []
+    if c.files.len() > 0 {
+        all.push((win.CF_HDROP, host.win.drop.formats.files_bytes(c.files)))
+        // Who pastes them copies them; without this some apps ask.
+        all.push((named(win.CFSTR_PREFERREDDROPEFFECT), [(win.DROPEFFECT_COPY | win.DROPEFFECT_LINK).to_u8(), 0, 0, 0]))
+        return all
+    }
+    for (kind, b) in c.data {
+        let f = format_of(kind)
+        if f == 0 || f == win.CF_HDROP { continue }
+        all.push((f, if kind == TEXT || kind == URL { host.win.drop.formats.wide_bytes(std.text.from_utf8_lossy(b[..])) } else if kind == HTML { host.win.drop.formats.html_bytes(b) } else { b.clone() }))
+    }
+    if c.html.len() > 0 { all.push((named("HTML Format"), host.win.drop.formats.html_bytes(c.html))) }
+    if !c.text.is_empty() { all.push((win.CF_UNICODETEXT, host.win.drop.formats.wide_bytes(c.text))) }
+    if c.image.len() > 0 { pictured(c.image, mut all) }
+    all
+}
+/// Puts a clip into what is dragged. `wish`: with files goes that they are to be copied.
+pub fn give(to: win.IDataObject, c: Clip, wish: bool) needs { host.win.All, std.Unsafe } {
+    let wishes = named(win.CFSTR_PREFERREDDROPEFFECT)
+    for (format, b) in written(c) {
+        if !wish && format == wishes { continue }
+        let (f, m) = (asked(format), win.STGMEDIUM { tymed: win.TYMED_HGLOBAL, hGlobal: memory(b) })
+        if m.hGlobal.raw != 0 && to.SetData(mut f, mut m, 1) < 0 { win.ReleaseStgMedium(mut m) }
+    }
+}
+/// A copy of what a drag holds, its files, its text and its HTML; none when there is no memory for it.
+pub fn copy_of(what: host.Held) -> win.Own<win.IDataObject> needs { host.win.All, std.Unsafe } {
+    let to = win.none<win.IDataObject>()
+    if win.SHCreateDataObject(0, 0, 0, win.IDataObject { raw: 0 }, mut to) >= 0 { give(to.it(), Clip { files: files(what), text: text(what) ?? "", html: html(what) ?? [] }, true) }
+    to
+}
+
+// ---- The clipboard
+
+fn open() -> bool needs { host.win.All, std.Unsafe } {
+    // Right after a copy, what keeps a history of them or shares them with another computer has it for a moment.
+    for i in 0..12u32 { if win.OpenClipboard(host.win.system.common.ear()) != 0 { return true }; win.Sleep(5 + i) }
+    win.OpenClipboard(host.win.system.common.ear()) != 0
+}
+/// The error of the last call, which is one also where Windows says none.
+fn why() -> u32 needs { host.win.All } { let e = win.GetLastError(); if e != 0 { e } else { win.ERROR_ACCESS_DENIED } }
+/// `f` with the clipboard open, for no longer than it takes, for no other app gets in; none when another app keeps it to itself.
+@inline pub fn reading<R>(f: (host.Held) -> R) -> Option<R> needs { host.win.All, std.Unsafe } {
+    if !open() { return .None }
+    let r = f(NOW)
+    let _ = win.CloseClipboard()
+    .Some(r)
+}
+/// Whether there is text, found without reading it: whether to offer Paste.
+pub fn has_text() -> bool needs { host.win.All } { win.IsClipboardFormatAvailable(win.CF_UNICODETEXT) != 0 }
+/// The text on it; none when it holds none, or another app keeps it to itself.
+pub fn pasted() -> Option<str> needs { host.win.All, std.Unsafe } { if has_text() { reading({ what => text(what) }) ?? .None } else { .None } }
+
+/// The error, or 0.
+fn put(all: [(u32, Vec<u8>)]) -> u32 needs { host.win.All, std.Unsafe } {
+    if !open() { return why() }
+    let error = if win.EmptyClipboard() != 0 { 0 } else { why() }
+    if error == 0 { for (format, b) in all {
+        let h = memory(b)
+        // The memory is the clipboard's from then on.
+        if h.raw != 0 && win.SetClipboardData(format, win.HANDLE { raw: h.raw }).raw != 0 { continue }
+        error = why()
+        if h.raw != 0 { let _ = win.GlobalFree(h) }
+        break
+    } }
+    let _ = win.CloseClipboard()
+    error
+}
+/// Puts it on the clipboard in place of all that was there. The error, or 0: another app may keep it to itself.
+pub fn copy(c: Clip) -> u32 needs { host.win.All, std.Unsafe } { put(written(c)) }
+pub fn copy_text(text: str) -> bool needs { host.win.All, std.Unsafe } { copy(Clip { text: text.clone() }) == 0 }
+/// Copies, and answers a request with how that went, if there is one.
+pub fn copy_for(request: u32, c: Clip) needs { host.win.All, std.Unsafe } {
+    let e = copy(c)
+    let words = if e == 0 { "" } else { host.win.system.files.words(e) }
+    if e != 0 { host.log("could not copy: $words") }
+    if request != 0 { host.reply(request, host.win.system.outcome.of(e).code(), host.of(words)) }
+}
+
+// ---- What Blood asks
+
+const NOTHING: i32 = 1
+fn holds() -> Vec<u8> needs { host.win.All, std.Unsafe } {
+    let f: u32 = 0
+    if has_text() { f |= 1 }
+    if there(NOW, named("HTML Format")) { f |= 2 }
+    if there(NOW, win.CF_HDROP) { f |= 8 }
+    if has_picture(NOW) { f |= 4 }
+    let b = host.bytes()
+    b.u32(f); b.u32(win.GetClipboardSequenceNumber()); b.str(std.text.join(kinds(NOW), "\n"))
+    b.all().to_vec()
+}
+fn write(request: u32, args: host.Reader) needs { host.win.All, std.Unsafe } {
+    let r = args
+    let c = Clip { text: r.str(), html: r.data(), image: r.data() }
+    let (kind, b) = (r.str(), r.data())
+    if !kind.is_empty() { c.data.push((kind, b)) }
+    for path in r.strs() { let f = host.win.system.files.file_of(path); if !f.is_empty() { c.files.push(f) } }
+    copy_for(request, c)
+}
+@derive(Copy, win.Held) struct Wanted { request: u32, picture: win.Strong<win.IUnknown> }
+@derive(Copy, win.Held) struct Answer { request: u32, status: i32, body: win.Text }
+fn asked_for(request: u32, args: host.Reader) needs { host.win.All, std.Unsafe } {
+    let r = args
+    let (what, kind) = (r.u32(), r.str())
+    if !open() {
+        let e = why()
+        host.reply(request, host.win.system.outcome.of(e).code(), host.of(host.win.system.files.words(e)))
+        return
+    }
+    if what == 2 {
+        let p = picture(NOW)
+        defer p.release()
+        let _ = win.CloseClipboard()
+        if p.empty() { host.reply(request, NOTHING, []) } else { host.work(Wanted { request, picture: win.strong(p.it()) }, { w => makes(w) }) }
+        return
+    }
+    let found = if what == 3 { paths(files(NOW)) } else if what == 4 { data(NOW, kind) } else if what == 1 { html(NOW) } else { data(NOW, TEXT) }
+    // Not while it is open: the app may copy in turn.
+    let _ = win.CloseClipboard()
+    match found { .Some(b) => host.reply(request, 0, b), .None => host.reply(request, NOTHING, []) }
+}
+fn paths(all: Vec<str>) -> Option<Vec<u8>> {
+    if all.len() == 0 { return .None }
+    let b = host.bytes()
+    b.u32(all.len().to_u32())
+    for path in all { b.str(path) }
+    .Some(b.all().to_vec())
+}
+/// On a thread of the pool.
+fn makes(w: Wanted) needs { host.win.All, std.Unsafe } {
+    let com = win.CoInitializeEx(0, win.COINIT_MULTITHREADED)
+    let a = Answer { request: w.request, status: NOTHING, body: win.kept("") }
+    if read(w.picture.get()) is .Some(p) {
+        let b = host.bytes()
+        b.u32(p.w); b.u32(p.h); b.str(p.kind); b.data(p.bytes)
+        a.status = 0
+        a.body = win.kept_bytes(b.all())
+    }
+    if com >= 0 { win.CoUninitialize() }
+    host.later(a, { a => host.reply(a.request, a.status, a.body.bytes()) })
+}
+
+/// Who hears of each change, with what it was told last.
+@derive(Copy, win.Held) struct Follower { slot: u32, last: win.Text }
+@derive(Copy, win.Held) struct Followers { all: win.Table<Follower>, last: u64 }
+const FOLLOW: win.Fixed<Followers> = win.fixed("host.win.drop.board.followers")
+fn follow(slot: u32) -> u64 needs { host.win.All, std.Unsafe } {
+    let now = holds()
+    let last = win.kept_bytes(now)
+    host.emit(slot, 0, 0.0, now)
+    if FOLLOW.get().all.len() == 0 { let _ = win.AddClipboardFormatListener(host.win.system.common.ear()) }
+    FOLLOW.edit({ mut f => f.last += 1; f.all.set(f.last, Follower { slot, last }); f.last })
+}
+fn unfollow(who: u64) needs { host.win.All, std.Unsafe } {
+    let all = FOLLOW.get().all
+    all.remove(who)
+    if all.len() == 0 { let _ = win.RemoveClipboardFormatListener(host.win.system.common.ear()) }
+}
+fn changed() needs { host.win.All, std.Unsafe } {
+    let now = holds()
+    for who in FOLLOW.get().all.keys() {
+        // One may end while another is told.
+        if FOLLOW.get().all.get(who) is .Some(f) {
+            if f.last.bytes() == now { continue }
+            let last = win.kept_bytes(now)
+            FOLLOW.edit({ mut all => all.all.set(who, Follower { slot: f.slot, last }) })
+            host.emit(f.slot, 0, 0.0, now)
+        }
+    }
+}
+
+pub fn load() needs { host.win.All, std.Unsafe } {
+    host.win.core.loop.on_copy({ move text => copied(text) })
+    host.on_call("clipboard.write", { request, move args => write(request, args) })
+    host.on_call("clipboard.read", { request, move args => asked_for(request, args) })
+    host.on_call("clipboard", { request, move _ => host.reply(request, 0, holds()) })
+    host.on_source("clipboard", { slot, move _ => follow(slot) }, { who => unfollow(who) })
+    host.win.system.common.on_ear(win.WM_CLIPBOARDUPDATE, { _, _, mut result => heard(mut result) })
+}
+fn copied(text: host.Reader) needs { host.win.All, std.Unsafe } { copy_for(0, Clip { text: text.rest() }) }
+fn heard(mut result: i64) -> bool needs { host.win.All, std.Unsafe } { changed(); result = 0; true }
+
+namespace host
+
+/// The clipboard, or what a drag carries, for as long as that call goes.
+@derive(Copy, Eq) @repr(transparent) pub struct Held { pub raw: u64 }

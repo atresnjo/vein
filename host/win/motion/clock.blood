@@ -1,0 +1,143 @@
+/// How motion goes over time: curves, springs, and a number that travels. Times are seconds, unless they say ms.
+namespace host.win.motion.clock
+
+/// What of a node moves.
+pub const FRAME: u32 = 1
+pub const COLOR: u32 = 2
+pub const OPACITY: u32 = 4
+pub const TRANSFORM: u32 = 8
+pub const ALL: u32 = 15
+/// How a motion runs.
+pub const LINEAR: u32 = 0
+pub const CURVE: u32 = 1
+pub const SPRING: u32 = 2
+
+const TURN: f64 = 6.283185307179586
+
+// As std::max, std::min and std::clamp do it, also for NaN.
+fn most(a: f64, b: f64) -> f64 { if a < b { b } else { a } }
+fn least(a: f64, b: f64) -> f64 { if b < a { b } else { a } }
+fn clamp(x: f64, lo: f64, hi: f64) -> f64 { if x < lo { lo } else if hi < x { hi } else { x } }
+
+/// How a change travels, as `put_motion` writes it: along a curve through two points, or as a spring of `a` seconds
+/// with a bounce of `b`. `secs` is the curve's alone.
+@derive(Copy) @repr(C) pub struct Way { pub what: u32 = 0, pub kind: u32 = 0, pub a: f64 = 0.0, pub b: f64 = 0.0, pub c: f64 = 1.0, pub d: f64 = 1.0, pub secs: f64 = 0.0, pub delay: f64 = 0.0 }
+
+/// A way from the numbers `put_motion` writes, in their order; a delay below 0 is none.
+pub fn way(what: u32, kind: u32, a: f64, b: f64, c: f64, d: f64, secs: f64, delay: f64) -> Way {
+    Way { what, kind, a, b, c, d, secs, delay: most(delay, 0.0) }
+}
+/// Whether it takes time at all.
+pub fn Way.lasts(w: Way) -> bool { if w.kind == SPRING { w.a > 0.0 } else { w.secs > 0.0 } }
+
+pub fn spring(secs: f64, bounce: f64, delay: f64) -> Way { Way { what: ALL, kind: SPRING, a: secs, b: bounce, c: 0.0, d: 0.0, secs: 0.0, delay } }
+pub fn curve(x1: f64, y1: f64, x2: f64, y2: f64, secs: f64, delay: f64) -> Way { Way { what: ALL, kind: CURVE, a: x1, b: y1, c: x2, d: y2, secs, delay } }
+/// Out fast and slowly to rest, as what Windows shows comes in.
+pub fn comes(secs: f64) -> Way { curve(0.0, 0.0, 0.0, 1.0, secs, 0.0) }
+/// What leaves.
+pub fn goes(secs: f64) -> Way { curve(1.0, 0.0, 1.0, 1.0, secs, 0.0) }
+/// What goes with the clock of a motion that has a speed already.
+pub const SPRINGY: Way = Way { what: 15, kind: 2, a: 0.35, b: 0.0, c: 0.0, d: 0.0, secs: 0.0, delay: 0.0 }
+pub const FADE: Way = Way { what: 15, kind: 1, a: 0.42, b: 0.0, c: 0.58, d: 1.0, secs: 0.16, delay: 0.0 }
+
+/// How far along a motion is: 0 at its start, 1 at its end, beyond for a spring that overshoots. `w`, `z` and `v` are a
+/// spring's angular speed, damping and speed at the start in ways a second; `a` to `d` the points of a curve; `secs`
+/// how long until it rests.
+@derive(Copy) @repr(C) pub struct Clock { pub springs: bool = false, pub w: f64 = 0.0, pub z: f64 = 0.0, pub v: f64 = 0.0, pub a: f64 = 0.0, pub b: f64 = 0.0, pub c: f64 = 1.0, pub d: f64 = 1.0, pub secs: f64 = 0.0 }
+
+fn cubic(a: f64, b: f64, t: f64) -> f64 {
+    let u = 1.0 - t
+    3.0 * u * u * t * a + 3.0 * u * t * t * b + t * t * t
+}
+/// The curve through (a, b) and (c, d) at `x`.
+pub fn ease(a: f64, b: f64, c: f64, d: f64, x: f64) -> f64 {
+    let (low, high): (f64, f64) = (0.0, 1.0)
+    for _ in 0..24 {
+        let mid = (low + high) / 2.0
+        if cubic(a, c, mid) < x { low = mid } else { high = mid }
+    }
+    cubic(b, d, (low + high) / 2.0)
+}
+/// The response of a damped spring that is let go one way from its rest, with a speed.
+fn response(k: Clock, t: f64) -> f64 {
+    let b = k.z - k.v
+    let f = (k.w * k.w - k.z * k.z).abs().sqrt()
+    if f < 0.00001 { return 1.0 - (-k.z * t).exp() * (1.0 + b * t) }
+    if k.z < k.w { return 1.0 - (-k.z * t).exp() * ((f * t).cos() + b * (f * t).sin() / f) }
+    1.0 - 0.5 * ((1.0 + b / f) * ((f - k.z) * t).exp() + (1.0 - b / f) * ((-f - k.z) * t).exp())
+}
+/// How far from its rest it can still get after `t`.
+fn strays(k: Clock, t: f64) -> f64 {
+    let b = k.z - k.v
+    let f = (k.w * k.w - k.z * k.z).abs().sqrt()
+    if f < 0.00001 { return (-k.z * t).exp() * (1.0 + b.abs() * t) }
+    if k.z < k.w { return (-k.z * t).exp() * (1.0 + b * b / (f * f)).sqrt() }
+    0.5 * ((1.0 + b / f).abs() * ((f - k.z) * t).exp() + (1.0 - b / f).abs() * ((-f - k.z) * t).exp())
+}
+/// Its share `t` seconds after it began.
+pub fn Clock.at(k: Clock, t: f64) -> f64 {
+    if t >= k.secs { return 1.0 }
+    if t <= 0.0 { return 0.0 }
+    if k.springs { response(k, t) } else { ease(k.a, k.b, k.c, k.d, t / k.secs) }
+}
+
+/// The clock of a way. `speed` is what it starts with, in ways a second.
+pub fn clock_of(w: Way, speed: f64) -> Clock {
+    if w.kind == SPRING {
+        let secs = most(w.a, 0.001)
+        let bounce = clamp(w.b, -1.0, 0.99)
+        let turn = TURN / secs
+        // No bounce is just damped enough; below 0 it is more than that.
+        let k = Clock { springs: true, w: turn, z: if bounce >= 0.0 { turn * (1.0 - bounce) } else { turn / most(1.0 + bounce, 0.01) }, v: speed }
+        let (low, high) = (0.0f64, secs)
+        while strays(k, high) > 0.001 && high < 60.0 { low = high; high = high * 2.0 }
+        for _ in 0..20 {
+            let mid = (low + high) / 2.0
+            if strays(k, mid) > 0.001 { low = mid } else { high = mid }
+        }
+        k.secs = high
+        return k
+    }
+    let k = Clock { a: w.a, b: w.b, c: w.c, d: w.d, secs: most(w.secs, 0.0) }
+    if speed != 0.0 {
+        // It leaves its start in the direction it is going already.
+        if !(k.a > 0.0) { k.a = 0.2 }
+        k.b = speed * k.a * k.secs
+    }
+    k
+}
+
+/// How far a way is `secs` after it was asked for, its delay included.
+pub fn share(w: Way, secs: f64) -> f64 {
+    if !w.lasts() { return if secs < w.delay { 0.0 } else { 1.0 } }
+    clock_of(w, 0.0).at(secs - w.delay)
+}
+
+/// A number on its way. Sent elsewhere it goes on from where it is, with the speed it has. Draw `at(now)`, and ask for
+/// frames while `moves(now)`. It does not ask for Reduce Motion: `set` it then. Times are ms.
+@derive(Copy, win.Held) @repr(C) pub struct Number { pub from: f64 = 0.0, pub to: f64 = 0.0, pub began: f64 = 0.0, pub on: bool = false, pub clock: Clock = Clock {} }
+
+pub fn number(value: f64) -> Number { Number { from: value, to: value } }
+/// There at once.
+pub fn Number.set(mut n: Number, value: f64) { n.from = value; n.to = value; n.on = false }
+pub fn Number.goal(n: Number) -> f64 { n.to }
+pub fn Number.ends(n: Number) -> f64 { if n.on { n.began + n.clock.secs * 1000.0 } else { 0.0 } }
+pub fn Number.moves(n: Number, ms: f64) -> bool { n.on && ms < n.ends() }
+pub fn Number.at(n: Number, ms: f64) -> f64 { if n.moves(ms) { n.from + (n.to - n.from) * n.clock.at((ms - n.began) / 1000.0) } else { n.to } }
+/// In units a second.
+pub fn Number.speed(n: Number, ms: f64) -> f64 {
+    let t = (ms - n.began) / 1000.0
+    if !n.moves(ms) || t <= 0.0 { return 0.0 }
+    let step = least(t, 0.0005)
+    (n.to - n.from) * (n.clock.at(t) - n.clock.at(t - step)) / step
+}
+pub fn Number.go(mut n: Number, value: f64, w: Way, ms: f64) {
+    let here = n.at(ms)
+    let fast = n.speed(ms)
+    if here == value || !w.lasts() { n.set(value); return }
+    n.clock = clock_of(w, if w.delay > 0.0 { 0.0 } else { fast / (value - here) })
+    n.from = here
+    n.to = value
+    n.began = ms + w.delay * 1000.0
+    n.on = true
+}

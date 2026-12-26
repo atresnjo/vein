@@ -1,0 +1,653 @@
+/// What a terminal shows and does, without what draws it: `term` with facet 570. The screen itself is Blood's, base/term.blood; here
+/// is what shows of it, and about a screen more each way. It follows host/shared/term.blood, with the keys of
+/// docs/windows-blood.md.
+///
+/// All rows of a terminal scroll in it. Lines count from the first that is kept, and heights in the rows from the top of that. The
+/// text it speaks of is that of the rows it knows, with a line break between them; places in it are UTF-16 units.
+///
+/// What is told to Blood is answered as an `Event`, for the app may do anything while it hears of it: change this terminal, or
+/// take it away. So nothing is done here after one. What else is to be done is in `due`, `gliding` and `pulls`: look at them
+/// after each call, and before the event is told.
+namespace host.win.term.term
+
+@derive(Copy, Eq) @repr(C) pub struct Point { pub x: f32 = 0.0, pub y: f32 = 0.0 }
+@derive(Copy, Eq) @repr(C) pub struct Rect { pub x: f32 = 0.0, pub y: f32 = 0.0, pub w: f32 = 0.0, pub h: f32 = 0.0 }
+/// As `D2D1_MATRIX_3X2_F`.
+@derive(Copy) @repr(C) pub struct Matrix { pub a: f32, pub b: f32, pub c: f32, pub d: f32, pub x: f32, pub y: f32 }
+/// A color in the light and the dark, as Blood has it.
+@derive(Copy, Eq) @repr(C) pub struct Color { pub light: u32 = 0, pub dark: u32 = 0 }
+
+pub fn Point.through(p: Point, m: Matrix) -> Point { Point { x: p.x * m.a + p.y * m.c + m.x, y: p.x * m.b + p.y * m.d + m.y } }
+/// What holds it after that.
+pub fn Rect.through(r: Rect, m: Matrix) -> Rect {
+    let (a, b) = (Point { x: r.x, y: r.y }.through(m), Point { x: r.x + r.w, y: r.y + r.h }.through(m))
+    Rect { x: min(a.x, b.x), y: min(a.y, b.y), w: (b.x - a.x).abs(), h: (b.y - a.y).abs() }
+}
+// As those of C++: no trap when the ends are the wrong way around.
+priv fn min(a: f32, b: f32) -> f32 { if b < a { b } else { a } }
+priv fn max(a: f32, b: f32) -> f32 { if a < b { b } else { a } }
+priv fn within(x: f32, lo: f32, hi: f32) -> f32 { if x < lo { lo } else { if hi < x { hi } else { x } } }
+/// The nearest whole pixel, where `by` is added to all that is drawn.
+priv fn whole(v: f32, by: f32, dots: f32) -> f32 { ((v + by) * dots).round() / dots - by }
+@overflow(wrap) priv fn less(a: u32, b: u32) -> u32 { a - b }
+@overflow(wrap) priv fn plus(a: u32, b: u32) -> u32 { a + b }
+
+/// What `Term.draw` writes before the rows, in the same order.
+@derive(Copy, Eq) pub struct Frame {
+    pub gone: u32 = 0, pub lines: u32 = 0, pub cols: u32 = 0, pub rows: u32 = 0, pub flags: u32 = 0, pub shape: u32 = 0,
+    pub line: u32 = 0, pub col: u32 = 0, pub from_line: u32 = 0, pub from_col: u32 = 0, pub to_line: u32 = 0, pub to_col: u32 = 0,
+    pub turn: u32 = 0, pub top: u32 = 0, pub first: u32 = 0, pub count: u32 = 0,
+}
+const FRAME: u64 = 64
+const HAS_CURSOR: u32 = 1
+const FOLLOWS: u32 = 2
+
+/// To tell Blood: a `.Custom` event of the node, and its bytes.
+pub struct Event { pub code: u32, pub body: std.bytes.Bytes }
+pub const SIZED: u32 = 6700
+pub const SEEN: u32 = 6701
+pub const TYPED: u32 = 6702
+pub const KEY: u32 = 6703
+pub const PASTED: u32 = 6704
+pub const POINTED: u32 = 6705
+pub const PICKED: u32 = 6706
+pub const PICKED_ALL: u32 = 6707
+pub const COPIED: u32 = 6708
+
+pub fn event(code: u32) -> Event { Event { code, body: std.bytes.Bytes.new() } }
+/// Words that were typed or put in, or the name of a key; nothing when there are none.
+pub fn say(code: u32, words: str) -> Option<Event> {
+    if words.is_empty() { return .None }
+    let e = event(code)
+    e.body.push_str(words)
+    .Some(e)
+}
+priv fn with(code: u32, fields: [u32]) -> Event {
+    let e = event(code)
+    for n in fields { e.body.push_u32_le(n) }
+    e
+}
+
+/// The room of the scroll bar, and its thumb at rest and under the pointer.
+const BAR: f32 = 12.0
+const THIN: f32 = 2.0
+const FAT: f32 = 6.0
+/// How long the bar shows, in milliseconds. After `FADES` it is drawn again, without it.
+const SHOWS: f64 = 850.0
+pub const FADES: u32 = 900
+/// How often `pull` comes.
+pub const PULLS: u32 = 40
+
+/// What the pointer holds.
+@derive(Copy, Eq) enum Held { Nothing, Selects, Bar, Menu }
+
+/// What is to be done once: it is drawn again; the text moved on the screen, for the input method; the bar goes in `FADES`, counted
+/// anew.
+@derive(Copy) pub struct Due { pub redraw: bool = false, pub placed: bool = false, pub fades: bool = false }
+
+pub struct Term {
+    // What Blood said
+    coming: std.bytes.Bytes, pending: bool = false,
+    pub now: Frame = Frame {},
+    pub rows: host.win.term.rows.Rows, // those that are known, from `now.first` on
+    pub families: str = "",
+    pub size: f32 = 0.0, pub row: f32 = 18.0,
+    pub left: f32 = 0.0, pub top: f32 = 0.0, pub right: f32 = 0.0, pub bottom: f32 = 0.0,
+    pub shape: u32 = 0,
+    pub colors: [Color; 20],
+    /// The node's size.
+    pub w: f32 = 0.0, pub h: f32 = 0.0,
+    // How it is drawn
+    pub font: host.win.term.rows.Metrics = host.win.term.rows.Metrics {},
+    /// The baseline in a row, and how thick a line is.
+    pub base: f32 = 0.0, pub thick: f32 = 1.0,
+    // From the node's own places to whole pixels of the window, so that the cells meet without a seam
+    dots: f32 = 1.0, pub nudge: f32 = 0.0, sink: f32 = 0.0,
+    // What shows: from `scroll` on, `showing` high. `follows`: that is the end, and it stays there
+    pub scroll: f32 = 0.0, pub showing: f32 = 0.0, goal: f32 = 0.0,
+    pub follows: bool = true,
+    pub cols: u32 = 0, pub high: u32 = 0, turn: u32 = 0, gone: u32 = 0,
+    told: bool = false, told_follows: bool = false, told_rows: u32 = 0,
+    /// While it is on its way, `glide` comes before each composition.
+    pub gliding: bool = false, glided: f64 = 0.0,
+    bar_until: f64 = 0.0,
+    // The text of the rows, and where each begins
+    words: Vec<u16>, starts: Vec<u32>, known: bool = false,
+    pub composing: host.win.term.compose.Composing,
+    pub chars: host.win.term.keys.Chars = host.win.term.keys.Chars {},
+    pub active: bool = false, // it has the keyboard
+    held: Held = .Nothing,
+    pub pointer: Point = Point {}, grab: f32 = 0.0, over_it: bool = false,
+    /// The pointer rests beyond an edge, and `pull` comes every `PULLS`.
+    pub pulls: bool = false,
+    due: Due = Due {},
+}
+pub fn new() -> Term {
+    Term { coming: std.bytes.Bytes.new(), rows: host.win.term.rows.none(), colors: [Color {}; 20], words: [], starts: [], composing: host.win.term.compose.none() }
+}
+/// What is to be done now; it is not said again.
+pub fn Term.due(mut t: Term) -> Due { let d = t.due; t.due = Due {}; d }
+
+// What Blood says
+
+/// The arguments of the node, which `settle` reads after the batch.
+pub fn Term.set(mut t: Term, args: [u8]) {
+    t.coming.clear()
+    t.coming.push_bytes(args)
+    t.pending = true
+}
+/// Facet 570.
+pub fn Term.look(mut t: Term, facet: [u8]) {
+    let r = host.win.term.bytes.reader(facet)
+    t.families = r.str()
+    let (size, high) = (r.f32(), r.f32())
+    t.size = if size >= 1.0 { min(size, 200.0) } else { 13.0 }
+    t.row = within(high, 4.0, 400.0)
+    t.left = r.f32(); t.top = r.f32(); t.right = r.f32(); t.bottom = r.f32()
+    t.shape = r.u32()
+    for i in 0..20 { t.colors[i] = Color { light: r.u32(), dark: r.u32() } }
+    t.due.redraw = true
+}
+/// The node has this size. Whether that is another one.
+pub fn Term.room(mut t: Term, w: f32, h: f32) -> bool {
+    let other = w != t.w || h != t.h
+    t.w = w
+    t.h = h
+    other
+}
+
+/// How it was before `settle`.
+@derive(Copy) pub struct Was { line: u32, col: u32, gone: u32, pub words: bool, picked: bool }
+/// Reads what came with the last batch. Then the font is made, and it goes on with `fit`.
+pub fn Term.settle(mut t: Term) -> Was {
+    let was = t.now
+    let w = Was { line: was.line, col: was.col, gone: was.gone, words: false, picked: false }
+    if !std.mem.replace(mut t.pending, false) || t.coming.len() < FRAME { return w }
+    let coming = std.mem.replace(mut t.coming, std.bytes.Bytes.new())
+    let r = host.win.term.bytes.reader(coming.view_of())
+    t.now = frame(mut r)
+    let now = t.now
+    let lines = less(was.from_line, was.gone) != less(now.from_line, now.gone) || less(was.to_line, was.gone) != less(now.to_line, now.gone)
+    w.picked = lines || was.from_col != now.from_col || was.to_col != now.to_col
+    w.words = t.rows.take(mut r, now.count)
+    if w.words { t.known = false }
+    t.coming = coming
+    w
+}
+/// Whether the selection or the caret is another one since.
+pub fn Term.selected(t: Term, w: Was) -> bool { w.words || w.picked || w.line != t.now.line || w.col != t.now.col || w.gone != t.now.gone }
+priv fn frame(mut r: host.win.term.bytes.Reader) -> Frame {
+    Frame {
+        gone: r.u32(), lines: r.u32(), cols: r.u32(), rows: r.u32(), flags: r.u32(), shape: r.u32(), line: r.u32(), col: r.u32(),
+        from_line: r.u32(), from_col: r.u32(), to_line: r.u32(), to_col: r.u32(), turn: r.u32(), top: r.u32(), first: r.u32(), count: r.u32(),
+    }
+}
+
+// How many cells fit
+
+/// It has a size to be shown at; without one nothing of `fit` is done.
+pub fn Term.has_room(t: Term) -> bool { t.size > 0.0 && t.w > 0.0 && t.h > 0.0 }
+/// With the font for `dots` pixels in a point. Answers the columns and rows that fit when Blood does not know them. Then
+/// `tell_seen(true)` is told first when there were columns before, as where it is scrolled to has to be known before the lines wrap
+/// anew, and `resize` after it. In any case `fitted` is last.
+pub fn Term.fit(mut t: Term, font: host.win.term.rows.Metrics, dots: f32) -> Option<(u32, u32)> {
+    t.font = font
+    t.base = (((t.row - font.ascent - font.descent) / 2.0 + font.ascent) * dots).round() / dots
+    t.thick = max(1.0, (t.size / 13.0 * dots).round() / dots)
+    let cols = within((t.w - t.left - t.right) / font.cell + 0.001, 1.0, 2000.0).to_u32()
+    let high = within((t.h - t.top - t.bottom) / t.row + 0.001, 1.0, 1000.0).to_u32()
+    if cols != t.cols || high != t.high { .Some((cols, high)) } else { .None }
+}
+pub fn Term.resize(mut t: Term, cols: u32, high: u32) -> Event {
+    t.cols = cols
+    t.high = high
+    with(SIZED, [cols, high])
+}
+/// Whole rows only, so that a full screen has no piece of another line above it: what is left over is at the top.
+pub fn Term.fitted(mut t: Term) -> Option<Event> {
+    t.showing = t.high.to_f32() * t.row
+    t.wants()
+    t.tell_seen(false)
+}
+/// How far it can be scrolled.
+pub fn Term.most(t: Term) -> f32 { max(t.now.lines.to_f32() * t.row - t.showing, 0.0) }
+pub fn Term.rolls(t: Term) -> bool { t.most() > 0.5 }
+/// Scrolls so that what is seen stays in sight.
+priv fn Term.wants(mut t: Term) {
+    let end = t.most()
+    let turned = t.now.turn != t.turn
+    if turned { t.follows = t.now.flags & FOLLOWS != 0 }
+    if t.follows || turned { t.gliding = false }
+    if t.follows { t.scroll = end }
+    else if turned { t.scroll = t.now.top.to_f32() * t.row }
+    // Lines that went leave the others where they are.
+    else if t.now.gone != t.gone { let by = less(t.now.gone, t.gone).to_f32() * t.row; t.scroll -= by; t.goal -= by }
+    t.turn = t.now.turn
+    t.gone = t.now.gone
+    t.scroll = within(t.scroll, 0.0, end)
+    t.goal = within(t.goal, 0.0, end)
+}
+/// Tells what shows when Blood has to know: whether that is the end, and before rows come in sight that are not there.
+@overflow(wrap) pub fn Term.tell_seen(mut t: Term, always: bool) -> Option<Event> {
+    if t.pending || t.high == 0 || t.showing <= 0.0 { return .None }
+    let (first, near, end) = (max(t.scroll / t.row + 0.001, 0.0).to_u32(), t.high / 2, t.now.first + t.rows.len())
+    let out = !t.follows && ((t.now.first != 0 && first < t.now.first + near) || (end < t.now.lines && first + t.high + near > end))
+    if !out && !(always && !t.follows) && t.told && t.told_follows == t.follows && t.told_rows == t.high { return .None }
+    t.told = true
+    t.told_follows = t.follows
+    t.told_rows = t.high
+    .Some(with(SEEN, [if t.follows { 1 } else { 0 }, first, t.now.gone, t.high]))
+}
+
+// Scrolling
+
+/// The user scrolls there. It `glides` unless the user wants less motion.
+pub fn Term.scroll_to(mut t: Term, to: f32, glides: bool, now: f64) -> Option<Event> {
+    t.goal = within(to, 0.0, t.most())
+    t.follows = t.goal >= t.most() - 1.0
+    t.flash(now)
+    if glides {
+        if !t.gliding { t.gliding = true; t.glided = now }
+        return t.tell_seen(false)
+    }
+    t.gliding = false
+    t.scroll = t.goal
+    t.moved()
+}
+/// One step on its way, at `now`.
+pub fn Term.glide(mut t: Term, now: f64) -> Option<Event> {
+    let (share, rest) = (1.0 - (-(now - t.glided).to_f32() / 45.0).exp(), t.goal - t.scroll)
+    t.glided = now
+    if rest.abs() < 0.5 { t.gliding = false; t.scroll = t.goal } else { t.scroll += rest * share }
+    t.moved()
+}
+priv fn Term.moved(mut t: Term) -> Option<Event> {
+    t.due.redraw = true
+    t.due.placed = true
+    t.tell_seen(false)
+}
+/// Shows a row that is known, by its place among them.
+pub fn Term.show_line(mut t: Term, known: u32, now: f64) -> Option<Event> {
+    let y = plus(t.now.first, known).to_f32() * t.row
+    if y < t.scroll { return t.scroll_to(y, false, now) }
+    if y + t.row > t.scroll + t.showing { t.scroll_to(y + t.row - t.showing, false, now) } else { .None }
+}
+/// The bar shows for a while.
+priv fn Term.flash(mut t: Term, now: f64) { t.bar_until = now + SHOWS; t.due.fades = true }
+priv fn Term.bar_shows(t: Term, now: f64) -> bool { t.over_it || t.held == .Bar || now < t.bar_until }
+priv fn Term.in_track(t: Term, p: Point) -> bool { p.x >= t.w - BAR && p.x < t.w && p.y >= t.port() && p.y < t.port() + t.showing }
+/// The pointer is over the bar, and no text cursor.
+pub fn Term.over_bar(t: Term, p: Point, now: f64) -> bool { t.rolls() && t.bar_shows(now) && t.in_track(p) }
+priv fn Term.thumb(t: Term) -> Rect {
+    let (all, way) = (t.most(), t.showing - 4.0)
+    let h = min(max(way * t.showing / (t.showing + all), 24.0), way)
+    let w = if t.over_it || t.held == .Bar { FAT } else { THIN }
+    Rect { x: t.w - w - 3.0, y: t.port() + 2.0 + (way - h) * (if all > 0.0 { t.scroll / all } else { 0.0 }), w, h }
+}
+/// The thumb, round at its ends, while it shows.
+pub fn Term.bar(t: Term, now: f64) -> Option<Rect> { if t.rolls() && t.bar_shows(now) { .Some(t.thumb()) } else { .None } }
+
+// Where things are
+
+/// Where the rows that show begin, and what to add to a height among all rows, in the node's points.
+pub fn Term.port(t: Term) -> f32 { max(t.h - t.bottom - t.showing, 0.0) }
+pub fn Term.shift(t: Term) -> f32 { t.port() - t.scroll }
+/// A point of the node among all rows.
+pub fn Term.in_rows(t: Term, p: Point) -> Point { Point { x: p.x, y: p.y - t.shift() } }
+priv fn Term.x(t: Term, col: u32) -> f32 { t.left + t.nudge + col.to_f32() * t.font.cell }
+/// Cells of a line, among all rows.
+pub fn Term.cells(t: Term, line: u32, from: u32, to: u32) -> Rect { Rect { x: t.x(from), y: line.to_f32() * t.row, w: t.x(to) - t.x(from), h: t.row } }
+pub fn Term.selects(t: Term) -> bool { t.now.from_line != t.now.to_line || t.now.from_col != t.now.to_col }
+
+// Its text, for assistive technology
+
+/// All of it.
+pub fn Term.text(mut t: Term) -> [u16] {
+    t.know()
+    t.words.view_of()
+}
+priv fn Term.know(mut t: Term) {
+    if std.mem.replace(mut t.known, true) { return }
+    t.words.clear()
+    t.starts.clear()
+    for i in 0..t.rows.len() {
+        if i > 0 { t.words.push('\n') }
+        t.starts.push(t.words.len().to_u32())
+        t.words.append_copy(t.rows.at(i).text)
+    }
+}
+/// The place of a line and column.
+pub fn Term.place_of(mut t: Term, line: u32, col: u32) -> u32 {
+    t.know()
+    if t.rows.len() == 0 || line < t.now.first { return 0 }
+    let i = line - t.now.first
+    if i >= t.rows.len() { t.words.len().to_u32() } else { t.starts[i] + t.rows.at(i).units_at(col) }
+}
+/// The row of the text a place is in, from 0.
+pub fn Term.line_at(mut t: Term, place: u32) -> u32 {
+    t.know()
+    if t.starts.len() == 0 { 0 } else { (t.starts.view_of().partition_point({ s => s <= place }) - 1).to_u32() }
+}
+/// The column a place is at in that row.
+pub fn Term.col_of(mut t: Term, place: u32, line: u32) -> u32 {
+    t.know()
+    if line < t.rows.len() { t.rows.at(line).col_at(place - std.num.min(t.starts[line], place)) } else { 0 }
+}
+/// Where a row begins and ends, with its break.
+pub fn Term.line(mut t: Term, line: u32) -> (u32, u32) {
+    t.know()
+    let all = t.words.len().to_u32()
+    if line >= t.rows.len() { return (all, all) }
+    (t.starts[line], if line + 1 < t.rows.len() { t.starts[line + 1] } else { all })
+}
+/// The place nearest to a point among all rows.
+pub fn Term.place_at(mut t: Term, p: Point) -> u32 {
+    let (line, col) = (within((p.y / t.row).floor(), 0.0, 1e9).to_u32(), within(((p.x - t.left) / max(t.font.cell, 0.1)).round(), 0.0, 1e6).to_u32())
+    t.place_of(line, col)
+}
+/// The places that show.
+pub fn Term.seen(mut t: Term) -> (u32, u32) {
+    let a = t.place_at(Point { x: 0.0, y: t.scroll + 1.0 })
+    let b = t.place_at(Point { x: 1e6, y: t.scroll + t.showing - 1.0 })
+    (a, std.num.max(a, b))
+}
+pub fn Term.caret(mut t: Term) -> u32 { t.place_of(t.now.line, t.now.col) }
+/// What is selected; empty at the caret when nothing is.
+pub fn Term.selection(mut t: Term) -> (u32, u32) {
+    if !t.selects() { let c = t.caret(); return (c, c) }
+    let a = t.place_of(t.now.from_line, t.now.from_col)
+    let b = t.place_of(t.now.to_line, t.now.to_col)
+    (a, std.num.max(a, b))
+}
+/// Selects from one place to another.
+pub fn Term.select(mut t: Term, from: u32, to: u32) -> Event {
+    let (a, b) = (t.line_at(from), t.line_at(to))
+    let (x, y) = (t.col_of(from, a), t.col_of(to, b))
+    t.pick(plus(t.now.first, a), x, plus(t.now.first, b), y)
+}
+pub fn Term.pick(t: Term, line: u32, col: u32, to_line: u32, to_col: u32) -> Event { with(PICKED, [t.now.gone, line, col, to_line, to_col]) }
+/// Where a stretch of the text shows, a box for each line, in the node's points.
+pub fn Term.rects(mut t: Term, from: u32, to: u32) -> Vec<Rect> {
+    let all: Vec<Rect> = []
+    if t.rows.len() == 0 { return all }
+    let (first, last, low) = (t.line_at(from), t.line_at(to), t.port())
+    for i in first..last + 1 {
+        let a = if i == first { t.col_of(from, i) } else { 0 }
+        let b = if i == last { t.col_of(to, i) } else { t.now.cols }
+        if b <= a { continue }
+        let r = t.cells(plus(t.now.first, i), a, b)
+        let (y, end) = (max(r.y + t.shift(), low), min(r.y + t.shift() + r.h, low + t.showing))
+        if end > y { all.push(Rect { x: r.x, y, w: r.w, h: end - y }) }
+    }
+    all
+}
+/// How letters look, in the terminal's font.
+@derive(Copy, Eq) pub struct Type {
+    pub weight: u32 = 400, pub italic: bool = false, pub under: bool = false, pub strike: bool = false, pub fg: Color, pub bg: Color,
+}
+/// How the text looks at a place, and from where to where that goes.
+pub fn Term.type_at(mut t: Term, place: u32) -> (Type, u32, u32) {
+    let plain = Type { fg: t.colors[host.win.term.rows.TEXT], bg: t.colors[host.win.term.rows.BACK] }
+    let line = t.line_at(place)
+    if line >= t.rows.len() { return (plain, 0, t.words.len().to_u32()) }
+    let col = t.col_of(place, line)
+    let (from, stop) = t.line(line)
+    let at = place - std.num.min(from, place)
+    let r = t.rows.at(line)
+    let end: u32 = 0
+    for c in r.runs {
+        let (a, b) = (r.units_at(c.at), r.units_at(c.end()))
+        end = std.num.max(end, b)
+        if col < c.at || col >= c.end() || at >= b { continue }
+        // Without a color it has what is behind all of it.
+        let behind = c.back() ?? .Own(host.win.term.rows.BACK)
+        let look = Type {
+            weight: if c.style & host.win.term.rows.BOLD != 0 { 700 } else { 400 }, italic: c.style & host.win.term.rows.ITALIC != 0,
+            under: c.style & host.win.term.rows.UNDER != 0, strike: c.style & host.win.term.rows.STRIKE != 0,
+            fg: t.named(c.ink()), bg: t.named(behind),
+        }
+        return (look, from + a, from + b)
+    }
+    (plain, from + std.num.min(end, at), stop)
+}
+priv fn Term.named(t: Term, s: host.win.term.rows.Shade) -> Color {
+    match s { .Own(i) => t.colors[i], .Rgb(c) => Color { light: 0xFF000000 | c, dark: 0xFF000000 | c } }
+}
+
+// What is composed. `width` is that of the part that is open as it is laid out, blanks at its end included, and `x_of` where one of
+// its places is in that.
+
+/// A step of the input method; what was typed by it goes to Blood.
+pub fn Term.compose(
+    mut t: Term, at: u32, count: u32, text: [u16], from: u32, to: u32, composing: bool, start: u32, move clauses: Vec<host.win.term.compose.Clause>,
+) -> Option<Event> {
+    let final = t.composing.step(at, count, text, from, to, composing, start, move clauses)
+    t.due.redraw = true
+    say(TYPED, host.win.term.wide.narrow(final))
+}
+/// At the cursor, or as far before it as it takes to fit; among all rows.
+pub fn Term.open_box(t: Term, width: f32) -> Rect {
+    let w = width.ceil()
+    Rect { x: max(min(t.x(t.now.col), t.w - t.right - w), t.left), y: t.now.line.to_f32() * t.row, w, h: t.row }
+}
+/// Where a stretch of what is composed is, or the cursor, in the node's points.
+pub fn Term.composed_box(t: Term, from: u32, to: u32, width: f32, x_of: u32 -> f32) -> Rect {
+    let r = t.cells(t.now.line, t.now.col, plus(t.now.col, 1))
+    if t.composing.open() {
+        let (a, b) = (x_of(t.composing.within(from)), x_of(t.composing.within(to)))
+        r = t.open_box(width)
+        r = Rect { x: r.x + min(a, b), y: r.y, w: max((b - a).abs(), 1.0), h: r.h }
+    }
+    Rect { y: r.y + t.shift(), ..r }
+}
+/// Where the menu opens that a key asks for: under the cursor, `at`.
+pub fn Term.menu_at(t: Term, at: Rect) -> Point { Point { x: within(at.x, 0.0, t.w), y: within(at.y + at.h, 0.0, t.h) } }
+
+/// A caret of Windows' own that nobody sees, for the magnifier and others that follow it: in pixels of `window`, 0 for none.
+@derive(Copy, Eq) pub struct Caret { pub window: u64 = 0, pub x: i32 = 0, pub y: i32 = 0, pub h: i32 = 0 }
+/// Puts it at a box in the window's points. Whether it is to be made anew with its height, and whether it is to be moved.
+pub fn Caret.put(mut c: Caret, window: u64, at: Rect, scale: f32) -> (bool, bool) {
+    let next = Caret { window, x: (at.x * scale).round().to_i32(), y: (at.y * scale).round().to_i32(), h: std.num.max((at.h * scale).round().to_i32(), 1) }
+    let makes = next.window != c.window || next.h != c.h
+    let moves = if makes { next.x != -1 || next.y != -1 } else { next.x != c.x || next.y != c.y }
+    c = next
+    (makes, moves)
+}
+
+// Drawing. Colors are places in the terminal's own or made up; one that is clear draws nothing.
+
+/// A stretch to fill; `dim` has less of its color.
+@derive(Copy, Eq) pub struct Block { pub left: f32, pub top: f32, pub right: f32, pub bottom: f32, pub shade: host.win.term.rows.Shade, pub dim: bool = false }
+pub const DIMMED: f32 = 0.6
+
+/// It is drawn with `dots` pixels in a point, moved by `dx`, `dy` in its window. Clip it to `port`, `showing` high.
+pub fn Term.open(mut t: Term, dots: f32, dx: f32, dy: f32) {
+    t.dots = dots
+    t.nudge = whole(t.left, dx, dots) - t.left
+    t.sink = dy
+}
+/// The rows that show, by their places among those that are known.
+pub fn Term.shown(t: Term) -> (u32, u32) {
+    let (first, all) = (t.now.first.to_i64(), t.rows.len().to_i64())
+    let from = std.num.max((t.scroll / t.row).floor().to_i64() - first, 0)
+    let to = std.num.min(((t.scroll + t.showing) / t.row).ceil().to_i64() - first, all)
+    (from.to_u32(), std.num.max(to, from).to_u32())
+}
+/// The top and the end of one of them.
+pub fn Term.band(t: Term, i: u32) -> (f32, f32) {
+    let y = (t.now.first.to_u64() + i.to_u64()).to_f32() * t.row + t.shift()
+    (whole(y, t.sink, t.dots), whole(y + t.row, t.sink, t.dots))
+}
+/// What is behind its letters, and the selection unless it is for paper.
+pub fn Term.under(t: Term, i: u32, top: f32, end: f32, paper: bool, mut to: Vec<Block>) {
+    for c in t.rows.at(i).runs {
+        if c.back() is .Some(shade) { to.push(Block { left: t.x(c.at), top, right: t.x(c.end()), bottom: end, shade }) }
+    }
+    let (line, now) = (plus(t.now.first, i), t.now)
+    if paper || !t.selects() || line < now.from_line || line > now.to_line { return }
+    let (a, b) = (if line == now.from_line { now.from_col } else { 0 }, if line == now.to_line { now.to_col } else { now.cols })
+    if b > a { to.push(Block { left: t.x(a), top, right: t.x(b), bottom: end, shade: .Own(host.win.term.rows.SELECTION) }) }
+}
+// Then its letters, from `left` and `nudge` on at `top` and `base`, each in the `ink` of its run.
+/// The lines under and through its letters.
+pub fn Term.rules(t: Term, i: u32, top: f32, mut to: Vec<Block>) {
+    let on = top + t.base
+    for c in t.rows.at(i).runs {
+        let (under, strike) = (c.style & host.win.term.rows.UNDER != 0, c.style & host.win.term.rows.STRIKE != 0)
+        if c.style & host.win.term.rows.HIDDEN != 0 || !(under || strike) { continue }
+        let all = Block { left: t.x(c.at), top: 0.0, right: t.x(c.end()), bottom: 0.0, shade: c.ink(), dim: c.style & host.win.term.rows.DIM != 0 }
+        if under { let low = whole(on + 2.0, t.sink, t.dots); to.push(Block { top: low, bottom: low + t.thick, ..all }) }
+        if strike { let middle = whole(on - t.font.middle, t.sink, t.dots); to.push(Block { top: middle - t.thick, bottom: middle, ..all }) }
+    }
+}
+/// The cursor, unless something is composed there; an outline one pixel thick while the terminal has no focus.
+pub fn Term.cursor(t: Term) -> Option<(Block, bool)> {
+    if t.now.flags & HAS_CURSOR == 0 { return .None }
+    let i = less(t.now.line, t.now.first)
+    let wide = if t.now.line >= t.now.first && i < t.rows.len() { t.rows.at(i).wide_at(t.now.col) } else { 1 }
+    let r = t.cells(t.now.line, t.now.col, plus(t.now.col, wide))
+    let (y, end) = (whole(r.y + t.shift(), t.sink, t.dots), whole(r.y + r.h + t.shift(), t.sink, t.dots))
+    let (heavy, half) = (max(2.0, t.thick * 2.0), 0.5 / t.dots)
+    let b = Block { left: r.x, top: y, right: r.x + r.w, bottom: end, shade: .Own(host.win.term.rows.CURSOR) }
+    if !t.active { return .Some((Block { left: b.left + half, top: y + half, right: b.right - half, bottom: end - half, ..b }, true)) }
+    // The program's own shape counts before the app's: a box, a line, a bar.
+    let shape = if t.now.shape != 0 { (t.now.shape - 1) / 2 } else { t.shape }
+    if shape == 1 { b.top = end - heavy } else if shape != 0 { b.right = r.x + heavy }
+    .Some((b, false))
+}
+/// What is composed is drawn on a box in the color behind the text, on the baseline of its row.
+pub fn Term.composed_on(t: Term, width: f32) -> Rect { let r = t.open_box(width); Rect { y: whole(r.y + t.shift(), t.sink, t.dots), ..r } }
+/// Then its lines and its caret, or what is selected in it.
+pub fn Term.composed_rules(t: Term, on: Rect, x_of: u32 -> f32, mut to: Vec<Block>) {
+    let y = on.y + t.base + 2.0
+    let all = Block { left: on.x, top: y, right: on.x + on.w, bottom: y + t.thick, shade: .Own(host.win.term.rows.TEXT) }
+    to.push(all)
+    let heavy = y + 2.0 * t.thick
+    // The part that is being converted has a stronger line.
+    for k in t.composing.clauses {
+        let end = plus(k.at, k.count)
+        if !k.bold || end <= t.composing.sent { continue }
+        to.push(Block { left: on.x + x_of(t.composing.within(k.at)) + 1.0, right: on.x + x_of(t.composing.within(end)) - 1.0, bottom: heavy, ..all })
+    }
+    if !t.active { return }
+    let (a, b) = (x_of(t.composing.within(t.composing.first())), x_of(t.composing.within(t.composing.last())))
+    if b > a { to.push(Block { left: on.x + a, right: on.x + b, bottom: heavy, ..all }) }
+    else { to.push(Block { left: on.x + a, top: on.y, right: on.x + a + t.thick, bottom: on.y + on.h, ..all }) }
+}
+
+// The keyboard and the pointer
+
+/// It got the keyboard, or lost it.
+pub fn Term.focus(mut t: Term, on: bool) {
+    t.active = on
+    t.due.redraw = true
+    if !on { t.chars.left() }
+}
+
+/// The phases of a press as Blood reads them.
+const DOWN: u32 = 0
+const MOVED: u32 = 1
+const UP: u32 = 2
+/// And as the host has them.
+const P_DOWN: u32 = 1
+const P_MOVE: u32 = 2
+const P_UP: u32 = 4
+const P_CANCEL: u32 = 8
+const P_HOVER: u32 = 16
+const P_WHEEL: u32 = 32
+const P_LEAVE: u32 = 64
+/// A notch of the wheel, and what Windows says for lines when that is a page.
+const NOTCH: i32 = 120
+const PAGE: u32 = 0xFFFFFFFF
+
+@derive(Copy) pub struct Press {
+    pub phase: u32, pub at: Point, pub button: u32 = 0, pub clicks: u32 = 0, pub mods: u32 = 0,
+    /// A wheel's: in points, as Windows gives it, and whether that is a finger or a pen.
+    pub down: f32 = 0.0, pub raw: i32 = 0, pub hand: bool = false,
+}
+pub enum Pressed {
+    /// It is for what is around the terminal.
+    Other
+    Used(Option<Event>)
+    /// What is being composed ends, and if the terminal is still there it goes on with `down`.
+    Down
+    /// It moved with the button down: after the event is told, `beyond` says whether it is to be pulled.
+    Moved(Event)
+    /// The menu, there.
+    Menu(Point)
+}
+/// `own_menu`: the app gave the terminal a menu. `still`: the user wants less motion. `lines` answers how many a notch scrolls.
+pub fn Term.press(mut t: Term, p: Press, now: f64, own_menu: bool, still: bool, lines: () -> u32) -> Pressed {
+    t.pointer = p.at
+    if p.phase == P_HOVER || p.phase == P_LEAVE {
+        let over = p.phase == P_HOVER && t.rolls() && t.in_track(p.at) && (t.over_it || t.bar_shows(now))
+        if over != t.over_it {
+            t.over_it = over
+            if !over { t.flash(now) }
+            t.due.redraw = true
+        }
+        return if p.phase == P_HOVER { .Used(.None) } else { .Other }
+    }
+    if p.phase == P_WHEEL {
+        // With nothing to scroll the wheel is for what is around the terminal, and with Ctrl it is no scrolling.
+        if !t.rolls() || p.mods & host.win.term.keys.CTRL != 0 || p.down == 0.0 { return .Other }
+        if p.hand || p.raw == 0 || p.raw % NOTCH != 0 { return .Used(t.scroll_to(t.scroll - p.down, false, now)) }
+        let n = lines()
+        let by = p.raw.to_f32() / NOTCH.to_f32() * (if n == PAGE { std.num.max(t.high, 2) - 1 } else { std.num.min(n, 100) }).to_f32()
+        // To whole rows again.
+        return .Used(t.scroll_to((((if t.gliding { t.goal } else { t.scroll }) / t.row).round() - by) * t.row, !still, now))
+    }
+    if p.phase == P_DOWN {
+        if p.button > 1 { return .Other }
+        if p.button == 0 && t.over_bar(p.at, now) {
+            t.held = .Bar
+            let b = t.thumb()
+            // Beside the thumb it jumps there.
+            t.grab = if p.at.y >= b.y && p.at.y < b.y + b.h { p.at.y - b.y } else { b.h / 2.0 }
+            return .Used(t.drag_bar(p.at, now))
+        }
+        // The app's own menu, where it gave the terminal one.
+        return if p.button == 1 && own_menu { .Other } else { .Down }
+    }
+    if p.phase == P_MOVE {
+        if t.held == .Bar { return .Used(t.drag_bar(p.at, now)) }
+        return if t.held == .Selects { .Moved(t.pointed(MOVED, p.at, 1, false)) } else { .Used(.None) }
+    }
+    if p.phase != P_UP && p.phase != P_CANCEL { return .Other }
+    let was = t.held
+    t.held = .Nothing
+    t.pulls = false
+    if was == .Bar { t.flash(now); t.due.redraw = true }
+    if was == .Selects { return .Used(.Some(t.pointed(UP, p.at, 1, false))) }
+    if was == .Menu && p.phase == P_UP { .Menu(p.at) } else { .Used(.None) }
+}
+/// The rest of a press that is `.Down`.
+pub fn Term.down(mut t: Term, p: Press) -> Option<Event> {
+    t.held = if p.button != 0 { .Menu } else { .Selects }
+    if p.button != 0 { .None } else { .Some(t.pointed(DOWN, p.at, p.clicks, p.mods & host.win.term.keys.SHIFT != 0)) }
+}
+priv fn Term.drag_bar(mut t: Term, p: Point, now: f64) -> Option<Event> {
+    let way = t.showing - 4.0 - t.thumb().h
+    t.scroll_to(if way > 0.0 { within((p.y - t.grab - t.port() - 2.0) / way, 0.0, 1.0) * t.most() } else { 0.0 }, false, now)
+}
+priv fn Term.pointed(t: Term, phase: u32, p: Point, clicks: u32, extends: bool) -> Event {
+    let (q, last) = (t.in_rows(p), std.num.max(t.now.lines, 1) - 1)
+    let line = within((q.y / t.row).floor(), 0.0, last.to_f32()).to_u32()
+    let x = within((q.x - t.left) / max(t.font.cell, 0.1), 0.0, 1e6)
+    with(POINTED, [phase, line, t.now.gone, x.to_bits(), std.num.max(clicks, 1), if extends { 1 } else { 0 }])
+}
+/// How far the pointer is beyond an edge; less than 0 above.
+priv fn Term.past(t: Term) -> f32 {
+    let (y, port) = (t.pointer.y, t.port())
+    if y < port { y - port } else { if y > port + t.showing { y - port - t.showing } else { 0.0 } }
+}
+/// Beyond an edge it scrolls on while the pointer rests.
+pub fn Term.beyond(mut t: Term) { t.pulls = t.past() != 0.0 }
+/// One step of that. `.None` when it is over; else what it tells, if anything, and then `pulled`.
+pub fn Term.pull(mut t: Term, now: f64) -> Option<Option<Event>> {
+    let over = t.past()
+    if t.held != .Selects || over == 0.0 { t.pulls = false; return .None }
+    let by = (if over < 0.0 { -1.0 } else { 1.0 }) * t.row * (1.0 + (over.abs() / (2.0 * t.row)).floor())
+    .Some(t.scroll_to(t.scroll + by, false, now))
+}
+pub fn Term.pulled(t: Term) -> Event { t.pointed(MOVED, t.pointer, 1, false) }

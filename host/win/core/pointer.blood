@@ -1,0 +1,1017 @@
+/// The pointer on Windows: what is under it, what a press belongs to, drags, holds, the wheel and the cursor's shape, and
+/// the fingers and pens that host/win/touch leads, pressed with as the mouse is. press.blood has what is decided without
+/// asking Windows.
+namespace host.win.core.pointer
+
+/// What a node asks to hear of the pointer: facet 5 the phases in `mask`, along `axis`; 16 a cursor of its own, `cursor`
+/// while `shaped`; 110 `hover`; 111 a hold, after `hold` ms; 401 `slides`; 640 the phases it hears of a press `inside`.
+@derive(Copy, win.Held) struct Ear {
+    mask: u32 = 0, axis: u32 = 0, inside: u32 = 0, hold: u32 = 0, cursor: u32 = 0,
+    shaped: bool = false, hover: bool = false, slides: bool = false
+}
+const EAR: host.Side<Ear> = host.side("host.win.core.pointer.ear")
+
+/// The press that is held.
+@derive(Copy, win.Held) struct Capture {
+    /// None while nothing is held.
+    w: host.Window,
+    view: host.Ref, taker: host.Ref, point: host.Ref, hold: host.Ref, press: host.Ref, drag: host.Ref, scroll: host.Ref,
+    /// Facet 640, the outermost first.
+    ears: win.List<host.Ref>,
+    start: host.Point, last: host.Point, velocity: host.Point, origin: host.Point,
+    time: f64,
+    button: u32, clicks: u32, axis: u32,
+    held: bool, scrolling: bool, slides: bool,
+    timer: u64,
+    /// A finger or a pen, `host.HAND_…`: it `waits` while it may still turn out to be for something else.
+    waits: bool, hand: u32,
+    /// What a tap does, and what has the keyboard after it.
+    act: host.Ref, focus: host.Ref,
+    lights: u64
+}
+const CAP: win.Fixed<Capture> = win.fixed("host.win.core.pointer.capture")
+
+/// The pointer as it rests or moves.
+@derive(Copy, win.Held) struct Mouse {
+    /// The window it is over, and where.
+    w: host.Window, at: host.Point,
+    /// The innermost first.
+    hovered: win.List<host.Ref>,
+    /// Whose `press` heard it last.
+    direct: host.Ref,
+    shape: win.HCURSOR, asked: bool,
+    /// A pen moves it now, which says itself that it left. Windows says it of the window it `tracked`.
+    by_pen: bool, tracked: win.HWND,
+    /// What is asked for is what lies under a finger.
+    fingers: bool,
+    /// Facet 522: who hears where on the screen the left button goes up.
+    releases: win.List<host.Ref>,
+    clicks: host.win.core.press.Clicks,
+    /// Where a finger was last on the screen, and where the mouse was then.
+    hand_at: win.POINT, hand_mouse: win.POINT, hand_known: bool,
+    /// A touchpad's gesture stays with what it began on, while that is there, until then.
+    gesture: host.Ref, gesture_until: f64
+}
+const MOUSE: win.Fixed<Mouse> = win.fixed("host.win.core.pointer.mouse")
+
+const NOBODY: host.Ref = host.Ref { slot: 0, id: 0 }
+const NOWHERE: host.Window = host.Window { raw: 0 }
+
+fn ear(n: host.Node) -> Ear needs { host.win.All, std.Unsafe } { if n.empty() { Ear {} } else { EAR.find(n) ?? Ear {} } }
+fn ours(p: host.Point) -> host.win.core.press.Point { host.win.core.press.Point { x: p.x, y: p.y } }
+fn theirs(p: host.win.core.press.Point) -> host.Point { host.Point { x: p.x, y: p.y } }
+fn refs(l: win.List<host.Ref>) -> Vec<host.Ref> needs { host.win.All, std.Unsafe } {
+    let all: Vec<host.Ref> = []
+    for i in 0..l.len() { all.push(l.get(i)) }
+    all
+}
+fn listed(all: [host.Ref]) -> win.List<host.Ref> needs { host.win.All, std.Unsafe } {
+    let l: win.List<host.Ref> = win.List.new()
+    for r in all { l.push(r) }
+    l
+}
+/// Runs `f` with `state` on the UI thread in `ms`; what comes back is for `host.cancel`.
+@inline fn after_ms<T: std.Copy + win.Held>(ms: u32, move state: T, f: (T) -> ()) -> u64 needs { host.win.All, std.Unsafe } {
+    let box = win.boxed(move state)
+    defer box.release()
+    host.win.core.time.after(ms, { box => f(win.unboxed<T>(box)) }, box.it())
+}
+
+/// The keys held now.
+pub fn mods() -> u32 needs { host.win.All } {
+    host.win.core.press.mods_of(win.GetKeyState(win.VK_SHIFT.to_i32()) < 0, win.GetKeyState(win.VK_CONTROL.to_i32()) < 0,
+        win.GetKeyState(win.VK_MENU.to_i32()) < 0)
+}
+/// Whether a press acts on `n`: it is there to be met at all.
+pub fn acts(n: host.Node) -> bool needs { host.win.All, std.Unsafe } {
+    let p = n.parent()
+    let takes = host.F_TAP | host.F_DOUBLE | host.F_DRAG | host.F_WINDOW_DRAG | host.F_MENU | host.F_PRESS
+    if n.carries() || n.heeds() || (!p.empty() && p.rows_move()) || (n.paint().flags & takes) != 0 || host.win.core.focus.can_focus(n) { return true }
+    let e = ear(n)
+    e.mask != 0 || e.hold != 0 || e.hover || e.shaped
+}
+/// Sets or clears `host.S_…` bits, and draws it again when they changed.
+fn set_state(n: host.Node, bits: u32, on: bool) needs { host.win.All, std.Unsafe } {
+    if n.empty() { return }
+    let was = n.state()
+    let to = if on { was | bits } else { was & (0xFFFF_FFFF ^ bits) }
+    if to == was { return }
+    n.set_state(to)
+    n.redraw()
+}
+fn inside(n: host.Node, p: host.Point) -> bool needs { host.win.All, std.Unsafe } { host.win.core.node.inside(n, p) }
+fn told(w: host.Window, phase: u32, p: host.Point, under: host.Node) needs { host.win.All, std.Unsafe } { host.win.core.hooks.tell_pointer(w, phase, p, under) }
+fn pressed(n: host.Node, phase: u32, at: host.Point) -> bool needs { host.win.All, std.Unsafe } {
+    host.its().press(n, host.Press { phase, at, mods: mods() })
+}
+
+/// `p` of the window the pointer is in, in the points of a node that may be in a panel of it, or in what a panel is over.
+fn point_for(n: host.Node, p: host.Point) -> host.Point needs { host.win.All, std.Unsafe } {
+    let w = n.window()
+    let c = CAP.get()
+    let over = if !c.w.empty() { c.w } else { MOUSE.get().w }
+    let q = if !over.empty() && !w.empty() && w != over { w.from_screen(over.screen(p)) } else { p }
+    n.local(q)
+}
+/// What is under the pointer while `w` holds it, in whichever of the app's windows that is.
+fn across(w: host.Window, p: host.Point) -> host.Node needs { host.win.All, std.Unsafe } {
+    let other = host.window_of(win.WindowFromPoint(w.screen(p)))
+    if other.empty() || other == w || host.win.core.window.host_of(other) != host.win.core.window.host_of(w) { return w.under(p) }
+    other.under(other.from_screen(w.screen(p)))
+}
+
+// ---- Telling Blood
+
+fn send(n: host.Node, code: u32, phase: u32, at: host.Point, d: host.Point, v: host.Point, button: u32, clicks: u32) needs { host.win.All, std.Unsafe } {
+    let p = point_for(n, at)
+    let f = n.frame()
+    let b = host.bytes()
+    b.u32(phase)
+    for x in [p.x, p.y, f.w, f.h, d.x, d.y, v.x, v.y] { b.f32(x) }
+    b.u32(button)
+    b.u32(mods())
+    b.u32(clicks)
+    host.emit(n.slot(), code, 0.0, b.all())
+}
+fn send_held(n: host.Node, code: u32, phase: u32) needs { host.win.All, std.Unsafe } {
+    let c = CAP.get()
+    send(n, code, phase, c.last, host.Point { x: c.last.x - c.start.x, y: c.last.y - c.start.y }, c.velocity, c.button, c.clicks)
+}
+fn tell_point(phase: u32) needs { host.win.All, std.Unsafe } {
+    let n = CAP.get().point.get()
+    if !n.empty() && (ear(n).mask & phase) != 0 { send_held(n, 3, phase) }
+}
+fn tell_ears(phase: u32) needs { host.win.All, std.Unsafe } {
+    for r in refs(CAP.get().ears) {
+        let n = r.get()
+        if !n.empty() && (ear(n).inside & phase) != 0 { send_held(n, 7300, phase) }
+    }
+}
+fn tell_taker(phase: u32) -> bool needs { host.win.All, std.Unsafe } {
+    let c = CAP.get()
+    let n = c.taker.get()
+    if n.empty() { return false }
+    let _ = host.its().press(n, host.Press { phase, at: n.local(c.last), button: c.button, clicks: c.clicks, mods: mods(), hand: c.hand })
+    true
+}
+/// Those of facet 640 around `under`, the outermost first.
+fn gather_ears(under: host.Node) needs { host.win.All, std.Unsafe } {
+    let found: Vec<host.Ref> = []
+    let n = under
+    while !n.empty() {
+        if ear(n).inside != 0 { found.push(n.keep()) }
+        n = n.outward()
+    }
+    found.reverse()
+    let l = listed(found[..])
+    CAP.edit({ mut c => c.ears = l })
+}
+
+// ---- Hovering
+
+fn set_hovered(now: [host.Ref]) needs { host.win.All, std.Unsafe } {
+    let was = refs(MOUSE.get().hovered)
+    let l = listed(now)
+    MOUSE.edit({ mut m => m.hovered = l })
+    let ids_was: Vec<u64> = []
+    for r in was { ids_was.push(r.id) }
+    let ids_now: Vec<u64> = []
+    for r in now { ids_now.push(r.id) }
+    let c = host.win.core.press.changes(ids_was[..], ids_now[..])
+    for id in c.off { turn(of_id(was[..], id), false) }
+    for id in c.on { turn(of_id(now, id), true) }
+}
+fn of_id(all: [host.Ref], id: u64) -> host.Ref {
+    for r in all { if r.id == id { return r } }
+    NOBODY
+}
+fn turn(r: host.Ref, on: bool) needs { host.win.All, std.Unsafe } {
+    let n = r.get()
+    if n.empty() { return }
+    set_state(n, host.S_HOVERED, on)
+    if ear(n).hover { host.emit(n.slot(), 5, if on { 1.0 } else { 0.0 }, []) }
+}
+/// A cursor of the system by its FACET_CURSOR number.
+fn system(which: i64) -> win.HCURSOR needs { host.win.All } {
+    let id = host.win.core.press.cursor_id(which)
+    if id == 0 { win.HCURSOR { raw: 0 } } else { win.LoadCursorW(win.HINSTANCE { raw: 0 }, win.numbered(id.to_u64())) }
+}
+fn shape_for(n: host.Node) -> win.HCURSOR needs { host.win.All, std.Unsafe } {
+    let at = n
+    while !at.empty() {
+        let p = point_for(at, MOUSE.get().at)
+        let own = host.its().systemCursor(at, p)
+        if own.raw != 0 { return own }
+        let e = ear(at)
+        if e.shaped { return system(e.cursor.to_i64()) }
+        let c = host.its().cursor(at, p)
+        if c != 0 { return system(c.to_i64()) }
+        let flags = at.paint().flags
+        if at.kind() == host.K_BOX && (flags & host.F_DRAG) != 0 { return system(host.win.core.press.drag_cursor(flags)) }
+        at = at.parent()
+    }
+    system(0)
+}
+fn sliding(n: host.Node) -> bool needs { host.win.All, std.Unsafe } {
+    let at = n
+    while !at.empty() {
+        if ear(at).slides { return true }
+        at = at.outward()
+    }
+    false
+}
+/// Facet 522 is told where on the screen the left button goes up, from the top left of the main monitor, before the
+/// pointer's own release.
+fn tell_releases(w: host.Window, p: host.Point) needs { host.win.All, std.Unsafe } {
+    let all = refs(MOUSE.get().releases)
+    let at = w.screen(p)
+    let m = win.cell(win.MONITORINFO { cbSize: win.size_MONITORINFO })
+    defer m.release()
+    let _ = win.GetMonitorInfoW(win.MonitorFromPoint(win.POINT {}, win.MONITOR_DEFAULTTOPRIMARY), m.at())
+    let screen = m.get().rcMonitor
+    let dots = w.scale()
+    let b = host.bytes()
+    b.f32((at.x - screen.left).to_f32() / dots)
+    b.f32((at.y - screen.top).to_f32() / dots)
+    for r in all {
+        let n = r.get()
+        if !n.empty() && n.window() == w { host.emit(n.slot(), 6201, 0.0, b.all()) }
+    }
+}
+/// Looks at what is under the pointer now. `moved` when it is because the pointer did.
+fn look(moved: bool) needs { host.win.All, std.Unsafe } {
+    let m = MOUSE.get()
+    let w = m.w
+    if w.empty() { set_hovered([]); return }
+    let c = CAP.get()
+    let holds = !c.w.empty()
+    let under = if holds && c.slides { across(w, m.at) } else { w.under(m.at) }
+    let held = if holds { c.view.get() } else { host.NONE }
+    let slides = holds && sliding(under)
+    let now: Vec<host.Ref> = []
+    let n = under
+    while !n.empty() {
+        let e = ear(n)
+        let wants = host.win.core.node.has_looks(n) || e.hover || (e.mask & host.P_HOVER) != 0
+        if host.win.core.press.hovers(wants, holds, slides, wants && holds && !slides && held.is_in(n)) { now.push(n.keep()) }
+        n = n.parent()
+    }
+    let shape = shape_for(if !held.empty() { held } else { under })
+    if shape != MOUSE.get().shape {
+        MOUSE.edit({ mut s => s.shape = shape })
+        let _ = win.SetCursor(shape)
+    }
+    set_hovered(now[..])
+    if !moved { return }
+    if CAP.get().w.empty() {
+        // One that follows the pointer itself, before those that only ask Blood.
+        let direct = host.NONE
+        let at = under
+        while !at.empty() && direct.empty() {
+            if pressed(at, host.P_HOVER, at.local(MOUSE.get().at)) { direct = at }
+            at = at.parent()
+        }
+        let was = MOUSE.get().direct.get()
+        if !was.empty() && was != direct { let _ = pressed(was, host.P_LEAVE, was.local(MOUSE.get().at)) }
+        let kept = direct.keep()
+        MOUSE.edit({ mut s => s.direct = kept })
+    }
+    for r in now {
+        let h = r.get()
+        if !h.empty() && (ear(h).mask & host.P_HOVER) != 0 {
+            if !CAP.get().w.empty() && !slides { return }
+            send(h, 3, host.P_HOVER, MOUSE.get().at, host.ZERO, host.ZERO, 0, 0)
+            return
+        }
+    }
+}
+/// Looks again at what is under a pointer that rests, after things moved: once, after what runs now.
+pub fn repick() needs { host.win.All, std.Unsafe } {
+    let m = MOUSE.get()
+    if m.w.empty() || m.asked { return }
+    MOUSE.edit({ mut s => s.asked = true })
+    host.soon({ => repicked() })
+}
+fn repicked() needs { host.win.All, std.Unsafe } {
+    MOUSE.edit({ mut s => s.asked = false })
+    look(false)
+}
+fn left(w: host.Window) needs { host.win.All, std.Unsafe } {
+    if MOUSE.get().w != w { return }
+    MOUSE.edit({ mut s => s.w = NOWHERE })
+    set_hovered([])
+    let m = MOUSE.get()
+    MOUSE.edit({ mut s => s.direct = NOBODY })
+    let was = m.direct.get()
+    if !was.empty() { let _ = pressed(was, host.P_LEAVE, was.local(m.at)) }
+}
+fn over(w: host.Window, p: host.Point) needs { host.win.All, std.Unsafe } {
+    let was = MOUSE.get().w
+    if was != w {
+        if !was.empty() { left(was) }
+        MOUSE.edit({ mut s => s.w = w; s.shape = win.HCURSOR { raw: 0 } })
+    }
+    // A pen says itself that it left. Windows says it once, also while a press is held, and is asked again then.
+    let m = MOUSE.get()
+    let h = w.hwnd()
+    if !m.by_pen && CAP.get().w.empty() && m.tracked != h {
+        let t = win.TRACKMOUSEEVENT { cbSize: win.size_TRACKMOUSEEVENT, dwFlags: win.TME_LEAVE, hwndTrack: h }
+        if win.TrackMouseEvent(mut t) != 0 { MOUSE.edit({ mut s => s.tracked = h }) }
+    }
+    MOUSE.edit({ mut s => s.at = p })
+}
+/// Whether the pointer is over what `w` shows, with nothing before it that would hear it.
+fn is_over(w: host.Window) -> bool needs { host.win.All, std.Unsafe } {
+    let p = win.POINT {}
+    if win.GetCursorPos(mut p) == 0 { return false }
+    let h = w.hwnd()
+    win.WindowFromPoint(p) == h && win.SendMessageW(h, win.WM_NCHITTEST, 0, host.win.core.press.lparam_of(p.x, p.y)) == win.HTCLIENT.to_i64()
+}
+
+// ---- Presses
+
+fn where_pointer(w: host.Window) -> host.Point needs { host.win.All, std.Unsafe } {
+    let p = win.POINT {}
+    let _ = win.GetCursorPos(mut p)
+    let _ = win.ScreenToClient(w.hwnd(), mut p)
+    let dots = w.scale()
+    host.Point { x: p.x.to_f32() / dots, y: p.y.to_f32() / dots }
+}
+fn set_press(to: host.Node) needs { host.win.All, std.Unsafe } {
+    let was = CAP.get().press.get()
+    if was == to { return }
+    set_state(was, host.S_PRESSED, false)
+    let kept = to.keep()
+    CAP.edit({ mut c => c.press = kept })
+}
+fn end() needs { host.win.All, std.Unsafe } {
+    let c = CAP.get()
+    host.cancel(c.timer)
+    host.cancel(c.lights)
+    CAP.set(win.get_at<Capture>(0))
+    if !c.w.empty() && win.GetCapture() == c.w.hwnd() { let _ = win.ReleaseCapture() }
+}
+/// Ends the press, as if Windows had taken the pointer. With a window: only one that it holds, and the pointer left it.
+pub fn cancel_pointer(w: host.Window) needs { host.win.All, std.Unsafe } {
+    let c = CAP.get()
+    if c.w.empty() || (!w.empty() && c.w != w) { if !w.empty() { left(w) }; return }
+    let was = c.w
+    let hand = c.hand
+    if c.button == 0 { told(was, host.P_CANCEL, c.last, host.NONE) }
+    set_press(host.NONE)
+    if !tell_taker(host.P_CANCEL) && !CAP.get().scrolling { tell_point(host.P_CANCEL) }
+    tell_ears(host.P_CANCEL)
+    end()
+    if !w.empty() { left(was) } else if hand == 0 { look(false) }
+}
+/// Ends the press `w` holds, if there is one.
+pub fn cancel_press_in(w: host.Window) needs { host.win.All, std.Unsafe } { if CAP.get().w == w { cancel_pointer(NOWHERE) } }
+pub fn pointer_gone(n: host.Node) needs { host.win.All, std.Unsafe } {
+    if MOUSE.get().direct.id == n.id() { MOUSE.edit({ mut s => s.direct = NOBODY }) }
+}
+
+fn menu_at(n: host.Node) -> host.Node needs { host.win.All, std.Unsafe } {
+    let at = n
+    while !at.empty() {
+        if (at.paint().flags & host.F_MENU) != 0 { return at }
+        at = at.outward()
+    }
+    host.NONE
+}
+/// The next press is a first one, however soon it comes.
+pub fn forget_clicks() needs { host.win.All, std.Unsafe } { MOUSE.edit({ mut s => s.clicks.forget() }) }
+/// How many presses this one is in a row.
+fn count(w: host.Window, p: host.Point, button: u32, hand: bool) -> u32 needs { host.win.All, std.Unsafe } {
+    let now = host.now()
+    let dots = w.scale()
+    let slop = host.win.core.press.slop(hand, dots, win.GetSystemMetrics(win.SM_CXDOUBLECLK.to_i32()), win.GetSystemMetrics(win.SM_CYDOUBLECLK.to_i32()))
+    let time = win.GetDoubleClickTime().to_f64()
+    let h = w.hwnd().raw
+    let at = ours(p)
+    MOUSE.edit({ mut s => s.clicks.count(h, at, button, now, dots, slop, time) })
+}
+/// Asks the app for the context menu of what a press meets, as the right button does. False when nothing there has one.
+pub fn ask_menu(under: host.Node) -> bool needs { host.win.All, std.Unsafe } {
+    let m = menu_at(under)
+    if m.empty() { return false }
+    let asked = m.keep()
+    host.event(host.EV_MENU, m.slot(), 0.0, 0.0, [])
+    let still = asked.get()
+    if !still.empty() { host.win.core.hooks.tell_menu(still, false) }
+    true
+}
+fn hold() needs { host.win.All, std.Unsafe } {
+    let r = CAP.get().hold
+    let h = r.get()
+    if h.empty() { return }
+    let t = after_ms(ear(h).hold, r, { r => held_on(r) })
+    CAP.edit({ mut c => c.timer = t })
+}
+fn held_on(r: host.Ref) needs { host.win.All, std.Unsafe } {
+    CAP.edit({ mut c => c.timer = 0; c.held = true })
+    let n = r.get()
+    if !n.empty() { host.emit(n.slot(), 6, 0.0, []) }
+}
+fn node_at(all: [host.Node], i: Option<u64>) -> host.Node { match i { .Some(k) => all[k], .None => host.NONE } }
+fn kept_at(all: [host.Node], i: Option<u64>) -> host.Ref needs { std.Unsafe } { node_at(all, i).keep() }
+/// What the walk from `under` outwards needs to know of `n`, pressed at `p` of the window.
+fn link(n: host.Node, p: host.Point, walk: host.win.core.press.Walk, w: host.Window) -> host.win.core.press.Link needs { host.win.All, std.Unsafe } {
+    let e = ear(n)
+    host.win.core.press.Link {
+        presses: (e.mask & host.win.core.press.PRESSES) != 0, axis: e.axis, hold: e.hold != 0,
+        focuses: host.its().focuses(n, n.local(p)),
+        can_focus: walk.focus is .None && host.win.core.focus.can_focus(n),
+        rows: !(walk.action is .None) && host.win.core.focus.takes_rows(n, w),
+        flags: n.paint().flags
+    }
+}
+fn down(w: host.Window, p: host.Point, button: u32) needs { host.win.All, std.Unsafe } {
+    host.win.core.focus.clicked()
+    if !CAP.get().w.empty() { return } // another button while one is held
+    over(w, p)
+    let under = w.under(p)
+    look(false)
+    let clicks = count(w, p, button, false)
+    let (view, now) = (under.keep(), host.now())
+    CAP.edit({ mut c => c.w = w; c.view = view; c.start = p; c.last = p; c.time = now; c.button = button; c.clicks = clicks })
+    let _ = win.SetCapture(w.hwnd())
+    if button == 0 { told(w, host.P_DOWN, p, under) }
+    gather_ears(under)
+    tell_ears(host.P_DOWN)
+    if CAP.get().w != w { return } // hearing of it, the app opened a dialog or closed the window
+    under = CAP.get().view.get()
+
+    let walk = host.win.core.press.Walk.mouse(button)
+    let nodes: Vec<host.Node> = []
+    let n = under
+    while !n.empty() {
+        let took = walk.offers() && host.its().press(n, host.Press { phase: host.P_DOWN, at: n.local(p), button, clicks, mods: mods() })
+        walk.step(link(n, p, walk, w), took)
+        nodes.push(n)
+        n = n.parent()
+    }
+    let (taker, point, held, axis) = (kept_at(nodes[..], walk.taker), kept_at(nodes[..], walk.point), kept_at(nodes[..], walk.hold), walk.axis)
+    // What took the press may have ended it.
+    if CAP.get().w == w { CAP.edit({ mut c => c.taker = taker; c.point = point; c.hold = held; c.axis = axis }) }
+    let action = node_at(nodes[..], walk.action)
+    let focus = node_at(nodes[..], walk.focus)
+    if !focus.empty() && w.focused() != focus { w.focus(focus, host.CLICKED) }
+    if CAP.get().axis != 0 {
+        let s = host.win.core.scroll.around(under)
+        let kept = s.keep()
+        CAP.edit({ mut c => c.scroll = kept })
+        if !s.empty() {
+            let at = host.win.core.scroll.scrolled(s).at
+            CAP.edit({ mut c => c.origin = at })
+        } else {
+            CAP.edit({ mut c => c.axis = 0 })
+        }
+    }
+    if button == 1 && CAP.get().taker.id == 0 { let _ = ask_menu(under) }
+    if button == 0 && !action.empty() {
+        let f = action.paint().flags
+        let slot = action.slot()
+        let kept = action.keep()
+        if (f & host.F_PRESS) != 0 { CAP.edit({ mut c => c.press = kept }); set_state(action, host.S_PRESSED, true) }
+        if (f & host.F_DRAG) != 0 { CAP.edit({ mut c => c.drag = kept }) }
+        let slides = sliding(action)
+        CAP.edit({ mut c => c.slides = slides })
+        // Hearing of the press, Blood may have given its slot to another.
+        if action.live() {
+            match host.win.core.press.on_down(f, clicks) {
+                .Double => host.event(host.EV_DOUBLE, slot, 0.0, 0.0, []),
+                .Tap => host.event(host.EV_TAP, slot, mods().to_f32(), 0.0, []),
+                .Nothing => {},
+            }
+        }
+    }
+    if CAP.get().w != w { return }
+    hold()
+    tell_point(host.P_DOWN)
+}
+/// Where the press is now, and how fast it moves.
+fn follow(p: host.Point) needs { host.win.All, std.Unsafe } {
+    let c = CAP.get()
+    let now = host.now()
+    let v = theirs(host.win.core.press.follow(ours(c.velocity), p.x - c.last.x, p.y - c.last.y, (now - c.time) / 1000.0))
+    CAP.edit({ mut s => s.velocity = v; s.time = now; s.last = p })
+}
+/// A hold ends once the press is let go, went too far, or left what is held.
+fn hold_ends(p: host.Point, up: bool, far: f32) needs { host.win.All, std.Unsafe } {
+    let c = CAP.get()
+    if c.timer == 0 { return }
+    let h = c.hold.get()
+    let outside = !up && far <= host.win.core.press.SLOP && !h.empty() && !inside(h, h.local(p))
+    if !host.win.core.press.ends_hold(up, far, outside) { return }
+    host.cancel(c.timer)
+    CAP.edit({ mut s => s.timer = 0 })
+}
+/// In a menu the press goes on to the item under the pointer.
+fn slide(w: host.Window, p: host.Point) needs { host.win.All, std.Unsafe } {
+    if !CAP.get().slides { return }
+    let to = host.NONE
+    let under = across(w, p)
+    if sliding(under) {
+        let n = under
+        while !n.empty() && to.empty() {
+            if (n.paint().flags & host.F_PRESS) != 0 { to = n }
+            n = n.parent()
+        }
+    }
+    set_press(to)
+}
+/// A drag that a container around the pressed node takes is no press.
+fn container_drags(far: f32) needs { host.win.All, std.Unsafe } {
+    let point = CAP.get().point.get()
+    if point.empty() { return }
+    let press = CAP.get().press.get()
+    if host.win.core.press.container_drags(far, (ear(point).mask & host.P_MOVE) != 0, !press.empty() && press != point && press.is_in(point)) { set_press(host.NONE) }
+}
+/// EV_DRAG for what drags, by how far the press moved along its way.
+fn dragged(dx: f32, dy: f32) needs { host.win.All, std.Unsafe } {
+    let drag = CAP.get().drag.get()
+    if drag.empty() { return }
+    host.event(host.EV_DRAG, drag.slot(), if (drag.paint().flags & host.F_DRAG_Y) != 0 { dy } else { dx }, 0.0, [])
+}
+fn step(w: host.Window, p: host.Point, up: bool) needs { host.win.All, std.Unsafe } {
+    over(w, p)
+    let last = CAP.get().last
+    let (dx, dy) = (p.x - last.x, p.y - last.y)
+    follow(p)
+    let phase = if up { host.P_UP } else { host.P_MOVE }
+    if CAP.get().button == 0 { told(w, phase, p, host.NONE) }
+    if up && CAP.get().button == 0 && MOUSE.get().releases.len() > 0 { tell_releases(w, p); if CAP.get().w != w { return } }
+    tell_ears(phase)
+    if CAP.get().w != w { return }
+    let c = CAP.get()
+    if c.scrolling && c.scroll.id == 0 { if up { end(); look(true) }; return } // a part has it
+    if tell_taker(phase) { if up { end(); look(true) } else { look(false) }; return }
+
+    let (x, y) = (p.x - c.start.x, p.y - c.start.y)
+    let far = host.win.core.press.far(ours(c.start), ours(p))
+    hold_ends(p, up, far)
+    slide(w, p)
+    match host.win.core.press.scrolls(CAP.get().axis, x, y) {
+        .Some(scrolls) => {
+            CAP.edit({ mut s => s.scrolling = scrolls; s.axis = 0 })
+            if scrolls {
+                host.cancel(CAP.get().timer)
+                CAP.edit({ mut s => s.timer = 0 })
+                set_press(host.NONE)
+                tell_point(host.P_CANCEL)
+            }
+        }
+        .None => {}
+    }
+    container_drags(far)
+    if CAP.get().scrolling {
+        let s = CAP.get().scroll.get()
+        let o = CAP.get().origin
+        if !s.empty() {
+            host.win.core.scroll.scroll_to(s, host.Point { x: o.x - x, y: o.y - y }, false)
+            if up { host.win.core.scroll.let_go(s) }
+        }
+        if up { end() }
+        return
+    }
+    let press = CAP.get().press.get()
+    let within = !press.empty() && (press.paint().flags & host.F_PRESS) != 0 && inside(press, point_for(press, p))
+    set_state(press, host.S_PRESSED, !up && within)
+    if !up { dragged(dx, dy) }
+    if CAP.get().w != w { return }
+    if CAP.get().axis == 0 || up { tell_point(phase) }
+    if !up { look(true); return }
+    let held = CAP.get()
+    let tapped = if within && !held.held { held.press } else { NOBODY }
+    end()
+    let n = tapped.get()
+    if !n.empty() && (n.paint().flags & host.F_PRESS) != 0 { host.event(host.EV_TAP, n.slot(), mods().to_f32(), 0.0, []) }
+    look(true)
+}
+
+// ---- Fingers and pens, as host/win/touch leads them
+
+/// What is asked for is what lies under a finger: bars that are thin do not count.
+pub fn for_fingers() -> bool needs { host.win.All, std.Unsafe } { MOUSE.get().fingers }
+/// `under` for a finger, which goes through the scroll bars.
+pub fn under_finger(w: host.Window, p: host.Point) -> host.Node needs { host.win.All, std.Unsafe } {
+    MOUSE.edit({ mut s => s.fingers = true })
+    let n = w.under(p)
+    MOUSE.edit({ mut s => s.fingers = false })
+    n
+}
+fn hand_at(w: host.Window, p: host.Point) needs { host.win.All, std.Unsafe } {
+    let at = w.screen(p)
+    let mouse = win.POINT {}
+    let known = win.GetCursorPos(mut mouse) != 0
+    MOUSE.edit({ mut s => s.hand_at = at; s.hand_mouse = mouse; s.hand_known = known })
+}
+/// Where on the screen the pointer is: the finger or pen that pressed last, or the mouse once that moved.
+pub fn pointer_at() -> win.POINT needs { host.win.All, std.Unsafe } {
+    let p = win.POINT {}
+    let _ = win.GetCursorPos(mut p)
+    let m = MOUSE.get()
+    if m.hand_known && p == m.hand_mouse { m.hand_at } else { p }
+}
+/// Which ways a drag from `at`, in its own points, is for `n` itself: 1 sideways, 2 up and down.
+pub fn drag_ways(n: host.Node, at: host.Point) -> u32 needs { host.win.All, std.Unsafe } {
+    let e = ear(n)
+    host.win.core.press.drag_ways(host.its().drags(n, at), n.paint().flags, e.mask, e.axis)
+}
+/// Blood asked to hear when the pointer is held on it (facet 111).
+pub fn hears_hold(n: host.Node) -> bool needs { host.win.All, std.Unsafe } { ear(n).hold != 0 }
+
+fn hand_focus() needs { host.win.All, std.Unsafe } {
+    let c = CAP.get()
+    let f = c.focus.get()
+    if !f.empty() && c.w.focused() != f { c.w.focus(f, host.CLICKED) }
+    CAP.edit({ mut s => s.focus = NOBODY })
+}
+/// Has what follows the pointer itself take the press, which it was not told of yet.
+fn hand_take(clicks: u32) -> bool needs { host.win.All, std.Unsafe } {
+    let stop = CAP.get().act.get()
+    let n = CAP.get().view.get()
+    while !n.empty() {
+        let c = CAP.get()
+        if host.its().press(n, host.Press { phase: host.P_DOWN, at: n.local(c.start), button: c.button, clicks, mods: mods(), hand: c.hand }) {
+            if CAP.get().w.empty() { return true }
+            let taker = n.keep()
+            CAP.edit({ mut s => s.taker = taker; s.clicks = clicks })
+            host.cancel(CAP.get().timer)
+            CAP.edit({ mut s => s.timer = 0 })
+            tell_point(host.P_CANCEL)
+            CAP.edit({ mut s => s.point = NOBODY; s.drag = NOBODY; s.act = NOBODY })
+            set_press(host.NONE)
+            host.cancel(CAP.get().lights)
+            CAP.edit({ mut s => s.lights = 0 })
+            return true
+        }
+        if n == stop { break }
+        n = n.parent()
+    }
+    false
+}
+/// A finger or a pen is down on `under`. While it `waits` it may still be for something else, a scroll view say: what is
+/// under it looks pressed after a moment, and hears no moves.
+pub fn hand_down(w: host.Window, p: host.Point, under: host.Node, hand: u32, button: u32, waits: bool) needs { host.win.All, std.Unsafe } {
+    if !CAP.get().w.empty() { cancel_pointer(NOWHERE) }
+    hand_at(w, p)
+    if button != 0 {
+        MOUSE.edit({ mut s => s.by_pen = true })
+        down(w, p, button)
+        MOUSE.edit({ mut s => s.by_pen = false })
+        if !CAP.get().w.empty() {
+            CAP.edit({ mut s => s.hand = hand })
+            if win.GetCapture() == w.hwnd() { let _ = win.ReleaseCapture() }
+        }
+        return
+    }
+    host.win.core.focus.clicked()
+    let (view, now) = (under.keep(), host.now())
+    CAP.edit({ mut c => c.w = w; c.hand = hand; c.waits = waits; c.view = view; c.start = p; c.last = p; c.time = now; c.button = 0 })
+    let clicks = count(w, p, 0, true)
+    CAP.edit({ mut c => c.clicks = clicks })
+    told(w, host.P_DOWN, p, under)
+    gather_ears(under)
+    tell_ears(host.P_DOWN)
+    if CAP.get().w != w { return }
+    let walk = host.win.core.press.Walk.hand()
+    let nodes: Vec<host.Node> = []
+    let n = CAP.get().view.get()
+    while !n.empty() {
+        walk.step(link(n, p, walk, w), false)
+        nodes.push(n)
+        n = n.parent()
+    }
+    let action = node_at(nodes[..], walk.action)
+    let (point, held, focus, act) = (kept_at(nodes[..], walk.point), kept_at(nodes[..], walk.hold), kept_at(nodes[..], walk.focus), action.keep())
+    CAP.edit({ mut c => c.point = point; c.hold = held; c.focus = focus; c.act = act })
+    if !action.empty() {
+        let f = action.paint().flags
+        if (f & host.F_PRESS) != 0 { CAP.edit({ mut c => c.press = act }) }
+        if (f & host.F_DRAG) != 0 { CAP.edit({ mut c => c.drag = act }) }
+        let slides = sliding(action)
+        CAP.edit({ mut c => c.slides = slides })
+    }
+    // What looks pressed says so once it is likely that nothing scrolls.
+    if CAP.get().press.id != 0 {
+        if !waits {
+            set_state(action, host.S_PRESSED, true)
+        } else {
+            let t = after_ms(host.win.core.press.LIGHTS, 0u32, { _ => lit() })
+            CAP.edit({ mut c => c.lights = t })
+        }
+    }
+    if !waits {
+        hand_focus()
+        if CAP.get().w == w && hand_take(CAP.get().clicks) { return }
+    }
+    if CAP.get().w != w { return }
+    hold()
+    tell_point(host.P_DOWN)
+}
+fn lit() needs { host.win.All, std.Unsafe } {
+    CAP.edit({ mut c => c.lights = 0 })
+    set_state(CAP.get().press.get(), host.S_PRESSED, true)
+}
+/// One that waited drags what it is on.
+pub fn hand_drags() needs { host.win.All, std.Unsafe } {
+    let c = CAP.get()
+    if c.w.empty() || !c.waits { return }
+    CAP.edit({ mut s => s.waits = false })
+    host.cancel(c.lights)
+    CAP.edit({ mut s => s.lights = 0 })
+    hand_focus()
+    if !CAP.get().w.empty() { let _ = hand_take(CAP.get().clicks) }
+}
+/// It rested on a text: a word is selected, and more as it moves. False when nothing there selects.
+pub fn hand_selects() -> bool needs { host.win.All, std.Unsafe } {
+    let c = CAP.get()
+    if c.w.empty() || !c.waits { return false }
+    CAP.edit({ mut s => s.waits = false })
+    hand_focus()
+    !CAP.get().w.empty() && hand_take(2)
+}
+/// The press that is held is for something else from now on: what it was on hears P_CANCEL and nothing happens on release.
+pub fn press_taken() needs { host.win.All, std.Unsafe } {
+    let c = CAP.get()
+    if c.w.empty() || c.scrolling { return }
+    CAP.edit({ mut s => s.scrolling = true; s.scroll = NOBODY; s.axis = 0 })
+    host.cancel(c.timer)
+    host.cancel(c.lights)
+    CAP.edit({ mut s => s.timer = 0; s.lights = 0 })
+    set_press(host.NONE)
+    if tell_taker(host.P_CANCEL) { CAP.edit({ mut s => s.taker = NOBODY }) } else { tell_point(host.P_CANCEL) }
+}
+/// A finger or a pen is elsewhere, or was lifted there. A tap is told then.
+pub fn hand_moved(w: host.Window, p: host.Point, up: bool) needs { host.win.All, std.Unsafe } {
+    let c = CAP.get()
+    if c.w != w || c.hand == 0 { return }
+    hand_at(w, p)
+    let (dx, dy) = (p.x - c.last.x, p.y - c.last.y)
+    follow(p)
+    let phase = if up { host.P_UP } else { host.P_MOVE }
+    if CAP.get().button == 0 { told(w, phase, p, host.NONE) }
+    if up && CAP.get().button == 0 && MOUSE.get().releases.len() > 0 { tell_releases(w, p); if CAP.get().w != w { return } }
+    tell_ears(phase)
+    if CAP.get().w != w { return }
+    if CAP.get().scrolling { if up { end() }; return }
+    if up && CAP.get().waits {
+        // A tap: all that waited comes now.
+        CAP.edit({ mut s => s.waits = false })
+        hand_focus()
+        if CAP.get().w != w { return }
+        let _ = hand_take(CAP.get().clicks)
+        if CAP.get().w != w { return }
+    }
+    let taker = CAP.get().taker
+    if tell_taker(phase) {
+        if !up { return }
+        end()
+        // Nothing is over it any more.
+        let n = taker.get()
+        if !n.empty() { let _ = pressed(n, host.P_LEAVE, n.local(p)) }
+        return
+    }
+    let far = host.win.core.press.far(ours(CAP.get().start), ours(p))
+    hold_ends(p, up, far)
+    if CAP.get().waits { return }
+    slide(w, p)
+    container_drags(far)
+    let press = CAP.get().press.get()
+    let within = !press.empty() && (press.paint().flags & host.F_PRESS) != 0 && inside(press, point_for(press, p))
+    let seen = !press.empty() && (press.state() & host.S_PRESSED) != 0
+    if !up { set_state(press, host.S_PRESSED, within) }
+    if !up { dragged(dx, dy) }
+    if CAP.get().w != w { return }
+    tell_point(phase)
+    if CAP.get().w != w || !up { return }
+    let h = CAP.get()
+    let act = h.act.get()
+    let still = far <= host.win.core.press.SLOP
+    let lifted = host.win.core.press.hand_up(h.held, within, still, h.clicks, if act.empty() { 0 } else { act.paint().flags })
+    let twice = if lifted.double { h.act } else { NOBODY }
+    let tapped = match lifted.tap { .Press => h.press, .Act => h.act, .Nothing => NOBODY }
+    // A quick tap is seen for a moment all the same.
+    if !press.empty() {
+        if host.win.core.press.flashes(within, seen, h.held) {
+            set_state(press, host.S_PRESSED, true)
+            let _ = after_ms(host.win.core.press.FLASH, press.keep(), { r => flashed(r) })
+        } else {
+            set_state(press, host.S_PRESSED, false)
+        }
+    }
+    end()
+    let d = twice.get()
+    if !d.empty() {
+        host.event(host.EV_DOUBLE, d.slot(), 0.0, 0.0, [])
+        if (d.paint().flags & host.F_PRESS) == 0 { return }
+    }
+    let n = tapped.get()
+    if !n.empty() && (n.paint().flags & (host.F_TAP | host.F_PRESS)) != 0 { host.event(host.EV_TAP, n.slot(), mods().to_f32(), 0.0, []) }
+}
+fn flashed(r: host.Ref) needs { host.win.All, std.Unsafe } {
+    let n = r.get()
+    if !n.empty() && CAP.get().press.id != n.id() { set_state(n, host.S_PRESSED, false) }
+}
+/// A pen above the window, not touching it; none when it went.
+pub fn pen_hovers(w: host.Window, p: host.Point) needs { host.win.All, std.Unsafe } {
+    if w.empty() {
+        let was = MOUSE.get().w
+        if !was.empty() && CAP.get().w.empty() { left(was) }
+        return
+    }
+    MOUSE.edit({ mut s => s.by_pen = true })
+    over(w, p)
+    MOUSE.edit({ mut s => s.by_pen = false })
+    if CAP.get().w.empty() { look(true) }
+}
+
+// ---- The wheel
+
+/// Whether `n` is a scroll view that scrolls up and down.
+fn scrolls_down(n: host.Node) -> bool needs { host.win.All, std.Unsafe } {
+    if !host.win.core.scroll.is_scroll(n) { return false }
+    let (_, y) = host.win.core.scroll.ways_of(n)
+    y
+}
+fn rolled(w: host.Window, p: host.Point, raw: i32, across_: bool) needs { host.win.All, std.Unsafe } {
+    over(w, p)
+    let lines = win.cell(3u32)
+    defer lines.release()
+    let _ = win.SystemParametersInfoW(if across_ { win.SPI_GETWHEELSCROLLCHARS } else { win.SPI_GETWHEELSCROLLLINES }, 0, lines.at(), 0)
+    let g = MOUSE.get()
+    let gesture = host.now() < g.gesture_until
+    let under = if gesture { g.gesture.get() } else { host.NONE }
+    if under.empty() { under = w.under(p) }
+    if under.empty() { under = w.root() }
+    let m = mods()
+    let roll = host.win.core.press.roll(raw, across_, lines.get(), w.size().h, m, gesture)
+    if roll.precise {
+        let (on, until) = (under.keep(), host.now() + host.win.core.press.GESTURE)
+        MOUSE.edit({ mut s => s.gesture = on; s.gesture_until = until })
+    }
+    let d = theirs(roll.d)
+    let n = under
+    while !n.empty() {
+        let p_ = host.Press { phase: host.P_WHEEL, at: n.local(p), delta: d, mods: m, wheel: if across_ { [raw, 0] } else { [0, raw] } }
+        if host.its().press(n, p_) { return }
+        let e = ear(n)
+        if (e.mask & host.P_WHEEL) != 0 && host.win.core.press.hears_wheel(e.axis, roll.sideways) { send(n, 3, host.P_WHEEL, p, d, host.ZERO, 0, 0); return }
+        if (m & host.M_CTRL) == 0 && host.win.core.scroll.is_scroll(n) {
+            let (x, y) = host.win.core.scroll.ways_of(n)
+            // One that runs sideways only goes along with a wheel that turns up and down, unless the page around it does:
+            // a page would stop at the first such row the pointer meets.
+            if !roll.precise && x && !y && !roll.sideways {
+                let page = n.parent()
+                while !page.empty() && !scrolls_down(page) { page = page.parent() }
+                if page.empty() && host.win.core.scroll.wheel_at(n, host.Point { x: d.y, y: 0.0 }, false) { return }
+            }
+            if (if roll.sideways { x } else { y }) && host.win.core.scroll.wheel_at(n, d, roll.precise) { return }
+        }
+        n = n.parent()
+    }
+}
+
+/// At `p` nothing takes a press, and the window moves with it.
+pub fn drags_window(w: host.Window, p: host.Point) -> bool needs { host.win.All, std.Unsafe } {
+    let n = w.under(p)
+    // A scroll view that reaches up there leaves the title bar what it is.
+    let bar = host.win.core.window.on_bar(w, p.y)
+    if n.empty() || n == w.root() { return bar }
+    while !n.empty() {
+        if host.its().covers(n, n.local(p)) { return false }
+        if (n.paint().flags & host.F_WINDOW_DRAG) != 0 { return true }
+        if !host.win.core.scroll.is_scroll(n) && host.its().hits(n, n.local(p)) { return false }
+        n = n.parent()
+    }
+    bar
+}
+
+/// A message of the mouse; true when it was one. `result` is where its answer goes.
+pub fn message(w: host.Window, msg: u32, wp: u64, lp: i64, result: u64) -> bool needs { host.win.All, std.Unsafe } {
+    let bits = host.win.core.press.bits(lp)
+    let dots = w.scale()
+    let p = host.Point { x: host.win.core.press.x_of(bits).to_f32() / dots, y: host.win.core.press.y_of(bits).to_f32() / dots }
+    win.set_at<i64>(result, 0)
+    // A finger has the press: the mouse waits.
+    let c = CAP.get()
+    if !c.w.empty() && c.hand != 0 && host.win.core.press.finger_holds(msg) { return true }
+    let side = msg == win.WM_XBUTTONDOWN || msg == win.WM_XBUTTONUP
+    match host.win.core.press.button_of(msg, wp) {
+        .Some(b) => {
+            let (button, went_down) = b
+            if went_down {
+                down(w, p, button)
+            } else {
+                let held = CAP.get()
+                if held.w == w && held.button == button { step(w, p, true) }
+            }
+            if side { win.set_at<i64>(result, 1) }
+            return true
+        }
+        .None => {}
+    }
+    if msg == win.WM_MOUSEMOVE {
+        // Windows also sends one when nothing moved.
+        let m = MOUSE.get()
+        if m.w == w && m.at.x == p.x && m.at.y == p.y { over(w, p); return true }
+        if CAP.get().w == w { step(w, p, false) } else { over(w, p); look(true) }
+        return true
+    }
+    if msg == win.WM_MOUSELEAVE {
+        if MOUSE.get().tracked == w.hwnd() { MOUSE.edit({ mut s => s.tracked = win.HWND { raw: 0 } }) }
+        // Windows also says so when a panel that lets the pointer through opens over it; a move comes after it.
+        if CAP.get().w != w && !is_over(w) { left(w) }
+        return true
+    }
+    if msg == win.WM_MOUSEWHEEL || msg == win.WM_MOUSEHWHEEL {
+        let q = win.POINT { x: host.win.core.press.x_of(bits), y: host.win.core.press.y_of(bits) }
+        let _ = win.ScreenToClient(w.hwnd(), mut q)
+        let sideways = msg == win.WM_MOUSEHWHEEL
+        rolled(w, host.Point { x: q.x.to_f32() / dots, y: q.y.to_f32() / dots }, host.win.core.press.wheel_of(wp), sideways)
+        win.set_at<i64>(result, if sideways { 1 } else { 0 })
+        return true
+    }
+    if msg == win.WM_CAPTURECHANGED {
+        if CAP.get().w == w && bits != w.hwnd().raw { cancel_pointer(NOWHERE) }
+        return true
+    }
+    if msg == win.WM_SETCURSOR {
+        if (bits & 0xFFFF) != win.HTCLIENT.to_u64() { MOUSE.edit({ mut s => s.shape = win.HCURSOR { raw: 0 } }); return false }
+        if MOUSE.get().w != w { over(w, where_pointer(w)); look(false) }
+        let _ = win.SetCursor(MOUSE.get().shape)
+        win.set_at<i64>(result, 1)
+        return true
+    }
+    false
+}
+
+// ---- What nodes ask
+
+pub fn load() needs { host.win.All, std.Unsafe } {
+    host.on_facet(5, { _, n, move bytes => heard_mask(n, bytes) })
+    host.on_facet(16, { _, n, move bytes => heard_cursor(n, bytes) })
+    host.on_facet(110, { _, n, move bytes => heard_hover(n, bytes) })
+    host.on_facet(111, { _, n, move bytes => heard_hold(n, bytes) })
+    host.on_facet(401, { _, n, move bytes => heard_slides(n, bytes) })
+    host.on_facet(640, { _, n, move bytes => heard_inside(n, bytes) })
+    host.on_facet(522, { _, n, move bytes => heard_releases(n, bytes) })
+}
+fn heard_mask(n: host.Node, bytes: host.Reader) needs { host.win.All, std.Unsafe } {
+    if n.empty() { return }
+    let r = bytes
+    let (mask, axis) = (r.u32(), r.u32())
+    EAR.edit(n, { mut e => e.mask = mask; e.axis = axis })
+    repick()
+}
+fn heard_cursor(n: host.Node, bytes: host.Reader) needs { host.win.All, std.Unsafe } {
+    if n.empty() { return }
+    let r = bytes
+    let shaped = r.has()
+    let which = r.u32()
+    EAR.edit(n, { mut e => e.shaped = shaped; e.cursor = which })
+    repick()
+}
+fn heard_hover(n: host.Node, bytes: host.Reader) needs { host.win.All, std.Unsafe } {
+    if n.empty() { return }
+    let r = bytes
+    let on = r.flag()
+    EAR.edit(n, { mut e => e.hover = on })
+    repick()
+}
+fn heard_hold(n: host.Node, bytes: host.Reader) needs { host.win.All, std.Unsafe } {
+    if n.empty() { return }
+    let r = bytes
+    let ms = r.u32()
+    let hold = host.win.core.press.hold_ms(r.has(), ms)
+    EAR.edit(n, { mut e => e.hold = hold })
+    repick()
+}
+fn heard_slides(n: host.Node, bytes: host.Reader) needs { host.win.All, std.Unsafe } {
+    if n.empty() { return }
+    let r = bytes
+    let on = r.flag()
+    EAR.edit(n, { mut e => e.slides = on })
+    repick()
+}
+fn heard_inside(n: host.Node, bytes: host.Reader) needs { host.win.All, std.Unsafe } {
+    if n.empty() { return }
+    let r = bytes
+    let phases = r.u32()
+    EAR.edit(n, { mut e => e.inside = phases })
+    repick()
+}
+fn heard_releases(n: host.Node, bytes: host.Reader) needs { host.win.All, std.Unsafe } {
+    if n.empty() { return }
+    let r = bytes
+    let id = n.id()
+    let all: Vec<host.Ref> = []
+    for o in refs(MOUSE.get().releases) { if !o.get().empty() && o.id != id { all.push(o) } }
+    if r.flag() { all.push(n.keep()) }
+    let l = listed(all[..])
+    MOUSE.edit({ mut s => s.releases = l })
+}
+
+/// Ends the press there is, wherever it is.
+pub fn cancel_press() needs { host.win.All, std.Unsafe } { cancel_pointer(NOWHERE) }
