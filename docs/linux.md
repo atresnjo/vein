@@ -264,7 +264,7 @@ GTK 4.14 does not tell assistive technology these, so Vein cannot on Linux:
 | Drawing | `host/linux/draw/`, `host/linux/picture/` | see [Drawing](#drawing) |
 | Accessibility | `host/linux/access/` | the section above; `tree.blood` finds the elements, `shape.blood` answers GTK, `put.blood` tells it |
 | System | `host/linux/system/` | `ops.blood`, then the services by `on_call`; see [The desktop and its services](#the-desktop-and-its-services) |
-| Media | `host/linux/media/` | components by `on_native`; their libraries load at the first call |
+| Media | `host/linux/media/` | see [Web, video, sound, camera, map, place and voice](#web-video-sound-camera-map-place-and-voice) |
 | Overlays | `host/linux/overlay/` | a layer of no node's, last in each root view; popovers without `autohide` unless the user just opened one, which then takes the keyboard; menus at the pointer once the press ends |
 | Controls | `host/linux/native/` | each control GTK's own, measured by a widget of it that is never shown; what the user does is told, and the control shows the app's value again |
 | Terminal | `host/linux/term/` | `term` by `on_native`, facet 570; the source `program` and the calls `program.*` |
@@ -339,3 +339,26 @@ the button.
 
 A script (`VEIN_SCRIPT`) asks the user nothing and leaves nothing on the desktop: dialogs answer as cancelled, items of the tray do not show.
 `VEIN_ASKS=1` lets it. In the box, `act notices`, `act press-notice` and `act tray` see what the app sent.
+
+## Web, video, sound, camera, map, place and voice
+
+`host/linux/media/`. What Windows' host has of the same without anything of Windows in it, Linux takes: the times and texts of a player's
+controls, which code was seen before, and all of a map but its drawing (`tools/linux/shared`).
+
+| What | How | Where it is missing |
+|---|---|---|
+| `web` | WebKitGTK 6. With `decide` a page is stopped and asked about before it goes anywhere; one in a frame is asked about as the page itself, as WebKit does not tell them apart. Pages keep their data in the app's folder | without WebKitGTK the view says so |
+| `video`, `audio` | GStreamer. The controls are widgets of GTK's; the whole screen and the small window are windows of the app | Wayland lets no program keep the small window in front. H.264 and AAC need `gstreamer1.0-libav` or a plugin like it: without one the view says which kind of media is missing |
+| Sounds | GStreamer, kept in memory once loaded | |
+| `recorder` | AAC in an M4A file; it is finished if the app ends meanwhile | without an encoder for AAC |
+| `camera` | the desktop's portal, which asks the user, then PipeWire; outside of a sandbox, where the portal does not give it, what GStreamer finds itself. A photo is a picture of the running video. Codes are read by GStreamer's ZXing or ZBar plugin | the portal does not say which camera is which: `front` does nothing there; no torch |
+| `map` | tiles, drawn here, as on Windows: from OpenStreetMap, or from a server that the app names in `resources/maps.txt` ([windows.md](windows.md#12-web-video-sound-recording)). They are kept for two months and asked for again after two weeks. An app with many users names a server of its own | satellite pictures without a server for them. A screen reader hears of the map, not yet of its markers |
+| The place | the portal, else GeoClue. All who listen share one search, as the portal of Ubuntu 24.04 tells only an app's first. GNOME has the place switched off at first: the answer is `Denied`, with words that say so, and `mobile.ask` tries again | |
+| The voice | speech-dispatcher, which the desktop's screen reader speaks with too, by its own lines over its socket; it is started when it does not run. It gets one sentence after the other, for it cannot hold one: `hold_speech` stops at once and goes on with the sentence it was in. Voices have ids that begin with `speechd:` | without speech-dispatcher |
+| Speech understood, motion, the photo library, a phone's camera and scanner | | everywhere: `Unsupported` |
+
+WebKitGTK shuts its pages into namespaces, and ends the app where the system forbids those: in containers, and on Ubuntu from 24.04 for programs
+that have no AppArmor profile. The host looks first and says so in the view. Only `tools/linux/display` switches that off, for tests.
+
+A widget of a component's own goes with its node; what has to be finished as the app ends, such as a recording, registers with `plug.at_end`.
+In the box: `videotestsrc` of PipeWire is a camera, `/etc/geolocation` a place, and what sounds can be recorded from `silent.monitor`.
