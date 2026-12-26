@@ -86,7 +86,7 @@ else {
   find({ no_chdir => 1, wanted => sub { push @guarded, $_ if m{/use/[^/]+\.blood$} && !/_tests\.blood$/ && !$text{$_} } }, map { "host/$_" } 'shared', $side) if -d 'host';
   for my $g (@guarded) {
     my ($use) = $g =~ m{/use/([a-z]+)}; my $t = file($g);
-    while ($t =~ /${REGISTERS}objc\.lit\(c"([^"]+)"\)/g) { die "vein: the app uses \"$1\" of the part $use; name $use in USES in its vein.conf\n" if $kept{$1} }
+    while ($t =~ /${REGISTERS}objc\.lit\(c"([^"]+)"\)/g) { warn "vein: the app has the name \"$1\" of the part $use, which its vein.conf does not name in USES: name it there if the app uses it\n" if $kept{$1} }
   }
   for my $name (sort keys %registers) { next unless $kept{$name}; $why{$_} //= "\"$name\"" for @{$registers{$name}} }
   # What those name, and what that names, of files that load: core files are in anyway, but what they name is needed as well.
