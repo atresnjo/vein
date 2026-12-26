@@ -1,0 +1,880 @@
+/// The rich text editor (component `rich`) on Linux, with the views of its atoms (`rich_node`) and what the app puts at a place of its text
+/// (`rich_spot`). The document is the app's: it hears what was typed and pressed, and says what the text is and how it looks. What is typed
+/// within a paragraph shows at once; all else waits for the document's answer.
+///
+/// What to do is decided in the files Windows has too: host/win/rich/editor.blood, hands.blood and story*.blood, and host/win/text/editor.blood.
+/// Here it is asked of GTK and told to the app: keys, the pointer, the wheel, the input method, the focus, timers, the clipboard and drawing.
+/// The text is set by rich_story.blood. The caret, the bar and the gap are drawn with the text, in the editor's own view.
+///
+/// The editor lies on the heap as a `Doc`. `see` and `turn` open it, for a moment: nothing in there tells the app, for that may lead back
+/// here. Whatever tells the app looks afterwards whether the editor is still there. On the UI thread.
+namespace host.linux.text.rich
+
+struct Doc {
+    s: host.win.rich.story.Story = host.win.rich.story.Story.new(), ed: host.win.text.editor.Editor = host.win.text.editor.Editor.new(),
+    look: host.win.rich.editor.Look = host.win.rich.editor.Look {}, hint: str = "", label: str = "",
+    talk: host.win.rich.editor.Talk = host.win.rich.editor.Talk {}, voice: host.win.rich.editor.Voice = host.win.rich.editor.Voice {},
+    roll: host.win.rich.editor.Roll = host.win.rich.editor.Roll {}, sized: host.win.rich.editor.Sized = host.win.rich.editor.Sized {},
+    hand: host.win.rich.hands.Pointer = host.win.rich.hands.Pointer {},
+    /// How what is typed next looks.
+    typed: Option<host.win.rich.story.Run> = .None,
+    /// It settles once the batch is in, or soon; what is selected is told soon; the caret is brought into sight.
+    batched: bool = false, waiting: bool = false, asked: bool = false, revealing: bool = false,
+    /// With the keyboard, and whether the caret is lit now.
+    active: bool = false, lit: bool = true,
+    /// The pointer is over the bar, and until when the bar shows.
+    over_bar: bool = false, bar_until: f64 = 0.0,
+    /// Where something would be dropped, and where a block would go.
+    drop: Option<u32> = .None, gap: Option<u32> = .None, gap_y: f32 = -1.0,
+    grips: bool = false, grip_at: u32 = 0, grip: host.win.rich.story.Rect = host.win.rich.story.Rect {}
+}
+const DOC_KEY: std.hot.BoxKey<Doc> = std.hot.box_key<Doc>()
+impl host.win.code.kept.Content for Doc { fn key() -> std.hot.BoxKey<Doc> { DOC_KEY } }
+
+/// An editor: its document, its view and input method, and the timers that run for it.
+@derive(Copy) struct Rich {
+    doc: host.win.code.kept.Kept<fn(Doc) -> ()> = host.win.code.kept.none<Doc>()
+    view: u64 = 0, im: u64 = 0, composing: bool = false
+    blinking: u32 = 0, until: f64 = 0.0, pulling: u32 = 0, fading: u32 = 0, gliding: u32 = 0, last: f64 = 0.0
+    /// Where a press began, the button, and the keys held.
+    x: f64 = 0.0, y: f64 = 0.0, button: u32 = 0, clicks: u32 = 0, mods: u32 = 0, down: bool = false, px: f64 = 0.0, py: f64 = 0.0
+}
+const RICHES: gtk.Table<Rich> = gtk.table("linux.text.rich.riches")
+/// What an atom's view (`rich_node`) or a spot of the app's (`rich_spot`) is: the atom's number, or where it stands.
+@derive(Copy) struct Room { number: u32 = 0, spot: bool = false, stands: bool = false, at: u32 = 0, line: bool = false, x: f32 = 0.0, y: f32 = 0.0, placed: bool = false }
+const ROOMS: gtk.Table<Room> = gtk.table("linux.text.rich.rooms")
+
+/// The edits told by all editors, so that one that comes back does not count again.
+@derive(Copy) struct Count { n: u32 }
+const EDITS: gtk.Fixed<Count> = gtk.fixed("linux.text.rich.edits")
+
+pub fn load() needs { host.linux.All, std.Unsafe } {
+    host.linux.plug.on_native("rich", host.linux.plug.Component {
+        made: host.linux.Hooks.made({ slot, move _r => made(slot) }),
+        set: host.linux.Hooks.set({ slot, _v, move r => args(slot, r) }),
+        size: 0,
+        gone: host.linux.Hooks.slot({ slot => gone(slot) }),
+    })
+    host.linux.plug.on_native("rich_node", host.linux.plug.Component {
+        made: host.linux.Hooks.made({ slot, move _r => room_made(slot, false) }),
+        set: host.linux.Hooks.set({ slot, _v, move r => room_args(slot, r) }),
+        size: 0,
+        gone: host.linux.Hooks.slot({ slot => ROOMS.clear(slot.to_u64()) }),
+    })
+    host.linux.plug.on_native("rich_spot", host.linux.plug.Component {
+        made: host.linux.Hooks.made({ slot, move _r => room_made(slot, true) }),
+        set: host.linux.Hooks.set({ slot, _v, move r => spot_args(slot, r) }),
+        size: 0,
+        gone: host.linux.Hooks.slot({ slot => ROOMS.clear(slot.to_u64()) }),
+    })
+    host.linux.plug.on_call("rich_board", host.linux.Hooks.call({ request, move r => copy_board(request, r) }))
+}
+
+fn it(slot: u32) -> Rich needs { host.linux.All, std.Unsafe } { RICHES.at(slot.to_u64()) }
+fn keep(slot: u32, f: (mut Rich) -> ()) needs { host.linux.All, std.Unsafe } { RICHES.edit(slot.to_u64(), f) }
+/// Whether the slot still has the editor whose view is `view`.
+fn alive(slot: u32, view: u64) -> bool needs { host.linux.All, std.Unsafe } {
+    let r = it(slot)
+    view != 0 && r.view == view && !r.doc.empty() && gtk.raw(host.linux.node.view(slot)) == view
+}
+fn there(slot: u32) -> bool needs { host.linux.All, std.Unsafe } { let r = it(slot); alive(slot, r.view) }
+@inline fn see<R>(slot: u32, f: (Doc) -> R) -> R needs { host.linux.All, std.Unsafe } { it(slot).doc.read({ d => f(d) }) }
+@inline fn turn<R>(slot: u32, f: (mut Doc) -> R) -> R needs { host.linux.All, std.Unsafe } { it(slot).doc.edit({ mut d => f(mut d) }) }
+fn read_only(slot: u32) -> bool needs { host.linux.All, std.Unsafe } { see(slot, { d => d.ed.read_only }) }
+fn now() -> f64 needs { host.linux.All, std.Unsafe } { gtk.GLib.g_get_monotonic_time().to_f64() / 1000.0 }
+fn redraw(slot: u32) needs { host.linux.All, std.Unsafe } { host.linux.node.redraw(slot) }
+fn connect(o: u64, name: str, handler: u64, data: u64) needs { host.linux.All, std.Unsafe } {
+    let _ = host.linux.text.lib.Lib.g_signal_connect_data(o, gtk.z(name), handler, data, 0, 0)
+}
+
+fn Doc.chosen(d: Doc) -> host.win.rich.editor.Chosen { host.win.rich.editor.Chosen { anchor: d.ed.anchor(), caret: d.ed.caret() } }
+fn Doc.now(d: Doc) -> host.win.rich.hands.Now {
+    host.win.rich.hands.Now { look: d.look, text: d.ed.value()[..], chosen: d.chosen(), upper: d.ed.upper(), composing: d.talk.composing }
+}
+/// Sets what changed, once the width of the lines is known.
+fn Doc.ready(mut d: Doc, slot: u32) needs { host.linux.All, std.Unsafe } { if d.s.width > 0.0 { d.s.ready({ atom => size_of(slot, atom) }) } }
+fn Doc.inside(d: Doc, p: host.win.rich.story.Point) -> host.win.rich.story.Point { host.win.rich.editor.in_text(d.look, d.roll, p) }
+fn Doc.on_view(d: Doc, r: host.win.rich.story.Rect) -> host.win.rich.story.Rect { host.win.rich.editor.on_view(d.look, d.roll.y, r) }
+fn Doc.caret_box(d: Doc) -> host.win.rich.story.Rect needs { host.linux.All, std.Unsafe } { d.on_view(d.s.caret_at(d.ed.caret(), d.ed.upper())) }
+fn point(x: f64, y: f64) -> host.win.rich.story.Point { host.win.rich.story.Point { x: x.to_f32(), y: y.to_f32() } }
+
+// ---- Its view, and those over its text
+
+fn made(slot: u32) -> Option<gtk.Obj> needs { host.linux.All, std.Unsafe } {
+    if !it(slot).doc.empty() { gone(slot) }
+    let v = host.linux.view.make(slot)
+    let view = gtk.raw(v)
+    let data = slot.to_u64()
+    let im = host.linux.text.lib.Lib.gtk_im_multicontext_new()
+    host.linux.text.lib.Lib.gtk_widget_set_focusable(view, 1)
+    host.linux.text.lib.Lib.g_object_set_data(view, gtk.z("vein-edits"), 2)
+    host.linux.text.lib.Lib.gtk_widget_set_overflow(view, 1)
+    host.linux.text.lib.Lib.gtk_im_context_set_client_widget(im, view)
+    connect(im, "commit", gtk.Fn.v_uuu({ _im, said, d => committed(d.to_u32(), said) }), data)
+    connect(im, "preedit-changed", gtk.Fn.v_uu({ _im, d => preedit(d.to_u32()) }), data)
+    let keys = host.linux.text.lib.Lib.gtk_event_controller_key_new()
+    host.linux.text.lib.Lib.gtk_event_controller_key_set_im_context(keys, im)
+    connect(keys, "key-pressed", gtk.Fn.i_ukkku({ _c, keyval, _code, state, d => key(d.to_u32(), keyval, state) }), data)
+    host.linux.text.lib.Lib.gtk_widget_add_controller(view, keys)
+    let focus = host.linux.text.lib.Lib.gtk_event_controller_focus_new()
+    connect(focus, "enter", gtk.Fn.v_uu({ _c, d => focused(d.to_u32(), true) }), data)
+    connect(focus, "leave", gtk.Fn.v_uu({ _c, d => focused(d.to_u32(), false) }), data)
+    host.linux.text.lib.Lib.gtk_widget_add_controller(view, focus)
+    let click = host.linux.text.lib.Lib.gtk_gesture_click_new()
+    host.linux.text.lib.Lib.gtk_gesture_single_set_button(click, 0)
+    connect(click, "pressed", gtk.Fn.v_uiddu({ g, n, x, y, d => pressed(d.to_u32(), g, n, x, y) }), data)
+    connect(click, "released", gtk.Fn.v_uiddu({ g, _n, x, y, d => released(d.to_u32(), g, x, y) }), data)
+    host.linux.text.lib.Lib.gtk_widget_add_controller(view, click)
+    let drag = host.linux.text.lib.Lib.gtk_gesture_drag_new()
+    host.linux.text.lib.Lib.gtk_gesture_single_set_button(drag, 0)
+    connect(drag, "drag-update", gtk.Fn.v_uddu({ _g, x, y, d => dragging(d.to_u32(), x, y) }), data)
+    host.linux.text.lib.Lib.gtk_widget_add_controller(view, drag)
+    let motion = host.linux.text.lib.Lib.gtk_event_controller_motion_new()
+    connect(motion, "motion", gtk.Fn.v_uddu({ _c, x, y, d => hovered(d.to_u32(), x, y, true) }), data)
+    connect(motion, "leave", gtk.Fn.v_uu({ _c, d => hovered(d.to_u32(), 0.0, 0.0, false) }), data)
+    host.linux.text.lib.Lib.gtk_widget_add_controller(view, motion)
+    let wheel = host.linux.text.lib.Lib.gtk_event_controller_scroll_new(3)
+    connect(wheel, "scroll", gtk.Fn.i_uddu({ c, dx, dy, d => wheeled(d.to_u32(), c, dx, dy) }), data)
+    host.linux.text.lib.Lib.gtk_widget_add_controller(view, wheel)
+    RICHES.edit(data, { mut r => r = Rich { doc: host.win.code.kept.of(Doc {}), view, im } })
+    host.linux.view.on_draw(slot, host.linux.Hooks.draw({ sl, _v, snapshot, w, h => draw(sl, gtk.raw(snapshot), w, h) }))
+    v
+}
+fn gone(slot: u32) needs { host.linux.All, std.Unsafe } {
+    let r = it(slot)
+    if r.doc.empty() { return }
+    for t in [r.blinking, r.pulling, r.fading] { if t != 0 { let _ = gtk.GLib.g_source_remove(t) } }
+    if r.gliding != 0 && r.view != 0 { host.linux.text.lib.Lib.gtk_widget_remove_tick_callback(r.view, r.gliding) }
+    turn(slot, { mut d => d.voice.left = true; d.s.close() })
+    if r.im != 0 { host.linux.text.lib.Lib.gtk_im_context_set_client_widget(r.im, 0); host.linux.text.lib.Lib.g_object_unref(r.im) }
+    r.doc.drop()
+    RICHES.clear(slot.to_u64())
+}
+
+fn room_made(slot: u32, spot: bool) -> Option<gtk.Obj> needs { host.linux.All, std.Unsafe } {
+    ROOMS.edit(slot.to_u64(), { mut r => r = Room { spot } })
+    host.linux.view.make(slot)
+}
+fn room_args(slot: u32, r: host.Reader) needs { host.linux.All, std.Unsafe } {
+    let q = r
+    let number = host.linux.plug.int(mut q)
+    ROOMS.edit(slot.to_u64(), { mut x => x.number = number })
+    later(editor_of(slot))
+}
+fn spot_args(slot: u32, r: host.Reader) needs { host.linux.All, std.Unsafe } {
+    let q = r
+    let stands = r.end >= r.at + 8
+    let (at, line) = if stands { (host.linux.plug.int(mut q), host.linux.plug.int(mut q) != 0) } else { (0u32, false) }
+    ROOMS.edit(slot.to_u64(), { mut x => x.stands = stands; if stands { x.at = at; x.line = line } })
+    later(editor_of(slot))
+}
+/// The editor an atom's view or a spot is in, 0 for none.
+fn editor_of(slot: u32) -> u32 needs { host.linux.All, std.Unsafe } {
+    let p = host.linux.node.at(slot).parent
+    if p != 0 && !it(p).doc.empty() { p } else { 0 }
+}
+/// How large the view of an atom is.
+fn size_of(slot: u32, atom: u32) -> host.win.rich.story.Size needs { host.linux.All, std.Unsafe } {
+    for c in kids(slot) {
+        let r = ROOMS.at(c.to_u64())
+        if !r.spot && r.number == atom { let n = host.linux.node.at(c); return host.win.rich.story.Size { w: n.w, h: n.h } }
+    }
+    host.win.rich.story.Size {}
+}
+fn kids(slot: u32) -> Vec<u32> needs { host.linux.All, std.Unsafe } {
+    let out: Vec<u32> = []
+    let v = gtk.raw(host.linux.node.view(slot))
+    if v == 0 { return out }
+    let c = host.linux.text.lib.Lib.gtk_widget_get_first_child(v)
+    while c != 0 {
+        let k = host.linux.view.slot_of(gtk.at(c))
+        if k != 0 && gtk.raw(host.linux.node.view(k)) == c { out.push(k) }
+        c = host.linux.text.lib.Lib.gtk_widget_get_next_sibling(c)
+    }
+    out
+}
+/// The views of atoms and the spots that stand at places go where the text has them now, in the editor's view as it is scrolled.
+fn seat(slot: u32) needs { host.linux.All, std.Unsafe } {
+    let (look, seats, y) = see(slot, { d => (d.look, d.s.seats(), d.roll.y) })
+    let moved = false
+    for c in kids(slot) {
+        let room = ROOMS.at(c.to_u64())
+        let place: Option<host.win.rich.story.Point> = if !room.spot {
+            let found: Option<host.win.rich.story.Point> = .None
+            for one in seats { if one.atom == room.number { found = .Some(host.win.rich.editor.seat(look, one.at)) } }
+            found
+        } else if room.stands {
+            let p = see(slot, { d => let at = std.num.min(room.at, d.s.length()); host.win.rich.editor.beside(d.look, room.line, d.s.caret_at(at, false).x, d.s.line(at, false).top) })
+            .Some(host.win.rich.story.Point { x: p.x, y: p.y + look.t })
+        } else { .None }
+        let v = gtk.raw(host.linux.node.view(c))
+        if place is .Some(p) {
+            let (x, yy) = (p.x, p.y - y)
+            let n = host.linux.node.at(c)
+            if n.x != x || n.y != yy { host.linux.node.edit(c, { mut k => k.x = x; k.y = yy }); moved = true }
+            ROOMS.edit(c.to_u64(), { mut k => k.placed = true; k.x = x; k.y = yy })
+            if v != 0 { host.linux.text.lib.Lib.gtk_widget_set_visible(v, 1) }
+        } else if !room.spot && v != 0 { host.linux.text.lib.Lib.gtk_widget_set_visible(v, 0) }
+    }
+    if moved { host.linux.text.lib.Lib.gtk_widget_queue_allocate(it(slot).view) }
+}
+
+// ---- What the app says
+
+fn args(slot: u32, r: host.Reader) needs { host.linux.All, std.Unsafe } {
+    if it(slot).doc.empty() { return }
+    let bytes = if r.at == 0 || r.end <= r.at { Vec.new<u8>() } else { gtk.copied(r.at, r.end - r.at) }
+    set(slot, bytes[..])
+}
+fn set(slot: u32, bytes: [u8]) needs { host.linux.All, std.Unsafe } {
+    let r = host.win.term.bytes.reader(bytes)
+    let said = host.win.rich.editor.read(mut r)
+    let t = turn(slot, { mut d =>
+        let t = host.win.rich.editor.turned(d.look, d.hint, d.label, said)
+        d.look = said.look
+        d.hint = said.hint.clone()
+        d.label = said.label.clone()
+        d.s.from_right = d.look.has(host.win.rich.story.FROM_RIGHT)
+        d.roll.on = d.look.has(host.win.rich.story.SCROLLS)
+        d.ed.read_only = d.look.has(host.win.rich.story.READ_ONLY)
+        t
+    })
+    if t.draws { redraw(slot) }
+    follow(slot, bytes)
+}
+/// The text and the selection of it.
+fn follow(slot: u32, bytes: [u8]) needs { host.linux.All, std.Unsafe } {
+    let r = host.win.term.bytes.reader(bytes)
+    let said = host.win.rich.editor.read(mut r)
+    later(slot)
+    let answer = turn(slot, { mut d => d.talk.hear(said) })
+    if answer == .Keep { turn(slot, { mut d => d.talk.held = bytes.to_vec() }); return }
+    if answer == .Flush {
+        let was = see(slot, { d => d.talk.sent })
+        flush(slot)
+        if !there(slot) || see(slot, { d => d.talk.sent }) != was { return }
+        answer = see(slot, { d => d.talk.fits(said) })
+    }
+    if answer is .Need(b) { say(slot, host.win.rich.editor.NEED, b, []); return }
+    if answer != .Go { return }
+    let (read, other, need, ends) = turn(slot, { mut d => d.take(mut r, said, slot) })
+    if read { redraw(slot) }
+    let _ = other
+    if need is .Some(b) { say(slot, host.win.rich.editor.NEED, b, []); if !there(slot) { return } }
+    if ends { return }
+    let placed = turn(slot, { mut d =>
+        let c = d.talk.places(said, d.s.length())
+        if c is .Some(c) { d.ed.select(c.anchor, c.caret, false); d.talk.told = .Some(d.chosen()) }
+        c is .Some(_)
+    })
+    if placed { stirred(slot); if see(slot, { d => d.active }) { reveal(slot) } }
+}
+/// What came of the text that was said: some of it was read, the letters are other ones now, what to ask for, and whether there is nothing
+/// to do with the rest.
+fn Doc.take(mut d: Doc, mut r: host.win.term.bytes.Reader, said: host.win.rich.editor.Said, slot: u32) -> (bool, bool, Option<f32>, bool) needs { host.linux.All, std.Unsafe } {
+    let (_, run) = host.win.rich.story.read_run(mut r)
+    d.typed = .Some(run)
+    let count = r.u32()
+    match d.talk.reads(said, count) { .Go => {}, .Need(b) => return (false, false, Option.Some(b), true), _ => return (false, false, Option<f32>.None, false) }
+    let moves = host.win.rich.story.Moves {}
+    let fits = host.win.rich.editor.take(mut d.s, mut r, count, mut moves, { w, v => host.win.rich.story.turned(w, v) })
+    d.ready(slot)
+    let text = d.s.text()
+    let other = text != d.ed.value()
+    if other {
+        // What is typed in is brought in step with the text the document gave.
+        let c = host.win.rich.editor.followed(d.chosen(), moves, text.len().to_u32())
+        d.ed.write(text)
+        d.ed.select(c.anchor, c.caret, false)
+        d.talk.told = .Some(d.chosen())
+    }
+    d.talk.known = d.s.text()
+    d.talk.dirty = false
+    if !fits { return (true, other, if said.base != 0 { Option.Some(0.0) } else { Option<f32>.None }, true) }
+    (true, other, d.talk.took(said, d.s.length()), false)
+}
+
+// ---- Telling the document
+
+/// The app may take the editor away for it.
+fn say(slot: u32, code: u32, b: f32, body: [u8]) needs { host.linux.All, std.Unsafe } {
+    if !there(slot) { return }
+    match turn(slot, { mut d => d.voice.when() }) {
+        .Never => {}
+        .Now => host.linux.loop.emit(slot, code, b, body)
+        .Later => {
+            // After what goes on now: the editor's own calls are over by then.
+            turn(slot, { mut d => let _ = d.voice.turn() })
+            host.linux.loop.emit(slot, code, b, body)
+        }
+    }
+}
+/// Tells it once the document knows of all that was typed. False when the app took the editor away for that.
+fn tell(slot: u32, code: u32, b: f32, what: (mut Doc) -> std.bytes.Bytes) -> bool needs { host.linux.All, std.Unsafe } {
+    flush(slot)
+    if !there(slot) { return false }
+    let body = turn(slot, what)
+    say(slot, code, b, body.view_of())
+    there(slot)
+}
+fn tell_edit(slot: u32, at: u32, length: u32, with: [u16], own: bool) needs { host.linux.All, std.Unsafe } {
+    let count = EDITS.get().n
+    let body = turn(slot, { mut d => let c = d.chosen(); d.talk.edit(mut count, at, length, with, if own { .Some(c) } else { .None }) })
+    EDITS.set(Count { n: count })
+    say(slot, host.win.rich.editor.EDIT, 0.0, body.view_of())
+}
+fn tell_key(slot: u32, name: str) -> bool needs { host.linux.All, std.Unsafe } { tell(slot, host.win.rich.editor.KEY, 0.0, { mut d => d.talk.key(d.chosen(), name) }) }
+fn tell_at(slot: u32, code: u32, at: u32) -> bool needs { host.linux.All, std.Unsafe } { tell(slot, code, 0.0, { mut d => d.talk.at(at) }) }
+fn tell_selection(slot: u32) needs { host.linux.All, std.Unsafe } {
+    let body = turn(slot, { mut d => let c = d.chosen(); let box = d.s.box_in(c.from(), c.to()); d.talk.select(c, d.look, box) })
+    say(slot, host.win.rich.editor.SELECT, 0.0, body.view_of())
+}
+/// What was typed and not told yet.
+fn flush(slot: u32) needs { host.linux.All, std.Unsafe } {
+    match turn(slot, { mut d => let c = d.chosen(); d.talk.flush(d.ed.value()[..], c) }) {
+        .Nothing => {}
+        .Same => moved_now(slot)
+        .Typed(c) => tell_edit(slot, c.at, c.length, c.with[..], true)
+    }
+}
+fn moved_now(slot: u32) needs { host.linux.All, std.Unsafe } { if see(slot, { d => d.talk.news(d.chosen()) }) { tell_selection(slot) } }
+fn moved_soon(slot: u32) needs { host.linux.All, std.Unsafe } {
+    if !turn(slot, { mut d => std.mem.replace(mut d.asked, true) }) { let _ = gtk.GLib.g_idle_add(gtk.Fn.i_u({ d => moved_later(d.to_u32()) }), slot.to_u64()) }
+}
+fn moved_later(slot: u32) -> i32 needs { host.linux.All, std.Unsafe } {
+    if !there(slot) { return 0 }
+    turn(slot, { mut d => d.asked = false })
+    moved_now(slot)
+    0
+}
+
+// ---- What the user types
+
+/// An edit of the user's: done, or asked of the document.
+fn put(slot: u32, a: u32, b: u32, with: [u16], kind: host.win.text.editor.Kind) needs { host.linux.All, std.Unsafe } {
+    match see(slot, { d => host.win.rich.editor.put(d.s, d.ed.value()[..], d.ed.read_only, a, b, with) }) {
+        .Nothing => return
+        .Write { from, to, with } => { write(slot, from, to, with[..], kind); flush(slot) }
+        .Ask { from, to, with } => {
+            flush(slot)
+            if !there(slot) { return }
+            tell_edit(slot, from, to - from, with[..], false)
+        }
+    }
+    if there(slot) { reveal(slot) }
+}
+/// An edit within a paragraph, not told yet.
+fn write(slot: u32, a: u32, b: u32, with: [u16], kind: host.win.text.editor.Kind) needs { host.linux.All, std.Unsafe } {
+    let done = turn(slot, { mut d =>
+        let (from, to) = host.win.rich.editor.stretch(d.ed.value()[..], a, b)
+        let done = d.ed.replace(from, to, with, kind)
+        if done {
+            let new = d.ed.value().slice(from.to_u64(), d.ed.caret().to_u64())
+            d.s.edit(from, to - from, new[..], d.typed, { w, v => host.win.rich.story.turned(w, v) })
+            d.ready(slot)
+            d.talk.dirty = true
+        }
+        done
+    })
+    if !done { return }
+    wake(slot)
+    redraw(slot)
+    later(slot)
+}
+/// Only the caret and the selection are other ones.
+fn stirred(slot: u32) needs { host.linux.All, std.Unsafe } {
+    wake(slot)
+    redraw(slot)
+    placed(slot)
+}
+/// Puts letters where the selection is.
+fn replace(slot: u32, words: [u16], kind: host.win.text.editor.Kind) needs { host.linux.All, std.Unsafe } {
+    let c = see(slot, { d => d.chosen() })
+    put(slot, c.from(), c.to(), words, kind)
+}
+
+// ---- After a change
+
+/// What it shows is somewhere else, or of another size: all of it is looked at once more, after the batch.
+fn later(slot: u32) needs { host.linux.All, std.Unsafe } {
+    if slot == 0 || it(slot).doc.empty() { return }
+    if !turn(slot, { mut d => std.mem.replace(mut d.batched, true) }) {
+        host.linux.plug.after_commit(host.linux.Hooks.slot({ s => settles(s) }), slot)
+        // Outside of a batch nothing commits: soon, then.
+        let _ = gtk.GLib.g_idle_add(gtk.Fn.i_u({ d => { settles(d.to_u32()); 0 } }), slot.to_u64())
+    }
+}
+fn settles(slot: u32) needs { host.linux.All, std.Unsafe } { if !it(slot).doc.empty() && see(slot, { d => d.batched }) { settle(slot) } }
+fn settle(slot: u32) needs { host.linux.All, std.Unsafe } {
+    let n = host.linux.node.at(slot)
+    let ok = turn(slot, { mut d =>
+        d.waiting = false
+        d.batched = false
+        d.roll.w = n.w
+        d.roll.h = n.h
+        if d.voice.left || d.roll.w <= 0.0 { return false }
+        d.s.room(host.win.rich.editor.room(d.look, d.roll.w))
+        d.s.resized({ atom => size_of(slot, atom) })
+        d.ready(slot)
+        d.roll.settle(d.look, d.s.size().h)
+        true
+    })
+    if !ok { return }
+    seat(slot)
+    placed(slot)
+    redraw(slot)
+    let (natural, widest) = see(slot, { d => (d.s.natural_width(), d.s.widest()) })
+    let size = turn(slot, { mut d =>
+        let z = d.sized
+        let b = z.tell(d.look, d.s.width, d.s.size(), d.s.length(), { => natural }, { => widest })
+        d.sized = z
+        b
+    })
+    if size is .Some(b) { say(slot, host.win.rich.editor.SIZE, 0.0, b.view_of()); if !there(slot) { return } }
+    if see(slot, { d => let c = d.chosen(); d.talk.entered && d.talk.moved(c, d.look, d.s.box_in(c.from(), c.to())) }) { tell_selection(slot) }
+}
+
+// ---- Scrolling
+
+fn roll_to(slot: u32, y: f32) needs { host.linux.All, std.Unsafe } { if turn(slot, { mut d => d.roll.to(y) }) { scrolled(slot) } }
+fn scrolled(slot: u32) needs { host.linux.All, std.Unsafe } { seat(slot); redraw(slot); placed(slot) }
+fn show_bar(slot: u32) needs { host.linux.All, std.Unsafe } {
+    let until = now() + 1200.0
+    turn(slot, { mut d => d.bar_until = until })
+    redraw(slot)
+    let r = it(slot)
+    if r.fading != 0 { let _ = gtk.GLib.g_source_remove(r.fading) }
+    let t = gtk.GLib.g_timeout_add(1250, gtk.Fn.i_u({ d => { keep(d.to_u32(), { mut r => r.fading = 0 }); redraw(d.to_u32()); 0 } }), slot.to_u64())
+    keep(slot, { mut r => r.fading = t })
+}
+fn rolled(slot: u32, by: f32, finger: bool) needs { host.linux.All, std.Unsafe } {
+    let at_once = finger || host.linux.env.reduce_motion()
+    let (begins, moved) = turn(slot, { mut d => let y = d.roll.y; let begins = d.roll.turn(by, at_once); (begins, d.roll.y != y) })
+    show_bar(slot)
+    if moved { scrolled(slot) }
+    if !begins || it(slot).gliding != 0 { return }
+    keep(slot, { mut r => r.last = now() })
+    let t = host.linux.text.lib.Lib.gtk_widget_add_tick_callback(it(slot).view, gtk.Fn.i_uuu({ _w, _clock, d => glide(d.to_u32()) }), slot.to_u64(), 0)
+    keep(slot, { mut r => r.gliding = t })
+}
+fn glide(slot: u32) -> i32 needs { host.linux.All, std.Unsafe } {
+    if it(slot).doc.empty() { return 0 }
+    let t = now()
+    let by = t - it(slot).last
+    keep(slot, { mut r => r.last = t })
+    let (done, moved) = turn(slot, { mut d => let y = d.roll.y; let done = d.roll.glide(by); (done, d.roll.y != y) })
+    if moved { scrolled(slot) }
+    if done { keep(slot, { mut r => r.gliding = 0 }); return 0 }
+    1
+}
+/// Has a place of the text show.
+fn show_place(slot: u32, at: u32, upper: bool) needs { host.linux.All, std.Unsafe } {
+    if !see(slot, { d => d.roll.scrolls() }) { return }
+    if turn(slot, { mut d => let l = d.s.line(at, upper); d.roll.show(d.look, l, d.s.length()) }) { scrolled(slot); show_bar(slot) }
+}
+/// The caret shows, once the document has answered and the views are where they belong.
+fn reveal(slot: u32) needs { host.linux.All, std.Unsafe } {
+    if !turn(slot, { mut d => std.mem.replace(mut d.revealing, true) }) { let _ = gtk.GLib.g_idle_add(gtk.Fn.i_u({ d => revealed(d.to_u32()) }), slot.to_u64()) }
+}
+fn revealed(slot: u32) -> i32 needs { host.linux.All, std.Unsafe } {
+    if !there(slot) { return 0 }
+    if turn(slot, { mut d => d.revealing = false; d.batched }) { settle(slot) }
+    if !there(slot) || !see(slot, { d => d.active && d.hand.hold == host.win.rich.hands.Hold.Nothing }) { return 0 }
+    let (at, upper) = see(slot, { d => (d.ed.caret(), d.ed.upper()) })
+    show_place(slot, at, upper)
+    0
+}
+
+// ---- The caret
+
+/// GTK's caret blinks for 10 s after the last key, half of 1.2 s on and half off.
+fn wake(slot: u32) needs { host.linux.All, std.Unsafe } {
+    let r = it(slot)
+    if r.blinking != 0 { let _ = gtk.GLib.g_source_remove(r.blinking) }
+    let t: u32 = 0
+    if turn(slot, { mut d => d.lit = true; d.active }) {
+        keep(slot, { mut x => x.until = now() + 10000.0 })
+        t = gtk.GLib.g_timeout_add(600, gtk.Fn.i_u({ d => blink(d.to_u32()) }), slot.to_u64())
+    }
+    keep(slot, { mut x => x.blinking = t })
+    redraw(slot)
+}
+fn blink(slot: u32) -> i32 needs { host.linux.All, std.Unsafe } {
+    let r = it(slot)
+    if r.doc.empty() || r.blinking == 0 { return 0 }
+    let t = now()
+    let goes = turn(slot, { mut d => let (lit, goes) = host.win.rich.editor.blink(d.lit, t, r.until); d.lit = lit; goes })
+    redraw(slot)
+    if !goes { keep(slot, { mut x => x.blinking = 0 }); return 0 }
+    1
+}
+/// The input method's box is where the caret is now.
+fn placed(slot: u32) needs { host.linux.All, std.Unsafe } {
+    let r = it(slot)
+    if r.im == 0 || r.doc.empty() { return }
+    let c = see(slot, { d => d.caret_box() })
+    host.linux.text.lib.Lib.gtk_im_context_set_cursor_location(r.im, host.linux.text.lib.Box { x: c.x.to_i32(), y: c.y.to_i32(), w: 1, h: std.f32.max(c.h, 1.0).to_i32() })
+}
+
+// ---- The focus
+
+fn focused(slot: u32, on: bool) needs { host.linux.All, std.Unsafe } {
+    let r = it(slot)
+    if r.doc.empty() { return }
+    turn(slot, { mut d => d.active = on })
+    if !on {
+        if r.im != 0 { host.linux.text.lib.Lib.gtk_im_context_focus_out(r.im) }
+        if r.blinking != 0 { let _ = gtk.GLib.g_source_remove(r.blinking) }
+        keep(slot, { mut x => x.blinking = 0 })
+        redraw(slot)
+        if !turn(slot, { mut d => std.mem.replace(mut d.talk.entered, false) }) { return }
+        turn(slot, { mut d => d.ed.seal() })
+        flush(slot)
+        if !there(slot) { return }
+        turn(slot, { mut d => d.talk.told = .None })
+        say(slot, host.win.rich.editor.FOCUS, 0.0, [])
+        return
+    }
+    let came = !turn(slot, { mut d => std.mem.replace(mut d.talk.entered, true) })
+    if !read_only(slot) && r.im != 0 { host.linux.text.lib.Lib.gtk_im_context_focus_in(r.im) }
+    wake(slot)
+    if !came { return }
+    turn(slot, { mut d => d.talk.told = .None })
+    say(slot, host.win.rich.editor.FOCUS, 1.0, [])
+    moved_soon(slot)
+}
+
+// ---- Keys and letters
+
+/// What text of any kind asks as keys and the pointer move in it. The methods of a trait cannot say that they need Pango, which knows where
+/// the letters are: what is not yet known is noted as `open`, answered, and then it is done again from where it began, as on Windows.
+struct Asks {
+    doc: host.win.code.kept.Kept<fn(Doc) -> ()>, page: f32, stirs: bool = false, open: Open = .Nothing,
+    places: Vec<(f32, f32, u32, bool)> = [], carets: Vec<(u32, bool, host.win.rich.story.Rect)> = []
+}
+enum Open { Nothing, Place { x: f32, y: f32 }, Caret { at: u32, upper: bool } }
+impl host.win.text.editor.Shows for Asks {
+    fn place_at(mut a: Self, _e: host.win.text.editor.Editor, p: host.win.text.editor.Point) -> (u32, bool) {
+        for (x, y, at, upper) in a.places { if x == p.x && y == p.y { return (at, upper) } }
+        if a.open is .Nothing { a.open = .Place { x: p.x, y: p.y } }
+        (0, false)
+    }
+    fn caret_at(mut a: Self, _e: host.win.text.editor.Editor, at: u32, upper: bool) -> host.win.text.editor.Rect {
+        for (k, up, r) in a.carets { if k == at && up == upper { return host.win.text.editor.Rect { x: r.x, y: r.y, w: r.w, h: r.h } } }
+        if a.open is .Nothing { a.open = .Caret { at, upper } }
+        host.win.text.editor.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+    }
+    fn line_at(mut a: Self, _e: host.win.text.editor.Editor, at: u32, upper: bool) -> host.win.text.editor.Line {
+        let l = a.doc.read({ d => d.s.line(at, upper) })
+        host.win.text.editor.Line { from: l.from, to: l.to }
+    }
+    fn runs_back(mut a: Self, _e: host.win.text.editor.Editor, at: u32) -> bool { a.doc.read({ d => d.s.paras[d.s.para_of(at)].rtl }) }
+    fn shows(mut a: Self, _e: host.win.text.editor.Editor) -> f32 { a.page }
+    fn stops(mut _a: Self, text: [u16], at: u32, words: bool) -> host.win.text.bounds.Stops { host.win.text.bounds.rules_at(text, at, words) }
+    fn moved(mut a: Self, _e: host.win.text.editor.Editor) { a.stirs = true }
+    // hands.blood keeps the keys of these to itself.
+    fn to_clipboard(mut _a: Self, _text: [u16]) -> bool { false }
+    fn from_clipboard(mut _a: Self) -> Option<Vec<u16>> { .None }
+}
+/// Has the text's own editor do something that changes only what is selected, asking for what it needs to know, at most eight times.
+fn edit(slot: u32, page: f32, f: (mut host.win.text.editor.Editor, mut Asks) -> bool) -> bool needs { host.linux.All, std.Unsafe } {
+    let asks = Asks { doc: it(slot).doc, page }
+    let ed = turn(slot, { mut d => std.mem.replace(mut d.ed, host.win.text.editor.Editor.new()) })
+    let was = ed.mark()
+    let (own, done) = (false, false)
+    for _ in 0..8 {
+        own = f(mut ed, mut asks)
+        done = !answered(slot, mut asks)
+        if done { break }
+        ed.back_to(was)
+        asks.stirs = false
+    }
+    turn(slot, { mut d => std.mem.swap(mut d.ed, mut ed) })
+    if asks.stirs { stirred(slot) }
+    own && done
+}
+/// False when nothing was open.
+fn answered(slot: u32, mut asks: Asks) -> bool needs { host.linux.All, std.Unsafe } {
+    match asks.open {
+        .Nothing => return false
+        .Place { x, y } => { let (at, upper) = see(slot, { d => d.s.hit_at(host.win.rich.story.Point { x, y }) }); asks.places.push((x, y, at, upper)) }
+        .Caret { at, upper } => { let r = see(slot, { d => d.s.caret_at(at, upper) }); asks.carets.push((at, upper, r)) }
+    }
+    asks.open = .Nothing
+    true
+}
+fn presses(slot: u32, p: host.win.rich.story.Point, clicks: u32, extend: bool) needs { host.linux.All, std.Unsafe } {
+    let q = see(slot, { d => d.inside(p) })
+    let _ = edit(slot, 0.0, { mut ed, mut asks => ed.press(mut asks, host.win.text.editor.Point { x: q.x, y: q.y }, clicks, extend); true })
+}
+fn extends(slot: u32, p: host.win.rich.story.Point) needs { host.linux.All, std.Unsafe } {
+    let q = see(slot, { d => d.inside(p) })
+    let _ = edit(slot, 0.0, { mut ed, mut asks => ed.drag(mut asks, host.win.text.editor.Point { x: q.x, y: q.y }); true })
+}
+
+fn key(slot: u32, keyval: u32, state: u32) -> i32 needs { host.linux.All, std.Unsafe } {
+    let r = it(slot)
+    if r.doc.empty() { return 0 }
+    let mods = host.linux.pointer.mods_of(state)
+    keep(slot, { mut x => x.mods = mods })
+    let vk = host.linux.text.code.vk(keyval)
+    if vk == 0 || !host.win.rich.hands.heeds(mods) { return 0 }
+    if r.composing && host.win.rich.hands.ends_composing(vk, mods) { finish(slot); if !there(slot) { return 1 } }
+    let what = see(slot, { d => host.win.rich.hands.key(d.s, d.now(), vk, mods) })
+    if what is .Move {
+        let page: f32 = if host.win.rich.hands.pages(vk) { see(slot, { d => d.roll.h * 0.9 }) } else { 0.0 }
+        let pressed = host.win.text.editor.Key { vk, mods }
+        if !edit(slot, page, { mut ed, mut asks => ed.key(mut asks, pressed) }) { return 0 }
+        moved_now(slot)
+        if there(slot) && vk != 0x41 { reveal(slot) }
+        return 1
+    }
+    if does(slot, what) { 1 } else { 0 }
+}
+/// Whether it is the editor's.
+fn does(slot: u32, what: host.win.rich.hands.Do) -> bool needs { host.linux.All, std.Unsafe } {
+    match what {
+        .Pass => return false
+        .Used | .Move => {}
+        .Tell(name) => if tell_key(slot, name) { reveal(slot) }
+        .Menu => {
+            let c = see(slot, { d => d.caret_box() })
+            host.linux.text.acts.menu(slot, c.x, c.y + c.h, true, "")
+        }
+        .Erase { forward, word } => erase(slot, forward, word)
+        .Copy { cut } => { let _ = tell(slot, host.win.rich.editor.COPY, if cut && !read_only(slot) { 1.0 } else { 0.0 }, { mut d => d.talk.head_with(d.chosen()) }) }
+        .Paste { plain } => paste(slot, plain)
+        .SelectAll => { turn(slot, { mut d => d.ed.select_all() }); stirred(slot); moved_now(slot) }
+    }
+    true
+}
+fn erase(slot: u32, forward: bool, word: bool) needs { host.linux.All, std.Unsafe } {
+    let own = see(slot, { d =>
+        if host.win.rich.hands.joins(d.now(), forward) { return Option<(u32, u32)>.None }
+        let stops = host.win.text.bounds.rules_at(d.ed.value()[..], d.ed.caret(), word)
+        Option.Some(host.win.rich.hands.erased(d.now(), forward, word, stops))
+    })
+    match own {
+        .Some((from, to)) => put(slot, from, to, [], .Erasing)
+        .None => { let _ = tell_key(slot, if forward { "forward" } else { "delete" }) }
+    }
+}
+fn finish(slot: u32) needs { host.linux.All, std.Unsafe } {
+    let r = it(slot)
+    if r.im != 0 && r.composing { host.linux.text.lib.Lib.gtk_im_context_reset(r.im) }
+    keep(slot, { mut x => x.composing = false })
+}
+fn committed(slot: u32, said: u64) needs { host.linux.All, std.Unsafe } {
+    if it(slot).doc.empty() || said == 0 || read_only(slot) { return }
+    keep(slot, { mut x => x.composing = false })
+    let words = host.win.term.wide.of(std.text.from_utf8_lossy(host.linux.text.lib.copy_c(said)[..]))
+    if words.is_empty() { return }
+    host.linux.text.lib.Lib.gtk_widget_set_cursor_from_name(it(slot).view, .Some(gtk.z("none")[..]))
+    replace(slot, words[..], .Typing)
+}
+fn preedit(slot: u32) needs { host.linux.All, std.Unsafe } {
+    let r = it(slot)
+    if r.im == 0 { return }
+    let (text, attrs, cursor): (u64, u64, i32) = (0, 0, 0)
+    host.linux.text.lib.Lib.gtk_im_context_get_preedit_string(r.im, mut text, mut attrs, mut cursor)
+    let on = text != 0 && std.ffi.Ptr.from_raw<u8>(text).read() != 0
+    if text != 0 { host.linux.text.lib.Lib.g_free(text) }
+    if attrs != 0 { host.linux.text.lib.Lib.pango_attr_list_unref(attrs) }
+    let was = r.composing
+    keep(slot, { mut x => x.composing = on })
+    if was != on { say(slot, host.win.rich.editor.COMPOSE, if on { 1.0 } else { 0.0 }, []) }
+}
+
+// ---- The clipboard
+
+fn paste(slot: u32, plain: bool) needs { host.linux.All, std.Unsafe } {
+    if read_only(slot) { return }
+    finish(slot)
+    let board = host.linux.text.lib.Lib.gtk_widget_get_clipboard(it(slot).view)
+    let data = slot.to_u64() | (if plain { 1u64 << 32 } else { 0 })
+    host.linux.text.lib.Lib.gdk_clipboard_read_text_async(board, 0, gtk.Fn.v_uuu({ source, result, d => pasted(source, result, d) }), data)
+}
+fn pasted(board: u64, result: u64, data: u64) needs { host.linux.All, std.Unsafe } {
+    let at = host.linux.text.lib.Lib.gdk_clipboard_read_text_finish(board, result, 0)
+    if at == 0 { return }
+    let text = std.text.from_utf8_lossy(host.linux.text.lib.copy_c(at)[..])
+    host.linux.text.lib.Lib.g_free(at)
+    let (slot, plain) = ((data & 0xFFFF_FFFF).to_u32(), data >> 32 != 0)
+    if !there(slot) || read_only(slot) { return }
+    let t = host.win.rich.board.Taken { text }
+    if tell(slot, host.win.rich.editor.PASTE, 0.0, { mut d => d.talk.paste(d.chosen(), plain, t) }) { reveal(slot) }
+}
+/// The service `rich_board`: what an editor copies goes on the clipboard, as text.
+fn copy_board(request: u32, r: host.Reader) needs { host.linux.All, std.Unsafe } {
+    let bytes = if r.at == 0 || r.end <= r.at { Vec.new<u8>() } else { gtk.copied(r.at, r.end - r.at) }
+    let c = host.win.rich.board.copied(bytes[..])
+    let display = host.linux.text.lib.Lib.gdk_display_get_default()
+    let board = host.linux.text.lib.Lib.gdk_display_get_clipboard(display)
+    let z = c.text.clone()
+    z.push(0)
+    host.linux.text.lib.Lib.gdk_clipboard_set_text(board, z[..])
+    host.linux.loop.reply(request, 0, [])
+}
+
+// ---- The pointer
+
+fn press_of(r: Rich, x: f64, y: f64) -> host.win.rich.hands.Press {
+    host.win.rich.hands.Press { at: point(x, y), button: r.button, clicks: r.clicks, mods: r.mods }
+}
+fn pressed(slot: u32, g: u64, n: i32, x: f64, y: f64) needs { host.linux.All, std.Unsafe } {
+    let b = host.linux.text.lib.Lib.gtk_gesture_single_get_current_button(g)
+    let mods = host.linux.pointer.mods_of(host.linux.text.lib.Lib.gtk_event_controller_get_current_event_state(g))
+    keep(slot, { mut r => r.button = if b == 3 { 1 } else if b == 2 { 2 } else { 0 }; r.clicks = std.num.max(n, 1).to_u32(); r.mods = mods; r.down = true; r.x = x; r.y = y })
+    let r = it(slot)
+    if r.doc.empty() { return }
+    let _ = host.linux.text.lib.Lib.gtk_widget_grab_focus(r.view)
+    let p = press_of(r, x, y)
+    let what = turn(slot, { mut d =>
+        let (bar, thumb, grip) = (d.roll.over_bar(p.at), d.roll.thumb(d.over_bar || d.hand.hold == host.win.rich.hands.Hold.Bar), false)
+        d.hand.down(p, bar, thumb, grip)
+    })
+    match what {
+        .Pass => return
+        .Bar => { redraw(slot); roll_to(slot, see(slot, { d => d.roll.dragged(p.at.y, d.hand.grab) })); return }
+        .Grip => return
+        .Text => {}
+    }
+    finish(slot)
+    let does = turn(slot, { mut d =>
+        let (q, c) = (d.inside(p.at), d.chosen())
+        let on = c.some() && d.talk.entered && d.s.rects_in(c.from(), c.to(), q.y - 1.0, q.y + 1.0).any({ r => r.contains(q) })
+        let task = host.win.rich.hands.task_at(d.s, d.ed.read_only, q)
+        let link: Option<u32> = if d.s.letter_under(q) is .Some(k) { if d.s.letter(k) is .Some(run) { if run.link.is_empty() { Option<u32>.None } else { Option.Some(k) } } else { Option<u32>.None } } else { Option<u32>.None }
+        d.hand.in_text(p, d.ed.read_only, task, link, on)
+    })
+    match does {
+        .Nothing => {}
+        .Check(at) => { let _ = tell_at(slot, host.win.rich.editor.CHECK, at) }
+        .Follow(at) => { let _ = tell_at(slot, host.win.rich.editor.LINK, at) }
+        .Press { clicks, extend } => { presses(slot, p.at, clicks, extend); moved_soon(slot) }
+    }
+}
+fn dragging(slot: u32, dx: f64, dy: f64) needs { host.linux.All, std.Unsafe } {
+    let r = it(slot)
+    if r.doc.empty() || !r.down { return }
+    let p = point(r.x + dx, r.y + dy)
+    match turn(slot, { mut d => let cell = d.look.has(host.win.rich.story.CELL); d.hand.moved(p, cell, d.roll.w, d.roll.h) }) {
+        .Nothing => {}
+        .Roll => roll_to(slot, see(slot, { d => d.roll.dragged(p.y, d.hand.grab) }))
+        .Grip => {}
+        // Dragging text out is the drag's: what is held selects on.
+        .Carry => {}
+        .Select { reaches } => {
+            extends(slot, p)
+            moved_soon(slot)
+            if reaches {
+                moved_now(slot)
+                let q = see(slot, { d => d.inside(p) })
+                say(slot, host.win.rich.editor.REACH, 0.0, host.win.rich.editor.reach(q).view_of())
+            }
+        }
+    }
+}
+fn released(slot: u32, g: u64, x: f64, y: f64) needs { host.linux.All, std.Unsafe } {
+    let mods = host.linux.pointer.mods_of(host.linux.text.lib.Lib.gtk_event_controller_get_current_event_state(g))
+    keep(slot, { mut r => r.down = false; r.mods = mods })
+    let r = it(slot)
+    if r.doc.empty() { return }
+    let p = press_of(r, x, y)
+    let what = turn(slot, { mut d => d.hand.up(false) })
+    match what {
+        .Nothing => {}
+        .Bar => show_bar(slot)
+        .Shift => { let _ = tell(slot, host.win.rich.editor.SHIFT, 0.0, { mut d => d.talk.shift(d.grip_at, d.gap) }) }
+        .Grip => { let _ = tell_at(slot, host.win.rich.editor.GRIP, see(slot, { d => d.grip_at })) }
+        .Menu => host.linux.text.acts.menu(slot, x.to_f32(), y.to_f32(), false, "")
+        .Let { press, link } => {
+            if press { presses(slot, p.at, 1, false) }
+            moved_now(slot)
+            let follows: Option<u32> = if see(slot, { d => d.ed.selects() }) { Option<u32>.None } else { link }
+            if follows is .Some(k) { let _ = tell_at(slot, host.win.rich.editor.LINK, k) }
+            else { let _ = tell(slot, host.win.rich.editor.CLICK, 0.0, { mut d => d.talk.click(d.chosen().from(), p.clicks, p.mods) }) }
+            reveal(slot)
+        }
+    }
+}
+fn hovered(slot: u32, x: f64, y: f64, on: bool) needs { host.linux.All, std.Unsafe } {
+    let r = it(slot)
+    if r.doc.empty() { return }
+    keep(slot, { mut k => k.px = x; k.py = y })
+    let p = point(x, y)
+    let (other, over) = turn(slot, { mut d => let over = on && d.roll.over_bar(p); (std.mem.replace(mut d.over_bar, over) != over, over) })
+    if other { if over { redraw(slot) } else { show_bar(slot) } }
+    if !on { return }
+    let (hold, bar, only) = see(slot, { d => (d.hand.hold, d.roll.over_bar(p), d.ed.read_only) })
+    let how = host.win.rich.hands.cursor(hold, bar, false, only || r.mods & host.win.rich.hands.CTRL != 0, { => true },
+        { => see(slot, { d => if d.s.letter_under(d.inside(p)) is .Some(k) { if d.s.letter(k) is .Some(run) { !run.link.is_empty() } else { false } } else { false } }) })
+    let name = if how == 2 { "text" } else if how == 1 { "pointer" } else { "default" }
+    host.linux.text.lib.Lib.gtk_widget_set_cursor_from_name(r.view, .Some(gtk.z(name)[..]))
+}
+/// A notch of the wheel moves three lines of 16 points; a touchpad's steps are points, and smooth.
+fn wheeled(slot: u32, c: u64, _dx: f64, dy: f64) -> i32 needs { host.linux.All, std.Unsafe } {
+    if it(slot).doc.empty() || dy == 0.0 || !see(slot, { d => d.roll.scrolls() }) { return 0 }
+    let smooth = host.linux.text.lib.Lib.gtk_event_controller_scroll_get_unit(c) == 1
+    rolled(slot, (-dy * (if smooth { 1.0 } else { 48.0 })).to_f32(), smooth)
+    1
+}
+
+// ---- Drawing
+
+fn draw(slot: u32, snap: u64, w: f32, h: f32) needs { host.linux.All, std.Unsafe } {
+    let r = it(slot)
+    if r.doc.empty() { return }
+    let n = host.linux.node.at(slot)
+    if see(slot, { d => d.roll.w != n.w || d.roll.h != n.h }) { later(slot) }
+    let scale = std.f32.max(host.linux.text.lib.Lib.gtk_widget_get_scale_factor(r.view).to_f32(), 1.0)
+    let t = now()
+    see(slot, { x =>
+        let o = host.win.rich.story.Point { x: x.look.l, y: x.look.t - x.roll.y }
+        let (top, bottom) = host.win.rich.editor.band(o.y, h, Option<(f32, f32, f32)>.None)
+        if bottom > top {
+            x.s.draw(snap, o, top, bottom, x.talk.marks(x.look, x.chosen(), x.active), scale)
+            if x.talk.hints(x.look, x.hint, x.s.length()) { x.s.hint(snap, o, x.hint, x.look.hint) }
+        }
+        // The caret, where something would be dropped, and the bar.
+        let shows = x.drop is .Some(_) || host.win.rich.editor.caret_shows(x.look, x.active, x.lit, x.chosen())
+        if shows {
+            let c = x.s.caret_at(std.num.min(x.drop ?? x.ed.caret(), x.s.length()), x.drop is .None && x.ed.upper())
+            let bar = host.win.rich.editor.caret_bar(x.look, c, 1.0, scale)
+            let ink = if x.drop is .Some(_) { host.Color { light: 4, dark: 4 } } else if (host.linux.color.argb(host.Color { light: x.look.caret.light, dark: x.look.caret.dark }) >> 24) == 0 { host.Color { light: 1, dark: 1 } } else { host.Color { light: x.look.caret.light, dark: x.look.caret.dark } }
+            fill(snap, bar.x, bar.y - x.roll.y, bar.w, bar.h, host.linux.color.argb(ink), 0.0)
+        }
+        let held = x.over_bar || x.hand.hold == host.win.rich.hands.Hold.Bar
+        if x.roll.scrolls() && (held || t < x.bar_until) {
+            let th = x.roll.thumb(held)
+            fill(snap, th.x, th.y, th.w, th.h, host.linux.color.argb(host.Color { light: 3, dark: 3 }), th.w / 2.0)
+        }
+    })
+    let _ = w
+}
+fn fill(snap: u64, x: f32, y: f32, w: f32, h: f32, c: u32, radius: f32) needs { host.linux.All, std.Unsafe } {
+    if c >> 24 == 0 || w <= 0.0 || h <= 0.0 { return }
+    let color = host.linux.text.lib.Rgba { r: (c >> 16 & 255).to_f32() / 255.0, g: (c >> 8 & 255).to_f32() / 255.0, b: (c & 255).to_f32() / 255.0, a: (c >> 24).to_f32() / 255.0 }
+    let a = host.linux.text.lib.Area { x, y, w, h }
+    if radius <= 0.0 { host.linux.text.lib.Lib.gtk_snapshot_append_color(snap, color, a); return }
+    host.linux.text.lib.Lib.gtk_snapshot_push_rounded_clip(snap, host.linux.text.lib.Rounded { at: a, corners: [std.f32.min(radius, std.f32.min(w, h) / 2.0); 8] })
+    host.linux.text.lib.Lib.gtk_snapshot_append_color(snap, color, a)
+    host.linux.text.lib.Lib.gtk_snapshot_pop(snap)
+}
+
+// ---- The menu of a text
+
+fn deed(act: u32) -> host.win.rich.hands.Act { match act { 0 => .Undo, 1 => .Redo, 2 => .Cut, 3 => .Copy, 4 => .Paste, 5 => .Delete, _ => .SelectAll } }
+pub fn can(slot: u32, act: u32) -> bool needs { host.linux.All, std.Unsafe } {
+    if it(slot).doc.empty() { return false }
+    see(slot, { d => host.win.rich.hands.can(d.now(), deed(act), { => true }) })
+}
+pub fn act(slot: u32, act: u32) needs { host.linux.All, std.Unsafe } {
+    finish(slot)
+    if !there(slot) || !can(slot, act) { return }
+    let (what, shows) = host.win.rich.hands.act(deed(act))
+    let _ = does(slot, what)
+    if shows && there(slot) { reveal(slot) }
+}
+/// Whether the slot is a rich text editor.
+pub fn is(slot: u32) -> bool needs { host.linux.All, std.Unsafe } { !it(slot).doc.empty() }
