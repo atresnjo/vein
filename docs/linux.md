@@ -272,6 +272,7 @@ its keyboard, and beside it `orca --replace --debug-file=/tmp/orca.log`. After s
 pictures (a picture is written to a file first), and both editors drag their selection out and take what is dropped, by GDK's clipboards
 and drags, as host/win/drop does on Windows. Spelling is Enchant's (`spell.blood`), for areas and the rich text editor. `VEIN_TEXT_TIMES=1`
 logs every two seconds how long the editors took to handle keys, draw, settle and scroll.
+Pictures among the words of a text (`attached.blood`) come from the loading of `picture/`, and the core measures again once one is there.
 
 **What the core has for them**: a view a part places itself, as the rich text editor does the views of its atoms, has the data
 `vein-places` (a `Hooks.slot`): `OP_FRAME` then gives it only its size, and the hook hears when that changed. `plug.on_scrolled` tells a part
