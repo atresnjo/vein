@@ -1,6 +1,368 @@
-/// The pointer: presses, taps, drags and hovering on the views whose paint asks for them (`F_TAP` and the others of
-/// vein/types.blood), and the cursor.
+/// The pointer: presses, taps, double clicks, drags, holds, hovering and the cursor, on the views whose paint asks for
+/// them (`F_TAP` and the others of vein/types.blood) and those with facets 5 (`ON_POINTER`), 14, 16, 110, 111 and 401.
+/// Each window's root view has the controllers (`attach`); a press stays with what it began on until it is let go.
+/// The wheel and the touchpad are in host/linux/scroll.blood.
 namespace host.linux.pointer
 
-/// The paint of a node said what the pointer does to it.
-pub fn flags(slot: u32, v: Option<gtk.Obj>, flags: u32) needs { host.linux.All, std.Unsafe } {}
+pub const DOWN: u32 = 1
+pub const MOVE: u32 = 2
+pub const UP: u32 = 4
+pub const CANCEL: u32 = 8
+pub const HOVER: u32 = 16
+pub const WHEEL: u32 = 32
+
+/// What a slot asked of the pointer: `mask` the phases it hears (facet 5) and along which `axis`, how long a `hold` is
+/// (facet 111), whether it hears `hover` (110), the cursor (16, 0 the arrow), the slop around it (14), whether a held
+/// press slides through it (401).
+@derive(Copy) pub struct Ear {
+    pub mask: u32, pub axis: u32, pub hold: u32, pub hover: bool, pub slides: bool, pub cursor: u32, pub cursor_set: bool
+    pub l: f32, pub t: f32, pub r: f32, pub b: f32
+}
+const EARS: gtk.Table<Ear> = gtk.table("linux.pointer.ears")
+pub fn ear(slot: u32) -> Ear needs { host.linux.All, std.Unsafe } { EARS.at(slot.to_u64()) }
+
+/// The press under way. Places are in the points of `root`, the root view of the window it began in. `point` hears
+/// `ON_POINTER`, `press` looks pressed and is tapped when let go over it, `drag` hears `EV_DRAG`, `hold` hears a hold.
+@derive(Copy) struct Capture {
+    on: bool, root: u64, button: u32, clicks: u32, mods: u32
+    start_x: f32, start_y: f32, last_x: f32, last_y: f32, vx: f32, vy: f32, time: i64
+    point: u32, press: u32, drag: u32, hold: u32, held: bool, timer: u32
+}
+const CAPTURE: gtk.Fixed<Capture> = gtk.fixed("linux.pointer.capture")
+
+/// The press before, to count clicks with.
+@derive(Copy) struct Clicks { x: f32, y: f32, button: u32, n: u32, time: i64 }
+const CLICKS: gtk.Fixed<Clicks> = gtk.fixed("linux.pointer.clicks")
+
+/// What is under the pointer: the slots that light up, from the leaf out, and where it is in the points of `root`.
+@derive(Copy) struct Over { root: u64, x: f32, y: f32, inside: bool, n: u64, slots: [u32; 48], cursor: u32 }
+const OVER: gtk.Fixed<Over> = gtk.fixed("linux.pointer.over")
+
+/// GTK's own: how far apart and how soon two clicks are one double click.
+const DOUBLE_TIME: i64 = 400000
+const DOUBLE_SLOP: f32 = 5.0
+/// A press that went further than this is no tap and no hold.
+const SLOP: f32 = 10.0
+
+/// Gives a window's root view what follows the pointer.
+pub fn attach(root: Option<gtk.Obj>) needs { host.linux.All, std.Unsafe } {
+    let drag = gtk.Gtk.gtk_gesture_drag_new()
+    gtk.Gtk.gtk_gesture_single_set_button(drag, 0)
+    let _ = gtk.connect(drag, "drag-begin", gtk.Fn.v_uddu({ g, x, y, _d => began(gtk.at(g), x.to_f32(), y.to_f32()) }), 0)
+    let _ = gtk.connect(drag, "drag-update", gtk.Fn.v_uddu({ g, x, y, _d => moved(gtk.at(g), x.to_f32(), y.to_f32(), false) }), 0)
+    let _ = gtk.connect(drag, "drag-end", gtk.Fn.v_uddu({ g, x, y, _d => moved(gtk.at(g), x.to_f32(), y.to_f32(), true) }), 0)
+    let _ = gtk.connect(drag, "cancel", gtk.Fn.v_uuu({ _g, _seq, _d => cancel() }), 0)
+    gtk.Gtk.gtk_widget_add_controller(root, drag)
+    let motion = gtk.Gtk.gtk_event_controller_motion_new()
+    let _ = gtk.connect(motion, "enter", gtk.Fn.v_uddu({ c, x, y, _d => hovered(gtk.at(c), x.to_f32(), y.to_f32()) }), 0)
+    let _ = gtk.connect(motion, "motion", gtk.Fn.v_uddu({ c, x, y, _d => hovered(gtk.at(c), x.to_f32(), y.to_f32()) }), 0)
+    let _ = gtk.connect(motion, "leave", gtk.Fn.v_uu({ _c, _d => left() }), 0)
+    gtk.Gtk.gtk_widget_add_controller(root, motion)
+}
+
+// ---- Where
+
+/// The slots from the widget under `x`, `y` of `root` out to the root, leaf first; widgets of a part's own count as
+/// the node they are in.
+pub fn under(root: Option<gtk.Obj>, x: f32, y: f32) -> Vec<u32> needs { host.linux.All, std.Unsafe } {
+    let all: Vec<u32> = Vec.new()
+    let w = gtk.Gtk.gtk_widget_pick(root, x.to_f64(), y.to_f64(), 0)
+    while !(w is .None) && gtk.raw(w) != gtk.raw(root) {
+        let s = host.linux.view.slot_of(w)
+        if s != 0 && gtk.raw(host.linux.node.view(s)) == gtk.raw(w) { all.push(s) }
+        w = gtk.Gtk.gtk_widget_get_parent(w)
+    }
+    all
+}
+/// Where a point of `root` is in the view of `slot`.
+pub fn local(root: Option<gtk.Obj>, slot: u32, x: f32, y: f32) -> gtk.Point needs { host.linux.All, std.Unsafe } {
+    let p: [gtk.Point; 1] = [gtk.Point { x, y }]
+    let out = gtk.Point { x: 0.0, y: 0.0 }
+    let _ = gtk.Gtk.gtk_widget_compute_point(root, host.linux.node.view(slot), p[..], mut out)
+    out
+}
+/// Whether a point of `root` is over the view of `slot`, with its slop.
+fn inside(root: Option<gtk.Obj>, slot: u32, x: f32, y: f32) -> bool needs { host.linux.All, std.Unsafe } {
+    if slot == 0 { return false }
+    let p = local(root, slot, x, y)
+    let n = host.linux.node.at(slot)
+    let e = ear(slot)
+    p.x >= -e.l && p.y >= -e.t && p.x < n.w + e.r && p.y < n.h + e.b
+}
+fn flags(slot: u32) -> u32 needs { host.linux.All, std.Unsafe } { if slot == 0 { 0 } else { host.linux.node.at(slot).paint.flags } }
+/// Whether the slot is still the node it was when the press began.
+fn mounted(slot: u32) -> bool needs { host.linux.All, std.Unsafe } { slot != 0 && !(host.linux.node.view(slot) is .None) }
+
+/// The keys held with the pointer, as Blood reads them: 1 Shift, 2 Ctrl (the main key here, as Command on the Mac), 4 Alt.
+pub fn mods_of(state: u32) -> u32 {
+    (if state & gtk.SHIFT_MASK != 0 { 1 } else { 0 }) | (if state & gtk.CONTROL_MASK != 0 { 2 } else { 0 }) | (if state & gtk.ALT_MASK != 0 { 4 } else { 0 })
+}
+fn root_of(c: Option<gtk.Obj>) -> Option<gtk.Obj> needs { host.linux.All, std.Unsafe } { gtk.Gtk.gtk_event_controller_get_widget(c) }
+
+// ---- ON_POINTER
+
+/// Tells `slot` of a phase of the pointer at `x`, `y` of `root`, if it hears it: where in its view, its size, how far
+/// since the press began (or the wheel's turn), the speed, the button, the keys and the clicks.
+pub fn send(slot: u32, phase: u32, root: Option<gtk.Obj>, x: f32, y: f32, dx: f32, dy: f32) needs { host.linux.All, std.Unsafe } {
+    if !mounted(slot) || ear(slot).mask & phase == 0 { return }
+    let k = CAPTURE.get()
+    let p = local(root, slot, x, y)
+    let n = host.linux.node.at(slot)
+    let b = std.bytes.Bytes.new()
+    b.push_u32_le(phase)
+    for f in [p.x, p.y, n.w, n.h, dx, dy, k.vx, k.vy] { b.push_u32_le(f.to_bits()) }
+    b.push_u32_le(k.button); b.push_u32_le(k.mods); b.push_u32_le(k.clicks)
+    host.linux.loop.emit(slot, 3, 0.0, b.view_of())
+}
+
+// ---- Pressing
+
+/// The button as Blood counts them: 0 the main one, 1 the other, 2 the middle.
+fn button_of(gdk: u32) -> u32 { match gdk { 3 => 1, 2 => 2, 0 => 0, _ => gdk - 1 } }
+
+fn began(g: Option<gtk.Obj>, x: f32, y: f32) needs { host.linux.All, std.Unsafe } {
+    let root = root_of(g)
+    let button = button_of(gtk.Gtk.gtk_gesture_single_get_current_button(g))
+    let mods = mods_of(gtk.Gtk.gtk_event_controller_get_current_event_state(g))
+    let now = gtk.GLib.g_get_monotonic_time()
+    cancel()
+    let c = CLICKS.get()
+    let again = c.button == button && now - c.time <= DOUBLE_TIME && (x - c.x).abs() <= DOUBLE_SLOP && (y - c.y).abs() <= DOUBLE_SLOP
+    let clicks = if again { c.n + 1 } else { 1 }
+    CLICKS.set(Clicks { x, y, button, n: clicks, time: now })
+    let chain = under(root, x, y)
+    if button == 1 {
+        for s in chain { if flags(s) & host.F_MENU != 0 { host.linux.loop.tell(host.EV_MENU, s); return } }
+    }
+    let (action, point, hold, focus) = (0u32, 0u32, 0u32, 0u32)
+    for s in chain {
+        let e = ear(s)
+        if point == 0 && e.mask & (DOWN | MOVE | UP | CANCEL) != 0 { point = s }
+        if button == 0 {
+            if action == 0 && hold == 0 && e.hold != 0 { hold = s }
+            if action == 0 && flags(s) & (host.F_TAP | host.F_DOUBLE | host.F_DRAG | host.F_WINDOW_DRAG | host.F_PRESS) != 0 { action = s }
+            if focus == 0 && host.linux.focus.takes(s) { focus = s }
+        }
+    }
+    if button != 0 && point == 0 { return }
+    let f = flags(action)
+    if f & host.F_WINDOW_DRAG != 0 { window_drag(g, root, x, y, clicks); return }
+    if focus != 0 && f & host.F_PRESS == 0 { host.linux.focus.set(focus) }
+    let twice = f & host.F_DOUBLE != 0 && clicks == 2
+    let drag = if f & host.F_DRAG != 0 { action } else { 0 }
+    let press = if f & host.F_DRAG == 0 && !twice && f & host.F_PRESS != 0 { action } else { 0 }
+    CAPTURE.set(Capture {
+        on: true, root: gtk.raw(root), button, clicks, mods, start_x: x, start_y: y, last_x: x, last_y: y, vx: 0.0, vy: 0.0, time: now
+        point, press, drag, hold, held: false, timer: 0
+    })
+    set_pressed(press, true)
+    if hold != 0 {
+        let ms = ear(hold).hold
+        let id = gtk.GLib.g_timeout_add(ms, gtk.Fn.i_u({ _d => fired() }), 0)
+        CAPTURE.edit({ mut k => k.timer = id })
+    }
+    send(point, DOWN, root, x, y, 0.0, 0.0)
+    if action != 0 && drag == 0 {
+        if twice { host.linux.loop.tell(host.EV_DOUBLE, action) }
+        else if f & host.F_TAP != 0 && f & host.F_PRESS == 0 { host.linux.loop.event(host.EV_TAP, action, mods.to_f32(), 0.0, []) }
+    }
+}
+
+/// The press moved by `ox`, `oy` from where it began, or was let go there.
+fn moved(g: Option<gtk.Obj>, ox: f32, oy: f32, up: bool) needs { host.linux.All, std.Unsafe } {
+    let k = CAPTURE.get()
+    if !k.on { return }
+    let root = gtk.at(k.root)
+    let (x, y) = (k.start_x + ox, k.start_y + oy)
+    let (dx, dy) = (x - k.last_x, y - k.last_y)
+    let now = gtk.GLib.g_get_monotonic_time()
+    let dt = (now - k.time).to_f32() / 1000000.0
+    let (vx, vy) = (k.vx, k.vy)
+    if dt > 0.1 { vx = 0.0; vy = 0.0 }
+    else if dt > 0.0 && (dx != 0.0 || dy != 0.0) {
+        let weight = if dt / 0.032 < 1.0 { dt / 0.032 } else { 1.0 }
+        vx = vx + weight * (dx / dt - vx)
+        vy = vy + weight * (dy / dt - vy)
+    }
+    let mods = mods_of(gtk.Gtk.gtk_event_controller_get_current_event_state(g))
+    CAPTURE.edit({ mut c => c.vx = vx; c.vy = vy; c.time = now; c.last_x = x; c.last_y = y; c.mods = mods })
+    let far = std.f32.sqrt(ox * ox + oy * oy)
+    if up || far > SLOP || (k.hold != 0 && !inside(root, k.hold, x, y)) { stop_timer() }
+    // A drag that a container around the pressed node takes is no press.
+    if far > SLOP && k.point != 0 && k.point != k.press && ear(k.point).mask & MOVE != 0 && k.press != 0 {
+        set_pressed(k.press, false)
+        CAPTURE.edit({ mut c => c.press = 0 })
+    }
+    let now_k = CAPTURE.get()
+    let within = mounted(now_k.press) && flags(now_k.press) & host.F_PRESS != 0 && inside(root, now_k.press, x, y)
+    set_pressed(now_k.press, !up && within)
+    if !up && mounted(now_k.drag) && (dx != 0.0 || dy != 0.0) {
+        host.linux.loop.event(host.EV_DRAG, now_k.drag, if flags(now_k.drag) & host.F_DRAG_Y != 0 { dy } else { dx }, 0.0, [])
+    }
+    send(now_k.point, if up { UP } else { MOVE }, root, x, y, ox, oy)
+    if up {
+        let last = CAPTURE.get()
+        CAPTURE.edit({ mut c => c.on = false })
+        if within && !last.held && mounted(last.press) { host.linux.loop.event(host.EV_TAP, last.press, mods.to_f32(), 0.0, []) }
+        hovered_again()
+    }
+}
+
+/// The press ends without being let go: GTK took it, or another began.
+pub fn cancel() needs { host.linux.All, std.Unsafe } {
+    let k = CAPTURE.get()
+    if !k.on { return }
+    stop_timer()
+    set_pressed(k.press, false)
+    CAPTURE.edit({ mut c => c.on = false })
+    send(k.point, CANCEL, gtk.at(k.root), k.last_x, k.last_y, k.last_x - k.start_x, k.last_y - k.start_y)
+}
+
+fn stop_timer() needs { host.linux.All, std.Unsafe } {
+    let k = CAPTURE.get()
+    if k.timer != 0 { let _ = gtk.GLib.g_source_remove(k.timer); CAPTURE.edit({ mut c => c.timer = 0 }) }
+}
+fn fired() -> i32 needs { host.linux.All, std.Unsafe } {
+    let k = CAPTURE.get()
+    CAPTURE.edit({ mut c => c.timer = 0 })
+    if !k.on || !mounted(k.hold) { return 0 }
+    CAPTURE.edit({ mut c => c.held = true })
+    host.linux.loop.emit(k.hold, 6, 0.0, [])
+    0
+}
+
+fn set_pressed(slot: u32, on: bool) needs { host.linux.All, std.Unsafe } {
+    if slot == 0 || host.linux.node.at(slot).mouse == on { return }
+    host.linux.node.edit(slot, { mut n => n.mouse = on })
+    host.linux.looks.changed(slot)
+}
+
+/// A press on what moves the window: the desktop moves it; twice makes it as large as it goes, or as it was.
+fn window_drag(g: Option<gtk.Obj>, root: Option<gtk.Obj>, x: f32, y: f32, clicks: u32) needs { host.linux.All, std.Unsafe } {
+    let w = gtk.Gtk.gtk_widget_get_root(root)
+    if clicks == 2 {
+        if gtk.Gtk.gtk_window_is_maximized(w) != 0 { gtk.Gtk.gtk_window_unmaximize(w) } else { gtk.Gtk.gtk_window_maximize(w) }
+        return
+    }
+    let surface = gtk.Gtk.gtk_native_get_surface(gtk.Gtk.gtk_widget_get_native(root))
+    let p: [gtk.Point; 1] = [gtk.Point { x, y }]
+    let out = gtk.Point { x: 0.0, y: 0.0 }
+    let _ = gtk.Gtk.gtk_widget_compute_point(root, w, p[..], mut out)
+    gtk.Gtk.gdk_toplevel_begin_move(surface, gtk.Gtk.gtk_event_controller_get_current_event_device(g), 1, out.x.to_f64(), out.y.to_f64(),
+        gtk.Gtk.gtk_event_controller_get_current_event_time(g))
+}
+
+// ---- Hovering and the cursor
+
+fn hovered(c: Option<gtk.Obj>, x: f32, y: f32) needs { host.linux.All, std.Unsafe } {
+    let root = root_of(c)
+    OVER.edit({ mut o => o.root = gtk.raw(root); o.x = x; o.y = y; o.inside = true })
+    look()
+    let k = CAPTURE.get()
+    if k.on { return }
+    let o = OVER.get()
+    for i in 0..o.n {
+        let s = o.slots[i]
+        if ear(s).mask & HOVER != 0 { send(s, HOVER, root, x, y, 0.0, 0.0); return }
+    }
+}
+fn left() needs { host.linux.All, std.Unsafe } {
+    OVER.edit({ mut o => o.inside = false })
+    look()
+}
+/// The window's root view the pointer was over last, and where in it.
+pub fn place() -> (Option<gtk.Obj>, f32, f32) needs { host.linux.All, std.Unsafe } { let o = OVER.get(); (gtk.at(o.root), o.x, o.y) }
+
+/// Looks again at what is under a pointer that rests: something moved under it, or a press ended.
+pub fn hovered_again() needs { host.linux.All, std.Unsafe } { if OVER.get().inside { look() } }
+
+fn look() needs { host.linux.All, std.Unsafe } {
+    let o = OVER.get()
+    let k = CAPTURE.get()
+    let now: [u32; 48] = [0u32; 48]
+    let n: u64 = 0
+    let cursor: u32 = 0
+    let cursor_found = false
+    if o.inside {
+        let chain = under(gtk.at(o.root), o.x, o.y)
+        for s in chain {
+            // While a button is held only what it began in lights up.
+            let lit = host.linux.looks.follows_pointer(s) || ear(s).hover || ear(s).mask & HOVER != 0
+            if lit && n < 48 && (!k.on || holds(k, s)) { now[n] = s; n += 1 }
+            if !cursor_found && ear(s).cursor_set { cursor = ear(s).cursor; cursor_found = true }
+            if !cursor_found && flags(s) & host.F_DRAG != 0 { cursor = if flags(s) & host.F_DRAG_Y != 0 { 7 } else { 6 }; cursor_found = true }
+        }
+    }
+    for i in 0..o.n { if !among(now, n, o.slots[i]) { enter(o.slots[i], false) } }
+    let j = n
+    while j > 0 { j -= 1; if !among(o.slots, o.n, now[j]) { enter(now[j], true) } }
+    OVER.edit({ mut v => v.slots = now; v.n = n })
+    if cursor != o.cursor || !o.inside {
+        OVER.edit({ mut v => v.cursor = cursor })
+        gtk.Gtk.gtk_widget_set_cursor_from_name(gtk.at(o.root), gtk.z(cursor_name(cursor)))
+    }
+}
+fn holds(k: Capture, s: u32) -> bool needs { host.linux.All, std.Unsafe } {
+    let p = k.point
+    let start = if k.press != 0 { k.press } else if p != 0 { p } else { k.drag }
+    // `s` is the press or around it.
+    let t = start
+    while t != 0 { if t == s { return true }; t = host.linux.node.at(t).parent }
+    false
+}
+fn among(all: [u32; 48], n: u64, s: u32) -> bool { for i in 0..n { if all[i] == s { return true } }; false }
+fn enter(slot: u32, on: bool) needs { host.linux.All, std.Unsafe } {
+    if !mounted(slot) { return }
+    host.linux.node.edit(slot, { mut n => n.hovered = on })
+    host.linux.looks.changed(slot)
+    if ear(slot).hover { host.linux.loop.emit(slot, 5, if on { 1.0 } else { 0.0 }, []) }
+}
+
+/// The name of a cursor of facet 16, as the desktop's cursor themes call it.
+fn cursor_name(n: u32) -> str {
+    match n {
+        1 => "pointer", 2 => "text", 3 => "crosshair", 4 => "grab", 5 => "grabbing", 6 => "col-resize", 7 => "row-resize",
+        8 => "nwse-resize", 9 => "nesw-resize", 10 => "not-allowed", 11 => "none", _ => "default",
+    }
+}
+
+// ---- Facets
+
+fn facet(f: u32, slot: u32, args: host.Reader) needs { host.linux.All, std.Unsafe } {
+    let r = args
+    let on = args.at != 0 && args.at < args.end
+    if f == 5 {
+        let mask = if on { host.linux.plug.int(mut r) } else { 0 }
+        let axis = if on { host.linux.plug.int(mut r) } else { 0 }
+        EARS.edit(slot.to_u64(), { mut e => e.mask = mask; e.axis = axis })
+    } else if f == 14 {
+        let (l, t, right, b) = (host.linux.plug.float(mut r), host.linux.plug.float(mut r), host.linux.plug.float(mut r), host.linux.plug.float(mut r))
+        EARS.edit(slot.to_u64(), { mut e => e.l = l; e.t = t; e.r = right; e.b = b })
+    } else if f == 16 {
+        let c = if on { host.linux.plug.int(mut r) } else { 0 }
+        EARS.edit(slot.to_u64(), { mut e => e.cursor = c; e.cursor_set = on })
+        hovered_again()
+    } else if f == 110 {
+        let h = on && host.linux.plug.flag(mut r)
+        EARS.edit(slot.to_u64(), { mut e => e.hover = h })
+    } else if f == 111 {
+        let n = if on { host.linux.plug.int(mut r) } else { 0 }
+        let hold = if !on { 0 } else if n == 0 { 500 } else { n }
+        EARS.edit(slot.to_u64(), { mut e => e.hold = hold })
+    } else if f == 401 {
+        let s = on && host.linux.plug.flag(mut r)
+        EARS.edit(slot.to_u64(), { mut e => e.slides = s })
+    }
+}
+
+/// The slot's node went.
+pub fn gone(slot: u32) needs { host.linux.All, std.Unsafe } { EARS.clear(slot.to_u64()) }
+
+pub fn load() needs { host.linux.All, std.Unsafe } {
+    host.linux.plug.on_facet(5, host.linux.Hooks.facet({ slot, _v, move r => facet(5, slot, r) }))
+    host.linux.plug.on_facet(14, host.linux.Hooks.facet({ slot, _v, move r => facet(14, slot, r) }))
+    host.linux.plug.on_facet(16, host.linux.Hooks.facet({ slot, _v, move r => facet(16, slot, r) }))
+    host.linux.plug.on_facet(110, host.linux.Hooks.facet({ slot, _v, move r => facet(110, slot, r) }))
+    host.linux.plug.on_facet(111, host.linux.Hooks.facet({ slot, _v, move r => facet(111, slot, r) }))
+    host.linux.plug.on_facet(401, host.linux.Hooks.facet({ slot, _v, move r => facet(401, slot, r) }))
+}

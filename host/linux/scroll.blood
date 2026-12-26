@@ -1,17 +1,220 @@
-/// Scroll views (`K_SCROLL`): their content is larger than they are, and moves under them by the wheel, the touchpad and
-/// `OP_SCROLL_TO`. Where it stands is the offset `host.linux.view` takes off the frames of the children.
+/// Scroll views (`K_SCROLL`): their content is larger than they are, and moves under them by the wheel, the touchpad
+/// (gliding on after the fingers leave), and `OP_SCROLL_TO`. Where it stands is the offset `host.linux.view` takes off
+/// the frames of the children; each move is told as `EV_SCROLL`, with the top and the height seen, and in the body the
+/// left and the width. A thin bar shows where it stands while it moves, as GTK's own overlay scrollbars do.
 namespace host.linux.scroll
 
-/// `x`, `y`: how far the content is moved up and left. `cw`, `ch`: the content's size (`OP_CONTENT`).
-@derive(Copy) pub struct Scroll { pub x: f32, pub y: f32, pub cw: f32, pub ch: f32 }
+/// `x`, `y`: how far the content is moved up and left. `cw`, `ch`: the content's size (`OP_CONTENT`). `glide_*`: where
+/// `OP_SCROLL_TO` glides to, and from when. `shown`: when it last moved, for the bar.
+@derive(Copy) pub struct Scroll {
+    pub x: f32, pub y: f32, pub cw: f32, pub ch: f32
+    gliding: bool, glide_from: f32, glide_to: f32, glide_start: i64, shown: i64
+}
 const ALL: gtk.Table<Scroll> = gtk.table("linux.scroll.all")
+
+/// The scroll view that a touchpad's gesture began on, and how fast it went when the fingers left, in points a second.
+@derive(Copy) struct Fling { slot: u32, vx: f32, vy: f32, last: i64, ticking: bool, bar_timer: u32, gesture: bool }
+const FLING: gtk.Fixed<Fling> = gtk.fixed("linux.scroll.fling")
+
+/// Points a notch of a wheel moves: three lines.
+const NOTCH: f32 = 48.0
+/// How long the bar stays after the last move, in microseconds.
+const BAR: i64 = 900000
 
 pub fn at(slot: u32) -> Scroll needs { host.linux.All, std.Unsafe } { ALL.at(slot.to_u64()) }
 /// A scroll view was made for the slot.
-pub fn made(slot: u32, v: Option<gtk.Obj>) needs { host.linux.All, std.Unsafe } { ALL.clear(slot.to_u64()) }
+pub fn made(slot: u32, v: Option<gtk.Obj>) needs { host.linux.All, std.Unsafe } {
+    ALL.clear(slot.to_u64())
+    gtk.Gtk.gtk_widget_set_overflow(v, gtk.OVERFLOW_HIDDEN)
+}
 /// The slot's node went.
-pub fn gone(slot: u32) needs { host.linux.All, std.Unsafe } { ALL.clear(slot.to_u64()) }
-/// `OP_CONTENT`: the size of what is in it.
-pub fn content(slot: u32, w: f32, h: f32) needs { host.linux.All, std.Unsafe } { ALL.edit(slot.to_u64(), { mut s => s.cw = w; s.ch = h }) }
+pub fn gone(slot: u32) needs { host.linux.All, std.Unsafe } {
+    ALL.clear(slot.to_u64())
+    if FLING.get().slot == slot { FLING.edit({ mut f => f.slot = 0 }) }
+}
+/// `OP_CONTENT`: the size of what is in it. What it showed stays where it can.
+pub fn content(slot: u32, w: f32, h: f32) needs { host.linux.All, std.Unsafe } {
+    ALL.edit(slot.to_u64(), { mut s => s.cw = w; s.ch = h })
+    let s = at(slot)
+    let _ = put(slot, s.x, s.y, false)
+}
+
+/// How far it can move: the content less the view.
+fn most(slot: u32) -> (f32, f32) needs { host.linux.All, std.Unsafe } {
+    let n = host.linux.node.at(slot)
+    let s = at(slot)
+    (if s.cw > n.w { s.cw - n.w } else { 0.0 }, if s.ch > n.h { s.ch - n.h } else { 0.0 })
+}
+fn clamp(v: f32, top: f32) -> f32 { if v < 0.0 { 0.0 } else if v > top { top } else { v } }
+
+/// Moves the content to `x`, `y`, as far as it goes, and tells the app when `tell`. True when it moved.
+fn put(slot: u32, x: f32, y: f32, tell: bool) -> bool needs { host.linux.All, std.Unsafe } {
+    let (mx, my) = most(slot)
+    let (nx, ny) = (clamp(x, mx), clamp(y, my))
+    let s = at(slot)
+    if nx == s.x && ny == s.y { return false }
+    let now = gtk.GLib.g_get_monotonic_time()
+    ALL.edit(slot.to_u64(), { mut k => k.x = nx; k.y = ny; k.shown = if tell { now } else { k.shown } })
+    gtk.Gtk.gtk_widget_queue_allocate(host.linux.node.view(slot))
+    if tell {
+        told(slot)
+        bar_soon()
+    }
+    host.linux.pointer.hovered_again()
+    true
+}
+/// `EV_SCROLL`: the top and the height seen, the left and the width in the body.
+fn told(slot: u32) needs { host.linux.All, std.Unsafe } {
+    let s = at(slot)
+    let n = host.linux.node.at(slot)
+    let b = std.bytes.Bytes.new()
+    b.push_u32_le(s.x.to_bits()); b.push_u32_le(n.w.to_bits())
+    host.linux.loop.event(host.EV_SCROLL, slot, s.y, n.h, b.view_of())
+}
+
 /// `OP_SCROLL_TO`: the content's top moves to `y`, gliding when `animated`.
-pub fn to(slot: u32, y: f32, animated: bool) needs { host.linux.All, std.Unsafe } { host.linux.plug.not_yet("scrolling to a place") }
+pub fn to(slot: u32, y: f32, animated: bool) needs { host.linux.All, std.Unsafe } {
+    let s = at(slot)
+    if !animated || host.linux.env.reduce_motion() { ALL.edit(slot.to_u64(), { mut k => k.gliding = false }); let _ = put(slot, s.x, y, true); return }
+    let now = gtk.GLib.g_get_monotonic_time()
+    ALL.edit(slot.to_u64(), { mut k => k.gliding = true; k.glide_from = s.y; k.glide_to = y; k.glide_start = now })
+    FLING.edit({ mut f => f.slot = slot; f.vx = 0.0; f.vy = 0.0 })
+    tick_soon(slot)
+}
+
+// ---- The wheel and the touchpad
+
+/// Gives a window's root view the wheel and the touchpad.
+pub fn attach(root: Option<gtk.Obj>) needs { host.linux.All, std.Unsafe } {
+    let c = gtk.Gtk.gtk_event_controller_scroll_new(gtk.SCROLL_BOTH_AXES | gtk.SCROLL_KINETIC)
+    let _ = gtk.connect(c, "scroll", gtk.Fn.i_uddu({ c, dx, dy, _d => wheel(gtk.at(c), dx.to_f32(), dy.to_f32()) }), 0)
+    let _ = gtk.connect(c, "scroll-begin", gtk.Fn.v_uu({ _c, _d => began() }), 0)
+    let _ = gtk.connect(c, "scroll-end", gtk.Fn.v_uu({ _c, _d => ended() }), 0)
+    let _ = gtk.connect(c, "decelerate", gtk.Fn.v_uddu({ c, vx, vy, _d => flung(gtk.at(c), vx.to_f32(), vy.to_f32()) }), 0)
+    gtk.Gtk.gtk_widget_add_controller(root, c)
+}
+
+/// Fingers came down on the touchpad: what they scroll stays the same until they leave, and a glide stops.
+fn began() needs { host.linux.All, std.Unsafe } { FLING.edit({ mut f => f.slot = 0; f.vx = 0.0; f.vy = 0.0; f.gesture = true }) }
+fn ended() needs { host.linux.All, std.Unsafe } { FLING.edit({ mut f => f.gesture = false }) }
+
+/// A turn of the wheel or a move of fingers on the touchpad: GTK's deltas go down and right, in notches or in points.
+fn wheel(c: Option<gtk.Obj>, gdx: f32, gdy: f32) -> i32 needs { host.linux.All, std.Unsafe } {
+    let k = if gtk.Gtk.gtk_event_controller_scroll_get_unit(c) == 0 { NOTCH } else { 1.0 }
+    let state = gtk.Gtk.gtk_event_controller_get_current_event_state(c)
+    let sideways = state & gtk.SHIFT_MASK != 0 && gdx == 0.0
+    let (dx, dy) = if sideways { (gdy * k, 0.0f32) } else { (gdx * k, gdy * k) }
+    let (root, x, y) = host.linux.pointer.place()
+    let held = if FLING.get().gesture { FLING.get().slot } else { 0 }
+    if held != 0 && host.linux.node.at(held).kind == host.K_SCROLL {
+        if put(held, at(held).x + dx, at(held).y + dy, true) { return 1 }
+    }
+    for s in host.linux.pointer.under(root, x, y) {
+        let e = host.linux.pointer.ear(s)
+        let across = dx.abs() > dy.abs()
+        if e.mask & host.linux.pointer.WHEEL != 0 && (e.axis == 0 || (e.axis == 1) == across) {
+            // As the Mac says it: up and left are more.
+            host.linux.pointer.send(s, host.linux.pointer.WHEEL, root, x, y, -dx, -dy)
+            return 1
+        }
+        if state & gtk.CONTROL_MASK == 0 && host.linux.node.at(s).kind == host.K_SCROLL {
+            ALL.edit(s.to_u64(), { mut q => q.gliding = false })
+            if put(s, at(s).x + dx, at(s).y + dy, true) {
+                FLING.edit({ mut f => f.slot = s })
+                return 1
+            }
+        }
+    }
+    0
+}
+
+/// The fingers left the touchpad going this fast, in points a second: the content glides on and slows down.
+fn flung(_c: Option<gtk.Obj>, vx: f32, vy: f32) needs { host.linux.All, std.Unsafe } {
+    let f = FLING.get()
+    if f.slot == 0 || host.linux.env.reduce_motion() { return }
+    FLING.edit({ mut g => g.vx = vx; g.vy = vy })
+    tick_soon(f.slot)
+}
+
+fn tick_soon(slot: u32) needs { host.linux.All, std.Unsafe } {
+    if FLING.get().ticking { return }
+    let v = host.linux.node.view(slot)
+    if v is .None { return }
+    FLING.edit({ mut g => g.ticking = true; g.last = gtk.GLib.g_get_monotonic_time() })
+    let _ = gtk.Gtk.gtk_widget_add_tick_callback(v, gtk.Fn.i_uuu({ _w, _clock, _d => tick() }), 0, 0)
+}
+/// One frame of a glide: `OP_SCROLL_TO` eases out in a quarter of a second; a fling slows by its friction.
+fn tick() -> i32 needs { host.linux.All, std.Unsafe } {
+    let f = FLING.get()
+    let now = gtk.GLib.g_get_monotonic_time()
+    let dt = (now - f.last).to_f32() / 1000000.0
+    FLING.edit({ mut g => g.last = now })
+    if f.slot == 0 { FLING.edit({ mut g => g.ticking = false }); return 0 }
+    let s = at(f.slot)
+    if s.gliding {
+        let t = (now - s.glide_start).to_f32() / 250000.0
+        let done = t >= 1.0
+        let e = if done { 1.0 } else { 1.0 - (1.0 - t) * (1.0 - t) * (1.0 - t) }
+        let _ = put(f.slot, s.x, s.glide_from + (s.glide_to - s.glide_from) * e, true)
+        if done { ALL.edit(f.slot.to_u64(), { mut k => k.gliding = false }); FLING.edit({ mut g => g.ticking = false }); return 0 }
+        return 1
+    }
+    let speed = std.f32.sqrt(f.vx * f.vx + f.vy * f.vy)
+    if speed < 20.0 { FLING.edit({ mut g => g.ticking = false; g.vx = 0.0; g.vy = 0.0 }); return 0 }
+    let moved = put(f.slot, s.x + f.vx * dt, s.y + f.vy * dt, true)
+    let slow = std.f32.exp(-4.0 * dt)
+    FLING.edit({ mut g => g.vx = g.vx * slow; g.vy = g.vy * slow })
+    if !moved { FLING.edit({ mut g => g.ticking = false; g.vx = 0.0; g.vy = 0.0 }); return 0 }
+    1
+}
+
+// ---- The bar
+
+/// The bar draws again until it has faded.
+fn bar_soon() needs { host.linux.All, std.Unsafe } {
+    if FLING.get().bar_timer != 0 { return }
+    let id = gtk.GLib.g_timeout_add(50, gtk.Fn.i_u({ _d => fade() }), 0)
+    FLING.edit({ mut g => g.bar_timer = id })
+}
+fn fade() -> i32 needs { host.linux.All, std.Unsafe } {
+    let now = gtk.GLib.g_get_monotonic_time()
+    let any = false
+    for i in 0..ALL.len() {
+        let s = ALL.at(i)
+        if s.shown != 0 && now - s.shown < BAR + 300000 {
+            any = true
+            host.linux.node.redraw(i.to_u32())
+        }
+    }
+    if !any { FLING.edit({ mut g => g.bar_timer = 0 }); return 0 }
+    1
+}
+
+/// Draws where the content stands as a thin bar at the right and the bottom, over what is in the view.
+pub fn draw_bar(slot: u32, s: Option<gtk.Obj>, w: f32, h: f32) needs { host.linux.All, std.Unsafe } {
+    let k = at(slot)
+    if k.shown == 0 { return }
+    let age = gtk.GLib.g_get_monotonic_time() - k.shown
+    if age > BAR + 300000 { return }
+    let alpha = if age < BAR { 1.0 } else { 1.0 - (age - BAR).to_f32() / 300000.0 }
+    let ink = if host.linux.env.dark() { gtk.Rgba { r: 1.0, g: 1.0, b: 1.0, a: 0.45 * alpha } } else { gtk.Rgba { r: 0.0, g: 0.0, b: 0.0, a: 0.4 * alpha } }
+    let thick: f32 = 6.0
+    if k.ch > h && h > 0.0 {
+        let len = (h * h / k.ch).max(24.0)
+        let top = (h - len) * k.y / (k.ch - h)
+        rounded_bar(s, gtk.Rect { x: w - thick - 2.0, y: top, w: thick, h: len }, ink)
+    }
+    if k.cw > w && w > 0.0 {
+        let len = (w * w / k.cw).max(24.0)
+        let left = (w - len) * k.x / (k.cw - w)
+        rounded_bar(s, gtk.Rect { x: left, y: h - thick - 2.0, w: len, h: thick }, ink)
+    }
+}
+fn rounded_bar(s: Option<gtk.Obj>, r: gtk.Rect, ink: gtk.Rgba) needs { host.linux.All, std.Unsafe } {
+    let rr: [gtk.RoundedRect; 1] = [gtk.rounded(r, 3.0)]
+    let c: [gtk.Rgba; 1] = [ink]
+    let b: [gtk.Rect; 1] = [r]
+    gtk.Gtk.gtk_snapshot_push_rounded_clip(s, rr[..])
+    gtk.Gtk.gtk_snapshot_append_color(s, c[..], b[..])
+    gtk.Gtk.gtk_snapshot_pop(s)
+}
