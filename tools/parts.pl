@@ -78,6 +78,8 @@ else {
   my ($map) = @rest;
   my %kept;
   for (split /\n/, file($map)) { last if /^# Dead Stripped/; $kept{$1} = 1 if /^0x\S+\s+0x\S+\s+\[\s*\d+\] literal string: (.*)$/ }
+  # Every app has some; none means Blood or the linker writes them otherwise now, and every part would seem unused.
+  die "vein: the linker's map of the app has no texts, which tools/parts.pl reads to find the parts it needs\n" unless %kept;
   # A part that is guarded, in a use/ folder, is only there when the app names it in USES.
   my @guarded;
   find({ no_chdir => 1, wanted => sub { push @guarded, $_ if m{/use/[^/]+\.blood$} && !/_tests\.blood$/ && !$text{$_} } }, map { "host/$_" } 'shared', $side) if -d 'host';
