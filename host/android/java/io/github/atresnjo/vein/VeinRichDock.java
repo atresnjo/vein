@@ -87,8 +87,14 @@ final class VeinRichDock {
             ViewParent p = v.getParent();
             if (p != null) p.requestDisallowInterceptTouchEvent(true);
             // A mouse begins as it presses, and its click still chooses the tab.
-            if (!pointer) { VeinGesture.untap(v); v.performHapticFeedback(android.view.HapticFeedbackConstants.LONG_PRESS); }
+            if (!pointer) { untapUnder(); v.performHapticFeedback(android.view.HapticFeedbackConstants.LONG_PRESS); }
             tell(1, last);
+        }
+        /** The press of the tab under the finger is not a tap when it is let go: the hold is on the list of tabs. */
+        private void untapUnder() {
+            int[] at = new int[2];
+            v.getLocationInWindow(at);
+            for (View u : VeinGesture.path(at[0] + last.getX(), at[1] + last.getY())) if (VeinGesture.within(u, v)) VeinGesture.untap(u);
         }
         /** `ON_POINTER`'s bytes: the phase (1 began, 2 moved, 4 ended, 8 cancelled), where in the view, its size, how far from the start. */
         private void tell(int phase, MotionEvent e) {
