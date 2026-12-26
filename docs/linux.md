@@ -315,6 +315,12 @@ scrolls on. Files come in from other apps through a `GtkDropTarget` that also ta
 files go out through a `GtkDragSource` with the node as their picture. Sortable lists and grids, trees and dock tabs are Blood's, on the
 pointer's drags. Selected text drags in and out of fields and areas as GTK's own. A list that runs sideways scrolls on sideways.
 
+**A dock's tab torn off** (facet 522, `tear.blood`): the tab follows the pointer as Blood draws it, inside the window; a controller of the window
+in the capture phase hears first where the main button goes up, and a tab let go outside the area over no group is `DockAsk.Outside` with
+that point. On X11 it is the screen's, in points, as on the Mac and Windows. Wayland tells an app nothing of where its windows are and lets
+it place none: there the point is the one from the window's top left (which may lie outside it), and the desktop places the window the app
+opens. Escape ends the drag, also with nothing focused (`keys.tell_from` from the tab).
+
 **The terminal's menu**, by the right button or the Menu key: Open Link and Copy Link for a link under the pointer, Copy and Paste with the
 keys of a terminal, Select All. It is shown by the overlays' `host.linux.overlay.menu.popup(model, view, x, y)`, with actions of a group
 `term` of its own on the window. A terminal the app gave a menu of its own (`View.menu`) shows the app's instead.
