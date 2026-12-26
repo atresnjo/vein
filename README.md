@@ -113,6 +113,9 @@ into `local.conf` beside it, which git leaves out.
 Widgets, share extensions and other parts of an iPhone app are folders in the app's `extensions/`, and what Apple offers to Swift alone
 can be a few Swift files in its `swift/`: [App extensions and Swift files](docs/extensions.md).
 
+On the Mac and iOS the build warns of a part for `USES` that the app seems to use but does not name. Of the other parts of the
+host, such as controls of the system, editors and services, an app has those its code uses, by itself.
+
 ## Tests and checks
 
 `bin/vein test` runs the tests without a window, in a few seconds. Among them can be tests of an app's interface: a
