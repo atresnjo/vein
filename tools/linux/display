@@ -1,0 +1,93 @@
+#!/bin/bash
+# A desktop without a screen, for apps under test: docs/linux-build.md. Runs on a Linux with sway, or Xvfb and openbox; the box has them.
+#   display [--x11] [--size 1280x800] [--scale 2] [--dark] [--rtl] [--fresh] start    start it, or go on with the one that runs
+#   display [--x11] run CMD...     run CMD on it, starting it first
+#   display [--x11] stop           end it and what runs on it
+#   display [--x11] env            what a program needs to run on it, as lines NAME=value
+# Wayland and X11 stand beside each other, each with a D-Bus, settings, a keyring that is open, and sound that nobody hears.
+set -eu
+kind=wayland size=1280x800 scale=1 dark="" fresh="" rtl=""
+while [ $# -gt 0 ]; do
+  case $1 in --x11) kind=x11 ;; --wayland) kind=wayland ;; --size) size=$2; shift ;; --scale) scale=$2; shift ;; --dark) dark=1 ;; --rtl) rtl=1 ;; --fresh) fresh=1 ;; *) break ;; esac; shift
+done
+cmd=${1:-}; [ -n "$cmd" ] || { sed -n '2,8s/^# \{0,1\}//p' "$0"; exit 2; }; shift
+export XDG_RUNTIME_DIR=${XDG_RUNTIME_DIR:-/tmp/vein-$(id -u)}; mkdir -p "$XDG_RUNTIME_DIR"; chmod 700 "$XDG_RUNTIME_DIR"
+dir="$XDG_RUNTIME_DIR/vein-$kind"; at="$dir/env"
+
+running() { [ -f "$dir/pid" ] && kill -0 "$(cat "$dir/pid")" 2>/dev/null && [ -f "$at" ]; }
+stop() {
+  [ -f "$dir/pid" ] || return 0
+  # Everything the session started is in its process group.
+  kill -TERM -- "-$(cat "$dir/pid")" 2>/dev/null || true
+  for _ in $(seq 20); do kill -0 -- "-$(cat "$dir/pid")" 2>/dev/null || break; sleep 0.1; done
+  kill -KILL -- "-$(cat "$dir/pid")" 2>/dev/null || true
+  rm -rf "$dir"
+}
+start() {
+  if [ -n "$fresh" ]; then stop; fi
+  if running; then return; fi
+  stop; mkdir -p "$dir"
+  setsid env -u DISPLAY -u WAYLAND_DISPLAY VEIN_DIR="$dir" VEIN_KIND=$kind VEIN_SIZE_OF=$size VEIN_SCALE_OF=$scale VEIN_DARK=$dark VEIN_RTL=$rtl \
+    dbus-run-session -- bash "$(readlink -f "$0")" session > "$dir/log" 2>&1 < /dev/null &
+  echo $! > "$dir/pid"
+  for _ in $(seq 150); do [ ! -f "$at" ] || return 0; kill -0 "$(cat "$dir/pid")" 2>/dev/null || break; sleep 0.1; done
+  echo "display: $kind did not start:" >&2; tail -20 "$dir/log" >&2; exit 1
+}
+
+# Runs inside the D-Bus of the session, until it is stopped.
+session() {
+  dir=$VEIN_DIR kind=$VEIN_KIND size=$VEIN_SIZE_OF
+  w=${size%x*} h=${size#*x}
+  export XDG_CONFIG_HOME="$dir/config" XDG_CURRENT_DESKTOP=sway XDG_SESSION_TYPE=$kind LIBGL_ALWAYS_SOFTWARE=1 NO_AT_BRIDGE=0
+  mkdir -p "$XDG_CONFIG_HOME"
+  # Programs on the bus are told what is in here too, such as the portals.
+  if [ $kind = x11 ]; then
+    export XDG_CURRENT_DESKTOP=openbox
+    Xvfb -displayfd 5 -screen 0 "$((w * VEIN_SCALE_OF))x$((h * VEIN_SCALE_OF))x24" -nolisten tcp 5> "$dir/number" &
+    for _ in $(seq 100); do [ ! -s "$dir/number" ] || break; sleep 0.05; done
+    export DISPLAY=":$(cat "$dir/number")" GDK_BACKEND=x11
+    [ "$VEIN_SCALE_OF" = 1 ] || export GDK_SCALE=$VEIN_SCALE_OF
+    cat > "$dir/openbox" <<'O'
+<openbox_config xmlns="http://openbox.org/3.4/rc"><theme><name>Clearlooks</name><animateIconify>no</animateIconify></theme>
+<applications><application type="normal"><decor>no</decor><position force="yes"><x>0</x><y>0</y></position></application></applications></openbox_config>
+O
+    openbox --config-file "$dir/openbox" &
+  else
+    export GDK_BACKEND=wayland WLR_BACKENDS=headless WLR_LIBINPUT_NO_DEVICES=1 WLR_RENDERER=pixman WLR_HEADLESS_OUTPUTS=1
+    # Windows float, as on most desktops, and lie at the top left, so that a place in a window is a place on the screen.
+    cat > "$dir/sway" <<S
+output HEADLESS-1 resolution $((w * VEIN_SCALE_OF))x$((h * VEIN_SCALE_OF)) scale $VEIN_SCALE_OF position 0 0 bg #808080 solid_color
+seat * hide_cursor 0
+seat seat0 fallback true
+default_border none
+default_floating_border none
+for_window [app_id=".*"] floating enable, move position 0 0
+focus_follows_mouse no
+xwayland disable
+exec sh -c 'echo "\$WAYLAND_DISPLAY \$SWAYSOCK" > $dir/names.new; mv $dir/names.new $dir/names'
+S
+    sway --unsupported-gpu -c "$dir/sway" &
+    for _ in $(seq 100); do [ ! -s "$dir/names" ] || break; sleep 0.05; done
+    read -r WAYLAND_DISPLAY SWAYSOCK < "$dir/names"; export WAYLAND_DISPLAY SWAYSOCK VEIN_HANDS="$dir/hands"
+    python3 -I "$(dirname "$(readlink -f "$0")")/act" --hold "$VEIN_HANDS" "$size" &
+    for _ in $(seq 100); do [ ! -S "$VEIN_HANDS" ] || break; sleep 0.05; done
+  fi
+  gsettings set org.gnome.desktop.interface color-scheme "$([ -z "$VEIN_DARK" ] && echo default || echo prefer-dark)" || true
+  # As a person's keyring after signing in, with an empty password.
+  eval "$(printf '\n' | gnome-keyring-daemon --unlock --components=secrets 2>/dev/null | sed 's/^/export /')" || true
+  # One sound server for both kinds.
+  pulseaudio --check 2>/dev/null || pulseaudio --daemonize=yes --exit-idle-time=-1 --load="module-null-sink sink_name=silent" --load="module-native-protocol-unix" -n >/dev/null 2>&1 || true
+  dbus-update-activation-environment --all >/dev/null 2>&1 || true
+  env | grep -E '^(DISPLAY|WAYLAND_DISPLAY|SWAYSOCK|VEIN_HANDS|DBUS_SESSION_BUS_ADDRESS|GDK_BACKEND|GDK_SCALE|XDG_CURRENT_DESKTOP|XDG_SESSION_TYPE|XDG_CONFIG_HOME|XDG_RUNTIME_DIR|LIBGL_ALWAYS_SOFTWARE|GNOME_KEYRING_CONTROL)=' > "$dir/env.new"
+  [ -z "$VEIN_RTL" ] || echo GTK_TEXT_DIR=rtl >> "$dir/env.new"
+  mv "$dir/env.new" "$dir/env"
+  wait
+}
+case $cmd in
+  start) start ;;
+  stop) stop ;;
+  env) start; cat "$at" ;;
+  run) [ $# -gt 0 ] || { echo "display: run what?" >&2; exit 2; }; start; mapfile -t have < "$at"; exec env -u DISPLAY -u WAYLAND_DISPLAY "${have[@]}" "$@" ;;
+  session) session ;;
+  *) echo "display: no $cmd" >&2; exit 2 ;;
+esac

@@ -1,0 +1,231 @@
+#!/usr/bin/python3 -I
+"""Made-up input for the apps on `display`, and pictures of it: docs/linux-build.md.
+  act [--x11] move X Y | click X Y [left | right | middle] [TIMES] | press X Y [BUTTON] | release [BUTTON] | drag X Y X2 Y2
+  act [--x11] wheel X Y DOWN [RIGHT]    in notches; swipe X Y DOWN [RIGHT]: in points, as two fingers do (Wayland only)
+  act [--x11] key [ctrl+][shift+][alt+][super+]NAME [TIMES]    as X11 names them: Return, Escape, Tab, Left, F1, a
+  act [--x11] down NAME | up NAME | type TEXT
+  act [--x11] shot FILE.png [X Y W H] | windows | close | wait SECONDS
+  act [--x11] - < FILE      one of these on each line; # begins a remark
+Places are points from the top left of the screen, where the window lies. The keyboard is an American one."""
+import json, os, re, socket, struct, subprocess, sys, tempfile, threading, time
+
+here = os.path.dirname(os.path.realpath(__file__))
+BUTTONS = {"left": (1, 272), "middle": (2, 274), "right": (3, 273)}
+MODS = {"shift": (42, 1), "ctrl": (29, 4), "alt": (56, 8), "super": (125, 64)}
+KEYS = {"Escape": 1, "BackSpace": 14, "Tab": 15, "Return": 28, "Enter": 28, "space": 57, "Home": 102, "Up": 103, "Page_Up": 104, "Left": 105,
+        "Right": 106, "End": 107, "Down": 108, "Page_Down": 109, "Insert": 110, "Delete": 111, "Menu": 127, "Caps_Lock": 58, "F11": 87, "F12": 88}
+KEYS.update({f"F{i}": 58 + i for i in range(1, 11)})
+SHIFTED = {}
+for first, plain, shifted in ((2, "1234567890-=", "!@#$%^&*()_+"), (16, "qwertyuiop[]", "QWERTYUIOP{}"), (30, "asdfghjkl;'`", 'ASDFGHJKL:"~'), (43, "\\zxcvbnm,./", "|ZXCVBNM<>?")):
+    for i, (a, b) in enumerate(zip(plain, shifted)): KEYS[a] = first + i; SHIFTED[b] = first + i
+NAMES = {"minus": "-", "equal": "=", "plus": "+", "comma": ",", "period": ".", "slash": "/", "backslash": "\\", "semicolon": ";", "apostrophe": "'",
+         "grave": "`", "bracketleft": "[", "bracketright": "]", "question": "?", "underscore": "_"}
+CHARS = {" ": 57, "\n": 28, "\t": 15}
+
+
+def die(text): sys.exit("act: " + text)
+
+
+class Hands:
+    """A pointer and a keyboard on a Wayland compositor for as long as this runs: while the seat has none, apps ask for none."""
+
+    def __init__(self, size):
+        self.sock = socket.socket(socket.AF_UNIX)
+        self.sock.connect(os.path.join(os.environ["XDG_RUNTIME_DIR"], os.environ["WAYLAND_DISPLAY"]))
+        self.size, self.last, self.held = size, 2, 0
+        self.send(1, 1, struct.pack("<I", 2))  # wl_display.get_registry
+        found, buf, done = {}, b"", False
+        self.send(1, 0, struct.pack("<I", self.new()))  # sync: what the compositor has was told once it answers
+        while not done:
+            buf += self.sock.recv(65536)
+            while len(buf) >= 8:
+                who, what = struct.unpack_from("<II", buf)
+                if len(buf) < what >> 16: break
+                body, buf = buf[8:what >> 16], buf[what >> 16:]
+                if who == 2 and what & 0xffff == 0:
+                    name, n = struct.unpack_from("<II", body)
+                    found.setdefault(body[8:8 + n - 1].decode(), name)
+                elif who == 3: done = True
+        seat = self.bind(found, "wl_seat", 1)
+        pointers, keyboards = self.bind(found, "zwlr_virtual_pointer_manager_v1", 1), self.bind(found, "zwp_virtual_keyboard_manager_v1", 1)
+        self.pointer, self.keyboard = self.new(), self.new()
+        self.send(pointers, 0, struct.pack("<II", seat, self.pointer))
+        self.send(keyboards, 0, struct.pack("<II", seat, self.keyboard))
+        keymap = b'xkb_keymap { xkb_keycodes { include "evdev+aliases(qwerty)" }; xkb_types { include "complete" }; xkb_compat { include "complete" }; xkb_symbols { include "pc+us+inet(evdev)" }; };\0'
+        with tempfile.TemporaryFile() as f:
+            f.write(keymap); f.flush()
+            socket.send_fds(self.sock, [struct.pack("<IIII", self.keyboard, 16 << 16, 1, len(keymap))], [f.fileno()])
+        threading.Thread(target=self.listen, daemon=True).start()
+
+    def listen(self):
+        while self.sock.recv(65536): pass
+        os._exit(1)  # the compositor is gone, or says that we asked for something wrong
+    def new(self): self.last += 1; return self.last
+    def send(self, who, what, body=b""): self.sock.sendall(struct.pack("<II", who, (8 + len(body)) << 16 | what) + body)
+    def bind(self, found, name, version):
+        if name not in found: die(f"the compositor has no {name}")
+        me, text = self.new(), name.encode() + b"\0"
+        self.send(2, 0, struct.pack("<II", found[name], len(text)) + text.ljust((len(text) + 3) & ~3, b"\0") + struct.pack("<II", version, me))
+        return me
+    def now(self): return int(time.monotonic() * 1000) & 0xffffffff
+    def frame(self): self.send(self.pointer, 4)
+    def at(self, x, y):
+        w, h = self.size
+        self.send(self.pointer, 1, struct.pack("<IIIII", self.now(), max(0, round(x * 100)), max(0, round(y * 100)), w * 100, h * 100)); self.frame()
+    def button(self, which, down): self.send(self.pointer, 2, struct.pack("<III", self.now(), BUTTONS[which][1], down)); self.frame()
+    def notch(self, axis, way):
+        self.send(self.pointer, 5, struct.pack("<I", 0)); self.send(self.pointer, 7, struct.pack("<IIii", self.now(), axis, way * 15 * 256, way)); self.frame()
+    def swipe(self, axis, by):
+        for i in range(12): self.send(self.pointer, 5, struct.pack("<I", 1)); self.send(self.pointer, 3, struct.pack("<IIi", self.now(), axis, round(by / 12 * 256))); self.frame(); time.sleep(0.016)
+        self.send(self.pointer, 5, struct.pack("<I", 1)); self.send(self.pointer, 6, struct.pack("<II", self.now(), axis)); self.frame()
+    def code(self, code, down):
+        self.send(self.keyboard, 1, struct.pack("<III", self.now(), code, down))
+        for c, mask in MODS.values():
+            if c == code: self.held = self.held | mask if down else self.held & ~mask; self.send(self.keyboard, 2, struct.pack("<IIII", self.held, 0, 0, 0))
+    def tap(self, code, mods=()):
+        for m in mods: self.code(MODS[m][0], 1)
+        self.code(code, 1); time.sleep(0.008); self.code(code, 0)
+        for m in reversed(mods): self.code(MODS[m][0], 0)
+        time.sleep(0.004)
+    def type(self, text):
+        rest = ""
+        for c in text:
+            if c in KEYS or c in CHARS or c in SHIFTED:
+                if rest: self.odd(rest); rest = ""
+                self.tap(KEYS.get(c) or CHARS.get(c) or SHIFTED[c], ("shift",) if c in SHIFTED else ())
+            else: rest += c
+        if rest: self.odd(rest)
+    def odd(self, text): subprocess.run(["wtype", "-s", "60", "--", text], check=True); time.sleep(0.05)  # letters this keyboard has not
+    def quiet(self): pass
+
+
+class X:
+    """The same with X11's xdotool."""
+
+    def __init__(self, scale): self.scale = scale
+    def do(self, *a): subprocess.run(["xdotool", *map(str, a)], check=True, stdout=subprocess.DEVNULL)
+    def at(self, x, y): self.do("mousemove", round(x * self.scale), round(y * self.scale))
+    def button(self, which, down): self.do("mousedown" if down else "mouseup", BUTTONS[which][0])
+    def notch(self, axis, way): self.do("click", {(0, 1): 5, (0, -1): 4, (1, 1): 7, (1, -1): 6}[axis, way])
+    def swipe(self, axis, by): die("X11 has no fingers here; use wheel")
+    def name(self, code, key): return next((n for n, c in NAMES.items() if c == key), key)
+    def press(self, key, down): self.do("keydown" if down else "keyup", self.name(0, key))
+    def tap_named(self, mods, key): self.do("key", "+".join([*mods, self.name(0, key)]))
+    def type(self, text): self.do("type", "--delay", 12, "--", text)
+
+
+def split(what):
+    *mods, key = re.split(r"\+(?=.)", what)
+    for m in mods:
+        if m not in MODS: die(f"no {m}+; it is one of {', '.join(MODS)}")
+    return mods, NAMES.get(key, key)
+
+
+def code_of(key):
+    if key in MODS: return MODS[key][0], ()
+    if key in SHIFTED: return SHIFTED[key], ("shift",)
+    if key not in KEYS: die(f"no key {key}")
+    return KEYS[key], ()
+
+
+def step(hand, words, x11, say):
+    what, a = words[0], words[1:]
+    n = [float(v) for v in a if re.fullmatch(r"-?[\d.]+", v)] if what in ("move", "click", "press", "drag", "wheel", "swipe") else []
+    if what in ("move", "click", "press", "wheel", "swipe") and len(n) < 2 or what == "drag" and len(n) < 4: die(f"{what} where?")
+    if what == "move": hand.at(n[0], n[1])
+    elif what == "click":
+        which = next((v for v in a if v in BUTTONS), "left")
+        hand.at(n[0], n[1]); time.sleep(0.04)
+        for _ in range(int(n[2]) if len(n) > 2 else 1): hand.button(which, 1); time.sleep(0.03); hand.button(which, 0); time.sleep(0.05)
+    elif what == "press": hand.at(n[0], n[1]); time.sleep(0.04); hand.button(next((v for v in a if v in BUTTONS), "left"), 1)
+    elif what == "release": hand.button(a[0] if a else "left", 0)
+    elif what == "drag":
+        hand.at(n[0], n[1]); time.sleep(0.05); hand.button("left", 1); time.sleep(0.05)
+        for i in range(1, 16): hand.at(n[0] + (n[2] - n[0]) * i / 15, n[1] + (n[3] - n[1]) * i / 15); time.sleep(0.016)
+        time.sleep(0.05); hand.button("left", 0)
+    elif what in ("wheel", "swipe"):
+        hand.at(n[0], n[1]); time.sleep(0.03)
+        for axis, by in enumerate(n[2:4]):
+            if what == "swipe": by and hand.swipe(axis, by)
+            else:
+                for _ in range(int(abs(by))): hand.notch(axis, 1 if by > 0 else -1); time.sleep(0.02)
+    elif what == "key":
+        mods, key = split(a[0])
+        for _ in range(int(a[1]) if len(a) > 1 else 1):
+            if x11: hand.tap_named(mods, key)
+            else: code, more = code_of(key); hand.tap(code, (*mods, *more))
+    elif what in ("down", "up"):
+        key = split(a[0])[1]
+        if x11: hand.press(key, what == "down")
+        else: hand.code(code_of(key)[0], what == "down")
+    elif what == "type": hand.type(a[0])
+    elif what == "wait": time.sleep(float(a[0]))
+    else: die(f"no {what}")
+
+
+def look(words, x11, scale):
+    """What needs no hand. False when it is something else."""
+    what, a = words[0], words[1:]
+    if what == "shot":
+        os.makedirs(os.path.dirname(os.path.abspath(a[0])), exist_ok=True)
+        part = [float(v) for v in a[1:5]]
+        if x11:
+            crop = ["-crop", "{2:.0f}x{3:.0f}+{0:.0f}+{1:.0f}".format(*(v * scale for v in part)), "+repage"] if part else []
+            subprocess.run(["import", "-window", "root", *crop, "png:" + a[0]], check=True)
+        else: subprocess.run(["grim", *(["-g", "{0:.0f},{1:.0f} {2:.0f}x{3:.0f}".format(*part)] if part else []), "-t", "png", a[0]], check=True)
+    elif what == "windows":
+        if x11:
+            for w in subprocess.run(["xdotool", "search", "--onlyvisible", "--name", ".+"], capture_output=True, text=True).stdout.split():
+                g = dict(l.split("=") for l in subprocess.run(["xdotool", "getwindowgeometry", "--shell", w], capture_output=True, text=True).stdout.split() if "=" in l)
+                name = subprocess.run(["xdotool", "getwindowname", w], capture_output=True, text=True).stdout.strip()
+                app = subprocess.run(["xprop", "-id", w, "WM_CLASS"], capture_output=True, text=True).stdout.split('"')
+                if len(app) > 1: print(f"{float(g['X']) / scale:g},{float(g['Y']) / scale:g} {float(g['WIDTH']) / scale:g}x{float(g['HEIGHT']) / scale:g} {app[-2]} {name}", flush=True)
+        else:
+            def walk(n):
+                r = n["rect"]
+                if n.get("pid"): print(f"{r['x']},{r['y']} {r['width']}x{r['height']} {n.get('app_id')} {n['name']}", flush=True)
+                for c in n["nodes"] + n["floating_nodes"]: walk(c)
+            walk(json.loads(subprocess.run(["swaymsg", "-t", "get_tree"], capture_output=True, check=True).stdout))
+    elif what == "close": subprocess.run(["xdotool", "getactivewindow", "windowclose"] if x11 else ["swaymsg", "-q", "kill"], check=True)
+    else: return False
+    return True
+
+
+def words_of(line): return ["type", line[5:]] if line.startswith("type ") else line.split()
+
+
+def hold(at, size):
+    """`display` starts this once for its compositor: it does the steps that `act` writes to the socket AT."""
+    hands, door = Hands(size), socket.socket(socket.AF_UNIX)
+    door.bind(at); door.listen()
+    while True:
+        c, _ = door.accept()
+        with c, c.makefile("rw") as f:
+            for line in f:
+                try: step(hands, json.loads(line), False, None); f.write("ok\n")
+                except SystemExit as e: f.write(f"{e}\n")
+                except Exception as e: f.write(f"act: {e!r}\n")
+                f.flush()
+
+
+def main(a):
+    if a[:1] == ["--hold"]: w, h = a[2].split("x"); return hold(a[1], (int(w), int(h)))
+    x11 = a[:1] == ["--x11"]
+    if a[:1] in (["--x11"], ["--wayland"]): a = a[1:]
+    if not a or a[0] in ("-h", "--help"): print(__doc__); sys.exit(0 if a else 2)
+    env = subprocess.run([os.path.join(here, "display"), "--x11" if x11 else "--wayland", "env"], stdout=subprocess.PIPE, text=True)
+    if env.returncode: sys.exit(1)
+    os.environ.update(l.split("=", 1) for l in env.stdout.splitlines())
+    scale = int(os.environ.get("GDK_SCALE", 1)) if x11 else 1
+    hand = X(scale) if x11 else None; f = None
+    lines = (words_of(l.rstrip("\n")) for l in sys.stdin if l.strip() and not l.startswith("#")) if a == ["-"] else [["type", " ".join(a[1:])] if a[0] == "type" else a]
+    for words in lines:
+        if look(words, x11, scale): continue
+        if x11: step(hand, words, True, None); continue
+        if not f: s = socket.socket(socket.AF_UNIX); s.connect(os.environ["VEIN_HANDS"]); f = s.makefile("rw")
+        f.write(json.dumps(words) + "\n"); f.flush()
+        said = f.readline().strip()
+        if said != "ok": sys.exit(said or "act: the display is gone")
+
+
+main(sys.argv[1:])
