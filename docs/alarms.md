@@ -41,8 +41,8 @@ need an entitlement Apple grants to medical, health and public safety apps only.
 
 ## On the iPhone
 
-AlarmKit is offered to Swift alone. So `host/ios/system/use/alarms.swift`, 77 lines, is the one file of the host
-that is not Blood: a class `VeinAlarmKit` with a few `@objc` methods that `host/shared/system/use/alarms.blood` finds by its
+AlarmKit is offered to Swift alone. So `host/ios/system/use/alarms.swift`, 77 lines, is one of the two files of the
+host that are not Blood: a class `VeinAlarmKit` with a few `@objc` methods that `host/shared/system/use/alarms.blood` finds by its
 name. `bin/vein` compiles and links it only for an app that names `alarms` in `USES`. It adds about 70 KB to the app, and
 the Blood of the part about 50 KB, and it links Swift's libraries of the system, which every iPhone has. An app without
 `alarms` has neither.

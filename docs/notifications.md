@@ -87,7 +87,8 @@ mobile.on_push(mut v, { p => .Push(move p) })        // at the root of the view
 - `mobile.show_pushes` and `mobile.show_thread` choose how they show while the app is in front, all or those of one
   `thread-id`, such as the conversation that is open. `mobile.close_thread` takes those of one out of the list.
 - `"interruption-level"` in the payload is what `importance` is above: `passive`, `active` or `time-sensitive`.
-- A picture in a push needs a second program in the app, a notification service extension, which Vein does not build. Nor
+- A picture in a push needs a second program in the app, a notification service extension, which
+  Vein does not have ready-made: write one as in [App extensions and Swift files](extensions.md). Nor
   does it have critical alerts, which sound on a muted phone and need a permission from Apple.
 
 ## Trying it

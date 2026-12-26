@@ -1,8 +1,10 @@
 # The host in Blood
 
 The host is the native half of Vein. It is written in Blood, which calls AppKit and UIKit itself, through the Objective-C
-runtime. There is no Objective-C or C in the repository, and one Swift file: AlarmKit is offered to Swift alone, so
-`host/ios/system/use/alarms.swift` is built and linked for an app that names `alarms` in `USES`, and for no other ([Alarms](alarms.md)).
+runtime. There is no Objective-C or C in the repository, and Swift only where Apple offers something to Swift alone:
+`host/ios/system/use/alarms.swift` for an app that names `alarms` in `USES` ([Alarms](alarms.md)), and
+`host/shared/native/use/swift.swift` for an app that brings Swift of its own ([App extensions and Swift files](extensions.md)). `swift_object`
+in `bin/vein` compiles both, and no other app needs Swift or is linked with any.
 This guide is for whoever changes the host or adds to it.
 
 **Blood 0.0.23** is needed, the version `bin/vein` is pinned to: `bin/vein doctor`. Another version may refuse
