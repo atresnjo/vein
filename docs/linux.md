@@ -64,6 +64,8 @@ few instructions in their place that load it at the first call. Ask `vein_has_we
 | `host/linux/system/` | `ops.blood` answers the operations of the protocol for files, programs, links, the clipboard; and the services | system |
 | `host/linux/update/` | The updates of an app its user installed: `update.blood` fetches and unpacks, `home.blood` tries the new version and goes back when it does not start ([linux-build.md](linux-build.md#updates)) | build |
 | `host/linux/media/` | web views, video, sound, recording, camera, map, location, speech | media |
+| `host/linux/term/` | the terminal (`view.blood`, `ink.blood`, on the model of `host/win/term`) and the programs of `system.spawn`, with pipes or a pseudo terminal (`process.blood`) | terminal |
+| `host/linux/drop/` | rows of a list dragged to another place (`lift.blood`, facet 210); files into the app and out of it (`files.blood`, facets 13 and 230) | drag and drop |
 | `host/linux/<part>/use/NAME.blood`, `NAME_….blood` | the same, only in apps that name `NAME` in `USES` | the part's |
 | `tools/linux/host.sh` | puts the package `host` for Linux together and builds it (`stage_linux`, `linux_host`) | core |
 
@@ -114,6 +116,7 @@ fn read(request: u32, r: host.Reader) needs { host.linux.All, std.Unsafe } {
 | The color of words and lines in a look | `draw.box.tint(slot)`, none when no look around them has one | the node's own color stands without |
 | Frames of the clock | `time.frames(Hooks.tick({ micros => … }))`, `time.stop_frames()` | one part at a time; a node's next frame: `draw.frames.next(WHO, slot)`, a `WHO` for each part |
 | After the batch is applied | `plug.after_commit(Hooks.slot({ slot => … }), slot)` | |
+| Keys before the app's shortcuts, while the node has the focus | `keys.on_own(slot, Hooks.key({ slot, keyval, keycode, state => … }))`, 0 to stop | true: the key goes on to the node's widget, and to nobody else |
 | Motion | `plug.on_frame`, `plug.on_paint`, `plug.on_remove` | |
 
 The fields are read in the order Blood's `put_*` wrote them: `plug.int(mut r)`, `float`, `flag`, `color`, `text`, `bytes`, `run`. Take a copy
@@ -232,3 +235,24 @@ The text part (`host/linux/text/`) answers for text nodes, fields and areas, and
 | Drawing | `host/linux/draw/`, `host/linux/picture/` | see [Drawing](#drawing) |
 | System | `host/linux/system/` | `ops.blood`, then the services by `on_call` |
 | Media | `host/linux/media/` | components by `on_native`; their libraries load at the first call |
+| Terminal | `host/linux/term/` | `term` by `on_native`, facet 570; the source `program` and the calls `program.*` |
+| Drag and drop | `host/linux/drop/` | facets 13, 210 and 230; the rows it drags are moved by `host.linux.scroll.shift` |
+
+## The terminal and drag and drop
+
+**The terminal** draws what `host/win/term/term.blood` keeps of Blood's screen: the same model on Windows and Linux. Each character is put at
+its own cells as GSK text nodes, rows of ASCII from a table of glyphs made once for each face, others shaped by Pango with the fonts that have
+their characters; what a row is drawn with is kept while it shows, so that output that scrolls only shapes the rows that are new. The keys
+are the terminal's before the app's shortcuts (`keys.on_own`): Ctrl+C goes to the program unless something is selected, Ctrl+Shift+C and V copy
+and paste, as do Ctrl+Insert and Shift+Insert, and Ctrl+V goes to the program, as in the terminals of Linux. Shift with Page Up, Page Down,
+Home and End scrolls what is kept. What is selected is the primary selection, which the middle button pastes, and Ctrl with a click opens
+the link under the pointer. Input methods compose at the cursor (GTK's `GtkIMMulticontext`).
+
+**Programs** (`system.spawn`) start with `posix_spawn` in a session of their own, with pipes or a pseudo terminal; a guard ends the session
+when the app dies. What they write is read when nothing else waits, so that frames come first while a program writes fast.
+
+**Dragging** a row of a list (`List.reorder`) is the list's once the mouse moved it 4 points along: a drag gesture of the list's view in the
+capture phase takes the press, the row is drawn on the list's ground with a shadow, the others make room, and near the edges the list
+scrolls on. Files come in from other apps through a `GtkDropTarget` that also takes a picture or a text, written to a file of the app's first;
+files go out through a `GtkDragSource` with the node as their picture. Sortable lists and grids, trees and dock tabs are Blood's, on the
+pointer's drags. Selected text drags in and out of fields and areas as GTK's own.
