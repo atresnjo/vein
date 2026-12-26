@@ -25,11 +25,12 @@ GTK 4 (4.14 or newer, as in Ubuntu 24.04), for these reasons:
 | GLib, GObject, GIO | the main loop, objects, files, settings, portals | every app |
 | Pango, PangoCairo | text | every app |
 | Cairo | pictures, canvases | every app |
-| WebKitGTK 6 | web views | only an app that shows one: loaded with `dlopen` the first time |
-| GStreamer | sound, video, recording | only an app that plays or records: loaded with `dlopen` |
-| libsecret | secrets | only an app that names it: loaded with `dlopen` |
+| WebKitGTK 6 | web views | only an app that shows one: loaded at the first call |
+| GStreamer | sound, video, recording | only an app that plays or records: loaded at the first call |
+| libsecret | secrets | only an app that keeps some: loaded at the first call |
 
-A library that only some apps need is never linked into all of them: its part loads it when it is first used.
+A library that only some apps need is never linked into all of them, and yet its functions are declared and called as all others: the link puts a
+few instructions in their place that load it at the first call. Ask `vein_has_webkit()` and the like before. See [Libraries](linux-build.md#libraries).
 
 ## What is where
 
@@ -63,7 +64,7 @@ folder; what it needs of the core is a small commit of its own.
 together in `build/…`, adds `host/consts.blood` (the `pub const`s of `host/shared/api.blood`, which `vein/` and the host share) and writes
 `host/load.blood`. It is built for `aarch64-unknown-linux-gnu` or `x86_64-unknown-linux-gnu` as a static library with a runtime of its
 own (`--rt-prefix vein_hostrt`); the app's Blood is another (`--rt-prefix vein_app`). Both are linked into one program on Linux, with
-`gtk4` from `pkg-config`, and `-Wl,-u,vein_main -Wl,--defsym=main=vein_main`: Blood keeps the name `main`, so the program begins at
+the libraries of `tools/linux/libs`, and `-Wl,-u,vein_main -Wl,--defsym=main=vein_main`: Blood keeps the name `main`, so the program begins at
 `vein_main`. `vein_ground`, 64 zeros the state of the process lives in, is assembled from `ground.s`, which `linux_host` writes.
 
 `vein_main` (`host/linux/main.blood`) runs `host.load()`, which calls the `pub fn load()` of every file, `host/linux/base.blood` first and then
@@ -142,7 +143,7 @@ let _ = gtk.GLib.g_timeout_add(ms, gtk.Fn.i_u({ data => fired(data) }), request.
   called with an array of one, a C string `std.ffi.CStr` for a literal or `@ptr s: [u8]` for `gtk.z(text)`, an `int *` written to `mut n: i32`.
 - A callback is a closure that captures nothing, made into an address by `gtk.Fn`; its letters are what comes back and the arguments. A
   shape that is missing is added there.
-- A function of a library loaded later goes through `dlopen` and `dlsym` and an `@indirect` declaration, as `host.linux.Run` does.
+- A function of a library loaded later is declared the same way: [Libraries](linux-build.md#libraries). Only a variable of such a library needs `dlsym`.
 
 ## Where the others stand
 
@@ -152,4 +153,4 @@ let _ = gtk.GLib.g_timeout_add(ms, gtk.Fn.i_u({ data => fired(data) }), request.
 | Text | `host/linux/text/` | `measure.blood` with Pango; drawing text nodes with `view.on_draw`; text fields as GTK's own |
 | Drawing | `host/linux/draw/` | pictures and canvases into the snapshot of their node; shadows, gradients, clips as facets |
 | System | `host/linux/system/` | `ops.blood`, then the services by `on_call` |
-| Media | `host/linux/media/` | components by `on_native`, their libraries by `dlopen` |
+| Media | `host/linux/media/` | components by `on_native`; their libraries load at the first call |

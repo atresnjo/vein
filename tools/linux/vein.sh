@@ -39,8 +39,9 @@ build_linux() {
   fi
   wait $host_job || die "the host did not compile"
   if ! fresh "$exe" "$lib" "$kept/libveinhost.a" tools/linux/libs tools/linux/late.pl tools/linux/build.sh tools/linux/env.sh; then
-    linux_program "$out" "$out/$NAME" "$kept/libveinhost.a" "$lib" "$kept/ground.s" || die "the app did not link"
-    mv "$out/$NAME" "$exe"
+    mkdir -p "$out/link/names" # link/names/$NAME.debug has the names of all functions, for crash reports
+    linux_program "$out/link" "$out/link/names/$NAME" "$kept/libveinhost.a" "$lib" "$kept/ground.s" || die "the app did not link"
+    mv "$out/link/names/$NAME" "$exe"
   fi
   linux_settings > "$out/app.new"; put "$out/app.new" "$bundle/app.conf"
   if [ -f "apps/$app/icon.png" ]; then cmp -s "apps/$app/icon.png" "$bundle/icon.png" || cp "apps/$app/icon.png" "$bundle/icon.png"; else rm -f "$bundle/icon.png"; fi

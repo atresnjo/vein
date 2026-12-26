@@ -16,10 +16,10 @@ linux_symbols() {
 linux_program() {
   dir=$1 program=$2; shift 2
   linux_symbols || return 1
-  for a in "$@"; do case $a in *.s) continue ;; esac; "$nm" --format=posix "$a" || return 1; done > "$dir/names" 2>/dev/null
-  perl tools/linux/late.pl "$arch" "$symbols" "$dir/late" "$dir/names" || return 1
+  for a in "$@"; do case $a in *.s) continue ;; esac; "$nm" --format=posix "$a" || return 1; done > "$dir/symbols" 2>/dev/null
+  perl tools/linux/late.pl "$arch" "$symbols" "$dir/late" "$dir/symbols" || return 1
   linux_cc -c "$dir/late.s" -o "$dir/late.o" || return 1
   linux_link -Wl,--defsym=main=vein_main "$@" "$dir/late.o" -o "$dir/linked" || return 1
   "$objcopy" --only-keep-debug "$dir/linked" "$program.debug" && "$strip" --strip-unneeded -o "$dir/stripped" "$dir/linked" && "$objcopy" "--add-gnu-debuglink=$program.debug" "$dir/stripped" || return 1
-  mv "$dir/stripped" "$program"; rm "$dir/linked" "$dir/names"
+  mv "$dir/stripped" "$program"; rm "$dir/linked" "$dir/symbols"
 }

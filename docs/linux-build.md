@@ -2,7 +2,20 @@
 
 Vein apps for Linux run on Ubuntu 24.04 and what is newer: GTK 4.14, on Wayland and X11, for x64 and ARM64. They are built on a Mac or on a
 Linux machine, for both processors. Nothing needs a screen: a container has Linux, and in it a desktop that nobody sees, where an app
-starts, takes made-up mouse and keyboard input, and is photographed.
+starts, takes made-up mouse and keyboard input, and is photographed. How the host works is in [linux.md](linux.md).
+
+```sh
+bin/vein build gallery --linux          # ARM64: build/gallery-linux-arm64/Gallery; --x64: build/gallery-linux-x64/Gallery
+bin/vein run gallery --linux            # builds it and opens it: on this Linux' screen, or on the desktop that nobody sees
+bin/vein script gallery my.script --linux
+bin/vein host --linux                   # checks the host's Blood
+bin/vein test --linux                   # the tests, on Linux
+bin/vein package gallery --linux        # a .deb and a .tar.gz
+bin/vein doctor gallery --linux         # is all there that this needs?
+```
+
+On a Linux, `--linux` may be left out. The processor is the machine's own unless `--x64` or `--arm64` says otherwise. `VEIN_X11=1` takes X11 instead
+of Wayland on the desktop that nobody sees. `dev`, which shows every save in the running app, is not for Linux yet.
 
 ## Once per machine
 
@@ -103,3 +116,44 @@ extern service Web {
 A call without the library ends the app with a line in its log, so ask first, and show in plain words what is missing. Only functions can be loaded so;
 the link says when a variable is asked for. A function that is missing in Ubuntu 24.04's version does not link. New libraries go into `tools/linux/libs`, with
 their package, and into `tools/linux/Containerfile`; then `box sysroot` again.
+
+## What a build makes
+
+```
+Gallery/
+  Gallery         the program, with the app's Blood and the host's
+  app.conf        who the app is
+  icon.png
+  resources/      locales.bin, fonts/, and what lies in the app's resources folder
+```
+
+It runs from wherever it is copied to; the host finds the rest beside `/proc/self/exe`. `app.conf` has UTF-8 lines `key=value`, by the names the
+Windows build uses: `app`, `name`, `id`, `version`, `build`, `width`, `height`, `min_width`, `min_height`, `schemes`, `languages` and `files`, the last
+three with blanks between. `id` has to be the name of the program for GTK (`g_set_prgname`) and of its windows, or the desktop finds neither its icon
+nor its notices.
+
+`build/gallery-linux-arm64/link/names/Gallery.debug` has the names of all functions, for crash reports: `gdb` finds it beside the program.
+
+## Packages
+
+`bin/vein package gallery --linux` makes two, for one processor:
+
+- **`gallery_0.1.0_arm64.deb`** for Ubuntu, Debian and what comes of them: `sudo apt install ./gallery_0.1.0_arm64.deb`. What it needs is worked out from the
+  program; the libraries it only loads later, such as WebKitGTK, are recommended, so `apt` installs them and one can do without.
+- **`gallery-0.1.0-linux-arm64.tar.gz`** for all others: unpack it and run `./install`. It installs for one person, below `~/.local`, asks for no password, says what is
+  missing, and `./install --remove` takes it away.
+
+An AppImage would be one file instead, but it would have to bring GTK and all below it, or need the system's as this does; it needs a program
+of others in front of the app and FUSE 2, which Ubuntu 24.04 does not install. The archive is only the app.
+
+Both add the app to the menus with its icon, its links (`SCHEMES`) and its types of files (`CFBundleDocumentTypes` in `PLIST`), and have the licences of
+what is in them. Icons are made of `icon.png` without other programs. In `apps/NAME/vein.conf`:
+
+| Setting | |
+|---|---|
+| `LINUX_PACKAGE` | the package's name; the app's folder unless said |
+| `LINUX_MAKER` | who made it: `Ann Example <ann@example.com>` |
+| `LINUX_ABOUT` | what it is, in a line |
+
+`apps/NAME/metainfo.xml` takes the place of the short one that is made for app stores. Packing needs no tool of Debian's and works on a Mac. With
+`SOURCE_DATE_EPOCH` set the same build gives the same files.

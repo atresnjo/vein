@@ -65,8 +65,8 @@ linux_needs() {
 }
 # And those it works better with: of the libraries it loads later, and what plays media.
 linux_likes() {
-  { while read -r so; do awk -v so="$so" '$2 == so { print $3 }' tools/linux/libs; done < "$out/late.used"
-    ! grep -q gstreamer "$out/late.used" || printf 'gstreamer1.0-plugins-base\ngstreamer1.0-plugins-good\ngstreamer1.0-plugins-bad\ngstreamer1.0-libav\n'
+  { while read -r so; do awk -v so="$so" '$2 == so { print $3 }' tools/linux/libs; done < "$out/link/late.used"
+    ! grep -q gstreamer "$out/link/late.used" || printf 'gstreamer1.0-plugins-base\ngstreamer1.0-plugins-good\ngstreamer1.0-plugins-bad\ngstreamer1.0-libav\n'
     echo xdg-desktop-portal; } | LC_ALL=C sort -u | paste -s -d , - | sed 's/,/, /g'
 }
 
