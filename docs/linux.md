@@ -58,7 +58,8 @@ few instructions in their place that load it at the first call. Ask `vein_has_we
 | `host/linux/color.blood`, `look.blood`, `env.blood` | vein's system colors as Adwaita has them; light or dark, the text scale and less motion from the desktop; the environment's bytes | core |
 | `host/linux/time.blood` | `OP_AFTER`, frames of the clock | core |
 | `host/linux/text/` | measuring, drawing and editing text: `measure.blood` has the `vein_host_*` exports, `text.blood` the text nodes | text |
-| `host/linux/draw/` | pictures, SVG, canvases, gradients, shadows, blur, shaders, plots, motion | drawing |
+| `host/linux/draw/` | how nodes are drawn: fills, borders, corners, gradients, shadows, filters, materials, masks, transforms; canvases, plots, shaders, motion, zoom; see [Drawing](#drawing) | drawing |
+| `host/linux/picture/` | pictures and animations, SVG, PDF, symbols: loading, keeping and drawing them | drawing |
 | `host/linux/system/` | `ops.blood` answers the operations of the protocol for files, programs, links, the clipboard; and the services | system |
 | `host/linux/update/` | The updates of an app its user installed: `update.blood` fetches and unpacks, `home.blood` tries the new version and goes back when it does not start ([linux-build.md](linux-build.md#updates)) | build |
 | `host/linux/media/` | web views, video, sound, recording, camera, map, location, speech | media |
@@ -130,6 +131,42 @@ first: `let a = r`. What nobody registered is said once (`plug.not_yet`) and ans
   then the children, cut at the rounded edge when the node clips, then the border.
 - A widget of a part (a text field, a web view) is a child like any other and is placed the same way.
 
+## Drawing
+
+`draw/box.blood` draws every node, in this order: what is behind it (a material, a blend), its shadow, fill, gradients and shader, what a
+part drew, the children, a border, all of it under its opacity, filter and mask. It draws with nodes of GSK; only canvases, plots, symbols and
+borders that are dashed or bent go by way of Cairo.
+
+| File | What |
+|---|---|
+| `draw/api.blood`, `gl.blood` | the C of GTK, GSK and Cairo that only drawing needs; OpenGL by GTK's own libepoxy |
+| `draw/box.blood`, `paint.blood`, `tone.blood`, `blur.blood`, `words.blood` | a node's decoration and its looks for hover, press and focus (facets 1, 8, 200 to 206, 610 to 612); the fills and edges it is made of |
+| `draw/place.blood` | where a node is drawn, as the transform its widget is placed with; what lies below one that looks through (`below`) |
+| `draw/frames.blood` | the next frame, for whoever moves something |
+| `draw/moving.blood`, `driving.blood`, `leaving.blood` | motion (facets 6, 11, 130, 131, 412), what a clock, a scroll view or a drag moves (15, 413), nodes on their way out |
+| `draw/over.blood` | covers, exits and materials of overlays and sheets, and what comes and goes through a shader (411, 601) |
+| `draw/zoom.blood` | scroll views that zoom (600) |
+| `draw/canvas.blood`, `canvas_node.blood`, `pen.blood`, `reader.blood` | canvases, and their shapes on the way (208) |
+| `draw/plot.blood`, `plot_node.blood`, `shade.blood` | charts; the fields of color pickers |
+| `draw/glsl.blood`, `shader.blood`, `shaded.blood`, `fill.blood`, `effect.blood` | the apps' shaders: from Metal's language to OpenGL's, their programs, a node's fill (207), effects over nodes and windows (603) |
+| `picture/` | `loading.blood` and `web.blood` get pictures, `decode.blood` and `gif.blood` read them, `image.blood` and `icon.blood` are the nodes, `symbol.blood` draws symbols |
+
+- **The numbers are shared with Windows.** What a gradient, a spring, a chart or a symbol comes to is worked out by files of `host/win` that
+  call nothing of Windows. `tools/linux/shared` names them, and the package for Linux takes them as they are, under their own names
+  (`host.win.draw.gradient`). A file listed there must stay free of Windows' calls; those go into a neighbour whose name ends in `_win`.
+- **State that is not `Copy`** is in a `host.win.code.kept.Kept`, one for each slot: `read`, `edit`, `drop`. Nothing in an open one may call back into it.
+- **While GTK draws, nothing is told to the app**, for that would change the tree being drawn: `g_idle_add` tells it after.
+- **What looks through** (a material, a blend, a shader that reads its background) draws what is below it once more, from the window's ground up
+  to itself: `place.below(slot, reach)`, only what comes within `reach`. It is drawn again whenever its window is; `place.looks_through` says who.
+- **A shader** is compiled the first time it is seen, by OpenGL 3.3 or OpenGL ES 3. Without OpenGL, or with a source that does not compile, the node
+  shows without it, and the log says why once. One that nobody sees, or that is paused, asks for no frames.
+- **With less motion** (`draw.frames.reduced()`) what would move fades, and loops and shaders by the clock hold still.
+- **Who moves pages** asks `draw.over.passes(page)` whether it comes through a shader, and then calls `draw.over.pass(page, stack, back)` in
+  place of a motion of its own.
+- **PDF** needs Poppler, which is under the GPL: an app has it when its `vein.conf` says `LINUX_PDF=poppler`, else a PDF does not load.
+- **Not here**: a material that shows the desktop behind the window, which GTK has no way to; and most symbols are one layer, so a palette gives
+  them one color, as on Windows.
+
 ## Threads and lifetime
 
 - Everything runs on GTK's main thread. An event goes to the app's Blood at once (`loop.event`), and the operations it answers are applied
@@ -191,6 +228,6 @@ The text part (`host/linux/text/`) answers for text nodes, fields and areas, and
 |---|---|---|
 | Build | `tools/linux/`, `bin/vein`, docs/linux-build.md | `--linux` for `build`, `run`, `package`, `test`, `check`; the container with a virtual display |
 | Text | `host/linux/text/` | `measure.blood` with Pango; drawing text nodes with `view.on_draw`; text fields as GTK's own |
-| Drawing | `host/linux/draw/` | pictures and canvases into the snapshot of their node; shadows, gradients, clips as facets |
+| Drawing | `host/linux/draw/`, `host/linux/picture/` | see [Drawing](#drawing) |
 | System | `host/linux/system/` | `ops.blood`, then the services by `on_call` |
 | Media | `host/linux/media/` | components by `on_native`; their libraries load at the first call |

@@ -168,6 +168,7 @@ what is in them. Icons are made of `icon.png` without other programs. In `apps/N
 | `LINUX_PACKAGE` | the package's name; the app's folder unless said |
 | `LINUX_MAKER` | who made it: `Ann Example <ann@example.com>` |
 | `LINUX_ABOUT` | what it is, in a line |
+| `LINUX_PDF` | `poppler`: pages of PDFs show as pictures, by Poppler where it is installed (`libpoppler-glib8t64`). It is under the GPL, so an app has to ask for it |
 
 `apps/NAME/metainfo.xml` takes the place of the short one that is made for app stores. Packing needs no tool of Debian's and works on a Mac. With
 `SOURCE_DATE_EPOCH` set the same build gives the same files.
