@@ -267,6 +267,16 @@ from `org.a11y.Status`. X11 has them only with a desktop's settings daemon. As o
 **Trying a screen reader** needs no sound: `apt-get install orca python3-pyatspi` in the box, start the app on X11 (`VEIN_X11=1`), as Orca wants
 its keyboard, and beside it `orca --replace --debug-file=/tmp/orca.log`. After some `act --x11 key Tab`, the lines with `SPEECH OUTPUT` are what it said.
 
+**What the editors carry** (`host/linux/text/carry.blood`): the rich text editor copies and pastes its own form, HTML, text, files and
+pictures (a picture is written to a file first), and both editors drag their selection out and take what is dropped, by GDK's clipboards
+and drags, as host/win/drop does on Windows. Spelling is Enchant's (`spell.blood`), for areas and the rich text editor. `VEIN_TEXT_TIMES=1`
+logs every two seconds how long the editors took to handle keys, draw, settle and scroll.
+
+**What the core has for them**: a view a part places itself, as the rich text editor does the views of its atoms, has the data
+`vein-places` (a `Hooks.slot`): `OP_FRAME` then gives it only its size, and the hook hears when that changed. `plug.on_scrolled` tells a part
+that a scroll view moved what is in it, for a view taller than its window that draws only what shows. `pointer.button_down` says whether a
+button is down, which GDK's state of the pointer does not on Wayland; a menu waits for it to come up.
+
 ## Where the others stand
 
 | Part | Folder | Begins with |
