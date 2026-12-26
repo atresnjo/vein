@@ -1,0 +1,492 @@
+// Adapted from other work and changed; see THIRD_PARTY.md.
+
+/// Where a web page goes: addresses, asking the app first, how it ended, and what this view answers for by itself.
+namespace host.win.media.use.web_going
+
+/// Where a page is said to be that was written by the app and has a folder for its pictures and styles: WebView2 lets no
+/// page be at a `file:` address that is not the file's own text. Only this view answers for it.
+const FOLDER: str = "https://vein-files.invalid/"
+
+// Addresses
+
+fn without_fragment(url: str) -> view str { url[..url.find("#") ?? url.len()] }
+
+/// As browsers count: `https://a.b` is `https://a.b/`.
+fn same_document(a: str, b: str) -> bool { plain(a) == plain(b) }
+
+fn plain(url: str) -> str {
+    let s = without_fragment(url)
+    let at = s.find("://") catch { NotFound {} => return s.to_owned() }
+    let path = s.skip_bytes(at + 3, { c => c != '/' && c != '?' })
+    let server = std.text.ascii_lower_str(s[..path].clone())
+    if path == s.len() { "$server/" } else { "$server${s[path..]}" }
+}
+
+/// The address as the app knows it: `folder` is the `file:` address of what `FOLDER` stands for, "" for none.
+fn shown_as(uri: str, folder: str, html: str) -> str {
+    if uri.starts_with(FOLDER) && !folder.is_empty() { return "$folder${uri[FOLDER.len()..]}" }
+    // The address WebView2 makes up for a text it is given.
+    if uri.starts_with("data:text/html;charset=utf-8;base64,") && !html.is_empty() { return "about:blank" }
+    uri.clone()
+}
+
+/// The file below its folder that an address at `FOLDER` asks for; "" for none. It may still lead out of the folder.
+fn file_at(uri: str) -> str {
+    if !uri.starts_with(FOLDER) { return "" }
+    let rest = uri[FOLDER.len()..]
+    let name = ""
+    std.enc.push_percent_decode_lossy(mut name, rest[..rest.find("?") ?? rest.len()])
+    name = name.replace("/", "\\")
+    name[..name.find("\0") ?? name.len()].clone()
+}
+
+const TYPES: [(str, str); 27] = [
+    (".html", "text/html; charset=utf-8"), (".htm", "text/html; charset=utf-8"), (".css", "text/css"), (".js", "text/javascript")
+    (".mjs", "text/javascript"), (".json", "application/json"), (".svg", "image/svg+xml"), (".png", "image/png")
+    (".jpg", "image/jpeg"), (".jpeg", "image/jpeg"), (".gif", "image/gif"), (".webp", "image/webp"), (".avif", "image/avif")
+    (".ico", "image/x-icon"), (".woff", "font/woff"), (".woff2", "font/woff2"), (".ttf", "font/ttf"), (".otf", "font/otf")
+    (".wasm", "application/wasm"), (".mp4", "video/mp4"), (".webm", "video/webm"), (".mp3", "audio/mpeg"), (".m4a", "audio/mp4")
+    (".wav", "audio/wav"), (".pdf", "application/pdf"), (".txt", "text/plain; charset=utf-8"), (".xml", "text/xml")
+]
+
+/// What a file is, by its ending.
+fn type_of(file: str) -> str {
+    let end = file[file.rfind(".") ?? file.len()..]
+    for t in TYPES { if std.text.eq_ignore_ascii_case(t.0, end) { return t.1.clone() } }
+    "application/octet-stream"
+}
+
+/// How a page the app wrote itself is shown: as a text without an address, at the address it is said to be at, or at
+/// `FOLDER`.
+@derive(Copy, Eq) enum Written { Text, Web, Folder }
+
+/// WebView2 takes no text longer than two megabytes. `scheme` is that of the address the app gave.
+fn written(scheme: str, size: u64) -> Written {
+    if scheme == "http" || scheme == "https" { .Web } else if scheme == "file" || size >= 1_500_000 { .Folder } else { .Text }
+}
+
+/// What `FOLDER` stands for, and the page's own address there.
+@derive(Eq) struct Stands { folder: str, at: str }
+
+/// For a page said to be at `file`, whose `file:` address is `link`; "" for no file.
+fn stands(file: str, is_folder: bool, link: str) -> Stands {
+    let folder: view str = if is_folder { file } else { file[..file.len() - last_part(file).len()] }
+    Stands {
+        folder: folder[..folder.rskip_bytes(folder.len(), { c => c == '\\' })].clone()
+        at: if is_folder { FOLDER.clone() } else { "$FOLDER${link[link.rskip_bytes(link.len(), { c => c != '/' })..]}" }
+    }
+}
+
+fn last_part(path: str) -> view str { path[path.rskip_bytes(path.len(), { c => c != '/' && c != '\\' })..] }
+
+/// The lines of a request for the headers the app gave, without those that are none or would bring others along.
+fn header_lines(headers: [str]) -> str {
+    let lines = ""
+    for h in headers {
+        let colon = h.find(":") catch { NotFound {} => continue }
+        if h.contains("\r") || h.contains("\n") { continue }
+        lines.push("${bare(h[..colon])}: ${bare(h[colon + 1..])}\r\n")
+    }
+    lines
+}
+fn bare(s: str) -> str { s.trim_bytes({ c => c == ' ' || c == '\t' }) }
+
+/// The number of the history's entry with this address that is nearest to where the page is, from what
+/// `Page.getNavigationHistory` answers.
+fn history_entry(answer: str, uri: str) -> Option<i32> {
+    let o = std.json.Value.parse(answer) catch { std.json.Bad { .. } => return .None }
+    let .Some(now) = number(o, "currentIndex") else { return .None }
+    let .Some(all) = o.get_view("entries") else { return .None }
+    let found: Option<i32> = .None
+    let best = std.i64.MAX
+    for i in 0..all.len() {
+        // What is not as it should be ends the search with what it has.
+        let .Some(one) = all.at_view(i) else { break }
+        if !one.is_object() { break }
+        let far = i.to_i64() - now.to_i64()
+        if far == 0 { continue }
+        let .Some(url) = one.get_view("url") else { break }
+        let .Some(url) = url.as_str_view() else { break }
+        if far < 0 { far = -far }
+        if url != uri || far >= best { continue }
+        let .Some(id) = number(one, "id") else { break }
+        best = far
+        found = .Some(id)
+    }
+    if found is .Some(id) && id < 0 { .None } else { found }
+}
+fn number(o: std.json.Value, name: str) -> Option<i32> {
+    let .Some(v) = o.get_view(name) else { return .None }
+    let .Some(n) = v.as_f64() else { return .None }
+    .Some(n.to_i32_sat())
+}
+
+// Going somewhere
+
+/// COREWEBVIEW2_NAVIGATION_KIND
+const GOES_RELOAD: u32 = 0
+const GOES_HISTORY: u32 = 1
+const GOES_NEW: u32 = 2
+
+/// The page is about to go to an address.
+@derive(Copy) struct Start {
+    flags: u32, kind: u32, redirected: bool
+    /// The user did it, on the page.
+    user: bool
+    /// This view asked for it, and it has not begun yet.
+    own: bool
+    /// The app has allowed this address.
+    passes: bool
+    /// Something goes along with it, a form's: it has a `Content-Type`.
+    sends: bool
+}
+/// It begins, it waits at its request, or it is cancelled and goes once that is allowed. `how` is as ON_WEB_ASK has it: 1 for
+/// the page itself, not a frame in it, 2 for what the user chose there.
+@derive(Copy, Eq) enum Goes { Begin, Hold { how: u32 }, Ask { how: u32 } }
+
+/// With `W_DECIDE` the app is asked first. What is sent along with a form would be lost by cancelling, so such a one goes on
+/// and waits at its request.
+fn Start.goes(s: Start, uri: str) -> Goes {
+    if s.flags & host.win.media.use.web.W_DECIDE == 0 || s.passes { return .Begin }
+    // Where a server leads to is not what was asked for.
+    let mine = s.own && !s.redirected
+    let how: u32 = if s.kind == GOES_NEW && s.user && !mine { 3 } else { 1 }
+    if s.sends && !mine && uri.starts_with("http") { .Hold(how) } else { .Ask(how) }
+}
+/// Whether a frame that goes somewhere waits at its request, and `how`. What comes from no server, the page has made itself.
+fn frame_holds(flags: u32, user: bool, uri: str) -> Option<u32> {
+    if flags & host.win.media.use.web.W_DECIDE == 0 || !uri.starts_with("http") { .None } else { .Some(if user { 2 } else { 0 }) }
+}
+
+/// COREWEBVIEW2_WEB_ERROR_STATUS
+const WRONG_UNKNOWN: u32 = 0
+const WRONG_ABORTED: u32 = 9
+const WRONG_CANCELLED: u32 = 14
+const WRONG: [str; 19] = [
+    "the page could not be loaded", "the certificate is for another server", "the certificate has expired"
+    "the certificate of this computer has errors", "the certificate was revoked", "the certificate is not valid"
+    "the server cannot be reached", "the server took too long", "the server's answer is not valid"
+    "the connection was broken off", "the connection was reset", "there is no internet connection"
+    "the server cannot be connected to", "there is no server with this name", "", "the server led to a place that is none"
+    "the page could not be loaded", "the server wants to know who asks", "the proxy wants to know who asks"
+]
+/// None for what is no failure: the page went elsewhere before it was there.
+fn wrong(status: u32) -> Option<str> {
+    if status == WRONG_CANCELLED { .None } else { .Some(WRONG[if status.to_u64() < WRONG.len() { status.to_u64() } else { 0 }].clone()) }
+}
+
+/// How going somewhere ended.
+@derive(Eq) enum Ended { Loaded, Failed { why: str }, Elsewhere
+    /// Broken off, or the page became a file, which may be known only later.
+    Broken
+}
+fn ended(good: bool, status: u32, http: i32) -> Ended {
+    // The page a server sends to say that there is none is one too.
+    if good || (status == WRONG_UNKNOWN && http >= 400) { return .Loaded }
+    if status == WRONG_ABORTED { return .Broken }
+    if wrong(status) is .Some(why) { .Failed(why) } else { .Elsewhere }
+}
+
+// ---- The view goes somewhere
+
+/// How to go somewhere, and what the app is told of it. `to` is an address, or the text of `TEXT`; `lines` are the headers to send.
+@derive(Copy, win.Held) struct Trip { way: u32, to: win.Text, lines: win.Text, shown: win.Text }
+const NOWHERE: u32 = 0
+const THERE: u32 = 1
+const TEXT: u32 = 2
+const RELOAD: u32 = 3
+const HISTORY: u32 = 4
+/// One that goes on until its request is there, and waits then. A frame has no `id`.
+@derive(Copy, win.Held) struct Held { id: u64, uri: win.Text, shown: win.Text, how: u32 }
+/// What the app was asked about: a trip to `held.uri`, one of this view's `own` or not, or the request of `held`, which waits.
+@derive(Copy, win.Held) struct Asked {
+    open: bool, own: bool, trip: Trip, held: Held
+    waits: win.Strong<win.ICoreWebView2Deferral>, args: win.Strong<win.ICoreWebView2WebResourceRequestedEventArgs>, made: win.Strong<win.ICoreWebView2Environment>
+}
+
+/// The address as the app knows it.
+fn shown(n: host.Node, uri: str) -> str needs { host.win.All, std.Unsafe } {
+    let s = host.win.media.use.web.state(n)
+    shown_as(uri, if s.folder.empty() { "" } else { host.win.media.media.link_of("${s.folder.get()}\\") }, s.html.get())
+}
+
+fn go(n: host.Node, trip: Trip) needs { host.win.All, std.Unsafe } { host.win.media.use.web.WEB.edit(n.calls(), { mut s => s.own = trip }); set_out(n, trip) }
+fn set_out(n: host.Node, trip: Trip) needs { host.win.All, std.Unsafe } {
+    let s = host.win.media.use.web.state(n)
+    let (web, to, lines) = (s.its().web.get(), trip.to.get(), trip.lines.get())
+    if web.raw == 0 { return }
+    match trip.way {
+        RELOAD => { let _ = web.Reload() }
+        HISTORY => history_to(n, to)
+        TEXT => { let _ = web.NavigateToString(win.w(to)) }
+        _ => if lines.is_empty() || !navigate_with(s, to, lines) { navigate(n, to) }
+    }
+}
+fn navigate(n: host.Node, uri: str) needs { host.win.All, std.Unsafe } {
+    let web = host.win.media.use.web.state(n).its().web.get()
+    if web.raw == 0 || web.Navigate(win.w(uri)) >= 0 { return }
+    host.win.media.use.web.WEB.edit(n.calls(), { mut s => s.own = win.get_at<Trip>(0) })
+    host.win.media.use.web.fails(n, "no address of a page: $uri")
+}
+fn navigate_with(s: host.win.media.use.web.Web, to: str, lines: str) -> bool needs { host.win.All, std.Unsafe } {
+    let web: win.Own<win.ICoreWebView2_2> = win.query(s.its().web.get())
+    defer web.release()
+    let able: win.Own<win.ICoreWebView2Environment2> = win.query(s.made.get())
+    defer able.release()
+    let r = win.none<win.ICoreWebView2WebResourceRequest>()
+    defer r.release()
+    able.it().CreateWebResourceRequest(win.w(to), win.w("GET"), win.IStream { raw: 0 }, win.w(lines), mut r) >= 0 && web.it().NavigateWithWebResourceRequest(r.it()) >= 0
+}
+fn trip_to(to: str, lines: str, shown: str) -> Trip needs { host.win.All, std.Unsafe } { Trip { way: THERE, to: win.kept(to), lines: win.kept(lines), shown: win.kept(shown) } }
+fn set_page(n: host.Node) needs { host.win.All, std.Unsafe } {
+    host.win.media.use.web.WEB.edit(n.calls(), { mut s => s.html_at = win.kept(""); s.folder = win.kept("") })
+    let s = host.win.media.use.web.state(n)
+    let url = s.url.get()
+    let to = host.win.media.media.link(url)
+    if s.html.empty() {
+        if !to.is_empty() { go(n, trip_to(to, "", to)) }
+        else if !url.is_empty() { host.later(host.win.media.use.web.Word { view: n.keep(), text: win.kept("outside the app's folders") }, { w => host.win.media.use.web.failed(w) }) }
+        return
+    }
+    let scheme = host.win.media.media.scheme_of(to)
+    let how = written(scheme, s.html.bytes().len())
+    if how == .Text { go(n, Trip { way: TEXT, to: s.html, lines: win.kept(""), shown: win.kept("about:blank") }); return }
+    let folder = ""
+    if how == .Folder {
+        let file = if scheme == "file" { host.win.media.media.path_of(url) } else { "" }
+        let whole = file.is_empty() || file.ends_with("\\") || is_folder(file)
+        let there = stands(file, whole, host.win.media.media.link_of(file))
+        to = there.at.clone()
+        folder = there.folder.clone()
+    }
+    let (html_at, folder) = (win.kept(to), win.kept(folder))
+    host.win.media.use.web.WEB.edit(n.calls(), { mut s => s.html_at = html_at; s.folder = folder })
+    hear_requests(n, how == .Folder)
+    go(n, trip_to(to, "", shown(n, to)))
+}
+fn is_folder(path: str) -> bool needs { host.win.All, std.Unsafe } {
+    let a = win.GetFileAttributesW(host.win.media.media.at(path))
+    a != win.INVALID_FILE_ATTRIBUTES && a & win.FILE_ATTRIBUTE_DIRECTORY != 0
+}
+fn visit(n: host.Node, where: str, lines: str) needs { host.win.All, std.Unsafe } {
+    let to = host.win.media.media.link(where)
+    if to.is_empty() { host.win.media.use.web.fails(n, if where.is_empty() { "no address of a page" } else { "outside the app's folders" }); return }
+    go(n, trip_to(to, lines, to))
+}
+/// Hears of the requests for pages, or of all at `FOLDER`, also those of frames that have a process of their own.
+fn hear_requests(n: host.Node, folder: bool) needs { host.win.All, std.Unsafe } {
+    let s = host.win.media.use.web.state(n)
+    if if folder { s.hears_folder } else { s.hears_pages } { return }
+    host.win.media.use.web.WEB.edit(n.calls(), { mut s => if folder { s.hears_folder = true } else { s.hears_pages = true } })
+    let what = if folder { "$FOLDER*" } else { "*" }
+    let of = if folder { win.COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL } else { win.COREWEBVIEW2_WEB_RESOURCE_CONTEXT_DOCUMENT }
+    let web = s.its().web.get()
+    let able: win.Own<win.ICoreWebView2_22> = win.query(web)
+    defer able.release()
+    let _ = if able.empty() { web.AddWebResourceRequestedFilter(win.w(what), of) }
+        else { able.it().AddWebResourceRequestedFilterWithRequestSourceKinds(win.w(what), of, win.COREWEBVIEW2_WEB_RESOURCE_REQUEST_SOURCE_KINDS_ALL) }
+}
+
+fn starts(e: host.win.media.use.web.Ear, a: win.ICoreWebView2NavigationStartingEventArgs) -> i32 needs { host.win.All, std.Unsafe } {
+    let n = e.node()
+    // Nobody can be asked for a view that is on its way out.
+    if n.empty() { let _ = a.put_Cancel(1) } else if e.other { frame_starting(n, a) } else { starting(n, a) }
+    win.S_OK
+}
+/// The page is about to go to an address.
+fn starting(n: host.Node, a: win.ICoreWebView2NavigationStartingEventArgs) needs { host.win.All, std.Unsafe } {
+    let uri = host.win.media.use.web.words({ mut to => a.get_Uri(mut to) })
+    let (redirected, user, sends, id) = (0i32, 0i32, 0i32, 0u64)
+    let _ = a.get_IsRedirected(mut redirected)
+    let _ = a.get_IsUserInitiated(mut user)
+    let _ = a.get_NavigationId(mut id)
+    let s = host.win.media.use.web.state(n)
+    // Where a server leads to is not what was asked for.
+    let mine = win.boxed(if redirected == 0 { s.own } else { win.get_at<Trip>(0) })
+    defer mine.release()
+    let trip = win.unboxed<Trip>(mine.it())
+    let passes = s.passes && s.pass.get() == uri
+    let own = trip.way != NOWHERE
+    let kind = GOES_NEW
+    let three: win.Own<win.ICoreWebView2NavigationStartingEventArgs3> = win.query(a)
+    defer three.release()
+    let _ = three.it().get_NavigationKind(mut kind)
+    let headers = win.none<win.ICoreWebView2HttpRequestHeaders>()
+    defer headers.release()
+    let _ = a.get_RequestHeaders(mut headers)
+    let _ = headers.it().Contains(win.w("Content-Type"), mut sends)
+    host.win.media.use.web.WEB.edit(n.calls(), { mut s =>
+        if redirected == 0 { s.own = win.get_at<Trip>(0) }
+        if redirected == 0 || passes { s.passes = false }
+    })
+    let seen = trip.shown.get()
+    if seen.is_empty() { seen = shown(n, uri) }
+    match (Start { flags: s.flags, kind, redirected: redirected != 0, user: user != 0, own, passes, sends: sends != 0 }).goes(uri) {
+        .Begin => set_off(n, id, seen)
+        .Hold(how) => {
+            hear_requests(n, false)
+            hold(n, Held { id, uri: win.kept(without_fragment(uri)), shown: win.kept(seen), how })
+        }
+        .Ask(how) => {
+            let _ = a.put_Cancel(1)
+            let to = win.kept(uri)
+            let asked = win.get_at<Asked>(0)
+            asked.held.uri = to
+            asked.own = own
+            asked.trip = if own { trip } else { Trip { way: if kind == GOES_RELOAD { RELOAD } else if kind == GOES_HISTORY { HISTORY } else { THERE }, to, lines: win.kept(""), shown: win.kept("") } }
+            ask(n, how, seen, asked)
+        }
+    }
+}
+/// A frame waits at its request too: it could not be sent on its way again from here.
+fn frame_starting(n: host.Node, a: win.ICoreWebView2NavigationStartingEventArgs) needs { host.win.All, std.Unsafe } {
+    let uri = host.win.media.use.web.words({ mut to => a.get_Uri(mut to) })
+    let user = 0i32
+    let _ = a.get_IsUserInitiated(mut user)
+    let s = host.win.media.use.web.state(n)
+    let .Some(how) = frame_holds(s.flags, user != 0, uri) else { return }
+    hear_requests(n, false)
+    if s.held.len() > 64 { s.held.remove(0) }
+    hold(n, Held { id: 0, uri: win.kept(without_fragment(uri)), shown: win.kept(uri), how })
+}
+fn hold(n: host.Node, h: Held) needs { host.win.All, std.Unsafe } { host.win.media.use.web.WEB.edit(n.calls(), { mut s => s.held.push(h) }) }
+
+/// Asks the app whether the page may go to what is `shown`. This comes last in a function.
+fn ask(n: host.Node, how: u32, shown: str, about: Asked) needs { host.win.All, std.Unsafe } {
+    let box = win.boxed(about)
+    defer box.release()
+    answer_asked(n, false) // the last one counts
+    host.win.media.use.web.WEB.edit(n.calls(), { mut s => s.asked = about; s.asked.open = true })
+    n.emit_text(host.win.media.media.ON_WEB_ASK, how.to_f32(), shown)
+}
+fn answer_asked(n: host.Node, yes: bool) needs { host.win.All, std.Unsafe } {
+    let s = host.win.media.use.web.state(n)
+    if !s.asked.open { return }
+    let box = win.boxed(s.asked)
+    defer box.release()
+    host.win.media.use.web.WEB.edit(n.calls(), { mut s => s.asked = win.get_at<Asked>(0) })
+    let about = win.unboxed<Asked>(box.it())
+    if about.waits.empty() {
+        if !yes || s.page.empty() { return }
+        host.win.media.use.web.WEB.edit(n.calls(), { mut s => s.passes = true; s.pass = about.held.uri })
+        if about.own { go(n, about.trip) } else { set_out(n, about.trip) }
+        return
+    }
+    // A server that has nothing to say leaves the page where it is.
+    if !yes { respond(about.made.get(), about.args.get(), win.IStream { raw: 0 }, 204, "No Content", "") }
+    let begins = yes && about.held.id != 0
+    if begins { set_off(n, about.held.id, about.held.shown.get()) }
+    let _ = about.waits.get().Complete()
+}
+/// Back or forward to an address: the entry of the history nearest to where it is.
+fn history_to(n: host.Node, uri: str) needs { host.win.All, std.Unsafe } {
+    let e = host.win.media.use.web.ear(n)
+    e.text = win.kept(uri)
+    let then: win.Own<win.ICoreWebView2CallDevToolsProtocolMethodCompletedHandler> = host.win.media.use.web.answers(e)
+    defer then.release()
+    let _ = host.win.media.use.web.state(n).its().web.get().CallDevToolsProtocolMethod(win.w("Page.getNavigationHistory"), win.w("{}"), then.it())
+}
+fn historied(e: host.win.media.use.web.Ear, hr: i32, answer: str) -> i32 needs { host.win.All, std.Unsafe } {
+    let n = e.node()
+    if n.empty() { return win.S_OK }
+    let uri = e.text.get()
+    let entry: Option<i32> = if hr >= 0 { history_entry(answer, uri) } else { .None }
+    if entry is .Some(id) {
+        let none = win.ICoreWebView2CallDevToolsProtocolMethodCompletedHandler { raw: 0 }
+        let _ = host.win.media.use.web.state(n).its().web.get().CallDevToolsProtocolMethod(win.w("Page.navigateToHistoryEntry"), win.w("{\"entryId\":$id}"), none)
+    } else { navigate(n, uri) }
+    win.S_OK
+}
+fn set_off(n: host.Node, id: u64, shown: str) needs { host.win.All, std.Unsafe } {
+    host.win.media.use.web.WEB.edit(n.calls(), { mut s => s.current = id; s.loading = true; s.stopped = false; s.progress = 0.1 })
+    let view = n.keep()
+    n.emit_text(host.win.media.media.ON_WEB_START, 0.0, shown)
+    let _ = host.win.media.use.web.changed(view.get())
+}
+@derive(Copy, win.Held) struct Broken { view: host.Ref, id: u64, began: f64 }
+fn completed(n: host.Node, a: win.ICoreWebView2NavigationCompletedEventArgs) -> i32 needs { host.win.All, std.Unsafe } {
+    if n.empty() { return win.S_OK }
+    let (id, good, status, http) = (0u64, 0i32, 0u32, 0i32)
+    let _ = a.get_NavigationId(mut id)
+    let _ = a.get_IsSuccess(mut good)
+    let _ = a.get_WebErrorStatus(mut status)
+    let two: win.Own<win.ICoreWebView2NavigationCompletedEventArgs2> = win.query(a)
+    defer two.release()
+    let _ = two.it().get_HttpStatusCode(mut http)
+    let held = host.win.media.use.web.state(n).held
+    while id != 0 && held.find({ h => h.id == id }) is .Some(i) { held.remove(i) }
+    if id != host.win.media.use.web.state(n).current { return win.S_OK }
+    host.win.media.use.web.WEB.edit(n.calls(), { mut s => s.loading = false; s.progress = 1.0 })
+    let view = n.keep()
+    host.win.media.use.web.tell_state(n)
+    let n = view.get()
+    if n.empty() { return win.S_OK }
+    match ended(good != 0, status, http) {
+        .Loaded => n.emit_text(host.win.media.media.ON_WEB_LOAD, 0.0, host.win.media.use.web.state(n).at_now.get())
+        .Failed(why) => host.win.media.use.web.fails(n, why)
+        .Elsewhere => ()
+        .Broken => { let _ = host.after(0.3, Broken { view, id, began: host.now() }, { b => broken(b) }) }
+    }
+    win.S_OK
+}
+fn broken(b: Broken) needs { host.win.All, std.Unsafe } {
+    let n = b.view.get()
+    if n.empty() { return }
+    let s = host.win.media.use.web.state(n)
+    if s.current == b.id && !s.stopped && s.brought_file < b.began - 1000.0 { host.win.media.use.web.fails(n, wrong(WRONG_ABORTED) ?? "") }
+}
+
+fn respond(made: win.ICoreWebView2Environment, a: win.ICoreWebView2WebResourceRequestedEventArgs, s: win.IStream, status: i32, why: str, headers: str) needs { host.win.All, std.Unsafe } {
+    let out = win.none<win.ICoreWebView2WebResourceResponse>()
+    defer out.release()
+    if made.CreateWebResourceResponse(s, status, win.w(why), win.w(headers), mut out) >= 0 { let _ = a.put_Response(out.it()) }
+}
+fn requested(n: host.Node, a: win.ICoreWebView2WebResourceRequestedEventArgs) -> i32 needs { host.win.All, std.Unsafe } {
+    let r = win.none<win.ICoreWebView2WebResourceRequest>()
+    defer r.release()
+    if n.empty() || a.get_Request(mut r) < 0 { return win.S_OK }
+    let uri = without_fragment(host.win.media.use.web.words({ mut to => r.it().get_Uri(mut to) })).to_owned()
+    let context = win.COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL
+    let _ = a.get_ResourceContext(mut context)
+    let document = context == win.COREWEBVIEW2_WEB_RESOURCE_CONTEXT_DOCUMENT
+    let s = host.win.media.use.web.state(n)
+    if document && !s.html_at.empty() && same_document(uri, s.html_at.get()) {
+        let html = s.html.bytes()
+        let from: win.Own<win.IStream> = win.owned(win.SHCreateMemStream(.Some(html[..]), html.len().to_u32()).raw)
+        defer from.release()
+        respond(s.made.get(), a, from.it(), 200, "OK", "Content-Type: text/html; charset=utf-8")
+        return win.S_OK
+    }
+    if uri.starts_with(FOLDER) {
+        let from = win.none<win.IStream>()
+        defer from.release()
+        let file = opened_file(s.folder.get(), file_at(uri), mut from)
+        if from.empty() { respond(s.made.get(), a, from.it(), 404, "Not Found", "") } else { respond(s.made.get(), a, from.it(), 200, "OK", "Content-Type: ${type_of(file)}") }
+        return win.S_OK
+    }
+    if !document { return win.S_OK }
+    let .Some(i) = s.held.find({ h => h.uri.get() == uri }) else { return win.S_OK }
+    let waits = win.none<win.ICoreWebView2Deferral>()
+    defer waits.release()
+    if a.GetDeferral(mut waits) < 0 { return win.S_OK }
+    let about = win.get_at<Asked>(0)
+    about.held = s.held.get(i)
+    about.waits = win.strong(waits.it())
+    about.args = win.strong(a)
+    about.made = s.made
+    let (how, seen) = (about.held.how, about.held.shown.get())
+    let box = win.boxed(about)
+    defer box.release()
+    s.held.remove(i)
+    ask(n, how, seen, about)
+    win.S_OK
+}
+/// Opens what an address at `FOLDER` asks for, and says where it really is. Nothing outside of the folder.
+fn opened_file(folder: str, name: str, mut to: win.Own<win.IStream>) -> str needs { host.win.All, std.Unsafe } {
+    if folder.is_empty() || name.is_empty() { return "" }
+    let file = host.win.system.files.real_path("$folder\\$name")
+    if host.win.system.files.is_inside(file, host.win.system.files.real_path(folder)) {
+        let _ = win.SHCreateStreamOnFileEx(host.win.media.media.at(file), win.STGM_READ | win.STGM_SHARE_DENY_NONE, 0, 0, win.IStream { raw: 0 }, mut to)
+    }
+    file
+}

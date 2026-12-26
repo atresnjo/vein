@@ -1,0 +1,307 @@
+// Adapted from other work and changed; see THIRD_PARTY.md.
+//
+/// Finding a program, writing its command line and its environment: all of a start that Windows is not needed for.
+/// `plan` says what `CreateProcessW` gets.
+///
+/// Texts are in units of UTF-16 and have no zero at their end. Three things only Windows knows are asked for: `by` is the
+/// order of two names, `CompareStringOrdinal` without their case; `is_file` and `is_folder` say what is at a path.
+namespace host.win.term.launch
+
+pub const ERROR_FILE_NOT_FOUND: u32 = 2
+pub const ERROR_PATH_NOT_FOUND: u32 = 3
+const ERROR_BAD_PATHNAME: u32 = 161
+const ERROR_FILENAME_EXCED_RANGE: u32 = 206
+const ERROR_DIRECTORY: u32 = 267
+/// The units a command line has room for, with a zero.
+const LONGEST_LINE: u64 = 32767
+
+/// What to run: a whole path or a name in `PATH`, "" for the user's shell; its folder, "" for the app's own.
+pub struct Command {
+    pub name: str = ""
+    pub args: Vec<str> = []
+    pub folder: Vec<u16> = []
+    /// Of its environment, beyond the app's.
+    pub names: Vec<(str, str)> = []
+    /// It runs in one.
+    pub terminal: bool = false
+}
+
+// ---- The environment
+
+struct Variable { name: Vec<u16>, value: Vec<u16> }
+/// Sorted without their case, as Windows wants the names.
+pub struct Names { all: Vec<Variable> }
+
+/// Where a name is, or belongs, and whether it is there.
+fn Names.place(n: Names, name: [u16], by: ([u16], [u16]) -> Ordering) -> (u64, bool) {
+    let (from, to) = (0u64, n.all.len())
+    // Windows hands them out in this order, so most come last.
+    let at = if to > 0 { to - 1 } else { 0 }
+    while from < to {
+        match by(n.all[at].name, name) {
+            .Equal => { return (at, true) }
+            .Less => { from = at + 1 }
+            .Greater => { to = at }
+        }
+        at = from + (to - from) / 2
+    }
+    (from, false)
+}
+/// A name that is there in other letters keeps its own.
+fn Names.put(mut n: Names, name: [u16], value: [u16], by: ([u16], [u16]) -> Ordering) {
+    let (at, there) = n.place(name, by)
+    if there { n.all[at].value = value.to_vec() } else { let _ = try n.all.insert(at, Variable { name: name.to_vec(), value: value.to_vec() }) }
+}
+fn Names.drop(mut n: Names, name: str, by: ([u16], [u16]) -> Ordering) {
+    let (at, there) = n.place(host.win.term.wide.of(name), by)
+    if there { let _ = n.all.try_remove(at) }
+}
+/// "" when there is none.
+fn Names.get(n: Names, name: str, by: ([u16], [u16]) -> Ordering) -> Vec<u16> {
+    let (at, there) = n.place(host.win.term.wide.of(name), by)
+    if there { n.all[at].value.clone() } else { [] }
+}
+
+/// The environment of a program: `block`, which is the app's as `GetEnvironmentStringsW` gives it, with what `c` asks for.
+pub fn surroundings(c: Command, block: [u16], by: ([u16], [u16]) -> Ordering) -> Names {
+    let all = Names { all: [] }
+    let at: u64 = 0
+    while at < block.len() && block[at] != 0 {
+        let end = until(block, at, 0)
+        // The folders of the drives have names that begin with "=".
+        let is = until(block[..end], at + 1, '=')
+        if is < end { all.put(block[at..is], block[is + 1..end], by) }
+        at = end + 1
+    }
+    if c.terminal {
+        all.put(host.win.term.wide.of("TERM"), host.win.term.wide.of("xterm-256color"), by)
+        all.put(host.win.term.wide.of("COLORTERM"), host.win.term.wide.of("truecolor"), by)
+        // Those of the terminal the app itself was started from.
+        for name in ["COLUMNS", "LINES", "TERM_PROGRAM", "TERM_PROGRAM_VERSION", "WT_SESSION", "WT_PROFILE_ID"] { all.drop(name, by) }
+    }
+    for (name, value) in c.names {
+        if name.is_empty() || name.contains("=") || name.contains("\0") || value.contains("\0") { continue }
+        all.put(host.win.term.wide.of(name), host.win.term.wide.of(value), by)
+    }
+    all
+}
+/// As `CreateProcessW` takes it: a zero after each, and one more after all; two when there are none.
+pub fn Names.block(n: Names) -> Vec<u16> {
+    let to: Vec<u16> = []
+    for v in n.all {
+        to.append_copy(v.name)
+        to.push('=')
+        to.append_copy(v.value)
+        to.push(0)
+    }
+    if to.is_empty() { to.push(0) }
+    to.push(0)
+    to
+}
+
+/// The next `c` from a place on, or the end.
+fn until(s: [u16], from: u64, c: u16) -> u64 {
+    let i = from
+    while i < s.len() && s[i] != c { i += 1 }
+    std.num.min(i, s.len())
+}
+
+// ---- The program
+
+fn is_stroke(c: u16) -> bool { c == '\\' || c == '/' }
+/// Where the ending of a file starts, with its dot; the end when it has none.
+fn ending(path: [u16]) -> u64 {
+    let i = path.len()
+    while i > 0 {
+        i -= 1
+        if path[i] == '.' { return i }
+        if is_stroke(path[i]) { break }
+    }
+    path.len()
+}
+/// No letter outside of ASCII becomes one of these four's when it is made small.
+fn ends_with_one(path: [u16], of: [str]) -> bool {
+    let at = ending(path)
+    let n = path.len() - at
+    for one in of {
+        if one.len() != n { continue }
+        let same = for i in 0..n {
+            let c = path[at + i]
+            if (if c >= 'A' && c <= 'Z' { c + 32 } else { c }) != one.byte(i).to_u16() { break false }
+        } else { true }
+        if same { return true }
+    }
+    false
+}
+/// Windows drops dots and blanks at the end of a file's name: "a.bat. " is a batch file too.
+fn is_batch(path: [u16]) -> bool {
+    let n = path.len()
+    while n > 0 && (path[n - 1] == '.' || path[n - 1] == ' ') { n -= 1 }
+    ends_with_one(path[..n], [".cmd", ".bat"])
+}
+fn is_program(path: [u16]) -> bool { ends_with_one(path, [".exe", ".com", ".cmd", ".bat"]) }
+
+/// Where programs are looked for, `PATH`, and what may be left out of their names, `PATHEXT`.
+struct Where { folders: Vec<u16>, endings: Vec<u16> }
+fn Names.places(n: Names, by: ([u16], [u16]) -> Ordering) -> Where {
+    let listed = n.get("PATHEXT", by)
+    Where { folders: n.get("PATH", by), endings: if listed.is_empty() { host.win.term.wide.of(".COM;.EXE;.BAT;.CMD") } else { listed } }
+}
+
+/// With the ending of a program when it was left out; empty when there is none.
+fn program_at(path: [u16], endings: [u16], is_file: [u16] -> bool) -> Vec<u16> {
+    if is_program(path) && is_file(path) { return path.to_vec() }
+    let at: u64 = 0
+    while at < endings.len() {
+        let end = until(endings, at, ';')
+        // The others are documents, which only the shell opens.
+        if end - at > 1 {
+            let file = path.to_vec()
+            add(mut file, endings[at..end])
+            if is_program(file) && is_file(file) { return file }
+        }
+        at = end + 1
+    }
+    []
+}
+fn add(mut to: Vec<u16>, more: [u16]) { to.reserve(more.len()); for c in more { to.push(c) } }
+
+/// From a drive or a share on.
+fn is_whole(p: [u16]) -> bool { p.len() > 2 && ((p[1] == ':' && is_stroke(p[2])) || (is_stroke(p[0]) && is_stroke(p[1]))) }
+
+/// The file of a program by its path or its name; empty when there is none.
+fn found(name: [u16], places: Where, is_file: [u16] -> bool) -> Vec<u16> {
+    let is_path = for c in name { if is_stroke(c) || c == ':' { break true } } else { false }
+    if is_path {
+        let path = straight(name)
+        if !is_whole(path) { return [] }
+        let got = program_at(path, places.endings, is_file)
+        // A program may have any name.
+        return if got.is_empty() && is_file(path) { path } else { got }
+    }
+    let all = places.folders.view_of()
+    let at: u64 = 0
+    while at < all.len() {
+        let end = until(all, at, ';')
+        let file: Vec<u16> = Vec.with_capacity(end - at + 1 + name.len())
+        for c in all[at..end] { if c != '"' { file.push(c) } }
+        at = end + 1
+        // Never the folder the app happens to be in.
+        if !is_whole(file) { continue }
+        if file[file.len() - 1] != '\\' { file.push('\\') }
+        add(mut file, name)
+        let got = program_at(file, places.endings, is_file)
+        if !got.is_empty() { return got }
+    }
+    []
+}
+/// With Windows' own strokes.
+pub fn straight(path: [u16]) -> Vec<u16> {
+    let to: Vec<u16> = Vec.with_capacity(path.len())
+    for c in path { to.push(if c == '/' { '\\' } else { c }) }
+    to
+}
+/// Windows keeps no shell for a user: the newest PowerShell there is, as in Windows' own terminal. `system` is what
+/// `GetSystemDirectoryW` says.
+fn shell(system: [u16], places: Where, is_file: [u16] -> bool) -> Vec<u16> {
+    let newer = found(host.win.term.wide.of("pwsh"), places, is_file)
+    if !newer.is_empty() { return newer }
+    let old = in_system(system, "\\WindowsPowerShell\\v1.0\\powershell.exe")
+    if is_file(old) { old } else { in_system(system, "\\cmd.exe") }
+}
+fn in_system(system: [u16], rest: str) -> Vec<u16> {
+    let to = system.to_vec()
+    to.append_copy(host.win.term.wide.of(rest))
+    to
+}
+
+// ---- Its command line
+
+/// In quotes, as the C library and `CommandLineToArgvW` take them apart again.
+fn append(mut line: Vec<u16>, arg: [u16]) {
+    if !line.is_empty() { line.push(' ') }
+    let plain = !arg.is_empty() && (for c in arg { if c == ' ' || (c >= 9 && c <= 11) || c == '"' { break false } } else { true })
+    if plain { add(mut line, arg); return }
+    line.push('"')
+    let strokes: u64 = 0
+    for c in arg {
+        if c == '\\' { strokes += 1; continue }
+        // Before a quote each backslash counts for half of one.
+        add_strokes(mut line, if c == '"' { 2 * strokes + 1 } else { strokes })
+        strokes = 0
+        line.push(c)
+    }
+    add_strokes(mut line, 2 * strokes)
+    line.push('"')
+}
+/// For a batch file, which only cmd.exe runs, and that reads the line by rules of its own: in quotes nothing but `"` and `%` mean
+/// something to it. `%cd:~,%` is nothing at all, and parts a `%` from what would be the name of a variable.
+fn append_to_batch(mut line: Vec<u16>, arg: [u16]) {
+    line.push(' ')
+    line.push('"')
+    let strokes: u64 = 0
+    for c in arg {
+        if c == '\\' { strokes += 1; line.push(c); continue }
+        if c == '"' { add_strokes(mut line, strokes); line.push('"') }
+        else if c == '%' { for one in PERCENT { line.push(one.to_u16()) } }
+        strokes = 0
+        line.push(c)
+    }
+    add_strokes(mut line, strokes)
+    line.push('"')
+}
+const PERCENT: [u8; 7] = b"%%cd:~,"
+fn add_strokes(mut line: Vec<u16>, n: u64) { for _ in 0..n { line.push('\\') } }
+
+// ---- A start
+
+/// What `CreateProcessW` gets.
+pub struct Plan {
+    /// The file that runs: for a batch file it is cmd.exe.
+    pub program: Vec<u16>
+    /// The file that was found.
+    pub file: Vec<u16>
+    pub line: Vec<u16>
+    pub names: Names
+}
+/// Why nothing starts: an error of Windows' and what it is about, or an argument that `file` cannot get.
+pub enum Refused {
+    Error { error: u32, what: Vec<u16> }
+    Argument { file: Vec<u16> }
+}
+
+pub fn plan(c: Command, block: [u16], system: [u16], by: ([u16], [u16]) -> Ordering, is_file: [u16] -> bool, is_folder: [u16] -> bool) -> Plan fails { Refused } {
+    let names = surroundings(c, block, by)
+    let places = names.places(by)
+    let name = host.win.term.wide.of(c.name)
+    let file = if name.is_empty() { shell(system, places, is_file) } else if name.contains(0) { [] } else { found(name, places, is_file) }
+    if file.is_empty() { fail Refused.Error { error: ERROR_FILE_NOT_FOUND, what: name } }
+    if !c.folder.is_empty() && !is_folder(c.folder) { fail Refused.Error { error: ERROR_PATH_NOT_FOUND, what: c.folder.clone() } }
+    let batch = is_batch(file)
+    let line: Vec<u16> = []
+    if batch {
+        line = host.win.term.wide.of("cmd.exe /e:ON /v:OFF /d /c \"\"")
+        line.append_copy(file)
+        line.push('"')
+    } else { append(mut line, file) }
+    for arg in c.args {
+        let a = host.win.term.wide.of(arg)
+        // The end of a line ends a command for cmd.exe, in quotes too.
+        for u in a { if u == 0 || (batch && (u == '\r' || u == '\n')) { fail Refused.Argument { file } } }
+        if batch { append_to_batch(mut line, a) } else { append(mut line, a) }
+    }
+    if batch { line.push('"') }
+    if line.len() >= LONGEST_LINE { fail Refused.Error { error: ERROR_FILENAME_EXCED_RANGE, what: file } }
+    Plan { program: if batch { in_system(system, "\\cmd.exe") } else { file.clone() }, file, line, names }
+}
+
+/// Why a program did not start, for `ON_LOST`: how it counts, as an outcome of system/reply.blood, and in words.
+pub struct Lost { pub why: u32, pub words: str }
+/// `said` is how the error counts and what Windows says about it (`failure` of host/win/system).
+pub fn lost(error: u32, what: [u16], said: Lost) -> Lost {
+    let nothing = error == ERROR_DIRECTORY || error == ERROR_BAD_PATHNAME
+    Lost { why: if nothing { host.win.term.process_run.NOTHING } else { said.why }, words: "${host.win.term.wide.narrow(what)}: ${said.words}" }
+}
+pub fn lost_argument(file: [u16]) -> Lost {
+    Lost { why: host.win.term.process_run.FAILED, words: "${host.win.term.wide.narrow(file)}: an argument that cannot be handed on" }
+}

@@ -1,0 +1,314 @@
+/// Dragging the rows of a list to another place (facet 210): the row that is lifted follows the pointer over the others,
+/// which make room for it, and the list scrolls on near its edges. Blood hears where it was let go, and says where all of
+/// them are then. finger.blood lifts with a finger.
+namespace host.win.touch.lift
+
+/// The mouse lifts a row once it moved this far; a finger after it rested (`gesture.LIFT_REST_MS`).
+pub const MOUSE_SLOP: f64 = 4.0
+
+/// How far another row moves aside, along the list: its middle `mid`, while the lifted one, `size` long, went `by` from its
+/// own middle `from`. Those it passed make room.
+pub fn aside(mid: f64, from: f64, by: f64, size: f64) -> f64 {
+    let to = from + by
+    if by > 0.0 && mid > from && mid < to { -size } else if by < 0.0 && mid < from && mid > to { size } else { 0.0 }
+}
+
+/// How far the list scrolls on by itself in a second: the pointer is `at` along a list `all` long, near one of its ends.
+/// Not before the row moved.
+pub fn pace(at: f64, all: f64, finger: bool, moved: bool) -> f64 {
+    if !moved { return 0.0 }
+    let edge: f64 = if finger { 40.0 } else { 30.0 }
+    let zone = edge.min(all / 4.0)
+    let fast: f64 = if finger { 360.0 } else { 480.0 }
+    if at < zone { -fast } else if at > all - zone { fast } else { 0.0 }
+}
+
+/// How far it scrolls in a frame `ms` after the last one, at most 50 ms.
+pub fn frame_by(pace: f64, ms: f64) -> f64 { pace * ms.min(50.0) / 1000.0 }
+
+/// Where Blood hears the row was dropped: its middle, x from the side the list starts from in a content `wide` wide.
+pub fn dropped(x: f64, y: f64, wide: f64, rtl: bool) -> (f64, f64) { (if rtl { wide - x } else { x }, y) }
+
+// ---- The row that is lifted
+
+/// A list whose rows can be dragged: along x (`side`), and whether they can now.
+@derive(Copy, win.Held) struct Drags { side: bool, on: bool }
+const DRAGS: host.Side<Drags> = host.side("host.win.touch.lift.drags")
+
+/// What is behind the lifted row, so that it can be read over the others: its own ground is often the list's.
+@derive(Copy, win.Held) struct Ground { color: win.D2D1_COLOR_F }
+const GROUND: win.Kind<Ground> = win.kind("host.win.touch.lift.ground")
+const NAME: str = "host.win.touch.lift.ground"
+
+/// The row that is lifted, in its list in `window`. `start` is where it was taken, in the content, and `last` where the
+/// pointer is, in the window. `by` is how far the others are off their places, by their ids. `ticket` the frames while
+/// they are on their way or the list scrolls on, and `when` the last of those.
+@derive(Copy, win.Held) struct Held {
+    row: host.Ref, scroll: host.Ref, window: host.Window, start: host.Point, last: host.Point,
+    side: bool, finger: bool, shadow: bool, moved: bool,
+    by: win.Table<host.win.motion.clock.Number>, ticket: u64, when: f64,
+}
+const HELD: win.Fixed<Held> = win.fixed("host.win.touch.lift")
+const NOBODY: host.Ref = host.Ref { slot: 0, id: 0 }
+
+/// The row `n` is in, when it can be dragged to another place in its list; none otherwise.
+pub fn lifts(n: host.Node) -> host.Node needs { host.win.All, std.Unsafe } {
+    let at = n
+    while !at.empty() && !at.parent().empty() {
+        let s = at.parent().parent()
+        if host.win.core.scroll.is_scroll(s) && host.its().inside(s) == at.parent() {
+            let on = match DRAGS.find(s) { .Some(d) => d.on, .None => false }
+            return if on && at.slot() != 0 && !host.win.core.scroll.sticky(at) { at } else { host.NONE }
+        }
+        at = at.parent()
+    }
+    host.NONE
+}
+
+fn along(side: bool, p: host.Point) -> f32 { if side { p.x } else { p.y } }
+fn middle(side: bool, n: host.Node) -> f32 needs { std.Unsafe } { let f = n.frame(); if side { f.x + f.w / 2.0 } else { f.y + f.h / 2.0 } }
+fn length(side: bool, n: host.Node) -> f32 needs { std.Unsafe } { let f = n.frame(); if side { f.w } else { f.h } }
+fn clear(c: host.Color) -> bool needs { host.win.All, std.Unsafe } { (host.win.core.color.shown(c) >> 24) == 0 }
+fn content_now() -> host.Node needs { host.win.All, std.Unsafe } {
+    let s = HELD.get().scroll.get()
+    if s.empty() { host.NONE } else { host.its().inside(s) }
+}
+
+fn under(me: host.DecorCalls, row: host.Node, d: host.Draw) needs { host.win.All, std.Unsafe } {
+    let shape = row.outline(0.0)
+    defer shape.release()
+    if !shape.empty() { d.dc().FillGeometry(shape.it(), host.brush(GROUND.state(me).color), win.ID2D1Brush { raw: 0 }) }
+}
+
+/// The others, where they are at a moment. True while one is on the way.
+fn draw_others(ms: f64) -> bool needs { host.win.All, std.Unsafe } {
+    let content = content_now()
+    if content.empty() { return false }
+    let h = HELD.get()
+    let moves = false
+    let all = content.children()
+    for i in 0..all.len() {
+        let n = all[i]
+        match h.by.get(n.id()) {
+            .Some(way) => {
+                let by = way.at(ms).to_f32()
+                let to = n.frame()
+                if h.side { to.x += by } else { to.y += by }
+                moves = moves || way.moves(ms)
+                let was = n.drawn()
+                if to.x != was.x || to.y != was.y { n.put_drawn(to); n.redraw() }
+            },
+            .None => {},
+        }
+    }
+    moves
+}
+
+/// The row is where the pointer is, and the others it passed make room.
+fn follow() needs { host.win.All, std.Unsafe } {
+    let h = HELD.get()
+    let row = h.row.get()
+    let content = content_now()
+    if row.empty() || content.empty() { return }
+    let by = along(h.side, content.local(h.last)) - along(h.side, h.start)
+    let size = length(h.side, row)
+    let from = middle(h.side, row)
+    row.set_pinned(if h.side { host.Point { x: by, y: 0.0 } } else { host.Point { x: 0.0, y: by } })
+    row.redraw()
+    let t = host.now()
+    let reduced = host.win.core.app.reduce_motion()
+    let all = content.children()
+    for i in 0..all.len() {
+        let n = all[i]
+        if n != row && n.slot() != 0 && !host.win.core.scroll.sticky(n) { make_room(n, aside(middle(h.side, n).to_f64(), from.to_f64(), by.to_f64(), size.to_f64()), t, reduced) }
+    }
+    let _ = draw_others(t)
+    if HELD.get().ticket == 0 {
+        HELD.edit({ mut s => s.when = t })
+        let ticket = host.frames(0u32, { ms, _ => tick(ms) })
+        HELD.edit({ mut s => s.ticket = ticket })
+    }
+}
+/// `n` goes `goes` off its place.
+fn make_room(n: host.Node, goes: f64, t: f64, reduced: bool) needs { host.win.All, std.Unsafe } {
+    let id = n.id()
+    let way = match HELD.get().by.get(id) {
+        .Some(w) => w,
+        .None => { if goes == 0.0 { return }; host.win.motion.clock.number(0.0) },
+    }
+    if way.goal() == goes { return }
+    if reduced { way.set(goes) } else { way.go(goes, host.win.motion.clock.comes(0.2), t) }
+    HELD.edit({ mut s => s.by.set(id, way) })
+}
+
+/// How far the list goes on by itself in a second: the pointer is near one of its edges.
+fn speed() -> f32 needs { host.win.All, std.Unsafe } {
+    let h = HELD.get()
+    let s = h.scroll.get()
+    if s.empty() || !h.moved { return 0.0 }
+    let f = s.frame()
+    pace(along(h.side, s.local(h.last)).to_f64(), (if h.side { f.w } else { f.h }).to_f64(), h.finger, h.moved).to_f32()
+}
+fn tick(ms: f64) -> bool needs { host.win.All, std.Unsafe } {
+    let h = HELD.get()
+    let s = h.scroll.get()
+    if s.empty() || h.row.get().empty() {
+        HELD.edit({ mut s => s.ticket = 0 })
+        end(false)
+        return false
+    }
+    let by = frame_by(speed().to_f64(), ms - h.when).to_f32()
+    HELD.edit({ mut s => s.when = ms })
+    let scrolls = false
+    if by != 0.0 {
+        let at = host.win.core.scroll.scrolled(s).at
+        host.win.core.scroll.scroll_to(s, if h.side { host.Point { x: at.x + by, y: at.y } } else { host.Point { x: at.x, y: at.y + by } }, false)
+        let still = HELD.get().scroll.get()
+        if HELD.get().row.get().empty() || still.empty() { return true }
+        let is = host.win.core.scroll.scrolled(still).at
+        scrolls = is.x != at.x || is.y != at.y
+        if scrolls { follow() }
+    }
+    let moves = draw_others(ms)
+    if !moves && !scrolls { HELD.edit({ mut s => s.ticket = 0 }) }
+    moves || scrolls
+}
+
+/// `row` goes along with the press that is held at `p`, and is dropped when that ends. False when its list has rows
+/// that drag, or another is lifted.
+pub fn lift(row: host.Node, p: host.Point, finger: bool) -> bool needs { host.win.All, std.Unsafe } {
+    let s = host.win.core.scroll.around(row)
+    if s.empty() || !HELD.get().row.get().empty() { return false }
+    let .Some(d) = DRAGS.find(s) else { return false }
+    host.win.touch.swipe.close(false)
+    let start = host.its().inside(s).local(p)
+    HELD.set(Held {
+        row: row.keep(), scroll: s.keep(), window: row.window(), start, last: p,
+        side: d.side, finger, shadow: false, moved: false, by: win.Table.new(), ticket: 0, when: 0.0,
+    })
+    let paint = row.paint()
+    if (paint.flags & host.F_SHADOW) == 0 {
+        paint.flags = paint.flags | host.F_SHADOW
+        row.put_paint(paint)
+        HELD.edit({ mut s => s.shadow = true })
+    }
+    if clear(paint.bg) {
+        let n = row.parent()
+        while !n.empty() && clear(n.paint().bg) { n = n.parent() }
+        let color = host.color(if n.empty() { host.Color { light: 5, dark: 5 } } else { n.paint().bg }) // or the window's
+        color.a = 1.0
+        if row.decor(NAME).raw == 0 { row.decorate(GROUND, NAME) }
+        GROUND.edit(row.decor(NAME), { mut g => g.color = color })
+    }
+    // Over the others from now on, which is what sticks.
+    row.set_pinned(if d.side { host.Point { x: 0.01, y: 0.0 } } else { host.Point { x: 0.0, y: 0.01 } })
+    row.redraw()
+    true
+}
+
+/// The press ended: the row is dropped where it is, or goes back.
+pub fn end(drop: bool) needs { host.win.All, std.Unsafe } {
+    let h = HELD.get()
+    if h.row.id == 0 { return }
+    let row = h.row.get()
+    let content = content_now()
+    // The others to their places, while `by` is there still.
+    if !content.empty() {
+        let all = content.children()
+        for i in 0..all.len() {
+            let n = all[i]
+            if h.by.has(n.id()) { n.put_drawn(n.frame()); n.redraw() }
+        }
+    }
+    HELD.set(win.get_at<Held>(0))
+    host.stop_frames(h.ticket)
+    if row.empty() { return }
+    let f = row.frame()
+    let pin = row.pinned()
+    let x = f.x + pin.x + f.w / 2.0
+    let y = f.y + pin.y + f.h / 2.0
+    row.set_pinned(host.ZERO)
+    row.undecorate(NAME)
+    if h.shadow {
+        let paint = row.paint()
+        paint.flags = paint.flags & (0xffff_ffff ^ host.F_SHADOW)
+        row.put_paint(paint)
+    }
+    row.redraw()
+    if !drop || content.empty() { return }
+    let (dx, dy) = dropped(x.to_f64(), y.to_f64(), content.frame().w.to_f64(), content.parent().rtl())
+    let b = host.bytes()
+    b.f32(dx.to_f32())
+    b.f32(dy.to_f32())
+    row.emit(3102, 0.0, b.all())
+}
+
+// ---- The mouse drags them at once, a finger after a moment: finger.blood
+
+/// The row a mouse pressed, and where.
+@derive(Copy, win.Held) struct Pressed { row: host.Ref, from: host.Point }
+const PRESSED: win.Fixed<Pressed> = win.fixed("host.win.touch.lift.pressed")
+
+/// Something in the row drags by itself from there: a slider, words that are selected, a file.
+fn own(n: host.Node, row: host.Node, p: host.Point) -> bool needs { host.win.All, std.Unsafe } {
+    let at = n
+    while !at.empty() {
+        let q = at.local(p)
+        if host.win.core.pointer.drag_ways(at, q) != 0 || host.its().types(at) || at.carries() || host.its().cursor(at, q) == 2 { return true }
+        if at == row { return false }
+        at = at.parent()
+    }
+    false
+}
+
+fn hear(w: host.Window, phase: u32, p: host.Point, under: host.Node) needs { host.win.All, std.Unsafe } {
+    if phase == host.P_DOWN {
+        PRESSED.set(Pressed { row: NOBODY, from: host.ZERO })
+        if host.win.touch.finger.touching() { return }
+        let row = lifts(under)
+        if !row.empty() && !own(under, row, p) { PRESSED.set(Pressed { row: row.keep(), from: p }) }
+        return
+    }
+    let h = HELD.get()
+    if h.row.id != 0 {
+        if h.window != w { return }
+        if phase == host.P_MOVE {
+            HELD.edit({ mut s => s.last = p; s.moved = true })
+            follow()
+        } else {
+            end(phase == host.P_UP)
+        }
+        return
+    }
+    if phase != host.P_MOVE { PRESSED.set(Pressed { row: NOBODY, from: host.ZERO }); return }
+    let pressed = PRESSED.get()
+    let row = pressed.row.get()
+    if row.empty() || (p.x - pressed.from.x).to_f64().hypot((p.y - pressed.from.y).to_f64()) <= MOUSE_SLOP { return }
+    PRESSED.set(Pressed { row: NOBODY, from: host.ZERO })
+    if !lift(row, pressed.from, false) { return }
+    host.win.core.pointer.press_taken()
+    if HELD.get().row.get().empty() { return }
+    HELD.edit({ mut s => s.last = p; s.moved = true })
+    follow()
+}
+
+// ---- Registering
+
+pub fn load() needs { host.win.All, std.Unsafe } {
+    GROUND.begin()
+    let t: host.DecorCalls = GROUND.face()
+    host.DecorCalls_on.under(t, { me, n, d => under(me, n, d) })
+    win.like(t, host.plain_decor())
+    GROUND.done()
+    host.on_facet(210, { _, n, move bytes => heard_drags(n, bytes) })
+    host.win.core.hooks.on_pointer({ w, phase, move p, under => hear(w, phase, p, under) })
+}
+/// Facet 210 on a scroll view: 1 its rows go sideways, 2 they can be dragged.
+fn heard_drags(n: host.Node, bytes: host.Reader) needs { host.win.All, std.Unsafe } {
+    if !host.win.core.scroll.is_scroll(n) { return }
+    let r = bytes
+    let flags = r.u32()
+    let on = (flags & 2) != 0
+    DRAGS.set(n, Drags { side: (flags & 1) != 0, on })
+    host.its().inside(n).set_rows_move(on)
+}

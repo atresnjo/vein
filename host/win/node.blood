@@ -1,0 +1,688 @@
+namespace host
+
+// ---- Bytes: what the operations and calls of the app bring, and what goes back
+
+/// Reads fields in the order the app's `put_*` wrote them. Reading past the end gives zeros.
+pub fn Reader.has(r: host.Reader) -> bool { r.at != 0 }
+pub fn Reader.u32(mut r: host.Reader) -> u32 needs { std.Unsafe } {
+    if r.at == 0 { return 0 }
+    let v = if r.at + 4 <= r.end { win.nth<u32>(r.at, 0) } else { 0 }
+    r.at += 4
+    v
+}
+pub fn Reader.flag(mut r: host.Reader) -> bool needs { std.Unsafe } { r.u32() != 0 }
+pub fn Reader.f32(mut r: host.Reader) -> f32 needs { std.Unsafe } { std.f32.from_bits(r.u32()) }
+/// Eight bytes, the lower half first.
+pub fn Reader.u64(mut r: host.Reader) -> u64 needs { std.Unsafe } { let low = r.u32().to_u64(); low | r.u32().to_u64() << 32 }
+pub fn Reader.f64(mut r: host.Reader) -> f64 needs { std.Unsafe } { std.f64.from_bits(r.u64()) }
+pub fn Reader.color(mut r: host.Reader) -> host.Color needs { std.Unsafe } { let light = r.u32(); host.Color { light, dark: r.u32() } }
+/// Bytes with their length before them.
+pub fn Reader.data(mut r: host.Reader) -> Vec<u8> needs { win.Rt, std.Unsafe } {
+    let n = r.u32().to_u64()
+    if r.at == 0 || r.at > r.end || n > r.end - r.at { return Vec.new() }
+    let at = r.at
+    r.at += (n + 3) & ~3
+    win.bytes_at(at, n)
+}
+pub fn Reader.str(mut r: host.Reader) -> str needs { win.Rt, std.Unsafe } { std.text.from_utf8_lossy(r.data()[..]) }
+/// A list of texts, how many first.
+pub fn Reader.strs(mut r: host.Reader) -> Vec<str> needs { win.Rt, std.Unsafe } {
+    let out: Vec<str> = Vec.new()
+    let n = r.u32()
+    while n > 0 && r.at < r.end { out.push(r.str()); n -= 1 }
+    out
+}
+/// All that is left, as a text and as bytes.
+pub fn Reader.rest(r: host.Reader) -> str needs { win.Rt, std.Unsafe } { std.text.from_utf8_lossy(r.bytes()[..]) }
+pub fn Reader.bytes(r: host.Reader) -> Vec<u8> needs { win.Rt } { if r.at < r.end { win.bytes_at(r.at, r.end - r.at) } else { Vec.new() } }
+
+/// Writes fields for the app's `get_*`: `let b = host.bytes()`, `b.u32(3)`, `n.emit(code, 0.0, b.all())`.
+pub struct Bytes { priv all: std.bytes.Bytes }
+pub fn bytes() -> Bytes { Bytes { all: std.bytes.Bytes.new() } }
+pub fn Bytes.u32(mut b: Bytes, v: u32) { b.all.push_u32_le(v) }
+pub fn Bytes.f32(mut b: Bytes, v: f32) { b.u32(v.to_bits()) }
+pub fn Bytes.u64(mut b: Bytes, v: u64) { b.u32((v & 0xffff_ffff).to_u32()); b.u32((v >> 32).to_u32()) }
+pub fn Bytes.f64(mut b: Bytes, v: f64) { b.u64(v.to_bits()) }
+pub fn Bytes.data(mut b: Bytes, d: [u8]) {
+    b.u32(d.len().to_u32())
+    b.all.push_bytes(d)
+    while b.all.len() % 4 != 0 { b.all.push_byte(0) }
+}
+pub fn Bytes.str(mut b: Bytes, s: str) { b.data(std.bytes.of_str(s)[..]) }
+pub fn Bytes.all(b: Bytes) -> [u8] { b.all.view_of() }
+
+// ---- Points and rects
+
+pub const ZERO: host.Point = host.Point { x: 0.0, y: 0.0 }
+pub fn Rect.contains(r: host.Rect, p: host.Point) -> bool { p.x >= r.x && p.y >= r.y && p.x < r.x + r.w && p.y < r.y + r.h }
+pub fn Rect.inset(r: host.Rect, by: f32) -> host.Rect { host.Rect { x: r.x + by, y: r.y + by, w: r.w - 2.0 * by, h: r.h - 2.0 * by } }
+/// For Direct2D.
+pub fn Rect.d2d(r: host.Rect) -> win.D2D1_RECT_F { win.D2D1_RECT_F { left: r.x, top: r.y, right: r.x + r.w, bottom: r.y + r.h } }
+pub fn Point.d2d(p: host.Point) -> win.D2D1_POINT_2F { win.D2D1_POINT_2F { x: p.x, y: p.y } }
+
+// ---- Nodes
+
+/// A node by its slot and id, for a state: `n.keep()`, and later `s.node.get()`, which is none when the node is gone. A `host.Node`
+/// is only good for as long as nothing takes the node away.
+@derive(Copy, Eq, win.Held) @repr(C) pub struct Ref { pub slot: u32, pub id: u64 }
+pub fn Ref.get(r: Ref) -> host.Node needs { host.win.All, std.Unsafe } { if r.id == 0 { host.NONE } else { host.win.core.loop.found(r.slot, r.id) } }
+pub const NONE: host.Node = host.Node { raw: 0 }
+pub fn Node.keep(n: host.Node) -> Ref needs { std.Unsafe } { if n.raw == 0 { Ref { slot: 0, id: 0 } } else { Ref { slot: n.slot(), id: n.id() } } }
+pub fn Node.empty(n: host.Node) -> bool { n.raw == 0 }
+pub fn at(slot: u32) -> host.Node needs { host.win.All, std.Unsafe } { host.win.core.loop.at(slot) }
+
+/// What a node is: memory of its own that `host.Node` has the address of. Made and freed below; the methods here read and write each
+/// field where it lies, by the numbers that host/win/core/use/dev_layout.blood holds against this. `calls` is the object with what it does.
+@derive(Copy) @repr(C) priv struct NodeBox {
+    calls: u64,
+    slot: u32, kind: u32,
+    component: u64,         // of a `K_NATIVE`: its name, a text of C's that is there for good
+    id: u64,                // never the same twice in the process
+    parent: host.Node,      // the node it lies in: what `inside` answered of the one the app put it in
+    from: Ref,              // for a kind that floats (a window, a sheet, a menu's item): the node it is described in
+    host: host.Window,      // on a window's root: the window
+    children: win.List<host.Node>, // in drawing order, the last on top; the core's
+    spare: u64,
+    frame: host.Rect,       // in the parent's inside
+    drawn: host.Rect,       // where it is drawn: `frame`, or on the way there
+    pinned: host.Point,     // moved by this much while it sticks to the edge of a scroll view
+    fade: f32,              // a share of its opacity, for what comes and goes
+    state: u32,             // S_*: kept by the core, for looks and for parts that draw a control
+    paint: host.Paint,      // opacity 1 until the app says otherwise
+    pose: host.Pose,
+    posed: bool,            // it has a transform; its skew and `back` count without it
+    way: Way, rests: Way,   // motion's: what stands in for the matrix of its pose, while it is drawn, and for the pointer and `to_window`
+    leaving: bool,          // the app removed it, and it is on its way out: it takes nothing and tells nothing
+    corners: [f32; 4],      // top left, top right, bottom right, bottom left; facet 8 or `paint.radius`
+    smooth: bool,           // continuous corners
+    widths: [f32; 4],       // of the border per side, left, top, right, bottom, when `sided`
+    sides: [host.Color; 4],
+    line: u32,              // 0 solid, 1 dashed, 2 dotted
+    dash: f32, gap: f32,
+    sided: bool,            // facet 8 says how its border is; widths of 0 and clear colors are `paint`'s
+    cornered: bool,         // facet 8 gave it its corners
+    clip: i32,              // facet 206: -1 when it has rounded corners, 0 never, 1 always
+    hidden: bool,           // facet 615
+    carries: bool,          // something can be dragged out of it, so a press on it is not the window's
+    heeds: bool,            // it takes a gesture, a pinch or a swipe, so the pointer meets it although it takes no press
+    rows_move: bool,        // what is right in it can be dragged to another place, so the pointer meets that
+    role: u32,              // facet 2: its place in `Role` of vein/facet.blood
+    dir: u32,               // facet 420: 0 as the app runs, 1 left to right, 2 right to left
+    floats: u32,            // FLOATS*: it lies above a window, and belongs to the node in `from`
+    kept: win.List<Part>,   // what the parts keep on it, by name, in the order they came
+    decors: win.List<u64>,  // the names of the decorations that take part in drawing it, in the order they draw
+    more: [u64; 2],
+    last: Covered,          // the core's
+}
+@derive(Copy) @repr(C) priv struct Way { at: win.D2D1_MATRIX_3X2_F, has: bool }
+/// A state (`Side`) or a decoration, by the number of its name.
+@derive(Copy, win.Held) priv struct Part { key: u64, what: win.Strong<win.IUnknown>, decor: bool }
+
+const NODE_FROM: u64 = 40
+const REF_ID: u64 = 8
+const NODE_CHILDREN: u64 = 64
+const NODE_WAY: u64 = 228       // a matrix, and whether it is there
+const NODE_RESTS: u64 = 256
+const WAY_HAS: u64 = 24
+const NODE_KEPT: u64 = 392
+const NODE_DECORS: u64 = 408
+const NODE_LAST: u64 = 440
+const NODE_SIZE: u64 = 480
+@inline priv fn Node.is<T: std.Copy>(n: host.Node, at: u64) -> T needs { std.Unsafe } { win.nth<T>(n.raw + at, 0) }
+@inline priv fn Node.be<T: std.Copy>(n: host.Node, at: u64, move v: T) needs { std.Unsafe } { win.set_at<T>(n.raw + at, move v) }
+@inline pub fn Node.slot(n: host.Node) -> u32 needs { std.Unsafe } { n.is(8) }
+@inline pub fn Node.kind(n: host.Node) -> u32 needs { std.Unsafe } { n.is(12) }
+/// Of a `K_NATIVE`, its name.
+pub fn Node.component(n: host.Node) -> str needs { win.Rt, std.Unsafe } { let at: u64 = n.is(16); if at == 0 { "" } else { win.zero_ended(at) } }
+@inline pub fn Node.id(n: host.Node) -> u64 needs { std.Unsafe } { n.is(24) }
+@inline pub fn Node.parent(n: host.Node) -> host.Node needs { std.Unsafe } { host.Node { raw: n.is(32) } }
+/// For one that floats: the node it is described in, none when that is gone.
+pub fn Node.from(n: host.Node) -> host.Node needs { host.win.All, std.Unsafe } { Ref { slot: n.is(NODE_FROM), id: n.is(NODE_FROM + REF_ID) }.get() }
+/// Whether it is one that floats, also when the node it was described in is gone.
+@inline pub fn Node.floated(n: host.Node) -> bool needs { std.Unsafe } { let id: u64 = n.is(NODE_FROM + REF_ID); id != 0 }
+/// On a window's root: the window.
+@inline pub fn Node.host(n: host.Node) -> host.Window needs { std.Unsafe } { host.Window { raw: n.is(56) } }
+@inline pub fn Node.frame(n: host.Node) -> host.Rect needs { std.Unsafe } { n.is(88) }
+@inline pub fn Node.drawn(n: host.Node) -> host.Rect needs { std.Unsafe } { n.is(104) }
+@inline pub fn Node.pinned(n: host.Node) -> host.Point needs { std.Unsafe } { n.is(120) }
+@inline pub fn Node.fade(n: host.Node) -> f32 needs { std.Unsafe } { n.is(128) }
+/// `host.S_…`.
+@inline pub fn Node.state(n: host.Node) -> u32 needs { std.Unsafe } { n.is(132) }
+@inline pub fn Node.paint(n: host.Node) -> host.Paint needs { std.Unsafe } { n.is(136) }
+@inline pub fn Node.pose(n: host.Node) -> host.Pose needs { std.Unsafe } { n.is(176) }
+@inline pub fn Node.posed(n: host.Node) -> bool needs { std.Unsafe } { n.is(224) }
+@inline pub fn Node.leaving(n: host.Node) -> bool needs { std.Unsafe } { n.is(284) }
+/// Top left, top right, bottom right, bottom left.
+@inline pub fn Node.corners(n: host.Node) -> [f32; 4] needs { std.Unsafe } { n.is(288) }
+@inline pub fn Node.smooth(n: host.Node) -> bool needs { std.Unsafe } { n.is(304) }
+@inline pub fn Node.widths(n: host.Node) -> [f32; 4] needs { std.Unsafe } { n.is(308) }
+@inline pub fn Node.sides(n: host.Node) -> [host.Color; 4] needs { std.Unsafe } { n.is(324) }
+@inline pub fn Node.line(n: host.Node) -> u32 needs { std.Unsafe } { n.is(356) }
+@inline pub fn Node.dash(n: host.Node) -> f32 needs { std.Unsafe } { n.is(360) }
+@inline pub fn Node.gap(n: host.Node) -> f32 needs { std.Unsafe } { n.is(364) }
+@inline pub fn Node.sided(n: host.Node) -> bool needs { std.Unsafe } { n.is(368) }
+@inline pub fn Node.cornered(n: host.Node) -> bool needs { std.Unsafe } { n.is(369) }
+@inline pub fn Node.clip(n: host.Node) -> i32 needs { std.Unsafe } { n.is(372) }
+@inline pub fn Node.hidden(n: host.Node) -> bool needs { std.Unsafe } { n.is(376) }
+@inline pub fn Node.carries(n: host.Node) -> bool needs { std.Unsafe } { n.is(377) }
+@inline pub fn Node.heeds(n: host.Node) -> bool needs { std.Unsafe } { n.is(378) }
+@inline pub fn Node.rows_move(n: host.Node) -> bool needs { std.Unsafe } { n.is(379) }
+@inline pub fn Node.role(n: host.Node) -> u32 needs { std.Unsafe } { n.is(380) }
+@inline pub fn Node.dir(n: host.Node) -> u32 needs { std.Unsafe } { n.is(384) }
+/// `host.FLOATS…`.
+@inline pub fn Node.floats(n: host.Node) -> u32 needs { std.Unsafe } { n.is(388) }
+
+@inline pub fn Node.set_slot(n: host.Node, v: u32) needs { std.Unsafe } { n.be(8, v) }
+@inline pub fn Node.set_kind(n: host.Node, v: u32) needs { std.Unsafe } { n.be(12, v) }
+/// A text of C's that is there for good.
+@inline pub fn Node.set_component(n: host.Node, v: u64) needs { std.Unsafe } { n.be(16, v) }
+@inline pub fn Node.set_parent(n: host.Node, v: host.Node) needs { std.Unsafe } { n.be(32, v.raw) }
+/// The node it is described in, for one that floats; kept by its slot and id.
+pub fn Node.set_from(n: host.Node, v: host.Node) needs { std.Unsafe } { let r = v.keep(); n.be(NODE_FROM, r.slot); n.be(NODE_FROM + REF_ID, r.id) }
+@inline pub fn Node.set_host(n: host.Node, v: host.Window) needs { std.Unsafe } { n.be(56, v.raw) }
+/// The field alone. `host.its().setFrame(n, r, false)` is what has it take a place.
+@inline pub fn Node.put_frame(n: host.Node, v: host.Rect) needs { std.Unsafe } { n.be(88, v) }
+@inline pub fn Node.put_drawn(n: host.Node, v: host.Rect) needs { std.Unsafe } { n.be(104, v) }
+@inline pub fn Node.set_pinned(n: host.Node, v: host.Point) needs { std.Unsafe } { n.be(120, v) }
+@inline pub fn Node.set_fade(n: host.Node, v: f32) needs { std.Unsafe } { n.be(128, v) }
+@inline pub fn Node.set_state(n: host.Node, v: u32) needs { std.Unsafe } { n.be(132, v) }
+@inline pub fn Node.put_paint(n: host.Node, v: host.Paint) needs { std.Unsafe } { n.be(136, v) }
+@inline pub fn Node.set_pose(n: host.Node, v: host.Pose) needs { std.Unsafe } { n.be(176, v) }
+@inline pub fn Node.set_posed(n: host.Node, v: bool) needs { std.Unsafe } { n.be(224, v) }
+@inline pub fn Node.set_leaving(n: host.Node, v: bool) needs { std.Unsafe } { n.be(284, v) }
+@inline pub fn Node.set_corners(n: host.Node, v: [f32; 4]) needs { std.Unsafe } { n.be(288, v) }
+@inline pub fn Node.set_smooth(n: host.Node, v: bool) needs { std.Unsafe } { n.be(304, v) }
+@inline pub fn Node.set_widths(n: host.Node, v: [f32; 4]) needs { std.Unsafe } { n.be(308, v) }
+@inline pub fn Node.set_sides(n: host.Node, v: [host.Color; 4]) needs { std.Unsafe } { n.be(324, v) }
+@inline pub fn Node.set_line(n: host.Node, v: u32, dash: f32, gap: f32) needs { std.Unsafe } { n.be(356, v); n.be(360, dash); n.be(364, gap) }
+@inline pub fn Node.set_sided(n: host.Node, v: bool) needs { std.Unsafe } { n.be(368, v) }
+@inline pub fn Node.set_cornered(n: host.Node, v: bool) needs { std.Unsafe } { n.be(369, v) }
+@inline pub fn Node.set_clip(n: host.Node, v: i32) needs { std.Unsafe } { n.be(372, v) }
+@inline pub fn Node.set_hidden(n: host.Node, v: bool) needs { std.Unsafe } { n.be(376, v) }
+@inline pub fn Node.set_carries(n: host.Node, v: bool) needs { std.Unsafe } { n.be(377, v) }
+@inline pub fn Node.set_heeds(n: host.Node, v: bool) needs { std.Unsafe } { n.be(378, v) }
+@inline pub fn Node.set_rows_move(n: host.Node, v: bool) needs { std.Unsafe } { n.be(379, v) }
+@inline pub fn Node.set_role(n: host.Node, v: u32) needs { std.Unsafe } { n.be(380, v) }
+@inline pub fn Node.set_dir(n: host.Node, v: u32) needs { std.Unsafe } { n.be(384, v) }
+@inline pub fn Node.set_floats(n: host.Node, v: u32) needs { std.Unsafe } { n.be(388, v) }
+
+/// What motion has in place of the matrix of its pose: while it is drawn, or (`rests`) where it is met. None when it has none.
+pub fn Node.way(n: host.Node, rests: bool) -> Option<win.D2D1_MATRIX_3X2_F> needs { std.Unsafe } {
+    let at = if rests { NODE_RESTS } else { NODE_WAY }
+    let has: bool = n.is(at + WAY_HAS)
+    if has { .Some(n.is(at)) } else { .None }
+}
+pub fn Node.set_way(n: host.Node, rests: bool, m: win.D2D1_MATRIX_3X2_F) needs { std.Unsafe } {
+    let at = if rests { NODE_RESTS } else { NODE_WAY }
+    n.be(at, m)
+    n.be(at + WAY_HAS, true)
+}
+pub fn Node.end_way(n: host.Node, rests: bool) needs { std.Unsafe } { n.be((if rests { NODE_RESTS } else { NODE_WAY }) + WAY_HAS, false) }
+
+/// `last` of a node, the core's: what it covered in its window when it was drawn last, with all in it and by itself; the sheets it
+/// begins and ends in; whether it asked to be drawn, was ever marked, draws anything, and has a border or decorations to draw last.
+@derive(Copy) @repr(C) pub struct Covered {
+    pub all: host.Rect = host.Rect {}, pub own: host.Rect = host.Rect {}, pub from: u8 = 0, pub to: u8 = 0,
+    pub touched: bool = false, pub known: bool = false, pub paints: bool = false, pub edged: bool = false,
+}
+@inline pub fn Node.covered(n: host.Node) -> Covered needs { std.Unsafe } { n.is(NODE_LAST) }
+@inline pub fn Node.set_covered(n: host.Node, v: Covered) needs { std.Unsafe } { n.be(NODE_LAST, v) }
+
+/// All of it, from 0, 0.
+pub fn Node.all(n: host.Node) -> host.Rect needs { std.Unsafe } { let r = n.drawn(); host.Rect { x: 0.0, y: 0.0, w: r.w, h: r.h } }
+/// What is in it, in drawing order: a list of its own, so the tree may change while you go through it.
+pub fn Node.children(n: host.Node) -> Vec<host.Node> needs { host.win.All, std.Unsafe } { n.child_list().all() }
+/// The same as it lies in the node: one list for all who read it, in which the core changes the order. Empty for a node without
+/// children. To change it there are the functions below, which make it when it is not there yet.
+@inline pub fn Node.child_list(n: host.Node) -> win.List<host.Node> needs { std.Unsafe } { n.is(NODE_CHILDREN) }
+/// Puts `c` at `at` of its children: the core's, which sets its parent too.
+pub fn Node.put_child(n: host.Node, at: u64, c: host.Node) needs { host.win.All, std.Unsafe } { insert_into(n.raw + NODE_CHILDREN, at, c) }
+/// Takes `c` out of its children.
+pub fn Node.take_child(n: host.Node, c: host.Node) needs { host.win.All, std.Unsafe } {
+    let l = n.child_list()
+    let i = l.len()
+    while i > 0 { i -= 1; if l.get(i) == c { l.remove(i) } }
+}
+/// These in place of its children.
+pub fn Node.set_children(n: host.Node, all: [host.Node]) needs { host.win.All, std.Unsafe } {
+    let l = n.child_list()
+    while l.len() > all.len() { l.remove(l.len() - 1) }
+    for i in 0..all.len() { if i < l.len() { l.set(i, all[i]) } else { n.put_child(i, all[i]) } }
+}
+/// Moves it, which is among its parent's children, to right before `before` there; to the end for none.
+pub fn Node.put_before(n: host.Node, before: host.Node) needs { host.win.All, std.Unsafe } {
+    let around = n.parent()
+    around.take_child(n)
+    let l = around.child_list()
+    let at = l.len()
+    for i in 0..l.len() { if l.get(i) == before { at = i; break } }
+    around.put_child(at, n)
+}
+/// Lets go of the list of its children, right before the node is destroyed.
+pub fn Node.end_children(n: host.Node) needs { host.win.All, std.Unsafe } { let_go_list<host.Node>(n.raw + NODE_CHILDREN) }
+
+/// A list that lies where no state counts it, in a node or in a cell: the place holds the one reference, which it takes when the
+/// first item makes the list. `let_go_list` gives it back. A `win.List` is two words, the second the object.
+priv fn insert_into<T: std.Copy + win.Held>(place: u64, at: u64, move v: T) needs { host.win.All, std.Unsafe } {
+    let l: win.List<T> = win.nth(place, 0)
+    let fresh = win.nth<u64>(place + 8, 0) == 0
+    l.insert(at, move v)
+    if fresh { win.set_at(place, l); win.held(win.nth<u64>(place + 8, 0)) }
+}
+priv fn let_go_list<T>(place: u64) needs { host.win.All, std.Unsafe } {
+    let raw = win.nth<u64>(place + 8, 0)
+    if raw == 0 { return }
+    win.set_at(place, win.List.new<T>())
+    win.let_loose(raw)
+}
+/// The same as they are read.
+pub fn Node.reading(n: host.Node) -> Vec<host.Node> needs { host.win.All, std.Unsafe } { host.win.core.scroll.reading(n) }
+/// Has it drawn right over `under`, another node in the same one, unless it is above it already. Whether it moved.
+pub fn Node.move_over(n: host.Node, under: host.Node) -> bool needs { host.win.All, std.Unsafe } {
+    let (a, b) = beside(n, under)
+    if a >= b || b == NOWHERE { return false }
+    shift(n.parent(), a, b)
+    true
+}
+/// Puts it right below `above`, another node in the same one.
+pub fn Node.move_under(n: host.Node, above: host.Node) needs { host.win.All, std.Unsafe } {
+    let (a, b) = beside(n, above)
+    if a == NOWHERE || b == NOWHERE || a == b { return }
+    shift(n.parent(), a, if a < b { b - 1 } else { b })
+}
+priv const NOWHERE: u64 = 0xFFFF_FFFF
+/// Where each stands among the children of the node both are in.
+priv fn beside(n: host.Node, other: host.Node) -> (u64, u64) needs { host.win.All, std.Unsafe } {
+    let (a, b) = (NOWHERE, NOWHERE)
+    if n.parent().empty() || n.parent() != other.parent() { return (a, b) }
+    let l = n.parent().child_list()
+    for i in 0..l.len() {
+        let one = l.get(i)
+        if one == n { a = i }
+        if one == other { b = i }
+    }
+    (a, b)
+}
+/// Moves the child at `from` to `to`; those between make room.
+priv fn shift(around: host.Node, from: u64, to: u64) needs { host.win.All, std.Unsafe } {
+    let l = around.child_list()
+    let one = l.get(from)
+    l.remove(from)
+    around.put_child(to, one)
+}
+pub fn Node.window(n: host.Node) -> host.Window needs { host.win.All, std.Unsafe } { host.win.core.node.window(n) }
+pub fn Node.outward(n: host.Node) -> host.Node needs { host.win.All, std.Unsafe } { host.win.core.node.outward(n) }
+/// It draws again before the next frame, with all in it.
+pub fn Node.redraw(n: host.Node) needs { host.win.All, std.Unsafe } { let w = n.window(); if !w.empty() { host.win.core.window.redraw_node(w, n) } }
+/// Its points to its window's, and a point of the window to its own.
+pub fn Node.to_window(n: host.Node) -> win.D2D1_MATRIX_3X2_F needs { host.win.All, std.Unsafe } { host.win.core.node.d2d_of(host.win.core.node.to_window(n)) }
+pub fn Node.local(n: host.Node, in_window: host.Point) -> host.Point needs { host.win.All, std.Unsafe } { host.win.core.node.local(n, in_window) }
+/// Its shape with its corners, `inset` points inside. To be released.
+pub fn Node.outline(n: host.Node, inset: f32) -> win.Own<win.ID2D1Geometry> needs { host.win.All, std.Unsafe } { host.win.core.node.outline(n, inset) }
+pub fn Node.rounded(n: host.Node) -> bool needs { host.win.All, std.Unsafe } { host.win.core.node.rounded(n) }
+pub fn Node.live(n: host.Node) -> bool needs { host.win.All, std.Unsafe } { host.win.core.loop.live(n) }
+/// Whether it runs from right to left.
+pub fn Node.rtl(n: host.Node) -> bool needs { host.win.All, std.Unsafe } { host.win.core.node.right_to_left(n) }
+pub fn Node.is_in(n: host.Node, around: host.Node) -> bool needs { host.win.All, std.Unsafe } { host.win.core.node.is_in(n, around) }
+/// `host.emit` for its slot. These come last in a function: the app's answer may take the node away.
+pub fn Node.emit(n: host.Node, code: u32, b: f32, body: [u8]) needs { host.win.All, std.Unsafe } { host.emit(n.slot(), code, b, body) }
+pub fn Node.emit_text(n: host.Node, code: u32, b: f32, text: str) needs { host.win.All, std.Unsafe } { host.emit(n.slot(), code, b, host.of(text)[..]) }
+pub fn Node.event(n: host.Node, kind: u32, a: f32, b: f32, body: [u8]) needs { host.win.All, std.Unsafe } { host.win.core.loop.event(kind, n.slot(), a, b, body) }
+
+// ---- A node, and what it does
+
+/// A new node with the methods of an object of this kind: `host.made(SEARCH)`.
+pub fn made<T>(k: win.Kind<T>) -> host.Node needs { host.win.All, std.Unsafe } {
+    let calls: win.Own<host.NodeCalls> = k.make()
+    made_of(calls.give())
+}
+/// A node of no kind of its own: a box, the content of a window. The core frees it, as any node, with `free_node` once it left.
+pub fn new_node() -> host.Node needs { host.win.All, std.Unsafe } { let calls = host.plain().raw; win.held(calls); made_of(calls) }
+priv const IDS: win.Fixed<u64> = win.fixed("host.node.ids")
+/// `calls` is counted already, for this node.
+priv fn made_of(calls: u64) -> host.Node needs { host.win.All, std.Unsafe } {
+    let n = host.Node { raw: win.Rt.calloc(1, NODE_SIZE) }
+    n.be(0, calls)
+    n.be(24, IDS.edit({ mut last => last += 1; last }))
+    n.set_kind(host.K_BOX)
+    n.set_fade(1.0)
+    n.put_paint(host.Paint { opacity: 1.0 })
+    n.set_pose(no_pose())
+    n.set_smooth(true)
+    n.set_clip(-1)
+    n
+}
+/// The pose that changes nothing: a scale of 1, and it would turn around the middle.
+pub fn no_pose() -> host.Pose { host.Pose { sx: 1.0, sy: 1.0, ox: 0.5, oy: 0.5 } }
+/// The end of a node of any kind, for the core alone. The list of its children is let go first, which holds only their addresses.
+/// Its object goes before the core forgets the node, and what the parts keep on it last: all that ends there may still ask for it.
+pub fn free_node(n: host.Node) needs { host.win.All, std.Unsafe } {
+    n.end_children()
+    let calls: u64 = n.is(0)
+    let plain = host.plain().raw
+    win.held(plain)
+    n.be(0, plain)
+    win.let_loose(calls)
+    if n.covered().known { host.win.core.paint.ends(n) }
+    host.win.core.loop.forgotten(n)
+    let_go_list<u64>(n.raw + NODE_DECORS)
+    let_go_list<Part>(n.raw + NODE_KEPT)
+    win.let_loose(plain)
+    win.Rt.free(n.raw)
+}
+/// The object with what a node does; none only for no node.
+@inline pub fn Node.calls(n: host.Node) -> host.NodeCalls needs { std.Unsafe } { if n.raw == 0 { host.NodeCalls { raw: 0 } } else { host.NodeCalls { raw: win.nth<u64>(n.raw, 0) } } }
+/// Whether a node is of this kind.
+pub fn Node.has<T>(n: host.Node, k: win.Kind<T>) -> bool needs { host.win.All, std.Unsafe } { n.raw != 0 && k.has(n.calls()) }
+
+/// One that is always there, made the first time it is asked for: `win.like` takes its methods in any `load`.
+@derive(Copy, win.Held) priv struct Nothing { none: u32 }
+priv const PLAIN: win.Kind<Nothing> = win.kind("host.node.plain")
+priv const PLAIN_DECOR: win.Kind<Nothing> = win.kind("host.node.plain_decor")
+@derive(Copy, win.Held) priv struct Plain { node: win.Strong<host.NodeCalls>, decor: win.Strong<host.DecorCalls>, there: bool }
+priv const MADE: win.Fixed<Plain> = win.fixed("host.node.made")
+priv fn plains() -> Plain needs { host.win.All, std.Unsafe } {
+    let m = MADE.get()
+    if m.there { return m }
+    PLAIN.begin()
+    let p: host.NodeCalls = PLAIN.face()
+    host.NodeCalls_on.setFrame(p, { _, n, r, animate => host.win.core.node.set_frame(n, r, animate) })
+    host.NodeCalls_on.setPaint(p, { _, n, to => host.win.core.node.set_paint(n, to) })
+    host.NodeCalls_on.setText(p, { _, _, _ => () })
+    host.NodeCalls_on.setValue(p, { _, _, _, _ => () })
+    host.NodeCalls_on.setContent(p, { _, _, move _s => () })
+    host.NodeCalls_on.args(p, { _, _, move _r => () })
+    host.NodeCalls_on.inside(p, { _, n => n })
+    host.NodeCalls_on.gone(p, { _, _ => () })
+    host.NodeCalls_on.leaves(p, { _, n => !n.parent().empty() && host.win.core.hooks.ask_leaves(n) })
+    host.NodeCalls_on.draw(p, { _, _, _ => () })
+    host.NodeCalls_on.reach(p, { _, _ => 2.0 })
+    host.NodeCalls_on.hits(p, { _, n, move at => host.win.core.node.hits(n, at) })
+    host.NodeCalls_on.covers(p, { _, _, move _p => false })
+    host.NodeCalls_on.focusable(p, { _, _ => false })
+    host.NodeCalls_on.focuses(p, { _, _, move _p => true })
+    host.NodeCalls_on.types(p, { _, _ => false })
+    host.NodeCalls_on.focus(p, { _, _, _, _ => () })
+    host.NodeCalls_on.key(p, { _, _, _ => false })
+    host.NodeCalls_on.message(p, { _, _, _, _, _, mut _r => false })
+    host.NodeCalls_on.press(p, { _, _, _ => false })
+    host.NodeCalls_on.drags(p, { _, _, move _p => 0 })
+    host.NodeCalls_on.rolls(p, { _, _ => 0 })
+    host.NodeCalls_on.pinch(p, { _, _, _, move _p, _ => false })
+    host.NodeCalls_on.cursor(p, { _, _, move _p => 0 })
+    host.NodeCalls_on.systemCursor(p, { _, _, move _p => win.HCURSOR { raw: 0 } })
+    host.NodeCalls_on.visual(p, { _, _ => win.IDCompositionVisual { raw: 0 } })
+    host.NodeCalls_on.placed(p, { _, _, _ => () })
+    PLAIN.done()
+
+    PLAIN_DECOR.begin()
+    let d: host.DecorCalls = PLAIN_DECOR.face()
+    host.DecorCalls_on.push(d, { _, _, _ => () })
+    host.DecorCalls_on.under(d, { _, _, _ => () })
+    host.DecorCalls_on.fill(d, { _, _, _ => false })
+    host.DecorCalls_on.filled(d, { _, _, _ => () })
+    host.DecorCalls_on.over(d, { _, _, _ => () })
+    host.DecorCalls_on.edge(d, { _, _, _ => false })
+    host.DecorCalls_on.pop(d, { _, _, _ => () })
+    host.DecorCalls_on.reaches(d, { _, _, move _p => true })
+    host.DecorCalls_on.reach(d, { _, _ => 0.0 })
+    host.DecorCalls_on.reads(d, { _, _ => -1.0 })
+    host.DecorCalls_on.tops(d, { _, _, _ => false })
+    host.DecorCalls_on.gone(d, { _, _ => () })
+    PLAIN_DECOR.done()
+
+    let (node, decor): (win.Own<host.NodeCalls>, win.Own<host.DecorCalls>) = (PLAIN.make(), PLAIN_DECOR.make())
+    let all = Plain { node: win.strong(node.it()), decor: win.strong(decor.it()), there: true }
+    MADE.set(all) // which counts them: only then may they be released
+    node.release()
+    decor.release()
+    all
+}
+/// What every node does by itself, for `win.like` and for a method that does it as well: `host.plain().setPaint(n, p)`.
+pub fn plain() -> host.NodeCalls needs { host.win.All, std.Unsafe } { plains().node.get() }
+/// The same for a decoration, which adds nothing.
+pub fn plain_decor() -> host.DecorCalls needs { host.win.All, std.Unsafe } { plains().decor.get() }
+
+/// What this node does, whoever made it: `host.its().draw(n, d)`, `host.its().inside(n)`.
+pub fn its() -> Its { Its {} }
+@derive(Copy) pub struct Its {}
+@inline pub fn Its.setFrame(_: Its, n: host.Node, r: host.Rect, animate: bool) needs { host.win.All, std.Unsafe } { n.calls().setFrame(n, r, animate) }
+@inline pub fn Its.setPaint(_: Its, n: host.Node, p: host.Paint) needs { host.win.All, std.Unsafe } { n.calls().setPaint(n, p) }
+@inline pub fn Its.setText(_: Its, n: host.Node, t: host.Text) needs { host.win.All, std.Unsafe } { n.calls().setText(n, t) }
+@inline pub fn Its.setValue(_: Its, n: host.Node, value: u32, disabled: bool) needs { host.win.All, std.Unsafe } { n.calls().setValue(n, value, disabled) }
+@inline pub fn Its.setContent(_: Its, n: host.Node, size: host.Size) needs { host.win.All, std.Unsafe } { n.calls().setContent(n, size) }
+@inline pub fn Its.args(_: Its, n: host.Node, r: host.Reader) needs { host.win.All, std.Unsafe } { n.calls().args(n, r) }
+@inline pub fn Its.inside(_: Its, n: host.Node) -> host.Node needs { host.win.All, std.Unsafe } { n.calls().inside(n) }
+@inline pub fn Its.gone(_: Its, n: host.Node) needs { host.win.All, std.Unsafe } { n.calls().gone(n) }
+@inline pub fn Its.leaves(_: Its, n: host.Node) -> bool needs { host.win.All, std.Unsafe } { n.calls().leaves(n) }
+@inline pub fn Its.draw(_: Its, n: host.Node, d: host.Draw) needs { host.win.All, std.Unsafe } { n.calls().draw(n, d) }
+@inline pub fn Its.reach(_: Its, n: host.Node) -> f32 needs { host.win.All, std.Unsafe } { n.calls().reach(n) }
+@inline pub fn Its.hits(_: Its, n: host.Node, p: host.Point) -> bool needs { host.win.All, std.Unsafe } { n.calls().hits(n, p) }
+@inline pub fn Its.covers(_: Its, n: host.Node, p: host.Point) -> bool needs { host.win.All, std.Unsafe } { n.calls().covers(n, p) }
+@inline pub fn Its.focusable(_: Its, n: host.Node) -> bool needs { host.win.All, std.Unsafe } { n.calls().focusable(n) }
+@inline pub fn Its.focuses(_: Its, n: host.Node, p: host.Point) -> bool needs { host.win.All, std.Unsafe } { n.calls().focuses(n, p) }
+@inline pub fn Its.types(_: Its, n: host.Node) -> bool needs { host.win.All, std.Unsafe } { n.calls().types(n) }
+@inline pub fn Its.focus(_: Its, n: host.Node, on: bool, how: u32) needs { host.win.All, std.Unsafe } { n.calls().focus(n, on, how) }
+@inline pub fn Its.key(_: Its, n: host.Node, k: host.Key) -> bool needs { host.win.All, std.Unsafe } { n.calls().key(n, k) }
+@inline pub fn Its.message(_: Its, n: host.Node, message: u32, w: u64, l: i64, mut result: i64) -> bool needs { host.win.All, std.Unsafe } { n.calls().message(n, message, w, l, mut result) }
+@inline pub fn Its.press(_: Its, n: host.Node, p: host.Press) -> bool needs { host.win.All, std.Unsafe } { n.calls().press(n, p) }
+@inline pub fn Its.drags(_: Its, n: host.Node, p: host.Point) -> u32 needs { host.win.All, std.Unsafe } { n.calls().drags(n, p) }
+@inline pub fn Its.rolls(_: Its, n: host.Node) -> u32 needs { host.win.All, std.Unsafe } { n.calls().rolls(n) }
+@inline pub fn Its.pinch(_: Its, n: host.Node, phase: u32, between: host.Point, wider: f32) -> bool needs { host.win.All, std.Unsafe } { n.calls().pinch(n, phase, between, wider) }
+@inline pub fn Its.cursor(_: Its, n: host.Node, p: host.Point) -> u32 needs { host.win.All, std.Unsafe } { n.calls().cursor(n, p) }
+@inline pub fn Its.systemCursor(_: Its, n: host.Node, p: host.Point) -> win.HCURSOR needs { host.win.All, std.Unsafe } { n.calls().systemCursor(n, p) }
+@inline pub fn Its.visual(_: Its, n: host.Node) -> win.IDCompositionVisual needs { host.win.All, std.Unsafe } { n.calls().visual(n) }
+@inline pub fn Its.placed(_: Its, n: host.Node, p: host.Placement) needs { host.win.All, std.Unsafe } { n.calls().placed(n, p) }
+// ---- What a part keeps on a node
+
+/// `const LOOK: host.Side<Look> = host.side("host.win.draw.looks")`: a state on any node, by name. It goes with the node.
+@derive(Copy) pub struct Side<T> { priv key: u64 }
+pub fn side<T>(name: str) -> Side<T> { Side { key: win.key(name) } }
+/// What is kept on a node under this number, a state's box or a decoration's object; none when nothing is.
+priv fn kept_on(n: host.Node, key: u64) -> win.IUnknown needs { host.win.All, std.Unsafe } {
+    let all: win.List<Part> = n.is(NODE_KEPT)
+    for i in 0..all.len() { let p = all.get(i); if p.key == key { return p.what.get() } }
+    win.IUnknown { raw: 0 }
+}
+/// Puts it there in place of what was, or takes that away. What was there goes last: what it holds may ask for the node.
+priv fn keep_on(n: host.Node, key: u64, what: win.IUnknown, decor: bool) needs { host.win.All, std.Unsafe } {
+    let all: win.List<Part> = n.is(NODE_KEPT)
+    for i in 0..all.len() {
+        let was = all.get(i)
+        if was.key != key { continue }
+        let old = was.what.get()
+        win.held(old.raw)
+        not_drawn(n, key)
+        if what.raw != 0 { all.set(i, Part { key, what: win.strong(what), decor }) } else { all.remove(i) }
+        win.let_loose(old.raw)
+        return
+    }
+    if what.raw != 0 { insert_into(n.raw + NODE_KEPT, all.len(), Part { key, what: win.strong(what), decor }) }
+}
+/// Which of those that take part in drawing it that is, NOWHERE when it does not.
+priv fn drawn_at(n: host.Node, key: u64) -> u64 needs { host.win.All, std.Unsafe } {
+    let all: win.List<u64> = n.is(NODE_DECORS)
+    for i in 0..all.len() { if all.get(i) == key { return i } }
+    NOWHERE
+}
+priv fn not_drawn(n: host.Node, key: u64) needs { host.win.All, std.Unsafe } {
+    let at = drawn_at(n, key)
+    if at != NOWHERE { let all: win.List<u64> = n.is(NODE_DECORS); all.remove(at) }
+    n.redraw()
+}
+
+/// None when the node has no such state.
+pub fn Side.find<T: std.Copy>(s: Side<T>, n: host.Node) -> Option<T> needs { host.win.All, std.Unsafe } {
+    let box = kept_on(n, s.key)
+    if box.raw == 0 { .None } else { .Some(win.unboxed<T>(box)) }
+}
+pub fn Side.on<T>(s: Side<T>, n: host.Node) -> bool needs { host.win.All, std.Unsafe } { kept_on(n, s.key).raw != 0 }
+/// Changes the state, which is made of zeros the first time. Call nothing of the host's inside.
+pub fn Side.edit<T: std.Copy + win.Held, R>(s: Side<T>, n: host.Node, f: (mut T) -> R) -> R needs { host.win.All, std.Unsafe } { win.in_box<T, R>(s.box(n), f) }
+pub fn Side.set<T: std.Copy + win.Held>(s: Side<T>, n: host.Node, move v: T) needs { host.win.All, std.Unsafe } { win.rebox<T>(s.box(n), move v) }
+priv fn Side.box<T: std.Copy + win.Held>(s: Side<T>, n: host.Node) -> win.IUnknown needs { host.win.All, std.Unsafe } {
+    let there = kept_on(n, s.key)
+    if there.raw != 0 { return there }
+    let fresh = win.boxed<T>(win.get_at<T>(0))
+    defer fresh.release()
+    keep_on(n, s.key, fresh.it(), false)
+    fresh.it()
+}
+/// It draws again, if there was one.
+pub fn Side.drop<T>(s: Side<T>, n: host.Node) needs { host.win.All, std.Unsafe } { keep_on(n, s.key, win.IUnknown { raw: 0 }, false) }
+/// It leaves for good: what the parts keep on it hears so, the `gone` of each decoration. For the core alone.
+pub fn Node.extras_gone(n: host.Node) needs { host.win.All, std.Unsafe } {
+    let i: u64 = 0
+    while true {
+        // A `gone` may bring one, but must not take another away: the one after it would not hear.
+        let all: win.List<Part> = n.is(NODE_KEPT)
+        if i >= all.len() { break }
+        let p = all.get(i)
+        i += 1
+        if !p.decor { continue }
+        let one = p.what.get().raw
+        win.held(one)
+        host.DecorCalls { raw: one }.gone(n)
+        win.let_loose(one)
+    }
+}
+/// On a view among words while a selection of the system's color is on them: what is drawn in it in the words' color, as a formula is,
+/// takes the color of the letters on the selection. The words' color and what it is on the selection; none while there is none.
+@derive(Copy, win.Held) priv struct Lit { words: host.Color, on: host.Color }
+priv const LIT: Side<Lit> = side("host.node.lit")
+pub fn Node.lit(n: host.Node) -> Option<(host.Color, host.Color)> needs { host.win.All, std.Unsafe } { match LIT.find(n) { .Some(l) => .Some((l.words, l.on)), .None => .None } }
+pub fn Node.set_lit(n: host.Node, words: host.Color, on: host.Color) needs { host.win.All, std.Unsafe } { LIT.set(n, Lit { words, on }) }
+
+/// Has it drawn with an object of a kind with `host.DecorCalls`, by the name of its kind: one there is by that name goes.
+pub fn Node.decorate<T>(n: host.Node, k: win.Kind<T>, name: str) needs { host.win.All, std.Unsafe } {
+    let calls: win.Own<host.DecorCalls> = k.make()
+    defer calls.release()
+    let key = win.key(name)
+    keep_on(n, key, win.IUnknown { raw: calls.it().raw }, true)
+    let all: win.List<u64> = n.is(NODE_DECORS)
+    insert_into(n.raw + NODE_DECORS, all.len(), key)
+    n.redraw()
+}
+/// The one of that name, to ask or change its state; none when there is none.
+pub fn Node.decor(n: host.Node, name: str) -> host.DecorCalls needs { host.win.All, std.Unsafe } { host.DecorCalls { raw: kept_on(n, win.key(name)).raw } }
+pub fn Node.undecorate(n: host.Node, name: str) needs { host.win.All, std.Unsafe } { keep_on(n, win.key(name), win.IUnknown { raw: 0 }, true) }
+/// Those that take part in drawing it, in the order they draw. The node holds them: what one of them does may take another away,
+/// so ask `decor` again before you keep one.
+pub fn Node.decors(n: host.Node) -> Vec<host.DecorCalls> needs { host.win.All, std.Unsafe } {
+    let keys: win.List<u64> = n.is(NODE_DECORS)
+    let all: Vec<host.DecorCalls> = Vec.new()
+    for i in 0..keys.len() { all.push(host.DecorCalls { raw: kept_on(n, keys.get(i)).raw }) }
+    all
+}
+/// Whether the one of that name takes part in drawing it, as it does from `decorate` on. When it comes in again it comes first,
+/// around all the others, as a picture of the whole node takes the place of all they draw.
+pub fn Node.draws_decor(n: host.Node, name: str, on: bool) needs { host.win.All, std.Unsafe } {
+    let key = win.key(name)
+    if kept_on(n, key).raw == 0 || on == (drawn_at(n, key) != NOWHERE) { return }
+    if on { insert_into(n.raw + NODE_DECORS, 0, key); n.redraw() } else { not_drawn(n, key) }
+}
+
+// ---- Drawing
+
+@inline pub fn Draw.dc(d: host.Draw) -> win.ID2D1DeviceContext needs { std.Unsafe } { win.ID2D1DeviceContext { raw: win.nth<u64>(d.raw, 0) } }
+/// For a decoration that takes what is drawn, from its `push` to its `pop`.
+@inline pub fn Draw.set_dc(d: host.Draw, dc: win.ID2D1DeviceContext) needs { std.Unsafe } { win.set_at<u64>(d.raw, dc.raw) }
+@inline pub fn Draw.window(d: host.Draw) -> host.Window needs { std.Unsafe } { host.Window { raw: win.nth<u64>(d.raw + 8, 0) } }
+/// Pixels per point.
+@inline pub fn Draw.scale(d: host.Draw) -> f32 needs { std.Unsafe } { win.nth<f32>(d.raw + 16, 0) }
+@inline pub fn Draw.opacity(d: host.Draw) -> f32 needs { std.Unsafe } { win.nth<f32>(d.raw + 20, 0) }
+@inline pub fn Draw.set_opacity(d: host.Draw, v: f32) needs { std.Unsafe } { win.set_at<f32>(d.raw + 20, v) }
+@inline pub fn Draw.at(d: host.Draw) -> win.D2D1_MATRIX_3X2_F needs { std.Unsafe } { win.nth<win.D2D1_MATRIX_3X2_F>(d.raw + 24, 0) }
+@inline pub fn Draw.picture(d: host.Draw) -> bool needs { std.Unsafe } { win.nth<bool>(d.raw + 48, 0) }
+@inline pub fn Draw.paper(d: host.Draw) -> bool needs { std.Unsafe } { win.nth<bool>(d.raw + 49, 0) }
+/// Which sheet of the window this is for: -1 for all of it, above 0 for one over a video.
+@inline pub fn Draw.sheet(d: host.Draw) -> i32 needs { std.Unsafe } { win.nth<i32>(d.raw + 52, 0) }
+
+// ---- Keys
+
+/// A key as it is handed on. `chord` is as `View.keys` writes one, with the modifiers in the order ctrl, alt, shift, win: its bytes.
+@derive(Copy) @repr(C) priv struct KeyBox { vk: u32, scan: u32, down: bool, repeat: bool, mods: u32, chord: u64, length: u64 }
+/// A key to hand on, for as long as `f` runs.
+pub fn with_key<R>(vk: u32, scan: u32, down: bool, repeat: bool, mods: u32, chord: str, f: (host.Key) -> R) -> R needs { host.win.All, std.Unsafe } {
+    let words = host.of(chord)
+    let text = win.Rt.calloc(1, words.len() + 1)
+    win.put_bytes(text, words[..])
+    let k = win.cell(KeyBox { vk, scan, down, repeat, mods, chord: text, length: words.len() })
+    let answer = f(host.Key { raw: k.at() })
+    k.release()
+    win.Rt.free(text)
+    answer
+}
+@inline pub fn Key.vk(k: host.Key) -> u32 needs { std.Unsafe } { win.nth<u32>(k.raw, 0) }
+@inline pub fn Key.scan(k: host.Key) -> u32 needs { std.Unsafe } { win.nth<u32>(k.raw + 4, 0) }
+@inline pub fn Key.down(k: host.Key) -> bool needs { std.Unsafe } { win.nth<bool>(k.raw + 8, 0) }
+@inline pub fn Key.repeat(k: host.Key) -> bool needs { std.Unsafe } { win.nth<bool>(k.raw + 9, 0) }
+/// `host.M_…`.
+@inline pub fn Key.mods(k: host.Key) -> u32 needs { std.Unsafe } { win.nth<u32>(k.raw + 12, 0) }
+/// "ctrl+shift+k", "pagedown", "f5".
+pub fn Key.chord(k: host.Key) -> str needs { win.Rt, std.Unsafe } { let b = win.nth<KeyBox>(k.raw, 0); std.text.from_utf8_lossy(win.bytes_at(b.chord, b.length)[..]) }
+/// Whether it is what a chord in the app's writing means here: `k.means("cmd+shift+n")`.
+pub fn Key.means(k: host.Key, chord: str) -> bool needs { host.win.All, std.Unsafe } { host.win.core.keys.means(k, chord) }
+
+// ---- Windows
+
+pub fn Window.empty(w: host.Window) -> bool { w.raw == 0 }
+pub fn Window.hwnd(w: host.Window) -> win.HWND needs { host.win.All, std.Unsafe } { host.win.core.window.hwnd(w) }
+pub fn Window.scale(w: host.Window) -> f32 needs { host.win.All, std.Unsafe } { host.win.core.window.scale(w) }
+pub fn Window.root(w: host.Window) -> host.Node needs { host.win.All, std.Unsafe } { host.win.core.window.root(w) }
+pub fn Window.size(w: host.Window) -> host.Size needs { host.win.All, std.Unsafe } { host.win.core.window.size(w) }
+pub fn Window.redraw(w: host.Window) needs { host.win.All, std.Unsafe } { host.win.core.window.redraw(w) }
+pub fn Window.focused(w: host.Window) -> host.Node needs { host.win.All, std.Unsafe } { host.win.core.window.focused(w) }
+/// `how` is `host.TOLD`, `CLICKED`, `NEXT` or `PREVIOUS`.
+pub fn Window.focus(w: host.Window, n: host.Node, how: u32) needs { host.win.All, std.Unsafe } { host.win.core.window.focus(w, n, how) }
+pub const TOLD: u32 = 0
+pub const CLICKED: u32 = 1
+pub const NEXT: u32 = 2
+pub const PREVIOUS: u32 = 3
+/// A point of its content on the screen in pixels, and back.
+pub fn Window.screen(w: host.Window, p: host.Point) -> win.POINT needs { host.win.All, std.Unsafe } { host.win.core.window.on_screen(w, p) }
+pub fn Window.from_screen(w: host.Window, p: win.POINT) -> host.Point needs { host.win.All, std.Unsafe } { host.win.core.window.from_screen(w, p) }
+pub fn Window.panel(w: host.Window) -> bool needs { host.win.All, std.Unsafe } { host.win.core.window.panel(w) }
+pub fn Window.owner(w: host.Window) -> host.Window needs { host.win.All, std.Unsafe } { host.win.core.window.owner(w) }
+pub fn Window.open(w: host.Window) -> bool needs { host.win.All, std.Unsafe } { host.win.core.window.open(w) }
+pub fn Window.active(w: host.Window) -> bool needs { host.win.All, std.Unsafe } { host.win.core.window.active(w) }
+/// What a press at a point of the window would be for, or none.
+pub fn Window.under(w: host.Window, p: host.Point) -> host.Node needs { host.win.All, std.Unsafe } { host.win.core.node.under(w, p) }
+pub fn window_of(h: win.HWND) -> host.Window needs { host.win.All, std.Unsafe } { host.win.core.window.win_of(h) }
+/// The window the user is in, else the first one.
+pub fn front() -> host.Window needs { host.win.All, std.Unsafe } { host.win.core.window.front() }
+/// The open windows, the first one first, and their panels.
+pub fn windows() -> Vec<host.Window> needs { host.win.All, std.Unsafe } {
+    host.win.core.window.ours()
+}
+/// The innermost node that `wanted` says yes to, of those at a point of the window. What takes a press hides what is behind it.
+/// The state is for `wanted`, which captures nothing: `host.under_where(w, p, kinds, { n, kinds => … })`.
+@inline pub fn under_where<T: std.Copy + win.Held>(w: host.Window, p: host.Point, move state: T, wanted: (host.Node, T) -> bool) -> host.Node needs { host.win.All, std.Unsafe } {
+    host.win.core.node.under_where(w, p, { n => wanted(n, state) })
+}
+
+// ---- What a method puts its answers into
+
+/// What an `axPieces` puts its answers into: the address of a `win.List<host.Piece>`, zeros at first, which holds the list once there
+/// is one. Who made the place lets go of the list with `done`, and gets what it had.
+@derive(Copy, win.Held) pub struct Piece { pub part: u32, pub node: host.Node }
+/// A part of the node (`host.NONE`), or a node in it (part 0).
+pub fn OutPieces.push(o: host.OutPieces, part: u32, n: host.Node) needs { host.win.All, std.Unsafe } {
+    insert_into(o.raw, win.nth<win.List<Piece>>(o.raw, 0).len(), Piece { part, node: n })
+}
+pub fn OutPieces.done(o: host.OutPieces) -> Vec<Piece> needs { host.win.All, std.Unsafe } {
+    let all = win.nth<win.List<Piece>>(o.raw, 0).all()
+    let_go_list<Piece>(o.raw)
+    all
+}
+/// The same of nodes.
+pub fn OutNodes.push(o: host.OutNodes, n: host.Node) needs { host.win.All, std.Unsafe } { insert_into(o.raw, win.nth<win.List<host.Node>>(o.raw, 0).len(), n) }
+pub fn OutNodes.done(o: host.OutNodes) -> Vec<host.Node> needs { host.win.All, std.Unsafe } {
+    let all = win.nth<win.List<host.Node>>(o.raw, 0).all()
+    let_go_list<host.Node>(o.raw)
+    all
+}
+/// What an `axAbout` begins with that asks a node: nothing said, no place in a list.
+pub fn says() -> host.Says { host.Says { row: -1, col: -1, rows: -1, cols: -1 } }
+/// `texts.say(host.ABOUT_NAME, "Volume")` in `axAbout`.
+pub fn About.say(a: host.About, what: u32, text: str) needs { host.win.All, std.Unsafe } { host.win.access.about.say(a, what, text) }

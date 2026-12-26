@@ -1,0 +1,307 @@
+// Adapted from other work and changed; see THIRD_PARTY.md.
+//
+/// Starting a program in a job, which ends all it started: with the last handle to it, so also when the app is killed. launch.blood
+/// says what `CreateProcessW` gets; here are the calls, and what else a job and a program need: pipes, consoles, and what runs.
+/// Everything here may be called on any thread.
+namespace host.win.term.launch_win
+
+/// A handle that has to be closed: the compiler refuses a way out that forgets it.
+pub linear struct Held { raw: win.HANDLE }
+pub fn held(h: win.HANDLE) -> Held { Held { raw: h } }
+pub fn Held.it(h: Held) -> win.HANDLE { h.raw }
+/// For one who closes it.
+pub fn Held.give(move h: Held) -> win.HANDLE { let Held { raw } = move h; raw }
+pub fn Held.close(move h: Held) needs { host.win.All, std.Unsafe } { let Held { raw } = move h; shut(raw) }
+pub fn shut(h: win.HANDLE) needs { host.win.All, std.Unsafe } { if h.raw != 0 && h != win.INVALID_HANDLE_VALUE { let _ = win.CloseHandle(h) } }
+priv fn is(h: win.HANDLE) -> win.HANDLE needs { host.win.All, std.Unsafe } fails { win.Failed } {
+    if h.raw == 0 || h == win.INVALID_HANDLE_VALUE { fail win.Failed { code: win.last() } }
+    h
+}
+
+/// How an error counts, and what Windows says about it. An `HRESULT` does too.
+pub fn said(error: u32) -> host.win.term.launch.Lost needs { host.win.All, std.Unsafe } {
+    let e = host.win.system.outcome.plain(error)
+    let room = Vec.filled(4096, 0u16)
+    let _ = win.FormatMessageW(win.FORMAT_MESSAGE_FROM_SYSTEM | win.FORMAT_MESSAGE_IGNORE_INSERTS, 0, e, 0, mut room, 4096, 0)
+    let f = host.win.system.outcome.failure(e, win.words(room[..]))
+    host.win.term.launch.Lost { why: f.outcome.code().to_u32(), words: f.words.clone() }
+}
+
+// ---- What Windows says before a start
+
+/// With the zero C wants.
+fn ended(s: [u16]) -> Vec<u16> { let to: Vec<u16> = Vec.with_capacity(s.len() + 1); for u in s { to.push(u) }; to.push(0); to }
+fn environment() -> Vec<u16> needs { host.win.All, std.Unsafe } {
+    let at = win.GetEnvironmentStringsW()
+    if at == 0 { return [] }
+    let n: u64 = 0
+    loop {
+        let one = win.Rt.wcslen(at + n * 2)
+        if one == 0 { break }
+        n += one + 1
+    }
+    let all = win.units_at(at, n)
+    let _ = win.Dll.FreeEnvironmentStringsW(at)
+    all
+}
+fn system_folder() -> Vec<u16> needs { host.win.All, std.Unsafe } {
+    let size: u32 = 260
+    loop {
+        let room = win.Rt.calloc(size.to_u64(), 2)
+        defer win.Rt.free(room)
+        let n = win.GetSystemDirectoryW(room, size)
+        if n < size { return win.units_at(room, n.to_u64()) }
+        size = n + 1
+    }
+}
+fn order(a: [u16], b: [u16]) -> Ordering needs { host.win.All, std.Unsafe } {
+    let answer = win.lent_units(a, { x => win.lent_units(b, { y => win.Dll.CompareStringOrdinal(x, a.len().to_i32(), y, b.len().to_i32(), 1) }) })
+    match answer { 1 => .Less, 3 => .Greater, _ => .Equal }
+}
+fn attributes(path: [u16]) -> u32 needs { host.win.All, std.Unsafe } { win.lent_units(path, { at => win.Dll.GetFileAttributesW(at) }) }
+/// A program from the Store is a link without content, and one all the same.
+fn is_file(path: [u16]) -> bool needs { host.win.All, std.Unsafe } {
+    let a = attributes(ended(path)[..])
+    a != win.INVALID_FILE_ATTRIBUTES && a & win.FILE_ATTRIBUTE_DIRECTORY == 0
+}
+fn is_folder(path: [u16]) -> bool needs { host.win.All, std.Unsafe } {
+    let long = host.win.system.files.long_path(host.win.term.wide.narrow(path))
+    let a = win.GetFileAttributesW(win.w(long))
+    a != win.INVALID_FILE_ATTRIBUTES && a & win.FILE_ATTRIBUTE_DIRECTORY != 0
+}
+
+// ---- A start
+
+/// A new job that ends with its last handle, which only this process has.
+pub fn new_job() -> Held needs { host.win.All, std.Unsafe } fails { win.Failed } {
+    let job = is(win.CreateJobObjectW(0, win.no_text()))?
+    let limits = win.cell(win.JOBOBJECT_EXTENDED_LIMIT_INFORMATION {
+        BasicLimitInformation: win.JOBOBJECT_BASIC_LIMIT_INFORMATION { LimitFlags: win.JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE }
+    })
+    let ok = win.SetInformationJobObject(job, win.JobObjectExtendedLimitInformation, limits.at(), win.size_JOBOBJECT_EXTENDED_LIMIT_INFORMATION)
+    let hr = win.last()
+    limits.release()
+    if ok == 0 { shut(job); fail win.Failed { code: hr } }
+    held(job)
+}
+
+/// What a process gets beyond a STARTUPINFO.
+priv linear struct Extras { at: u64 }
+fn extras(count: u32) -> Extras needs { host.win.All, std.Unsafe } fails { win.Failed } {
+    let size: u64 = 0
+    let _ = win.InitializeProcThreadAttributeList(0, count, 0, mut size)
+    let at = win.Rt.calloc(1, size)
+    if win.InitializeProcThreadAttributeList(at, count, 0, mut size) == 0 {
+        let hr = win.last()
+        win.Rt.free(at)
+        fail win.Failed { code: hr }
+    }
+    Extras { at }
+}
+/// `value` is where it is, which has to stay until the process was made; that of a console is the console itself.
+fn Extras.add(e: Extras, what: u32, value: u64, size: u64) needs { host.win.All, std.Unsafe } fails { win.Failed } {
+    if win.UpdateProcThreadAttribute(e.at, 0, what.to_u64(), value, size, 0, 0) == 0 { fail win.Failed { code: win.last() } }
+}
+fn Extras.release(move e: Extras) needs { host.win.All, std.Unsafe } {
+    let Extras { at } = move e
+    win.DeleteProcThreadAttributeList(at)
+    win.Rt.free(at)
+}
+
+/// Handles where Windows can read them, until `win.Rt.free`.
+fn listed(all: [win.HANDLE]) -> u64 needs { host.win.All, std.Unsafe } {
+    let at = win.Rt.calloc(all.len() + 1, 8)
+    for i in 0..all.len() { win.set_at<win.HANDLE>(at + i * 8, all[i].clone()) }
+    at
+}
+/// The three things a program has from the start. Null ones are the console's.
+@derive(Copy) pub struct Given {
+    pub into: win.HANDLE = win.HANDLE { raw: 0 }
+    pub out: win.HANDLE = win.HANDLE { raw: 0 }
+    pub errors: win.HANDLE = win.HANDLE { raw: 0 }
+}
+/// The process, which the caller closes, and its number.
+@derive(Copy) pub struct Started { pub process: win.HANDLE, pub id: u32 }
+
+/// Whether Ctrl+C is ignored is handed on, and who started the app may have had it so. On the main thread, before a first start.
+pub fn hear_ctrl_c() needs { host.win.All, std.Unsafe } { if win.first("host.win.term.launch_win.ctrl_c") { let _ = win.SetConsoleCtrlHandler(0, 0) } }
+
+/// Starts it in `job`, and in `console` when there is one. It runs only once it is certain to be in the job.
+pub fn start(c: host.win.term.launch.Command, job: win.HANDLE, console: win.HPCON, given: Given) -> Started
+    needs { host.win.All, std.Unsafe } fails { host.win.term.launch.Lost } {
+    let p = try {
+        host.win.term.launch.plan(c, environment()[..], system_folder()[..], { a, b => order(a, b) }, { f => is_file(f) }, { f => is_folder(f) })?
+    } catch {
+        host.win.term.launch.Refused.Error { error, what } => fail host.win.term.launch.lost(error, what[..], said(error)),
+        host.win.term.launch.Refused.Argument { file } => fail host.win.term.launch.lost_argument(file[..]),
+    }
+    try { begin(p, c.folder[..], job, console, given)? } catch {
+        win.Failed { code } => {
+            let error = host.win.system.outcome.plain(win.unsigned(code))
+            fail host.win.term.launch.lost(error, p.file[..], said(error))
+        }
+    }
+}
+fn begin(p: host.win.term.launch.Plan, folder: [u16], job: win.HANDLE, console: win.HPCON, given: Given) -> Started
+    needs { host.win.All, std.Unsafe } fails { win.Failed } {
+    let all: Vec<win.HANDLE> = []
+    for h in [given.into, given.out, given.errors] { if h.raw != 0 { all.push(h) } }
+    let jobs = win.cell(job)
+    defer jobs.release()
+    let handles = listed(all[..])
+    defer win.Rt.free(handles)
+    let more = extras(3)?
+    defer more.release()
+    more.add(win.PROC_THREAD_ATTRIBUTE_JOB_LIST, jobs.at(), 8)?
+    if console.raw != 0 { more.add(win.PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE, console.raw, 8)? }
+    // Only what it is given, whatever else the app has open that could be handed on.
+    if !all.is_empty() { more.add(win.PROC_THREAD_ATTRIBUTE_HANDLE_LIST, handles, all.len() * 8)? }
+
+    let s = win.cell(win.STARTUPINFOEXW {
+        StartupInfo: win.STARTUPINFOW {
+            cb: win.size_STARTUPINFOEXW,
+            // Said also when all are null: else it would get those of the app, which may lead into a file.
+            dwFlags: win.STARTF_USESTDHANDLES, hStdInput: given.into, hStdOutput: given.out, hStdError: given.errors
+        },
+        lpAttributeList: more.at
+    })
+    defer s.release()
+    let flags = win.EXTENDED_STARTUPINFO_PRESENT | win.CREATE_UNICODE_ENVIRONMENT | win.CREATE_SUSPENDED | (if console.raw != 0 { 0 } else { win.CREATE_NO_WINDOW })
+    let made = win.PROCESS_INFORMATION {}
+    create(ended(p.program[..])[..], ended(p.line[..])[..], !all.is_empty(), flags, p.names.block()[..], ended(folder)[..], s.at(), mut made)?
+    let thread = held(made.hThread)
+    defer thread.close()
+    let inside: i32 = 0
+    let there = (win.IsProcessInJob(made.hProcess, job, mut inside) != 0 && inside != 0) || win.AssignProcessToJobObject(job, made.hProcess) != 0
+    if there && win.ResumeThread(made.hThread) != 0xFFFF_FFFF { return Started { process: made.hProcess, id: made.dwProcessId } }
+    let hr = win.last()
+    // One that would outlive the app never runs.
+    let _ = win.TerminateProcess(made.hProcess, 1)
+    shut(made.hProcess)
+    fail win.Failed { code: hr }
+}
+
+/// All texts have their zero; a folder of nothing else is that of the app. `s` is where the STARTUPINFOEXW is.
+fn create(program: [u16], line: [u16], hands_on: bool, flags: u32, block: [u16], folder: [u16], s: u64, mut made: win.PROCESS_INFORMATION)
+    needs { host.win.All, std.Unsafe } fails { win.Failed } {
+    let (who, with, names, start) = (win.cells(program), win.cells(line), win.cells(block), win.cells(folder))
+    defer { who.release(); with.release(); names.release(); start.release() }
+    let ok = win.Dll.CreateProcessW(who.at(), with.at(), 0, 0, if hands_on { 1 } else { 0 }, flags, names.at(), if folder.len() > 1 { start.at() } else { 0 }, s, mut made)
+    if ok == 0 { fail win.Failed { code: win.last() } }
+}
+
+// ---- What runs in a job
+
+/// The processes in a job now.
+pub fn inside(job: win.HANDLE) -> Vec<u32> needs { host.win.All, std.Unsafe } {
+    let room: u64 = 64
+    loop {
+        // How many there are, how many are in the list, and then a word for each.
+        let size = 8 + room * 8
+        let list = win.Rt.calloc(1, size)
+        defer win.Rt.free(list)
+        let ok = win.QueryInformationJobObject(job, win.JobObjectBasicProcessIdList, list, size.to_u32(), 0)
+        if ok == 0 && win.Rt.GetLastError() != win.ERROR_MORE_DATA { return [] }
+        let (there, given) = (win.get_at<u32>(list).to_u64(), win.get_at<u32>(list + 4).to_u64())
+        if there > given && room < 1 << 16 { room = std.num.max(room * 2, there + 16); continue }
+        let all: Vec<u32> = []
+        for i in 0..std.num.min(given, room) { all.push(win.get_at<u32>(list + 8 + i * 8)) }
+        return all
+    }
+}
+/// Holds all threads of a job still, or lets them go on.
+pub fn hold(job: win.HANDLE, still: bool) needs { host.win.All, std.Unsafe } {
+    let all = inside(job)
+    if all.is_empty() { return }
+    let threads = held(win.CreateToolhelp32Snapshot(win.TH32CS_SNAPTHREAD, 0))
+    defer threads.close()
+    if threads.it() == win.INVALID_HANDLE_VALUE { return }
+    let t = win.cell(win.THREADENTRY32 { dwSize: win.size_THREADENTRY32 })
+    defer t.release()
+    let more = win.Thread32First(threads.it(), t.at())
+    while more != 0 {
+        let one = t.get()
+        if all.contains(one.th32OwnerProcessID) {
+            let thread = win.OpenThread(win.THREAD_SUSPEND_RESUME, 0, one.th32ThreadID)
+            if thread.raw != 0 {
+                let _ = if still { win.SuspendThread(thread) } else { win.ResumeThread(thread) }
+                shut(thread)
+            }
+        }
+        more = win.Thread32Next(threads.it(), t.at())
+    }
+}
+@derive(Copy, win.Held) struct Whose { all: win.List<u32> }
+/// Asks the windows of a job to close.
+pub fn close_windows(job: win.HANDLE) needs { host.win.All, std.Unsafe } {
+    let all: win.List<u32> = win.List.new()
+    for one in inside(job) { all.push(one) }
+    if all.len() == 0 { return }
+    let whose = win.boxed(Whose { all })
+    defer whose.release()
+    let _ = win.EnumWindows(win.Code.WNDENUMPROC({ w, at => asked_to_close(w, at) }), whose.it().raw.to_i64())
+}
+fn asked_to_close(w: win.HWND, at: i64) -> i32 needs { host.win.All, std.Unsafe } {
+    let id = win.cell(0u32)
+    defer id.release()
+    let _ = win.GetWindowThreadProcessId(w, id.at())
+    let whose = id.get()
+    if win.IsWindowVisible(w) != 0 && win.unboxed<Whose>(win.IUnknown { raw: at.to_u64() }).all.find({ one => one == whose }).is_some() {
+        let _ = win.PostMessageW(w, win.WM_CLOSE, 0, 0)
+    }
+    1
+}
+
+// ---- Pipes and consoles
+
+/// Two ends of a pipe: ours, for overlapped reading or writing, and the program's.
+pub linear struct Pipe { ours: Held, theirs: Held }
+pub fn Pipe.ends(move p: Pipe) -> (Held, Held) { let Pipe { ours, theirs } = move p; (ours, theirs) }
+
+/// Random, for a name nothing else has.
+fn unique() -> str needs { host.win.All, std.Unsafe } {
+    let random = Vec.filled(16, 0u8)
+    let _ = win.BCryptGenRandom(0, mut random, 16, win.BCRYPT_USE_SYSTEM_PREFERRED_RNG)
+    let s = std.bytes.Bytes.with_capacity(32)
+    for b in random { for half in [b >> 4, b & 15] { s.push_byte("0123456789abcdef".byte(half.to_u64())) } }
+    std.text.from_utf8_lossy(s)
+}
+/// `reads` when we read. `given`: a program can get its end handed on.
+pub fn pipe(reads: bool, given: bool) -> Pipe needs { host.win.All, std.Unsafe } fails { win.Failed } {
+    // Those without a name know no overlapped reading and writing.
+    let name = win.w("\\\\.\\pipe\\vein.${win.GetCurrentProcessId()}.${unique()}")
+    let size: u32 = 1 << 16
+    let way = if reads { win.PIPE_ACCESS_INBOUND } else { win.PIPE_ACCESS_OUTBOUND }
+    let ours = is(win.CreateNamedPipeW(name, way | win.FILE_FLAG_OVERLAPPED | win.FILE_FLAG_FIRST_PIPE_INSTANCE,
+        win.PIPE_TYPE_BYTE | win.PIPE_READMODE_BYTE | win.PIPE_WAIT | win.PIPE_REJECT_REMOTE_CLIENTS, 1, size, size, 0, 0))?
+    let how = if reads { win.GENERIC_WRITE | win.FILE_READ_ATTRIBUTES } else { win.GENERIC_READ | win.FILE_WRITE_ATTRIBUTES }
+    let theirs = try { file(name, how, 0, given, win.SECURITY_SQOS_PRESENT | win.SECURITY_ANONYMOUS)? } catch {
+        win.Failed { code } => { shut(ours); fail win.Failed { code } }
+    }
+    Pipe { ours: held(ours), theirs }
+}
+/// What gives a program nothing to read.
+pub fn nothing() -> Held needs { host.win.All, std.Unsafe } fails { win.Failed } {
+    file(win.w("NUL"), win.GENERIC_READ, win.FILE_SHARE_READ | win.FILE_SHARE_WRITE, true, 0)?
+}
+fn file(name: win.Wide, how: u32, share: u32, given: bool, flags: u32) -> Held needs { host.win.All, std.Unsafe } fails { win.Failed } {
+    let handed = win.cell(win.SECURITY_ATTRIBUTES { nLength: win.size_SECURITY_ATTRIBUTES, bInheritHandle: if given { 1 } else { 0 } })
+    defer handed.release()
+    held(is(win.CreateFileW(name, how, share, handed.at(), win.OPEN_EXISTING, flags, win.HANDLE { raw: 0 }))?)
+}
+
+/// A console of ours, what is written to it, and what it shows. The caller closes all three.
+@derive(Copy) pub struct Console { pub console: win.HPCON, pub typed: win.HANDLE, pub shown: win.HANDLE }
+pub fn console(size: host.win.term.process_run.Size) -> Console needs { host.win.All, std.Unsafe } fails { win.Failed } {
+    let Pipe { ours: typed, theirs: reads } = pipe(false, false)?
+    defer reads.close()
+    let Pipe { ours: shown, theirs: writes } = try { pipe(true, false)? } catch { win.Failed { code } => { typed.close(); fail win.Failed { code } } }
+    defer writes.close()
+    let made = win.HPCON { raw: 0 }
+    let hr = win.CreatePseudoConsole(win.COORD { X: size.cols, Y: size.rows }, reads.it(), writes.it(), 0, mut made)
+    if hr < 0 { typed.close(); shown.close(); fail win.Failed { code: hr } }
+    Console { console: made, typed: typed.give(), shown: shown.give() }
+}
+/// Closes a console on another thread, for that may wait until its last output was read.
+pub fn close_later(c: win.HPCON) needs { host.win.All, std.Unsafe } { if c.raw != 0 { host.work(c.raw, { c => closed(win.HPCON { raw: c }) }) } }
+fn closed(c: win.HPCON) needs { host.win.All, std.Unsafe } { win.ClosePseudoConsole(c) }

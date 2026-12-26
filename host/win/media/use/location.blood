@@ -1,0 +1,233 @@
+/// Where the computer is, with Windows' location service: mobile's `locate`, `follow_location` and `allow.location*`.
+namespace host.win.media.use.location
+
+/// The meters to ask for, for mobile's accuracy; none for the best there is.
+pub fn meters_of(accuracy: u32) -> Option<u32> {
+    match accuracy { 0 => .None, 1 => .Some(10), 2 => .Some(100), _ => .Some(1000) }
+}
+
+/// A number Windows may not have, as mobile reads it: -1 for none.
+pub fn known(n: Option<f64>) -> f32 { if n is .Some(v) && !v.is_nan() { v.to_f32() } else { -1.0 } }
+
+/// The height and how sure it is. Without a reference for it, 0 is all that comes.
+pub fn height(meters: f64, referred: bool, unsure: Option<f64>) -> (f32, f32) {
+    if referred && unsure.is_some() { (meters.to_f32(), known(unsure)) } else { (-1.0, -1.0) }
+}
+
+/// Milliseconds since 1970, of the tenths of a microsecond since 1601 that Windows counts.
+pub fn since_1970(ticks: i64) -> f64 { ticks.to_f64() / 10000.0 - 11644473600000.0 }
+
+/// What a place that did not come is answered with.
+pub fn outcome(error: u32) -> i32 {
+    match error { ACCESS_DENIED => host.win.media.media.DENIED, WAIT_TIMEOUT | TIMEOUT => host.win.media.media.TIMED_OUT, _ => host.win.media.media.FAILED }
+}
+const ACCESS_DENIED: u32 = 0x8007_0005
+const WAIT_TIMEOUT: u32 = 0x8007_0102
+const TIMEOUT: u32 = 0x8007_05B4
+
+// ---- One place, or each new one
+
+const REFUSED: str = "location is not allowed"
+
+/// What waits for the user's word: an answer to `allow.*`, one place, or a listener by its number.
+@derive(Copy, Eq) enum Wish { Word, Place, Follow }
+@derive(Copy, win.Held) struct Ask { wish: Wish, request: u32, accuracy: u32, meters: f32, number: u64 }
+@derive(Copy, win.Held) struct Answered { ask: Ask, is: u32 }
+
+fn allowed_now() -> u32 needs { host.win.All, std.Unsafe } { host.win.media.media.privacy("location") }
+/// Has Windows ask the user when it does so for programs, and goes on on the main thread.
+fn ask_user(a: Ask) needs { host.win.All, std.Unsafe } { asks(a) catch { win.Failed { .. } => { go_on(Answered { ask: a, is: allowed_now() }) } } }
+fn asks(a: Ask) needs { host.win.All, std.Unsafe } fails { win.Failed } {
+    let all: win.Own<win.IGeolocatorStatics> = win.factory(win.RuntimeClass_Windows_Devices_Geolocation_Geolocator)?
+    defer all.release()
+    let op = win.none<win.IAsyncOperation_GeolocationAccessStatus>()
+    defer op.release()
+    win.check(all.it().RequestAccessAsync(mut op))?
+    let then = win.IAsyncOperationCompletedHandler_GeolocationAccessStatus.of(a, { a, op, status => host.later(Answered { ask: a, is: word(op, status) }, { a => go_on(a) }) })
+    defer then.release()
+    win.check(op.it().put_Completed(then.it()))?
+}
+fn word(op: win.IAsyncOperation_GeolocationAccessStatus, status: u32) -> u32 needs { host.win.All, std.Unsafe } {
+    let is = win.GeolocationAccessStatus_Unspecified
+    if status != win.AsyncStatus_Completed || op.GetResults(mut is) < 0 { return host.win.media.media.ALLOW_DENIED }
+    if is == win.GeolocationAccessStatus_Allowed { host.win.media.media.ALLOW_GRANTED }
+    else if is == win.GeolocationAccessStatus_Denied { host.win.media.media.ALLOW_DENIED }
+    else { allowed_now() }
+}
+fn go_on(a: Answered) needs { host.win.All, std.Unsafe } {
+    let (ask, may) = (a.ask, host.win.media.media.may(a.is))
+    match ask.wish {
+        .Word => host.win.media.media.allowed(ask.request, a.is)
+        .Place => {
+            if !may { host.reply(ask.request, host.win.media.media.DENIED, host.of(REFUSED)); return }
+            read(ask) catch { win.Failed { code } => { host.reply(ask.request, host.win.media.media.FAILED, host.of(words(code))) } }
+        }
+        .Follow => {
+            if !FOLLOWS.get().has(ask.number) { return }
+            if !may { fail_later(ask.number, REFUSED); return }
+            follow(ask) catch { win.Failed { code } => { fail_later(ask.number, words(code)) } }
+        }
+    }
+}
+/// Right after the call that failed, on its thread.
+fn words(code: i32) -> str needs { host.win.All, std.Unsafe } { let all = win.reason(code); if all.is_empty() { host.win.media.media.said(code) } else { all } }
+
+fn locator(accuracy: u32) -> win.Own<win.IGeolocator> needs { host.win.All, std.Unsafe } fails { win.Failed } {
+    let from: win.Own<win.IGeolocator> = win.activated(win.RuntimeClass_Windows_Devices_Geolocation_Geolocator)?
+    errdefer from.release()
+    let .Some(meters) = meters_of(accuracy) else { win.check(from.it().put_DesiredAccuracy(win.PositionAccuracy_High))?; return from }
+    let all: win.Own<win.IPropertyValueStatics> = win.factory(win.RuntimeClass_Windows_Foundation_PropertyValue)?
+    defer all.release()
+    let box = win.none<win.IInspectable>()
+    defer box.release()
+    win.check(all.it().CreateUInt32(meters, mut box))?
+    let (number, exact): (win.Own<win.IReference_UINT32>, win.Own<win.IGeolocatorWithScalarAccuracy>) = (win.query(box.it()), win.query(from.it()))
+    defer number.release()
+    defer exact.release()
+    win.check(exact.it().put_DesiredAccuracyInMeters(number.it()))?
+    from
+}
+
+/// The locator is there until it has answered.
+@derive(Copy, win.Held) struct Reading { request: u32, from: win.Strong<win.IGeolocator> }
+/// A place of the last minute will do; the search for another one ends after half a minute.
+fn read(a: Ask) needs { host.win.All, std.Unsafe } fails { win.Failed } {
+    let from = locator(a.accuracy)?
+    defer from.release()
+    let op = win.none<win.IAsyncOperation_Geoposition>()
+    defer op.release()
+    win.check(from.it().GetGeopositionAsyncWithAgeAndTimeout(win.TimeSpan { Duration: 60 * SECOND }, win.TimeSpan { Duration: 30 * SECOND }, mut op))?
+    let then = win.IAsyncOperationCompletedHandler_Geoposition.of(Reading { request: a.request, from: win.strong(from.it()) }, { r, op, status => came(r.request, op, status) })
+    defer then.release()
+    win.check(op.it().put_Completed(then.it()))?
+}
+const SECOND: i64 = 10000000
+/// On a thread of WinRT's.
+fn came(request: u32, op: win.IAsyncOperation_Geoposition, status: u32) needs { host.win.All, std.Unsafe } {
+    if status == win.AsyncStatus_Canceled { host.win.media.media.answer(request, host.win.media.media.CANCELLED, []); return }
+    let body = read_place(op) catch { win.Failed { code } => { host.win.media.media.answer_text(request, outcome(win.unsigned(code)), words(code)); return } }
+    host.win.media.media.answer(request, host.win.media.media.DONE, body[..])
+}
+fn read_place(op: win.IAsyncOperation_Geoposition) -> Vec<u8> needs { host.win.All, std.Unsafe } fails { win.Failed } {
+    let at = win.none<win.IGeoposition>()
+    defer at.release()
+    win.check(op.GetResults(mut at))?
+    body_of(at.it())?
+}
+
+/// A place as the app gets it.
+fn body_of(p: win.IGeoposition) -> Vec<u8> needs { host.win.All, std.Unsafe } fails { win.Failed } {
+    let c = win.none<win.IGeocoordinate>()
+    defer c.release()
+    win.check(p.get_Coordinate(mut c))?
+    let has: win.Own<win.IGeocoordinateWithPoint> = win.query(c.it())
+    defer has.release()
+    let point = win.none<win.IGeopoint>()
+    defer point.release()
+    win.check(has.it().get_Point(mut point))?
+    let shape: win.Own<win.IGeoshape> = win.query(point.it())
+    defer shape.release()
+    let (at, by, unsure, time) = (win.BasicGeoposition {}, win.AltitudeReferenceSystem_Unspecified, 0.0f64, win.DateTime {})
+    win.check(point.it().get_Position(mut at))?
+    win.check(shape.it().get_AltitudeReferenceSystem(mut by))?
+    win.check(c.it().get_Accuracy(mut unsure))?
+    win.check(c.it().get_Timestamp(mut time))?
+    let (high, way, speed) = (win.none<win.IReference_double>(), win.none<win.IReference_double>(), win.none<win.IReference_double>())
+    defer high.release()
+    defer way.release()
+    defer speed.release()
+    win.check(c.it().get_AltitudeAccuracy(mut high))?
+    win.check(c.it().get_Heading(mut way))?
+    win.check(c.it().get_Speed(mut speed))?
+    let up = height(at.Altitude, by != win.AltitudeReferenceSystem_Unspecified, number(high.it()))
+    let b = host.bytes()
+    b.f64(at.Latitude); b.f64(at.Longitude); b.f32(unsure.to_f32())
+    b.f32(up.0); b.f32(up.1); b.f32(known(number(way.it()))); b.f32(known(number(speed.it())))
+    b.f64(since_1970(time.UniversalTime))
+    b.all.into_vec()
+}
+fn number(r: win.IReference_double) -> Option<f64> needs { host.win.All, std.Unsafe } { let v = 0.0f64; if r.raw == 0 || r.get_Value(mut v) < 0 { .None } else { .Some(v) } }
+
+/// One listener. `failed`: it was told so, and is not again until there is a place.
+@derive(Copy, win.Held) struct Follow { slot: u32, from: win.Strong<win.IGeolocator>, moved: win.EventRegistrationToken, changed: win.EventRegistrationToken, failed: bool }
+/// Those that listen, by numbers that nobody has twice: what Windows tells of one that is gone finds nothing. For the main thread.
+const FOLLOWS: win.Fixed<win.Table<Follow>> = win.fixed("host.win.media.use.location.follows")
+const LAST: win.Fixed<u64> = win.fixed("host.win.media.use.location.last")
+
+fn listen(slot: u32, args: host.Reader) -> u64 needs { host.win.All, std.Unsafe } {
+    let r = args
+    let (accuracy, meters) = (r.u32(), r.f32())
+    let number = LAST.edit({ mut n => n += 1; n })
+    let none = win.EventRegistrationToken {}
+    FOLLOWS.edit({ mut all => all.set(number, Follow { slot, from: win.strong(win.IGeolocator { raw: 0 }), moved: none, changed: none, failed: false }) })
+    ask_user(Ask { wish: .Follow, request: 0, accuracy, meters, number })
+    number
+}
+fn follow(a: Ask) needs { host.win.All, std.Unsafe } fails { win.Failed } {
+    let from = locator(a.accuracy)?
+    defer from.release()
+    // One of the two has to be said, or Windows tells of nothing.
+    win.check(if a.meters > 0.0 { from.it().put_MovementThreshold(a.meters.to_f64()) } else { from.it().put_ReportInterval(1000) })?
+    let it = win.strong(from.it())
+    FOLLOWS.edit({ mut all => all.edit(a.number, { mut f => f.from = it }) })
+    let turns = win.ITypedEventHandler_Geolocator_StatusChangedEventArgs.of(a.number, { number, _, e => turned(number, e) })
+    defer turns.release()
+    let token = win.EventRegistrationToken {}
+    win.check(from.it().add_StatusChanged(turns.it(), mut token))?
+    FOLLOWS.edit({ mut all => all.edit(a.number, { mut f => f.changed = token }) })
+    let moves = win.ITypedEventHandler_Geolocator_PositionChangedEventArgs.of(a.number, { number, _, e => moved(number, e) })
+    defer moves.release()
+    win.check(from.it().add_PositionChanged(moves.it(), mut token))?
+    FOLLOWS.edit({ mut all => all.edit(a.number, { mut f => f.moved = token }) })
+}
+fn drop(number: u64) needs { host.win.All, std.Unsafe } {
+    let .Some(f) = FOLLOWS.get().get(number) else { return }
+    let from = win.own(f.from.get())
+    defer from.release()
+    FOLLOWS.get().remove(number)
+    if from.empty() { return }
+    if f.moved.value != 0 { let _ = from.it().remove_PositionChanged(f.moved) }
+    if f.changed.value != 0 { let _ = from.it().remove_StatusChanged(f.changed) }
+}
+
+// What Windows tells, on its threads
+fn turned(number: u64, e: win.IStatusChangedEventArgs) needs { host.win.All, std.Unsafe } {
+    let is = win.PositionStatus_Ready
+    if e.get_Status(mut is) < 0 { return }
+    if is == win.PositionStatus_Disabled { fail_later(number, REFUSED) }
+    else if is == win.PositionStatus_NotAvailable { fail_later(number, "this computer cannot tell where it is") }
+}
+fn moved(number: u64, e: win.IPositionChangedEventArgs) needs { host.win.All, std.Unsafe } {
+    let body = moved_to(e) catch { win.Failed { .. } => { return } }
+    host.later(News { number, fails: false, body: win.kept_bytes(body[..]) }, { n => told(n) })
+}
+fn moved_to(e: win.IPositionChangedEventArgs) -> Vec<u8> needs { host.win.All, std.Unsafe } fails { win.Failed } {
+    let at = win.none<win.IGeoposition>()
+    defer at.release()
+    win.check(e.get_Position(mut at))?
+    body_of(at.it())?
+}
+
+@derive(Copy, win.Held) struct News { number: u64, fails: bool, body: win.Text }
+fn fail_later(number: u64, why: str) needs { host.win.All, std.Unsafe } { host.later(News { number, fails: true, body: win.kept(why) }, { n => told(n) }) }
+fn told(n: News) needs { host.win.All, std.Unsafe } {
+    let .Some(f) = FOLLOWS.get().get(n.number) else { return }
+    if n.fails && f.failed { return }
+    FOLLOWS.edit({ mut all => all.edit(n.number, { mut f => f.failed = n.fails }) })
+    host.emit(f.slot, if n.fails { host.win.media.media.ON_LOCATE_FAIL } else { host.win.media.media.ON_LOCATED }, 0.0, n.body.bytes()[..])
+}
+
+/// Only Windows knows what it would ask; what it has written down may say "granted" before that.
+fn allow(request: u32, args: host.Reader) needs { host.win.All, std.Unsafe } {
+    let (r, is) = (args, allowed_now())
+    if r.flag() && host.win.media.media.may(is) { ask_user(Ask { wish: .Word, request, accuracy: 0, meters: 0.0, number: 0 }) }
+    else { host.win.media.media.allowed(request, is) }
+}
+fn locate(request: u32, args: host.Reader) needs { host.win.All, std.Unsafe } { let r = args; ask_user(Ask { wish: .Place, request, accuracy: r.u32(), meters: 0.0, number: 0 }) }
+
+pub fn load() needs { host.win.All, std.Unsafe } {
+    host.on_call("allow.location", { request, move args => allow(request, args) })
+    host.on_call("allow.location_always", { request, move args => allow(request, args) })
+    host.on_call("mobile.locate", { request, move args => locate(request, args) })
+    host.on_source("mobile.location", { slot, move args => listen(slot, args) }, { number => drop(number) })
+}

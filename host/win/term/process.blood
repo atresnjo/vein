@@ -1,0 +1,151 @@
+// Adapted from other work and changed; see THIRD_PARTY.md.
+//
+/// Programs that run beside the app, for `system.spawn` (system/process.blood): what the main thread knows of them, and what it
+/// asks their threads to do. Each has a job of its own (launch.blood) and a thread of its own, which does all that `Run`
+/// says (process_run.blood).
+namespace host.win.term.process
+
+const MOST: u64 = 32
+/// Signals Windows does not have.
+const USER1: u32 = 30
+const USER2: u32 = 31
+
+struct Program {
+    id: u64
+    slot: u32
+    name: str
+    same: Vec<u8>       // all of its arguments but the size of its terminal
+    counts: bool        // among those that run
+    gone: bool = false  // nobody listens any more
+    over: bool = false  // its thread is done
+}
+/// All programs. Each has a number of its own, never used again, by which the host finds the orders of its thread.
+pub struct Programs {
+    all: Vec<Program> = []
+    /// By slot those that are stopped, or only of another size; and by name the one that was started last.
+    parked: Map<u32, u64> = Map.new()
+    named: Map<str, u64> = Map.new()
+    running: u64 = 0
+    last: u64 = 0
+    told: bool = false
+}
+const PROGRAMS_KEY: std.hot.BoxKey<Programs> = std.hot.box_key<Programs>()
+impl host.win.code.kept.Content for Programs { fn key() -> std.hot.BoxKey<Programs> { PROGRAMS_KEY } }
+
+/// What the start of a source comes to. `.Again`: the program goes on, and gets `Order.Resize`. `.New`: `before` gets
+/// `Order.End(CANCELLED)` when there is one, and a thread starts for the new one; if none does, the app hears `ON_LOST` with
+/// `say_lost`, and `Programs.over` is due. What stops the source calls `Programs.stopped` in both cases.
+pub enum Begin {
+    Again { id: u64, size: host.win.term.process_run.Size }
+    New { id: u64, before: Option<u64>, how: host.win.term.process_run.How }
+}
+
+fn Programs.find(all: Programs, id: u64) -> Option<u64> { all.all.find_index { p => p.id == id } }
+/// The slot that hears of a program; none when nobody listens any more.
+pub fn Programs.slot(all: Programs, id: u64) -> Option<u32> {
+    let .Some(i) = all.find(id) else { return .None }
+    if all.all[i].gone { .None } else { .Some(all.all[i].slot) }
+}
+
+/// The source "program" starts at a slot. `home` is the folder of the user, asked for when no other is named.
+///
+/// Bytes: columns and rows of its terminal; then whether it has one, its name, the command, its arguments, folder and
+/// environment, whether it comes in lines and can be written to, its time, and the number it runs for.
+pub fn Programs.start(mut all: Programs, slot: u32, bytes: [u8], home: () -> Vec<u16>) -> Begin {
+    let r = host.win.term.bytes.reader(bytes)
+    let (cols, rows) = (side(r.u32()), side(r.u32()))
+    let size = host.win.term.process_run.Size { cols, rows }
+    let same = bytes[std.num.min(r.at, bytes.len())..]
+    let before: Option<u64> = .None
+    if all.parked.remove(slot) is .Some(id) {
+        if all.find(id) is .Some(i) {
+            if std.bytes.eq(all.all[i].same, same) { return .Again { id, size } }
+            if all.leave(i) { before = .Some(id) }
+        }
+    }
+    let terminal = r.flag()
+    let name = r.str()
+    let command = r.str()
+    let args = list(mut r)
+    let folder = host.win.term.launch.straight(host.win.term.wide.of(r.str()))
+    if folder.is_empty() { folder = home() }
+    let names = pairs(mut r)
+    let (lines, takes) = (r.flag(), r.flag())
+    let timeout = r.u32()
+    let full = all.running >= MOST
+    if !full { all.running += 1 }
+    all.last += 1
+    let id = all.last
+    all.named.insert(name.clone(), id)
+    all.all.push(Program { id, slot, name, same: same.to_vec(), counts: !full })
+    let what = host.win.term.launch.Command { name: command, args, folder, names, terminal }
+    .New { id, before, how: host.win.term.process_run.How { command: what, size, lines, takes, full, timeout } }
+}
+fn side(n: u32) -> i16 { std.num.clamp(n, 1, 32767).to_i16() }
+fn list(mut r: host.win.term.bytes.Reader) -> Vec<str> {
+    let to: Vec<str> = []
+    let n = r.u32()
+    while n > 0 && r.more() { to.push(r.str()); n -= 1 }
+    to
+}
+fn pairs(mut r: host.win.term.bytes.Reader) -> Vec<(str, str)> {
+    let to: Vec<(str, str)> = []
+    let n = r.u32()
+    while n > 0 && r.more() { let name = r.str(); to.push((name, r.str())); n -= 1 }
+    to
+}
+
+/// Its source stopped. That may be only for another size, so it goes on until the batch is in: then `Programs.left` is due.
+pub fn Programs.stopped(mut all: Programs, id: u64) { if all.find(id) is .Some(i) { all.parked.insert(all.all[i].slot, id) } }
+/// After the batch: true when it was not started again, and gets `Order.End(CANCELLED)`.
+pub fn Programs.left(mut all: Programs, id: u64) -> bool {
+    let .Some(i) = all.find(id) else { return false }
+    let slot = all.all[i].slot
+    if all.parked.lookup(slot) != .Some(id) { return false }
+    let _ = all.parked.remove(slot)
+    all.leave(i)
+}
+/// Nobody listens to it any more. False when it is over already.
+fn Programs.leave(mut all: Programs, i: u64) -> bool {
+    all.all[i].gone = true
+    if all.all[i].over { all.forget(i); return false }
+    true
+}
+/// Its thread is done.
+pub fn Programs.over(mut all: Programs, id: u64) {
+    let .Some(i) = all.find(id) else { return }
+    if all.all[i].over { return }
+    all.all[i].over = true
+    if all.all[i].counts { all.running -= 1 }
+    if all.all[i].gone { all.forget(i) }
+}
+fn Programs.forget(mut all: Programs, i: u64) {
+    let .Some(p) = all.all.try_remove(i) else { return }
+    if all.named.lookup(p.name) == .Some(p.id) { let _ = all.named.remove(p.name) }
+}
+
+/// The calls "program.write", "program.end", "program.stop" and "program.signal": the program one is for, and what its thread
+/// is to do. None when nobody listens to that program any more.
+pub fn Programs.asked(all: Programs, call: str, bytes: [u8]) -> Option<(u64, host.win.term.process_run.Order)> {
+    let r = host.win.term.bytes.reader(bytes)
+    let .Some(id) = all.named.lookup(r.str()) else { return .None }
+    let .Some(i) = all.find(id) else { return .None }
+    if all.all[i].gone || all.all[i].over { return .None }
+    let order: host.win.term.process_run.Order = match call {
+        "program.write" => .Write(r.data()),
+        "program.end" => .EndInput,
+        "program.stop" => .End(host.win.term.process_run.DONE),
+        "program.signal" => .Signal(r.u32()),
+        _ => { return .None },
+    }
+    .Some((id, order))
+}
+/// True the first time a program is sent a signal Windows does not have, for the log.
+pub fn Programs.unknown_signal(mut all: Programs, bytes: [u8]) -> bool {
+    let r = host.win.term.bytes.reader(bytes)
+    let _ = r.span()
+    let sig = r.u32()
+    if all.told || (sig != USER1 && sig != USER2) { return false }
+    all.told = true
+    true
+}
