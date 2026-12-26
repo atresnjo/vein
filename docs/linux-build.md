@@ -7,6 +7,7 @@ starts, takes made-up mouse and keyboard input, and is photographed. How the hos
 ```sh
 bin/vein build gallery --linux          # ARM64: build/gallery-linux-arm64/Gallery; --x64: build/gallery-linux-x64/Gallery
 bin/vein run gallery --linux            # builds it and opens it: on this Linux' screen, or on the desktop that nobody sees
+bin/vein dev gallery --linux            # the same, and builds and starts it anew after every save
 bin/vein script gallery my.script --linux
 bin/vein host --linux                   # checks the host's Blood
 bin/vein test --linux                   # the tests, on Linux
@@ -16,7 +17,10 @@ bin/vein doctor gallery --linux         # is all there that this needs?
 ```
 
 On a Linux, `--linux` may be left out. The processor is the machine's own unless `--x64` or `--arm64` says otherwise. `VEIN_X11=1` takes X11 instead
-of Wayland on the desktop that nobody sees. `dev`, which shows every save in the running app, is not for Linux yet.
+of Wayland on the desktop that nobody sees.
+
+`dev` starts the app anew after a save, so it opens as after any start; on the Mac the new code goes into the running app. A save that does not
+build shows its errors, and the app from before stays open. `dev` ends when the app's window is closed, and the app when `dev` is stopped.
 
 ## Once per machine
 

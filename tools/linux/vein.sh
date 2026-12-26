@@ -41,7 +41,7 @@ build_linux() {
   wait $host_job || die "the host did not compile"
   if ! fresh "$exe" "$lib" "$kept/libveinhost.a" tools/linux/libs tools/linux/late.pl tools/linux/build.sh tools/linux/env.sh; then
     mkdir -p "$out/link/names" # link/names/$NAME.debug has the names of all functions, for crash reports
-    linux_program "$out/link" "$out/link/names/$NAME" "$kept/libveinhost.a" "$lib" "$kept/ground.s" || die "the app did not link"
+    linux_program "$out/link" "$out/link/names/$NAME" "$kept/libveinhost.a" "$lib" "$kept/ground.s" || die "the app did not link$(linux_libraries_old)"
     mv "$out/link/names/$NAME" "$exe"
   fi
   linux_settings > "$out/app.new"; put "$out/app.new" "$bundle/app.conf"
@@ -54,21 +54,41 @@ build_linux() {
   echo "$ROOT/$bundle"
 }
 
+# Said when a program does not link here: the libraries came from a box of another Containerfile, before one was added perhaps.
+linux_libraries_old() {
+  [ -n "$sysroot" ] && [ "$(cat "$sysroot/made-of" 2>/dev/null)" != "$({ cat tools/linux/Containerfile; echo "$BLOOD"; } | cksum | cut -d' ' -f1)" ] || return 0
+  echo "; Linux' libraries here are not those of tools/linux/Containerfile: run tools/linux/box --$arch sysroot"
+}
+
 # Where an app for `arch` runs: `$within CMD...` is here or in the box, and `$desk` before a program puts it on the desktop that nobody
-# sees. VEIN_X11=1 takes X11 for Wayland there.
+# sees. VEIN_X11=1 takes X11 for Wayland there. A Linux with a screen shows it on that, but for scripts and checks.
 linux_place() {
   kind=--wayland; [ -z "${VEIN_X11:-}" ] || kind=--x11
   within=""; if [ "$(linux_here)" != "$arch" ] || ! command -v sway >/dev/null || ! command -v Xvfb >/dev/null; then within="tools/linux/box --$arch run"; fi
   desk="tools/linux/display $kind run"
+  case $cmd in run | dev) if [ -z "$within" ] && [ -n "${WAYLAND_DISPLAY:-}${DISPLAY:-}" ]; then desk=""; fi ;; esac
 }
 
 # On a Linux with a screen, the app opens there. Elsewhere it opens in the box, and stays until Ctrl-C; tools/linux/act uses it.
 run_linux() {
-  build_linux >/dev/null
-  if [ "$(linux_here)" = "$arch" ] && [ -n "${WAYLAND_DISPLAY:-}${DISPLAY:-}" ]; then exec "$bundle/$NAME"; fi
-  linux_place
-  echo "vein: $NAME opens on a desktop without a screen. Beside it: ${within:+$within }tools/linux/act $kind shot build/shot.png" >&2
-  linux_app
+  build_linux >/dev/null; linux_place
+  VEIN_RUN=1; export VEIN_RUN # beside one that is open, and not in its place
+  [ -n "$desk" ] || exec "$bundle/$NAME"
+  linux_unseen; linux_app
+}
+linux_unseen() { echo "vein: $NAME opens on a desktop without a screen. Beside it: ${within:+$within }tools/linux/act $kind shot build/shot.png" >&2; }
+# For `vein dev`: the app beside this, as the process $pid, which ends with it and as it did.
+open_linux() {
+  rm -f "$out/live/app"
+  VEIN_RUN=1 $within $desk sh -c '"$0" & echo $! > "$1/app.new"; mv "$1/app.new" "$1/app"; wait $!' "$bundle/$NAME" "$out/live" </dev/null & pid=$!
+}
+# It is asked to quit, as at the end of a session, so that it saves; one that does not answer is ended.
+close_linux() {
+  for _ in 1 2 3 4 5 6 7 8 9 10; do [ ! -f "$out/live/app" ] && kill -0 $pid 2>/dev/null || break; sleep 0.1; done
+  if [ -f "$out/live/app" ]; then
+    $within sh -c 'kill $1 2>/dev/null; for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30; do kill -0 $1 2>/dev/null || exit 0; sleep 0.1; done; kill -9 $1' sh "$(cat "$out/live/app")" 2>/dev/null || true
+  fi
+  kill $pid 2>/dev/null || true; wait $pid 2>/dev/null || true
 }
 # Exits with 1 when the app ended before the last line of the script, too: host/linux/script.blood.
 script_linux() {
