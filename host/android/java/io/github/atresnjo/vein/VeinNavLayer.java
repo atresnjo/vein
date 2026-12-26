@@ -14,7 +14,7 @@ import android.view.WindowInsets;
  * that. Each holder fills its layer and places what it shows itself. What a layer does not hold goes through it to what is
  * below. The overlays' layer also sees where every touch goes down, for a menu at the finger and an overlay at the pointer.
  */
-final class VeinNavLayer extends ViewGroup {
+final class VeinNavLayer extends ViewGroup implements VeinGesture.Covers {
     /** A holder that goes on its way out when Blood takes it away: it calls `done` once out of sight. */
     interface Leaves { boolean leave(Runnable done); }
 
@@ -108,6 +108,14 @@ final class VeinNavLayer extends ViewGroup {
 
     // ---- Touches
 
+    /** Whether a touch there is one of its holders', which fill it: the layers stay once something was in them, empty too. */
+    @Override public boolean covers(float x, float y) {
+        for (int i = 0; i < getChildCount(); i++) {
+            View k = getChildAt(i);
+            if (k.getVisibility() == VISIBLE && !(k instanceof VeinMenu.Spot) && !(k instanceof VeinGesture.Covers && !((VeinGesture.Covers) k).covers(x, y))) return true;
+        }
+        return false;
+    }
     private int gesture; // 0 none, 1 to a holder, 2 swallowed
     @Override public boolean dispatchTouchEvent(MotionEvent e) {
         if (top && e.getActionMasked() == MotionEvent.ACTION_DOWN) {

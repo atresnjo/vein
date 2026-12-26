@@ -25,7 +25,7 @@ import java.nio.ByteOrder;
  * scrim and the back gesture close it, or ask the app when it blocks. It covers the whole screen when asked, and on a
  * large screen stands in the middle as a form. The room inside is told to the app; the keyboard makes it smaller.
  */
-final class VeinSheet extends ViewGroup implements Vein.Holder, VeinNavLayer.Leaves {
+final class VeinSheet extends ViewGroup implements Vein.Holder, VeinNavLayer.Leaves, VeinGesture.Covers {
     static final int GRABBER = 1, BLOCK = 2, COVER = 4, FORM = 8, EXPANDS = 16;
     static final int FIT = 0, MEDIUM = 1, LARGE = 2, HEIGHT = 3, FRACTION = 4;
 
@@ -249,6 +249,7 @@ final class VeinSheet extends ViewGroup implements Vein.Holder, VeinNavLayer.Lea
         float top = panel.getTop() + panel.getTranslationY();
         return x >= panel.getLeft() && x < panel.getRight() && y >= top && y < top + panel.getHeight();
     }
+    @Override public boolean covers(float x, float y) { return !closed && (dim > 0 || inPanel(x, y)); }
     @Override public boolean dispatchTouchEvent(MotionEvent e) {
         if (closed) return false;
         int a = e.getActionMasked();

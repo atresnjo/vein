@@ -24,7 +24,7 @@ import java.lang.ref.WeakReference;
  * to what is under them unless it is modal; a press outside, the back gesture and Escape tell the app it wants it gone.
  * It can be swiped to its edge. Its content is `box`.
  */
-final class VeinNavOverlay extends ViewGroup implements Vein.Holder, VeinNavLayer.Leaves {
+final class VeinNavOverlay extends ViewGroup implements Vein.Holder, VeinNavLayer.Leaves, VeinGesture.Covers {
     static final int HERE = 0, POINTER = 1, CENTER = 2, EDGE = 3;
     static final int BOTTOM = 0, TOP = 1, RIGHT = 2, LEFT = 3, OVER = 4;
     static final int FLIP = 1, MODAL = 4, DISMISS = 8, PASSIVE = 16, SWIPE = 32, MATERIAL = 64;
@@ -240,6 +240,7 @@ final class VeinNavOverlay extends ViewGroup implements Vein.Holder, VeinNavLaye
         float l = box.getLeft() + box.getTranslationX(), t = box.getTop() + box.getTranslationY();
         return x >= l && y >= t && x < l + box.getWidth() && y < t + box.getHeight();
     }
+    @Override public boolean covers(float x, float y) { return !gone && (flags & PASSIVE) == 0 && ((flags & MODAL) != 0 || inBox(x, y)); }
     /** Whether a touch at `x`, `y` is its own: in its content, or in an overlay that opened from it. */
     private boolean holds(VeinNavLayer layer, float x, float y) {
         if (inBox(x, y)) return true;

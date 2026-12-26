@@ -76,6 +76,10 @@ final class VeinGesture implements View.OnTouchListener {
 
     // ---- Where a point of the window is
 
+    /** A view that others show through and that touches pass, as an overlay does beside its box: whether one at x, y, in
+     *  its own pixels, is its. */
+    interface Covers { boolean covers(float x, float y); }
+
     /** The views under a point of the window, the outermost first, as Android hands a touch down. */
     static ArrayList<View> path(float x, float y) {
         ArrayList<View> out = new ArrayList<>();
@@ -94,6 +98,7 @@ final class VeinGesture implements View.OnTouchListener {
             Matrix m = c.getMatrix();
             if (!m.isIdentity()) { Matrix back = new Matrix(); if (!m.invert(back)) continue; back.mapPoints(p); }
             if (p[0] < 0 || p[1] < 0 || p[0] >= c.getWidth() || p[1] >= c.getHeight()) continue;
+            if (c instanceof Covers && !((Covers) c).covers(p[0], p[1])) continue;
             out.add(c);
             if (c instanceof ViewGroup) descend((ViewGroup) c, p[0], p[1], out);
             return;
