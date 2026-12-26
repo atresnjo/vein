@@ -315,8 +315,8 @@ the button.
 | What | How | Where it is missing |
 |---|---|---|
 | Files | `~/.local/share/ID` (`$XDG_DATA_HOME`), `~/.config`, `~/.cache`; `VEIN_DATA=FOLDER` puts all of them there | |
-| Watching | inotify through GIO; what the app itself writes is told too | folders on some networks tell nothing |
-| Settings | the file `settings`, written a moment after a change and when the app ends; a damaged one is set aside | |
+| Watching | inotify through GIO; what the app itself writes is told too | folders on some networks tell nothing; a file whose folder is not there yet is told some seconds late |
+| Settings | the file `settings.kept`, written a moment after a change and when the app ends; a damaged one is set aside | |
 | HTTP, WebSocket | libsoup 3, loaded at the first request | without libsoup the answer says so |
 | Clipboard | GDK. A kind of the app's own is `application/x.KIND` there, as other apps would take a bare name for a target of X11 | Wayland takes a copy only after a key or a click in the app |
 | Dialogs for files | the portal, else GTK's own. A dialog has either files or folders: an app that takes both asks which first | |
