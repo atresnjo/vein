@@ -1,0 +1,482 @@
+/// The updater's work, as desktop/update.blood asks for it: the feed and the archive with libsoup, and the new version beside this one,
+/// where home.blood tries it at the next start. What is decided without the system is host/win/update/fetch.blood's.
+namespace host.linux.update.update
+
+const ON_UPDATE: u32 = 3309
+/// The status of an answer: what went wrong, and that the user stopped it.
+const GONE_WRONG: i32 = 1
+const STOPPED: i32 = 2
+const PIECE: u64 = 65536
+
+fn answer(request: u32, status: i32, words: str) needs { host.linux.All, std.Unsafe } { host.linux.loop.reply_text(request, status, words) }
+/// The slot that hears of progress.
+@derive(Copy) struct Ear { slot: u32 }
+const EAR: gtk.Fixed<Ear> = gtk.fixed("linux.update.ear")
+
+fn tongue() -> u64 needs { host.linux.All, std.Unsafe } {
+    let said = host.linux.about.value("languages")
+    let has: Vec<str> = []
+    for one in said.split(" ") { if !one.is_empty() { has.push(one.clone()) } }
+    let mine = host.linux.system.locale.languages()
+    host.linux.update.words.tongue(mine[..], has[..])
+}
+fn say(all: [str]) -> str needs { host.linux.All, std.Unsafe } { host.win.update.words.say(all, tongue(), "") }
+
+/// Why this copy cannot be replaced, "" when it can.
+fn fixed() -> str needs { host.linux.All, std.Unsafe } {
+    let at = host.linux.about.folder()
+    if host.linux.update.home.place() is .Some(p) {
+        // Those who install and those who run it may be two.
+        return if gtk.Rt.access(gtk.z(p.base), 2) == 0 && host.linux.system.files.look(p.base).owner == gtk.Rt.getuid() { "" } else { say(host.linux.update.words.PACKAGED) }
+    }
+    for of_system in ["/usr/", "/opt/", "/app/", "/snap/", "/nix/", "/gnu/"] { if at.starts_with(of_system) { return say(host.linux.update.words.PACKAGED) } }
+    if gtk.Rt.access(gtk.z(at), 2) != 0 { say(host.linux.update.words.PACKAGED) } else { say(host.linux.update.words.LOOSE) }
+}
+
+// ---- Fetching
+
+const FEED: u32 = 0
+const SIGNATURE: u32 = 1
+const ARCHIVE: u32 = 2
+
+/// A request on its way, for the check or the download `of`. It lives until the last call of libsoup about it came back; `gone` says
+/// that nobody waits for it any more.
+@derive(Copy) struct Ask {
+    what: u32, of: u64, gone: bool, hops: u32, url: host.linux.system.kit.Kept
+    message: u64, stream: u64, cancel: u64, body: host.linux.system.kit.Heap
+}
+@derive(Copy) struct Session { at: u64 }
+const SESSION: gtk.Fixed<Session> = gtk.fixed("linux.update.session")
+/// One without cookies: nothing of the user goes to where updates come from.
+fn session() -> Option<gtk.Obj> needs { host.linux.All, std.Unsafe } {
+    if SESSION.get().at == 0 {
+        let s = gtk.Soup.soup_session_new_with_options(gtk.z("max-conns"), 8, gtk.z("max-conns-per-host"), 4, gtk.z("accept-language-auto"), 0, 0)
+        SESSION.set(Session { at: gtk.raw(s) })
+    }
+    gtk.at(SESSION.get().at)
+}
+fn see(at: u64) -> Ask needs { std.Unsafe } { host.linux.system.kit.look<Ask>(at) }
+
+/// Asks for `url`, which `fetch.address` found safe, from the byte `from` on. The answers go to `headed`, `came` and `over`. 0 when it
+/// cannot be asked.
+fn ask(what: u32, of: u64, url: str, from: u64, hops: u32) -> u64 needs { host.linux.All, std.Unsafe } {
+    let m = gtk.Soup.soup_message_new(gtk.z("GET"), gtk.z(url))
+    if m is .None { return 0 }
+    gtk.Soup.soup_message_set_flags(m, 2) // SOUP_MESSAGE_NO_REDIRECT: `onward` looks at each address
+    // As it is: unpacked on the way it would have another sum.
+    gtk.Soup.soup_message_disable_feature(m, gtk.Soup.soup_content_decoder_get_type())
+    let headers = gtk.Soup.soup_message_get_request_headers(m)
+    gtk.Soup.soup_message_headers_replace(headers, gtk.z("Accept-Encoding"), gtk.z("identity"))
+    if what != ARCHIVE { gtk.Soup.soup_message_headers_replace(headers, gtk.z("Cache-Control"), gtk.z("no-cache")) }
+    if host.win.update.fetch.range(from) is .Some(rest) { gtk.Soup.soup_message_headers_replace(headers, gtk.z("Range"), gtk.z(rest)) }
+    let at = host.linux.system.kit.packed(Ask {
+        what, of, gone: false, hops, url: host.linux.system.kit.keep_text(url)
+        message: gtk.raw(m), stream: 0, cancel: gtk.raw(gtk.GLib.g_cancellable_new()), body: host.linux.system.kit.Heap { at: 0, len: 0, cap: 0 }
+    })
+    gtk.Soup.soup_session_send_async(session(), m, 0, gtk.at(see(at).cancel), gtk.Fn.v_uuu({ _s, result, at => heard(result, at) }), at)
+    at
+}
+/// Nobody waits for it any more.
+fn leave(at: u64) needs { host.linux.All, std.Unsafe } {
+    if at == 0 { return }
+    host.linux.system.kit.change<Ask, ()>(at, { mut a => a.gone = true })
+    gtk.GLib.g_cancellable_cancel(gtk.at(see(at).cancel))
+}
+fn free(at: u64) needs { host.linux.All, std.Unsafe } {
+    let a = host.linux.system.kit.unpacked<Ask>(at)
+    if a.stream != 0 { let _ = gtk.GLib.g_input_stream_close(gtk.at(a.stream), .None, 0); gtk.let_go(a.stream) }
+    gtk.let_go(a.message)
+    gtk.let_go(a.cancel)
+    a.url.free()
+    gtk.Rt.free(a.body.at)
+}
+/// The head of the answer, or none.
+fn heard(result: u64, at: u64) needs { host.linux.All, std.Unsafe } {
+    let e = host.linux.system.kit.listening()
+    let stream = gtk.Soup.soup_session_send_finish(session(), gtk.at(result), e.at)
+    let o = e.take()
+    host.linux.system.kit.change<Ask, ()>(at, { mut a => a.stream = gtk.raw(stream) })
+    let a = see(at)
+    if a.gone { free(at); return }
+    if stream is .None { free(at); lost(a.what, a.of, o.words); return }
+    let (status, headers) = (gtk.Soup.soup_message_get_status(gtk.at(a.message)), gtk.Soup.soup_message_get_response_headers(gtk.at(a.message)))
+    let url = a.url.text()
+    if host.win.update.fetch.onward(url, status, gtk.c_text(gtk.Soup.soup_message_headers_get_one(headers, gtk.z("Location"))), a.hops) is .Some(to) {
+        free(at)
+        if a.what == ARCHIVE { go(a.of, to, a.hops + 1) }
+        else if ask(a.what, a.of, to, 0, a.hops + 1) == 0 { lost(a.what, a.of, host.win.update.fetch.FEED_UNSAFE) }
+        return
+    }
+    if a.what == ARCHIVE {
+        if !headed(a.of, status, gtk.Soup.soup_message_headers_get_content_length(headers)) { free(at); return }
+    } else if status != 200 { free(at); lost(a.what, a.of, host.win.update.fetch.feed_answered(a.what == SIGNATURE, status)); return }
+    next(at)
+}
+fn next(at: u64) needs { host.linux.All, std.Unsafe } {
+    let a = see(at)
+    gtk.GLib.g_input_stream_read_bytes_async(gtk.at(a.stream), PIECE, 100, gtk.at(a.cancel), gtk.Fn.v_uuu({ s, result, at => read(s, result, at) }), at)
+}
+fn read(s: u64, result: u64, at: u64) needs { host.linux.All, std.Unsafe } {
+    let e = host.linux.system.kit.listening()
+    let b = gtk.GLib.g_input_stream_read_bytes_finish(gtk.at(s), gtk.at(result), e.at)
+    let o = e.take()
+    let a = see(at)
+    if a.gone { if !(b is .None) { gtk.GLib.g_bytes_unref(b) }; free(at); return }
+    if b is .None { free(at); lost(a.what, a.of, o.words); return }
+    let n = 0u64
+    let bytes = gtk.GLib.g_bytes_get_data(b, mut n)
+    if n > 0 && a.what != ARCHIVE { host.linux.system.kit.change<Ask, ()>(at, { mut a => a.body.add(bytes, n) }) }
+    let goes_on = n > 0 && (a.what != ARCHIVE || came(a.of, bytes, n))
+    gtk.GLib.g_bytes_unref(b)
+    if goes_on { next(at); return }
+    if n > 0 { free(at); return } // the download ended meanwhile
+    let body = see(at).body.bytes()
+    free(at)
+    if a.what == ARCHIVE { finish(a.of) } else { arrived(a.of, a.what, body[..], "") }
+}
+fn lost(what: u32, of: u64, words: str) needs { host.linux.All, std.Unsafe } { if what == ARCHIVE { failed(of, words) } else { arrived(of, what, [], words) } }
+
+// ---- The feed
+
+/// The two files of one check: the feed, and its signature.
+@derive(Copy) struct Checking { request: u32, left: u32, feed: host.linux.system.kit.Kept, signature: host.linux.system.kit.Kept, wrong: host.linux.system.kit.Kept }
+
+fn check(request: u32, feed: str) needs { host.linux.All, std.Unsafe } {
+    if !host.linux.system.http.there() { answer(request, GONE_WRONG, host.linux.system.http.missing().words); return }
+    let .Some(at) = host.win.update.fetch.address(feed) else { answer(request, GONE_WRONG, host.win.update.fetch.FEED_UNSAFE); return }
+    let beside = at.clone()
+    beside.path = host.win.update.fetch.signature_path(at.path)
+    let none = host.linux.system.kit.Kept { at: 0, len: 0 }
+    let both = host.linux.system.kit.packed(Checking { request, left: 2, feed: none, signature: none, wrong: none })
+    for (what, url) in [(FEED, at.whole()), (SIGNATURE, beside.whole())] {
+        if ask(what, both, url, 0, 0) == 0 { arrived(both, what, [], host.win.update.fetch.FEED_UNSAFE) }
+    }
+}
+fn arrived(both: u64, what: u32, body: [u8], wrong: str) needs { host.linux.All, std.Unsafe } {
+    let k = host.linux.system.kit.keep(body)
+    host.linux.system.kit.change<Checking, ()>(both, { mut c => c.left -= 1; if what == SIGNATURE { c.signature = k } else { c.feed = k } })
+    if !wrong.is_empty() && host.linux.system.kit.look<Checking>(both).wrong.len == 0 {
+        let w = host.linux.system.kit.keep_text(wrong)
+        host.linux.system.kit.change<Checking, ()>(both, { mut c => c.wrong = w })
+    }
+    if host.linux.system.kit.look<Checking>(both).left > 0 { return }
+    let c = host.linux.system.kit.unpacked<Checking>(both)
+    let (feed, signature, words) = (c.feed.bytes(), c.signature.bytes(), c.wrong.took())
+    c.feed.free(); c.signature.free()
+    if !words.is_empty() { answer(c.request, GONE_WRONG, words); return }
+    let (b, version, why) = (std.bytes.Bytes.new(), host.linux.about.value("version"), fixed())
+    host.linux.system.kit.put(mut b, feed[..])
+    host.linux.system.kit.put(mut b, signature[..])
+    host.linux.system.kit.put(mut b, host.linux.about.value("id"))
+    host.linux.system.kit.put(mut b, if version.is_empty() { "0" } else { version })
+    host.linux.system.kit.put(mut b, if machine("/proc/self/exe") == ARM64 { "linux-aarch64" } else { "linux-x86_64" })
+    host.linux.system.kit.put_flag(mut b, why.is_empty())
+    host.linux.system.kit.put(mut b, why)
+    host.linux.loop.reply(c.request, 0, b.view_of())
+}
+
+// ---- Downloading
+
+/// The one download there is, which goes on where it stopped: after a dropped connection, and also after the app quit. Each has a turn
+/// of its own, so that what comes late for one that ended does nothing. `file`: its descriptor, 0 for none.
+@derive(Copy) struct Loading {
+    turn: u64, on: bool, request: u32
+    url: host.linux.system.kit.Kept, sha: host.linux.system.kit.Kept, size: u64
+    done: u64, all: u64, ask: u64, file: i32, timer: u32, told: i64, tries: u32, again: bool
+}
+const LOADING: gtk.Fixed<Loading> = gtk.fixed("linux.update.loading")
+/// Work with files off the main thread, and what came of it.
+@derive(Copy) struct Work { turn: u64, path: host.linux.system.kit.Kept, to: host.linux.system.kit.Kept, sha: host.linux.system.kit.Kept, size: u64, tongue: u64, wrong: host.linux.system.kit.Kept }
+
+fn updates() -> str needs { host.linux.All, std.Unsafe } { "${host.linux.system.files.cache()}/updates" }
+fn runs(turn: u64) -> bool needs { host.linux.All, std.Unsafe } { let s = LOADING.get(); s.on && s.turn == turn }
+
+fn pair(mut r: host.Reader) -> u64 needs { std.Unsafe } { let low = host.linux.plug.int(mut r).to_u64(); low | host.linux.plug.int(mut r).to_u64() << 32 }
+
+fn download(request: u32, args: host.Reader) needs { host.linux.All, std.Unsafe } {
+    end(LOADING.get().turn, STOPPED, "")
+    let r = args
+    let from = host.win.update.fetch.address(host.linux.plug.text(mut r))
+    let sha = host.win.system.address.lower(host.linux.plug.text(mut r))
+    let size = pair(mut r)
+    let why = fixed()
+    if !why.is_empty() { answer(request, GONE_WRONG, why); return }
+    if !host.linux.system.http.there() { answer(request, GONE_WRONG, host.linux.system.http.missing().words); return }
+    let .Some(at) = from else { answer(request, GONE_WRONG, host.win.update.fetch.DOWNLOAD_UNSAFE); return }
+    if !host.win.update.fetch.is_sum(sha) { answer(request, GONE_WRONG, host.win.update.fetch.DOWNLOAD_UNSAFE); return }
+    if was_refused(sha) { answer(request, GONE_WRONG, say(host.linux.update.words.DID_NOT_START)); return }
+    let e = host.linux.system.files.make_folder(updates())
+    if e != 0 { answer(request, GONE_WRONG, said(e)); return }
+    let (url, sum, none) = (host.linux.system.kit.keep_text(at.whole()), host.linux.system.kit.keep_text(sha), host.linux.system.kit.Kept { at: 0, len: 0 })
+    let turn = LOADING.edit({ mut s =>
+        s = Loading { turn: s.turn + 1, on: true, request, url, sha: sum, size, done: 0, all: 0, ask: 0, file: 0, timer: 0, told: 0, tries: 0, again: false }
+        s.turn
+    })
+    // It may be there already.
+    let path = host.linux.system.kit.keep_text("${updates()}/$sha")
+    host.linux.update.home.apart(gtk.Fn.i_u({ at => { looked(at); 0 } }), host.linux.system.kit.packed(Work { turn, path, to: none, sha: host.linux.system.kit.keep_text(sha), size, tongue: 0, wrong: none }))
+}
+fn was_refused(sha: str) -> bool needs { host.linux.All, std.Unsafe } { if host.linux.update.home.place() is .Some(p) { host.linux.update.home.refused(p.base, sha) } else { false } }
+fn said(e: i32) -> str needs { host.linux.All, std.Unsafe } { gtk.c_text(gtk.GLib.g_strerror(e)) }
+
+fn looked(at: u64) needs { host.linux.All, std.Unsafe } {
+    let w = host.linux.system.kit.look<Work>(at)
+    if !matches(w.path.text(), w.sha.text(), w.size) { let k = host.linux.system.kit.keep_text("no"); host.linux.system.kit.change<Work, ()>(at, { mut w => w.wrong = k }) }
+    host.linux.system.kit.on_main(gtk.Fn.i_u({ at => {
+        let (turn, wrong) = worked(at)
+        if wrong.is_empty() { end(turn, 0, "") } else if runs(turn) { go(turn, LOADING.get().url.text(), 0) }
+        0
+    } }), at)
+}
+/// The turn of work that is done, and what is wrong.
+fn worked(at: u64) -> (u64, str) needs { host.linux.All, std.Unsafe } {
+    let w = host.linux.system.kit.unpacked<Work>(at)
+    w.path.free(); w.to.free(); w.sha.free()
+    (w.turn, w.wrong.took())
+}
+
+/// Asks for what is missing.
+fn go(turn: u64, url: str, hops: u32) needs { host.linux.All, std.Unsafe } {
+    if !runs(turn) { return }
+    let s = LOADING.get()
+    if s.file != 0 { let _ = gtk.Rt.close(s.file) }
+    LOADING.edit({ mut s => s.file = 0; s.timer = 0; s.ask = 0; s.again = false })
+    let f = gtk.Rt.open(gtk.z("${updates()}/${s.sha.text()}.part"), 1 | 0o100 | 0o2000000, 0o600) // O_WRONLY, O_CREAT, O_CLOEXEC
+    if f < 0 { end(turn, GONE_WRONG, said(host.linux.system.kit.errno())); return }
+    let done = gtk.Rt.lseek(f, 0, 2).to_u64()
+    LOADING.edit({ mut s => s.file = f; s.done = done })
+    if s.size != 0 && done >= s.size { finish(turn); return }
+    let a = ask(ARCHIVE, turn, url, done, hops)
+    if a == 0 { end(turn, GONE_WRONG, host.win.update.fetch.DOWNLOAD_UNSAFE); return }
+    LOADING.edit({ mut s => s.ask = a })
+}
+/// Whether the body that follows is to be read.
+fn headed(turn: u64, status: u32, length: i64) -> bool needs { host.linux.All, std.Unsafe } {
+    let how = host.win.update.fetch.head(status)
+    if how == .All || how == .Anew {
+        let f = LOADING.get().file
+        let _ = gtk.Rt.ftruncate(f, 0)
+        let _ = gtk.Rt.lseek(f, 0, 0)
+        LOADING.edit({ mut s => s.done = 0 })
+    }
+    if how == .All || how == .Rest { LOADING.edit({ mut s => s.all = if s.size != 0 { s.size } else if length > 0 { s.done + length.to_u64() } else { 0 } }); return true }
+    LOADING.edit({ mut s => s.ask = 0; s.again = how != .Fails })
+    if how == .Fails { end(turn, GONE_WRONG, host.win.update.words.answered(tongue(), status)) } else { failed(turn, "") }
+    false
+}
+/// Writes a piece. False when nothing more is wanted.
+fn came(turn: u64, at: u64, n: u64) -> bool needs { host.linux.All, std.Unsafe } {
+    if !runs(turn) { return false }
+    let (s, wrote) = (LOADING.get(), 0u64)
+    while wrote < n {
+        let one = gtk.Rt.write_at(s.file, at + wrote, n - wrote)
+        if one > 0 { wrote += one.to_u64(); continue }
+        let e = host.linux.system.kit.errno()
+        if e != 4 { LOADING.edit({ mut s => s.ask = 0 }); end(turn, GONE_WRONG, said(e)); return false } // EINTR
+    }
+    let done = s.done + n
+    let now = gtk.GLib.g_get_monotonic_time()
+    let tells = now - s.told > 100000
+    LOADING.edit({ mut s => s.done = done; s.tries = 0; if tells { s.told = now } })
+    if s.size != 0 && done > s.size { LOADING.edit({ mut s => s.ask = 0 }); finish(turn); return false }
+    if tells { tell(done, s.all) }
+    runs(turn)
+}
+/// It is tried again, a little later each time, unless that failed too often.
+fn failed(turn: u64, words: str) needs { host.linux.All, std.Unsafe } {
+    if !runs(turn) { return }
+    let tries = LOADING.edit({ mut s => s.ask = 0; s.tries += 1; s.tries })
+    let .Some(wait) = host.win.update.fetch.pause(tries) else {
+        end(turn, GONE_WRONG, if LOADING.get().again || words.is_empty() { say(host.win.update.words.SILENT) } else { words })
+        return
+    }
+    let timer = gtk.GLib.g_timeout_add(wait, gtk.Fn.i_u({ turn => { if runs(turn) { go(turn, LOADING.get().url.text(), 0) }; 0 } }), turn)
+    LOADING.edit({ mut s => s.timer = timer })
+}
+fn tell(done: u64, all: u64) needs { host.linux.All, std.Unsafe } {
+    let slot = EAR.get().slot
+    if slot == 0 { return }
+    let b = std.bytes.Bytes.new()
+    b.push_u64_le(done); b.push_u64_le(all)
+    host.linux.loop.emit(slot, ON_UPDATE, 0.0, b.view_of())
+}
+/// All of it is there: what it is decides whether it is kept.
+fn finish(turn: u64) needs { host.linux.All, std.Unsafe } {
+    let s = LOADING.edit({ mut s => let was = s; s.file = 0; s.ask = 0; was })
+    if s.file != 0 { let _ = gtk.Rt.close(s.file) }
+    let to = "${updates()}/${s.sha.text()}"
+    let (path, end_, none) = (host.linux.system.kit.keep_text("$to.part"), host.linux.system.kit.keep_text(to), host.linux.system.kit.Kept { at: 0, len: 0 })
+    host.linux.update.home.apart(gtk.Fn.i_u({ at => { kept(at); 0 } }), host.linux.system.kit.packed(Work { turn, path, to: end_, sha: host.linux.system.kit.keep(s.sha.bytes()[..]), size: s.size, tongue: tongue(), wrong: none }))
+    tell(s.done, s.done)
+}
+/// Gives the part its name when it is what the feed describes, else takes it away.
+fn kept(at: u64) needs { host.linux.All, std.Unsafe } {
+    let w = host.linux.system.kit.look<Work>(at)
+    let path = w.path.text()
+    let wrong = if matches(path, w.sha.text(), w.size) {
+        let e = host.linux.system.files.rename(path, w.to.text())
+        if e == 0 { "" } else { said(e) }
+    } else { let _ = gtk.Rt.unlink(gtk.z(path)); host.win.update.words.say(host.win.update.words.OTHER_FILE, w.tongue, "") }
+    let k = host.linux.system.kit.keep_text(wrong)
+    host.linux.system.kit.change<Work, ()>(at, { mut w => w.wrong = k })
+    host.linux.system.kit.on_main(gtk.Fn.i_u({ at => { let (turn, wrong) = worked(at); end(turn, if wrong.is_empty() { 0 } else { GONE_WRONG }, wrong); 0 } }), at)
+}
+/// Ends the download `turn`, unless it ended already.
+fn end(turn: u64, status: i32, words: str) needs { host.linux.All, std.Unsafe } {
+    if !runs(turn) { return }
+    let s = LOADING.edit({ mut s => let was = s; s.on = false; s.timer = 0; s.file = 0; s.ask = 0; was })
+    if s.timer != 0 { let _ = gtk.GLib.g_source_remove(s.timer) }
+    leave(s.ask)
+    if s.file != 0 { let _ = gtk.Rt.close(s.file) }
+    s.url.free(); s.sha.free()
+    answer(s.request, status, words)
+}
+
+/// Whether the file has `size` bytes, or that is 0, and that SHA-256. For a thread of its own.
+fn matches(path: str, sha: str, size: u64) -> bool needs { host.linux.All, std.Unsafe } {
+    let f = gtk.Rt.open(gtk.z(path), 0o2000000, 0)
+    if f < 0 { return false }
+    let (sum, room, all) = (gtk.GLib.g_checksum_new(2), gtk.Rt.malloc(1048576), 0u64) // G_CHECKSUM_SHA256
+    loop {
+        let n = gtk.Rt.read_at(f, room, 1048576)
+        if n < 0 && host.linux.system.kit.errno() == 4 { continue }
+        if n <= 0 { break }
+        gtk.GLib.g_checksum_update(sum, room, n)
+        all += n.to_u64()
+    }
+    let found = gtk.c_text(gtk.GLib.g_checksum_get_string(sum))
+    gtk.GLib.g_checksum_free(sum)
+    gtk.Rt.free(room)
+    let _ = gtk.Rt.close(f)
+    found == sha && (size == 0 || all == size)
+}
+
+// ---- Installing
+
+/// What an installation needs, and what came of it: the version's folder beside this one, or what is wrong.
+@derive(Copy) struct Install {
+    request: u32, at_quit: bool, size: u64, tongue: u64
+    sha: host.linux.system.kit.Kept, version: host.linux.system.kit.Kept, archive: host.linux.system.kit.Kept, base: host.linux.system.kit.Kept, id: host.linux.system.kit.Kept
+    folder: host.linux.system.kit.Kept, wrong: host.linux.system.kit.Kept
+}
+@derive(Copy) struct Busy { on: bool }
+const BUSY: gtk.Fixed<Busy> = gtk.fixed("linux.update.busy")
+
+fn install(request: u32, args: host.Reader) needs { host.linux.All, std.Unsafe } {
+    let r = args
+    let sha = host.win.system.address.lower(host.linux.plug.text(mut r))
+    let size = pair(mut r)
+    let version = host.linux.plug.text(mut r)
+    let at_quit = host.linux.plug.flag(mut r)
+    if BUSY.get().on { answer(request, GONE_WRONG, host.win.update.fetch.INSTALLING); return }
+    let why = fixed()
+    if !why.is_empty() { answer(request, GONE_WRONG, why); return }
+    if !host.win.update.fetch.is_sum(sha) || was_refused(sha) { answer(request, GONE_WRONG, say(host.linux.update.words.DID_NOT_START)); return }
+    let .Some(p) = host.linux.update.home.place() else { return }
+    // One that waits for the next start already.
+    let next = host.linux.update.home.link(p.base, "next")
+    if !next.is_empty() && host.linux.update.home.sum_of(p.base, next) == sha {
+        if at_quit { answer(request, 0, "") } else { host.linux.update.home.again() }
+        return
+    }
+    BUSY.set(Busy { on: true })
+    let none = host.linux.system.kit.Kept { at: 0, len: 0 }
+    host.linux.update.home.apart(gtk.Fn.i_u({ at => { prepare(at); 0 } }), host.linux.system.kit.packed(Install {
+        request, at_quit, size, tongue: tongue(), sha: host.linux.system.kit.keep_text(sha), version: host.linux.system.kit.keep_text(version)
+        archive: host.linux.system.kit.keep_text("${updates()}/$sha"), base: host.linux.system.kit.keep_text(p.base), id: host.linux.system.kit.keep_text(host.linux.about.value("id")), folder: none, wrong: none
+    }))
+}
+/// On a thread of its own. Nothing of the app is touched.
+fn prepare(at: u64) needs { host.linux.All, std.Unsafe } {
+    let i = host.linux.system.kit.look<Install>(at)
+    let base = i.base.text()
+    let shop = "$base/${host.linux.update.home.NEW}${gtk.Rt.getpid()}"
+    let (folder, wrong) = ("", "")
+    try { folder = unpacked(i, base, shop)? } catch { Refused { why } => wrong = why }
+    let _ = host.linux.system.files.delete(shop)
+    let (f, w) = (host.linux.system.kit.keep_text(folder), host.linux.system.kit.keep_text(wrong))
+    host.linux.system.kit.change<Install, ()>(at, { mut i => i.folder = f; i.wrong = w })
+    host.linux.system.kit.on_main(gtk.Fn.i_u({ at => { prepared(at); 0 } }), at)
+}
+struct Refused { why: str }
+fn refuse(all: [str], tongue: u64) -> Refused { Refused { why: host.win.update.words.say(all, tongue, "") } }
+fn of_system(e: i32) -> Refused needs { host.linux.All, std.Unsafe } { Refused { why: said(e) } }
+
+/// Unpacks the archive and looks at everything about it, in this order; the name of the folder it has in `base` then.
+fn unpacked(i: Install, base: str, shop: str) -> str needs { host.linux.All, std.Unsafe } fails { Refused } {
+    let (archive, sha, tongue) = (i.archive.text(), i.sha.text(), i.tongue)
+    if !matches(archive, sha, i.size) { fail refuse(host.win.update.words.AGAIN, tongue) }
+    let _ = host.linux.system.files.delete(shop)
+    if gtk.Rt.mkdir(gtk.z(shop), 0o755) != 0 { fail of_system(host.linux.system.kit.errno()) }
+    // tar lets nothing out of the folder.
+    let (argv, status) = (host.linux.system.kit.list(["tar", "-xzf", archive, "-C", shop.clone()]), 1i32)
+    let ran = gtk.GLib.g_spawn_sync(0, argv, 0, 4 | 8 | 16, 0, 0, 0, 0, mut status, 0) != 0 // G_SPAWN_SEARCH_PATH, and its output goes nowhere
+    host.linux.system.kit.free_list(argv)
+    if !ran || status != 0 { fail refuse(host.win.update.words.PACKED, tongue) }
+    let e = 0i32
+    let names = host.linux.system.files.names(shop, mut e)
+    if names.len() != 1 { fail refuse(host.win.update.words.NOT_ONE, tongue) }
+    let new = "$shop/${names[0]}"
+    let conf = host.linux.update.home.text("$new/app/app.conf")
+    let (id, version, name) = (value(conf, "id"), value(conf, "version"), host.linux.update.home.text("$new/name"))
+    if host.linux.system.files.look(new).kind != host.linux.system.files.FOLDER || id.is_empty() || name.is_empty() || name.contains("/") || host.linux.system.files.look("$new/install").kind != host.linux.system.files.FILE { fail refuse(host.win.update.words.NOT_ONE, tongue) }
+    if id != i.id.text() { fail refuse(host.win.update.words.OTHER_APP, tongue) }
+    // Else it would be offered again and again.
+    if version != i.version.text() || version.contains("/") || version.starts_with(".") { fail refuse(host.win.update.words.OTHER_VERSION, tongue) }
+    let program = "$new/app/$name"
+    if machine(program) == 0 || machine(program) != machine("/proc/self/exe") || gtk.Rt.access(gtk.z(program), 1) != 0 { fail refuse(host.win.update.words.CLOSED, tongue) }
+    let sum = host.linux.system.kit.keep_text("$sha\n")
+    let e = host.linux.system.files.write("$new/sum", sum, false)
+    sum.free()
+    if e != 0 { fail of_system(e) }
+    // All of it is on the disk before anything leads to it.
+    let f = gtk.Rt.open(gtk.z(new), 0o2000000, 0)
+    let synced = f >= 0 && gtk.Rt.syncfs(f) == 0
+    let e = if synced { 0 } else { host.linux.system.kit.errno() }
+    if f >= 0 { let _ = gtk.Rt.close(f) }
+    if e != 0 { fail of_system(e) }
+    let (own, n) = (version.clone(), 1u32)
+    while host.linux.system.files.look("$base/$own").kind != host.linux.system.files.NONE { n += 1; own = "$version-$n" }
+    let e = host.linux.system.files.rename(new, "$base/$own")
+    if e == 0 { e = host.linux.update.home.settle(base) }
+    if e != 0 { fail of_system(e) }
+    own
+}
+fn value(conf: str, key: str) -> str { for line in conf.split("\n") { if line.starts_with("$key=") { return line[key.len() + 1..line.len()].clone() } }; "" }
+
+const ARM64: u16 = 183
+/// The kind of processor a program is for, as its ELF header says (x64 is 62); 0 when it is none for Linux of 64 bits.
+fn machine(program: str) -> u16 needs { host.linux.All, std.Unsafe } {
+    let f = gtk.Rt.open(gtk.z(program), 0o2000000, 0)
+    if f < 0 { return 0 }
+    let room = gtk.Rt.calloc(1, 64)
+    let n = gtk.Rt.read_at(f, room, 64)
+    let b = gtk.copied(room, 64)
+    gtk.Rt.free(room)
+    let _ = gtk.Rt.close(f)
+    if n != 64 || b[0] != 0x7f || b[1] != 'E' || b[2] != 'L' || b[3] != 'F' || b[4] != 2 { return 0 }
+    b[18].to_u16() | b[19].to_u16() << 8
+}
+
+fn prepared(at: u64) needs { host.linux.All, std.Unsafe } {
+    BUSY.set(Busy { on: false })
+    let i = host.linux.system.kit.unpacked<Install>(at)
+    let (folder, wrong, base, archive) = (i.folder.took(), i.wrong.took(), i.base.took(), i.archive.took())
+    i.sha.free(); i.version.free(); i.id.free()
+    if !wrong.is_empty() { answer(i.request, GONE_WRONG, wrong); return }
+    let e = host.linux.update.home.lead(base, "next", folder)
+    if e != 0 { let _ = host.linux.system.files.delete("$base/$folder"); answer(i.request, GONE_WRONG, said(e)); return }
+    let _ = gtk.Rt.unlink(gtk.z(archive))
+    if i.at_quit { answer(i.request, 0, "") } else { host.linux.update.home.again() }
+}
+
+pub fn load() needs { host.linux.All, std.Unsafe } {
+    host.linux.plug.on_source("update progress", host.linux.plug.Source {
+        start: host.linux.Hooks.source({ slot, move _r => EAR.set(Ear { slot }) })
+        gone: host.linux.Hooks.slot({ slot => if EAR.get().slot == slot { EAR.set(Ear { slot: 0 }) } })
+    })
+    host.linux.plug.on_call("update check", host.linux.Hooks.call({ request, move r => { let a = r; check(request, host.linux.plug.text(mut a)) } }))
+    host.linux.plug.on_call("update download", host.linux.Hooks.call({ request, move r => download(request, r) }))
+    host.linux.plug.on_call("update stop", host.linux.Hooks.call({ _request, move _r => end(LOADING.get().turn, STOPPED, "") }))
+    host.linux.plug.on_call("update install", host.linux.Hooks.call({ request, move r => install(request, r) }))
+}

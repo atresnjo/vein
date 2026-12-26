@@ -60,6 +60,7 @@ few instructions in their place that load it at the first call. Ask `vein_has_we
 | `host/linux/text/` | measuring, drawing and editing text: `measure.blood` has the `vein_host_*` exports, `text.blood` the text nodes | text |
 | `host/linux/draw/` | pictures, SVG, canvases, gradients, shadows, blur, shaders, plots, motion | drawing |
 | `host/linux/system/` | `ops.blood` answers the operations of the protocol for files, programs, links, the clipboard; and the services | system |
+| `host/linux/update/` | The updates of an app its user installed: `update.blood` fetches and unpacks, `home.blood` tries the new version and goes back when it does not start ([linux-build.md](linux-build.md#updates)) | build |
 | `host/linux/media/` | web views, video, sound, recording, camera, map, location, speech | media |
 | `host/linux/<part>/use/NAME.blood`, `NAME_….blood` | the same, only in apps that name `NAME` in `USES` | the part's |
 | `tools/linux/host.sh` | puts the package `host` for Linux together and builds it (`stage_linux`, `linux_host`) | core |

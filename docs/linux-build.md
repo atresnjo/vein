@@ -155,7 +155,7 @@ nor its notices.
 - **`gallery_0.1.0_arm64.deb`** for Ubuntu, Debian and what comes of them: `sudo apt install ./gallery_0.1.0_arm64.deb`. What it needs is worked out from the
   program; the libraries it only loads later, such as WebKitGTK, are recommended, so `apt` installs them and one can do without.
 - **`gallery-0.1.0-linux-arm64.tar.gz`** for all others: unpack it and run `./install`. It installs for one person, below `~/.local`, asks for no password, says what is
-  missing, and `./install --remove` takes it away.
+  missing, and `./install --remove` takes it away, also the one in `~/.local/share/gallery-app/current`. Only an app installed so [updates itself](#updates).
 
 An AppImage would be one file instead, but it would have to bring GTK and all below it, or need the system's as this does; it needs a program
 of others in front of the app and FUSE 2, which Ubuntu 24.04 does not install. The archive is only the app.
@@ -171,3 +171,43 @@ what is in them. Icons are made of `icon.png` without other programs. In `apps/N
 
 `apps/NAME/metainfo.xml` takes the place of the short one that is made for app stores. Packing needs no tool of Debian's and works on a Mac. With
 `SOURCE_DATE_EPOCH` set the same build gives the same files.
+
+## Updates
+
+`desktop.Updates` works as on the Mac and on Windows, with the same feed and the same key; the feed names Linux' downloads as `linux-aarch64` and
+`linux-x86_64`. The download is the `.tar.gz` of `bin/vein package`, as it is:
+
+```sh
+bin/vein package gallery --linux
+blood run feed.main -- feed updates.key build/gallery-linux-arm64/Gallery \
+    build/gallery-linux-arm64/gallery-0.1.0-linux-arm64.tar.gz https://example.com/gallery-0.1.0-linux-arm64.tar.gz
+```
+
+Run `feed` again for x64 and for the other systems, in the same folder and with the same version. `feed` runs on a Mac only so far. Fetching needs libsoup 3, which
+the packages recommend; without it the check says so.
+
+An app of a `.deb`, or one that lies where its user may not write, does not replace itself: `Updates.installs` is false, and `Updates.instead` says in the
+user's language that the system's package manager updates it. One that was only unpacked says that it has to be installed. The check works there
+too, so an app can tell that there is a new version.
+
+`./install` gives each version a folder of its own, and `current`, a link, leads to the one that is started:
+
+```
+~/.local/share/gallery-app/
+  0.1.0/  0.2.0/       a version each: app, share, licenses, install, name
+  current -> 0.1.0     what the menus and the terminal start
+  next    -> 0.2.0     downloaded, checked and on the disk: the next start tries it
+```
+
+1. The feed has to be signed with the app's key, the archive has to have its size and SHA-256, and hold this app, in that version, for this processor.
+   The signature is of the feed, so no other one is needed.
+2. The new version is unpacked beside the old one and written to the disk (`syncfs`). Only then does `next` lead to it.
+3. At the next start, at once for `Install` and when the user opens the app for `InstallAtQuit`, the old version starts the new one and watches it. When it has
+   run for two seconds, `current` leads to it, which is one renaming, and the menus get its entries.
+4. When the new one ends before that, or shows nothing for a minute, the old one is started again, and that archive is refused from then on
+   with words that say why. A trial that the computer did not survive is not repeated either; the update can be asked for anew.
+5. The old version is taken away at a start after that, when no copy of it runs.
+
+So `current` leads at every moment to a whole version that did start here, whenever the computer dies. `host/linux/update/home.blood` is the part that
+follows one version with another, `update.blood` the one that fetches. What keeps the path of the program, such as an entry that opens the app at login, asks
+`host.linux.update.home.program()`: the path of the running program has its version in it, and that folder goes with the next update.

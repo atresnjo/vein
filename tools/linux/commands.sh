@@ -92,7 +92,7 @@ package_linux() {
   # For the archive: the app's folder as it is, what the menus need beside it, and the installer.
   cp -R "$bundle" "$root/tar/app"; find "$root/tar" -name .DS_Store -exec rm {} +
   linux_share "$root/tar/share" "@PROGRAM@"; linux_licenses "$root/tar/licenses"
-  sed "s|@ID@|$ID|g; s|@PACKAGE@|$pkg|g" tools/linux/install.sh > "$root/tar/install"; printf '%s\n' "$NAME" > "$root/tar/name"; chmod +x "$root/tar/install"
+  sed "s|@ID@|$ID|g; s|@PACKAGE@|$pkg|g; s|@VERSION@|$VERSION|g" tools/linux/install.sh > "$root/tar/install"; printf '%s\n' "$NAME" > "$root/tar/name"; chmod +x "$root/tar/install"
   perl tools/linux/pack.pl tar "$root/tar" "$out/$pkg-$VERSION-linux-$arch.tar.gz" "$pkg-$VERSION" || die "the archive could not be packed"
   rm -rf "$root"
   [ -n "$LINUX_MAKER" ] || echo "vein: LINUX_MAKER in apps/$app/vein.conf says who made the package, as in: LINUX_MAKER='Ann Example <ann@example.com>'" >&2
