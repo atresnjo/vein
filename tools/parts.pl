@@ -1,7 +1,7 @@
-# DIR SIDE [MAP [OUT]]: what the host loads, in order: the `load()` of every file, and the `part()` of the parts an app needs. DIR is
-# the host as bin/vein put it together for SIDE (mac or ios). Without MAP all parts; with MAP, the linker's map of the app's Blood
-# alone, those that register a name the app's code still has (a native, a service, a source), and every part that code which is in
-# names. OUT gets each part with what brought it in.
+# DIR SIDE [MAP [OUT]]: the parts of the host, files with `pub fn part()`, that an app needs, by the names of their namespaces with `_`
+# for `.`. DIR is the host as bin/vein put it together for SIDE (mac or ios). Without MAP all of them; with MAP, the linker's map of
+# the app's Blood alone, those that register a name the app's code still has (a native, a service, a source), and every part that
+# code which is in names. OUT gets each with what brought it in.
 # DIR SIDE --left MAP PICKED: after the app is linked, whether code of a part that is not in PICKED is still in it; it would run before
 # that part's `part()`.
 use strict; use warnings; use File::Find;
@@ -9,10 +9,7 @@ my ($dir, $side, @rest) = @ARGV;
 sub file { local $/; open my $h, '<', $_[0] or die "$_[0]: $!\n"; <$h> }
 my (@files, %text, %ns, %space);
 find({ no_chdir => 1, wanted => sub { push @files, $_ =~ s{^\Q$dir\E/}{}r if /\.blood$/ && !/_tests\.blood$/ } }, map { "$dir/host/$_" } 'shared', $side);
-# In the order they load: base.blood of the system, which makes the classes others are made from, then host/shared, then the rest of
-# the system's folder, each in the order of the paths.
-sub rank { $_[0] eq "host/$side/base.blood" ? 0 : $_[0] =~ m{^host/shared/} ? 1 : 2 }
-@files = sort { rank($a) <=> rank($b) || $a cmp $b } @files;
+@files = sort @files;
 for my $f (@files) {
   $text{$f} = file("$dir/$f");
   ($ns{$f}) = $text{$f} =~ /^namespace ([a-z0-9_.]+)/m or next;
@@ -20,7 +17,7 @@ for my $f (@files) {
 }
 my @parts = grep { $text{$_} =~ /^pub fn part\(\)/m } @files;
 my %part = map { $_ => 1 } @parts;
-sub export { 'vein_load_' . ($ns{$_[0]} =~ tr/./_/r) }
+sub export { $ns{$_[0]} =~ tr/./_/r }
 
 if (@rest && $rest[0] eq '--left') {
   my (undef, $map, $picked) = @rest;
@@ -101,8 +98,7 @@ else {
   }
 }
 my $out = $rest[1] ? do { open my $h, '>', $rest[1] or die "$rest[1]: $!\n"; $h } : undef;
-for my $f (@files) {
-  next unless $why{$f} || $text{$f} =~ /^pub fn load\(\)/m;
+for my $f (grep { $why{$_} } @parts) {
   print export($f), "\n";
-  print $out "$f\t$why{$f}\n" if $out && $why{$f};
+  print $out "$f\t$why{$f}\n" if $out;
 }
