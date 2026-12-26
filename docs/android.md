@@ -12,7 +12,7 @@ read together before that, and what only a phone can confirm.
 
 ## How Blood gets there
 
-**Blood 0.0.23, the version Vein is pinned to, builds for Android itself.** `blood build PKG --emit cdylib --target
+**Blood 0.0.24, the version Vein is pinned to, builds for Android itself.** `blood build PKG --emit cdylib --target
 android-arm64` compiles with the NDK's clang for API 28 and links an ELF shared library with 16 KB pages, as Android 15
 wants. Blood finds the NDK by `ANDROID_NDK_HOME`. It has no other Android target: no x86_64, and no static library for Android. Emulators on a Mac
 with Apple silicon are arm64, so that is no loss for now.

@@ -34,7 +34,7 @@ create, replace all, change every 10th, select, swap two, remove one, add 1,000,
 
 ## Build and run Vein's side
 
-Needs a Mac with Apple silicon, Xcode and Blood 0.0.23 (`bin/vein doctor`).
+Needs a Mac with Apple silicon, Xcode and Blood 0.0.24 (`bin/vein doctor`).
 
 ```sh
 git clone -b bench-compare https://github.com/atresnjo/vein.git && cd vein
@@ -121,7 +121,7 @@ npm run measure -- long,search,grid,table,counts 5   # leave it open: it hands o
 npm run ios                        # in a second terminal: expo run:ios --configuration Release, on a simulator
 ```
 
-It needs Node 22.13 or newer, Blood 0.0.23, a clang that writes WebAssembly (`brew install llvm lld`), Xcode and
+It needs Node 22.13 or newer, Blood 0.0.24, a clang that writes WebAssembly (`brew install llvm lld`), Xcode and
 CocoaPods. In a release build Blood Native runs its Blood as a static library built by a CocoaPods script phase, not as
 JavaScript (`docs/ARCHITECTURE.md`). On an iPhone: `npx expo run:ios --configuration Release --device`. The app asks for
 jobs at `http://localhost:9099` (`examples/bench/index.js`, `SERVER`), which on a phone is the phone itself: point it at

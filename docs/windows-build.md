@@ -104,7 +104,7 @@ extern service Disk {
 
 ## How Blood gets there
 
-Blood 0.0.23 knows Windows as a target, with its own code for memory, threads, files, processes and sockets, and needs no
+Blood 0.0.24 knows Windows as a target, with its own code for memory, threads, files, processes and sockets, and needs no
 change. It does not write a static library for it, so `bin/vein` has it write LLVM code instead (`--emit cdylib
 --emit-ir`), compiles that with the flags Blood names, and links it with the host. Compiled pieces are kept by their
 content, so only what changed is compiled again.
