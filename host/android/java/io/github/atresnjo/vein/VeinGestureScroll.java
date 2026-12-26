@@ -145,6 +145,7 @@ final class VeinGestureScroll extends VeinScroll {
         int x = getScrollX();
         return d < 0 ? x > minX() : d > 0 && x < maxX();
     }
+    @Override public boolean dispatchTouchEvent(MotionEvent e) { VeinGesture.dispatching(this, e); return super.dispatchTouchEvent(e); }
     /** As the system's scroll view: what is in it waits to look pressed, and a slider waits for the finger to go sideways. */
     @Override public boolean shouldDelayChildPressedState() { return true; }
     /** A view inside that keeps the finger from the start (a wheel, a map, the terminal) lifts no row. */

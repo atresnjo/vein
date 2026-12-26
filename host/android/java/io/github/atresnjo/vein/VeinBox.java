@@ -69,6 +69,7 @@ public class VeinBox extends ViewGroup {
     @Override protected LayoutParams generateDefaultLayoutParams() { return new Frame(); }
     @Override protected boolean checkLayoutParams(LayoutParams p) { return p instanceof Frame; }
     @Override public boolean shouldDelayChildPressedState() { return false; }
+    @Override public boolean dispatchTouchEvent(MotionEvent e) { VeinGesture.dispatching(this, e); return super.dispatchTouchEvent(e); }
     /** A box that takes typed characters by itself brings up the keyboard on the screen: `VeinFieldKeys`. */
     @Override public boolean onCheckIsTextEditor() { return VeinFieldKeys.typing(this); }
     @Override public android.view.inputmethod.InputConnection onCreateInputConnection(android.view.inputmethod.EditorInfo info) { return VeinFieldKeys.connect(this, info); }
