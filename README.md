@@ -107,6 +107,9 @@ pub fn on(mut s: State, move msg: Msg, mut _c: vein.Cmds<Msg>) {
 
 `apps/gallery/vein.conf` uses both.
 
+On the Mac and iOS the build warns of a part for `USES` that the app seems to use but does not name. Of the other parts of the
+host, such as controls of the system, editors and services, an app has those its code uses, by itself.
+
 ## Tests and checks
 
 `bin/vein test` runs the tests without a window, in a few seconds. Among them can be tests of an app's interface: a
