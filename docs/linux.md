@@ -331,7 +331,8 @@ The terminal takes its drops by `take` and types them.
 
 `host/linux/system/` has a file for each: `kit.blood` is what they share (memory in `Fixed`s, threads for the disk, those who listen, D-Bus with
 values written as GLib writes them), `portal.blood` asks the desktop's portal. Nothing here waits on the main thread but calls to the bus that
-are answered at once. A service that this desktop has not answers `Unsupported` with words that say what is missing; an app shows them or hides
+are answered at once. What another program answers may be anything: `kit.child`, `text_at` and the like answer nothing for what is of another kind,
+where GLib would end the app. A service that this desktop has not answers `Unsupported` with words that say what is missing; an app shows them or hides
 the button.
 
 | What | How | Where it is missing |
@@ -357,6 +358,7 @@ the button.
 | Shortcuts in every app | X11: from the server. Wayland: the portal's `GlobalShortcuts` (KDE, GNOME from 48), which asks the user and may give other keys | told as taken |
 | Displays | GDK's monitors. A name of the screen itself is its id | the room panels take is known on X11 alone |
 | Power, sleep, network | UPower, logind, NetworkManager and GIO's network monitor | |
+| The performance monitor | `monitor.blood`: `--fps`, `VEIN_FPS` and `system.set_monitor`; the main thread's work is the time between two waits of GTK's loop. The panel is a popover, which is not counted | the refresh rate where the desktop does not say it |
 | Alarms, a share sheet, a sensor for fingers | | everywhere: `Unsupported` |
 
 A script (`VEIN_SCRIPT`) asks the user nothing and leaves nothing on the desktop: dialogs answer as cancelled, items of the tray do not show.
