@@ -64,6 +64,7 @@ few instructions in their place that load it at the first call. Ask `vein_has_we
 | `host/linux/system/` | `ops.blood` answers the operations of the protocol for files, programs, links, the clipboard; and the services | system |
 | `host/linux/update/` | The updates of an app its user installed: `update.blood` fetches and unpacks, `home.blood` tries the new version and goes back when it does not start ([linux-build.md](linux-build.md#updates)) | build |
 | `host/linux/media/` | web views, video, sound, recording, camera, map, location, speech | media |
+| `host/linux/overlay/` | overlays and sheets in a layer above each window (`layer.blood`, `place.blood`), or in popovers that may leave it (`popup.blood`); what closes them, the focus they take and give back; the menu bar, commands, context menus, the menus of texts and `native.held` as GTK's menus (`menu.blood`, `held.blood`); the service `alert` | overlays |
 | `host/linux/native/` | the components of `native/` as GTK's own widgets, the kinds `K_BUTTON`, `K_SWITCH`, `K_SEGMENTS`, `K_SPINNER` and `K_TABS`; navigation (`VeinNav`: stacks, tabs, split views) and the toolbar in the window's `GtkHeaderBar`. One namespace, `host.linux.native`; `c.blood` has `gtk.Ui` | controls |
 | `host/linux/term/` | the terminal (`view.blood`, `ink.blood`, on the model of `host/win/term`) and the programs of `system.spawn`, with pipes or a pseudo terminal (`process.blood`) | terminal |
 | `host/linux/drop/` | rows of a list dragged to another place (`lift.blood`, facet 210); files into the app and out of it (`files.blood`, facets 13 and 230) | drag and drop |
@@ -264,6 +265,7 @@ GTK 4.14 does not tell assistive technology these, so Vein cannot on Linux:
 | Accessibility | `host/linux/access/` | the section above; `tree.blood` finds the elements, `shape.blood` answers GTK, `put.blood` tells it |
 | System | `host/linux/system/` | `ops.blood`, then the services by `on_call` |
 | Media | `host/linux/media/` | components by `on_native`; their libraries load at the first call |
+| Overlays | `host/linux/overlay/` | a layer of no node's, last in each root view; popovers without `autohide` unless the user just opened one, which then takes the keyboard; menus at the pointer once the press ends |
 | Controls | `host/linux/native/` | each control GTK's own, measured by a widget of it that is never shown; what the user does is told, and the control shows the app's value again |
 | Terminal | `host/linux/term/` | `term` by `on_native`, facet 570; the source `program` and the calls `program.*` |
 | Drag and drop | `host/linux/drop/` | facets 13, 210 and 230; the rows it drags are moved by `host.linux.scroll.shift` |
