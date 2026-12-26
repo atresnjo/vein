@@ -159,6 +159,29 @@ let _ = gtk.GLib.g_timeout_add(ms, gtk.Fn.i_u({ data => fired(data) }), request.
 `VEIN_OUTLINES=1` draws the edge of every view: red boxes, blue texts, green scroll views. What nobody registered yet is said once in the
 log, `vein: not on Linux yet: facet 206`, and the app goes on.
 
+## Texts, and what other parts ask of them
+
+The text part (`host/linux/text/`) answers for text nodes, fields and areas, and the code editor. Two parts build on it.
+
+**Menus of texts** are the overlays part's: it shows the popover, the text part says what is in it.
+`host/linux/text/acts.blood` has the interface:
+
+- The overlays register what opens a menu: `host.linux.text.acts.on_menu(host.linux.Hooks.call({ _, move r => … }))`. Its fields, read
+  with `plug`: the slot, `x` and `y` in the slot's view, whether a key asked for it (1) or the pointer (0), and the link under the
+  pointer (`plug.text`, "" for none). A text node asks on a press of the menu's button. The code editor asks after its app has heard of
+  the press, and only if the app shows no menu of its own.
+- The entries are `text::Act`s, numbered as `host.Act_*`: Undo 0, Redo 1, Cut 2, Copy 3, Paste 4, Delete 5, Select All 6.
+  `acts.can(slot, act)` says whether one does something now; `acts.act(slot, act)` does it. Both work for text nodes, fields and areas,
+  and code editors.
+- Fields and areas are `GtkText` and `GtkTextView` and show GTK's own menu until the overlays give them theirs.
+
+**Assistive technology** reads text nodes through `host/linux/text/reads.blood`:
+
+- `is_text`, `words`, `selectable`, `selection`, `select`, `boxes(from, to)`, `at(x, y)`, `line(at)`, `links`, `follow(n)`.
+- Places are bytes of the words. Boxes are points in the node's view.
+- Fields and areas are GTK widgets and speak through GTK's own accessibility.
+- A code editor's view has the data `vein-edits`; `code_value(slot)` gives its text.
+
 ## Where the others stand
 
 | Part | Folder | Begins with |
