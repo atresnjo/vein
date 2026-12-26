@@ -11,9 +11,12 @@ stage_linux() {
   rsync -a --delete --include='*/' --include='*.blood' --exclude='*' gtk "$1/"
   rsync -a --delete --exclude=/load.blood --exclude=/consts.blood --exclude=/package.blood $parts --include='*/' --include='*.blood' --exclude='*' host/linux/ "$1/host/linux/"
   set +f
-  # Files of host/win that know nothing of Windows, as they are: tools/linux/shared lists them.
-  if [ -d "$1/host/win" ]; then (cd "$1" && find host/win -name '*.blood') | while IFS= read -r f; do grep -qx "$f" tools/linux/shared || rm "$1/$f"; done; fi
-  rsync -a --files-from=tools/linux/shared ./ "$1/"
+  # Files of host/win that know nothing of Windows, as they are: tools/linux/shared lists them. The folder is kept, so it may have
+  # some of another branch or of an older list.
+  if [ -d "$1/host/win" ]; then
+    find "$1/host/win" -type f | while IFS= read -r f; do grep -qxF "${f#"$1/"}" tools/linux/shared 2>/dev/null || rm "$f"; done
+  fi
+  [ ! -f tools/linux/shared ] || rsync -a --files-from=tools/linux/shared ./ "$1/"
   for f in "$1"/host/*.blood; do case $f in */load.blood | */consts.blood | */package.blood) ;; *) [ ! -e "$f" ] || rm "$f" ;; esac; done
   {
     printf '/// `host` for Linux, put together by bin/vein: see docs/linux.md.\nPackage {\n    name: "host"\n    version: "0.1.0"\n'

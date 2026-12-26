@@ -68,11 +68,23 @@ run_linux() {
   if [ "$(linux_here)" = "$arch" ] && [ -n "${WAYLAND_DISPLAY:-}${DISPLAY:-}" ]; then exec "$bundle/$NAME"; fi
   linux_place
   echo "vein: $NAME opens on a desktop without a screen. Beside it: ${within:+$within }tools/linux/act $kind shot build/shot.png" >&2
-  exec $within $desk "$bundle/$NAME"
+  linux_app
 }
+# Exits with 1 when the app ended before the last line of the script, too: host/linux/script.blood.
 script_linux() {
   build_linux >/dev/null; linux_place
-  VEIN_SCRIPT=$script VEIN_HAND="tools/linux/act $kind" exec $within $desk "$bundle/$NAME"
+  VEIN_SCRIPT=$script VEIN_HAND="tools/linux/act $kind"; export VEIN_SCRIPT VEIN_HAND
+  linux_app
+}
+# Runs the app in its place until it ends, and exits as it did. Docker answers 0 when it loses sight of what it runs, and leaves it
+# running when it is stopped itself: so the app's end is written down in there, and whoever stops this stops the app.
+linux_app() {
+  at=$(mktemp -d "$out/run.XXXXXX")
+  let_go() { [ ! -f "$at/pid" ] || $within kill "$(cat "$at/pid")" 2>/dev/null || true; rm -rf "$at"; }
+  trap 'let_go; exit 130' INT TERM HUP
+  $within $desk sh -c '"$0" & echo $! > "$1/pid"; wait $!; code=$?; echo $code > "$1/ended"; exit $code' "$bundle/$NAME" "$at" & wait $! || true
+  code=$(cat "$at/ended" 2>/dev/null) || { let_go; die "lost sight of $NAME before it ended${within:+: the connection to the container broke}"; }
+  rm -rf "$at"; exit "$code"
 }
 # The tests, on Linux itself.
 test_linux() {
