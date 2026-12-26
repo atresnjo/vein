@@ -594,7 +594,7 @@ What differs from the Mac, or is left out:
 - `Hidden` is `Accessory` that never comes to the front. `app hide` minimizes the windows, or hides them when the taskbar does not have them.
 - **Notices**: Windows does not ask, so `NotAsked` is never the answer. It has nothing that repeats: two weeks of hours, two months of days,
   a year of weeks, two of months and five of years are planned, and more at each start and twice a day. A sound of the app's own (.wav) comes only with
-  a notice shown now, and `group` does nothing. Five buttons at most.
+  a notice shown now, and `group`, `badge`, `picture`, `importance` and `system.get_notices` are for Apple's systems. Five buttons at most.
 - **Windows Hello** has no place for the app's reason where a secret is opened, and there is no other way in without it.
 - A shortcut for all apps hears of the release by looking 50 times a second while the key is down.
 - `power` never says how hot the computer is. `life` says `Background` while no window shows, minimized ones too.

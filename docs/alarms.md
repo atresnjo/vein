@@ -26,7 +26,7 @@ both buttons and a sound file the app ships can be given.
 | | `.Alarms`: iOS 26 and newer | `.Notices`: iOS 17.4 to 25, macOS |
 |---|---|---|
 | What it is | AlarmKit, the system's alarms | scheduled notifications |
-| Silent switch, Focus | rings through both | silent with the switch; a Focus holds it back unless the app has the time sensitive entitlement |
+| Silent switch, Focus | rings through both | silent with the switch; a Focus holds it back unless the app names `time-sensitive` in `USES` |
 | How long | until the user stops or snoozes it | one sound of at most 30 seconds, then a notification in the list |
 | Where | full screen on the Lock Screen, in the Dynamic Island, on the Home Screen | a banner |
 | Stop and snooze | buttons of the alert | actions of the notification: they show when the user holds it |
