@@ -29,6 +29,7 @@ The folder's name is the last part of its bundle ID, after the app's ID: letters
 | `KIND` | what it is, one of the list below, or Apple's own name of the extension point, `com.apple.…` |
 | `CLASS` | the class Apple makes, without its module: a Swift class of the extension, or one made in Blood. Kinds that begin at `@main`, as widgets do, have none |
 | `PLIST` | XML for its `Info.plist`, as in `vein.conf`. It joins what is there, so `<key>NSExtension</key><dict><key>NSExtensionAttributes</key>…</dict>` adds to `NSExtension` |
+| `SWIFT` | Swift files from elsewhere in the app's folder that it shares, such as `swift/doors.swift` |
 | `NAME` | what people see, if not the app's name |
 | `PROFILE` | its provisioning profile, if it does not lie with the others |
 | `KIT=1` | an extension point of ExtensionKit that is not in the list |
@@ -69,8 +70,19 @@ The other way round, a Swift function marked `@_cdecl("st_shield") public func �
 pub extern service Doors { fn shield(store: [u8], chosen: [u8]) -> i32 = "st_shield"; }
 ```
 
+### In Blood alone
+
+An extension without Swift says in Blood where it starts, since its class has to be there before iOS looks for it: it exports
+`vein_extension(argc, argv)`, makes its class with `objc.kind` and calls `NSExtensionMain`. It also exports three functions the
+package `objc` calls by name, `vein_add_method`, `vein_function` and `vein_trapped`. `apps/tally/extensions/share/share.blood` is a whole one
+to copy from. It only works for kinds whose class Objective-C knows, such as `share`, `action` and the notification ones. Widgets and what
+belongs to Screen Time need Swift.
+
+### Code for several
+
 Code both the app and its extensions use is a package of its own in the app's folder, `apps/tally/rules/package.blood`, which
-their packages name in `deps`. The name of a package has to be the only one in Vein. A trap in Blood ends the call, which answers 0, and not the extension.
+their packages name in `deps`; Swift they share is named in `SWIFT`. The name of a package has to be the only one in Vein. A trap in Blood
+ends the call, which answers 0, and not the extension. `bin/vein test APP` runs the tests of the extensions too.
 
 ## What they share
 
@@ -137,5 +149,6 @@ Controls), and make a profile.
 
 ## On the Mac
 
-Extensions are for the iPhone only so far. An extension of a Mac app needs a sandbox, `Contents/PlugIns` and a signature
-with a team, as the system loads no other.
+The app's Swift files, `native.swift` and `system.ask_swift` work on the Mac too. Extensions are for the iPhone only so far. What a Mac
+app would need: the build for the Mac into `Contents/PlugIns`, the App Sandbox entitlement, without which macOS takes no extension, and a
+group whose name begins with the team, so a signature with a team in development as well.
