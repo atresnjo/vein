@@ -487,17 +487,38 @@ final class VeinMediaPlayer extends VeinMedia.Box implements VeinLife.Life {
         }
         Rect hint = new Rect();
         if (getGlobalVisibleRect(hint)) b.setSourceRectHint(hint);
+        b.setActions(java.util.Collections.singletonList(toggle()));
         return b;
     }
+    /** The floating window's button: pause while it plays, play while it does not. */
+    private android.app.RemoteAction toggle() {
+        Context c = Vein.context;
+        if (!heard) {
+            heard = true;
+            android.content.IntentFilter f = new android.content.IntentFilter(TOGGLE);
+            android.content.BroadcastReceiver r = new android.content.BroadcastReceiver() {
+                @Override public void onReceive(Context x, Intent i) { VeinMediaPlayer p = floater; if (p != null) { if (p.playing) p.pause(true); else p.play(true); } }
+            };
+            if (Build.VERSION.SDK_INT >= 33) c.registerReceiver(r, f, Context.RECEIVER_NOT_EXPORTED); else c.registerReceiver(r, f);
+        }
+        android.app.PendingIntent go = android.app.PendingIntent.getBroadcast(c, 0, new Intent(TOGGLE).setPackage(c.getPackageName()),
+            android.app.PendingIntent.FLAG_IMMUTABLE | android.app.PendingIntent.FLAG_UPDATE_CURRENT);
+        String title = playing ? "Pause" : "Play";
+        android.graphics.drawable.Icon icon = android.graphics.drawable.Icon.createWithResource("android", playing ? android.R.drawable.ic_media_pause : android.R.drawable.ic_media_play);
+        return new android.app.RemoteAction(icon, title, title, go);
+    }
+    private static final String TOGGLE = "io.github.atresnjo.vein.FLOAT_TOGGLE";
+    private static boolean heard;
     /** With `floating` and while it plays, it floats by itself when the user leaves the app (Android 12 and later). */
     private void floating() {
         if (!canFloat()) return;
-        boolean wants = !over && (flags & P_FLOATING) != 0 && playing;
+        // While it floats it stays the one that floats, paused or not, and its button follows.
+        boolean wants = !over && (flags & P_FLOATING) != 0 && playing || floats;
         if (wants) floater = this; else if (floater == this) floater = null;
-        if (Build.VERSION.SDK_INT >= 31) {
-            try { Vein.activity.setPictureInPictureParams(floater == null ? new PictureInPictureParams.Builder().setAutoEnterEnabled(false).build() : floater.params().setAutoEnterEnabled(true).build()); }
-            catch (RuntimeException e) { VeinMedia.complain("floating", e); }
-        }
+        try {
+            if (Build.VERSION.SDK_INT >= 31) Vein.activity.setPictureInPictureParams(floater == null ? new PictureInPictureParams.Builder().setAutoEnterEnabled(false).build() : floater.params().setAutoEnterEnabled(floater.playing).build());
+            else if (floats) Vein.activity.setPictureInPictureParams(params().build());
+        } catch (RuntimeException e) { VeinMedia.complain("floating", e); }
     }
     private void enterFloat() {
         if (!canFloat() || (flags & P_FLOATING) == 0) return;
@@ -552,6 +573,7 @@ final class VeinMediaPlayer extends VeinMedia.Box implements VeinLife.Life {
             if (was.getParent() instanceof ViewGroup) ((ViewGroup) was.getParent()).removeView(was);
         }
         background();
+        floating();
         emit(VeinMedia.ON_PLAY_FLOAT, on ? 1 : 0, null);
         if (!on) life(VeinLife.front);
     }
