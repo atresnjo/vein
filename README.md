@@ -109,7 +109,9 @@ pub fn on(mut s: State, move msg: Msg, mut _c: vein.Cmds<Msg>) {
 
 ## Tests and checks
 
-`bin/vein test` runs the tests without a window, in a few seconds. `bin/vein check` (about a minute) builds the Gallery for
+`bin/vein test` runs the tests without a window, in a few seconds. Among them can be tests of an app's interface: a
+`vein.Probe` starts the app in a plain test, taps, types, scrolls and lets time pass, and checks what it shows, as
+[Tests of the interface](docs/ui-tests.md) tells. `bin/vein check` (about a minute) builds the Gallery for
 development and drives it off the screen: it opens every page of `apps/gallery/checks`, looks for the texts that line
 names in the accessibility tree, and does the steps below it, such as Shift and the arrows by emoji in the code editor, a
 drag with a tick, jumps to a list's ends, sheets, menus and links. It also has the running app check every method the host
@@ -136,6 +138,7 @@ one line in `apps/gallery/checks`: its name, `:`, and texts it shows, between `|
 
 ## More
 
+- [Tests of the interface](docs/ui-tests.md)
 - [An app in another app](docs/embedding.md)
 - [Texts in several languages](docs/translations.md)
 - [Views from right to left](docs/direction.md)

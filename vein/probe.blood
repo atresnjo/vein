@@ -11,6 +11,7 @@ pub fn event_env(mut out: std.bytes.Bytes, kind: u32, e: Env) {
     for n in [e.w, e.h, e.safe.l, e.safe.t, e.safe.r, e.safe.b] { b.push_u32_le(n.to_bits()) }
     b.push_u32_le(if e.dark { 1 } else { 0 }); b.push_u32_le(e.platform.code())
     b.push_u64_le(e.now_ms); b.push_u32_le(e.tz_min.to_u32()); b.push_u32_le(e.text_scale.to_bits())
+    b.push_u32_le(if e.rtl { 1 } else { 0 }); b.push_u32_le(e.emoji); b.push_u32_le(e.speaks)
     event(mut out, kind, 0, 0.0, 0.0, b)
 }
 
@@ -48,3 +49,681 @@ pub fn count_ops(b: [u8]) -> Ops {
     }
     o
 }
+
+// An app in a test, as its user sees it: docs/ui-tests.md.
+
+/// What a `Probe` needs of an app. Its tests say it once, with the app's own functions:
+/// `impl vein.App<Msg> for State { fn init(mut s: State, mut c: vein.Cmds<Msg>) { init(mut s, mut c) } … }`, and the
+/// same for `view` and `on`.
+pub trait App<Msg> {
+    fn init(mut s: Self, mut c: Cmds<Msg>)
+    fn view(s: Self, mut v: View<Msg>)
+    fn on(mut s: Self, move msg: Msg, mut c: Cmds<Msg>)
+}
+
+/// An app in a test: the real runtime, layout and diff, with a host that stands in for the system's (stand_in.blood).
+/// A test acts on what the window shows, as its user does, and looks at what it shows then.
+///
+/// Things are named by a target: a key, a `View.test_id`, `a/b` for a `b` inside an `a`, else the text something
+/// shows, else the name assistive technology hears. A target that names nothing, or several things that show, fails
+/// the test and says what the window has.
+pub struct Probe<S, Msg> {
+    /// The app's runtime: its `state` and the frame on screen.
+    app: Runtime<S, Msg>
+    /// The window: its size and safe area, light or dark, the platform, the text size, and the clock in `now_ms`.
+    env: Env
+    priv out: Vec<u8>
+    /// What the stand-in host tells the app next: answers, scrolls.
+    priv next: std.bytes.Bytes
+    priv asked: Vec<Asked>
+    priv timers: Vec<Timer>
+    priv files: Vec<File>
+    priv moved: Vec<u32>
+    /// The container whose menu is open, and the node that has the focus.
+    priv menu: u64 = 0
+    priv focus: u64 = 0
+    priv warned: str = ""
+}
+
+/// Starts the app with `state` in a window as `env` describes: `w` and `h`, `dark`, `platform`, `text_scale`, and the
+/// time it is in `now_ms` and `tz_min`. It runs as in a development run: keys that two siblings share fail the test.
+pub fn Probe.open<S: App<Msg> + std.Storable, Msg: std.Storable>(move state: S, env: Env) -> Probe<S, Msg> needs { std.test.Asserts } {
+    let t = Probe<S, Msg> {
+        app: Runtime.new<S, Msg>(move state), env, out: Vec.zeroed_u8(65536), next: std.bytes.Bytes.new()
+        asked: [], timers: [], files: [], moved: []
+    }
+    let e = std.bytes.Bytes.new()
+    event_env(mut e, EV_START, env)
+    // Slot 1 starts a development run.
+    e.put_u32_le(4, 1)
+    t.run(e)
+    t
+}
+
+/// The app's state.
+pub fn Probe.state<S: App<Msg> + std.Storable, Msg: std.Storable>(t: Probe<S, Msg>) -> view S { t.app.state }
+
+/// Puts the window in another state: resized, dark, with larger text. The clock stays the probe's.
+pub fn Probe.set_env<S: App<Msg> + std.Storable, Msg: std.Storable>(mut t: Probe<S, Msg>, env: Env) needs { std.test.Asserts } {
+    let now = t.env.now_ms
+    t.env = env
+    t.env.now_ms = now
+    let e = std.bytes.Bytes.new()
+    event_env(mut e, EV_ENV, t.env)
+    t.run(e)
+}
+
+// Acting
+
+/// Taps what `target` names, as a finger or the mouse does: a button, a row, a card, a title of segments or tabs, a
+/// switch, an item of an open menu. A text inside something that takes taps taps that.
+pub fn Probe.tap<S: App<Msg> + std.Storable, Msg: std.Storable>(mut t: Probe<S, Msg>, target: str) needs { std.test.Asserts } {
+    let .Some(h) = t.find(target, "tap") else { return }
+    let f = t.app.frame()
+    let n = f.nodes[h.i]
+    let e = std.bytes.Bytes.new()
+    if h.item != NOTHING { if t.usable(h.i, target) { event(mut e, EV_PICK, n.slot, h.item.to_f32(), 0.0, []) } }
+    else if n.kind == K_SWITCH { if t.usable(h.i, target) { event(mut e, EV_TOGGLE, n.slot, 0.0, 0.0, []) } }
+    else if n.kind == K_FIELD || n.kind == K_AREA { t.focus = n.id; return }
+    else if n.kind == K_NATIVE { if t.usable(h.i, target) { event(mut e, EV_CUSTOM, n.slot, NATIVE_PRESS.to_f32(), 0.0, []) } }
+    else {
+        let k = t.taker(h.i)
+        if k == NOTHING { std.test.fail_msg("tap \"$target\": nothing there takes a tap: ${t.line(h.i)}"); return }
+        if !t.usable(k, target) { return }
+        let at = f.nodes[k]
+        if at.flags & F_TAP != 0 || at.kind == K_BUTTON || at.kind == K_MENU_ITEM || at.kind == K_COMMAND { event(mut e, EV_TAP, at.slot, 0.0, 0.0, []) }
+        else {
+            // Something that follows the pointer itself: a press and a release in its middle.
+            for phase in [POINT_DOWN, POINT_UP] {
+                let b = std.bytes.Bytes.new()
+                put_u32(mut b, phase)
+                for x in [at.w / 2.0, at.h / 2.0, at.w, at.h, 0.0, 0.0, 0.0, 0.0] { put_f32(mut b, x) }
+                for x in [0u32, 0, 1] { put_u32(mut b, x) }
+                event(mut e, EV_CUSTOM, at.slot, ON_POINTER.to_f32(), 0.0, b)
+            }
+        }
+    }
+    t.menu = 0
+    t.run(e)
+}
+
+/// Presses and holds what `target` names: opens its menu, whose items `tap` can then choose, or tells its `View.hold`.
+pub fn Probe.hold<S: App<Msg> + std.Storable, Msg: std.Storable>(mut t: Probe<S, Msg>, target: str) needs { std.test.Asserts } {
+    let .Some(h) = t.find(target, "hold") else { return }
+    let f = t.app.frame()
+    let k = h.i
+    while true {
+        let n = f.nodes[k]
+        let e = std.bytes.Bytes.new()
+        if f.facet_at(k, FACET_HOLD) != 0 { event(mut e, EV_CUSTOM, n.slot, ON_HOLD.to_f32(), 0.0, []); t.run(e); return }
+        if n.flags & F_MENU != 0 || has_menu(f, k) { t.menu = n.id; event(mut e, EV_MENU, n.slot, 0.0, 0.0, []); t.run(e); return }
+        if n.parent == 0xFFFF_FFFF { break }
+        k = n.parent.to_u64()
+    }
+    std.test.fail_msg("hold \"$target\": nothing there has a menu or takes a long press: ${t.line(h.i)}")
+}
+
+/// Whether node `i` has items of a context menu.
+fn has_menu(f: Frame, i: u64) -> bool {
+    let c = i + 1
+    while c < f.nodes[i].end.to_u64() { if f.nodes[c].kind == K_MENU_ITEM { return true }; c = f.nodes[c].end.to_u64() }
+    false
+}
+
+/// Puts `text` in the field `target` names, in place of what it has, as typing does; it has the focus then. A
+/// component that takes typed keys (`View.keys` with `"text"`) gets them.
+pub fn Probe.fill<S: App<Msg> + std.Storable, Msg: std.Storable>(mut t: Probe<S, Msg>, target: str, text: str) needs { std.test.Asserts } {
+    let .Some(h) = t.find(target, "fill") else { return }
+    if !t.usable(h.i, target) { return }
+    let f = t.app.frame()
+    let n = f.nodes[h.i]
+    let e = std.bytes.Bytes.new()
+    t.focus = n.id
+    if n.kind == K_FIELD || n.kind == K_AREA { event(mut e, EV_TEXT, n.slot, 0.0, 0.0, text) }
+    else if n.kind == K_NATIVE { event(mut e, EV_CUSTOM, n.slot, NATIVE_TEXT.to_f32(), 0.0, text) }
+    else {
+        let k = t.keys_for(h.i, "text:")
+        if k == NOTHING { std.test.fail_msg("fill \"$target\": it takes no text: ${t.line(h.i)}"); return }
+        event(mut e, EV_CUSTOM, f.nodes[k].slot, ON_KEY.to_f32(), 0.0, "text:$text")
+    }
+    t.run(e)
+}
+
+/// Return in the field `target` names.
+pub fn Probe.submit<S: App<Msg> + std.Storable, Msg: std.Storable>(mut t: Probe<S, Msg>, target: str) needs { std.test.Asserts } {
+    let .Some(h) = t.find(target, "submit") else { return }
+    if !t.usable(h.i, target) { return }
+    let n = t.app.frame().nodes[h.i]
+    let e = std.bytes.Bytes.new()
+    event(mut e, if n.kind == K_NATIVE { EV_CUSTOM } else { EV_SUBMIT }, n.slot, if n.kind == K_NATIVE { NATIVE_SUBMIT.to_f32() } else { 0.0 }, 0.0, [])
+    t.run(e)
+}
+
+/// Sets a control as its user would: a switch or checkbox on (1) or off (0), the position of the chosen segment, tab
+/// or menu entry, the value of a slider or stepper.
+pub fn Probe.set<S: App<Msg> + std.Storable, Msg: std.Storable>(mut t: Probe<S, Msg>, target: str, value: f32) needs { std.test.Asserts } {
+    let .Some(h) = t.find(target, "set") else { return }
+    if !t.usable(h.i, target) { return }
+    let f = t.app.frame()
+    let n = f.nodes[h.i]
+    let name = std.text.from_utf8_lossy(f.text_of(h.i))
+    let on = value != 0.0
+    let e = std.bytes.Bytes.new()
+    if n.kind == K_SWITCH { if on != (n.value == 1) { event(mut e, EV_TOGGLE, n.slot, 0.0, 0.0, []) } }
+    else if n.kind == K_SEGMENTS || n.kind == K_TABS { event(mut e, EV_PICK, n.slot, value, 0.0, []) }
+    else if n.kind == K_NATIVE && (name == "switch" || name == "checkbox" || name == "radio") { if on != (get_u32(f.data_of(h.i), 0) == 1) { event(mut e, EV_CUSTOM, n.slot, NATIVE_PRESS.to_f32(), 0.0, []) } }
+    else if n.kind == K_NATIVE && (name == "segmented" || name == "popup" || name == "pulldown") { event(mut e, EV_CUSTOM, n.slot, NATIVE_CHOOSE.to_f32(), value, []) }
+    else if n.kind == K_NATIVE && name == "slider" { let b = std.bytes.Bytes.new(); put_u32(mut b, 1); event(mut e, EV_CUSTOM, n.slot, NATIVE_SLIDE.to_f32(), value, b) }
+    else if n.kind == K_NATIVE { event(mut e, EV_CUSTOM, n.slot, NATIVE_VALUE.to_f32(), value, []) }
+    else { std.test.fail_msg("set \"$target\": it is no control with a value: ${t.line(h.i)}"); return }
+    t.run(e)
+}
+
+/// Scrolls the scroll view or list `target` names to `y`, or along a sideways one to `y` points, as far as it goes.
+pub fn Probe.scroll<S: App<Msg> + std.Storable, Msg: std.Storable>(mut t: Probe<S, Msg>, target: str, y: f32) needs { std.test.Asserts } {
+    let .Some(h) = t.find(target, "scroll") else { return }
+    let k = if t.app.frame().nodes[h.i].kind == K_SCROLL { h.i } else { t.app.shown.scroll_around(h.i) }
+    if k == NOTHING { std.test.fail_msg("scroll \"$target\": it is in no scroll view: ${t.line(h.i)}"); return }
+    let n = t.app.frame().nodes[k]
+    let s = t.app.scrolls.find(n.id)
+    let sideways = n.flow is .Row || (s != NOTHING && t.app.scrolls.all[s].sideways)
+    if sideways { t.scroll_slot(n.slot, y, 0.0) } else { t.scroll_slot(n.slot, 0.0, y) }
+    t.settle()
+}
+
+/// Scrolls the scroll view or list `scroll` names from its top, a screen at a time, until `target` is in it, and then
+/// until it shows. The rows of a long list are only described near what shows, so this finds a row that is not there yet.
+pub fn Probe.scroll_to<S: App<Msg> + std.Storable, Msg: std.Storable>(mut t: Probe<S, Msg>, scroll: str, target: str) needs { std.test.Asserts } {
+    let .Some(h) = t.find(scroll, "scroll_to") else { return }
+    let id = t.app.frame().nodes[h.i].id
+    t.scroll(scroll, 0.0)
+    for _ in 0..100000 {
+        let k = t.app.shown.with_id(id)
+        if k == 0 { std.test.fail_msg("scroll_to \"$scroll\": it went away"); return }
+        let n = t.app.shown.nodes[k - 1]
+        let hits: Vec<Hit> = []
+        t.hits_in(target, k - 1, n.end.to_u64(), mut hits)
+        if hits.len() == 1 { t.bring(t.app.shown.nodes[hits[0].i].id); return }
+        if hits.len() > 1 { let _ = t.find(target, "scroll_to"); return }
+        let (x, y) = t.offset(n.id)
+        let sideways = n.flow is .Row
+        let (room, along, all) = if sideways { (n.w, x, std.f32.max(n.w, n.style.content_w)) } else { (n.h, y, n.content_h) }
+        if along + room >= all - 0.5 { std.test.fail_msg("scroll_to \"$scroll\": \"$target\" is nowhere in it. At its end it has:\n${t.tree_of(k - 1)}"); return }
+        if sideways { t.scroll_slot(n.slot, x + room, y) } else { t.scroll_slot(n.slot, x, y + room) }
+        t.settle()
+    }
+}
+
+/// Presses a key, such as `"cmd+s"`, `"esc"`, `"down"` or `"return"`: the menu command with that shortcut, else what
+/// takes it from the focus outward (`View.keys`), else the one thing that takes it. Return in a field submits it, and
+/// Escape that nothing takes goes `back`.
+pub fn Probe.key<S: App<Msg> + std.Storable, Msg: std.Storable>(mut t: Probe<S, Msg>, chord: str) needs { std.test.Asserts } {
+    let f = t.app.frame()
+    let e = std.bytes.Bytes.new()
+    for i in 0..f.nodes.len() {
+        if f.nodes[i].kind != K_COMMAND { continue }
+        let d = std.text.from_utf8_lossy(f.data_of(i))
+        let cut = d.find("\n") ?? d.len()
+        if cut < d.len() && d[cut + 1..] == chord { event(mut e, EV_TAP, f.nodes[i].slot, 0.0, 0.0, []); t.run(e); return }
+    }
+    let k = NOTHING
+    let at = t.app.shown.with_id(t.focus)
+    if at != 0 { k = t.keys_for(at - 1, chord) }
+    if k == NOTHING {
+        let all: Vec<u64> = []
+        for i in 0..f.nodes.len() { if takes_key(f, i, chord) { all.push(i) } }
+        if all.len() == 1 { k = all[0] }
+        if all.len() > 1 {
+            let said = "key \"$chord\": nothing with the focus takes it, and ${all.len()} things do:"
+            for i in all { said.push("\n  ${t.line(i)}") }
+            std.test.fail_msg(said)
+            return
+        }
+    }
+    if k != NOTHING { event(mut e, EV_CUSTOM, f.nodes[k].slot, ON_KEY.to_f32(), 0.0, chord); t.run(e); return }
+    if chord == "return" && at != 0 && (f.nodes[at - 1].kind == K_FIELD) { event(mut e, EV_SUBMIT, f.nodes[at - 1].slot, 0.0, 0.0, []); t.run(e); return }
+    if chord == "esc" { t.back(); return }
+    std.test.fail_msg("key \"$chord\": nothing takes it")
+}
+
+/// Goes back as the system's gestures and keys do: closes the overlay or sheet on top, else the top page of a stack.
+pub fn Probe.back<S: App<Msg> + std.Storable, Msg: std.Storable>(mut t: Probe<S, Msg>) needs { std.test.Asserts } {
+    let f = t.app.frame()
+    let top = NOTHING
+    for i in 0..f.nodes.len() {
+        let k = f.nodes[i].kind
+        let o = f.facet_at(i, FACET_OVERLAY)
+        if k == K_SHEET || (k == K_OVERLAY && o != 0 && get_u32(f.facet_bytes(o.to_u64() - 1), 20) & 8 != 0) { top = i }
+    }
+    let e = std.bytes.Bytes.new()
+    if top != NOTHING {
+        let n = f.nodes[top]
+        if n.kind == K_SHEET { event(mut e, EV_CLOSE, n.slot, 0.0, 0.0, []) } else { event(mut e, EV_CUSTOM, n.slot, ON_DISMISS.to_f32(), GONE_ESCAPE.to_f32(), []) }
+        t.run(e)
+        return
+    }
+    for i in 0..f.nodes.len() {
+        if f.nodes[i].kind == K_NATIVE && std.slice.eq<u8>(f.text_of(i), "navstack") && get_u32(f.data_of(i), 4) > 1 { top = i }
+    }
+    if top == NOTHING { std.test.fail_msg("back: there is nothing to go back from"); return }
+    let d = f.data_of(top)
+    let pops = get_u32(d, 0) & 1 != 0
+    event(mut e, EV_CUSTOM, f.nodes[top].slot, (if pops { NAV_POP } else { NAV_BACK }).to_f32(), (get_u32(d, 4) - 1).to_f32(), [])
+    t.run(e)
+}
+
+/// Sends what `target` names an event of a component's own: `code`, `b` and the bytes of `body`.
+pub fn Probe.custom<S: App<Msg> + std.Storable, Msg: std.Storable>(mut t: Probe<S, Msg>, target: str, code: u32, b: f32, body: [u8]) needs { std.test.Asserts } {
+    let .Some(h) = t.find(target, "custom") else { return }
+    let e = std.bytes.Bytes.new()
+    event(mut e, EV_CUSTOM, t.app.frame().nodes[h.i].slot, code.to_f32(), b, body)
+    t.run(e)
+}
+
+// Time and the world
+
+/// Lets `ms` milliseconds pass at once: what `Cmds.after` and `View.every` wait for happens in its order, motions come
+/// to rest (`View.settled`) after their `Motion` time, or 0.2 seconds, and a new day draws again.
+pub fn Probe.wait<S: App<Msg> + std.Storable, Msg: std.Storable>(mut t: Probe<S, Msg>, ms: u64) needs { std.test.Asserts } {
+    let end = t.env.now_ms + ms
+    let turns: u64 = 0
+    while turns < 100000 && t.tick(end) { turns += 1 }
+    t.clock(end)
+}
+
+/// Answers the oldest request named `what` that waits, with `status` and the bytes of `body` in the app's `Reply`: a
+/// service of `Cmds.call` by its name, `Cmds.load` by `"load"` or the file's name (status 1 when there is none),
+/// `Cmds.exec` by `"exec"` or the program, `"pick-folder"`. For a source of `View.listen` by that name, `status` is the
+/// event's code.
+pub fn Probe.answer<S: App<Msg> + std.Storable, Msg: std.Storable>(mut t: Probe<S, Msg>, what: str, status: i32, body: [u8]) needs { std.test.Asserts } {
+    let e = std.bytes.Bytes.new()
+    for j in 0..t.asked.len() {
+        if t.asked[j].name != what && t.asked[j].about != what { continue }
+        event(mut e, EV_REPLY, t.asked[j].id, status.to_f32(), 0.0, body)
+        let _ = t.asked.try_remove(j)
+        t.run(e)
+        return
+    }
+    let f = t.app.frame()
+    for i in 0..f.nodes.len() {
+        if f.nodes[i].kind == K_LISTEN && std.slice.eq<u8>(f.text_of(i), what) { event(mut e, EV_CUSTOM, f.nodes[i].slot, status.to_u32().to_f32(), 0.0, body); t.run(e); return }
+    }
+    std.test.fail_msg("answer \"$what\": nothing waits for it. ${t.waits()}")
+}
+
+/// Whether a request or a source named `what` waits for `answer`.
+pub fn Probe.waiting<S: App<Msg> + std.Storable, Msg: std.Storable>(t: Probe<S, Msg>, what: str) -> bool {
+    for a in t.asked { if a.name == what || a.about == what { return true } }
+    let f = t.app.frame()
+    for i in 0..f.nodes.len() { if f.nodes[i].kind == K_LISTEN && std.slice.eq<u8>(f.text_of(i), what) { return true } }
+    false
+}
+
+/// The text of the file the app saved last by this name (`Cmds.save`), or "" when there is none.
+pub fn Probe.file<S: App<Msg> + std.Storable, Msg: std.Storable>(t: Probe<S, Msg>, name: str) -> str {
+    for f in t.files { if f.name == name { return std.text.from_utf8_lossy(f.body.view_of()) } }
+    ""
+}
+
+// Looking
+
+/// Whether anything is what `target` names, shown or not.
+pub fn Probe.has<S: App<Msg> + std.Storable, Msg: std.Storable>(t: Probe<S, Msg>, target: str) -> bool { t.hits(target).len() > 0 }
+
+/// Whether something that `target` names shows: in the window and in the scroll views around it, not transparent, not
+/// hidden from assistive technology, not a page under the top of a stack, and not an item of a menu that is closed.
+pub fn Probe.shows<S: App<Msg> + std.Storable, Msg: std.Storable>(t: Probe<S, Msg>, target: str) -> bool {
+    for h in t.hits(target) { if t.seen(h.i) { return true } }
+    false
+}
+
+/// The text of what `target` names: its own, or that of all it holds, one after the other with spaces between.
+pub fn Probe.text<S: App<Msg> + std.Storable, Msg: std.Storable>(t: Probe<S, Msg>, target: str) -> str needs { std.test.Asserts } {
+    let .Some(h) = t.find(target, "text") else { return "" }
+    let f = t.app.frame()
+    if h.item != NOTHING { return f.titles(h.i)[h.item].clone() }
+    let all: Vec<str> = []
+    for i in h.i..f.nodes[h.i].end.to_u64() {
+        if !t.there(i) { continue }
+        let s = f.shows_text(i)
+        if s.len() > 0 { all.push(s) }
+    }
+    std.text.join(all, " ")
+}
+
+/// The value of a control: a field's text, `"on"`, `"off"` or `"mixed"`, the title chosen of segments and tabs, the
+/// number of a slider or stepper, or else what `View.access_with` gave as its value, or its checked state.
+pub fn Probe.value<S: App<Msg> + std.Storable, Msg: std.Storable>(t: Probe<S, Msg>, target: str) -> str needs { std.test.Asserts } {
+    let .Some(h) = t.find(target, "value") else { return "" }
+    let f = t.app.frame()
+    let n = f.nodes[h.i]
+    if n.kind == K_FIELD || n.kind == K_AREA { return std.text.from_utf8_lossy(f.text_of(h.i)) }
+    if n.kind == K_SWITCH { return if n.value == 1 { "on" } else { "off" } }
+    if n.kind == K_SEGMENTS || n.kind == K_TABS { let all = f.titles(h.i); return if n.value.to_u64() < all.len() { all[n.value.to_u64()].clone() } else { "" } }
+    if n.kind == K_NATIVE {
+        let name = std.text.from_utf8_lossy(f.text_of(h.i))
+        if name == "slider" || name == "stepper" { return number(get_f32(f.data_of(h.i), 0)) }
+        if name == "switch" || name == "checkbox" || name == "radio" { return ["off", "on", "mixed"][std.num.min<u64>(get_u32(f.data_of(h.i), 0).to_u64(), 2)].clone() }
+    }
+    let a = f.facet_at(h.i, FACET_ACCESS)
+    if a == 0 { return "" }
+    let b = f.facet_bytes(a.to_u64() - 1)
+    let at = skip_blob(b, skip_blob(b, 32))
+    let said = blob_text(b, at)
+    if said.len() > 0 { return said }
+    match get_u32(b, 4) { 1 => "off", 2 => "on", 3 => "mixed", _ => "" }
+}
+
+/// Whether what `target` names can be used: not disabled, by its style or for assistive technology.
+pub fn Probe.enabled<S: App<Msg> + std.Storable, Msg: std.Storable>(t: Probe<S, Msg>, target: str) -> bool needs { std.test.Asserts } {
+    let .Some(h) = t.find(target, "enabled") else { return false }
+    !t.disabled(h.i)
+}
+
+/// Where what `target` names is in the window after layout, scrolled as it is, and its size.
+pub fn Probe.place<S: App<Msg> + std.Storable, Msg: std.Storable>(t: Probe<S, Msg>, target: str) -> Rect needs { std.test.Asserts } {
+    let .Some(h) = t.find(target, "place") else { return Rect {} }
+    t.rect(h.i)
+}
+
+/// What the window has, a line for each thing with a key, a text or a name: for messages and for looking.
+pub fn Probe.tree<S: App<Msg> + std.Storable, Msg: std.Storable>(t: Probe<S, Msg>) -> str { t.tree_of(NOTHING) }
+
+// Inside
+
+/// One thing a target names: node `i` of the frame on screen, and for a title of segments or tabs, which one.
+@derive(Copy)
+struct Hit { i: u64, item: u64 = NOTHING }
+
+/// Sends events, then what the stand-in host has to tell the app because of them, until it has nothing more.
+fn Probe.run<S: App<Msg> + std.Storable, Msg: std.Storable>(mut t: Probe<S, Msg>, events: std.bytes.Bytes) needs { std.test.Asserts } {
+    t.feed(events.view_of())
+    t.settle()
+}
+fn Probe.settle<S: App<Msg> + std.Storable, Msg: std.Storable>(mut t: Probe<S, Msg>) needs { std.test.Asserts } {
+    let rounds: u64 = 0
+    while t.next.len() > 0 && rounds < 1000 {
+        let e = std.mem.replace(mut t.next, std.bytes.Bytes.new())
+        t.feed(e.view_of())
+        rounds += 1
+    }
+    if t.warned.len() > 0 { let said = std.mem.replace(mut t.warned, ""); std.test.fail_msg(said) }
+}
+
+/// One batch, with the time before it as the host sends it.
+fn Probe.feed<S: App<Msg> + std.Storable, Msg: std.Storable>(mut t: Probe<S, Msg>, events: [u8]) {
+    let e = std.bytes.Bytes.new()
+    let now = std.bytes.Bytes.new()
+    now.push_u64_le(t.env.now_ms); now.push_u32_le(t.env.tz_min.to_u32())
+    event(mut e, EV_ENV, 1, 0.0, 0.0, now)
+    e.push_bytes(events)
+    let n = provide { Measure.Grid } {
+        t.app.send(e, { mut s, mut c => App.init(mut s, mut c) }, { s, mut v => App.view(s, mut v) }, { mut s, move m, mut c => App.on(mut s, move m, mut c) })
+    }
+    if t.out.len() < n { t.out = Vec.zeroed_u8(n) }
+    let got = t.app.take(mut t.out)
+    let ops = std.mem.replace(mut t.out, Vec.new<u8>())
+    t.heard(ops[..got])
+    t.out = move ops
+    t.looked()
+}
+
+/// What `target` names: one thing, or among several the one that shows. Fails the test with what there is otherwise.
+fn Probe.find<S: App<Msg> + std.Storable, Msg: std.Storable>(t: Probe<S, Msg>, target: str, doing: str) -> Option<Hit> needs { std.test.Asserts } {
+    let hits = t.hits(target)
+    if hits.len() > 1 {
+        let seen: Vec<Hit> = []
+        for h in hits { if t.seen(h.i) { seen.push(h) } }
+        if seen.len() > 0 { hits = move seen }
+    }
+    if hits.len() == 1 { return .Some(hits[0]) }
+    if hits.len() == 0 { std.test.fail_msg("$doing \"$target\": nothing is \"$target\". The window has:\n${t.tree()}"); return .None }
+    let said = "$doing \"$target\": ${hits.len()} things${if t.seen(hits[0].i) { " that show" } else { "" }} are \"$target\":"
+    for h in hits { said.push("\n  ${t.path(h.i)}: ${t.line(h.i)}") }
+    said.push("\nName one by something it is in, as \"page/$target\".")
+    std.test.fail_msg(said)
+    .None
+}
+
+/// Everything `target` names. A whole key, text or name comes first; else `a/b` is a `b` inside an `a`.
+fn Probe.hits<S: App<Msg> + std.Storable, Msg: std.Storable>(t: Probe<S, Msg>, target: str) -> Vec<Hit> {
+    let all: Vec<Hit> = []
+    t.hits_in(target, 0, t.app.frame().nodes.len(), mut all)
+    all
+}
+fn Probe.hits_in<S: App<Msg> + std.Storable, Msg: std.Storable>(t: Probe<S, Msg>, target: str, from: u64, end: u64, mut out: Vec<Hit>) {
+    t.matches(target, from, end, mut out)
+    if out.len() > 0 || !target.contains("/") { return }
+    let parts = target.split("/")
+    let scope: Vec<Hit> = [Hit { i: NOTHING }]
+    for j in 0..parts.len() {
+        let next: Vec<Hit> = []
+        for s in scope {
+            let (a, b) = if s.i == NOTHING { (from, end) } else { (s.i + 1, t.app.frame().nodes[s.i].end.to_u64()) }
+            t.matches(parts[j], a, b, mut next)
+        }
+        scope = move next
+    }
+    for h in scope { if !has_hit(out, h) { out.push(h) } }
+}
+fn has_hit(v: Vec<Hit>, h: Hit) -> bool { for x in v { if x.i == h.i && x.item == h.item { return true } }; false }
+
+/// The nodes in `from..end` that `part` names: by key or test id, else by text or a title, else by name.
+fn Probe.matches<S: App<Msg> + std.Storable, Msg: std.Storable>(t: Probe<S, Msg>, part: str, from: u64, end: u64, mut out: Vec<Hit>) {
+    let f = t.app.frame()
+    let k = key_hash(part)
+    let before = out.len()
+    for i in from..end { if t.there(i) && (f.nodes[i].key == k || f.test_id(i) == part) { out.push(Hit { i }) } }
+    if out.len() > before { return }
+    for i in from..end {
+        if !t.there(i) { continue }
+        if f.shows_text(i) == part { out.push(Hit { i }); continue }
+        let titles = f.titles(i)
+        for n in 0..titles.len() { if titles[n] == part { out.push(Hit { i, item: n }) } }
+    }
+    if out.len() > before { return }
+    for i in from..end { if t.there(i) && f.name(i) == part { out.push(Hit { i }) } }
+}
+
+/// Whether node `i` can be named at all: no source, and no item of a menu that is closed.
+fn Probe.there<S: App<Msg> + std.Storable, Msg: std.Storable>(t: Probe<S, Msg>, i: u64) -> bool {
+    let n = t.app.frame().nodes[i]
+    if n.kind == K_LISTEN { return false }
+    if n.kind == K_MENU_ITEM { return n.parent != 0xFFFF_FFFF && t.app.frame().nodes[n.parent.to_u64()].id == t.menu }
+    true
+}
+
+/// Whether node `i` shows: see `shows`.
+fn Probe.seen<S: App<Msg> + std.Storable, Msg: std.Storable>(t: Probe<S, Msg>, i: u64) -> bool {
+    let f = t.app.frame()
+    if !t.there(i) || f.nodes[i].kind == K_COMMAND { return false }
+    let r = t.rect(i)
+    if r.w <= 0.0 || r.h <= 0.0 { return false }
+    let floating = false
+    let k = i
+    while true {
+        let n = f.nodes[k]
+        if n.style.opacity <= 0.0 || f.ax_flags(k) & AX_HIDDEN != 0 { return false }
+        if n.kind >= K_FLOATING { floating = true }
+        if n.parent == 0xFFFF_FFFF { break }
+        let p = n.parent.to_u64()
+        if f.nodes[p].kind == K_SCROLL && !floating && !meets(r, t.rect(p)) { return false }
+        // A stack shows its top page only.
+        if f.nodes[p].kind == K_NATIVE && std.slice.eq<u8>(f.text_of(p), "navstack") && n.end != f.nodes[p].end { return false }
+        k = p
+    }
+    floating || meets(r, Rect { w: t.env.w, h: t.env.h })
+}
+fn meets(a: Rect, b: Rect) -> bool { a.x < b.x + b.w && b.x < a.x + a.w && a.y < b.y + b.h && b.y < a.y + a.h }
+
+/// Where node `i` is in the window, scrolled as it is.
+fn Probe.rect<S: App<Msg> + std.Storable, Msg: std.Storable>(t: Probe<S, Msg>, i: u64) -> Rect {
+    let f = t.app.frame()
+    let (x, y) = (f.nodes[i].x, f.nodes[i].y)
+    let k = i
+    while f.nodes[k].kind < K_FLOATING && f.nodes[k].parent != 0xFFFF_FFFF {
+        let p = f.nodes[k].parent.to_u64()
+        if f.nodes[p].kind == K_SCROLL { let (sx, sy) = t.offset(f.nodes[p].id); x -= sx; y -= sy }
+        x += f.nodes[p].x; y += f.nodes[p].y
+        k = p
+    }
+    Rect { x, y, w: f.nodes[i].w, h: f.nodes[i].h }
+}
+
+/// What takes a tap on node `i`: it or the nearest container around it that does.
+fn Probe.taker<S: App<Msg> + std.Storable, Msg: std.Storable>(t: Probe<S, Msg>, i: u64) -> u64 {
+    let f = t.app.frame()
+    let k = i
+    while true {
+        let n = f.nodes[k]
+        if n.flags & F_TAP != 0 || n.kind == K_BUTTON || n.kind == K_MENU_ITEM || n.kind == K_COMMAND || f.facet_at(k, FACET_POINTER) != 0 { return k }
+        if n.parent == 0xFFFF_FFFF { return NOTHING }
+        k = n.parent.to_u64()
+    }
+    NOTHING
+}
+
+/// What takes `chord` from node `i` outward; for `"text:"` what takes typed text.
+fn Probe.keys_for<S: App<Msg> + std.Storable, Msg: std.Storable>(t: Probe<S, Msg>, i: u64, chord: str) -> u64 {
+    let f = t.app.frame()
+    let k = i
+    while true {
+        if takes_key(f, k, chord) { return k }
+        if f.nodes[k].parent == 0xFFFF_FFFF { return NOTHING }
+        k = f.nodes[k].parent.to_u64()
+    }
+    NOTHING
+}
+fn takes_key(f: Frame, i: u64, chord: str) -> bool {
+    let k = f.facet_at(i, FACET_KEYS)
+    if k == 0 { return false }
+    let typed = chord.starts_with("text:")
+    for c in blob_text(f.facet_bytes(k.to_u64() - 1), 0).split(",") { if c.trim() == (if typed { "text" } else { chord }) { return true } }
+    false
+}
+
+fn Probe.disabled<S: App<Msg> + std.Storable, Msg: std.Storable>(t: Probe<S, Msg>, i: u64) -> bool {
+    let f = t.app.frame()
+    f.nodes[i].style.disabled || f.ax_flags(i) & AX_DISABLED != 0
+}
+/// Whether node `i` can be used; fails the test when it is disabled.
+fn Probe.usable<S: App<Msg> + std.Storable, Msg: std.Storable>(t: Probe<S, Msg>, i: u64, target: str) -> bool needs { std.test.Asserts } {
+    if !t.disabled(i) { return true }
+    std.test.fail_msg("\"$target\" is disabled: ${t.line(i)}")
+    false
+}
+
+/// What waits for an answer, for a message.
+fn Probe.waits<S: App<Msg> + std.Storable, Msg: std.Storable>(t: Probe<S, Msg>) -> str {
+    let all: Vec<str> = []
+    for a in t.asked { all.push(if a.about.len() > 0 { "\"${a.name}\" of \"${a.about}\"" } else { "\"${a.name}\"" }) }
+    let f = t.app.frame()
+    for i in 0..f.nodes.len() { if f.nodes[i].kind == K_LISTEN { all.push("the source \"${std.text.from_utf8_lossy(f.text_of(i))}\"") } }
+    if all.len() == 0 { "Nothing waits." } else { "Waiting: ${std.text.join(all, ", ")}." }
+}
+
+/// The keys of the nodes around `i`, as a target names it.
+fn Probe.path<S: App<Msg> + std.Storable, Msg: std.Storable>(t: Probe<S, Msg>, i: u64) -> str {
+    let f = t.app.frame()
+    let parts: Vec<str> = []
+    let k = i
+    while true {
+        if t.app.desk.twins.name_of(f.nodes[k].key) is .Some(name) { parts.insert(0, name) catch { _ => {} } }
+        if f.nodes[k].parent == 0xFFFF_FFFF { break }
+        k = f.nodes[k].parent.to_u64()
+    }
+    if parts.len() == 0 { "the window" } else { std.text.join(parts, "/") }
+}
+
+/// Node `i` in a line: what it is, its key, its text, its name, and where it is.
+fn Probe.line<S: App<Msg> + std.Storable, Msg: std.Storable>(t: Probe<S, Msg>, i: u64) -> str {
+    let f = t.app.frame()
+    let n = f.nodes[i]
+    let s = kind_name(f, i)
+    if t.app.desk.twins.name_of(n.key) is .Some(key) { s.push(" $key") }
+    let text = f.shows_text(i)
+    if text.len() > 0 { s.push(" \"$text\"") }
+    let titles = f.titles(i)
+    if titles.len() > 0 { s.push(" \"${std.text.join(titles, "|")}\"") }
+    let name = f.name(i)
+    if name.len() > 0 && name != text { s.push(" named \"$name\"") }
+    let r = t.rect(i)
+    s.push(" at ${number(r.x)},${number(r.y)} ${number(r.w)}x${number(r.h)}")
+    if t.disabled(i) { s.push(", disabled") }
+    if !t.seen(i) { s.push(", not shown") }
+    s
+}
+
+/// The lines of the nodes in node `top`, or of the whole window, each indented as deep as it is among them.
+fn Probe.tree_of<S: App<Msg> + std.Storable, Msg: std.Storable>(t: Probe<S, Msg>, top: u64) -> str {
+    let f = t.app.frame()
+    let (from, end): (u64, u64) = if top == NOTHING { (0, f.nodes.len()) } else { (top, f.nodes[top].end.to_u64()) }
+    let out = ""
+    let lines: u64 = 0
+    for i in from..end {
+        if !t.told(i) { continue }
+        if lines == 150 { out.push("  …\n"); break }
+        let depth: u64 = 0
+        let p = f.nodes[i].parent
+        while p != 0xFFFF_FFFF && (top == NOTHING || p.to_u64() >= top) { if t.told(p.to_u64()) { depth += 1 }; p = f.nodes[p.to_u64()].parent }
+        for _ in 0..depth + 1 { out.push("  ") }
+        out.push(t.line(i))
+        out.push("\n")
+        lines += 1
+    }
+    out
+}
+/// Whether node `i` gets a line of its own in a tree.
+fn Probe.told<S: App<Msg> + std.Storable, Msg: std.Storable>(t: Probe<S, Msg>, i: u64) -> bool {
+    let f = t.app.frame()
+    if !t.there(i) { return false }
+    let n = f.nodes[i]
+    !(t.app.desk.twins.name_of(n.key) is .None) || f.shows_text(i).len() > 0 || f.titles(i).len() > 0 || f.name(i).len() > 0 || n.flags & F_TAP != 0 || n.kind == K_NATIVE
+}
+
+fn kind_name(f: Frame, i: u64) -> str {
+    match f.nodes[i].kind {
+        1 => "box", 2 => "text", 3 => "button", 4 => "field", 5 => "area", 6 => "switch", 7 => "icon", 8 => "scroll", 9 => "canvas"
+        10 => "material", 11 => "segments", 12 => "spinner", 13 => "tabs", 14 => std.text.from_utf8_lossy(f.text_of(i)), 32 => "sheet", 33 => "command"
+        34 => "menu item", 36 => "overlay", 37 => "window", _ => "node"
+    }
+}
+
+/// `"symbol#Label|Title"` and `"symbol|Title"` as a button takes them: the title it shows, and the name it is heard by.
+fn title_of(s: str) -> str { let bar = s.find("|") ?? s.len(); if bar < s.len() { s[bar + 1..].clone() } else { s.clone() } }
+fn label_of(s: str) -> str {
+    let bar = s.find("|") ?? s.len()
+    if bar == s.len() { return s.clone() }
+    let head = s[..bar]
+    let hash = head.find("#") ?? head.len()
+    if hash < head.len() { head[hash + 1..].clone() } else { s[bar + 1..].clone() }
+}
+
+/// The text node `i` shows: a text's, a field's, a button's or a menu item's title, a command's.
+fn Frame.shows_text(f: Frame, i: u64) -> str {
+    let k = f.nodes[i].kind
+    if k == K_TEXT || k == K_FIELD || k == K_AREA || k == K_COMMAND { return std.text.from_utf8_lossy(f.text_of(i)) }
+    if k == K_BUTTON || k == K_MENU_ITEM { return title_of(std.text.from_utf8_lossy(f.text_of(i))) }
+    ""
+}
+/// The titles of segments and tabs.
+fn Frame.titles(f: Frame, i: u64) -> Vec<str> {
+    let all: Vec<str> = []
+    let k = f.nodes[i].kind
+    if k != K_SEGMENTS && k != K_TABS { return all }
+    for s in std.text.from_utf8_lossy(f.text_of(i)).split("\n") { all.push(title_of(s)) }
+    all
+}
+/// The name assistive technology hears: the label given to `access`, or a button's.
+fn Frame.name(f: Frame, i: u64) -> str {
+    let a = f.facet_at(i, FACET_ACCESS)
+    if a != 0 { let l = blob_text(f.facet_bytes(a.to_u64() - 1), 32); if l.len() > 0 { return l } }
+    let k = f.nodes[i].kind
+    if k == K_BUTTON || k == K_MENU_ITEM { return label_of(std.text.from_utf8_lossy(f.text_of(i))) }
+    ""
+}
+fn Frame.test_id(f: Frame, i: u64) -> str { let k = f.facet_at(i, FACET_TEST); if k == 0 { "" } else { blob_text(f.facet_bytes(k.to_u64() - 1), 0) } }
+fn Frame.ax_flags(f: Frame, i: u64) -> u32 { let k = f.facet_at(i, FACET_ACCESS); if k == 0 { 0 } else { get_u32(f.facet_bytes(k.to_u64() - 1), 12) } }
+
+/// A number as a person writes it: no point for a whole one.
+fn number(x: f32) -> str { if x == std.f32.floor(x) && std.f32.abs(x) < 1e9 { "${x.to_i64()}" } else { "$x" } }
