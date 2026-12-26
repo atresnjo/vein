@@ -1493,8 +1493,8 @@ dark mode, font scale and display size, and 9 over a few rounds of all pages; se
 
 ## The runs on an emulator
 
-The Gallery has run on the Android emulator of a Mac with Apple silicon, without a window, three times: first on
-2026-12-25, then a second and a third round on 2026-12-26. Not on a real phone yet.
+The Gallery has run on the Android emulator of a Mac with Apple silicon, without a window, four times: first on
+2026-12-25, then three more rounds on 2026-12-26. Not on a real phone yet.
 
 - **Android 15** (API 35): the image `system-images;android-35;default;arm64-v8a`, plain AOSP, without Google's apps:
   every ARM64 image with Google APIs from Android 10 on comes under a licence of its own, the Android SDK ARM DBT licence,
@@ -1558,6 +1558,12 @@ Tried by finger and keyboard on Android 15, and where said on Android 9:
 - The camera: the permission, the system's camera app with the virtual scene, the photo back in the app, and saved to
   the photo library.
 - Location: the permission, the place set on the emulator, and following it as it changes.
+- The map by finger: dragged, pinched in, pressed twice to come closer, a pin pressed to show its name, a move to
+  another city, the user's place shown and following the emulator's; a drag on the map moves the map, not the page.
+- Speech: Android 15's AOSP image has no recognizer and no voices, and the app says so. Android 9's image with Google's
+  apps speaks with Google's voices and lists them; its recognizer starts and then fails, with no microphone and no
+  signed-in network service on the emulator, which the app reports.
+- The floating video window's own button pauses and plays the video, and shows which it will do.
 - The accessibility tree: controls have names and roles.
 
 ### What was fixed
@@ -1614,33 +1620,40 @@ In the third run, after `main` was merged in:
 - in the Gallery on Android, the sound to load is one of Android's own (`apps/gallery/system.blood`), and the sample
   video is a stream Android's player takes (`apps/gallery/media.blood`).
 
+In the fourth round:
+
+- at a font scale of 1.3, a run of a set size among words ("larger", 19 points) stood smaller than the words of 16 around
+  it: text in the body's size follows the user's font scale when the app sets no scale of its own, and its runs' sizes,
+  spacing, rises and pictures now grow as much;
+- the floating video window had no button: it now has one to pause and play, which follows the video;
+- saving a photo answered with nothing to show, on iOS too, so the Gallery says itself that the photo went into the
+  library (`apps/gallery/mobile.blood`);
+- the Gallery's sound was not found on Android 9, which keeps the system's sounds in `/system`: it tries there when
+  `/product` has none (`apps/gallery/system.blood`).
+
 ### What is still open
 
 - At twice the font size, a paragraph with a set line height overlaps its lines; the Apple host has the same rule. It
   needs a change to shared code, for every platform.
 - Android's own player takes no HLS in fMP4 parts, and stops its media server on the TS variant of Apple's advanced
   sample: see [what Android has no counterpart for, in A7](#what-android-has-no-counterpart-for-in-a7).
-- At a font scale of 1.3, a run of a set size among words ("larger", 19 points) looked smaller than the words around it;
-  not looked into.
 - Once on Android 9, the first pull inside the lists page right after it opened stretched the page's edge instead of
-  refreshing the list; every later try, and a new opening of the page, worked. Not seen again.
-- The floating video window has no play and pause buttons of its own.
-- Saving a photo to the library answers with nothing to show, so the Gallery's line goes empty.
+  refreshing the list. Not seen again in eight more tries, five of them from a fresh start and three after other pages,
+  and the code shows no state at a page's first opening that would cause it. A page takes such a drag itself only when
+  it is still moving as the finger goes down: a press stops a moving scroll view, and that one keeps the drag.
 - The back gesture's preview shrinks the page of a stack, but not its bar.
-- The Gallery's sound sample is in `/product`, where Android 10 and later keep the system's sounds; on Android 9 it is
-  not found.
-- The AOSP image has no voices, so speaking says that the device has none, as it should.
+- A map pinched to a zoom between two of its levels shows the tiles of the lower level, enlarged.
 
 ### What was not tried
 
 TalkBack (the AOSP image has none), Samsung's keyboard and other input methods, a hardware keyboard beyond moving the
-focus and copy and paste, speech recognition, sound heard (the emulator's sound goes nowhere), push notices (no
-Google services), fingerprint and face, the map by finger, recording or following a place in the background, and a fold,
-a cutout or a real GPU.
+focus and copy and paste, speech actually recognized (neither image offers it on the emulator), sound heard (the
+emulator's sound goes nowhere), push notices (no Google services), fingerprint and face, recording or following a place
+in the background, and a fold, a cutout or a real GPU.
 
 ### What only a real phone can show
 
-Typing with Gboard's suggestions and Samsung's keyboard; TalkBack; sound and haptics as felt and heard; the camera's
+Typing with Gboard's suggestions and Samsung's keyboard; TalkBack; speech recognized; sound and haptics as felt and heard; the camera's
 real pictures and its front side; a GPS fix with satellites; push notices; fingerprint and face; a real GPU's speed and
 the frames a page drops; a fold, a cutout, a stylus; the background over hours with a recording, a followed place or
 sound; and memory over a long day of use.
