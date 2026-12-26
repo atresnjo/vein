@@ -77,10 +77,12 @@ act shot build/a.png                    # act shot build/a.png 0 0 480 320: a pa
 display stop
 ```
 
+`act notices` tells the notices an app has sent, `act press-notice 1 default` presses one, and `act tray` tells its tray icons: `tools/linux/shell` takes them
+in place of a desktop's panel.
+
 `act -` reads steps from its input, one on each line, and does them faster than one by one. `act` alone tells them all. For X11 say `--x11` first, to
 both. `display --size 1280x800 --scale 2 --dark --rtl --fresh start` is another desktop, in place of the one that runs. A program gets there
-what a desktop has: a D-Bus of its own, settings, the portals, an open keyring (`secret-tool`), accessibility (AT-SPI), notices to
-nobody, and a sound server without a loudspeaker. There is no graphics card: OpenGL and Vulkan are drawn by the processor (Mesa).
+what a desktop has: a D-Bus of its own, settings, the portals, an open keyring (`secret-tool`), accessibility (AT-SPI), and a sound server without a loudspeaker. There is no graphics card: OpenGL and Vulkan are drawn by the processor (Mesa).
 
 What goes wrong at the start is in `$XDG_RUNTIME_DIR/vein-wayland/log`, or `vein-x11`.
 
@@ -89,7 +91,8 @@ What goes wrong at the start is in `$XDG_RUNTIME_DIR/vein-wayland/log`, or `vein
 `bin/vein check APP --linux` opens every page that `apps/APP/checks` names, does its steps, and compares what the app shows, on Wayland, on X11 and right to
 left: about two minutes. It fails with the pages and steps where the app crashed, hung, complained or lacks a text, and with all that is `not on Linux yet`.
 
-The steps are a script (`VEIN_SCRIPT`), which the app carries out itself (`host/linux/script.blood`); `bin/vein script APP FILE --linux` runs one of yours.
+The steps are a script (`VEIN_SCRIPT`), which the app carries out itself (`host/linux/script.blood`); `bin/vein script APP FILE --linux` runs one of yours,
+and fails when the app ended before the script's last line.
 Taps on named controls go straight into the app, as on the other systems. Nothing else is pretended: keys, clicks, pulls and pictures come from
 `tools/linux/act` over the display server, and `ax FILE` writes the accessibility tree as a screen reader gets it, over AT-SPI. `act tree FILE` does the
 same by hand.
