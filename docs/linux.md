@@ -67,7 +67,7 @@ few instructions in their place that load it at the first call. Ask `vein_has_we
 | `host/linux/overlay/` | overlays and sheets in a layer above each window (`layer.blood`, `place.blood`), or in popovers that may leave it (`popup.blood`); what closes them, the focus they take and give back; the menu bar, commands, context menus, the menus of texts and `native.held` as GTK's menus (`menu.blood`, `held.blood`); the service `alert` | overlays |
 | `host/linux/native/` | the components of `native/` as GTK's own widgets, the kinds `K_BUTTON`, `K_SWITCH`, `K_SEGMENTS`, `K_SPINNER` and `K_TABS`; navigation (`VeinNav`: stacks, tabs, split views) and the toolbar in the window's `GtkHeaderBar`. One namespace, `host.linux.native`; `c.blood` has `gtk.Ui` | controls |
 | `host/linux/term/` | the terminal (`view.blood`, `ink.blood`, on the model of `host/win/term`) and the programs of `system.spawn`, with pipes or a pseudo terminal (`process.blood`) | terminal |
-| `host/linux/drop/` | rows of a list dragged to another place (`lift.blood`, facet 210); files into the app and out of it (`files.blood`, facets 13 and 230) | drag and drop |
+| `host/linux/drop/` | rows of a list dragged to another place (`lift.blood`, facet 210); files into the app and out of it (`files.blood`, facets 13 and 230), and what parts take and carry themselves (`take`, `carry`) | drag and drop |
 | `host/linux/<part>/use/NAME.blood`, `NAME_….blood` | the same, only in apps that name `NAME` in `USES` | the part's |
 | `tools/linux/host.sh` | puts the package `host` for Linux together and builds it (`stage_linux`, `linux_host`) | core |
 
@@ -287,7 +287,29 @@ when the app dies. What they write is read when nothing else waits, so that fram
 capture phase takes the press, the row is drawn on the list's ground with a shadow, the others make room, and near the edges the list
 scrolls on. Files come in from other apps through a `GtkDropTarget` that also takes a picture or a text, written to a file of the app's first;
 files go out through a `GtkDragSource` with the node as their picture. Sortable lists and grids, trees and dock tabs are Blood's, on the
-pointer's drags. Selected text drags in and out of fields and areas as GTK's own.
+pointer's drags. Selected text drags in and out of fields and areas as GTK's own. A list that runs sideways scrolls on sideways.
+
+**The terminal's menu**, by the right button or the Menu key: Open Link and Copy Link for a link under the pointer, Copy and Paste with the
+keys of a terminal, Select All. It is shown by the overlays' `host.linux.overlay.menu.popup(model, view, x, y)`, with actions of a group
+`term` of its own on the window. A terminal the app gave a menu of its own (`View.menu`) shows the app's instead.
+
+### What a part takes and carries itself
+
+A view of a part's own that edits text, such as the code editor and the rich text editor, takes what is dropped on it and drags out what is
+selected by `host/linux/drop/files.blood`, as the editors of Windows do by host/win/drop:
+
+- `host.linux.drop.files.take(slot, view, code)`: from now on the view takes what is dropped on it itself; 0 stops it. `code` is a
+  `host.linux.Hooks.call`. Its request is the phase, `ENTER` 0, `MOVE` 1, `LEAVE` 2 or `DROP` 3, and its fields, read with `plug`: the slot
+  (`int`), x and y in the view (`float`), whether they are files (`flag`), whether it is what this view carries itself (`flag`), and the text
+  (`text`): the paths with a line between them, or the words. A picture from another app is a file written first. Every kind is taken; files
+  that the app wants of the node (facet 13) go to the app instead. While its own text is over it, the pointer shows a move.
+- `host.linux.drop.files.carry(slot, view, text, x, y, code)`: drags `text` out of the view now, from where the press under way is (`x`, `y`
+  in the view), as from a drag gesture of its own once the press moved; the pointer carries its first words. When it is over, `code`, a
+  `Hooks.call`, hears the request 4 with the slot and how (`int`): 0 nobody took it, 1 it was copied, 2 it was moved. A move within the same
+  view is the view's to do: its `take` heard the drop with "its own" set, and then it moves the text and leaves the rest alone. One drag at a
+  time.
+
+The terminal takes its drops by `take` and types them.
 
 ## The desktop and its services
 
