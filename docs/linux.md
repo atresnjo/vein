@@ -241,10 +241,13 @@ the parent, the first child, the next one and the place of a widget. Nothing is 
 | a view that draws what only it knows, a level or a chart | `access.tree.tells(slot, Hooks.slot(…))`; asked, it answers `access.tree.tell(About { role, name, value, … })`. `access.tree.changed()` when that is another now |
 | a widget of GTK's inside a node's view | `access.shape.face(slot, widget)`: that widget is the node's element, and gets the names and states of the node |
 | such a widget that has no role in GTK, or the wrong one | `access.shape.made_as(widget, role)` right after it is made; GTK keeps a role once it is asked for |
+| a view that draws a text of its own, a terminal or an editor | its view from `view.make_text(slot)`, then `access.words.reads(slot, role, Hooks.slot(…))`; asked, it answers `access.words.read(text, anchor, caret, locked)`, or `read_units` for UTF-16. What was typed, deleted and selected since is found and told |
 | something that happened and shows nowhere | the app's service `announce`; from the host, `access.live.say(words, soon)` |
 
 - Do not call `gtk_accessible_update_*` for a node's view or its face: `access/put.blood` tells GTK, and only what changed.
 - `bin/vein script` with `ax FILE` writes the tree as a screen reader gets it. Look at it once a part is done.
+- The links in a text node are elements of their own, small widgets that draw nothing (`access/piece.blood`); following one is pressing it.
+- A field for a password is a `GtkPasswordEntry`, whose letters reach nobody as they are: GTK's own tells them, so ours answers in dots.
 - Overlays need nothing: they are read after the window's own nodes, and under one that is modal it is all there is.
 
 GTK 4.14 does not tell assistive technology these, so Vein cannot on Linux:
@@ -254,6 +257,15 @@ GTK 4.14 does not tell assistive technology these, so Vein cannot on Linux:
 - A value that is words for what is no slider, progress or the like: it is the first part of the description.
 - The name of a button for another action than the press as the app gives it: the action is there, with a full stop after its name.
 - Setting the caret, selecting or scrolling to a place in a text, and moving the focus, by assistive technology.
+- Where a character of a text is on the screen: GTK asks for that from 4.16 on.
+- A node that takes no keys cannot be gone to (`access-focus`): what it says is read aloud instead.
+
+**The user's settings** reach the app while it runs: less motion from `gtk-enable-animations` (GNOME's `enable-animations`), more contrast from
+the portal's `contrast` or a theme of high contrast, the size of text from `gtk-xft-dpi` (`text-scaling-factor`), and whether a screen reader is on
+from `org.a11y.Status`. X11 has them only with a desktop's settings daemon. As on the other systems, a text grows if it has a `Type`.
+
+**Trying a screen reader** needs no sound: `apt-get install orca python3-pyatspi` in the box, start the app on X11 (`VEIN_X11=1`), as Orca wants
+its keyboard, and beside it `orca --replace --debug-file=/tmp/orca.log`. After some `act --x11 key Tab`, the lines with `SPEECH OUTPUT` are what it said.
 
 ## Where the others stand
 
