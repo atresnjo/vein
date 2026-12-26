@@ -350,13 +350,13 @@ the button.
 | A color from the screen | the portal | on desktops whose portal has no `PickColor` |
 | Alerts, color and font panels, printing | GTK's. A picture, a text or the window is printed as a PDF made for the paper | |
 | Quick Look | GNOME's Sushi, else the app for that kind of file | |
-| Secrets | libsecret, loaded when used: GNOME Keyring, KWallet | without a keyring |
-| Confirming it is the user | polkit with the action `ID.confirm`, which the `.deb` of an app with `NSFaceIDUsageDescription` in its `PLIST` installs, and an administrator for the `.tar.gz` (docs/linux-build.md); a secret for the owner alone asks each time | until then, in a sandbox |
+| Secrets | libsecret, loaded when used: GNOME Keyring, KWallet (which is started when needed). The first secret of all may let the desktop ask for a password for the new keyring; closing that is a cancel | without a keyring |
+| Confirming it is the user | polkit with the action `ID.confirm`, which the `.deb` of an app with `NSFaceIDUsageDescription` in its `PLIST` installs, and an administrator for the `.tar.gz` (docs/linux-build.md); a secret for the owner alone asks each time. KDE does not tell a closed question from a wrong password: both are not allowed | until then, in a sandbox, and in a session that is not at the computer itself |
 | Notices | `org.freedesktop.Notifications`. An answer in words is asked for in a window of the app, unless the desktop has a field for it. A picture is shown, a video is not | |
 | Notices for later | kept in a file and shown while the app runs, or at its next start if they came due before | with the app closed |
 | One copy, links, files | the name `ID` on the session's bus; another copy hands over what it was started with, and ends. `app.desktop` has the schemes and kinds (`SCHEMES`, `FILES`) | |
 | Start at login | `~/.config/autostart/ID.desktop` | |
-| Items in the tray | StatusNotifierItem, each on a connection of its own; menus over `com.canonical.dbusmenu`. Words beside the picture show on Ubuntu's desktop, elsewhere the pointer reads them | GNOME without the extension AppIndicator: it is logged once, and the item comes as soon as there is a tray. Do not hide an app where the user cannot get it back |
+| Items in the tray | StatusNotifierItem, each on a connection of its own; menus over `com.canonical.dbusmenu`. Words beside the picture show on Ubuntu's desktop, elsewhere the pointer reads them, and an item of words alone shows the app's icon or its first letter. GNOME opens a menu at a press, so what a press does stands first in it there | GNOME without the extension AppIndicator: it is logged once, and the item comes as soon as there is a tray. Do not hide an app where the user cannot get it back |
 | Its popover | a small window, under the pointer on X11; on Wayland the desktop places it, mostly in the middle | |
 | Badge, progress, menu in the dock | Unity's `LauncherEntry`, which Ubuntu's dock and KDE show; a badge is a number | GNOME without a dock |
 | Shortcuts in every app | X11: from the server. Wayland: the portal's `GlobalShortcuts` (KDE, GNOME from 48), which asks the user and may give other keys | told as taken |
