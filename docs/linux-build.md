@@ -37,6 +37,8 @@ tools/linux/box --x64 sysroot
 - `--activate=false` leaves your own Docker as it is. The tools find the machine `vein` by themselves; for `docker` commands of your own set
   `DOCKER_CONTEXT=colima-vein`.
 - x64 runs under Apple's Rosetta there. `softwareupdate --install-rosetta` installs it where it is missing.
+  It calculates Ed25519 wrongly in what Blood builds with `--release`: there an x64 app refuses the signature of every update. A processor of
+  x64 (and QEMU) gets it right, and so does Rosetta with `--dev`.
 - The first `box` of each processor downloads some 2 GB and takes about ten minutes.
 
 **On Linux**, either the same container (Docker or Podman), with `clang`, `lld` and `llvm` outside it, or no container at all: the packages
