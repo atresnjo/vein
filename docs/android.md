@@ -5,9 +5,9 @@ views there, as it shows real UIKit and AppKit views on Apple's systems. Most of
 lines in 126 files, against about 5,600 lines of Blood in `host/android` and 700 in `jvm/`.
 [Why most of it is Java](#why-most-of-it-is-java) says why.
 
-`bin/vein build gallery --android` makes `build/gallery-android/Gallery.apk`, 7.8 MB. **The Gallery has run on an
-emulator**, Android 15 and briefly Android 9, and not yet on a real phone: [the first run](#the-first-run-on-an-emulator)
-says what worked, what was fixed and what is still open. [The closing pass](#the-closing-pass) says how the parts were
+`bin/vein build gallery --android` makes `build/gallery-android/Gallery.apk`, 8.5 MB. **The Gallery has run on an
+emulator**, Android 15 and Android 9, and not yet on a real phone: [the runs on an emulator](#the-runs-on-an-emulator)
+say what was tried, what was fixed and what is still open. [The closing pass](#the-closing-pass) says how the parts were
 read together before that, and what only a phone can confirm.
 
 ## How Blood gets there
@@ -501,7 +501,10 @@ How it is built, for the other parts:
   (`startViewTransition`); its slots are gone at once, and it takes no touches.
 - **Back**, front first: the top overlay that listens to it (`ON_DISMISS` with `GONE_ESCAPE`); in the sheet or window
   on top, or else the app, the innermost stack that can go back (`ON_NAV_POP`, or `ON_NAV_BACK`), columns collapsed past
-  the first, tabs past the first (Android's way: back to the first tab); then the sheet (closes, or asks) or window (asks).
+  the first, tabs past the first (Android's way: back to the first tab); then the sheet (closes, or asks) or window (asks);
+  last a node of the app that takes Escape (facet 4), as a key would find it from the view with the focus outward, or
+  with no focus the outermost such node, so that one deep in a page that only hears the key does not keep the gesture.
+  It hears Escape, and the focus leaves it. The Gallery's bar takes Escape on a phone to go to the list of pages.
   Escape on a hardware keyboard does the same for overlays, sheets and windows.
 - **Motion** (agreed with A6): A5 moves what it holds itself: pages between each other and the back gesture's preview,
   tabs fading through, columns sliding, sheets coming, resting, following the finger and going, overlays fading in and
@@ -680,7 +683,8 @@ away from the main thread: requests on a pool (`VeinSystem.net`), files one afte
   `uriFor(context, file)` the address of any file of the app's.
 - Facet 230 hears the view's touches through `VeinGesture.beside(view, detector::onTouchEvent)`: the view's touch
   listener is A6's `VeinGesture`, which hands every touch to the drag's detector as well, and starts the drag after a
-  long press.
+  long press. A box or scroll view hears them in `dispatchTouchEvent`, those a view inside it takes too; the dock's
+  tabs are heard so.
 - Blood that waits for Java: `host.android.system.ticket(code, tag)`, where `code` is a `Hooks.facet`; Java answers with
   `VeinSystem.hand(ticket, bytes, object)`.
 
@@ -748,8 +752,9 @@ Windows host does it, not on Android's animators: a value in flight that is sent
 the view's scroll position, content insets are room past the ends. Both ways, flinging by `OverScroller` with the app's
 deceleration, Android's edges (the stretch from 12 on) unless `STIFF`, pages and stops (`snap`, `align`, one stop at a
 time), drawn bars unless `BARE`, `LOCKED`, pull to refresh with a spinner as Material draws it (event 3100, while
-`REFRESHING`), the keyboard put away on a drag (1) or when the finger drags into it (2). A drag past its end goes on in
-the scroll view around it that scrolls that way. Zoom (600) by two fingers or the service, with the content at its middle
+`REFRESHING`), the keyboard put away on a drag (1) or when the finger drags into it (2). A scroll view leaves a drag to
+one inside it, under where the finger went down, that can scroll that way or is pulled to refresh at its top; a drag
+past that one's end goes on in the scroll view around it that scrolls that way. Zoom (600) by two fingers or the service, with the content at its middle
 when smaller. Headers stick (211). Rows swipe to their actions (212, event 3101) and, in a list that lifts (210), a long
 press lifts a row to another place (3102), with the list scrolling near its ends. Right to left it starts at its right
 end and counts from there (`getLayoutDirection`: A5's facet 420 sets the view's direction). Page up and down, Home, End,
@@ -1286,7 +1291,7 @@ Each can start now, beside the others; the files do not overlap.
 
 ## What has not been tried
 
-Written before the first run. [The first run](#the-first-run-on-an-emulator) settled the start, JNI from Blood, the
+Written before the first run. [The runs on an emulator](#the-runs-on-an-emulator) settled the start, JNI from Blood, the
 linker namespace, frames and text measuring, the safe area with the keyboard, and the back key; the rest of this list
 still holds for a real phone, and much of it for the emulator too. These were only compiled and linked then:
 
@@ -1397,6 +1402,11 @@ on Android 9, and changes of the library.
 
 ### What Android has no counterpart for, in A7
 
+- **HLS in fMP4 parts**: Android's own player (`MediaPlayer`) takes HLS only in MPEG-TS parts with AAC sound. A
+  stream with fMP4 parts (`EXT-X-MAP`) fails with error -1007, malformed (its HLS reader logs "Unable to parse ID3
+  tag", on Android 9 and 15 alike), and the TS variant of Apple's advanced sample, with other kinds of sound, stops the
+  media server on Android 15. Playing those needs a player of its own, as Media3's ExoPlayer, which is a library. The
+  Gallery plays Apple's plain BipBop stream on Android for that reason.
 - **Reading codes** (`mobile.scan`, the camera's `codes`): Android reads none without a library (Google's ML Kit, or
   ZXing), and none was added. `scan` answers `.Unsupported`, and a camera with `codes` shows its picture and says once
   that codes cannot be read.
@@ -1456,9 +1466,10 @@ Found and not changed, because the change would be large, or the fault is doubtf
 
 ### What only a phone can confirm
 
-Written before the first run. The emulator has since confirmed 1 and 2, most of 3 (not a fold or a cutout), the finger
-and typing as far as `adb input` and the AOSP keyboard go, and dark mode, font scale and display size; see
-[the first run](#the-first-run-on-an-emulator). A real phone is still needed for all of it, in this order:
+Written before the first run. The emulator has since confirmed 1 and 2, most of 3 (not a fold or a cutout), much of 4
+and 5 as far as `adb input` and the AOSP keyboard go, part of 7 (the floating window, a recording, a followed place),
+dark mode, font scale and display size, and 9 over a few rounds of all pages; see
+[the runs on an emulator](#the-runs-on-an-emulator). A real phone is still needed for all of it, in this order:
 
 1. **The start**: `System.loadLibrary` of both libraries, `JNI_OnLoad` with every part's `load`, `RegisterNatives`,
    the host's `dlopen("libveinapp.so")` by name, the first `room` and the first frame of the Gallery.
@@ -1480,49 +1491,80 @@ and typing as far as `adb input` and the AOSP keyboard go, and dark mode, font s
 9. **Memory** over a long session of pages coming and going (the leaks fixed here were found by reading only).
 10. Then each part's own list above.
 
-## The first run, on an emulator
+## The runs on an emulator
 
-On 2026-12-25 the Gallery ran for the first time, on the Android emulator of a Mac with Apple silicon, without a window.
-Not on a real phone yet.
+The Gallery has run on the Android emulator of a Mac with Apple silicon, without a window, three times: first on
+2026-12-25, then a second and a third round on 2026-12-26. Not on a real phone yet.
 
 - **Android 15** (API 35): the image `system-images;android-35;default;arm64-v8a`, plain AOSP, without Google's apps:
   every ARM64 image with Google APIs from Android 10 on comes under a licence of its own, the Android SDK ARM DBT licence,
-  which `sdkmanager` writes down as accepted without asking. A 1080 × 2400 screen at 420 dpi, three-button navigation,
-  CheckJNI on (`setprop dalvik.vm.checkjni true` and a restart of the zygote, as root).
-- **Android 9** (API 28), the oldest Vein supports, briefly: `system-images;android-28;google_apis;arm64-v8a`.
+  which `sdkmanager` writes down as accepted without asking. A 1080 × 2400 screen at 420 dpi, CheckJNI on
+  (`setprop dalvik.vm.checkjni true` and a restart of the zygote, as root). Three-button navigation in the first run,
+  gesture navigation in the third; the emulator's virtual scene as the back camera, sound and the microphone on with no
+  device of the Mac's behind them (`QEMU_AUDIO_DRV=none`), a place set with `adb emu geo fix`.
+- **Android 9** (API 28), the oldest Vein supports: `system-images;android-28;google_apis;arm64-v8a`.
 
 How to run it again:
 
 ```sh
 sdkmanager --install emulator platform-tools "system-images;android-35;default;arm64-v8a"
-emulator -avd NAME -no-window -no-audio -no-boot-anim -gpu swiftshader_indirect
+emulator -avd NAME -no-window -no-boot-anim -gpu host -camera-back virtualscene
 VEIN_DEVICE=emulator-5554 bin/vein run gallery --android
 adb exec-out screencap -p > shot.png         # what it shows
 adb shell uiautomator dump                    # the accessibility tree, with every view's bounds
 adb shell dumpsys activity top                # the views, as Android has them
+adb shell input motionevent DOWN|MOVE|UP X Y  # a finger held, moved and lifted, as for a long press and a drag
+adb emu geo fix 13.405 52.52                  # a place
 ```
 
-A trap in Blood ends the process with exit code 101, and its message goes to standard error, which Android drops. On an
-emulator (a `userdebug` system) `adb shell setprop wrap.ID logwrapper` starts the app through `logwrapper`, and the
-message, with the function it was in, appears in `adb logcat`. It makes the start slower; Android 9 refuses it.
+Two fingers (a pinch) need `sendevent` on the touch screen's device, as root. A trap in Blood ends the process with
+exit code 101, and its message goes to standard error, which Android drops. On an emulator (a `userdebug` system)
+`adb shell setprop wrap.ID logwrapper` starts the app through `logwrapper`, and the message, with the function it was
+in, appears in `adb logcat`. It makes the start slower; Android 9 refuses it. `uiautomator dump` waits for the window to
+rest, so it fails on a page with a spinner or an endless progress bar, as the forms page has.
 
-### What worked
+### What works
+
+Tried by finger and keyboard on Android 15, and where said on Android 9:
 
 - The start: both libraries load, `JNI_OnLoad` registers everything, the host finds the app's library by its name, and
   the first frame shows. JNI from Blood with CheckJNI on gave no complaint, on either version.
-- All 37 pages of the Gallery open, in light and dark, and none crashes. Rotation, dark mode, the font scale and the
-  display size, changed while it runs, keep the process and lay it out again; the wide layout comes in landscape.
-- Taps, scrolling and lists inside the page, dialogs, sheets, popovers, menus, toasts, a page pushed in a stack and
-  popped with the back key, typing with the on-screen keyboard (fields, the code editor), Return and the action key, a
-  hardware key moving the focus, the back key closing overlays, the home key and coming back. Typing with Gboard on
-  Android 9.
-- When Android ends the process in the background, the next start is a new start, as said above.
-- The accessibility tree: buttons, check boxes, radio buttons, switches, segments and steppers have their names and
-  roles.
+- All 37 pages open one after the other in one process, in light and dark, and none crashes, on Android 15 and on
+  Android 9. Visited again and again in one process (35 of the pages, four rounds), the views Android counts stay at 189
+  and the global references at 2,131 after each round; the memory in use levels off (147.8, 150.4, 151.4 and 151.7 MB
+  after the rounds).
+- On Android 9, a short run: all 37 pages, and a list inside the lists page taking the finger, scrolling and pulled
+  to refresh while the page stays.
+- Rotation, dark mode, the font scale and the display size changed while it runs; going to the background with the home
+  key or a notice and coming back, with the page as it was; a new start after Android ended the process.
+- Taps, scrolling, dialogs, sheets, popovers, menus, toasts, a page pushed in a stack and popped with the back key and
+  with the back gesture, whose preview shrinks the page as it follows the finger; back on a phone from a page to the list
+  of pages, and from the list out of the app with Android's own preview of going home.
+- Lists and scroll views inside a scrolling page: each takes the finger when it can go that way, hands the rest to the
+  page at its end, and a horizontal list inside a vertical page scrolls sideways while the page scrolls up and down.
+  Pull to refresh inside such a list. A grid, a list that keeps its end, a scroll view both ways, one that pages.
+- Rows swiped to their actions and an action pressed; rows held and dragged to another place.
+- Zoom with two fingers in and out, past its limits and back, and a double press to come closer.
+- The dock: tabs pressed, a tab held and dragged to another place in its bar, the list of tabs scrolled sideways.
+- Typing with the on-screen keyboard in fields, the code editor, the rich text editor (paragraphs, composing) and the
+  terminal; Return and the action key; copy and paste by keys and by a long press and the system's menu; a hardware key
+  moving the focus; typing with Gboard on Android 9.
+- Notices: the permission asked and given, one at once, one in five seconds, its actions, an answer typed into it and
+  heard by the app, opening the app from it in the background, and taking them all back.
+- Video: Apple's BipBop stream plays, pauses, seeks, plays at double speed, fills its box, floats in a window of its own
+  (picture in picture) and comes back from it. A sound of the system loaded and played, a sound from the web played to
+  its end; haptics.
+- The microphone: the permission, a recording made and played back (silence: the emulator's sound goes nowhere).
+- The camera: the permission, the system's camera app with the virtual scene, the photo back in the app, and saved to
+  the photo library.
+- Location: the permission, the place set on the emulator, and following it as it changes.
+- The accessibility tree: controls have names and roles.
 
 ### What was fixed
 
-Each is a commit of its own on the `android` branch, all in `host/android` but the last:
+Each is a commit of its own on the `android` branch. All are in `host/android` but those named.
+
+In the first run:
 
 - a pixel more for measured text, which frames rounded per edge cut to an ellipsis ("drawi…");
 - fields and areas could not be made: `TextView` asks `onCheckIsTextEditor` before the field's entry is there;
@@ -1543,18 +1585,62 @@ Each is a commit of its own on the `android` branch, all in `host/android` but t
 - the navigation bar's buttons were light on a light look before Android 11;
 - in the Gallery (`apps/gallery/effects.blood`), the glow shader multiplied an `int` by a `float`, which AGSL refuses.
 
+In the second run:
+
+- the rich text editor's lines were far apart and its highlights and tables out of place: each line is now as tall as
+  its own letters and atoms, and a paragraph's looks no longer grow over the next ones while the text is put together;
+- formulas lacked grown brackets and big operators, which are glyphs by name: STIX Two Math goes into the `.apk` of an
+  app that uses formulas (0.8 MB, under the SIL Open Font License), and its glyphs are drawn by their numbers, from
+  Android 12;
+- the navigation page kept about 200 views each visit: a holder was known by its inside strongly;
+- back on a phone closed the Gallery instead of going to the list: a node that takes Escape takes the back gesture too,
+  and the Gallery's bar takes it on Android (`apps/gallery/gallery.blood`);
+- the web view on Android 9 was not at fault: it loads, slowly under the emulator's software drawing.
+
+In the third run, after `main` was merged in:
+
+- a list inside a scrolling page never got the finger: the page took every drag first, so pull to refresh and inner
+  lists did not work;
+- a tab of the dock held long never lifted, and was pressed when let go: a box's touch listener heard only touches that
+  nothing inside took. A box or scroll view now hears every touch in `dispatchTouchEvent`;
+- the camera app could not write the photo, so Take a photo said cancelled: the folder for other apps' files was
+  compared by its path as the app names it with the file's whole one, through a link;
+- coming back from the floating video window crashed the app, and then left the picture still: the window's stage was
+  taken away while Android told every view of the new size, and the player kept the stage's surface after it went;
+- the font scale changed while the app ran reached only texts that were described again (`vein/runtime.blood`, with a
+  test in `vein/vein_tests.blood`: on a host that measures text itself, another text size says every text again);
+- the back gesture on a page with a node that only hears Escape (the press page) never left the page: Escape now goes
+  as a key would, from the focus outward, or else to the outermost node that takes it, and the focus leaves it;
+- in the Gallery on Android, the sound to load is one of Android's own (`apps/gallery/system.blood`), and the sample
+  video is a stream Android's player takes (`apps/gallery/media.blood`).
+
 ### What is still open
 
-- Formulas lack grown brackets and big operators, which are glyphs by name.
-- The rich text editor's lines are too far apart, and its highlights and tables are out of place.
-- The Gallery's page on a phone closes on Android's back instead of going to the list.
-- The navigation page keeps about 200 views each time it is opened.
-- At twice the font size, a paragraph with a set line height overlaps its lines; the Apple host has the same rule.
-- On Android 9 the web view stayed empty.
+- At twice the font size, a paragraph with a set line height overlaps its lines; the Apple host has the same rule. It
+  needs a change to shared code, for every platform.
+- Android's own player takes no HLS in fMP4 parts, and stops its media server on the TS variant of Apple's advanced
+  sample: see [what Android has no counterpart for, in A7](#what-android-has-no-counterpart-for-in-a7).
+- At a font scale of 1.3, a run of a set size among words ("larger", 19 points) looked smaller than the words around it;
+  not looked into.
+- Once on Android 9, the first pull inside the lists page right after it opened stretched the page's edge instead of
+  refreshing the list; every later try, and a new opening of the page, worked. Not seen again.
+- The floating video window has no play and pause buttons of its own.
+- Saving a photo to the library answers with nothing to show, so the Gallery's line goes empty.
+- The back gesture's preview shrinks the page of a stack, but not its bar.
+- The Gallery's sound sample is in `/product`, where Android 10 and later keep the system's sounds; on Android 9 it is
+  not found.
+- The AOSP image has no voices, so speaking says that the device has none, as it should.
 
 ### What was not tried
 
-TalkBack (the AOSP image has none), Samsung's keyboard and other input methods, copy and paste, pull to refresh, zoom,
-reordering rows, swipe actions, sliders and wheels in lists by the finger, the dock's dragging, the terminal's typing,
-the back gesture with a preview (three-button navigation was on), a hardware keyboard beyond moving the focus, the camera,
-the microphone, location, notifications, video and sound, and a fold or a cutout.
+TalkBack (the AOSP image has none), Samsung's keyboard and other input methods, a hardware keyboard beyond moving the
+focus and copy and paste, speech recognition, sound heard (the emulator's sound goes nowhere), push notices (no
+Google services), fingerprint and face, the map by finger, recording or following a place in the background, and a fold,
+a cutout or a real GPU.
+
+### What only a real phone can show
+
+Typing with Gboard's suggestions and Samsung's keyboard; TalkBack; sound and haptics as felt and heard; the camera's
+real pictures and its front side; a GPS fix with satellites; push notices; fingerprint and face; a real GPU's speed and
+the frames a page drops; a fold, a cutout, a stylus; the background over hours with a recording, a followed place or
+sound; and memory over a long day of use.
