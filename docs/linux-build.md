@@ -239,3 +239,8 @@ too, so an app can tell that there is a new version.
 So `current` leads at every moment to a whole version that did start here, whenever the computer dies. `host/linux/update/home.blood` is the part that
 follows one version with another, `update.blood` the one that fetches. What keeps the path of the program, such as an entry that opens the app at login, asks
 `host.linux.update.home.program()`: the path of the running program has its version in it, and that folder goes with the next update.
+
+`tools/linux/update/try` tries all of it in about a minute, in the box: it installs a small app and has it update itself from feeds that are right, changed or
+damaged, to a version that does not start, and with everything killed at a random moment. Run it after a change to the updater or to `install.sh`; `--long`
+adds a version that hangs, `--kills N` kills more often. That a power cut does no harm was tried by hand: with the home on a disk image of its own, copied while the app
+updated itself, 14 of 14 copies started, and 6 of 6 broke without `syncfs`.
