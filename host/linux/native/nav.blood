@@ -1,0 +1,642 @@
+/// Navigation (native/nav.blood): stacks of pages, tabs and split views. The one around (the *owner*: `navstack`, `navtabs`,
+/// `navsplit`) is a `VeinNav`, a widget of GTK made here at run time, which places its *rooms* (`navpage`, `navtab`, `navcolumn`,
+/// each a `VeinView` of the core) where it decides, tells each its size (`ON_NAV_SIZE`), which Blood lays the room out at, and
+/// shows the ones that are to be seen.
+///
+/// A stack shows its top page, which comes and goes as its `Page.animation` says: sliding as GNOME's pages do (the default here),
+/// fading, or at once; `Shared` fades. The page that leaves is drawn from the last picture of it, for Blood has taken it away by
+/// then. The mouse's back button goes back; Escape and Alt+Left are heard by Blood itself. A stack shows no bar on a desktop: a
+/// page draws its own header, as on the Mac and Windows, and its bar items mean nothing here (toolbar.blood has the toolbar's).
+/// Tabs are GTK's linked toggle buttons above them, as its stack switcher has them. A split view has a sidebar in GTK's sidebar
+/// color, an optional content column and the detail, with lines between them that can be dragged; where the window is too
+/// narrow, only the column in front shows.
+namespace host.linux.native
+
+const ON_NAV_SIZE: u32 = 3500
+const ON_NAV_POP: u32 = 3501
+const ON_NAV_BACK: u32 = 3502
+const ON_NAV_PICK: u32 = 3503
+const ON_NAV_SPLIT: u32 = 3506
+const ON_NAV_MOVED: u32 = 5600
+
+const N_STACK: u32 = 1
+const N_TABS: u32 = 2
+const N_SPLIT: u32 = 3
+/// How long a page takes to come or go, in microseconds.
+const N_MOVING: f32 = 260000.0
+/// A split view narrower than its sidebar, its content and this shows one column.
+const N_DETAIL_MIN: f32 = 300.0
+
+@derive(Copy) struct NavType { t: u64, dispose: u64 }
+const NAV_TYPE: gtk.Fixed<NavType> = gtk.fixed("linux.native.nav.type")
+
+/// An owner. `w`, `h`: its size when it was last laid out. Of a stack: the `top` page with its place and flags, and while one page
+/// moves for another the page `from`, which way (`back`), how (`moving`, 0 for not), since when and how far (`t`), and the last
+/// `picture` of the top page. Of tabs: the one chosen (`at`), the `bar` of buttons, its height and what it was made of (`sign`).
+/// Of a split view: the widths of the sidebar (`side`) and the content (`middle`), their limits, which line is dragged.
+@derive(Copy) struct Owner {
+    kind: u32, flags: u32, depth: u32, at: u32, front: u32, w: f32, h: f32, queued: bool, telling: bool
+    top: u32, top_index: u32, top_flags: u32, from: u32, back: bool, moving: u32, began: i64, t: f32, tick: u32, picture: u64
+    bar: u64, bar_h: f32, sign: u64
+    side: f32, middle: f32, s_min: f32, s_ideal: f32, s_max: f32, c_min: f32, c_ideal: f32, c_max: f32, name: u64, sized: bool
+    drag: u32, drag_from: f32, hot: bool
+}
+const OWNERS: gtk.Table<Owner> = gtk.table("linux.native.nav.owners")
+/// A room: its owner, its place among the others (a column's is the column, 0 sidebar, 1 content, 2 detail), its flags, and the
+/// size it was told.
+@derive(Copy) struct Room { owner: u32, index: u32, flags: u32, told_w: f32, told_h: f32 }
+const ROOMS: gtk.Table<Room> = gtk.table("linux.native.nav.rooms")
+/// The widths of split views, by the hash of their name, while the app runs.
+@derive(Copy) struct Widths { name: u64, side: f32, middle: f32 }
+const WIDTHS: gtk.Table<Widths> = gtk.table("linux.native.nav.widths")
+
+fn nav_load() needs { host.linux.All, std.Unsafe } {
+    for (name, kind) in [("navstack", N_STACK), ("navtabs", N_TABS), ("navsplit", N_SPLIT)] {
+        let k = kind
+        host.linux.plug.on_native(name, host.linux.plug.Component {
+            made: if k == N_STACK { host.linux.Hooks.made({ slot, move _r => nav_made(slot, N_STACK) }) } else if k == N_TABS { host.linux.Hooks.made({ slot, move _r => nav_made(slot, N_TABS) }) } else { host.linux.Hooks.made({ slot, move _r => nav_made(slot, N_SPLIT) }) }
+            set: host.linux.Hooks.set({ slot, _v, move r => nav_set(slot, r) }), size: 0, gone: host.linux.Hooks.slot({ slot => nav_gone(slot) })
+        })
+    }
+    for name in ["navpage", "navtab", "navcolumn"] {
+        host.linux.plug.on_native(name, host.linux.plug.Component {
+            made: host.linux.Hooks.made({ slot, move _r => host.linux.view.make(slot) }), set: host.linux.Hooks.set({ slot, _v, move r => room_set(slot, r) })
+            size: 0, gone: host.linux.Hooks.slot({ slot => room_gone(slot) })
+        })
+    }
+}
+
+// ---- The widget of an owner
+
+fn nav_register() needs { host.linux.All, std.Unsafe } {
+    if NAV_TYPE.get().t != 0 { return }
+    let t = gtk.GLib.g_type_register_static_simple(gtk.Gtk.gtk_widget_get_type(), gtk.z("VeinNav"), gtk.WIDGET_CLASS_SIZE,
+        gtk.Fn.v_uu({ k, _data => nav_class(k) }), gtk.WIDGET_SIZE, 0, 0)
+    if t == 0 { gtk.halt("GObject did not make the class VeinNav") }
+    NAV_TYPE.edit({ mut s => s.t = t })
+}
+fn nav_class(k: u64) needs { host.linux.All, std.Unsafe } {
+    let parent = std.ffi.Ptr.from_raw<u64>(k + gtk.CLASS_DISPOSE).read()
+    NAV_TYPE.edit({ mut s => s.dispose = parent })
+    gtk.put_u64(k + gtk.CLASS_DISPOSE, gtk.Fn.v_u({ o => nav_dispose(o) }))
+    gtk.put_u64(k + gtk.CLASS_SNAPSHOT, gtk.Fn.v_uu({ w, s => nav_snapshot(gtk.at(w), gtk.at(s)) }))
+    gtk.put_u64(k + gtk.CLASS_SIZE_ALLOCATE, gtk.Fn.v_uiii({ w, width, height, _b => nav_allocate(gtk.at(w), width, height) }))
+    gtk.put_u64(k + gtk.CLASS_MEASURE, gtk.Fn.v_uiiuuuu({ _w, _o, _for, min, nat, mb, nb => nav_measure(min, nat, mb, nb) }))
+}
+fn nav_measure(min: u64, nat: u64, mb: u64, nb: u64) needs { std.Unsafe } { gtk.put_i32(min, 0); gtk.put_i32(nat, 0); gtk.put_i32(mb, -1); gtk.put_i32(nb, -1) }
+fn nav_dispose(o: u64) needs { host.linux.All, std.Unsafe } {
+    let w = gtk.at(o)
+    let c = gtk.Gtk.gtk_widget_get_first_child(w)
+    while !(c is .None) { gtk.Gtk.gtk_widget_unparent(c); c = gtk.Gtk.gtk_widget_get_first_child(w) }
+    let parent = NAV_TYPE.get().dispose
+    if parent != 0 { host.linux.Run.c_v_u(parent, o) }
+}
+
+fn nav_made(slot: u32, kind: u32) -> Option<gtk.Obj> needs { host.linux.All, std.Unsafe } {
+    begin()
+    nav_register()
+    let w = gtk.GLib.g_object_new_with_properties(NAV_TYPE.get().t, 0, 0, 0)
+    gtk.Gtk.gtk_widget_set_overflow(w, gtk.OVERFLOW_HIDDEN)
+    if slot == 0 { return w }
+    OWNERS.edit(slot.to_u64(), { mut o => o = Owner {
+        kind, flags: 0, depth: 0, at: 0, front: 0, w: 0.0, h: 0.0, queued: false, telling: false
+        top: 0, top_index: 0, top_flags: 0, from: 0, back: false, moving: 0, began: 0, t: 0.0, tick: 0, picture: 0
+        bar: 0, bar_h: 0.0, sign: 0
+        side: 0.0, middle: 0.0, s_min: 0.0, s_ideal: 0.0, s_max: 0.0, c_min: 0.0, c_ideal: 0.0, c_max: 0.0, name: 0, sized: false
+        drag: 0, drag_from: 0.0, hot: false
+    } })
+    // The mouse's back button goes back, in the innermost owner under it.
+    let back = gtk.Gtk.gtk_gesture_click_new()
+    gtk.Gtk.gtk_gesture_single_set_button(back, 8)
+    let _ = gtk.connect(back, "pressed", gtk.Fn.v_uiddu({ g, _n, _x, _y, data => nav_back_pressed(gtk.at(g), data.to_u32()) }), slot.to_u64())
+    gtk.Gtk.gtk_widget_add_controller(w, back)
+    if kind == N_SPLIT { split_attach(w, slot) }
+    w
+}
+fn nav_gone(slot: u32) needs { host.linux.All, std.Unsafe } {
+    let o = OWNERS.at(slot.to_u64())
+    if o.picture != 0 { gtk.Ui.gsk_render_node_unref(gtk.at(o.picture)) }
+    gtk.let_go(o.bar)
+    OWNERS.clear(slot.to_u64())
+}
+/// The owner's arguments: a stack's flags (1 pop on back, 2 pop on swipe) and depth; tabs' chosen one and flags; a split view's
+/// flags (1 three columns, 2 the sidebar shows), front column, widths and name.
+fn nav_set(slot: u32, r: host.Reader) needs { host.linux.All, std.Unsafe } {
+    if slot == 0 { return }
+    let a = r
+    let kind = OWNERS.at(slot.to_u64()).kind
+    if kind == N_STACK {
+        let flags = host.linux.plug.int(mut a)
+        let depth = host.linux.plug.int(mut a)
+        OWNERS.edit(slot.to_u64(), { mut o => o.flags = flags; o.depth = depth })
+    } else if kind == N_TABS {
+        let at = host.linux.plug.int(mut a)
+        let flags = host.linux.plug.int(mut a)
+        OWNERS.edit(slot.to_u64(), { mut o => o.at = at; o.flags = flags })
+    } else if kind == N_SPLIT {
+        let flags = host.linux.plug.int(mut a)
+        let front = host.linux.plug.int(mut a)
+        let w: [f32; 6] = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+        for i in 0..6u64 { w[i] = host.linux.plug.float(mut a) }
+        let name = nav_hash(host.linux.plug.text(mut a))
+        OWNERS.edit(slot.to_u64(), { mut o =>
+            o.flags = flags; o.front = front; o.name = name
+            o.s_min = w[0]; o.s_ideal = w[1]; o.s_max = w[2]; o.c_min = w[3]; o.c_ideal = w[4]; o.c_max = w[5]
+        })
+    }
+    nav_changed(slot)
+}
+/// A room's arguments begin with its place: a page's position and flags, a tab's position and flags, a column's number.
+fn room_set(slot: u32, r: host.Reader) needs { host.linux.All, std.Unsafe } {
+    if slot == 0 { return }
+    let a = r
+    let owner = host.linux.node.at(slot).parent
+    if OWNERS.at(owner.to_u64()).kind == 0 { return }
+    let index = host.linux.plug.int(mut a)
+    let flags = host.linux.plug.int(mut a)
+    ROOMS.edit(slot.to_u64(), { mut m => m.owner = owner; m.index = index; m.flags = flags })
+    // A tab's words are its button's.
+    if OWNERS.at(owner.to_u64()).kind == N_TABS {
+        let t = host.linux.plug.text(mut a)
+        let symbol = host.linux.plug.text(mut a)
+        let badge = host.linux.plug.text(mut a)
+        tab_words(slot, t, symbol, badge)
+    }
+    nav_changed(owner)
+}
+fn room_gone(slot: u32) needs { host.linux.All, std.Unsafe } {
+    let owner = ROOMS.at(slot.to_u64()).owner
+    ROOMS.clear(slot.to_u64())
+    tab_words_gone(slot)
+    if owner != 0 && OWNERS.at(owner.to_u64()).kind != 0 { nav_changed(owner) }
+}
+
+/// The owner settles once after the batch, however often this is called.
+fn nav_changed(owner: u32) needs { host.linux.All, std.Unsafe } {
+    if OWNERS.edit(owner.to_u64(), { mut o => let was = o.queued; o.queued = true; was }) { return }
+    host.linux.plug.after_commit(host.linux.Hooks.slot({ s => nav_settle(s) }), owner)
+}
+fn nav_settle(owner: u32) needs { host.linux.All, std.Unsafe } {
+    OWNERS.edit(owner.to_u64(), { mut o => o.queued = false })
+    let o = OWNERS.at(owner.to_u64())
+    let w = host.linux.node.view(owner)
+    if o.kind == 0 || w is .None { return }
+    if o.kind == N_STACK { stack_settle(owner, w) } else if o.kind == N_TABS { tabs_settle(owner, w) } else { split_settle(owner, w) }
+    nav_tell(owner)
+    gtk.Gtk.gtk_widget_queue_allocate(w)
+    gtk.Gtk.gtk_widget_queue_draw(w)
+}
+
+/// The rooms of an owner that are there, in the order of their widgets.
+fn nav_rooms(owner: u32, w: Option<gtk.Obj>) -> Vec<u32> needs { host.linux.All, std.Unsafe } {
+    let out: Vec<u32> = []
+    let c = gtk.Gtk.gtk_widget_get_first_child(w)
+    while !(c is .None) {
+        let s = host.linux.view.slot_of(c)
+        if s != 0 && ROOMS.at(s.to_u64()).owner == owner && gtk.raw(host.linux.node.view(s)) == gtk.raw(c) { out.push(s) }
+        c = gtk.Gtk.gtk_widget_get_next_sibling(c)
+    }
+    out
+}
+fn nav_show(room: u32, on: bool) needs { host.linux.All, std.Unsafe } {
+    gtk.Gtk.gtk_widget_set_child_visible(host.linux.node.view(room), if on { 1 } else { 0 })
+}
+
+/// Where a room lies in its owner.
+@derive(Copy) struct Place { x: f32, y: f32, w: f32, h: f32 }
+fn nav_place(o: Owner, room: u32) -> Place needs { host.linux.All, std.Unsafe } {
+    if o.kind == N_TABS { return Place { x: 0.0, y: o.bar_h, w: o.w, h: std.f32.max(o.h - o.bar_h, 0.0) } }
+    if o.kind == N_SPLIT {
+        let l = split_lay(o)
+        let column = ROOMS.at(room.to_u64()).index
+        if l.one { return Place { x: 0.0, y: 0.0, w: o.w, h: o.h } }
+        return match column { 0 => Place { x: 0.0, y: 0.0, w: l.side, h: o.h }, 1 => Place { x: l.side, y: 0.0, w: l.middle, h: o.h }, _ => Place { x: l.side + l.middle, y: 0.0, w: std.f32.max(o.w - l.side - l.middle, 0.0), h: o.h } }
+    }
+    Place { x: 0.0, y: 0.0, w: o.w, h: o.h }
+}
+
+/// GTK gives the owner its size: its rooms and its own widgets go where they belong. The rooms hear of a new size once GTK is
+/// done laying out.
+fn nav_allocate(w: Option<gtk.Obj>, width: i32, height: i32) needs { host.linux.All, std.Unsafe } {
+    let owner = host.linux.view.slot_of(w)
+    let (fw, fh) = (width.to_f32(), height.to_f32())
+    let o = OWNERS.at(owner.to_u64())
+    if o.w != fw || o.h != fh {
+        OWNERS.edit(owner.to_u64(), { mut k => k.w = fw; k.h = fh })
+        if o.kind == N_TABS { tabs_measure(owner) }
+        if !OWNERS.at(owner.to_u64()).telling && owner != 0 {
+            OWNERS.edit(owner.to_u64(), { mut k => k.telling = true })
+            let _ = gtk.GLib.g_idle_add(gtk.Fn.i_u({ data => nav_idle(data.to_u32()) }), owner.to_u64())
+        }
+    }
+    let now = OWNERS.at(owner.to_u64())
+    let bar = gtk.at(now.bar)
+    let c = gtk.Gtk.gtk_widget_get_first_child(w)
+    while !(c is .None) {
+        let (mn, nt, mb, nb) = (0i32, 0i32, 0i32, 0i32)
+        gtk.Gtk.gtk_widget_measure(c, gtk.HORIZONTAL, -1, mut mn, mut nt, mut mb, mut nb)
+        let s = host.linux.view.slot_of(c)
+        let p = if gtk.raw(c) == gtk.raw(bar) { Place { x: 0.0, y: 6.0, w: fw, h: std.f32.max(now.bar_h - 12.0, 0.0) } }
+            else if s != 0 && ROOMS.at(s.to_u64()).owner == owner { nav_place(now, s) }
+            else if s != 0 { let n = host.linux.node.at(s); Place { x: n.x, y: n.y, w: n.w, h: n.h } }
+            else { Place { x: 0.0, y: 0.0, w: 0.0, h: 0.0 } }
+        let at: [gtk.Point; 1] = [gtk.Point { x: p.x, y: p.y }]
+        gtk.Gtk.gtk_widget_allocate(c, std.f32.ceil(p.w).to_i32(), std.f32.ceil(p.h).to_i32(), -1, gtk.Gsk.gsk_transform_translate(.None, at[..]))
+        c = gtk.Gtk.gtk_widget_get_next_sibling(c)
+    }
+}
+fn nav_idle(owner: u32) -> i32 needs { host.linux.All, std.Unsafe } {
+    OWNERS.edit(owner.to_u64(), { mut o => o.telling = false })
+    if OWNERS.at(owner.to_u64()).kind != 0 { nav_tell(owner) }
+    0
+}
+/// Tells each room whose size changed what it is now: width, height and a safe area of nothing on a desktop.
+fn nav_tell(owner: u32) needs { host.linux.All, std.Unsafe } {
+    let o = OWNERS.at(owner.to_u64())
+    if o.w <= 0.0 || o.h <= 0.0 { return }
+    for room in nav_rooms(owner, host.linux.node.view(owner)) {
+        let p = nav_place(o, room)
+        if p.w <= 0.0 || p.h <= 0.0 { continue }
+        let m = ROOMS.at(room.to_u64())
+        if m.told_w == p.w && m.told_h == p.h { continue }
+        ROOMS.edit(room.to_u64(), { mut k => k.told_w = p.w; k.told_h = p.h })
+        host.linux.loop.emit(room, ON_NAV_SIZE, 0.0, words([p.w.to_bits(), p.h.to_bits(), 0, 0, 0, 0]))
+    }
+}
+
+fn nav_snapshot(w: Option<gtk.Obj>, s: Option<gtk.Obj>) needs { host.linux.All, std.Unsafe } {
+    let owner = host.linux.view.slot_of(w)
+    let o = OWNERS.at(owner.to_u64())
+    // Its own paint: the fill, what is in it cut at its rounded edge, and the border over all.
+    let n = host.linux.node.at(owner)
+    let b = gtk.Rect { x: 0.0, y: 0.0, w: o.w, h: o.h }
+    let round: [gtk.RoundedRect; 1] = [gtk.rounded(b, n.paint.radius)]
+    let faded = n.painted && n.paint.opacity >= 0.0 && n.paint.opacity < 1.0
+    if faded { gtk.Gtk.gtk_snapshot_push_opacity(s, n.paint.opacity.to_f64()) }
+    if n.paint.radius > 0.0 { gtk.Gtk.gtk_snapshot_push_rounded_clip(s, round[..]) }
+    let bg = host.linux.color.argb(n.paint.bg)
+    if n.painted && (bg >> 24) != 0 { let c: [gtk.Rgba; 1] = [gtk.rgba(bg)]; let r: [gtk.Rect; 1] = [b]; gtk.Gtk.gtk_snapshot_append_color(s, c[..], r[..]) }
+    if o.kind == N_SPLIT { split_under(o, s) }
+    if o.kind == N_STACK { stack_snapshot(owner, w, s) } else {
+        let c = gtk.Gtk.gtk_widget_get_first_child(w)
+        while !(c is .None) { gtk.Gtk.gtk_widget_snapshot_child(w, c, s); c = gtk.Gtk.gtk_widget_get_next_sibling(c) }
+    }
+    if o.kind == N_SPLIT { split_lines(o, s) }
+    if n.paint.radius > 0.0 { gtk.Gtk.gtk_snapshot_pop(s) }
+    let edge = host.linux.color.argb(n.paint.border)
+    if n.painted && n.paint.border_width > 0.0 && (edge >> 24) != 0 {
+        let k = gtk.rgba(edge)
+        let x = n.paint.border_width
+        let widths: [f32; 4] = [x, x, x, x]
+        let colors: [gtk.Rgba; 4] = [k, k, k, k]
+        gtk.Gtk.gtk_snapshot_append_border(s, round[..], widths[..], colors[..])
+    }
+    if faded { gtk.Gtk.gtk_snapshot_pop(s) }
+}
+
+/// The mouse's back button: a stack goes back, a split view of one column shows its sidebar again.
+fn nav_back_pressed(g: Option<gtk.Obj>, owner: u32) needs { host.linux.All, std.Unsafe } {
+    let o = OWNERS.at(owner.to_u64())
+    if o.kind == N_STACK && o.depth > 1 {
+        let _ = gtk.Ui.gtk_gesture_set_state(g, gtk.ui.CLAIMED)
+        if o.flags & 1 != 0 { host.linux.loop.emit(owner, ON_NAV_POP, (o.depth - 1).to_f32(), []) } else { host.linux.loop.emit(owner, ON_NAV_BACK, 0.0, []) }
+    } else if o.kind == N_SPLIT && split_lay(o).one && o.front != 0 {
+        let _ = gtk.Ui.gtk_gesture_set_state(g, gtk.ui.CLAIMED)
+        host.linux.loop.emit(owner, ON_NAV_SPLIT, 0.0, word(0))
+    }
+}
+
+fn nav_hash(t: str) -> u64 {
+    let b: [u8] = t
+    let h: u64 = 0xcbf29ce484222325
+    for c in b { h = (h ^ c.to_u64()).wrapping_mul(0x100000001b3) }
+    h
+}
+
+// ---- Stacks
+
+/// The top page is the one with the highest place. When another is on top than before, it comes, and the one before goes.
+fn stack_settle(owner: u32, w: Option<gtk.Obj>) needs { host.linux.All, std.Unsafe } {
+    let all = nav_rooms(owner, w)
+    let top: u32 = 0
+    let top_index: u32 = 0
+    for r in all { let i = ROOMS.at(r.to_u64()).index; if top == 0 || i >= top_index { top = r; top_index = i } }
+    let o = OWNERS.at(owner.to_u64())
+    if top == o.top {
+        if o.moving == 0 { for r in all { nav_show(r, r == top) } }
+        return
+    }
+    let before = o.top
+    let alive = before != 0 && ROOMS.at(before.to_u64()).owner == owner
+    let flags = ROOMS.at(top.to_u64()).flags
+    OWNERS.edit(owner.to_u64(), { mut k => k.top = top; k.top_index = top_index; k.top_flags = flags })
+    if before == 0 || top == 0 { for r in all { nav_show(r, r == top) }; return }
+    // A page pushed comes as it says; a page popped goes as it said.
+    let push = !alive || top_index > o.top_index
+    let how = (if push { flags } else { o.top_flags } >> 8) & 15
+    let moving: u32 = if host.linux.env.reduce_motion() || how == 4 { 0 } else if how == 2 || how == 3 { 2 } else { 1 }
+    if o.moving != 0 { stack_finish(owner) }
+    for r in all { nav_show(r, r == top || (alive && r == before && moving != 0)) }
+    host.linux.loop.emit(top, ON_NAV_MOVED, 0.0, word(0))
+    if alive { host.linux.loop.emit(before, ON_NAV_MOVED, 0.0, word(1)) }
+    if moving == 0 || (!alive && o.picture == 0) {
+        host.linux.loop.emit(top, ON_NAV_MOVED, 1.0, word(0))
+        if alive { nav_show(before, false); host.linux.loop.emit(before, ON_NAV_MOVED, 1.0, word(1)) }
+        return
+    }
+    OWNERS.edit(owner.to_u64(), { mut k => k.from = before; k.back = !push; k.moving = moving; k.began = 0; k.t = 0.0 })
+    let id = gtk.Gtk.gtk_widget_add_tick_callback(w, gtk.Fn.i_uuu({ _w, clock, data => stack_tick(data.to_u32(), gtk.at(clock)) }), owner.to_u64(), 0)
+    OWNERS.edit(owner.to_u64(), { mut k => k.tick = id })
+}
+fn stack_tick(owner: u32, clock: Option<gtk.Obj>) -> i32 needs { host.linux.All, std.Unsafe } {
+    let o = OWNERS.at(owner.to_u64())
+    if o.kind == 0 || o.moving == 0 { return 0 }
+    let now = gtk.Ui.gdk_frame_clock_get_frame_time(clock)
+    if o.began == 0 { OWNERS.edit(owner.to_u64(), { mut k => k.began = now }) }
+    let t = if o.began == 0 { 0.0 } else { (now - o.began).to_f32() / N_MOVING }
+    if t >= 1.0 { OWNERS.edit(owner.to_u64(), { mut k => k.tick = 0 }); stack_finish(owner); return 0 }
+    OWNERS.edit(owner.to_u64(), { mut k => k.t = t })
+    gtk.Gtk.gtk_widget_queue_draw(host.linux.node.view(owner))
+    1
+}
+/// The page that came is there, and the one that went is hidden or gone.
+fn stack_finish(owner: u32) needs { host.linux.All, std.Unsafe } {
+    let o = OWNERS.at(owner.to_u64())
+    let w = host.linux.node.view(owner)
+    if o.tick != 0 && !(w is .None) { gtk.Ui.gtk_widget_remove_tick_callback(w, o.tick) }
+    OWNERS.edit(owner.to_u64(), { mut k => k.moving = 0; k.tick = 0; k.from = 0; k.t = 0.0 })
+    let alive = o.from != 0 && ROOMS.at(o.from.to_u64()).owner == owner && o.from != o.top
+    if alive { nav_show(o.from, false); host.linux.loop.emit(o.from, ON_NAV_MOVED, 1.0, word(1)) }
+    if o.top != 0 { host.linux.loop.emit(o.top, ON_NAV_MOVED, 1.0, word(0)) }
+    if !(w is .None) { gtk.Gtk.gtk_widget_queue_draw(w) }
+}
+/// GNOME's curve for pages: fast, then slowing down.
+fn stack_ease(t: f32) -> f32 { let u = 1.0 - std.f32.min(std.f32.max(t, 0.0), 1.0); 1.0 - u * u * u }
+/// The top page, keeping a picture of it for when it goes; while pages move, both where they are on their way.
+fn stack_snapshot(owner: u32, w: Option<gtk.Obj>, s: Option<gtk.Obj>) needs { host.linux.All, std.Unsafe } {
+    let o = OWNERS.at(owner.to_u64())
+    let top: Option<gtk.Obj> = if o.top == 0 { .None } else { host.linux.node.view(o.top) }
+    if o.moving == 0 {
+        if top is .None { return }
+        let own = gtk.Ui.gtk_snapshot_new()
+        gtk.Gtk.gtk_widget_snapshot_child(w, top, own)
+        let node = gtk.Ui.gtk_snapshot_free_to_node(own)
+        if node is .None { return }
+        gtk.Ui.gtk_snapshot_append_node(s, node)
+        if o.picture != 0 { gtk.Ui.gsk_render_node_unref(gtk.at(o.picture)) }
+        OWNERS.edit(owner.to_u64(), { mut k => k.picture = gtk.raw(node) })
+        return
+    }
+    let e = stack_ease(o.t)
+    let from_alive = o.from != 0 && ROOMS.at(o.from.to_u64()).owner == owner
+    let from: Option<gtk.Obj> = if from_alive { host.linux.node.view(o.from) } else { .None }
+    // Pushed, the new page comes over the old one from the end; popped, the old one goes off over the new one.
+    let (lower_x, upper_x, upper_a): (f32, f32, f32) = if o.moving == 2 { (0.0, 0.0, if o.back { 1.0 - e } else { e }) }
+        else if o.back { (-0.3 * o.w * (1.0 - e), o.w * e, 1.0) } else { (-0.3 * o.w * e, o.w * (1.0 - e), 1.0) }
+    let dim = if o.moving == 2 { 0.0 } else if o.back { 0.12 * (1.0 - e) } else { 0.12 * e }
+    if o.back {
+        stack_draw(w, s, top, 0, lower_x, 1.0)
+        stack_dim(s, o, dim)
+        stack_draw(w, s, from, if from_alive { 0 } else { o.picture }, upper_x, upper_a)
+    } else {
+        stack_draw(w, s, from, if from_alive { 0 } else { o.picture }, lower_x, 1.0)
+        stack_dim(s, o, dim)
+        stack_draw(w, s, top, 0, upper_x, upper_a)
+    }
+}
+/// A page, or its picture, moved by `x` and shown by `a`.
+fn stack_draw(w: Option<gtk.Obj>, s: Option<gtk.Obj>, page: Option<gtk.Obj>, picture: u64, x: f32, a: f32) needs { host.linux.All, std.Unsafe } {
+    if page is .None && picture == 0 { return }
+    gtk.Gtk.gtk_snapshot_save(s)
+    let by: [gtk.Point; 1] = [gtk.Point { x, y: 0.0 }]
+    gtk.Gtk.gtk_snapshot_translate(s, by[..])
+    if a < 1.0 { gtk.Gtk.gtk_snapshot_push_opacity(s, std.f32.max(a, 0.0).to_f64()) }
+    if page is .None { gtk.Ui.gtk_snapshot_append_node(s, gtk.at(picture)) } else { gtk.Gtk.gtk_widget_snapshot_child(w, page, s) }
+    if a < 1.0 { gtk.Gtk.gtk_snapshot_pop(s) }
+    gtk.Gtk.gtk_snapshot_restore(s)
+}
+fn stack_dim(s: Option<gtk.Obj>, o: Owner, much: f32) needs { host.linux.All, std.Unsafe } {
+    if much <= 0.0 { return }
+    let c: [gtk.Rgba; 1] = [gtk.Rgba { r: 0.0, g: 0.0, b: 0.0, a: much }]
+    let r: [gtk.Rect; 1] = [gtk.Rect { x: 0.0, y: 0.0, w: o.w, h: o.h }]
+    gtk.Gtk.gtk_snapshot_append_color(s, c[..], r[..])
+}
+
+// ---- Tabs
+
+/// A tab's title, symbol and badge, as its button shows them: kept as data of its room's widget.
+fn tab_words(slot: u32, t: str, symbol: str, badge: str) needs { host.linux.All, std.Unsafe } {
+    let v = host.linux.node.view(slot)
+    for (key, value) in [("vein-tab-title", t.clone()), ("vein-tab-symbol", symbol.clone()), ("vein-tab-badge", badge.clone())] {
+        gtk.GLib.g_object_set_data_full(v, gtk.z(key), gtk.GLib.g_strdup(gtk.z(value)), gtk.Fn.v_u({ at => gtk.GLib.g_free(at) }))
+    }
+}
+fn tab_words_gone(_slot: u32) {}
+fn tab_word(slot: u32, key: str) -> str needs { host.linux.All, std.Unsafe } { gtk.c_text(gtk.GLib.g_object_get_data(host.linux.node.view(slot), gtk.z(key))) }
+
+/// The tabs in their order, the bar of their buttons made again when what it shows changed, and the chosen one shown.
+fn tabs_settle(owner: u32, w: Option<gtk.Obj>) needs { host.linux.All, std.Unsafe } {
+    let found = nav_rooms(owner, w)
+    // In the order of their places.
+    let rooms: Vec<u32> = []
+    let taken: Vec<bool> = Vec.filled(found.len(), false)
+    for _ in 0..found.len() {
+        let best = found.len()
+        for j in 0..found.len() { if !taken[j] && (best == found.len() || ROOMS.at(found[j].to_u64()).index < ROOMS.at(found[best].to_u64()).index) { best = j } }
+        taken[best] = true
+        rooms.push(found[best])
+    }
+    let o = OWNERS.at(owner.to_u64())
+    let sign: u64 = 0xcbf29ce484222325
+    for r in rooms {
+        let m = ROOMS.at(r.to_u64())
+        sign = (sign ^ nav_hash("${m.index}|${m.flags}|${tab_word(r, "vein-tab-title")}|${tab_word(r, "vein-tab-symbol")}|${tab_word(r, "vein-tab-badge")}")).wrapping_mul(0x100000001b3)
+    }
+    if sign != o.sign || o.bar == 0 {
+        let bar = gtk.Ui.gtk_box_new(gtk.ui.HORIZONTAL, 0)
+        class(bar, "linked", true)
+        gtk.Ui.gtk_widget_set_halign(bar, gtk.ui.CENTER)
+        tint(bar, host.Color { light: 0, dark: 0 })
+        for r in rooms {
+            let m = ROOMS.at(r.to_u64())
+            let k = gtk.Ui.gtk_toggle_button_new()
+            let inside = gtk.Ui.gtk_box_new(gtk.ui.HORIZONTAL, 6)
+            let icon = icon(tab_word(r, "vein-tab-symbol"))
+            if !icon.is_empty() { gtk.Ui.gtk_box_append(inside, gtk.Ui.gtk_image_new_from_icon_name(gtk.z(icon))) }
+            let title = tab_word(r, "vein-tab-title")
+            gtk.Ui.gtk_box_append(inside, gtk.Ui.gtk_label_new(gtk.z(title)))
+            if m.flags & 1 != 0 {
+                let words = tab_word(r, "vein-tab-badge")
+                let badge = gtk.Ui.gtk_label_new(gtk.z(words))
+                class(badge, "vein-badge", true)
+                gtk.Ui.gtk_widget_set_valign(badge, gtk.ui.CENTER)
+                gtk.Ui.gtk_box_append(inside, badge)
+            }
+            gtk.Ui.gtk_button_set_child(k, inside)
+            say(k, title)
+            sensitive(k, m.flags & 4 == 0)
+            gtk.GLib.g_object_set_data(k, gtk.z("vein-tab"), m.index.to_u64() + 1)
+            let _ = gtk.connect(k, "clicked", gtk.Fn.v_uu({ b, data => tabs_clicked(gtk.at(b), data.to_u32()) }), owner.to_u64())
+            gtk.Ui.gtk_box_append(bar, k)
+        }
+        let old = gtk.at(o.bar)
+        if !(old is .None) { gtk.Gtk.gtk_widget_unparent(old) }
+        gtk.let_go(o.bar)
+        gtk.Gtk.gtk_widget_insert_before(bar, w, .None)
+        OWNERS.edit(owner.to_u64(), { mut k => k.bar = gtk.keep(bar); k.sign = sign })
+        tabs_measure(owner)
+    }
+    tabs_light(owner)
+    let at = OWNERS.at(owner.to_u64()).at
+    for r in rooms { nav_show(r, ROOMS.at(r.to_u64()).index == at) }
+}
+/// How tall the bar is, with room around it.
+fn tabs_measure(owner: u32) needs { host.linux.All, std.Unsafe } {
+    let bar = gtk.at(OWNERS.at(owner.to_u64()).bar)
+    if bar is .None { return }
+    let (mn, nat, mb, nb) = (0i32, 0i32, 0i32, 0i32)
+    gtk.Gtk.gtk_widget_measure(bar, gtk.VERTICAL, -1, mut mn, mut nat, mut mb, mut nb)
+    let h = nat.to_f32() + 12.0
+    if OWNERS.at(owner.to_u64()).bar_h != h { OWNERS.edit(owner.to_u64(), { mut k => k.bar_h = h }) }
+}
+/// The chosen tab's button is down.
+fn tabs_light(owner: u32) needs { host.linux.All, std.Unsafe } {
+    let o = OWNERS.at(owner.to_u64())
+    let k = gtk.Gtk.gtk_widget_get_first_child(gtk.at(o.bar))
+    while !(k is .None) {
+        let on = gtk.GLib.g_object_get_data(k, gtk.z("vein-tab")) == o.at.to_u64() + 1
+        quietly(owner, { => gtk.Ui.gtk_toggle_button_set_active(k, if on { 1 } else { 0 }) })
+        k = gtk.Gtk.gtk_widget_get_next_sibling(k)
+    }
+}
+fn tabs_clicked(b: Option<gtk.Obj>, owner: u32) needs { host.linux.All, std.Unsafe } {
+    if state(owner).quiet { return }
+    let index = (gtk.GLib.g_object_get_data(b, gtk.z("vein-tab")) - 1).to_u32()
+    let again = OWNERS.at(owner.to_u64()).at == index
+    host.linux.loop.emit(owner, ON_NAV_PICK, index.to_f32(), word(if again { 1 } else { 0 }))
+    if OWNERS.at(owner.to_u64()).kind == N_TABS { tabs_light(owner) }
+}
+
+// ---- Split views
+
+/// Where the columns lie: the sidebar's and the content's widths, or `one` column alone, the one in front, where the view is
+/// too narrow for them all.
+@derive(Copy) struct Lay { side: f32, middle: f32, one: bool }
+fn split_lay(o: Owner) -> Lay {
+    let three = o.flags & 1 != 0
+    let shows = o.flags & 2 != 0
+    let side = if shows { o.side } else { 0.0 }
+    let middle = if three { o.middle } else { 0.0 }
+    if o.w < side + middle + N_DETAIL_MIN { return Lay { side: 0.0, middle: 0.0, one: true } }
+    Lay { side, middle, one: false }
+}
+fn split_clamp(v: f32, min: f32, max: f32) -> f32 {
+    let low = if min > 0.0 { min } else { 120.0 }
+    let high = if max > 0.0 { max } else { 600.0 }
+    std.f32.min(std.f32.max(v, low), std.f32.max(low, high))
+}
+fn split_settle(owner: u32, w: Option<gtk.Obj>) needs { host.linux.All, std.Unsafe } {
+    let o = OWNERS.at(owner.to_u64())
+    if !o.sized {
+        // Widths the user dragged to, while the app runs, or the ideal ones.
+        let side = if o.s_ideal > 0.0 { o.s_ideal } else { 220.0 }
+        let middle = if o.c_ideal > 0.0 { o.c_ideal } else { 280.0 }
+        let (s2, m2) = (split_clamp(side, o.s_min, o.s_max), split_clamp(middle, o.c_min, o.c_max))
+        let kept = split_remembered(o.name)
+        let (fs, fm) = if kept.name != 0 { (kept.side, kept.middle) } else { (s2, m2) }
+        OWNERS.edit(owner.to_u64(), { mut k => k.side = fs; k.middle = fm; k.sized = true })
+    }
+    let now = OWNERS.at(owner.to_u64())
+    let l = split_lay(now)
+    let front = if now.front == 1 && now.flags & 1 == 0 { 2 } else { now.front }
+    for r in nav_rooms(owner, w) {
+        let column = ROOMS.at(r.to_u64()).index
+        let on = if l.one { column == front } else if column == 0 { now.flags & 2 != 0 } else if column == 1 { now.flags & 1 != 0 } else { true }
+        nav_show(r, on)
+    }
+}
+fn split_remembered(name: u64) -> Widths needs { host.linux.All, std.Unsafe } {
+    for i in 0..WIDTHS.len() { let k = WIDTHS.at(i); if k.name == name && name != 0 { return k } }
+    Widths { name: 0, side: 0.0, middle: 0.0 }
+}
+fn split_remember(o: Owner) needs { host.linux.All, std.Unsafe } {
+    if o.name == 0 { return }
+    let n = WIDTHS.len()
+    let at = n
+    for i in 0..n { if WIDTHS.at(i).name == o.name { at = i; break } }
+    WIDTHS.edit(at, { mut k => k.name = o.name; k.side = o.side; k.middle = o.middle })
+}
+/// The sidebar's color under it.
+fn split_under(o: Owner, s: Option<gtk.Obj>) needs { host.linux.All, std.Unsafe } {
+    let l = split_lay(o)
+    if l.one || l.side <= 0.0 { return }
+    let c: [gtk.Rgba; 1] = [gtk.rgba(host.linux.color.beside())]
+    let r: [gtk.Rect; 1] = [gtk.Rect { x: 0.0, y: 0.0, w: l.side, h: o.h }]
+    gtk.Gtk.gtk_snapshot_append_color(s, c[..], r[..])
+}
+/// A line where the sidebar ends and where the content ends.
+fn split_lines(o: Owner, s: Option<gtk.Obj>) needs { host.linux.All, std.Unsafe } {
+    let l = split_lay(o)
+    if l.one { return }
+    let c: [gtk.Rgba; 1] = [gtk.rgba(system_color(7, host.linux.env.dark()))]
+    for x in [l.side, l.side + l.middle] {
+        if x > 0.0 && x < o.w { let r: [gtk.Rect; 1] = [gtk.Rect { x: x - 0.5, y: 0.0, w: 1.0, h: o.h }]; gtk.Gtk.gtk_snapshot_append_color(s, c[..], r[..]) }
+    }
+}
+/// Which line is near `x`: 1 the sidebar's, 2 the content's, 0 none.
+fn split_edge(o: Owner, x: f32) -> u32 {
+    let l = split_lay(o)
+    if l.one { return 0 }
+    if l.side > 0.0 && std.f32.abs(x - l.side) <= 5.0 { return 1 }
+    if l.middle > 0.0 && std.f32.abs(x - l.side - l.middle) <= 5.0 { return 2 }
+    0
+}
+/// The lines are dragged, before what is in the columns hears the press, and show they can be.
+fn split_attach(w: Option<gtk.Obj>, slot: u32) needs { host.linux.All, std.Unsafe } {
+    let drag = gtk.Gtk.gtk_gesture_drag_new()
+    gtk.Gtk.gtk_event_controller_set_propagation_phase(drag, gtk.PHASE_CAPTURE)
+    let _ = gtk.connect(drag, "drag-begin", gtk.Fn.v_uddu({ g, x, _y, data => split_began(gtk.at(g), data.to_u32(), x.to_f32()) }), slot.to_u64())
+    let _ = gtk.connect(drag, "drag-update", gtk.Fn.v_uddu({ _g, dx, _dy, data => split_dragged(data.to_u32(), dx.to_f32(), false) }), slot.to_u64())
+    let _ = gtk.connect(drag, "drag-end", gtk.Fn.v_uddu({ _g, dx, _dy, data => split_dragged(data.to_u32(), dx.to_f32(), true) }), slot.to_u64())
+    gtk.Gtk.gtk_widget_add_controller(w, drag)
+    let motion = gtk.Gtk.gtk_event_controller_motion_new()
+    let _ = gtk.connect(motion, "motion", gtk.Fn.v_uddu({ _c, x, _y, data => split_hover(data.to_u32(), x.to_f32()) }), slot.to_u64())
+    gtk.Gtk.gtk_widget_add_controller(w, motion)
+}
+fn split_began(g: Option<gtk.Obj>, owner: u32, x: f32) needs { host.linux.All, std.Unsafe } {
+    let o = OWNERS.at(owner.to_u64())
+    let edge = split_edge(o, x)
+    if edge == 0 { let _ = gtk.Ui.gtk_gesture_set_state(g, 2); return } // GTK_EVENT_SEQUENCE_DENIED
+    let _ = gtk.Ui.gtk_gesture_set_state(g, gtk.ui.CLAIMED)
+    OWNERS.edit(owner.to_u64(), { mut k => k.drag = edge; k.drag_from = if edge == 1 { o.side } else { o.middle } })
+}
+fn split_dragged(owner: u32, dx: f32, done: bool) needs { host.linux.All, std.Unsafe } {
+    let o = OWNERS.at(owner.to_u64())
+    if o.drag == 0 { return }
+    let to = o.drag_from + dx
+    OWNERS.edit(owner.to_u64(), { mut k => if o.drag == 1 { k.side = split_clamp(to, o.s_min, o.s_max) } else { k.middle = split_clamp(to, o.c_min, o.c_max) }; if done { k.drag = 0 } })
+    if done { split_remember(OWNERS.at(owner.to_u64())) }
+    let w = host.linux.node.view(owner)
+    gtk.Gtk.gtk_widget_queue_allocate(w)
+    gtk.Gtk.gtk_widget_queue_draw(w)
+    nav_tell(owner)
+}
+fn split_hover(owner: u32, x: f32) needs { host.linux.All, std.Unsafe } {
+    let o = OWNERS.at(owner.to_u64())
+    let hot = split_edge(o, x) != 0 || o.drag != 0
+    if hot == o.hot { return }
+    OWNERS.edit(owner.to_u64(), { mut k => k.hot = hot })
+    let w = host.linux.node.view(owner)
+    if hot { gtk.Gtk.gtk_widget_set_cursor_from_name(w, gtk.z("col-resize")) } else { gtk.Ui.gtk_widget_set_cursor(w, .None) }
+}
+/// The toolbar's sidebar button: the split view in the same window shows or hides its sidebar.
+pub fn nav_toggle_sidebar(window: Option<gtk.Obj>) needs { host.linux.All, std.Unsafe } {
+    for i in 0..OWNERS.len() {
+        let o = OWNERS.at(i)
+        if o.kind != N_SPLIT { continue }
+        let w = host.linux.node.view(i.to_u32())
+        if w is .None || gtk.raw(gtk.Gtk.gtk_widget_get_root(w)) != gtk.raw(window) { continue }
+        host.linux.loop.emit(i.to_u32(), ON_NAV_SPLIT, if o.flags & 2 != 0 { 0.0 } else { 1.0 }, word(1))
+        return
+    }
+}
