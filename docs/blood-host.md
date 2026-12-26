@@ -3,8 +3,14 @@
 The host is the native half of Vein. It is written in Blood, which calls AppKit and UIKit itself, through the Objective-C
 runtime. There is no Objective-C, C or Swift in the repository. This guide is for whoever changes the host or adds to it.
 
-**Blood 0.0.19** is needed, the version `bin/vein` is pinned to: `blood -V`, `bin/vein doctor`. Another version may refuse
-this code or lay it out differently. Install that one rather than changing the pin.
+**Blood 0.0.23** is needed, the version `bin/vein` is pinned to: `bin/vein doctor`. Another version may refuse
+this code or lay it out differently. Install that one rather than changing the pin: `blood toolchain install 0.0.23` puts it beside
+others in `~/.blood/toolchains`, and `bin/vein` takes it from there, whichever is the default. `VEIN_BLOOD` names another folder that has it.
+
+Blood up to 0.0.22 waits for other threads with `__ulock_wait` and `__ulock_wake`, which are private to Apple: do not put an app
+built with one in the App Store. Since 0.0.23 it calls `os_sync_wait_on_address`, which is public, and in iOS from 17.4 on.
+That is why apps need iOS 17.4. After a change of the version, look with
+`nm -u build/gallery-device/Gallery.app/gallery` for names that no header of Apple's has.
 
 [What has not been tried](#what-has-not-been-tried) is listed at the end. Read it before you rely on something.
 
@@ -313,7 +319,7 @@ Add the line **at its place in the alphabet** and with the name this rule gives.
 - An argument `T *` is `mut x: T` when C writes one, `@ptr mut x: [T]` when it writes several, `@ptr x: Option<[T]>` when it only reads (`const T *`).
 - Arguments: an enum of type `NS_ENUM` is `i64`, `NS_OPTIONS` is `u64`, a struct has `move`, `NSError **` is `mut error: Option<objc.Id>`.
 - `objc.Id` alone, not `Option`, only stands in `@objc_class` and for `cls`. An answer declared as `objc.Id` ends the app when it is nil.
-- **Newer than macOS 15 or iOS 17**: no declaration of the class or symbol, or the app no longer starts on the older system. `objc.cls(c"NSGlassEffectView")` behind `objc.since(26, 0)`.
+- **Newer than macOS 15 or iOS 17.4**: no declaration of the class or symbol, or the app no longer starts on the older system. `objc.cls(c"NSGlassEffectView")` behind `objc.since(26, 0)`.
   Messages are harmless. A string constant that is newer has to be written out as text.
 - Functions with `...` need a line for the types you use: `fn open(path: std.ffi.CStr, how: i32, ...mode: i32) -> i32 = "open";`.
 - An app links the frameworks listed as `frames` in `bin/vein`. A new framework goes there, unless only a part in `use/` needs it.
