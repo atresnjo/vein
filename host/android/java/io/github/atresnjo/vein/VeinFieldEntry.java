@@ -194,9 +194,9 @@ final class VeinFieldEntry implements VeinFieldConnection.Listener {
             default: side = Gravity.START;
         }
         edit.setGravity(side | (line ? Gravity.CENTER_VERTICAL : Gravity.TOP));
-        if (!line && y != null && y.lineHeight > 0) {
-            int h = Math.round(y.lineHeight * y.scale * look.density);
-            edit.setLineSpacing(Math.max(0, h - edit.getPaint().getFontMetricsInt(null)), 1);
+        int tall = line ? 0 : VeinTextSet.linePx(y, look);
+        if (tall > 0) {
+            edit.setLineSpacing(Math.max(0, tall - edit.getPaint().getFontMetricsInt(null)), 1);
         } else if (!line) edit.setLineSpacing(0, 1);
         if (!hint.contentEquals(edit.getHint() == null ? "" : edit.getHint())) edit.setHint(hint);
         int h = VeinTextSet.pick(hintL, hintD, look.dark);

@@ -97,6 +97,8 @@ final class VeinTextSet {
         float scale = y == null ? 1 : y.scale;
         return size > 0 || scale != 1 ? scale : l.textScale;
     }
+    /** The `line_height` of the text in pixels, 0 for the font's own. */
+    static int linePx(Type y, Look l) { return y == null || y.lineHeight <= 0 ? 0 : Math.round(y.lineHeight * grown(l.size, y, l) * l.density); }
 
     // ---- UTF-8 to the string Java has, with where each byte went
 
@@ -180,7 +182,6 @@ final class VeinTextSet {
             fm.descent = Math.max(fm.descent, descent - px); fm.bottom = Math.max(fm.bottom, fm.descent);
         }
     }
-    /** Every line this tall, with its letters in the middle, as Apple's hosts set a `line_height`. */
     /** Every line `px` tall with the text's own letters in the middle, as on Apple; taller where views among the words need it. */
     static final class LineHeight implements LineHeightSpan {
         final int px, above;
@@ -365,7 +366,8 @@ final class VeinTextSet {
         int all = Spanned.SPAN_INCLUSIVE_INCLUSIVE;
         float scale = y == null ? 1 : y.scale;
         if (y != null) {
-            if (y.lineHeight > 0) w.text.setSpan(new LineHeight(Math.round(y.lineHeight * scale * l.density), w.paint.getFontMetricsInt()), 0, n, all);
+            int line = linePx(y, l);
+            if (line > 0) w.text.setSpan(new LineHeight(line, w.paint.getFontMetricsInt()), 0, n, all);
             if (y.under > 0 && y.under < 6) { w.text.setSpan(new Rule(false, y.under, y.ruleL, y.ruleD, y.underW * scale * l.density, y.underGap * scale * l.density), 0, n, all); w.ruled = true; }
             if (y.through > 0 && y.through < 6) { w.text.setSpan(new Rule(true, y.through, y.ruleL, y.ruleD, 0, 0), 0, n, all); w.ruled = true; }
         }
