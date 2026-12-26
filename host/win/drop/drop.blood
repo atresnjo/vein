@@ -1,0 +1,335 @@
+/// `View.dropping`, and what parts take themselves: things dragged into the app's windows.
+namespace host.win.drop.drop
+
+// Adapted from other work and changed; see THIRD_PARTY.md.
+
+/// What a node has beside its other methods when it takes or carries more than the files of `View.dropping` and `View.drag_files`.
+/// `what` is good during the call; the answers are `DROPEFFECT_COPY` and the like.
+// id 6b1f0a52-3c1e-4d0c-9a51-7d1be5a10026
+pub trait TakesCalls {
+    /// What it would do with it here, asked for each step: one of `allowed`, which is what the one who carries it lets one do. NONE
+    /// leaves it to what is around the node. `mods` are M_*: Ctrl for a copy, Shift for a move, by custom. `from` is the node of this
+    /// app it was dragged out of, or null.
+    fn over(n: host.Node, move at: host.Point, what: host.Held, allowed: u32, mods: u32, from: host.Node) -> u32
+    /// It went on without being dropped here.
+    fn left(n: host.Node)
+    /// It was dropped: answers what was done with it. Dialogs open from `post`.
+    fn dropped(n: host.Node, move at: host.Point, what: host.Held, allowed: u32, mods: u32, from: host.Node) -> u32
+    /// What became of what this node carried away. After a move it takes its own away.
+    fn carried(n: host.Node, how: u32)
+}
+
+const ENTER: u32 = 0
+const STEP: u32 = 1
+const LEAVE: u32 = 2
+const DROP: u32 = 3
+
+/// Facet 13: the files a node wants.
+@derive(Copy, win.Held) struct Wants { moves: bool, kinds: win.Text }
+const WANTS: host.Side<Wants> = host.side("host.win.drop.wants")
+/// How a node takes what is dragged over it itself: what it gave to `takes`, which the node holds for as long as it is there.
+@derive(Copy, win.Held) struct Taker { how: host.TakesCalls }
+const TAKER: host.Side<Taker> = host.side("host.win.drop.taker")
+/// For parts whose nodes take or carry more than the files of `View.dropping` and `View.drag_files`: texts and editors.
+pub fn takes(n: host.Node, how: host.TakesCalls) needs { host.win.All, std.Unsafe } { if !n.empty() { TAKER.set(n, Taker { how }); watch(n) } }
+/// What became of what a node carried away: tells its `TakesCalls`.
+pub fn carried(n: host.Node, how: u32) needs { host.win.All, std.Unsafe } { if TAKER.find(n) is .Some(t) { t.how.carried(n, how) } }
+
+// ---- Which files
+
+/// Words for a kind of file, by its ending: those Windows does not know by itself.
+fn listed(kind: str, end: str) -> bool {
+    " ${match kind {
+        "image" => "png jpg jpeg gif webp heic heif avif svg tif tiff bmp ico jxl psd"
+        "movie" => "mp4 m4v mov mkv webm avi mpg mpeg wmv"
+        "audio" => "mp3 m4a aac wav flac ogg opus aif aiff caf wma mid midi"
+        _ => "txt md markdown rtf html htm xml csv tsv json yaml yml toml ini log css js mjs ts tsx jsx c h cc cpp hpp cs go rs py rb php java kt swift m mm lua sh ps1 bat cmd sql tex srt vtt ics vcf blood"
+    }} ".contains(" $end ")
+}
+fn perceived(kind: str, end: str) -> bool needs { host.win.All, std.Unsafe } {
+    let (found, flags) = (win.PERCEIVED_TYPE_UNSPECIFIED, 0u32)
+    if end.len() == 0 || win.AssocGetPerceivedType(win.w(".$end"), mut found, mut flags, 0) < 0 { return false }
+    found == match kind { "image" => win.PERCEIVED_TYPE_IMAGE, "movie" => win.PERCEIVED_TYPE_VIDEO, "audio" => win.PERCEIVED_TYPE_AUDIO, _ => win.PERCEIVED_TYPE_TEXT }
+}
+/// One ending for those that are written in more ways.
+fn usual(end: str) -> str {
+    match end {
+        "jpeg" => "jpg", "jpe" => "jpg", "tiff" => "tif", "htm" => "html", "markdown" => "md", "yml" => "yaml", "mpeg" => "mpg", "aiff" => "aif", "midi" => "mid",
+        _ => end.clone()
+    }
+}
+/// `kinds` has commas between; none means any.
+fn fits(kinds: str, path: str, folder: bool) -> bool needs { host.win.All, std.Unsafe } {
+    if kinds.len() == 0 { return true }
+    let name = host.win.system.files.name_of(path)
+    let dot = name.rfind(".") ?? name.len()
+    let end = if dot < name.len() { name[dot + 1..].lower() } else { "" }
+    for word in kinds.split(",") {
+        let one = word.lower()
+        if one == "folder" { if folder { return true } }
+        else if one == "image" || one == "movie" || one == "audio" || one == "text" { if !folder && (listed(one, end) || perceived(one, end)) { return true } }
+        else if end.len() > 0 && usual(one) == usual(end) { return true }
+    }
+    false
+}
+
+// ---- What is over a window
+
+/// Takes what is dragged over one window. From its coming into the window to its leaving or its end `data` is what is carried;
+/// what is asked of the disk about it is kept in `known`, by the kinds a node wants.
+@derive(Copy, win.Held) struct Door {
+    handle: win.HWND, window: host.Window, helper: win.Strong<win.IDropTargetHelper>,
+    data: win.Strong<win.IDataObject>, visits: bool, files: win.List<win.Text>, later: win.List<host.win.drop.promised.Promised>, known: win.Table<bool>,
+    on: host.Ref, last: host.Point, // the node it is over, which wants it, and where in it
+    taken: bool, // by a part, not with files for Blood
+}
+const DOOR: win.Kind<Door> = win.kind("host.win.drop.door")
+
+fn files_of(data: win.IDataObject) -> win.List<win.Text> needs { host.win.All, std.Unsafe } {
+    let all: win.List<win.Text> = win.List.new()
+    for path in host.win.drop.board.files(host.win.drop.board.held(data)) { all.push(win.kept(path)) }
+    all
+}
+fn is_folder(path: str) -> bool needs { host.win.All, std.Unsafe } {
+    let a = host.win.drop.promised.attributes(path)
+    a != win.INVALID_FILE_ATTRIBUTES && a & win.FILE_ATTRIBUTE_DIRECTORY != 0
+}
+fn chosen(s: Door, kinds: str) -> Vec<str> needs { host.win.All, std.Unsafe } {
+    let all: Vec<str> = Vec.new()
+    for i in 0..s.files.len() {
+        let f = s.files.get(i).get()
+        if fits(kinds, f, kinds.len() > 0 && is_folder(f)) { all.push(f) }
+    }
+    all
+}
+fn promises(s: Door, kinds: str) -> Vec<host.win.drop.promised.Promised> needs { host.win.All, std.Unsafe } {
+    let all: Vec<host.win.drop.promised.Promised> = Vec.new()
+    for i in 0..s.later.len() {
+        let p = s.later.get(i)
+        let parts = p.path.get().split("\\")
+        if fits(kinds, parts[0], p.folder || parts.len() > 1) { all.push(p) }
+    }
+    all
+}
+/// Looked at once for each: it asks the disk.
+fn pleases(me: win.IDropTarget, kinds: str) -> bool needs { host.win.All, std.Unsafe } {
+    let s = DOOR.state(me)
+    let k = win.key(kinds)
+    if s.known.get(k) is .Some(yes) { return yes }
+    let yes = chosen(s, kinds).len() > 0 || promises(s, kinds).len() > 0
+    DOOR.edit(me, { mut s => s.known.set(k, yes) })
+    yes
+}
+
+fn mods_of(keys: u32) -> u32 needs { host.win.All, std.Unsafe } {
+    (if keys & win.MK_SHIFT != 0 { host.M_SHIFT } else { 0 }) | (if keys & win.MK_CONTROL != 0 { host.M_CTRL } else { 0 }) | (if win.GetKeyState(win.signed(win.VK_MENU)) < 0 { host.M_ALT } else { 0 })
+}
+fn tell(n: host.Node, phase: u32, at: host.Point, paths: Vec<str>) needs { host.win.All, std.Unsafe } {
+    let b = host.bytes()
+    b.u32(phase); b.f32(at.x); b.f32(at.y); b.u32(paths.len().to_u32())
+    for p in paths { b.str(p) }
+    b.f32(n.frame().w)
+    n.emit(10, 0.0, b.all())
+}
+/// The files that `receive` had written.
+pub fn arrived(to: host.Ref, at: host.Point, paths: Vec<str>) needs { host.win.All, std.Unsafe } {
+    let n = to.get()
+    if !n.empty() { tell(n, if paths.len() == 0 { LEAVE } else { DROP }, at, paths) }
+}
+
+/// What was over the window is no more.
+fn forget(me: win.IDropTarget) needs { host.win.All, std.Unsafe } {
+    DOOR.edit(me, { mut s => s.data = win.strong(win.IDataObject { raw: 0 }); s.visits = false; s.files = win.List.new(); s.later = win.List.new(); s.known = win.Table.new() })
+}
+fn leave(me: win.IDropTarget) needs { host.win.All, std.Unsafe } {
+    let s = DOOR.state(me)
+    DOOR.edit(me, { mut s => s.on = host.NONE.keep() })
+    let n = s.on.get()
+    if n.empty() { return }
+    if s.taken && TAKER.on(n) { if TAKER.find(n) is .Some(t) { t.how.left(n) } } else if WANTS.find(n) is .Some(_) { tell(n, LEAVE, s.last, Vec.new()) }
+}
+fn step(me: win.IDropTarget, keys: u32, p: win.POINTL, allowed: u32) -> u32 needs { host.win.All, std.Unsafe } {
+    let s = DOOR.state(me)
+    if s.window.raw == 0 || !s.visits { return win.DROPEFFECT_NONE }
+    let q = win.POINT { x: p.x, y: p.y }
+    let _ = win.ScreenToClient(s.handle, mut q)
+    let scale = s.window.scale()
+    let at = host.Point { x: q.x.to_f32() / scale, y: q.y.to_f32() / scale }
+    // Whoever is innermost and wants it.
+    let (to, does, itself) = (host.NONE, win.DROPEFFECT_NONE, false)
+    let n = host.under_where(s.window, at, 0u32, { n, _ => TAKER.on(n) || WANTS.on(n) })
+    while !n.empty() && to.empty() {
+        if TAKER.find(n) is .Some(t) {
+            let still = n.keep()
+            does = t.how.over(n, n.local(at), host.win.drop.board.held(s.data.get()), allowed, mods_of(keys), host.win.drop.carry.carrying()) & allowed
+            if does != 0 { to = n; itself = true; break }
+            let s = DOOR.state(me)
+            if still.get().empty() || s.window.raw == 0 || !s.visits { return win.DROPEFFECT_NONE }
+        }
+        // Never a move: who carries them would take them away.
+        let can = if allowed & win.DROPEFFECT_COPY != 0 { win.DROPEFFECT_COPY } else { allowed & win.DROPEFFECT_LINK }
+        if WANTS.find(n) is .Some(w) { if can != 0 && pleases(me, w.kinds.get()) { to = n; does = can } }
+        n = n.parent()
+    }
+    let s = DOOR.state(me)
+    let on = s.on.get()
+    if on != to || s.taken != itself {
+        let next = to.keep()
+        leave(me)
+        let to = next.get()
+        DOOR.edit(me, { mut s => s.on = next; s.taken = itself })
+        if to.empty() { return win.DROPEFFECT_NONE }
+        let now = to.local(at)
+        DOOR.edit(me, { mut s => s.last = now })
+        if !itself { tell(to, ENTER, now, Vec.new()) }
+    } else if !to.empty() {
+        let now = to.local(at)
+        DOOR.edit(me, { mut s => s.last = now })
+        if !itself && now != s.last { if WANTS.find(to) is .Some(w) { if w.moves { tell(to, STEP, now, Vec.new()) } } }
+    }
+    does
+}
+fn take(me: win.IDropTarget, keys: u32, allowed: u32, does: u32) -> u32 needs { host.win.All, std.Unsafe } {
+    let s = DOOR.state(me)
+    DOOR.edit(me, { mut s => s.on = host.NONE.keep() })
+    let n = s.on.get()
+    if n.empty() { return win.DROPEFFECT_NONE }
+    if !s.visits { return win.DROPEFFECT_NONE }
+    if s.taken { if TAKER.find(n) is .Some(t) {
+        // Held here too, for what it does may end the drag.
+        let data = win.own(s.data.get())
+        defer data.release()
+        return t.how.dropped(n, s.last, host.win.drop.board.held(data.it()), allowed, mods_of(keys), host.win.drop.carry.carrying()) & allowed
+    } }
+    let .Some(w) = WANTS.find(n) else { return win.DROPEFFECT_NONE }
+    let paths = chosen(s, w.kinds.get())
+    if paths.len() > 0 { tell(n, DROP, s.last, paths); return does }
+    let later = promises(s, w.kinds.get())
+    if later.len() == 0 { tell(n, LEAVE, s.last, paths); return win.DROPEFFECT_NONE }
+    host.win.drop.promised.receive(s.data.get(), later, s.on, s.last)
+    does
+}
+
+fn entered(me: win.IDropTarget, data: win.IDataObject, keys: u32, p: win.POINTL, effect: win.OutU32) -> i32 needs { host.win.All, std.Unsafe } {
+    if effect.raw == 0 { return win.E_INVALIDARG }
+    forget(me)
+    DOOR.edit(me, { mut s => s.on = host.NONE.keep() })
+    if DOOR.state(me).window.raw != 0 && data.raw != 0 {
+        let files = files_of(data)
+        let later: win.List<host.win.drop.promised.Promised> = win.List.new()
+        if files.len() == 0 { for p in host.win.drop.promised.promised(data) { later.push(p) } }
+        DOOR.edit(me, { mut s => s.visits = true; s.data = win.strong(data); s.files = files; s.later = later })
+    }
+    effect.set(step(me, keys, p, effect.get()))
+    let s = DOOR.state(me)
+    let at = win.POINT { x: p.x, y: p.y }
+    let _ = s.helper.get().DragEnter(s.handle, data, mut at, effect.get())
+    win.S_OK
+}
+fn over(me: win.IDropTarget, keys: u32, p: win.POINTL, effect: win.OutU32) -> i32 needs { host.win.All, std.Unsafe } {
+    if effect.raw == 0 { return win.E_INVALIDARG }
+    effect.set(step(me, keys, p, effect.get()))
+    let at = win.POINT { x: p.x, y: p.y }
+    let _ = DOOR.state(me).helper.get().DragOver(mut at, effect.get())
+    win.S_OK
+}
+fn left(me: win.IDropTarget) -> i32 needs { host.win.All, std.Unsafe } {
+    let _ = DOOR.state(me).helper.get().DragLeave()
+    leave(me)
+    forget(me)
+    win.S_OK
+}
+fn dropped(me: win.IDropTarget, data: win.IDataObject, keys: u32, p: win.POINTL, effect: win.OutU32) -> i32 needs { host.win.All, std.Unsafe } {
+    if effect.raw == 0 { return win.E_INVALIDARG }
+    // What it carries now, which may be more than it said on the way.
+    let s = DOOR.state(me)
+    if s.window.raw != 0 && data.raw != 0 && s.visits { DOOR.edit(me, { mut s => s.data = win.strong(data) }) }
+    let allowed = effect.get()
+    effect.set(step(me, keys, p, allowed))
+    let at = win.POINT { x: p.x, y: p.y }
+    let _ = s.helper.get().Drop(data, mut at, effect.get())
+    if effect.get() != 0 { effect.set(take(me, keys, allowed, effect.get())) }
+    forget(me)
+    win.S_OK
+}
+
+// ---- Windows
+
+@derive(Copy, win.Held) struct Watched { window: host.Window, door: win.Strong<win.IDropTarget> }
+const DOORS: win.Fixed<win.Table<Watched>> = win.fixed("host.win.drop.doors")
+
+fn heard(h: win.HWND, message: u32, a: u64, b: i64) -> i64 needs { host.win.All, std.Unsafe } {
+    let one = DOORS.get().get(h.raw)
+    if one is .Some(d) {
+        let (w, scale) = (d.window, d.window.scale())
+        let at = host.Point { x: win.low(b).to_f32() / scale, y: win.high(b).to_f32() / scale }
+        if message == win.WM_LBUTTONDOWN {
+            // A press that only closes a menu carries nothing away.
+            if !host.win.drop.carry.stands_in() && !host.win.overlay.menu.is_open() && !host.win.controls.flyout.closed_by(w, win.POINT { x: win.low(b), y: win.high(b) }) { host.win.drop.carry.pressed(w, at) }
+        } else if message == win.WM_MOUSEMOVE {
+            if a & win.MK_LBUTTON.to_u64() != 0 && host.win.drop.carry.stepped(w, at) { return 0 }
+        } else if message == win.WM_LBUTTONUP || message == win.WM_RBUTTONDOWN || message == win.WM_MBUTTONDOWN {
+            host.win.drop.carry.let_go()
+        } else if message == win.WM_DESTROY {
+            let _ = win.RevokeDragDrop(h)
+            let door = d.door.get()
+            DOOR.edit(door, { mut s => s.window = host.Window { raw: 0 }; s.on = host.NONE.keep() })
+            forget(door)
+            DOORS.edit({ mut all => all.remove(h.raw) })
+        }
+    }
+    if message == win.WM_NCDESTROY { let _ = win.RemoveWindowSubclass(h, hears(), 1) }
+    win.DefSubclassProc(h, message, a, b)
+}
+fn hears() -> u64 needs { host.win.All, std.Unsafe } { win.Code.SUBCLASSPROC({ h, message, a, b, _, _ => heard(h, message, a, b) }) }
+
+@derive(Copy, win.Held) struct Try { node: host.Ref, more: i32 }
+fn open(t: Try) needs { host.win.All, std.Unsafe } {
+    let n = t.node.get()
+    if n.empty() { return }
+    let w = n.window()
+    let h = if w.raw != 0 { w.hwnd() } else { win.HWND { raw: 0 } }
+    if h.raw == 0 {
+        // One that floats may get its window later.
+        if t.more > 0 { let _ = host.after(0.05, Try { node: t.node, more: t.more - 1 }, { t => again(t) }) }
+        return
+    }
+    if DOORS.get().has(h.raw) { return }
+    let door: win.Own<win.IDropTarget> = DOOR.make()
+    defer door.release()
+    let helper = win.none<win.IDropTargetHelper>()
+    let _ = win.CoCreateInstance(win.CLSID_DragDropHelper, win.IUnknown { raw: 0 }, win.CLSCTX_INPROC_SERVER, mut helper)
+    DOOR.edit(door.it(), { mut s => s.handle = h; s.window = w; s.helper = win.strong(helper.it()) })
+    helper.release()
+    if win.SetWindowSubclass(h, hears(), 1, 0) == 0 { return }
+    let hr = win.RegisterDragDrop(h, door.it())
+    if hr < 0 { win.log("nothing can be dropped on a window: $hr") }
+    DOORS.edit({ mut all => all.set(h.raw, Watched { window: w, door: win.strong(door.it()) }) })
+}
+fn again(t: Try) needs { host.win.All, std.Unsafe } { open(t) }
+/// Watches the window of a node for drops and for presses that carry something away.
+pub fn watch(n: host.Node) needs { host.win.All, std.Unsafe } { host.after_commit(Try { node: n.keep(), more: 4 }, { t => again(t) }) }
+/// The app itself takes files here: `View.dropping` on the node or around it.
+pub fn wants_files(move n: host.Node) -> bool needs { host.win.All, std.Unsafe } {
+    while !n.empty() { if WANTS.on(n) { return true }; n = n.parent() }
+    false
+}
+
+pub fn load() needs { host.win.All, std.Unsafe } {
+    DOOR.begin()
+    let t: win.IDropTarget = DOOR.face()
+    win.IDropTarget_on.DragEnter(t, { me, data, keys, move p, effect => entered(me, data, keys, p, effect) })
+    win.IDropTarget_on.DragOver(t, { me, keys, move p, effect => over(me, keys, p, effect) })
+    win.IDropTarget_on.DragLeave(t, { me => left(me) })
+    win.IDropTarget_on.Drop(t, { me, data, keys, move p, effect => dropped(me, data, keys, p, effect) })
+    DOOR.done()
+    host.on_facet(13, { _, n, move r => dropping(n, r) })
+}
+fn dropping(n: host.Node, r: host.Reader) needs { host.win.All, std.Unsafe } {
+    if n.empty() { return }
+    if !r.has() { WANTS.drop(n); return }
+    let from = r
+    let (moves, kinds) = (from.flag(), from.str())
+    WANTS.set(n, Wants { moves, kinds: win.kept(kinds) })
+    watch(n)
+}

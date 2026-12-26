@@ -1,0 +1,407 @@
+/// What the editor copies and is given: what is read from the clipboard and from a drop, and a stretch of the text as HTML.
+/// All that is read comes from outside and is data: HTML goes to the document as it is, which takes text, marks and links out
+/// of it, and RTF is read here in the same way, for what has only that. Nothing in either is run or loaded.
+namespace host.win.rich.board
+
+/// The type of what is copied for another editor of this kind.
+pub const TYPE: str = "io.github.atresnjo.vein.rich"
+const HTML: str = "public.html"
+const TEXT: str = "public.utf8-plain-text"
+const RTF: str = "public.rtf"
+/// More RTF than this is not looked at.
+const MOST: u64 = 64 << 20
+
+// HTML
+
+/// What stands for half of a character.
+const LOST: u32 = 0xFFFD
+
+priv fn escaped(mut out: std.bytes.Bytes, s: [u16]) {
+    // The first half of a character: what is left out here may stand before the second.
+    let high: u16 = 0
+    for u in s {
+        let name = match u { '&' => "&amp;", '<' => "&lt;", '>' => "&gt;", '"' => "&quot;", 0x2028 | 0x0B => "<br>", _ => "" }
+        if name.is_empty() && (u == host.win.rich.story.HELD || (u < ' ' && u != '\t' && u != '\n')) { continue }
+        if high != 0 {
+            let (first, pair) = (high.to_u32(), host.win.term.wide.is_low(u))
+            high = 0
+            out.push_scalar(if pair { 0x10000 + ((first & 0x3FF) << 10) + (u.to_u32() & 0x3FF) } else { LOST })
+            if pair { continue }
+        }
+        if !name.is_empty() { out.push_str(name) }
+        else if host.win.term.wide.is_high(u) { high = u }
+        else { out.push_scalar(if host.win.term.wide.is_low(u) { LOST } else { u.to_u32() }) }
+    }
+    if high != 0 { let _ = out.push_scalar(LOST) }
+}
+
+/// Where a link of something from outside, or one that is dragged out, may lead.
+pub fn leads(link: str) -> bool { begins(link, "http://") || begins(link, "https://") || begins(link, "mailto:") }
+priv fn begins(s: str, with: str) -> bool { s.len() >= with.len() && std.bytes.eq_ignore_ascii_case(s, 0, with.len(), with) }
+
+/// How letters look in HTML, as far as it is a word of its own there.
+@derive(Copy, Eq)
+pub struct Tags {
+    pub bold: bool = false
+    pub italic: bool = false
+    pub under: bool = false
+    pub struck: bool = false
+    pub mono: bool = false
+    pub above: bool = false
+    pub below: bool = false
+}
+
+/// Adds letters with what they look like and where they lead.
+pub fn put(mut out: std.bytes.Bytes, words: [u16], t: Tags, link: str) {
+    if words.len() == 0 { return }
+    let leading = leads(link)
+    if leading {
+        out.push_str("<a href=\"")
+        escaped(mut out, host.win.term.wide.of(link))
+        out.push_str("\">")
+    }
+    // A link is underlined as it is.
+    let all = [(t.bold, "b"), (t.italic, "i"), (t.under && link.is_empty(), "u"), (t.struck, "s"), (t.mono, "code"), (t.above, "sup"), (t.below, "sub")]
+    for (on, name) in all { if on { out.push_str("<$name>") } }
+    escaped(mut out, words)
+    for k in 0..all.len() {
+        let (on, name) = all[all.len() - 1 - k]
+        if on { out.push_str("</$name>") }
+    }
+    if leading { out.push_str("</a>") }
+}
+
+/// A stretch of the text as HTML, for what is dragged out.
+pub fn html_of(s: host.win.rich.story.Story, from: u32, to: u32) -> str {
+    let out = std.bytes.Bytes.new()
+    // The list that is open.
+    let list: str = ""
+    let i = s.para_of(from)
+    while i < s.paras.len() && s.paras[i].from < std.num.max(to, from + 1) {
+        let p = s.paras[i]
+        let d = p.dress
+        i += 1
+        let (a, b) = (std.num.max(from, p.from) - p.from, std.num.min(to - std.num.min(to, p.from), p.text.len().to_u32()))
+        let kind: str = if d.flags & (host.win.rich.story.L_RULE | host.win.rich.story.L_CODE) != 0 { "" }
+            else if d.flags & host.win.rich.story.L_TASK != 0 { "ul" }
+            else if d.mark.is_empty() { "" }
+            else if (d.mark[0] >= '0' && d.mark[0] <= '9') || (d.mark.len() > 1 && d.mark[d.mark.len() - 1] == '.') { "ol" } else { "ul" }
+        if list != kind {
+            if !list.is_empty() { out.push_str("</$list>") }
+            if !kind.is_empty() { out.push_str("<$kind>") }
+            list = kind
+        }
+        if d.flags & host.win.rich.story.L_RULE != 0 { out.push_str("<hr>"); continue }
+        if d.flags & host.win.rich.story.L_CODE != 0 {
+            // Its lines are paragraphs here.
+            out.push_str(if d.first || p.from <= from { "<pre><code>" } else { "\n" })
+            if a < b { escaped(mut out, p.text.view_of()[a..b]) }
+            if d.last || p.to() >= to { out.push_str("</code></pre>") }
+            continue
+        }
+        let heading = d.flags & host.win.rich.story.L_HEADING != 0
+        let tag = if !list.is_empty() { "li" } else if heading { "h${std.num.clamp(d.level, 1, 6)}" } else { "p" }
+        out.push_str("<$tag>")
+        let at: u32 = 0
+        for one in p.pieces {
+            let (x, y) = (std.num.max(a, at), std.num.min(b, at + one.length))
+            at += one.length
+            if x >= y { continue }
+            let r = s.look(one.run)
+            let above = r.flags & host.win.rich.story.SUPER != 0
+            let t = Tags {
+                bold: r.weight >= 600 && !heading, italic: r.flags & host.win.rich.story.ITALIC != 0, under: r.flags & host.win.rich.story.UNDER != 0,
+                struck: r.flags & host.win.rich.story.STRUCK != 0, mono: r.flags & host.win.rich.story.MONO != 0,
+                above, below: !above && r.flags & host.win.rich.story.SUB != 0
+            }
+            if r.says() { put(mut out, host.win.term.wide.of(r.words), t, r.link) } else { put(mut out, p.text.view_of()[x..y], t, r.link) }
+        }
+        out.push_str("</$tag>")
+    }
+    if !list.is_empty() { out.push_str("</$list>") }
+    std.text.from_utf8_lossy(out)
+}
+
+// RTF
+
+priv enum Token {
+    Open
+    Close
+    /// Of a code page.
+    Byte(u8)
+    Letter(u16)
+    Break
+    /// What follows may be left out by who does not know it.
+    Aside
+    Word { name: str, given: bool, n: i64 }
+    Nothing
+}
+@derive(Copy, Eq)
+priv enum Goes {
+    Text
+    Nowhere
+    Fonts
+    Where
+}
+/// What a group sets for itself. `link` is a place in `Rtf.links`, for a long one is not copied into each of them.
+@derive(Copy)
+priv struct State { goes: Goes = Goes.Text, look: Tags = Tags {}, link: u64 = 0, font: i64 = 0, skips: i64 = 1 }
+/// Deeper than this nothing is read.
+const DEEPEST: u64 = 4096
+
+priv struct Rtf {
+    at: u64 = 0
+    all: Vec<State> = [State {}]
+    links: Vec<str> = [""]
+    /// The code page of each font, and of what has none.
+    pages: std.BTreeMap<i64, u32> = std.BTreeMap.new()
+    page: u32 = 1252
+    /// So many letters stand for one that was given already.
+    left: i64 = 0
+    star: bool = false
+    done: bool = false
+    open: bool = false
+    /// Bytes of a letter that is not all there yet.
+    raw: std.bytes.Bytes = std.bytes.Bytes.new()
+    where_: Vec<u16> = []
+    out: std.bytes.Bytes = std.bytes.Bytes.new()
+    words: Vec<u16> = []
+    /// Of `words`.
+    look: Tags = Tags {}
+    link: u64 = 0
+}
+
+/// The letters, marks, paragraphs and links of a text in RTF as HTML, and nothing of all else. What Windows knows is asked
+/// for: `units` adds the letters that bytes are in a code page, `first` says whether a byte is the first of two there, and
+/// `page` the code page of a charset.
+pub fn html_of_rtf(s: [u8], units: (u32, [u8], mut Vec<u16>) -> (), first: (u32, u8) -> bool, page: u32 -> Option<u32>) -> str {
+    if !std.bytes.starts_with(s, b"{\\rtf") { return "" }
+    let r = Rtf {}
+    let got: Vec<u16> = []
+    while r.at < s.len() && !r.done {
+        let t = r.next(s)
+        if t is .Nothing { continue }
+        if t is .Aside { r.star = true; continue }
+        if t is .Byte(c) {
+            if r.left > 0 { r.left -= 1; continue }
+            r.raw.push_byte(c)
+            if r.raw.len() < 2 && first(r.page_now(), r.raw.byte(0)) { continue }
+        }
+        if r.raw.len() > 0 {
+            got.clear()
+            units(r.page_now(), r.raw, mut got)
+            r.raw.clear()
+            r.letters(got)
+        }
+        match t {
+            .Open => { if r.all.len() < DEEPEST { r.all.push(r.now()) } else { r.done = true }; r.left = 0 }
+            .Close => { r.close_group(); r.left = 0 }
+            .Letter(u) => r.letter(u),
+            .Break => r.paragraph(),
+            .Word { name, given, n } => {
+                if name == "fcharset" {
+                    r.star = false
+                    if r.now().goes == Goes.Fonts && n > 1 { if page(n.to_u32()) is .Some(p) { r.pages.insert(r.now().font, p) } }
+                } else { r.control(s.len(), name, given, n) }
+            }
+            _ => {}
+        }
+    }
+    r.end()
+    if r.open { r.out.push_str("</p>") }
+    std.text.from_utf8_lossy(r.out)
+}
+
+priv fn letter_at(s: [u8], i: u64) -> bool { i < s.len() && std.text.ascii_lower(s[i]) >= 'a' && std.text.ascii_lower(s[i]) <= 'z' }
+priv fn digit_at(s: [u8], i: u64) -> bool { i < s.len() && s[i] >= '0' && s[i] <= '9' }
+priv fn hex_at(s: [u8], i: u64) -> u8 {
+    if digit_at(s, i) { return s[i] - '0' }
+    if !letter_at(s, i) { return 0 }
+    let h = std.text.ascii_lower(s[i])
+    if h <= 'f' { h - 'a' + 10 } else { 0 }
+}
+
+priv fn Rtf.next(mut r: Rtf, s: [u8]) -> Token {
+    let c = s[r.at]
+    r.at += 1
+    match c {
+        '{' => return .Open,
+        '}' => return .Close,
+        '\r' | '\n' | 0 => return .Nothing,
+        '\\' => {}
+        _ => return .Byte(c),
+    }
+    if r.at >= s.len() { return .Nothing }
+    if letter_at(s, r.at) { return r.word(s) }
+    let k = s[r.at]
+    r.at += 1
+    match k {
+        '\'' => { r.at += 2; .Byte(hex_at(s, r.at - 2) * 16 + hex_at(s, r.at - 1)) }
+        '*' => .Aside,
+        '~' => .Letter(0xA0),
+        '_' => .Letter(0x2011),
+        '\r' | '\n' => .Break,
+        '\\' | '{' | '}' => .Byte(k),
+        _ => .Nothing,
+    }
+}
+priv fn Rtf.word(mut r: Rtf, s: [u8]) -> Token {
+    let from = r.at
+    while letter_at(s, r.at) && r.at - from < 32 { r.at += 1 }
+    let name = std.text.from_utf8_lossy(s[from..r.at])
+    let minus = r.at < s.len() && s[r.at] == '-'
+    if minus { r.at += 1 }
+    let (given, n) = (false, 0i64)
+    while digit_at(s, r.at) && n < 100_000_000 { n = n * 10 + (s[r.at] - '0').to_i64(); given = true; r.at += 1 }
+    if r.at < s.len() && s[r.at] == ' ' { r.at += 1 }
+    .Word { name, given, n: if minus { -n } else { n } }
+}
+
+priv fn Rtf.now(r: Rtf) -> State { r.all[r.all.len() - 1] }
+priv fn Rtf.set(mut r: Rtf, x: State) { let i = r.all.len() - 1; r.all[i] = x }
+priv fn Rtf.page_now(r: Rtf) -> u32 {
+    let own = r.pages.get_cloned(r.now().font) ?? 0
+    if own != 0 { own } else { r.page }
+}
+priv fn Rtf.letters(mut r: Rtf, w: [u16]) {
+    let x = r.now()
+    if x.goes == Goes.Where { for u in w { r.where_.push(u) }; return }
+    if x.goes != Goes.Text { return }
+    if x.look != r.look || (x.link != r.link && r.links[x.link] != r.links[r.link]) { r.end(); r.look = x.look; r.link = x.link }
+    for u in w { r.words.push(u) }
+}
+priv fn Rtf.letter(mut r: Rtf, u: u16) { if r.left > 0 { r.left -= 1 } else { r.letters([u]) } }
+/// What was read with one look is written.
+priv fn Rtf.end(mut r: Rtf) {
+    if r.words.is_empty() { return }
+    if !r.open { r.out.push_str("<p>"); r.open = true }
+    put(mut r.out, r.words, r.look, r.links[r.link])
+    r.words.clear()
+}
+priv fn Rtf.paragraph(mut r: Rtf) {
+    if r.now().goes != Goes.Text { return }
+    r.end()
+    if !r.open { r.out.push_str("<p>") }
+    r.out.push_str("</p>")
+    r.open = false
+}
+priv fn Rtf.close_group(mut r: Rtf) {
+    let was = r.now().goes
+    // With the outermost group the text ends, whatever follows.
+    if r.all.len() <= 2 { r.done = true }
+    if r.all.len() > 1 { r.all.truncate(r.all.len() - 1) }
+    let x = r.now()
+    if was != Goes.Where || x.goes == Goes.Where { return }
+    if quoted(std.bytes.of_str(host.win.term.wide.narrow(r.where_))) is .Some(link) {
+        r.links.push(link)
+        x.link = r.links.len() - 1
+        r.set(x)
+    }
+    r.where_.clear()
+}
+/// The address in `HYPERLINK "https://…"`.
+priv fn quoted(s: [u8]) -> Option<str> {
+    let n = s.len()
+    let from = std.bytes.find_byte(s, std.bytes.find(s, 0, n, b"HYPERLINK"), n, '"')
+    if from == n { return .None }
+    let to = std.bytes.find_byte(s, from + 1, n, '"')
+    if to == n { .None } else { .Some(std.text.from_utf8_lossy(s[from + 1..to])) }
+}
+
+priv fn Rtf.control(mut r: Rtf, size: u64, w: str, given: bool, n: i64) {
+    let (aside, on) = (r.star, !given || n != 0)
+    r.star = false
+    let x = r.now()
+    match w {
+        "bin" => { r.at += std.num.min(std.num.max(n, 0).to_u64(), size - r.at); return }
+        "u" => { r.letter((if n < 0 { n + 65536 } else { n }).to_u16()); r.left = x.skips; return }
+        "uc" => { x.skips = std.num.clamp(n, 0, 16); r.set(x); return }
+        "ansicpg" => { r.page = if n > 0 { n.to_u32() } else { 1252 }; return }
+        "mac" => { r.page = 2; return } // CP_MACCP
+        "fonttbl" => { x.goes = Goes.Fonts; r.set(x); return }
+        "f" => { x.font = n; r.set(x); return }
+        "fldinst" => { x.goes = Goes.Where; r.set(x); r.where_.clear(); return }
+        _ => {}
+    }
+    if aside || is_skipped(w) { x.goes = Goes.Nowhere; r.set(x); return }
+    if x.goes != Goes.Text { return }
+    match w {
+        "par" | "sect" | "row" => r.paragraph(),
+        "line" => r.letter(0x2028),
+        "tab" | "cell" => r.letter('\t'),
+        "plain" => x.look = Tags {},
+        "b" => x.look.bold = on,
+        "i" => x.look.italic = on,
+        "ulnone" => x.look.under = false,
+        "ul" | "uld" | "uldb" | "ulw" => x.look.under = on,
+        "strike" | "striked" => x.look.struck = on,
+        "super" => { x.look.above = on; x.look.below = false }
+        "sub" => { x.look.above = false; x.look.below = on }
+        "nosupersub" => { x.look.above = false; x.look.below = false }
+        _ => { if sign(w) is .Some(u) { r.letter(u) } }
+    }
+    r.set(x)
+}
+priv fn is_skipped(w: str) -> bool {
+    match w {
+        "colortbl" | "stylesheet" | "info" | "pict" | "nonshppict" | "object" | "header" | "headerl" | "headerr" | "headerf" => true,
+        "footer" | "footerl" | "footerr" | "footerf" | "footnote" | "annotation" | "listtext" | "pntext" | "xe" | "tc" | "txe" | "rxe" => true,
+        _ => false,
+    }
+}
+priv fn sign(w: str) -> Option<u16> {
+    match w {
+        "emdash" => .Some(0x2014), "endash" => .Some(0x2013), "bullet" => .Some(0x2022), "lquote" => .Some(0x2018), "rquote" => .Some(0x2019),
+        "ldblquote" => .Some(0x201C), "rdblquote" => .Some(0x201D), "emspace" => .Some(0x2003), "enspace" => .Some(0x2002),
+        "zwj" => .Some(0x200D), "zwnj" => .Some(0x200C), "ltrmark" => .Some(0x200E), "rtlmark" => .Some(0x200F),
+        _ => .None,
+    }
+}
+
+// Reading
+
+/// What is pasted or dropped, read while the clipboard is open. `own` and `html` are bytes of another app's making.
+pub struct Taken {
+    pub own: Vec<u8> = []
+    pub html: Vec<u8> = []
+    pub text: str = ""
+    pub files: Vec<str> = []
+}
+const TAKEN_KEY: std.hot.BoxKey<Taken> = std.hot.box_key<Taken>()
+impl host.win.code.kept.Content for Taken { fn key() -> std.hot.BoxKey<Taken> { TAKEN_KEY } }
+pub fn Taken.any(t: Taken) -> bool { !t.own.is_empty() || !t.html.is_empty() || !t.text.is_empty() || !t.files.is_empty() }
+
+/// Whether there is anything an editor takes, besides a picture. `has` answers for the name of a type.
+pub fn takes_any(has: str -> bool) -> bool { has(TYPE) || has(HTML) || has(TEXT) || has("public.file-url") || has(RTF) }
+/// What of it a menu offers to paste: a picture is found by its format, for which the clipboard need not be opened.
+pub fn pastes_any(has: str -> bool) -> bool {
+    let kinds = [TYPE, HTML, RTF, "public.file-url", "public.png", "com.microsoft.bmp", "public.tiff", "public.jpeg", "com.compuserve.gif"]
+    for kind in kinds { if has(kind) { return true } }
+    false
+}
+/// Reads what an editor takes, by the names of types: `data` as `board::Held::data` answers, `rtf` as `html_of_rtf`. When
+/// there is not `any`, a picture is looked for.
+pub fn take(plain: bool, data: str -> Option<Vec<u8>>, rtf: [u8] -> str, files: () -> Vec<str>) -> Taken {
+    let t = Taken {}
+    if data(TYPE) is .Some(own) { t.own = until_zero(own).to_vec() }
+    if data(HTML) is .Some(html) { t.html = html }
+    if data(TEXT) is .Some(text) { t.text = std.text.from_utf8_lossy(text) }
+    // Some apps have only this.
+    if t.html.is_empty() && !plain { if data(RTF) is .Some(s) { if s.len() < MOST { t.html = std.bytes.of_str(rtf(s)) } } }
+    t.files = files()
+    t
+}
+priv fn until_zero(s: [u8]) -> [u8] { s[0..std.bytes.find_byte(s, 0, s.len(), 0)] }
+
+/// What the service `rich_board` was given to copy: the editor's own form, HTML and text.
+pub struct Copied { pub own: Vec<u8>, pub html: Vec<u8>, pub text: Vec<u8> }
+pub fn copied(args: [u8]) -> Copied {
+    let r = host.win.term.bytes.reader(args)
+    let own = r.data()
+    // The end is marked, for the clipboard may give more room than was asked for.
+    own.push(0)
+    Copied { own, html: r.data(), text: r.data() }
+}
+
+/// The file a pasted picture is written into, in a folder of its own, so that it has a name to show.
+pub const PICTURE: str = "Pasted picture.png"

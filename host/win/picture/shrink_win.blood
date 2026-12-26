@@ -1,0 +1,246 @@
+/// The services about pictures that are not shown: `picture.shrink` makes one smaller, `picture.kind` tells what one is, and
+/// `picture` draws a canvas into a PNG or JPEG. Files are read and written on the disk's queue, pictures made one at a time on
+/// a worker (the bench), canvases drawn on the main thread's device. shrink.blood has the limits, the words and the answers.
+namespace host.win.picture.shrink_win
+
+// ---- The bench: one picture after the other on a worker, for each may take 256 MB. Its line is the main thread's.
+
+/// What runs on the bench: the code of a `win.Code.LPTHREAD_START_ROUTINE` and what it is given, which it lets go of.
+@derive(Copy, win.Held) struct Job { code: u64, box: u64 }
+/// The line, whether a job is on the bench, pictures that wait for it or are on it, and canvases being drawn.
+@derive(Copy, win.Held) struct Bench { jobs: win.List<Job>, busy: bool, waiting: u64, drawn: u64 }
+const BENCH: win.Fixed<Bench> = win.fixed("host.win.picture.shrink_win")
+
+/// Runs `f` with `state` on the bench, after what came before. From the main thread.
+@inline fn bench<T: std.Copy + win.Held>(move state: T, f: (T) -> ()) needs { host.win.All, std.Unsafe } {
+    lined(Job { code: win.Code.LPTHREAD_START_ROUTINE({ box => { f(win.unboxed<T>(win.IUnknown { raw: box })); win.let_loose(box); 0 } }), box: win.boxed(move state).give() })
+}
+fn lined(job: Job) needs { host.win.All, std.Unsafe } {
+    if BENCH.edit({ mut b => queued(mut b, job) }) { next() }
+}
+/// Whether the bench was free.
+fn queued(mut b: Bench, job: Job) -> bool needs { host.win.All, std.Unsafe } {
+    b.jobs.push(job)
+    !b.busy
+}
+fn next() needs { host.win.All, std.Unsafe } {
+    let job = BENCH.edit({ mut b => first(mut b) })
+    if job.code != 0 { host.win.picture.workers.run(true, job, { j => benched(j) }) }
+}
+fn first(mut b: Bench) -> Job needs { host.win.All, std.Unsafe } {
+    b.busy = b.jobs.len() > 0
+    if !b.busy { return Job { code: 0, box: 0 } }
+    let job = b.jobs.get(0)
+    b.jobs.remove(0)
+    job
+}
+/// On a worker.
+fn benched(j: Job) needs { host.win.All, std.Unsafe } {
+    win.Rt.run(j.code, j.box)
+    host.soon({ => next() })
+}
+
+fn status(o: host.win.system.outcome.Outcome) -> i32 { o.code() }
+
+// ---- `picture.shrink` and `picture.kind`
+
+/// What a call asks of a picture: made smaller (`shrinks`) to at most `w` by `h`, 0 for any, and written to `to` or given back;
+/// or what it is. `bytes` once they are there.
+@derive(Copy, win.Held) struct Ask { request: u32, shrinks: bool, w: u32, h: u32, format: u32, quality: f32, to: win.Text, bytes: win.Text }
+/// A file to read for it.
+@derive(Copy, win.Held) struct Reading { ask: Ask, path: win.Text }
+/// A file to write, and the answer when it is.
+@derive(Copy, win.Held) struct Writing { request: u32, to: win.Text, file: win.Text, answer: win.Text }
+/// The end of one that waited, from any thread.
+@derive(Copy, win.Held) struct Answer { request: u32, status: i32, body: win.Text }
+
+fn shrink_asked(request: u32, args: host.Reader) needs { host.win.All, std.Unsafe } {
+    let r = args
+    let is_file = r.flag()
+    let from = r.data()
+    let w = r.u32()
+    let h = r.u32()
+    let format = host.win.picture.shrink.format_of(r.u32())
+    let quality = r.f32()
+    let to = r.str()
+    let file = if to.is_empty() { "" } else { host.win.system.files.file_of(to) }
+    if !to.is_empty() && file.is_empty() { host.reply(request, status(.Denied), host.of(host.win.picture.shrink.outside(to))); return }
+    begin(is_file, from[..], Ask { request, shrinks: true, w, h, format, quality, to: win.kept(""), bytes: win.kept("") }, file)
+}
+fn kind_asked(request: u32, args: host.Reader) needs { host.win.All, std.Unsafe } {
+    let r = args
+    let is_file = r.flag()
+    let from = r.data()
+    begin(is_file, from[..], Ask { request, shrinks: false, w: 0, h: 0, format: 0, quality: 0.0, to: win.kept(""), bytes: win.kept("") }, "")
+}
+
+/// Finds the bytes a call names, reading a file after what was asked of files before, and puts it on the bench; `to` is where the
+/// picture is written. What is kept for it is kept only once it is taken: a text kept and refused would stay until the app ends.
+fn begin(is_file: bool, what: [u8], ask: Ask, to: str) needs { host.win.All, std.Unsafe } {
+    let request = ask.request
+    let named = if is_file { std.text.from_utf8_lossy(what) } else { "" }
+    let path = if is_file { host.win.system.files.file_of(named) } else { "" }
+    if is_file && path.is_empty() { host.reply(request, status(.Denied), host.of(host.win.picture.shrink.outside(named))); return }
+    if BENCH.get().waiting >= host.win.picture.shrink.MOST_WAITING { host.reply(request, status(.Failed), host.of(host.win.picture.shrink.busy())); return }
+    if !is_file && what.len() > host.win.picture.shrink.MOST_BYTES { host.reply(request, status(.Failed), host.of(host.win.picture.shrink.too_large(what.len()))); return }
+    BENCH.edit({ mut b => b.waiting += 1 })
+    let a = ask
+    a.to = win.kept(to)
+    if is_file { host.win.system.files.disk(Reading { ask: a, path: win.kept(path) }, { r => read_now(r) }); return }
+    a.bytes = win.kept_bytes(what)
+    to_bench(a)
+}
+fn to_bench(a: Ask) needs { host.win.All, std.Unsafe } { bench(a, { a => worked(a) }) }
+
+/// On the disk's queue.
+fn read_now(r: Reading) needs { host.win.All, std.Unsafe } {
+    let request = r.ask.request
+    let path = r.path.get()
+    let about = win.cell(win.WIN32_FILE_ATTRIBUTE_DATA {})
+    defer about.release()
+    if win.GetFileAttributesExW(win.w(host.win.system.files.long_path(path)), win.GetFileExInfoStandard, about.at()) != 0 {
+        let a = about.get()
+        let n = a.nFileSizeHigh.to_u64() << 32 | a.nFileSizeLow.to_u64()
+        if n > host.win.picture.shrink.MOST_BYTES { failed(request, host.win.picture.shrink.too_large(n)); return }
+    }
+    let .Some(all) = host.win.system.files.read(path) else { file_failed(request, host.win.picture.shrink.NOT_READ); return }
+    let a = r.ask
+    a.bytes = win.kept_bytes(all[..])
+    host.later(a, { a => to_bench(a) })
+}
+/// Tells why the file could not be read or written, right after.
+fn file_failed(request: u32, otherwise: str) needs { host.win.All, std.Unsafe } {
+    let e = win.Rt.GetLastError()
+    let (s, words) = host.win.picture.shrink.file_failed(e, host.win.system.files.words(e), otherwise)
+    done(request, s, host.of(words)[..])
+}
+
+/// On the bench.
+fn worked(a: Ask) needs { host.win.All, std.Unsafe } {
+    let bytes = a.bytes.bytes()
+    if a.shrinks { shrink_now(a, bytes[..]) } else { kind_now(a.request, bytes[..]) }
+}
+fn kind_now(request: u32, bytes: [u8]) needs { host.win.All, std.Unsafe } {
+    match host.win.picture.decode.head_of(bytes) {
+        .Ok(h) => done(request, status(.Done), host.win.picture.shrink.kind_answer(h.w, h.h, h.frames, h.moves, h.mime, h.extension)[..]),
+        .Err(why) => failed(request, why),
+    }
+}
+fn shrink_now(a: Ask, bytes: [u8]) needs { host.win.All, std.Unsafe } {
+    let head = match host.win.picture.decode.head_of(bytes) {
+        .Ok(h) => h,
+        .Err(why) => { failed(a.request, why); return }
+    }
+    let most = host.win.picture.shrink.most_pixels(head.lossy)
+    if head.w * head.h > most { failed(a.request, host.win.picture.shrink.too_many_pixels(head.w, head.h, most)); return }
+    let (p, why) = host.win.picture.decode.shrunk(bytes, host.win.picture.shrink.part(head.w, head.h, a.w.to_u64(), a.h.to_u64()))
+    if p.empty() {
+        p.release()
+        failed(a.request, why)
+        return
+    }
+    let (w, h) = host.win.picture.bits.size(p.it())
+    let format = host.win.picture.shrink.final_format(a.format, host.win.picture.pixels.opaque_at(host.win.picture.bits.at(p.it()), host.win.picture.bits.length(p.it())))
+    let (file, hr) = encoded(p.it(), format, host.win.picture.shrink.quality_of(a.quality))
+    p.release()
+    if file.is_empty() {
+        let (s, words) = host.win.picture.shrink.not_encoded(format, win.unsigned(hr))
+        done(a.request, s, host.of(words)[..])
+        return
+    }
+    let written = !a.to.empty()
+    let answer = host.win.picture.shrink.shrunk_answer(w.to_u64(), h.to_u64(), format, file[..], written)
+    if !written { done(a.request, status(.Done), answer[..]); return }
+    host.win.system.files.disk(Writing { request: a.request, to: a.to, file: win.kept_bytes(file[..]), answer: win.kept_bytes(answer[..]) }, { s => write_now(s) })
+}
+/// On the disk's queue.
+fn write_now(s: Writing) needs { host.win.All, std.Unsafe } {
+    let to = s.to.get()
+    if host.win.system.files.make_folder(host.win.system.files.folder_of(to)) && host.win.system.files.write(to, s.file.bytes()[..]) {
+        done(s.request, status(.Done), s.answer.bytes()[..])
+        return
+    }
+    file_failed(s.request, host.win.picture.shrink.NOT_WRITTEN)
+}
+
+/// A file of a bits object, read straight from its memory; or nothing and why.
+fn encoded(b: win.IUnknown, format: u32, quality: f32) -> (Vec<u8>, i32) needs { host.win.All, std.Unsafe } {
+    let (w, h) = host.win.picture.bits.size(b)
+    let file = host.win.picture.pixels.encoded_at(host.win.picture.bits.at(b), host.win.picture.bits.length(b), w, h, format, quality) catch { win.Failed { code } => return (Vec.new(), code) }
+    (file, win.S_OK)
+}
+
+/// From any thread: the picture no longer waits, and its call is answered on the main thread.
+fn done(request: u32, s: i32, body: [u8]) needs { host.win.All, std.Unsafe } {
+    host.later(Answer { request, status: s, body: win.kept_bytes(body) }, { a => answered(a) })
+}
+fn failed(request: u32, words: str) needs { host.win.All, std.Unsafe } { done(request, status(.Failed), host.of(words)[..]) }
+fn answered(a: Answer) needs { host.win.All, std.Unsafe } {
+    BENCH.edit({ mut b => b.waiting -= 1 })
+    if a.request != 0 { host.reply(a.request, a.status, a.body.bytes()[..]) }
+}
+
+// ---- `picture`: a canvas drawn into a picture
+
+/// A canvas of `w` by `h` points to draw at `scale`, `across` by `down` pixels, and its operations.
+@derive(Copy, win.Held) struct Canvas { request: u32, w: f32, h: f32, scale: f32, dark: bool, jpeg: bool, quality: f32, across: u64, down: u64, ops: win.Text }
+/// What was drawn, to be written as a file: a bits object.
+@derive(Copy, win.Held) struct Drawn { request: u32, pixels: win.Strong<win.IUnknown>, jpeg: bool, quality: f32 }
+/// The file, empty when there is none.
+@derive(Copy, win.Held) struct Encoded { request: u32, file: win.Text }
+
+fn paint(request: u32, args: host.Reader) needs { host.win.All, std.Unsafe } {
+    let r = args
+    let w = r.f32()
+    let h = r.f32()
+    let scale = r.f32()
+    let dark = r.flag()
+    let jpeg = r.flag()
+    let quality = r.f32()
+    if scale == 0.0 { scale = screen_scale() }
+    let (across, down) = match host.win.picture.shrink.canvas_pixels(w, h, scale) {
+        .Ok(n) => n,
+        .Err(words) => { host.reply(request, status(.Failed), host.of(words)); return }
+    }
+    if BENCH.get().drawn >= host.win.picture.shrink.MOST_DRAWN { host.reply(request, status(.Failed), host.of(host.win.picture.shrink.drawing_busy())); return }
+    BENCH.edit({ mut b => b.drawn += 1 })
+    // The device is the main thread's, and so is the drawing; each has a round of its own, and the files are made on the bench.
+    host.later(Canvas { request, w, h, scale, dark, jpeg, quality, across, down, ops: win.kept_bytes(r.bytes()[..]) }, { c => draw_now(c) })
+}
+/// Pixels a point of the window in front, else of the system.
+fn screen_scale() -> f32 needs { host.win.All, std.Unsafe } {
+    let front = host.front()
+    if front.raw != 0 { front.scale() } else { win.GetDpiForSystem().to_f32() / 96.0 }
+}
+fn draw_now(c: Canvas) needs { host.win.All, std.Unsafe } {
+    let p = host.win.picture.bits.drawn(c.w, c.h, c.scale, c, { d, s => painted(d, s) })
+    if p.empty() {
+        p.release()
+        BENCH.edit({ mut b => b.drawn -= 1 })
+        host.reply(c.request, status(.Failed), host.of(host.win.picture.shrink.no_memory(c.across, c.down)))
+        return
+    }
+    bench(Drawn { request: c.request, pixels: win.strong(p.it()), jpeg: c.jpeg, quality: c.quality }, { d => encode_now(d) })
+    p.release()
+}
+fn painted(d: host.Draw, c: Canvas) needs { host.win.All, std.Unsafe } {
+    let tone = host.win.draw.art.Tone { dark: if c.dark { 1 } else { 0 } }
+    host.win.draw.canvas.draw(d, c.ops.bytes()[..], host.win.draw.matrix.Size { w: c.w, h: c.h }, tone, win.IUnknown { raw: 0 })
+}
+/// On the bench.
+fn encode_now(d: Drawn) needs { host.win.All, std.Unsafe } {
+    let format = if d.jpeg { host.win.picture.shrink.JPEG } else { host.win.picture.shrink.PNG }
+    let (file, _) = encoded(d.pixels.get(), format, d.quality)
+    host.later(Encoded { request: d.request, file: win.kept_bytes(file[..]) }, { e => painted_told(e) })
+}
+fn painted_told(e: Encoded) needs { host.win.All, std.Unsafe } {
+    BENCH.edit({ mut b => b.drawn -= 1 })
+    let file = e.file.bytes()
+    if file.is_empty() { host.reply(e.request, status(.Failed), host.of(host.win.picture.shrink.NOT_ENCODED)) } else { host.reply(e.request, status(.Done), file[..]) }
+}
+
+pub fn load() needs { host.win.All, std.Unsafe } {
+    host.on_call("picture.shrink", { request, move r => shrink_asked(request, r) })
+    host.on_call("picture.kind", { request, move r => kind_asked(request, r) })
+    host.on_call("picture", { request, move r => paint(request, r) })
+}
