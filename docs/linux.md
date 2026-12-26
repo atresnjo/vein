@@ -1,0 +1,155 @@
+# Vein on Linux
+
+The Linux host is `host/linux`, beside those for the Mac, iOS, Windows and Android, and speaks the same protocol. All of it is
+Blood, which calls the C interfaces of GLib, GTK 4, GSK, Pango and Cairo itself: there is no C or C++ in it. This is for whoever
+changes it or adds a part. How to build, run, test and package an app for Linux is in [linux-build.md](linux-build.md).
+
+> **Young.** The core stands; what is not done yet says so once, in the log, as `vein: not on Linux yet: …`, and goes on.
+
+## The toolkit: GTK 4
+
+GTK 4 (4.14 or newer, as in Ubuntu 24.04), for these reasons:
+
+- **It fits Vein's nodes.** Each node is a widget of its own, a `VeinView`, placed at the frame the app's Blood laid out and
+  drawn into GSK's render nodes. The app decides the layout, GTK only applies it: no layout of GTK's own runs against Vein's.
+- **What a desktop expects comes with it**: text fields and input methods, the clipboard, drag and drop, file dialogs through the
+  desktop's portals, accessibility through AT-SPI, light and dark, the scale of the screen, Wayland and X11 alike, a touchpad's
+  smooth and kinetic scrolling.
+- **The rest of the desktop is built on it**: WebKitGTK 6 for web pages and GStreamer for media plug into the same widgets.
+- Qt would mean C++ at every call, which Blood cannot make. Drawing everything ourselves, as on Windows, would mean doing all of
+  the above again.
+
+| Library | For | Needed by |
+|---|---|---|
+| GTK 4, GDK, GSK | windows, widgets, input, drawing | every app |
+| GLib, GObject, GIO | the main loop, objects, files, settings, portals | every app |
+| Pango, PangoCairo | text | every app |
+| Cairo | pictures, canvases | every app |
+| WebKitGTK 6 | web views | only an app that shows one: loaded with `dlopen` the first time |
+| GStreamer | sound, video, recording | only an app that plays or records: loaded with `dlopen` |
+| libsecret | secrets | only an app that names it: loaded with `dlopen` |
+
+A library that only some apps need is never linked into all of them: its part loads it when it is first used.
+
+## What is where
+
+| Place | What | Whose |
+|---|---|---|
+| `gtk/` | the bridge, package and namespace `gtk`: the C functions, structs and constants of the libraries, callbacks (`gtk.Fn`), the state of the process (`gtk.Fixed`, `gtk.Table`, `gtk.Buffer`) | all; one line per function |
+| `gtk/rt.blood` | glibc, `gtk.Obj`, `gtk.Kit`, `gtk.log`, `gtk.z` | core |
+| `gtk/glib.blood`, `gtk.blood`, `gsk.blood` | GLib, GObject and GIO; GTK and GDK; GSK and graphene | core, and whoever needs a line more |
+| `gtk/pango.blood`, `gtk/cairo.blood` | Pango; Cairo | text; drawing |
+| `host/linux/api.blood` | `host.linux.All`, the app's functions (`App`), the shapes of what parts register (`Hooks`, `Run`), the host's own kinds | core |
+| `host/linux/bridge.blood` | `host.Reader`, `host.Color`, `host.Paint`, `host.Text`, `host.log`, `vein_function` | core |
+| `host/linux/main.blood` | `vein_main`, the start | core |
+| `host/linux/loop.blood` | the protocol: events out, operations in | core |
+| `host/linux/plug.blood` | what parts register for: facets, kinds, components, calls, sources; readers of fields | core |
+| `host/linux/node.blood`, `view.blood` | nodes by slot, and `VeinView`, the widget of every box | core |
+| `host/linux/window.blood`, `env.blood`, `color.blood`, `time.blood`, `scroll.blood`, `pointer.blood` | windows, the environment, light and dark, timers and frames, scrolling, the pointer | core |
+| `host/linux/text/` | measuring, drawing and editing text: `measure.blood` has the `vein_host_*` exports, `text.blood` the text nodes | text |
+| `host/linux/draw/` | pictures, SVG, canvases, gradients, shadows, blur, shaders, plots, motion | drawing |
+| `host/linux/system/` | `ops.blood` answers the operations of the protocol for files, programs, links, the clipboard; and the services | system |
+| `host/linux/media/` | web views, video, sound, recording, camera, map, location, speech | media |
+| `host/linux/<part>/use/NAME.blood`, `NAME_….blood` | the same, only in apps that name `NAME` in `USES` | the part's |
+| `tools/linux/host.sh` | puts the package `host` for Linux together and builds it (`stage_linux`, `linux_host`) | core |
+
+The core owns `gtk/rt.blood`, `glib.blood`, `gtk.blood` and `gsk.blood` and the files of `host/linux` itself. A part adds lines to the
+lists in `gtk/` where it needs them, each at its place in the alphabet: a change of a few lines that rebases well. A part keeps to its own
+folder; what it needs of the core is a small commit of its own.
+
+## The package and the start
+
+`host` is one package for Linux, as for the other systems: `stage_linux` puts `gtk/`, `host/linux` and the parts an app names in `USES`
+together in `build/…`, adds `host/consts.blood` (the `pub const`s of `host/shared/api.blood`, which `vein/` and the host share) and writes
+`host/load.blood`. It is built for `aarch64-unknown-linux-gnu` or `x86_64-unknown-linux-gnu` as a static library with a runtime of its
+own (`--rt-prefix vein_hostrt`); the app's Blood is another (`--rt-prefix vein_app`). Both are linked into one program on Linux, with
+`gtk4` from `pkg-config`, and `-Wl,-u,vein_main -Wl,--defsym=main=vein_main`: Blood keeps the name `main`, so the program begins at
+`vein_main`. `vein_ground`, 64 zeros the state of the process lives in, is assembled from `ground.s`, which `linux_host` writes.
+
+`vein_main` (`host/linux/main.blood`) runs `host.load()`, which calls the `pub fn load()` of every file, `host/linux/base.blood` first and then
+the others in the order of their paths; then `gtk_init`, the main window, and GLib's main loop. A file of a part has a `load` too; it is in
+an app as long as its file is staged, and a file under `use/` only when the app names it.
+
+`bin/vein host` checks the Linux host with the others, on the Mac.
+
+## A part registers
+
+In its `load`, with closures that capture nothing (their arguments bring what they need), made into addresses by `host.linux.Hooks`:
+
+```blood
+namespace host.linux.system.clipboard
+
+pub fn load() needs { host.linux.All, std.Unsafe } {
+    host.linux.plug.on_call("clipboard.read", host.linux.Hooks.call({ request, move r => read(request, r) }))
+}
+fn read(request: u32, r: host.Reader) needs { host.linux.All, std.Unsafe } {
+    …
+    host.linux.loop.reply_text(request, 0, text)
+}
+```
+
+| What | Register | Answer or tell |
+|---|---|---|
+| A facet: a rare property of a node | `plug.on_facet(id, Hooks.facet({ slot, view, move r => … }))` | |
+| A component, `v.native(…, "name", …)` | `plug.on_native("name", plug.Component { made, set, size, gone })` | `made` gives the widget |
+| A service, `c.call("name", …)` | `plug.on_call("name", Hooks.call({ request, move r => … }))` | `loop.reply(request, status, bytes)` once |
+| A source, `v.listen(…, "name", …)` | `plug.on_source("name", plug.Source { start, gone })` | `loop.emit(slot, code, b, bytes)` until `gone` |
+| A kind of node of its own: a window, an overlay, a sheet | `plug.on_kind(kind, Hooks.kind({ slot, kind => … }))` | the widget its children go into |
+| The words or the value of a node of a kind | `plug.on_text(kind, …)`, `plug.on_value(kind, …)` | |
+| Drawing into a node's view | `view.on_draw(slot, Hooks.draw({ slot, view, snapshot, w, h => … }))`, 0 to stop | |
+| Frames of the clock | `time.frames(Hooks.tick({ micros => … }))`, `time.stop_frames()` | |
+| After the batch is applied | `plug.after_commit(Hooks.slot({ slot => … }), slot)` | |
+| Motion | `plug.on_frame`, `plug.on_paint`, `plug.on_remove` | |
+
+The fields are read in the order Blood's `put_*` wrote them: `plug.int(mut r)`, `float`, `flag`, `color`, `text`, `bytes`, `run`. Take a copy
+first: `let a = r`. What nobody registered is said once (`plug.not_yet`) and answered quietly: a component is an empty box, a service answers
+127, a source never reports.
+
+## How a view is drawn
+
+- Every box is a `VeinView`, a subclass of `GtkWidget` that `host/linux/view.blood` registers with GObject at the start: it writes its own
+  `snapshot`, `size_allocate`, `measure` and `dispose` into the class (the places are in `gtk/gtk.blood`, for GTK 4 on 64 bits).
+- The main window's child is the root view, slot 0. A node goes into the view of its parent (`gtk_widget_set_parent`), in the order of
+  `OP_ORDER`. Every widget in the tree knows its slot: `host.linux.view.mark` and `slot_of`.
+- `size_allocate` places each child at its frame, in points, less how far its parent is scrolled. GTK's lengths are points; the scale of
+  the screen is GTK's affair, and `host.linux.env.density()` says it for pictures.
+- `snapshot` draws the paint (fill, rounded corners, opacity), then what a part drew for the slot (`on_draw`: text, a picture, a canvas),
+  then the children, cut at the rounded edge when the node clips, then the border.
+- A widget of a part (a text field, a web view) is a child like any other and is placed the same way.
+
+## Threads and lifetime
+
+- Everything runs on GTK's main thread. An event goes to the app's Blood at once (`loop.event`), and the operations it answers are applied
+  before the handler returns. A part that works on another thread comes back with `g_idle_add`.
+- The app's Blood runs beside the host's with a runtime of its own; nothing goes from one to the other but `vein_open`, `vein_send`,
+  `vein_take` and the `vein_host_*` exports.
+- A GObject the host keeps past the call it came in is a reference of ours: `gtk.keep(o)` (which sinks a floating one) gives a `u64` to put
+  in a `Fixed` or a `Table`, `gtk.let_go` gives it back. `Option<gtk.Obj>` holds nothing.
+- A node's widget is kept by its node: `OP_REMOVE` takes it out of its parent, forgets the nodes of all in it, and lets go. A `VeinView` that
+  goes takes its children out first.
+- `gtk.Fixed`, `gtk.Table` and `gtk.Buffer` are the values of the process, zeros at first, named after their file: `gtk.fixed("linux.node.all")`.
+
+## Calling C
+
+```blood
+gtk.Gtk.gtk_window_set_title(w, gtk.z(title))
+let id = gtk.connect(w, "close-request", gtk.Fn.i_uu({ _w, _data => closing() }), 0)
+let _ = gtk.GLib.g_timeout_add(ms, gtk.Fn.i_u({ data => fired(data) }), request.to_u64())
+```
+
+- Declarations have C's names and sit in the list of their library, at their place in the alphabet. A pointer is `Option<gtk.Obj>`, a
+  function, user data or plain memory `u64`, `gboolean` and `int` `i32`, `GType` `u64`, a struct passed by address `@ptr x: [gtk.Rect]`
+  called with an array of one, a C string `std.ffi.CStr` for a literal or `@ptr s: [u8]` for `gtk.z(text)`, an `int *` written to `mut n: i32`.
+- A callback is a closure that captures nothing, made into an address by `gtk.Fn`; its letters are what comes back and the arguments. A
+  shape that is missing is added there.
+- A function of a library loaded later goes through `dlopen` and `dlsym` and an `@indirect` declaration, as `host.linux.Run` does.
+
+## Where the others stand
+
+| Part | Folder | Begins with |
+|---|---|---|
+| Build | `tools/linux/`, `bin/vein`, docs/linux-build.md | `--linux` for `build`, `run`, `package`, `test`, `check`; the container with a virtual display |
+| Text | `host/linux/text/` | `measure.blood` with Pango; drawing text nodes with `view.on_draw`; text fields as GTK's own |
+| Drawing | `host/linux/draw/` | pictures and canvases into the snapshot of their node; shadows, gradients, clips as facets |
+| System | `host/linux/system/` | `ops.blood`, then the services by `on_call` |
+| Media | `host/linux/media/` | components by `on_native`, their libraries by `dlopen` |

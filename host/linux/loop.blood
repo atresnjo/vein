@@ -1,0 +1,172 @@
+/// The loop: events go to the app's Blood in batches, and the operations it answers are applied to the widgets. All of
+/// it runs on GTK's main thread, inside a handler that GTK called.
+namespace host.linux.loop
+
+/// `app`: the handle `vein_open` gave. `pumping`: a batch is being sent or applied, and events wait for the next round.
+@derive(Copy) struct Now { app: u64, started: bool, pumping: bool, batches: u64 }
+const NOW: gtk.Fixed<Now> = gtk.fixed("linux.loop.now")
+const EVENTS: gtk.Buffer = gtk.buffer("linux.loop.events")
+const OPS: gtk.Buffer = gtk.buffer("linux.loop.ops")
+
+/// Opens the app and tells it where it is. Once, when the main window knows its size.
+pub fn start() needs { host.linux.All, std.Unsafe } {
+    if NOW.get().started { return }
+    let app = host.linux.App.open()
+    trapped()
+    NOW.edit({ mut n => n.app = app; n.started = true })
+    let env = host.linux.env.bytes()
+    event(host.EV_START, 0, 0.0, 0.0, env[..])
+}
+pub fn started() -> bool needs { host.linux.All, std.Unsafe } { NOW.get().started }
+/// How many batches the app answered so far.
+pub fn batches() -> u64 needs { host.linux.All, std.Unsafe } { NOW.get().batches }
+
+/// A trap in the app's Blood ends the app, after it said what happened: it would go on with zeros.
+fn trapped() needs { host.linux.All, std.Unsafe } {
+    let code = host.linux.App.last_trap()
+    if code == 0 { return }
+    let said = gtk.c_text(host.linux.App.trap_message())
+    gtk.halt("the app trapped: $code $said")
+}
+
+/// The environment changed: size, light or dark, text size, direction.
+pub fn environment_changed() needs { host.linux.All, std.Unsafe } {
+    if !NOW.get().started { return }
+    let env = host.linux.env.bytes()
+    event(host.EV_ENV, 0, 0.0, 0.0, env[..])
+}
+/// An event without a body.
+pub fn tell(kind: u32, slot: u32) needs { host.linux.All, std.Unsafe } { event(kind, slot, 0.0, 0.0, []) }
+/// `EV_CUSTOM` of a slot: `code` is the `ON_*` of what happened.
+pub fn emit(slot: u32, code: u32, b: f32, body: [u8]) needs { host.linux.All, std.Unsafe } { event(host.EV_CUSTOM, slot, code.to_f32(), b, body) }
+/// The answer to a request of `Cmds.call` or an operation; none for request 0.
+pub fn reply(request: u32, status: i32, body: [u8]) needs { host.linux.All, std.Unsafe } { if request != 0 { event(host.EV_REPLY, request, status.to_f32(), 0.0, body) } }
+pub fn reply_text(request: u32, status: i32, text: str) needs { host.linux.All, std.Unsafe } { let b: [u8] = text; reply(request, status, b) }
+
+/// Adds an event to the batch and sends the batch, unless one is being applied: then it goes with the next round.
+pub fn event(kind: u32, slot: u32, a: f32, b: f32, body: [u8]) needs { host.linux.All, std.Unsafe } {
+    if !NOW.get().started { return }
+    let head = std.bytes.Bytes.new()
+    if EVENTS.len() == 0 { // a batch begins with the time: it says when its events came, and draws nothing
+        head.push_u32_le(host.EV_ENV); head.push_u32_le(1); head.push_u64_le(0); head.push_u32_le(12)
+        head.push_u64_le(host.linux.env.now_ms()); head.push_u32_le(host.linux.env.zone_minutes().to_u32())
+    }
+    head.push_u32_le(kind); head.push_u32_le(slot); head.push_u32_le(a.to_bits()); head.push_u32_le(b.to_bits())
+    head.push_u32_le(body.len().to_u32())
+    EVENTS.push(head.view_of())
+    EVENTS.push(body)
+    let pad: [u8; 3] = [0, 0, 0]
+    let n = body.len() % 4
+    if n != 0 { EVENTS.push(pad[0..4 - n]) }
+    pump()
+}
+
+/// Runs the app's Blood until it has nothing left to say.
+fn pump() needs { host.linux.All, std.Unsafe } {
+    if NOW.get().pumping { return }
+    NOW.edit({ mut n => n.pumping = true })
+    while EVENTS.len() > 0 { round() }
+    NOW.edit({ mut n => n.pumping = false })
+}
+fn round() needs { host.linux.All, std.Unsafe } {
+    let s = NOW.get()
+    let (at, length) = EVENTS.take()
+    let n = host.linux.App.send(s.app, at, length)
+    trapped()
+    gtk.Rt.free(at)
+    if n == 0 { return }
+    let out = OPS.room(n)
+    let got = host.linux.App.take(s.app, out, n)
+    trapped()
+    NOW.edit({ mut l => l.batches += 1 })
+    if got > 0 { apply(out, got) }
+}
+
+// ---- Operations
+
+fn int(mut r: host.Reader) -> u32 needs { std.Unsafe } { host.linux.plug.int(mut r) }
+/// A place or a size; one that is no number counts as 0.
+fn place(mut r: host.Reader) -> f32 needs { std.Unsafe } { let v = host.linux.plug.float(mut r); if v != v { 0.0 } else { v } }
+
+fn apply(at: u64, length: u64) needs { host.linux.All, std.Unsafe } {
+    let r = host.Reader { at, end: at + length }
+    while r.at < r.end {
+        let op = int(mut r)
+        if op < 14 { change(op, mut r) } else { ask(op, mut r) }
+    }
+    host.linux.plug.run_committed()
+}
+fn unknown(op: u32) needs { host.linux.All, std.Unsafe } { gtk.halt("unknown operation $op") }
+
+/// What is about a node.
+fn change(op: u32, mut r: host.Reader) needs { host.linux.All, std.Unsafe } {
+    let slot = int(mut r)
+    match op {
+        1 => { let kind = int(mut r); let parent = int(mut r); host.linux.node.create(slot, kind, parent) }
+        2 => host.linux.node.remove(slot),
+        3 => { let n = int(mut r); host.linux.node.order(slot, r.at, n); r.at += n.to_u64() * 4 }
+        4 => {
+            let moves = int(mut r) != 0
+            let (x, y, w, h) = (place(mut r), place(mut r), place(mut r), place(mut r))
+            host.linux.node.frame(slot, x, y, w, h, moves)
+        }
+        5 => { let p = std.ffi.Ptr.from_raw<host.Paint>(r.at).read(); r.at += std.mem.size_of<host.Paint>(); host.linux.node.paint(slot, p) }
+        6 => host.linux.plug.text_op(slot, words(mut r)),
+        7 => { let value = int(mut r); let off = int(mut r) != 0; host.linux.plug.value_op(slot, value, off) }
+        8 => { let (w, h) = (place(mut r), place(mut r)); host.linux.node.content(slot, w, h) }
+        9 => { let id = int(mut r); let (at, n) = host.linux.plug.run(mut r); host.linux.plug.facet(slot, id, at, n) }
+        10 => { let id = int(mut r); host.linux.plug.facet(slot, id, 0, 0) }
+        11 => {
+            let parent = int(mut r)
+            let name = host.linux.plug.text(mut r)
+            let (at, n) = host.linux.plug.run(mut r)
+            host.linux.node.native(slot, parent, name, at, n)
+        }
+        12 => { let (at, n) = host.linux.plug.run(mut r); host.linux.node.native_set(slot, at, n) }
+        13 => { let name = host.linux.plug.text(mut r); let (at, n) = host.linux.plug.run(mut r); host.linux.node.listen(slot, name, at, n) }
+        _ => unknown(op),
+    }
+}
+fn words(mut r: host.Reader) -> host.Text needs { std.Unsafe } {
+    let size = host.linux.plug.float(mut r)
+    let (weight, mono) = (int(mut r), int(mut r))
+    let fg = host.linux.plug.color(mut r)
+    let (align, lines) = (int(mut r), int(mut r))
+    let (text, text_len) = host.linux.plug.run(mut r)
+    let (data, data_len) = host.linux.plug.run(mut r)
+    host.Text { size, weight, mono, fg, align, lines, text, text_len, data, data_len }
+}
+
+/// What is about the app, and requests. What the system part does (host/linux/system/ops.blood) goes there.
+fn ask(op: u32, mut r: host.Reader) needs { host.linux.All, std.Unsafe } {
+    match op {
+        20 => {
+            let request = int(mut r)
+            let n = int(mut r)
+            let args: Vec<str> = Vec.new()
+            for _ in 0..n { args.push(host.linux.plug.text(mut r)) }
+            let input = host.linux.plug.bytes(mut r)
+            host.linux.system.ops.exec(request, args, input)
+        }
+        21 => { let request = int(mut r); let name = host.linux.plug.text(mut r); host.linux.system.ops.load(request, name) }
+        22 => { let name = host.linux.plug.text(mut r); let body = host.linux.plug.bytes(mut r); host.linux.system.ops.save(name, body) }
+        23 => { let (request, ms) = (int(mut r), int(mut r)); host.linux.time.after(request, ms) }
+        24 => { let _kind = int(mut r) } // a haptic: a desktop has none
+        25 => { let request = int(mut r); host.linux.system.ops.pick_folder(request) }
+        26 => { let text = host.linux.plug.text(mut r); host.linux.system.ops.copy(text) }
+        27 => { let url = host.linux.plug.text(mut r); host.linux.system.ops.open(url) }
+        28 => { let slot = int(mut r); let _ = int(mut r); host.linux.node.focus(slot) }
+        29 => { let slot = int(mut r); let y = place(mut r); host.linux.scroll.to(slot, y, true) }
+        30 => { let text = host.linux.plug.text(mut r); host.linux.window.title(text) }
+        31 => { let slot = int(mut r); let y = place(mut r); host.linux.scroll.to(slot, y, false) }
+        32 => {
+            let n = int(mut r)
+            let paths: Vec<str> = Vec.new()
+            for _ in 0..n { paths.push(host.linux.plug.text(mut r)) }
+            host.linux.system.ops.watch(paths)
+        }
+        33 => { let name = host.linux.plug.text(mut r); let value = host.linux.plug.text(mut r); host.linux.system.ops.set_variable(name, value) }
+        40 => { let request = int(mut r); let name = host.linux.plug.text(mut r); let (at, n) = host.linux.plug.run(mut r); host.linux.plug.call(request, name, at, n) }
+        _ => unknown(op),
+    }
+}
