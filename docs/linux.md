@@ -52,7 +52,7 @@ few instructions in their place that load it at the first call. Ask `vein_has_we
 | `host/linux/pointer.blood` | presses, taps, double clicks, drags, holds, hovering, cursors; `ON_POINTER` (facets 5, 14, 16, 110, 111, 401) | core |
 | `host/linux/scroll.blood` | scroll views: the wheel, the touchpad and its glide, `OP_SCROLL_TO`, the bar, `EV_SCROLL` | core |
 | `host/linux/keys.blood`, `focus.blood` | shortcuts (facets 4 and 400, Ctrl as the main key), typed text, Tab, focus stops and traps (facet 3), `ON_FOCUS` | core |
-| `host/linux/looks.blood`, `box.blood` | hover, pressed and focus looks (facet 1); transforms (7), cuts (206), unseen boxes (615) | core |
+| `host/linux/looks.blood` | tells `draw/box.blood` when the pointer or the focus changed what state a node is in | core |
 | `host/linux/color.blood`, `look.blood`, `env.blood` | vein's system colors as Adwaita has them; light or dark, the text scale and less motion from the desktop; the environment's bytes | core |
 | `host/linux/time.blood` | `OP_AFTER`, frames of the clock | core |
 | `host/linux/text/` | measuring, drawing and editing text: `measure.blood` has the `vein_host_*` exports, `text.blood` the text nodes | text |
@@ -106,8 +106,8 @@ fn read(request: u32, r: host.Reader) needs { host.linux.All, std.Unsafe } {
 | A kind of node of its own: a window, an overlay, a sheet | `plug.on_kind(kind, Hooks.kind({ slot, kind => … }))` | the widget its children go into |
 | The words or the value of a node of a kind | `plug.on_text(kind, …)`, `plug.on_value(kind, …)` | |
 | Drawing into a node's view | `view.on_draw(slot, Hooks.draw({ slot, view, snapshot, w, h => … }))`, 0 to stop | |
-| Drawing every box's own look | `view.on_under(Hooks.draw(…))` in the place of the plain fill, `view.on_over(…)` of the plain border | `looks.now(slot)` is the look of its state |
-| Frames of the clock | `time.frames(Hooks.tick({ micros => … }))`, `time.stop_frames()` | |
+| The color of words and lines in a look | `draw.box.tint(slot)`, none when no look around them has one | the node's own color stands without |
+| Frames of the clock | `time.frames(Hooks.tick({ micros => … }))`, `time.stop_frames()` | one part at a time; a node's next frame: `draw.frames.next(WHO, slot)`, a `WHO` for each part |
 | After the batch is applied | `plug.after_commit(Hooks.slot({ slot => … }), slot)` | |
 | Motion | `plug.on_frame`, `plug.on_paint`, `plug.on_remove` | |
 
