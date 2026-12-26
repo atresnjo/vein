@@ -55,6 +55,7 @@ few instructions in their place that load it at the first call. Ask `vein_has_we
 | `host/linux/swipe.blood` | rows that slide sideways under two fingers to show their actions (facet 212, `ON_SWIPE`) | core |
 | `host/linux/inside.blood`, `gesture.blood` | a press or the focus anywhere inside a container (facets 640, 641); pinch and turn (112, 113) | core |
 | `host/linux/keys.blood`, `focus.blood` | shortcuts (facets 4 and 400, Ctrl as the main key), typed text, Tab, focus stops and traps (facet 3), `ON_FOCUS` | core |
+| `host/linux/extent.blood` | `base.extent` (facet 410): a view hears its own size once it is laid out, for charts, docks and sheets | drawing |
 | `host/linux/looks.blood` | tells `draw/box.blood` when the pointer or the focus changed what state a node is in | core |
 | `host/linux/color.blood`, `look.blood`, `env.blood` | vein's system colors as Adwaita has them; light or dark, the text scale and less motion from the desktop; the environment's bytes | core |
 | `host/linux/time.blood` | `OP_AFTER`, frames of the clock | core |
@@ -276,6 +277,8 @@ logs every two seconds how long the editors took to handle keys, draw, settle an
 `vein-places` (a `Hooks.slot`): `OP_FRAME` then gives it only its size, and the hook hears when that changed. `plug.on_scrolled` tells a part
 that a scroll view moved what is in it, for a view taller than its window that draws only what shows. `pointer.button_down` says whether a
 button is down, which GDK's state of the pointer does not on Wayland; a menu waits for it to come up.
+A box that hears of nothing is not there for the pointer (`pointer.there`, which our views answer GTK's `contains` with), as on the Mac: what is
+behind it gets the press. Texts, icons and canvases still are, as GTK finds what is at a point for a screen reader the same way.
 
 ## Where the others stand
 
