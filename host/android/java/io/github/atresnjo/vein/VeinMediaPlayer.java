@@ -512,8 +512,13 @@ final class VeinMediaPlayer extends VeinMedia.Box implements VeinLife.Life {
         if (a == null || !a.isInPictureInPictureMode()) return;
         a.startActivity(new Intent(a, a.getClass()).addFlags(Intent.FLAG_ACTIVITY_REORDER_TO_FRONT | Intent.FLAG_ACTIVITY_SINGLE_TOP));
     }
+    /** After the window has told every view: the picture's stage is a child of the window's view, which is telling
+     *  its children as this hears it, and taking one from it then leaves a hole that it tells next. */
     @Override protected void onConfigurationChanged(Configuration c) {
         super.onConfigurationChanged(c);
+        post(this::followFloat);
+    }
+    private void followFloat() {
         Activity a = Vein.activity;
         if (a == null) return;
         boolean now = a.isInPictureInPictureMode();
@@ -539,9 +544,12 @@ final class VeinMediaPlayer extends VeinMedia.Box implements VeinLife.Life {
             stage.addView(t, new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
             decor.addView(stage, new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
         } else if (stage != null) {
-            if (stage.getParent() instanceof ViewGroup) ((ViewGroup) stage.getParent()).removeView(stage);
+            // The picture goes back before the stage goes, which takes its surface along: a player left with that
+            // one shows nothing more.
+            FrameLayout was = stage;
             stage = null;
             if (player != null) player.setSurface(full != null ? null : surface);
+            if (was.getParent() instanceof ViewGroup) ((ViewGroup) was.getParent()).removeView(was);
         }
         background();
         emit(VeinMedia.ON_PLAY_FLOAT, on ? 1 : 0, null);
