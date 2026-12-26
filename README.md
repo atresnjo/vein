@@ -43,6 +43,7 @@ Apps run on macOS 15 and iOS 17.4 or later, and on Windows 11. Apps for Windows 
 
 ```sh
 git clone https://github.com/atresnjo/vein.git && cd vein
+blood pkg fetch                 # once in a fresh clone, before the first build
 bin/vein new hello              # makes apps/hello
 bin/vein dev hello              # runs it on the Mac and shows every save
 bin/vein run hello              # builds and opens it on the Mac
