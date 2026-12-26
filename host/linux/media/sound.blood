@@ -1,0 +1,124 @@
+/// Short sounds, `sound.*` of system/feel.blood, with GStreamer: a playbin for each play. One that was loaded waits at its start, so it is heard
+/// at once, and goes back there after it.
+namespace host.linux.media.sound
+
+/// `ready`: it waits at the start of its file. `plays`: it plays, or does as soon as it can. `stays`: it was loaded, and `request` asked for that.
+@derive(Copy) struct Play {
+    pipe: u64, loud: u64, serial: u32, file: host.linux.media.media.Kept
+    ready: bool, plays: bool, stays: bool, volume: f32, rate: f32, request: u32, lacks: host.linux.media.media.Kept
+}
+const PLAYS: gtk.Table<Play> = gtk.table("linux.media.sound")
+const LAST: gtk.Fixed<u32> = gtk.fixed("linux.media.sound.last")
+/// More of one file at once than these end the oldest of them, as on Windows.
+const MOST: u32 = 32
+
+fn alive(r: u64) -> Option<u64> needs { host.linux.All, std.Unsafe } {
+    let i = r & 0xffff_ffff
+    let p = PLAYS.at(i)
+    if p.pipe != 0 && p.serial.to_u64() == r >> 32 { .Some(i) } else { .None }
+}
+fn end(i: u64) needs { host.linux.All, std.Unsafe } {
+    let p = PLAYS.at(i)
+    PLAYS.clear(i)
+    host.linux.media.gst.close(p.pipe)
+    p.file.drop()
+    p.lacks.drop()
+}
+
+fn make(file: str, p: Play) needs { host.linux.All, std.Unsafe } {
+    let path = host.linux.media.media.file_of(file)
+    if path.is_empty() { cannot(file, p.request, host.linux.media.media.DENIED, host.linux.media.media.outside(file)); return }
+    if !host.linux.media.gst.ready() { cannot(file, p.request, host.linux.media.media.UNSUPPORTED, host.linux.media.gst.lacks()); return }
+    let (pipe, loud) = host.linux.media.gst.player(host.linux.media.media.link(file), false)
+    if pipe == 0 { cannot(file, p.request, host.linux.media.media.UNSUPPORTED, host.linux.media.gst.lacks()); return }
+    host.linux.media.gst.put(pipe, "flags", "audio")
+    let i: u64 = 0
+    while PLAYS.at(i).pipe != 0 { i += 1 }
+    let serial = LAST.edit({ mut n => n += 1; n })
+    let q = p
+    q.pipe = pipe
+    q.loud = loud
+    q.serial = serial
+    q.file = host.linux.media.media.kept(file)
+    PLAYS.edit(i, { mut p => p = q })
+    host.linux.media.gst.watch(pipe, gtk.Fn.i_uuu({ _bus, m, r => heard(r, m); 1 }), i | (serial.to_u64() << 32))
+    let _ = host.linux.media.lib.Gst.gst_element_set_state(pipe, host.linux.media.gst.PAUSED)
+}
+/// For a play nobody waits for an answer.
+fn cannot(file: str, request: u32, status: i32, why: str) needs { host.linux.All, std.Unsafe } {
+    if request == 0 { host.log("cannot play $file: $why") } else { host.linux.media.media.say(request, status, why) }
+}
+
+fn heard(r: u64, m: u64) needs { host.linux.All, std.Unsafe } {
+    let .Some(i) = alive(r) else { return }
+    let p = PLAYS.at(i)
+    let kind = host.linux.media.gst.kind(m)
+    if kind == host.linux.media.gst.ELEMENT && host.linux.media.gst.missing(m) is .Some((what, _)) { PLAYS.edit(i, { mut p => p.lacks.put(what) }) }
+    else if kind == host.linux.media.gst.ERROR {
+        let (file, why) = (p.file.get(), if p.lacks.empty() { host.linux.media.gst.error(m) } else { host.linux.media.gst.missing_said(p.lacks.get()) })
+        end(i)
+        if p.request != 0 || p.plays { cannot(file, p.request, host.linux.media.media.FAILED, why) }
+    } else if kind == host.linux.media.gst.ASYNC_DONE && !p.ready {
+        PLAYS.edit(i, { mut p => p.ready = true; p.request = 0 })
+        if p.request != 0 { host.linux.media.media.done(p.request) }
+        if alive(r) is .Some(_) && PLAYS.at(i).plays { begin(i) }
+    } else if kind == host.linux.media.gst.EOS {
+        if !p.stays { end(i); return }
+        PLAYS.edit(i, { mut p => p.plays = false; p.ready = false })
+        let _ = host.linux.media.lib.Gst.gst_element_set_state(p.pipe, host.linux.media.gst.PAUSED)
+        let _ = to_start(p, 1.0)
+    }
+}
+/// From its start, faster with a higher pitch; what was read ahead goes.
+fn to_start(p: Play, rate: f32) -> bool needs { host.linux.All, std.Unsafe } { host.linux.media.lib.Gst.gst_element_seek(p.pipe, rate.to_f64(), 3, 1, 1, 0, 0, -1) != 0 }
+fn begin(i: u64) needs { host.linux.All, std.Unsafe } {
+    let p = PLAYS.at(i)
+    host.linux.media.gst.put(p.loud, "volume", "${p.volume}")
+    if p.rate != 1.0 { let _ = to_start(p, p.rate) }
+    let _ = host.linux.media.lib.Gst.gst_element_set_state(p.pipe, host.linux.media.gst.PLAYING)
+}
+
+fn play(file: str, volume: f32, rate: f32) needs { host.linux.All, std.Unsafe } {
+    let (volume, rate) = (volume.max(0.0).min(1.0), rate.max(0.5).min(2.0))
+    let (same, oldest, first) = (0u32, 0u64, 0u32)
+    for i in 0..PLAYS.len() {
+        let p = PLAYS.at(i)
+        if p.pipe == 0 || p.file.get() != file { continue }
+        if !p.plays {
+            PLAYS.edit(i, { mut p => p.plays = true; p.volume = volume; p.rate = rate })
+            if p.ready { begin(i) }
+            return
+        }
+        same += 1
+        if first == 0 || p.serial < first { first = p.serial; oldest = i }
+    }
+    if same >= MOST { end(oldest) }
+    make(file, Play { pipe: 0, loud: 0, serial: 0, file: host.linux.media.media.nothing(), ready: false, plays: true, stays: false, volume, rate, request: 0, lacks: host.linux.media.media.nothing() })
+}
+fn read(request: u32, file: str) needs { host.linux.All, std.Unsafe } {
+    for i in 0..PLAYS.len() {
+        let p = PLAYS.at(i)
+        if p.pipe != 0 && p.stays && p.request == 0 && p.file.get() == file { host.linux.media.media.done(request); return }
+    }
+    make(file, Play { pipe: 0, loud: 0, serial: 0, file: host.linux.media.media.nothing(), ready: false, plays: false, stays: true, volume: 1.0, rate: 1.0, request, lacks: host.linux.media.media.nothing() })
+}
+/// "" is all of them.
+fn stop(file: str) needs { host.linux.All, std.Unsafe } {
+    for i in 0..PLAYS.len() {
+        let p = PLAYS.at(i)
+        if p.pipe == 0 || (!file.is_empty() && p.file.get() != file) { continue }
+        end(i)
+        if p.request != 0 { host.linux.loop.reply(p.request, host.linux.media.media.CANCELLED, []) }
+    }
+}
+
+pub fn load() needs { host.linux.All, std.Unsafe } {
+    host.linux.plug.on_call("sound.play", host.linux.Hooks.call({ request, move args =>
+        let r = args
+        let file = host.linux.plug.text(mut r)
+        play(file, host.linux.plug.float(mut r), host.linux.plug.float(mut r))
+        host.linux.media.media.done(request)
+    }))
+    host.linux.plug.on_call("sound.load", host.linux.Hooks.call({ request, move args => let r = args; read(request, host.linux.plug.text(mut r)) }))
+    host.linux.plug.on_call("sound.stop", host.linux.Hooks.call({ request, move args => let r = args; stop(host.linux.plug.text(mut r)); host.linux.media.media.done(request) }))
+}
