@@ -150,8 +150,12 @@ stage() {
     (cd "$1/host" && echo $2/base.blood && find shared -name '*.blood' | LC_ALL=C sort && find $2 -name '*.blood' ! -path $2/base.blood | LC_ALL=C sort) | while IFS= read -r f; do
       if grep -q '^pub fn load()' "$1/host/$f"; then sed -n 's/^namespace \([a-z0-9_.]*\).*/    \1.load()/p' "$1/host/$f" | head -1; fi
     done
-    echo '    objc.checked()'
-    echo '}'
+    # Then the parts the app needs, which the build lists in a small object of its own (tools/parts.pl). Each is an export, so the
+    # linker leaves out those it does not list.
+    printf '    host.C.vein_host_parts()\n    objc.checked()\n}\n\n'
+    grep -rh '^namespace ' $(grep -rl '^pub fn part()' "$1/host") | sed 's/^namespace \([a-z0-9_.]*\).*/\1/' | while read -r n; do
+      printf '@export("vein_part_%s") pub fn %s() { provide { std.Unsafe } { provide { host.side.All } { %s.part() } } }\n' "$(echo $n | tr . _)" "$(echo $n | tr . _)" $n
+    done
   } > "$1/load.new"; put "$1/load.new" "$1/host/load.blood"
 }
 
@@ -255,6 +259,19 @@ OPEN='
   }
   END { exit !$found }'
 
+# $out/parts.o: what calls the `part()` of the parts of the host the app needs, listed in $out/parts. tools/parts.pl reads them from the
+# app's Blood linked alone, which keeps only what can run. A development build has them all, as new code may use any.
+parts() {
+  if [ "$mode" = --dev ]; then perl tools/parts.pl "$kept" $side > "$out/parts.new" || return 1
+  else
+    clang -target $target -isysroot "$(xcrun --sdk $sdk --show-sdk-path)" -dynamiclib "$lib" -dead_strip -Wl,-undefined,dynamic_lookup -Wl,-w -Wl,-map,"$out/app.map" \
+      $(nm -gU "$lib" 2>/dev/null | awk '$3 ~ /^_vein_/ { print "-Wl,-exported_symbol," $3 }') -o "$out/app.dylib" || return 1
+    perl tools/parts.pl "$kept" $side "$out/app.map" "$out/parts.why" > "$out/parts.new" || return 1
+  fi
+  { sed 's/.*/void &(void);/' "$out/parts.new"; echo 'void vein_host_parts(void) {'; sed 's/.*/  &();/' "$out/parts.new"; echo '}'; } > "$out/parts.c"
+  clang -target $target -isysroot "$(xcrun --sdk $sdk --show-sdk-path)" -c "$out/parts.c" -o "$out/parts.o" && mv "$out/parts.new" "$out/parts"
+}
+
 build() {
   if [ $where = windows ]; then build_windows; return; fi
   case $where in
@@ -319,13 +336,15 @@ build() {
       may -c "Add :application-identifier string $ID"
       lists="$out/rights.plist"; small="$small -Wl,-sectcreate,__TEXT,__entitlements,$out/rights.plist"
     fi
-    if ! fresh "$exe" "$lib" "$kept/libhost.a" $lists bin/vein; then
+    if ! fresh "$exe" "$lib" "$kept/libhost.a" $lists bin/vein tools/parts.pl; then
+      parts || die "could not find the parts of the host that $app needs"
       # What Blood names of the system links nothing by itself; what stays unused is left out.
       frames="Foundation CoreFoundation CoreGraphics CoreText QuartzCore ImageIO IOSurface Metal CoreImage CoreMedia AVFoundation AVKit WebKit MapKit CoreLocation Network Security LocalAuthentication UserNotifications UniformTypeIdentifiers Speech StoreKit Photos PhotosUI PDFKit Symbols"
       if [ $side = mac ]; then frames="$frames AppKit Carbon IOKit Quartz ServiceManagement"; else frames="$frames UIKit CoreMotion CoreTelephony SafariServices"; fi
       # The app's Blood and the host's each have a runtime with the same names; these are the app's, for the host's Blood.
       own="-Wl,-u,_blood_thread_leave -Wl,-alias,___blood_trap_guard_reset,_vein_app_guard_reset -Wl,-alias,_blood_thread_leave,_vein_app_thread_leave -Wl,-alias,_blood_cdylib_last_trap,_vein_app_last_trap -Wl,-alias,_blood_last_trap_msg,_vein_app_trap_message"
-      clang -target $target -isysroot "$(xcrun --sdk $sdk --show-sdk-path)" "$kept/libhost.a" "$lib" -lobjc $(printf -- '-framework %s ' $frames) -Wl,-dead_strip_dylibs $ground $own $begin $small -o "$exe.new"
+      clang -target $target -isysroot "$(xcrun --sdk $sdk --show-sdk-path)" "$kept/libhost.a" "$lib" "$out/parts.o" -lobjc $(printf -- '-framework %s ' $frames) -Wl,-dead_strip_dylibs $ground $own $begin $small -Wl,-map,"$out/link.map" -o "$exe.new"
+      [ -n "$mode" ] || perl tools/parts.pl "$kept" $side --left "$out/link.map" "$out/parts" || die "a part of the host would be used before it is loaded"
       [ -n "$mode" ] || strip -x "$exe.new" 2>/dev/null || true
       mv "$exe.new" "$exe"
     fi
