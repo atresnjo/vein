@@ -101,7 +101,7 @@ pub fn on(mut s: State, move msg: Msg, mut _c: vein.Cmds<Msg>) {
 `vein.conf` in the app's folder has its name, ID, version and window size. Three more are for what the system guards:
 
 - `USES` names the parts the app needs: `video`, `web`, `map`, `camera`, `microphone`, `photos`, `location`, `speech`,
-  `push`, `motion`, `alarms`.
+  `push`, `time-sensitive`, `motion`, `alarms`.
 - `PLIST` is XML for `Info.plist`, such as the text the system shows when it asks for the camera. Windows takes the types of
   files the app opens from its `CFBundleDocumentTypes`.
 
@@ -115,7 +115,9 @@ can be a few Swift files in its `swift/`: [App extensions and Swift files](docs/
 
 ## Tests and checks
 
-`bin/vein test` runs the tests without a window, in a few seconds. `bin/vein check` (about a minute) builds the Gallery for
+`bin/vein test` runs the tests without a window, in a few seconds. Among them can be tests of an app's interface: a
+`vein.Probe` starts the app in a plain test, taps, types, scrolls and lets time pass, and checks what it shows, as
+[Tests of the interface](docs/ui-tests.md) tells. `bin/vein check` (about a minute) builds the Gallery for
 development and drives it off the screen: it opens every page of `apps/gallery/checks`, looks for the texts that line
 names in the accessibility tree, and does the steps below it, such as Shift and the arrows by emoji in the code editor, a
 drag with a tick, jumps to a list's ends, sheets, menus and links. It also has the running app check every method the host
@@ -143,9 +145,11 @@ one line in `apps/gallery/checks`: its name, `:`, and texts it shows, between `|
 ## More
 
 - [App extensions and Swift files](docs/extensions.md)
+- [Tests of the interface](docs/ui-tests.md)
 - [An app in another app](docs/embedding.md)
 - [Texts in several languages](docs/translations.md)
 - [Views from right to left](docs/direction.md)
+- [Notifications](docs/notifications.md)
 - [How the host works](docs/blood-host.md)
 - [Changing Vein](docs/contributing.md)
 
