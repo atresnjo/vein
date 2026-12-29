@@ -64,7 +64,8 @@ android_host() {
   stage_android "$kept" "$USES"
   printf '\t.bss\n\t.globl vein_ground\n\t.hidden vein_ground\n\t.p2align 4\nvein_ground:\n\t.zero 64\n\t.size vein_ground, 64\n\t.section .note.GNU-stack,"",@progbits\n' > "$kept/ground.s"
   "$llvm/clang" --target=aarch64-linux-android28 -c "$kept/ground.s" -o "$kept/ground.o" || return 1
-  (cd "$kept" && CCC_OVERRIDE_OPTIONS="+$PWD/ground.o +-llog +-landroid" blood build host --emit cdylib --target android-arm64 --rt-prefix vein_hostrt -o libveinhost.new 2>&1 | grep -v '^### ') >&2
+  clang_with "$kept/clang" "$llvm/clang" "$ROOT/$kept/ground.o -llog -landroid"
+  (cd "$kept" && BLOOD_CC="$PWD/clang" blood build host --emit cdylib --target android-arm64 --rt-prefix vein_hostrt -o libveinhost.new 2>&1 | grep -v '^### ') >&2
   [ -f "$kept/libveinhost.new" ] || return 1
   mv "$kept/libveinhost.new" "$kept/libveinhost.so"
 }
@@ -178,7 +179,8 @@ android_apk() {
   lib="$out/lib/arm64-v8a"; mkdir -p "$lib"
   if [ ! -e "$lib/libveinapp.so" ] || ! fresh "$out/blood" $seen workspace.blood package.lock "$kept/libveinhost.so" "$(command -v blood)" "$HOME/.blood/default" bin/vein tools/android/vein.sh; then
     touch "$out/began"
-    (CCC_OVERRIDE_OPTIONS="+-L$ROOT/$kept +-lveinhost" turn "$app" --emit cdylib --target android-arm64 --rt-prefix vein_app ${mode:---release} -o "$lib/libveinapp.new" 2>&1 | grep -v '^### ') >&2
+    clang_with "$out/clang" "$llvm/clang" "-L$ROOT/$kept -lveinhost"
+    (BLOOD_CC="$ROOT/$out/clang" turn "$app" --emit cdylib --target android-arm64 --rt-prefix vein_app ${mode:---release} -o "$lib/libveinapp.new" 2>&1 | grep -v '^### ') >&2
     [ -f "$lib/libveinapp.new" ] || die "the app did not build"
     mv "$lib/libveinapp.new" "$lib/libveinapp.so"
     mv "$out/began" "$out/blood"

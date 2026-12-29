@@ -68,7 +68,7 @@ Seen with Blood 0.0.23:
 - In a function with type parameters, as most components are, `blood check` misses that one, and even a build only finds it
   once something uses the function. So use every new component in the Gallery, and build that.
 - Functions that take a block are `@inline`. Such a function cannot hand its block on as it is: write `inner({ k => f(k) })`,
-  not `inner(f)`.
+  not `inner(f)`. Blood 0.0.26 takes both.
 - The name in `if x is .Some(it)` is a copy that cannot be changed: `let mine = it` first.
 
 `blood guide` tells about the language, and `blood check base` checks one package.

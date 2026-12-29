@@ -80,8 +80,8 @@
 - **WinRT** is there: `win.factory`, `win.activated`, `win.wait`, and `….of(state, { … })` for events and ends. See "WinRT" below.
 - `host.thread` for a loop on a thread of its own; `host.win.core.loop.Theirs` for who runs code of the app's. The name `"vein_app.NAME"` in an `extern service` is a function of the app's runtime.
 - **`crash.cpp` stays C++**, and is the only file that does. See "Why `crash.cpp` stays C++" below.
-- **Memory that is free goes back to Windows when the outermost callback of a thread is over**, no longer after each one that Windows
-  calls from inside a call of yours. A loop that runs for long and waits calls `win.give_back()` before the wait: see "Threads".
+- **Memory that is free goes back to Windows when its thread ends, or with `win.give_back()`**, no longer after a callback. A loop that
+  runs for long and waits calls that before the wait: see "Threads".
 - **A thing that others know by its address**, as a node or a window: `win.state_of(box)` and `win.box_of(state)`. See the end of "Interfaces and who owns an object". `List.all` and
   `List.put` read and write a whole list at once.
 - When the build says no more than "the request is invalid", `bin/vein` tells now what that has meant so far, and names the longest functions.
@@ -380,8 +380,8 @@ safely to where it is used. The closures capture nothing.
 - An object that Windows calls on several threads locks what it shares. `KIND.agile()` says that it may be called on any thread.
 - **A thread's memory** needs no care. Each runtime of Blood, the host's and the app's, gives back what it had for a thread when that
   thread ends, also for one that used both, and for one that Windows made.
-- **Free memory** goes back to Windows when the outermost callback of a thread is over, not after one that Windows calls from inside a
-  call of yours. A loop on a thread is inside its first callback for as long as it runs, so it says itself when: `win.give_back()` before a
+- **Free memory** goes back to Windows when its thread ends. Until Blood 0.0.23 it did so after a thread's outermost callback too; since
+  then a thread keeps it for what comes next. So a loop on a thread says itself when: `win.give_back()` before a
   wait that may take long, as `work` of text/spell.blood does. Not while there is more to do, for what is
   given back has to be got again: `labor` of picture/workers.blood asks first whether it would have to wait.
 - **The app's Blood** is reached by the C names it exports (`vein_open`, `vein_send`, `vein_take`), in an `extern service`. What it has of

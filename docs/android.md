@@ -12,7 +12,7 @@ read together before that, and what only a phone can confirm.
 
 ## How Blood gets there
 
-**Blood 0.0.23, the version Vein is pinned to, builds for Android itself.** `blood build PKG --emit cdylib --target
+**Blood 0.0.26, the version Vein is pinned to, builds for Android itself.** `blood build PKG --emit cdylib --target
 android-arm64` compiles with the NDK's clang for API 28 and links an ELF shared library with 16 KB pages, as Android 15
 wants. Blood finds the NDK by `ANDROID_NDK_HOME`. It has no other Android target: no x86_64, and no static library for Android. Emulators on a Mac
 with Apple silicon are arm64, so that is no loss for now.
@@ -28,8 +28,8 @@ An app is **two shared libraries**, as it is two static libraries on Apple:
   prefix of their own, so that neither takes the other's: the app's are `vein_app_thread_leave`, `vein_app_last_trap_code`
   and so on.
 - The app's library needs the eight `vein_host_*` functions of `vein/layout.blood`; the linker finds them in
-  `libveinhost.so`, which becomes its `NEEDED`. Blood lets no package name linker flags, so `bin/vein` hands clang
-  `-L… -lveinhost` through `CCC_OVERRIDE_OPTIONS`, as it already does for apps on Blood's `ui`.
+  `libveinhost.so`, which becomes its `NEEDED`. Blood lets no package name such linker flags, so `bin/vein` names it a
+  clang of its own in `BLOOD_CC`, a script of two lines that adds `-L… -lveinhost` when it links. Apps on Blood's `ui` are built that way too.
 - The host finds the app's functions with `dlopen("libveinapp.so")` and `dlsym`, once Java loaded both
   (`host.android.loop.find_app`).
 - A library has the `@export`s of its root package only, and Blood refuses to call an export from Blood. That is why the
